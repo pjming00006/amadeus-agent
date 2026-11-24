@@ -134,14 +134,18 @@ lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run
 fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
-validate: ## fmt check + validate every root module (no backend needed)
+validate: ## fmt check + validate every root module (no backend needed), lint, offline tests
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
 	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh scripts/*.sh terraform/modules/deployer/deploy.sh
-	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/lib/dev_jobs.py host/bin/agent-tasks host/bin/agent-dev host/bin/deploy-logs
+	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/lib/dev_jobs.py host/lib/host_status.py host/bin/agent-tasks host/bin/agent-dev host/bin/deploy-logs
+	$(MAKE) --no-print-directory test
+
+test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
+	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m unittest discover -s tests
 
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs deploy-key deploy-sync lock fmt validate help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs deploy-key deploy-sync lock fmt validate test help

@@ -5,7 +5,8 @@ Two entry points on one Lambda Function URL:
                    allowlist of Telegram user IDs. /wake /status /sleep are handled
                    here; every other message is queued in SQS for the chat bridge
                    on the host (host/lib/telegram_bridge.py), waking the host if
-                   it's stopped.
+                   it's stopped. /host (resource usage) is queued only while the
+                   host runs; otherwise it's answered here and wakes nothing.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
@@ -174,6 +175,7 @@ HELP = (
     "/every weekday 09:00 until 2026-12-31: <prompt>  recurring task\n"
     "/wake  start the host\n"
     "/status  is it running?\n"
+    "/host  RAM, disk, load, jobs and auto-stop (host must be running)\n"
     "/sleep  stop the host\n"
     "/deploy  ship a reviewed commit (if enabled)"
 )
@@ -224,6 +226,8 @@ def handle_telegram(event, headers):
     import tasks
     if cmd in tasks.TASK_COMMANDS:
         return telegram_reply(chat_id, tasks.handle_command(cmd, text, chat_id, user_id))
+    if cmd == "host":
+        return host_report(chat_id, user_id, msg, text)
     if cmd not in HOST_COMMANDS:
         return forward_to_chat(chat_id, user_id, msg, text)
     if cmd in ("wake", "up", "on"):
@@ -262,6 +266,20 @@ def forward_to_chat(chat_id, user_id, msg, text):
         return telegram_reply(chat_id, f"{HOST_LABEL} is shutting down; I'll start it again right after "
                                        "and answer in a few minutes.")
     return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; your message is queued.")
+
+
+def host_report(chat_id, user_id, msg, text):
+    """/host: the bridge on the host answers it (it reads /proc there), but only a
+    running host can. Don't queue it or wake the host just to report on it."""
+    state = instance()["State"]["Name"]
+    if state != "running" or not CHAT_QUEUE_URL:
+        hint = "it's starting; try /host in a minute" if state == "pending" else "/wake to start it"
+        return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; {hint}.")
+    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
+        "chat_id": chat_id, "user_id": user_id, "text": text,
+        "message_id": msg.get("message_id"), "date": msg.get("date"),
+    }))
+    return http(200, "ok")  # the bridge replies within seconds, even mid agent turn
 
 
 def invoke_self(payload):

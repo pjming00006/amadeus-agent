@@ -94,11 +94,13 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
   providers/<name>/     one provider.sh per agent (claude, codex)
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
+tests/                  offline Python tests (`make test`, also run by `make validate`)
 ```
 
 ## Cost (us-west-2, on-demand)
@@ -288,6 +290,11 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new <message>` | starts a fresh conversation and sends the message in one go |
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
 | `/agent` | shows the current agent, conversation and which agents can chat |
+| `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
+
+`/host`, `/jobs`, `/job` and `/stopjob` are answered within seconds even while the agent is busy with a long
+reply; normal messages still run one at a time, in order. `/host` needs the host running: when it's stopped,
+the bot says so (send `/wake`) instead of waking it.
 
 - Remote Control keeps working alongside; Telegram is an extra way in, not a replacement.
 - Any provider whose `provider.sh` defines `provider_chat` can chat. Right now that's `claude`, so chats use your
