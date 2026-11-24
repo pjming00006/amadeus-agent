@@ -43,6 +43,9 @@ resource "aws_lambda_function" "bot" {
       TIMEZONE          = var.timezone
       DEFAULT_AGENT     = var.default_agent
       MAX_TASKS         = tostring(var.max_tasks)
+      DEPLOY_PROJECT    = try(var.deploy.project, "")
+      DEPLOY_PARAMETERS = try(var.deploy.parameter_prefix, "")
+      DEPLOY_REPO       = try(var.deploy.github_repo, "")
     }
   }
 

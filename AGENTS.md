@@ -16,14 +16,15 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
 terraform/bootstrap/        state bucket (local state, run once)
 terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs.tf, files split by concern
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
-                            prod = agent host + wake bot; account = account-wide guardrails (budget alerts)
+                            prod = agent host + wake bot; account = account-wide guardrails (budget alerts);
+                            deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram)
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
-scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh)
+scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh)
 ```
 
 ## Conventions
@@ -39,6 +40,8 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
 - **Terraform style:** typed variables with descriptions, `prevent_destroy` on stateful resources,
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
 - **Before committing:** `make validate` (fmt, validate, shellcheck) must pass.
+- **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
+  capped once Telegram deploys are on. Telegram deploys can't change the deployer, so say it needs a laptop apply.
 
 ## Guardrails
 Ask the owner before running `apply`, `deploy`, `start`, `stop`, `destroy`, or anything else that costs money or changes

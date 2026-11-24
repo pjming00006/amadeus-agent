@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# One Telegram /deploy, run by CodeBuild. Lives in the deployer stack (applied
+# from the laptop only), never in the commit being deployed.
+#   per build:   SHA (7-40 hex), NOW (1 = restart right away if needed), CHAT_ID
+#   per project: REPO, STATE_BUCKET, PARAM_PREFIX, BOT_TOKEN_PARAM
+set -euo pipefail
+
+GITHUB_HOST_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+stage="starting" detail="" short=${SHA:0:7}
+build_url="https://${AWS_REGION}.console.aws.amazon.com/codesuite/codebuild/projects/${CODEBUILD_BUILD_ID%%:*}/build/${CODEBUILD_BUILD_ID/:/%3A}/?region=${AWS_REGION}"
+
+param() { aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Value --output text; }
+
+# Sends a Telegram message; the bot token stays out of argv.
+notify() {
+  local token
+  token=$(param "$BOT_TOKEN_PARAM") || return 0
+  python3 -c 'import json,sys; print(json.dumps({"chat_id": sys.argv[1], "text": sys.stdin.read()[:4000], "disable_web_page_preview": True}))' \
+    "$CHAT_ID" <<<"$1" |
+    curl -fsS -o /dev/null -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token") \
+      -H 'Content-Type: application/json' --data @- || echo "telegram notify failed" >&2
+}
+
+finish() {
+  local rc=$?
+  [ "$rc" -eq 0 ] && return
+  notify "❌ Deploy ${short} failed while ${stage}.${detail:+
+${detail}}
+Log: ${build_url}"
+}
+trap finish EXIT
+
+# --- Commit --------------------------------------------------------------------
+stage="checking the commit"
+[[ "$CHAT_ID" =~ ^-?[0-9]+$ ]] || { echo "bad CHAT_ID" >&2; exit 1; }
+[[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { detail="Not a commit hash: $SHA"; exit 1; }
+[ "$NOW" = 1 ] || NOW=0
+
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+(umask 077; param "$PARAM_PREFIX/secrets/github-deploy-key" >~/.ssh/deploy_key)
+echo "github.com $GITHUB_HOST_KEY" >~/.ssh/known_hosts
+export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+
+git clone --quiet "git@github.com:$REPO.git" /tmp/src
+cd /tmp/src
+# An ambiguous short hash fails here instead of picking one of the matches.
+full=$(git rev-parse --verify --quiet "$SHA^{commit}") || { detail="Commit $SHA not found (or ambiguous)."; exit 1; }
+short=${full:0:7}
+git merge-base --is-ancestor "$full" origin/main || { detail="$short is not on main."; exit 1; }
+git checkout --quiet --detach "$full"
+subject=$(git log -1 --format=%s)
+
+last=$(param "$PARAM_PREFIX/last-sha" 2>/dev/null) || last=""
+if [ -n "$last" ] && git cat-file -e "$last^{commit}" 2>/dev/null && [ "$(git rev-list --count "$last..$full")" -gt 0 ]; then
+  commits=$(git log --oneline --no-decorate "$last..$full" | head -15)
+elif [ -n "$last" ]; then
+  commits="(nothing new since ${last:0:7}: redeploy or rollback)"
+else
+  commits=$(git log -1 --oneline --no-decorate)
+fi
+
+# --- Terraform -----------------------------------------------------------------
+stage="installing terraform"
+v=$(tr -d '[:space:]' <.terraform-version)
+[[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { detail="Bad .terraform-version: $v"; exit 1; }
+zip="terraform_${v}_linux_arm64.zip"
+mkdir -p /tmp/tf && cd /tmp/tf
+curl -fsSLO "https://releases.hashicorp.com/terraform/$v/$zip"
+curl -fsSL -o SHA256SUMS "https://releases.hashicorp.com/terraform/$v/terraform_${v}_SHA256SUMS"
+grep " $zip\$" SHA256SUMS | sha256sum -c -
+python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("terraform", ".")' "$zip"
+chmod +x terraform
+tf=/tmp/tf/terraform
+
+stage="planning"
+cd /tmp/src/terraform/envs/prod
+(umask 077; param "$PARAM_PREFIX/prod-tfvars" >terraform.tfvars)
+$tf init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" -backend-config="region=$AWS_REGION" >/dev/null
+$tf plan -input=false -no-color -out=tfplan
+summary=$($tf show -json tfplan | python3 -c '
+import json, sys
+plan = json.load(sys.stdin)
+add = change = 0; gone = []
+for rc in plan.get("resource_changes", []):
+    a = rc["change"]["actions"]
+    if "delete" in a: gone.append(rc["address"] + (" (replace)" if "create" in a else ""))
+    elif "create" in a: add += 1
+    elif "update" in a: change += 1
+print(f"{add} to add, {change} to change, {len(gone)} to destroy")
+for g in gone: print("  - " + g)
+')
+echo "$summary"
+if [[ "$summary" != *", 0 to destroy"* ]]; then
+  detail="Plan: $summary
+Destroying or replacing resources isn't allowed from Telegram. Deploy this from the laptop (make deploy)."
+  exit 1
+fi
+
+stage="applying"
+$tf apply -input=false -no-color tfplan
+
+# --- Host ----------------------------------------------------------------------
+stage="updating the host"
+id=$($tf output -raw instance_id)
+state=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name' --output text)
+woke=""
+if [ "$state" = stopping ]; then
+  aws ec2 wait instance-stopped --instance-ids "$id"
+  state=stopped
+fi
+if [ "$state" = stopped ]; then
+  aws ec2 start-instances --instance-ids "$id" >/dev/null
+  woke=" (woke the host for it)"
+fi
+aws ec2 wait instance-running --instance-ids "$id"
+
+cmd="agentctl update$([ "$NOW" = 1 ] && echo ' --now')"
+params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
+# Waits in "Pending" while a just-started host's SSM agent comes online.
+cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript --timeout-seconds 600 \
+  --comment "telegram deploy $short" --parameters "$params" --query Command.CommandId --output text)
+status=Pending
+for _ in $(seq 1 120); do
+  sleep 10
+  status=$(aws ssm get-command-invocation --command-id "$cid" --instance-id "$id" --query Status --output text 2>/dev/null) || status=Pending
+  case "$status" in Pending | InProgress | Delayed) ;; *) break ;; esac
+done
+host_out() { aws ssm get-command-invocation --command-id "$cid" --instance-id "$id" --query "$1" --output text 2>/dev/null || true; }
+host_out=$(host_out StandardOutputContent; host_out StandardErrorContent)
+echo "$host_out"
+host_log=$(grep -E '^\[agentctl\]' <<<"$host_out" | grep -vE 'installing provider' | tail -6 || true)
+if [ "$status" != Success ]; then
+  detail="Terraform was applied; the host update ended with: $status
+${host_log}"
+  exit 1
+fi
+
+aws ssm put-parameter --name "$PARAM_PREFIX/last-sha" --type String --overwrite --value "$full" >/dev/null
+stage="done"
+notify "✅ Deployed ${short}${woke}: ${subject}
+Terraform: ${summary%%$'\n'*}
+Commits:
+${commits}
+Host:
+${host_log:-(no output)}"

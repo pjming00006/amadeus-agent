@@ -84,9 +84,11 @@ flowchart LR
 terraform/
   bootstrap/            one-time S3 state bucket (local state)
   modules/agent-host/   VPC, SG (no ingress), IAM, EC2, persistent EBS, S3 artifacts, SSM config
-  modules/wake-bot/     Lambda + Function URL + SQS + Scheduler: Telegram bot (wake, chat, tasks), Shortcut
+  modules/wake-bot/     Lambda + Function URL + SQS + Scheduler: Telegram bot (wake, chat, tasks, deploy), Shortcut
+  modules/deployer/     CodeBuild for Telegram /deploy + permissions boundary for prod roles
   envs/prod/            root module: backend + module call + tfvars
   envs/account/         account-wide guardrails: monthly budget emails at $25 / $50 (all spend)
+  envs/deployer/        Telegram /deploy (apply from the laptop only)
 docs/ARCHITECTURE.md    diagrams, security boundaries, costs
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
@@ -181,6 +183,7 @@ make init ENV=account && make apply ENV=account
 | `make repo-add REPO=o/r` | Give the agent write access to one repo + clone it |
 | `make shell`   | Root-capable shell (then `sudo -iu agent`)              |
 | `make telegram-setup` / `make wake-shortcut` | Phone wake setup (see below) |
+| `make deploy-key` / `make deploy-sync` | Telegram `/deploy` setup (see below) |
 
 From your phone you can also start/stop the instance in the AWS Console app.
 
@@ -188,6 +191,42 @@ From your phone you can also start/stop the instance in the AWS Console app.
 config, service unit or `provider.sh` changed. If the agent was active in the last 10 minutes, it doesn't
 restart right away: it marks a restart as pending (shown by `make status`), and the 5-minute idle check
 restarts the service once the agent has been quiet for 10 minutes. `make deploy NOW=1` restarts immediately.
+
+Every host update ends with a health check (both services up and staying up). If it fails, the host puts the
+previous `host/` bundle back and reinstalls it, so a broken change can't take the agent offline. Terraform changes
+(including the config in SSM) are not rolled back. The failed bundle stays in `/opt/remote-agent.bad`.
+
+## Deploying from Telegram
+
+`/deploy <commit>` ships a commit from your phone. It does what `make deploy` does: plan, apply, then update the host
+(waking it if it's stopped), and replies with the result. `/deploy <commit> now` restarts the agent right away if the
+change needs a restart; without `now`, the restart waits until the agent is idle, as above. `/deploy` alone shows the
+last Telegram-deployed commit and a GitHub link to review what's new on `main`.
+
+How it stays safe when the agent writes the code:
+- **You pick the commit.** Only your allowlisted Telegram account can trigger a deploy, for an exact commit on `main`
+  you reviewed. The agent can push code but can't deploy it. GitHub Actions never gets AWS credentials.
+- **The deploy steps aren't in the repo.** A CodeBuild project in a separate stack (`envs/deployer`, applied from
+  the laptop only) runs them, so a commit can't change how it's deployed.
+- **Limited permissions.** The deploy role can only change this project's resources. A permissions boundary caps
+  every prod IAM role, so a commit can't give the host or the bot more access. Laptop-only: new IAM roles or trust
+  policies, the boundary, the deployer itself, new or terminated instances, deleted volumes, inbound ports.
+- **No destroys.** If the plan would destroy or replace anything, the deploy stops and tells you to use the laptop.
+
+One-time setup (laptop):
+1. `cp terraform/envs/deployer/backend.hcl.example terraform/envs/deployer/backend.hcl` and the same for
+   `terraform.tfvars.example`. Fill in the state bucket and `github_repo`.
+2. `make init ENV=deployer && make apply ENV=deployer`. This creates the CodeBuild project and the boundary.
+3. `make deploy-key`. This creates a **read-only** GitHub deploy key for CodeBuild (with your `gh`) and keeps the
+   private half only in SSM.
+4. In `terraform/envs/prod/terraform.tfvars`, set `telegram_deploy = true` and `github_repo = "owner/repo"`.
+   Then run `make deploy`. This adds the boundary to the prod roles and turns on `/deploy`. From then on, every
+   `make apply` also copies your prod `terraform.tfvars` to SSM, so Telegram deploys use the same settings.
+5. Run `make telegram-setup` again to add `/deploy` to the bot's menu.
+
+If a Telegram deploy fails with AccessDenied, the change needs a permission the deployer doesn't have. Deploy it from
+the laptop, or add the permission in `terraform/modules/deployer/` (`iam.tf` for the deployer,
+`boundary.tf` for the prod roles) and apply `envs/deployer`.
 
 ## Waking from your phone
 
@@ -328,6 +367,8 @@ on the host are authored as `remote-agent`.
   encrypted volume. Anyone with SSM access to the account can reach it, so protect your AWS
   account with MFA.
 - The agent reads untrusted web content. Give it only the repo keys it needs.
+- Telegram `/deploy` only runs commits you pick, with steps and permissions the repo can't change
+  (see "Deploying from Telegram").
 - The host can read the Telegram bot token (the chat bridge needs it to reply), so a compromised agent could too.
   It can't read the webhook or Shortcut secrets. If you suspect a leak: BotFather `/revoke`, then
   `make telegram-setup FLAGS=--new-token`.

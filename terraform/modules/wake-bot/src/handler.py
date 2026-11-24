@@ -22,6 +22,7 @@ Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 import hmac
 import json
 import os
+import re
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -104,6 +105,60 @@ def do_sleep():
     return f"Stopping {HOST_LABEL}. Open sessions end; your login and workspaces are kept."
 
 
+# --- Deploy ----------------------------------------------------------------
+# /deploy <commit> [now] starts the deployer's CodeBuild project
+# (terraform/modules/deployer), which reports the result in this chat.
+# Only reachable from an allowlisted Telegram user: the host can invoke this
+# Lambda, but not with the webhook secret.
+
+DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
+DEPLOY_PARAMETERS = os.environ.get("DEPLOY_PARAMETERS", "")
+DEPLOY_REPO = os.environ.get("DEPLOY_REPO", "")
+
+DEPLOY_USAGE = (
+    "/deploy <commit>  apply it; if the agent must restart, that waits until it's idle\n"
+    "/deploy <commit> now  restart right away if the change needs it"
+)
+
+
+def last_deployed():
+    try:
+        return ssm.get_parameter(Name=f"{DEPLOY_PARAMETERS}/last-sha")["Parameter"]["Value"]
+    except ssm.exceptions.ParameterNotFound:
+        return None
+
+
+def do_deploy(text, chat_id):
+    if not DEPLOY_PROJECT:
+        return "Telegram deploys are off (telegram_deploy in terraform.tfvars)."
+    args = text.split()[1:]
+    if not args:
+        last = last_deployed()
+        lines = [f"Last Telegram deploy: {last[:7] if last else 'none yet'}"]
+        if DEPLOY_REPO:
+            base = f"https://github.com/{DEPLOY_REPO}"
+            lines.append(f"Review: {base}/compare/{last}...main" if last else f"Review: {base}/commits/main")
+        lines.append(DEPLOY_USAGE)
+        return "\n".join(lines)
+    sha = args[0].lower()
+    now = args[1:] == ["now"]
+    if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
+        return DEPLOY_USAGE
+    import botocore.exceptions
+    try:
+        boto3.client("codebuild").start_build(projectName=DEPLOY_PROJECT, environmentVariablesOverride=[
+            {"name": "SHA", "value": sha, "type": "PLAINTEXT"},
+            {"name": "NOW", "value": "1" if now else "0", "type": "PLAINTEXT"},
+            {"name": "CHAT_ID", "value": str(chat_id), "type": "PLAINTEXT"},
+        ])
+    except botocore.exceptions.ClientError as e:
+        if e.response["Error"]["Code"] == "AccountLimitExceededException":
+            return "A deploy is already running. Wait for its result."
+        raise
+    when = "Restarts right away if needed." if now else "If the agent must restart, that waits until it's idle."
+    return f"Deploying {sha[:7]}: plan, apply, update the host. {when} Result here in ~3-5 min."
+
+
 # --- Telegram --------------------------------------------------------------
 
 HELP = (
@@ -118,10 +173,11 @@ HELP = (
     "/every weekday 09:00 until 2026-12-31: <prompt>  recurring task\n"
     "/wake  start the host\n"
     "/status  is it running?\n"
-    "/sleep  stop the host"
+    "/sleep  stop the host\n"
+    "/deploy  ship a reviewed commit (if enabled)"
 )
 
-HOST_COMMANDS = {"wake", "up", "on", "status", "state", "sleep", "stop", "off", "start", "help"}
+HOST_COMMANDS = {"wake", "up", "on", "status", "state", "sleep", "stop", "off", "start", "help", "deploy"}
 
 
 def telegram_api(method, **params):
@@ -177,6 +233,8 @@ def handle_telegram(event, headers):
         reply = do_status()
     elif cmd in ("sleep", "stop", "off"):
         reply = do_sleep()
+    elif cmd == "deploy":
+        reply = do_deploy(text, chat_id)
     else:
         reply = HELP
     return telegram_reply(chat_id, reply)

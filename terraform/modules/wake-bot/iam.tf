@@ -19,8 +19,9 @@ data "aws_iam_policy_document" "assume_lambda" {
 }
 
 resource "aws_iam_role" "bot" {
-  name               = var.name
-  assume_role_policy = data.aws_iam_policy_document.assume_lambda.json
+  name                 = var.name
+  assume_role_policy   = data.aws_iam_policy_document.assume_lambda.json
+  permissions_boundary = var.permissions_boundary
 }
 
 data "aws_iam_policy_document" "bot" {
@@ -107,6 +108,25 @@ data "aws_iam_policy_document" "bot" {
     sid       = "InvokeSelf"
     actions   = ["lambda:InvokeFunction"]
     resources = [local.function_arn]
+  }
+
+  # Telegram /deploy: start the deployer's build and show the last deployed commit.
+  dynamic "statement" {
+    for_each = var.deploy == null ? [] : [var.deploy]
+    content {
+      sid       = "StartDeploys"
+      actions   = ["codebuild:StartBuild"]
+      resources = ["arn:aws:codebuild:${local.region}:${local.account}:project/${statement.value.project}"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = var.deploy == null ? [] : [var.deploy]
+    content {
+      sid       = "ReadLastDeploy"
+      actions   = ["ssm:GetParameter"]
+      resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${statement.value.parameter_prefix}/last-sha"]
+    }
   }
 
   statement {

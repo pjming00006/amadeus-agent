@@ -1,0 +1,10 @@
+version: 0.2
+
+phases:
+  build:
+    commands:
+      - |
+        cat >/tmp/deploy.sh <<'DEPLOY_SH_EOF'
+        ${indent(8, script)}
+        DEPLOY_SH_EOF
+        bash /tmp/deploy.sh

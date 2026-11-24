@@ -60,3 +60,9 @@ variable "idle_stop_minutes" {
     error_message = "Use 0 (off) or at least 15 minutes."
   }
 }
+
+variable "permissions_boundary" {
+  description = "ARN of the IAM permissions boundary for the host role (set when Telegram deploys are on). null = none."
+  type        = string
+  default     = null
+}

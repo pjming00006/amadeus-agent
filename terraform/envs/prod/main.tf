@@ -1,3 +1,10 @@
+data "aws_caller_identity" "current" {}
+
+locals {
+  # Names created by envs/deployer (modules/deployer).
+  permissions_boundary = var.telegram_deploy ? "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/${var.name}-boundary" : null
+}
+
 module "agent_host" {
   source = "../../modules/agent-host"
 
@@ -9,7 +16,8 @@ module "agent_host" {
   agent_settings = var.agent_settings
   instance_type  = var.instance_type
 
-  idle_stop_minutes = var.idle_stop_minutes
+  idle_stop_minutes    = var.idle_stop_minutes
+  permissions_boundary = local.permissions_boundary
 }
 
 module "wake_bot" {
@@ -26,4 +34,11 @@ module "wake_bot" {
   host_role_name        = module.agent_host.role_name
   host_parameter_prefix = "/${var.name}"
   idle_stop_minutes     = var.idle_stop_minutes
+
+  permissions_boundary = local.permissions_boundary
+  deploy = var.telegram_deploy ? {
+    project          = "${var.name}-deploy"
+    parameter_prefix = "/${var.name}-deploy"
+    github_repo      = var.github_repo
+  } : null
 }

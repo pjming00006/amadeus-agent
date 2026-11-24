@@ -10,8 +10,9 @@ data "aws_iam_policy_document" "assume_ec2" {
 }
 
 resource "aws_iam_role" "host" {
-  name               = "${var.name}-host"
-  assume_role_policy = data.aws_iam_policy_document.assume_ec2.json
+  name                 = "${var.name}-host"
+  assume_role_policy   = data.aws_iam_policy_document.assume_ec2.json
+  permissions_boundary = var.permissions_boundary
 }
 
 # Session Manager shell access + SSM Run Command (used by `make deploy`).

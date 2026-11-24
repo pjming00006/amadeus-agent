@@ -70,3 +70,19 @@ variable "max_tasks" {
   type        = number
   default     = 20
 }
+
+variable "permissions_boundary" {
+  description = "ARN of the IAM permissions boundary for the bot and scheduler roles. null = none."
+  type        = string
+  default     = null
+}
+
+variable "deploy" {
+  description = "Telegram /deploy: the deployer's CodeBuild project and SSM path (envs/deployer), and owner/repo for review links. null = off."
+  type = object({
+    project          = string
+    parameter_prefix = string
+    github_repo      = string
+  })
+  default = null
+}

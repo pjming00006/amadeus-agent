@@ -1,0 +1,3 @@
+# Copy to terraform.tfvars (gitignored).
+github_repo  = "owner/remote-agent"
+state_bucket = "remote-agent-tfstate-<ACCOUNT_ID>"

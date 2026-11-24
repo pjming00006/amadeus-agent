@@ -31,3 +31,7 @@ wake_open_url = "https://claude.ai/code"
 
 # Time zone for scheduled tasks.
 timezone = "America/Los_Angeles"
+
+# Telegram /deploy <commit>. First apply envs/deployer (README: "Deploying from Telegram").
+telegram_deploy = false
+github_repo     = "owner/remote-agent"

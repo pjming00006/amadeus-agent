@@ -202,10 +202,49 @@ cmd_install() {
   fi
 }
 
+# After an install, both services must be up and stay up for a few seconds
+# (a broken agentctl or bridge makes them exit or crash-loop).
+health_check() {
+  local _
+  for _ in $(seq 1 12); do
+    if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT"; then
+      sleep 10
+      if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT"; then
+        log "health check: services active"
+        return 0
+      fi
+    fi
+    sleep 5
+  done
+  log "health check failed: $UNIT $(systemctl is-active "$UNIT"), $CHAT_UNIT $(systemctl is-active "$CHAT_UNIT")"
+  return 1
+}
+
+# Puts back the bundle remote-agent-fetch kept in /opt/remote-agent.old and
+# reinstalls it. Only host/ code is rolled back: Terraform changes (including
+# the config in SSM) stay applied.
+rollback() {
+  [ -d /opt/remote-agent.old ] || { log "rollback impossible: no previous bundle"; return 1; }
+  log "rolling back to the previous host bundle"
+  rm -rf /opt/remote-agent.bad
+  mv /opt/remote-agent /opt/remote-agent.bad
+  mv /opt/remote-agent.old /opt/remote-agent
+  ln -sf /opt/remote-agent/bin/agentctl /usr/local/bin/agentctl
+  /opt/remote-agent/bin/agentctl install --now || { log "rollback install failed"; return 1; }
+  log "rolled back; the failed bundle is in /opt/remote-agent.bad"
+}
+
+# This process is the *previous* agentctl (bash has already read it), so the
+# rollback below still works when the new bundle is broken.
 cmd_update() {
   need_root update
   /usr/local/sbin/remote-agent-fetch
-  exec /opt/remote-agent/bin/agentctl install "$@"
+  if /opt/remote-agent/bin/agentctl install "$@" && health_check; then
+    return 0
+  fi
+  log "deploy failed on the host"
+  rollback || true
+  exit 1
 }
 
 cmd_login() {

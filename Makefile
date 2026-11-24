@@ -61,6 +61,7 @@ plan: ## terraform plan
 
 apply: ## terraform apply (infra + upload host/ bundle + config)
 	$(TF) apply
+	@if [ "$(ENV)" = prod ]; then $(DEPLOY_SETUP) sync --if-enabled; fi
 
 deploy: apply host-ids ## Apply, then make the running host pull the new bundle/config (NOW=1: restart even mid-session)
 	$(EXEC) agentctl update $(if $(NOW),--now)
@@ -109,6 +110,15 @@ wake-logs: host-ids ## Recent wake bot logs
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
 	  | tr '\t' '\n' | grep -vE '^(START|END|REPORT|Duration|Billed|Memory|Max Memory|Init Duration|$$)'
 
+##@ Telegram /deploy (one-time; README: "Deploying from Telegram")
+DEPLOY_SETUP = ./scripts/deploy-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,deploy_parameter_prefix)"
+
+deploy-key: host-ids ## Read-only GitHub deploy key for CodeBuild, stored in SSM (FLAGS=--rotate)
+	$(DEPLOY_SETUP) key $(FLAGS)
+
+deploy-sync: host-ids ## Copy prod terraform.tfvars to SSM for Telegram deploys (make apply does this too)
+	$(DEPLOY_SETUP) sync
+
 ##@ Quality
 fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
@@ -117,10 +127,10 @@ validate: ## fmt check + validate every root module (no backend needed)
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
-	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh scripts/*.sh
+	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh scripts/*.sh terraform/modules/deployer/deploy.sh
 	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/bin/agent-tasks
 
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs fmt validate help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs deploy-key deploy-sync fmt validate help

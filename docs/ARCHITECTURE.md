@@ -278,7 +278,26 @@ flowchart LR
   pend --> idle["idle-check (every 5 min):<br/>restart once quiet 10 min"]
   idle --> rs
   inst --> chatrs["restart remote-agent-chat"]
+  inst --> health{"health check:<br/>both services up?"}
+  health -->|no| rb["roll back to /opt/remote-agent.old<br/>and reinstall it"]
 ```
+
+`make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]` runs the same steps in CodeBuild:
+
+```mermaid
+flowchart LR
+  you["you: /deploy &lt;sha&gt; [now]"] --> lam["wake-bot Lambda<br/>(allowlisted user only)"]
+  lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]
+  cb --> co["clone with read-only key,<br/>check out exact SHA on main"]
+  co --> plan["terraform plan<br/>stop if anything is destroyed"]
+  plan --> ap["terraform apply"]
+  ap --> host["start host if stopped,<br/>SSM: agentctl update [--now]"]
+  host --> tg["result to Telegram,<br/>last-sha to SSM"]
+```
+
+The build steps live in `terraform/modules/deployer/deploy.sh`, embedded in the CodeBuild project, not in the
+commit being deployed. The deploy role can only touch this project's resources. Every prod IAM role carries the
+`remote-agent-boundary` permissions boundary, which the deployer can't change.
 
 cloud-init only runs on an instance's first boot (packages, mount the data volume, fetch the bundle).
 Everything after that goes through `make deploy`.
@@ -293,7 +312,8 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue | touch other instances or other parameters |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks | read the webhook or Shortcut secrets, enable a task, start/stop instances |
-| Agent on the host | push to repos that have a deploy key | reach your whole GitHub account |
+| Agent on the host | push to repos that have a deploy key | reach your whole GitHub account, or deploy anything |
+| Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
 need your Confirm tap. The worst it can do with the bot token is send you messages or break the webhook;
@@ -312,6 +332,7 @@ us-west-2, on-demand prices, November 2026.
 | SQS | free tier: 1M requests/month | — (bridge long-polls ~130k/month if always on) |
 | EventBridge Scheduler | free tier: 14M invocations/month | — |
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
+| CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | Telegram bot, GitHub private repo | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 

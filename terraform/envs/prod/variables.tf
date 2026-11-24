@@ -48,3 +48,15 @@ variable "timezone" {
   type        = string
   default     = "America/Los_Angeles"
 }
+
+variable "telegram_deploy" {
+  description = "Enable Telegram /deploy. Apply envs/deployer first: it creates the CodeBuild project and the permissions boundary that every prod role then carries."
+  type        = bool
+  default     = false
+}
+
+variable "github_repo" {
+  description = "owner/repo of this repository, for the review links /deploy sends."
+  type        = string
+  default     = ""
+}

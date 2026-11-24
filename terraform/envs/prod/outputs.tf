@@ -22,3 +22,8 @@ output "wake_secrets_prefix" {
 output "wake_function_name" {
   value = module.wake_bot.function_name
 }
+
+output "deploy_parameter_prefix" {
+  description = "SSM path of the Telegram deployer (envs/deployer): GitHub key, tfvars copy, last deployed commit."
+  value       = "/${var.name}-deploy"
+}

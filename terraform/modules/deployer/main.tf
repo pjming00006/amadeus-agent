@@ -1,0 +1,83 @@
+# Telegram /deploy: the wake bot starts this CodeBuild project with a commit SHA.
+# The build checks out exactly that commit of the prod stack, plans, refuses
+# anything that destroys or replaces resources, applies, updates the host and
+# reports back in Telegram.
+#
+# This module is applied from the laptop only (envs/deployer). The build steps
+# (deploy.sh) are embedded here, not read from the commit being deployed, so a
+# commit can't change how it is deployed or what the deployer may do.
+
+data "aws_region" "current" {}
+data "aws_caller_identity" "current" {}
+
+locals {
+  region  = data.aws_region.current.region
+  account = data.aws_caller_identity.current.account_id
+}
+
+resource "aws_cloudwatch_log_group" "deploy" {
+  name              = "/aws/codebuild/${var.name}"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_codebuild_project" "deploy" {
+  name                   = var.name
+  description            = "Deploys one reviewed commit of the prod stack (Telegram /deploy)"
+  service_role           = aws_iam_role.deploy.arn
+  build_timeout          = 30
+  queued_timeout         = 5
+  concurrent_build_limit = 1
+
+  artifacts {
+    type = "NO_ARTIFACTS"
+  }
+
+  environment {
+    type         = "ARM_CONTAINER"
+    compute_type = "BUILD_GENERAL1_SMALL"
+    image        = "aws/codebuild/amazonlinux-aarch64-standard:3.0"
+
+    environment_variable {
+      name  = "REPO"
+      value = var.github_repo
+    }
+    environment_variable {
+      name  = "STATE_BUCKET"
+      value = var.state_bucket
+    }
+    environment_variable {
+      name  = "PARAM_PREFIX"
+      value = "/${var.name}"
+    }
+    environment_variable {
+      name  = "BOT_TOKEN_PARAM"
+      value = var.bot_token_parameter
+    }
+    # Set per build by the wake bot.
+    environment_variable {
+      name  = "SHA"
+      value = ""
+    }
+    environment_variable {
+      name  = "NOW"
+      value = "0"
+    }
+    environment_variable {
+      name  = "CHAT_ID"
+      value = ""
+    }
+  }
+
+  source {
+    type = "NO_SOURCE"
+    buildspec = templatefile("${path.module}/buildspec.yml.tftpl", {
+      script = file("${path.module}/deploy.sh")
+    })
+  }
+
+  logs_config {
+    cloudwatch_logs {
+      group_name = aws_cloudwatch_log_group.deploy.name
+    }
+  }
+}
