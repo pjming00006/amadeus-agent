@@ -1,10 +1,19 @@
-"""Wake bot: start/stop/inspect the agent host from a phone.
+"""Wake bot: start/stop/inspect the agent host from a phone, and chat with it.
 
 Two entry points on one Lambda Function URL:
   POST /telegram   Telegram webhook. Checked with the webhook secret header and an
-                   allowlist of Telegram user IDs. Replies in the webhook response.
+                   allowlist of Telegram user IDs. /wake /status /sleep are handled
+                   here; every other message is queued in SQS for the chat bridge
+                   on the host (host/lib/telegram_bridge.py), waking the host if
+                   it's stopped.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
+
+Direct invocations (no URL):
+  {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
+  {"task_request": ...}     the host's agent-tasks tool (create/list/cancel)
+  {"follow_up_chat_id": n}  async: report when the host is up
+  {"ensure_running": true}  async: start the host once it has finished stopping
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 `make telegram-setup` / `make wake-shortcut`, never by Terraform.
@@ -25,12 +34,15 @@ ALLOWED_USER_IDS = {s.strip() for s in os.environ.get("ALLOWED_USER_IDS", "").sp
 OPEN_URL = os.environ.get("OPEN_URL", "https://claude.ai/code")
 HOST_LABEL = os.environ.get("HOST_LABEL", "agent host")
 IDLE_STOP_MINUTES = int(os.environ.get("IDLE_STOP_MINUTES", "0") or 0)
+CHAT_QUEUE_URL = os.environ.get("CHAT_QUEUE_URL", "")
 
 ec2 = boto3.client("ec2")
 ssm = boto3.client("ssm")
 lam = boto3.client("lambda")
+sqs = boto3.client("sqs")
 
 _secrets = {}
+FUNCTION_ARN = ""  # set per invocation; scheduled tasks target this function
 
 
 def secret(name):
@@ -95,22 +107,35 @@ def do_sleep():
 # --- Telegram --------------------------------------------------------------
 
 HELP = (
-    "Commands:\n"
+    "Just type to chat with the agent (it wakes the host if needed). "
+    "To schedule something, just ask, e.g. \"every weekday at 9 summarize new commits\"; "
+    "you'll get a Confirm button.\n\n"
+    "/new [agent] [message]  start a fresh conversation\n"
+    "/agent  current agent and conversation\n"
+    "/tasks  scheduled tasks\n"
+    "/cancel <id>  delete a task\n"
+    "/at in 2h: <prompt>  one-time task (also: tomorrow 18:00, 2026-12-01 09:00)\n"
+    "/every weekday 09:00 until 2026-12-31: <prompt>  recurring task\n"
     "/wake  start the host\n"
     "/status  is it running?\n"
     "/sleep  stop the host"
 )
 
+HOST_COMMANDS = {"wake", "up", "on", "status", "state", "sleep", "stop", "off", "start", "help"}
 
-def telegram_send(chat_id, text):
+
+def telegram_api(method, **params):
     token = secret("telegram-bot-token")
-    body = json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).encode()
     req = urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data=body,
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=json.dumps(params).encode(),
         headers={"Content-Type": "application/json"},
     )
-    urllib.request.urlopen(req, timeout=10).read()
+    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+
+def telegram_send(chat_id, text):
+    telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
 
 
 def telegram_reply(chat_id, text):
@@ -124,6 +149,9 @@ def handle_telegram(event, headers):
     if not same(headers.get("x-telegram-bot-api-secret-token"), secret("telegram-webhook-secret")):
         return http(401, "unauthorized")
     update = json.loads(body_of(event) or "{}")
+    if update.get("callback_query"):
+        import tasks
+        return tasks.handle_callback(update["callback_query"])
     msg = update.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = str((msg.get("from") or {}).get("id", ""))
@@ -135,12 +163,16 @@ def handle_telegram(event, headers):
         print(f"rejected telegram user {user_id}")
         return telegram_reply(chat_id, f"Not authorized. Your Telegram user ID is {user_id}.")
 
-    cmd = text.split()[0].split("@")[0].lstrip("/").lower()
+    cmd = text.split()[0].split("@")[0].lstrip("/").lower() if text.startswith("/") else ""
+    import tasks
+    if cmd in tasks.TASK_COMMANDS:
+        return telegram_reply(chat_id, tasks.handle_command(cmd, text, chat_id, user_id))
+    if cmd not in HOST_COMMANDS:
+        return forward_to_chat(chat_id, user_id, msg, text)
     if cmd in ("wake", "up", "on"):
         reply, started = do_wake()
         if started:
-            lam.invoke(FunctionName=os.environ["AWS_LAMBDA_FUNCTION_NAME"], InvocationType="Event",
-                       Payload=json.dumps({"follow_up_chat_id": chat_id}).encode())
+            invoke_self({"follow_up_chat_id": chat_id})
     elif cmd in ("status", "state"):
         reply = do_status()
     elif cmd in ("sleep", "stop", "off"):
@@ -148,6 +180,56 @@ def handle_telegram(event, headers):
     else:
         reply = HELP
     return telegram_reply(chat_id, reply)
+
+
+def forward_to_chat(chat_id, user_id, msg, text):
+    """Queue a chat message for the host's bridge; wake the host if it's down."""
+    if not CHAT_QUEUE_URL:
+        return telegram_reply(chat_id, HELP)
+    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
+        "chat_id": chat_id, "user_id": user_id, "text": text,
+        "message_id": msg.get("message_id"), "date": msg.get("date"),
+    }))
+    state = instance()["State"]["Name"]
+    if state == "running":
+        return http(200, "ok")  # the bridge replies
+    if state == "stopped":
+        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+        return telegram_reply(chat_id, f"{HOST_LABEL} was asleep; waking it. I'll answer in a minute or two.")
+    if state == "pending":
+        return telegram_reply(chat_id, f"{HOST_LABEL} is starting; I'll answer shortly.")
+    if state == "stopping":
+        invoke_self({"ensure_running": True})
+        return telegram_reply(chat_id, f"{HOST_LABEL} is shutting down; I'll start it again right after "
+                                       "and answer in a few minutes.")
+    return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; your message is queued.")
+
+
+def invoke_self(payload):
+    lam.invoke(FunctionName=os.environ["AWS_LAMBDA_FUNCTION_NAME"], InvocationType="Event",
+               Payload=json.dumps(payload).encode())
+
+
+def ensure_running():
+    """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min)."""
+    state = instance()["State"]["Name"]
+    if state == "stopping":
+        ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
+                                                WaiterConfig={"Delay": 5, "MaxAttempts": 48})
+        state = "stopped"
+    if state == "stopped":
+        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+        print("started host")
+
+
+def handle_scheduled(task):
+    """EventBridge Scheduler fired a task: queue its prompt, then make sure the host runs."""
+    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
+        "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
+        "task": {"id": task["id"], "agent": task.get("agent"), "summary": task.get("summary")},
+    }))
+    print(f"queued task {task['id']}")
+    ensure_running()
 
 
 def follow_up(chat_id):
@@ -194,10 +276,22 @@ def body_of(event):
     return body
 
 
-def handler(event, _context):
+def handler(event, context):
+    global FUNCTION_ARN
+    FUNCTION_ARN = context.invoked_function_arn.split(":function:")[0] + ":function:" + \
+        context.function_name if context else FUNCTION_ARN
     if "follow_up_chat_id" in event:
         follow_up(event["follow_up_chat_id"])
         return None
+    if "ensure_running" in event:
+        ensure_running()
+        return None
+    if "scheduled_task" in event:
+        handle_scheduled(event["scheduled_task"])
+        return None
+    if "task_request" in event:
+        import tasks
+        return tasks.handle_request(event["task_request"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:

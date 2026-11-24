@@ -60,9 +60,9 @@ setup_telegram() {
   local me
   me=$(telegram_api "$token" getMe '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["username"])')
 
-  telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message"],"drop_pending_updates":true}' \
+  telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message","callback_query"],"drop_pending_updates":true}' \
     "$url" "$webhook_secret")" >/dev/null
-  telegram_api "$token" setMyCommands '{"commands":[{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"sleep","description":"Stop the host"}]}' >/dev/null
+  telegram_api "$token" setMyCommands '{"commands":[{"command":"new","description":"Fresh conversation (optionally: /new <agent>)"},{"command":"agent","description":"Current agent and conversation"},{"command":"tasks","description":"Scheduled tasks"},{"command":"cancel","description":"Delete a task: /cancel <id>"},{"command":"at","description":"One-time task: /at in 2h: <prompt>"},{"command":"every","description":"Recurring: /every weekday 09:00: <prompt>"},{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"sleep","description":"Stop the host"}]}' >/dev/null
   echo "webhook registered for @$me -> $url/telegram"
   cat <<EOF
 

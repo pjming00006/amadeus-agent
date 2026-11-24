@@ -42,3 +42,31 @@ variable "log_retention_days" {
   type        = number
   default     = 14
 }
+
+variable "host_role_name" {
+  description = "IAM role of the agent host; gets access to the chat queue and the bot token."
+  type        = string
+}
+
+variable "host_parameter_prefix" {
+  description = "The host's own SSM path (e.g. /remote-agent); the chat config is written under it."
+  type        = string
+}
+
+variable "timezone" {
+  description = "IANA time zone for scheduled tasks, e.g. America/Los_Angeles."
+  type        = string
+  default     = "UTC"
+}
+
+variable "default_agent" {
+  description = "Agent that runs tasks created with /at and /every (provider name)."
+  type        = string
+  default     = "claude"
+}
+
+variable "max_tasks" {
+  description = "Cap on scheduled tasks (pending + active), against runaway schedules."
+  type        = number
+  default     = 20
+}

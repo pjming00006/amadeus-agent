@@ -1,0 +1,17 @@
+[Unit]
+Description=Telegram chat bridge for the agent (host/lib/telegram_bridge.py)
+Wants=network-online.target
+After=network-online.target srv-agent.mount
+RequiresMountsFor=/srv/agent
+
+[Service]
+User=@AGENT_USER@
+WorkingDirectory=/srv/agent/home
+Environment=HOME=/srv/agent/home
+EnvironmentFile=/etc/remote-agent/env
+ExecStart=/usr/bin/python3 @RA_ROOT@/lib/telegram_bridge.py
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

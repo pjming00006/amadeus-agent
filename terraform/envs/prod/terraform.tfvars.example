@@ -28,3 +28,6 @@ telegram_user_ids = []
 
 # Where the bot points you once the host is up (your Remote Control environment link).
 wake_open_url = "https://claude.ai/code"
+
+# Time zone for scheduled tasks.
+timezone = "America/Los_Angeles"

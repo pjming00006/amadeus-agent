@@ -1,5 +1,6 @@
-# Phone-side wake button: a Lambda with a public Function URL that can start,
-# stop and describe one EC2 instance. Callers authenticate with secrets stored
+# Phone-side wake button and Telegram front end: a Lambda with a public Function
+# URL that can start, stop and describe one EC2 instance, and queue chat
+# messages for the host (chat.tf). Callers authenticate with secrets stored
 # in SSM (see src/handler.py), so the URL being public only exposes a 401.
 # Costs nothing while idle.
 
@@ -36,6 +37,12 @@ resource "aws_lambda_function" "bot" {
       OPEN_URL          = var.open_url
       HOST_LABEL        = var.host_label
       IDLE_STOP_MINUTES = tostring(var.idle_stop_minutes)
+      CHAT_QUEUE_URL    = aws_sqs_queue.chat.url
+      TASK_GROUP        = aws_scheduler_schedule_group.tasks.name
+      SCHEDULER_ROLE    = aws_iam_role.scheduler.arn
+      TIMEZONE          = var.timezone
+      DEFAULT_AGENT     = var.default_agent
+      MAX_TASKS         = tostring(var.max_tasks)
     }
   }
 

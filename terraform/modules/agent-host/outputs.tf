@@ -3,6 +3,11 @@ output "instance_id" {
   value       = aws_instance.host.id
 }
 
+output "role_name" {
+  description = "IAM role of the host instance."
+  value       = aws_iam_role.host.name
+}
+
 output "data_volume_id" {
   value = aws_ebs_volume.data.id
 }

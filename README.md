@@ -1,14 +1,82 @@
 # remote-agent
 
-An always-on, low-cost AWS host that runs a coding agent (Claude Code by default) on your
-**subscription**, reachable from the **Claude mobile app** via Remote Control.
-No inbound ports, no SSH keys: admin access is through AWS SSM Session Manager.
+A low-cost AWS host that runs a coding agent (Claude Code by default) on your **subscription**,
+reachable from the **Claude app** (Remote Control) and from **Telegram**. It stops itself when idle and
+wakes from your phone. No inbound ports, no SSH keys: admin access is through AWS SSM Session Manager.
 
+## Architecture
+
+Full reference with routing, scheduling, power and deploy diagrams, security boundaries and costs:
+**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
+```mermaid
+flowchart LR
+  subgraph phone["Phone"]
+    capp["Claude app<br/>claude.ai/code"]
+    tg["Telegram<br/>@your bot"]
+    siri["iOS Shortcut / Siri"]
+  end
+
+  laptop["Laptop<br/>make apply / deploy / login<br/>telegram-setup / repo-add"]
+
+  subgraph ext["External services"]
+    anth["Anthropic<br/>Remote Control relay"]
+    tgapi["Telegram Bot API"]
+    gh["GitHub"]
+  end
+
+  subgraph aws["AWS account: all Terraform, all tagged Project=remote-agent"]
+    subgraph wake["modules/wake-bot"]
+      lambda["Lambda remote-agent-wake<br/>Function URL /telegram /shortcut"]
+      sqs[("SQS<br/>remote-agent-wake-chat")]
+      sched["EventBridge Scheduler<br/>group remote-agent-wake-tasks"]
+    end
+    ssm[("SSM Parameter Store<br/>/remote-agent/config, /chat<br/>/remote-agent-wake/secrets/*")]
+    s3[("S3<br/>host/ bundle")]
+    subgraph host["modules/agent-host: EC2 t4g.small, no inbound ports"]
+      rc["remote-agent.service<br/>claude remote-control"]
+      bridge["remote-agent-chat.service<br/>telegram_bridge.py"]
+      idle["remote-agent-idle.timer"]
+      ebs[("/srv/agent EBS<br/>logins, keys, workspaces")]
+    end
+  end
+
+  capp <-->|HTTPS| anth
+  rc <-->|outbound HTTPS| anth
+
+  tg --> tgapi
+  tgapi -->|webhook + secret header| lambda
+  siri -->|X-Wake-Token| lambda
+  lambda -->|start / stop| host
+  lambda -->|chat messages, task runs| sqs
+  lambda -->|create / enable / delete| sched
+  sched -->|fires at schedule| lambda
+  sqs -->|long poll| bridge
+  bridge -->|replies| tgapi
+  bridge -->|agent-tasks requests| lambda
+
+  idle -.->|idle N min: power off| host
+  rc --- ebs
+  bridge --- ebs
+  host -->|deploy keys| gh
+
+  laptop -->|Terraform| aws
+  laptop -->|SSM Run Command / sessions| host
+  laptop -->|gh: register deploy keys| gh
+  host -->|boot / agentctl update| s3
+  host -->|config| ssm
+  lambda -->|secrets| ssm
 ```
- Phone (Claude app) ──HTTPS──▶ Anthropic ◀──outbound HTTPS── EC2 t4g.small
- Laptop (make ...)  ──AWS SSM──────────────────────────────▶   └─ tmux ─ agentctl serve ─ claude remote-control
-                                                               /srv/agent (persistent EBS: logins, workspaces)
-```
+
+| Path | Flow |
+|---|---|
+| **Work from the Claude app** | App ↔ Anthropic relay ↔ `claude remote-control` on the host (outbound connection only). |
+| **Chat from Telegram** | Telegram → webhook → Lambda → SQS → bridge on the host runs the agent → reply via Bot API. |
+| **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
+| **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
+| **Idle stop** | Every 5 min the host checks agent activity, SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`. |
+| **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
+| **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
 ## Layout
 
@@ -16,27 +84,33 @@ No inbound ports, no SSH keys: admin access is through AWS SSM Session Manager.
 terraform/
   bootstrap/            one-time S3 state bucket (local state)
   modules/agent-host/   VPC, SG (no ingress), IAM, EC2, persistent EBS, S3 artifacts, SSM config
-  modules/wake-bot/     Lambda + Function URL: wake/status/sleep from Telegram or an iOS Shortcut
+  modules/wake-bot/     Lambda + Function URL + SQS + Scheduler: Telegram bot (wake, chat, tasks), Shortcut
   envs/prod/            root module: backend + module call + tfvars
   envs/account/         account-wide guardrails: monthly budget emails at $25 / $50 (all spend)
+docs/ARCHITECTURE.md    diagrams, security boundaries, costs
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
+  lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   providers/<name>/     one provider.sh per agent (claude, codex)
-  systemd/              remote-agent.service (runs agentctl serve inside tmux)
+  systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -idle.timer
 ```
 
 ## Cost (us-west-2, on-demand)
 
-| State   | What bills                                   | ≈ / month |
-|---------|----------------------------------------------|-----------|
-| Running | t4g.small $12.3 + public IPv4 $3.7 + 36 GB gp3 $2.9 | **~$19** |
-| Stopped | 36 GB gp3 only                               | **~$3**   |
+Running costs $0.0218/hour (t4g.small + public IPv4); the 36 GB of EBS is $2.88/month whether on or off.
+Lambda, SQS, EventBridge Scheduler, SSM and logs stay inside the free tier.
 
-The wake bot (Lambda, Function URL, logs) is free at this volume. With `idle_stop_minutes` set, you pay
-for running hours only: a few hours a day comes to roughly $5–8/month.
+| Usage | AWS / month |
+|---|---|
+| Always on (`idle_stop_minutes = 0`) | **≈ $19** |
+| ~6 h/day of use, idle stop at 60 min | **≈ $7.50** |
+| ~2 h/day of use, idle stop at 60 min | **≈ $4.80** |
+| Stopped | **≈ $2.90** |
 
-Use `t4g.micro` (1 GiB) to save ~$6/mo if you only run one session at a time.
+Plus Claude Pro ($20/month, outside AWS). Breakdown and assumptions: [docs/ARCHITECTURE.md § Cost](docs/ARCHITECTURE.md#8-cost).
+Use `t4g.micro` (1 GiB) to save ~$6/mo when always on, if you only run one session at a time.
 
 ## Prerequisites (laptop)
 
@@ -145,6 +219,57 @@ ignores requests that don't come from Telegram.
 
 If the token leaks: BotFather → `/revoke`, then `make telegram-setup FLAGS=--new-token`.
 
+### Chatting from Telegram
+
+The same bot is also a chat window. Anything that isn't `/wake`, `/status`, `/sleep` or `/help` goes to the
+agent on the host, and the answer comes back as a reply. If the host is asleep, the message waits in a
+queue, the host wakes, and the answer arrives a minute or two later.
+
+| Send | Does |
+|---|---|
+| any text | continues the current conversation with the current agent |
+| `/new` | starts a fresh conversation (same agent) |
+| `/new <message>` | starts a fresh conversation and sends the message in one go |
+| `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
+| `/agent` | shows the current agent, conversation and which agents can chat |
+
+- Remote Control keeps working alongside; Telegram is an extra way in, not a replacement.
+- Any provider whose `provider.sh` defines `provider_chat` can chat. Right now that's `claude`, so chats use your
+  Claude subscription. To add a free or third-party agent later, give its provider a `provider_chat` and a
+  login. `agent_provider` (the Remote Control agent) doesn't need to change.
+- Nobody is there to approve tool use, so Claude chats run with `--permission-mode auto` (Claude's classifier
+  decides). Override with `chat_permission_mode` in `agent_settings` (e.g. `acceptEdits` to forbid shell
+  commands).
+- Conversations are listed in `~/.local/state/remote-agent/telegram-chats.json`; they're normal Claude
+  sessions in `~/workspace`, so you can also resume one from the box. `make logs` shows the bridge's log.
+- After deploying a new bot feature, run `make telegram-setup` once more: it refreshes the command menu and
+  which update types Telegram sends (button taps need it).
+
+### Scheduled tasks
+
+Ask the bot in plain words, e.g. *"every weekday at 9 summarize new commits in my-vault, until
+Christmas"* or *"tomorrow at 6pm check whether CI passed"*. The agent turns that into a schedule, and you get
+a message with the parsed schedule and **Confirm / Cancel** buttons. Nothing runs until you tap Confirm.
+You can also ask *"what's scheduled?"* or *"cancel the commit summary"*.
+
+When a task is due, EventBridge Scheduler wakes the host if needed, the task's agent runs the prompt in a
+fresh conversation, and the result arrives as **⏰ ID · summary**.
+
+| Command | Does |
+|---|---|
+| `/tasks` | lists tasks (active or pending confirmation) |
+| `/cancel ID` | deletes a task |
+| `/at in 2h: PROMPT` | one-time task; also `/at tomorrow 18:00: …`, `/at 2026-12-01 09:00: …` |
+| `/every weekday 09:00 until 2026-12-31: PROMPT` | recurring; also `day`, `weekend`, `mon,thu`, `hourly`, `6h` |
+
+`/at` and `/every` are handled by the Lambda alone (no agent, active right away), so they work even when
+the host is broken. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
+runs. Each wake keeps the host on for `idle_stop_minutes` afterwards, so a daily task costs about
+$0.75/month.
+
+Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
+them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
+
 ### iOS Shortcut / Siri (optional)
 
 1. `make wake-shortcut`: creates a token in SSM, copies it to your clipboard, and prints the URL.
@@ -197,3 +322,6 @@ on the host are authored as `remote-agent`.
   encrypted volume. Anyone with SSM access to the account can reach it, so protect your AWS
   account with MFA.
 - The agent reads untrusted web content. Give it only the repo keys it needs.
+- The host can read the Telegram bot token (the chat bridge needs it to reply), so a compromised agent could too.
+  It can't read the webhook or Shortcut secrets. If you suspect a leak: BotFather `/revoke`, then
+  `make telegram-setup FLAGS=--new-token`.

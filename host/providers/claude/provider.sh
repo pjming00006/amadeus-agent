@@ -7,6 +7,8 @@
 #   capacity         max concurrent sessions          (default 4)
 #   name             name shown in the Claude app     (default remote-agent)
 #   permission_mode  passed to --permission-mode      (default: Claude's own default)
+#   chat_permission_mode  permission mode for Telegram chats (default auto: nobody
+#                         is there to approve tool use, so Claude's classifier decides)
 #
 # Docs: https://code.claude.com/docs/en/remote-control
 
@@ -55,4 +57,16 @@ provider_serve() {
 # Newest write to any session transcript, i.e. the last time a session did anything.
 provider_last_activity() {
   find "$HOME/.claude/projects" -name '*.jsonl' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+}
+
+# One Telegram chat turn (host/lib/telegram_bridge.py): message on stdin,
+# optional conversation ID to continue; prints {"session_id","text","error"}.
+provider_chat() {
+  cd "$(workdir)" || return
+  local msg; msg=$(cat)
+  local args=(-p "$msg" --output-format json --permission-mode "$(setting chat_permission_mode auto)")
+  [ -n "${1:-}" ] && args+=(--resume "$1")
+  [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+  claude "${args[@]}" | jq -c '{session_id, text: .result, error: (if .is_error then (.result // .subtype) else null end)}'
 }

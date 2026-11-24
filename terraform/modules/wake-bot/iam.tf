@@ -74,6 +74,34 @@ data "aws_iam_policy_document" "bot" {
     }
   }
 
+  statement {
+    sid       = "QueueChatMessages"
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.chat.arn]
+  }
+
+  statement {
+    sid = "ManageTaskSchedules"
+    actions = [
+      "scheduler:CreateSchedule", "scheduler:GetSchedule", "scheduler:UpdateSchedule",
+      "scheduler:DeleteSchedule",
+    ]
+    resources = ["arn:aws:scheduler:${local.region}:${local.account}:schedule/${var.name}-tasks/*"]
+  }
+
+  # ListSchedules has no resource-level permissions; the code filters by group.
+  statement {
+    sid       = "ListTaskSchedules"
+    actions   = ["scheduler:ListSchedules"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "PassSchedulerRole"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.scheduler.arn]
+  }
+
   # Async self-invoke that reports back once the host is up.
   statement {
     sid       = "InvokeSelf"

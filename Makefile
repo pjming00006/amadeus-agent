@@ -118,7 +118,7 @@ validate: ## fmt check + validate every root module (no backend needed)
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
 	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh scripts/*.sh
-	$(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/handler.py
+	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/bin/agent-tasks
 
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

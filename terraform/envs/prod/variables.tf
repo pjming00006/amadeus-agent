@@ -42,3 +42,9 @@ variable "wake_open_url" {
   type        = string
   default     = "https://claude.ai/code"
 }
+
+variable "timezone" {
+  description = "IANA time zone for scheduled tasks (Telegram /at, /every and plain-language requests)."
+  type        = string
+  default     = "America/Los_Angeles"
+}

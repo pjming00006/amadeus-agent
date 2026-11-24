@@ -19,6 +19,10 @@ terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags),
                             prod = agent host + wake bot; account = account-wide guardrails (budget alerts)
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
+                            (optional: provider_last_activity for idle stop, provider_chat for Telegram)
+host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
+host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
+docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh)
 ```
 
