@@ -377,9 +377,10 @@ reviews: the bot opened the PR, and GitHub doesn't let a PR's author approve it.
 
 **Fallback: PR token.** Without the App secrets (or if the App isn't installed on a job's repo), jobs use
 a fine-grained token: run `make github-pr-token` and paste a token limited to the agent's repos with only
-*Pull requests: Read and write*. It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
+*Pull requests: Read and write* and *Contents: Read-only* (GitHub refuses to open a PR without it:
+`422 not all refs are readable`). It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
 posts show **you** as the author, and a hijacked agent could comment on, edit or close PRs in your name
-(but not push or merge with this permission alone). Scope it to the agent's repos and keep the expiry
+(but not push or merge with these permissions alone). Scope it to the agent's repos and keep the expiry
 short. With neither the App nor the token, jobs still run and send a compare link instead of a PR.
 
 Job worktrees share the clone's `.venv`, so run `make dev` once in each `~/workspace` clone that has it;

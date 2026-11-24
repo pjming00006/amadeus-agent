@@ -110,7 +110,8 @@ EOF
 setup_github_pr_token() {
   echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
   echo "  Repository access: only the repos the agent works on (e.g. remote-agent)"
-  echo "  Permissions: Pull requests = Read and write (Metadata = Read-only is added). Nothing else."
+  echo "  Permissions: Pull requests = Read and write, Contents = Read-only (opening a PR needs it;"
+  echo "  Metadata = Read-only is added). Nothing else."
   echo "  Expiration: keep it short (e.g. 30-90 days); re-run this target with a new token when it expires."
   echo "Note: every agent on the host can read this token, and PRs and reviews it posts show you as the"
   echo "author. With only this permission it can't push code or merge PRs."
