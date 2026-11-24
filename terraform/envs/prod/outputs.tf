@@ -27,3 +27,8 @@ output "deploy_parameter_prefix" {
   description = "SSM path of the Telegram deployer (envs/deployer): GitHub key, tfvars copy, last deployed commit."
   value       = "/${var.name}-deploy"
 }
+
+output "host_secrets_prefix" {
+  description = "SSM path for secrets the host reads itself (e.g. the dev jobs' GitHub PR token)."
+  value       = "/${var.name}/secrets"
+}

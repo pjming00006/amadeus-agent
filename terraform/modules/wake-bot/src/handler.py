@@ -167,6 +167,7 @@ HELP = (
     "you'll get a Confirm button.\n\n"
     "/new [agent] [message]  start a fresh conversation\n"
     "/agent  current agent and conversation\n"
+    "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/tasks  scheduled tasks\n"
     "/cancel <id>  delete a task\n"
     "/at in 2h: <prompt>  one-time task (also: tomorrow 18:00, 2026-12-01 09:00)\n"

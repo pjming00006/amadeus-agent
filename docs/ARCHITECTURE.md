@@ -91,6 +91,7 @@ flowchart TB
   subgraph systemd["systemd units (installed by agentctl install)"]
     svc["remote-agent.service<br/>tmux → agentctl serve"]
     chat["remote-agent-chat.service<br/>python3 lib/telegram_bridge.py"]
+    jobs["remote-agent-jobs.service<br/>python3 lib/dev_jobs.py"]
     timer["remote-agent-idle.timer (5 min)<br/>agentctl idle-check"]
   end
 
@@ -115,6 +116,8 @@ flowchart TB
   chat -.-> future
   timer --> idlechk
   claude -->|agent runs it from chat| tasks
+  claude -->|"agent-dev start (from chat)"| jobs
+  jobs -->|"provider_chat: dev, then reviewer (RA_READONLY)"| claude
 ```
 
 **Adapter contract.** Everything agent-specific is in one `provider.sh`; agentctl, systemd, the bridge
@@ -129,8 +132,42 @@ and Terraform never mention a specific agent.
 | `provider_last_activity` | idle stop (optional) | newest transcript write in `~/.claude/projects` |
 | `provider_chat` | Telegram chat and scheduled tasks (optional) | `claude -p --output-format json [--resume ID] --permission-mode auto --append-system-prompt "$RA_INSTRUCTIONS"` |
 
+Dev jobs reuse `provider_chat` with two extra variables: `RA_WORKDIR` (the job's git worktree) and
+`RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`).
+
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
 agent that has `provider_chat` (`/new AGENT`), independently of `agent_provider`.
+
+### Background dev jobs
+
+```mermaid
+sequenceDiagram
+  participant You as You (Telegram)
+  participant Chat as chat agent
+  participant W as remote-agent-jobs.service
+  participant Dev as dev agent (worktree)
+  participant Rev as reviewer agent (read-only)
+  participant GH as GitHub
+  You->>Chat: "have a dev agent do X"
+  Chat->>W: agent-dev start (job file in ~/.local/state/remote-agent/jobs)
+  Chat-->>You: queued (chat stays free)
+  W->>Dev: task
+  Dev-->>W: commits on agent/<topic>-<id>
+  W->>GH: push (deploy key), open PR (PR token)
+  loop up to 3 rounds
+    W->>Rev: review git diff base...HEAD
+    Rev-->>W: JSON verdict + findings
+    W->>GH: comment review on the PR
+    W->>Dev: findings (same conversation) if "changes"
+    Dev-->>W: fix commits, pushed
+  end
+  W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
+  You->>GH: merge, then /deploy
+```
+
+One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
+swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and stops `agentctl
+install` from restarting the worker mid-job; the worker restarts itself after a job if its code changed.
 
 ## 3. Telegram message routing
 
@@ -247,7 +284,7 @@ characters, one-time tasks delete themselves after running, and messages wait in
 ```mermaid
 stateDiagram-v2
   [*] --> running: make start / /wake / Siri / chat message / task fires
-  running --> running: activity (session transcript writes, SSM shell, CPU load >= 0.5)
+  running --> running: activity (session transcript writes, SSM shell, CPU load >= 0.5, a dev job running)
   running --> stopping: idle-check finds idle >= idle_stop_minutes (poweroff), or /sleep, make stop
   stopping --> stopped
   stopped --> pending: any wake path
@@ -312,7 +349,8 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue | touch other instances or other parameters |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
-| Agent on the host | push to repos that have a deploy key | reach your whole GitHub account, or deploy anything |
+| Agent on the host | push to repos that have a deploy key; open PRs and comment on them in the repos the PR token covers (if you stored one) | reach your whole GitHub account, merge (the token has no Contents write), or deploy anything |
+| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
@@ -362,3 +400,5 @@ passes $25 and $50 in a month.
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
+| Dev job PR token | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
+| Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |

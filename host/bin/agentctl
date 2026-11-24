@@ -30,6 +30,11 @@ UNIT=remote-agent.service
 TMUX_SOCKET=agent
 IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 CHAT_UNIT=remote-agent-chat.service
+# Background dev/review jobs (lib/dev_jobs.py). The worker keeps this file while a job runs.
+JOBS_UNIT=remote-agent-jobs.service
+JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
+SWAPFILE=/swapfile
+SWAP_MB=2048
 # Deferred restart: when install needs a restart while someone is chatting, it
 # leaves this flag instead and idle-check restarts once the agent is quiet.
 # /run is tmpfs, so a reboot (which restarts the service anyway) clears it.
@@ -100,7 +105,7 @@ EOF
 
 install_unit() {
   local u
-  for u in "$UNIT" "${IDLE_UNITS[@]}" "$CHAT_UNIT"; do
+  for u in "$UNIT" "${IDLE_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT"; do
     sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
       "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
   done
@@ -112,6 +117,28 @@ install_unit() {
   # it picks up new bridge code; it only interrupts a Telegram reply in progress.
   systemctl enable "$CHAT_UNIT" >/dev/null
   systemctl restart "$CHAT_UNIT"
+  # Don't kill a running job: the worker exits by itself after the job when its code changed.
+  systemctl enable "$JOBS_UNIT" >/dev/null
+  if [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$JOBS_UNIT"; then
+    log "dev job $(cat "$JOBS_ACTIVE") running; the job worker picks up new code after it"
+  else
+    systemctl restart "$JOBS_UNIT"
+  fi
+}
+
+# Two agent sessions (chat + a dev job) don't fit in t4g.small's 2 GB RAM without swap.
+ensure_swap() {
+  if [ ! -f "$SWAPFILE" ]; then
+    log "creating ${SWAP_MB} MB swap at $SWAPFILE"
+    fallocate -l "${SWAP_MB}M" "$SWAPFILE" || dd if=/dev/zero of="$SWAPFILE" bs=1M count="$SWAP_MB" status=none
+    chmod 600 "$SWAPFILE"
+    mkswap "$SWAPFILE" >/dev/null
+  fi
+  grep -q "^$SWAPFILE " /etc/fstab || echo "$SWAPFILE none swap sw 0 0" >>/etc/fstab
+  swapon --show=NAME --noheadings | grep -qx "$SWAPFILE" || swapon "$SWAPFILE"
+  # Swap only under real memory pressure.
+  echo 'vm.swappiness=10' >/etc/sysctl.d/99-remote-agent-swap.conf
+  sysctl -q -w vm.swappiness=10
 }
 
 # The Claude app lists a Remote Control host by its OS hostname, so make it the
@@ -179,6 +206,8 @@ cmd_install() {
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ln -sf "$RA_ROOT/bin/agent-tasks" /usr/local/bin/agent-tasks
   ln -sf "$RA_ROOT/bin/deploy-logs" /usr/local/bin/deploy-logs
+  ln -sf "$RA_ROOT/bin/agent-dev" /usr/local/bin/agent-dev
+  ensure_swap
   ensure_user
   log "installing provider $(provider_name)"
   as_agent provider_install
@@ -205,21 +234,21 @@ cmd_install() {
   fi
 }
 
-# After an install, both services must be up and stay up for a few seconds
-# (a broken agentctl or bridge makes them exit or crash-loop).
+# After an install, all three services must be up and stay up for a few seconds
+# (a broken agentctl, bridge or job worker makes them exit or crash-loop).
 health_check() {
   local _
   for _ in $(seq 1 12); do
-    if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT"; then
+    if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT" && systemctl is-active --quiet "$JOBS_UNIT"; then
       sleep 10
-      if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT"; then
+      if systemctl is-active --quiet "$UNIT" && systemctl is-active --quiet "$CHAT_UNIT" && systemctl is-active --quiet "$JOBS_UNIT"; then
         log "health check: services active"
         return 0
       fi
     fi
     sleep 5
   done
-  log "health check failed: $UNIT $(systemctl is-active "$UNIT"), $CHAT_UNIT $(systemctl is-active "$CHAT_UNIT")"
+  log "health check failed: $UNIT $(systemctl is-active "$UNIT"), $CHAT_UNIT $(systemctl is-active "$CHAT_UNIT"), $JOBS_UNIT $(systemctl is-active "$JOBS_UNIT")"
   return 1
 }
 
@@ -302,6 +331,8 @@ cmd_idle_check() {
 
   # Someone is on the box (make shell / login / attach).
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; fi
+  # A dev job is running (it can sit in a long build without writing transcripts).
+  if [ -f "$JOBS_ACTIVE" ]; then last=$now; fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
   if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; fi
@@ -382,7 +413,7 @@ case "${1:-}" in
   repo-key) need_root repo-key; cmd_repo_key "${2:-}" ;;
   clone) need_root clone; cmd_clone "${2:-}" ;;
   restart) need_root restart; restart_service ;;
-  logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -n 100 --no-pager ;;
+  logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -n 100 --no-pager ;;
   *)
     echo "usage: agentctl {install [--now]|update [--now]|login|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
     exit 2

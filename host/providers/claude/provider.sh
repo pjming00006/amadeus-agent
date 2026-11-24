@@ -59,12 +59,23 @@ provider_last_activity() {
   find "$HOME/.claude/projects" -name '*.jsonl' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
 }
 
-# One Telegram chat turn (host/lib/telegram_bridge.py): message on stdin,
-# optional conversation ID to continue; prints {"session_id","text","error"}.
+# One headless turn for the Telegram bridge and dev jobs (host/lib/): message on
+# stdin, optional conversation ID to continue; prints {"session_id","text","error"}.
+# RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
+# away the file-editing tools (the job reviewer).
 provider_chat() {
-  cd "$(workdir)" || return
+  cd "${RA_WORKDIR:-$(workdir)}" || return
   local msg; msg=$(cat)
-  local args=(-p "$msg" --output-format json --permission-mode "$(setting chat_permission_mode auto)")
+  local args=(-p "$msg" --output-format json)
+  if [ "${RA_READONLY:-}" = 1 ]; then
+    # Read-only reviewer: only these tools exist, and dontAsk refuses every Bash command
+    # that isn't on the allowlist (no editing via the shell, no commit, no push).
+    args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk
+      --allowedTools Read Grep Glob "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)"
+      "Bash(git status:*)" "Bash(make validate)")
+  else
+    args+=(--permission-mode "$(setting chat_permission_mode auto)")
+  fi
   [ -n "${1:-}" ] && args+=(--resume "$1")
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL

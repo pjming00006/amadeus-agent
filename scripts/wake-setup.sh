@@ -5,6 +5,7 @@
 #
 # Usage: wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> telegram [--new-token]
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> shortcut [--rotate]
+#        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-pr-token
 set -euo pipefail
 
 aws=$1 region=$2 url=${3%/} prefix=$4 cmd=${5:-} flag=${6:-}
@@ -62,7 +63,7 @@ setup_telegram() {
 
   telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message","callback_query"],"drop_pending_updates":true}' \
     "$url" "$webhook_secret")" >/dev/null
-  telegram_api "$token" setMyCommands '{"commands":[{"command":"new","description":"Fresh conversation (optionally: /new <agent>)"},{"command":"agent","description":"Current agent and conversation"},{"command":"tasks","description":"Scheduled tasks"},{"command":"cancel","description":"Delete a task: /cancel <id>"},{"command":"at","description":"One-time task: /at in 2h: <prompt>"},{"command":"every","description":"Recurring: /every weekday 09:00: <prompt>"},{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"sleep","description":"Stop the host"},{"command":"deploy","description":"Ship a reviewed commit: /deploy <sha> [now]"}]}' >/dev/null
+  telegram_api "$token" setMyCommands '{"commands":[{"command":"new","description":"Fresh conversation (optionally: /new <agent>)"},{"command":"agent","description":"Current agent and conversation"},{"command":"tasks","description":"Scheduled tasks"},{"command":"cancel","description":"Delete a task: /cancel <id>"},{"command":"at","description":"One-time task: /at in 2h: <prompt>"},{"command":"every","description":"Recurring: /every weekday 09:00: <prompt>"},{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"sleep","description":"Stop the host"},{"command":"deploy","description":"Ship a reviewed commit: /deploy <sha> [now]"},{"command":"jobs","description":"Background dev/review jobs (/job <id>, /stopjob <id>)"}]}' >/dev/null
   echo "webhook registered for @$me -> $url/telegram"
 
   # The allowlist steps are only needed the first time (no user IDs yet).
@@ -103,8 +104,26 @@ iOS Shortcut "Wake agent" (README: "Waking from your phone"):
 EOF
 }
 
+# Fine-grained GitHub token the host's dev jobs use to open PRs and post reviews
+# (host/lib/dev_jobs.py). Pushes still go through each repo's deploy key.
+setup_github_pr_token() {
+  echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
+  echo "  Repository access: only the repos the agent works on (e.g. remote-agent)"
+  echo "  Permissions: Pull requests = Read and write (Metadata = Read-only is added). Nothing else."
+  echo "  Expiration: keep it short (e.g. 30-90 days); re-run this target with a new token when it expires."
+  echo "Note: every agent on the host can read this token, and PRs and reviews it posts show you as the"
+  echo "author. With only this permission it can't push code or merge PRs."
+  printf 'Paste the token (input hidden): '
+  local token
+  read -rs token
+  echo
+  [[ "$token" =~ ^github_pat_[A-Za-z0-9_]+$ ]] || { echo "error: that doesn't look like a fine-grained token (github_pat_...)" >&2; exit 1; }
+  put_secret github-pr-token <<<"$token"
+}
+
 case "$cmd" in
   telegram) setup_telegram ;;
   shortcut) setup_shortcut ;;
-  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]}" >&2; exit 2 ;;
+  github-pr-token) setup_github_pr_token ;;
+  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token}" >&2; exit 2 ;;
 esac

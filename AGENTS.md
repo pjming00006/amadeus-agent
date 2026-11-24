@@ -24,6 +24,7 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh)
 ```

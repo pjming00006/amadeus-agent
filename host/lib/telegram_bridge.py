@@ -186,6 +186,9 @@ def handle(tg, allowed, state, msg):
             tg.send(chat_id, f"New conversation with {want}.")
             return
         text, command = rest, False
+    if command and re.match(r"^/(jobs|job|stopjob)(@\w+)?(\s|$)", text):
+        tg.send(chat_id, job_command(text))
+        return
     if command and text.startswith("/agent"):
         tg.send(chat_id, f"Agent: {chat['agent']}\nConversation: {chat['session'] or '(new)'}\n"
                          f"Available: {', '.join(agents) or 'none'}\nSwitch with /new <agent>.")
@@ -207,6 +210,23 @@ def handle(tg, allowed, state, msg):
         chat["session"] = session
         save_state(state)
     tg.send(chat_id, reply, reply_to=msg.get("message_id"))
+
+
+def job_command(text):
+    """/jobs, /job <id>, /stopjob <id>: background dev jobs (lib/dev_jobs.py)."""
+    import dev_jobs  # same directory; imported lazily so a job-module bug can't stop chat
+    parts = text.split()
+    cmd = parts[0].split("@")[0]
+    try:
+        if cmd == "/jobs":
+            return dev_jobs.jobs_summary()
+        if len(parts) < 2:
+            return f"Usage: {cmd} <job id> (see /jobs)"
+        if cmd == "/job":
+            return dev_jobs.describe(dev_jobs.load_job(parts[1]), verbose=True)
+        return dev_jobs.request_cancel(parts[1])
+    except (ValueError, FileNotFoundError):
+        return f"No job '{parts[1]}'. See /jobs."
 
 
 def run_task(tg, agents, msg, task):

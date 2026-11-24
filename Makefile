@@ -105,6 +105,10 @@ telegram-setup: host-ids ## Store the Telegram bot token in SSM and register the
 wake-shortcut: host-ids ## Create the Shortcut token, copy it to the clipboard, show the URL (FLAGS=--rotate)
 	$(WAKE) shortcut $(FLAGS)
 
+# Stored under the host's own prefix (/<name>/secrets), which the host role can read; the wake bot's can't.
+github-pr-token: host-ids ## Store a fine-grained GitHub token so dev jobs can open PRs (README: "Dev jobs")
+	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-pr-token
+
 wake-logs: host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
@@ -135,7 +139,7 @@ validate: ## fmt check + validate every root module (no backend needed)
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
 	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh scripts/*.sh terraform/modules/deployer/deploy.sh
-	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/bin/agent-tasks host/bin/deploy-logs
+	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/lib/dev_jobs.py host/bin/agent-tasks host/bin/agent-dev host/bin/deploy-logs
 
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)

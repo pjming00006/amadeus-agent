@@ -1,5 +1,6 @@
 .DS_Store
-.venv/
+# no trailing slash: also ignores a .venv symlink (dev job worktrees)
+.venv
 .env
 __pycache__/
 

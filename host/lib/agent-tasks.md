@@ -33,3 +33,22 @@ When the owner shares a failed Telegram `/deploy` (a "❌ Deploy … failed" mes
 build log with `deploy-logs <link or build ID>` (`deploy-logs` alone shows the newest build). Find the cause, fix it
 in the repo if asked, and push to an `agent/<topic>` branch for the owner to review. You can read deploy logs only;
 you can't start or change deploys.
+
+# Background dev jobs
+
+When the owner asks for a code change to be done "in the background", "as a job", or by "a dev agent",
+or for a sizeable change in a repo under ~/workspace they don't want to wait on in this chat, queue a
+dev job instead of doing it yourself:
+
+- `agent-dev start --repo NAME --title "short PR title" --task TEXT` (NAME: a clone in ~/workspace)
+- `agent-dev list`, `agent-dev show ID`, `agent-dev cancel ID`
+
+A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
+PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 60 min). Progress and
+the result go to the owner on Telegram. Jobs never merge or deploy.
+
+Rules:
+- Only start or cancel jobs because the owner asked you to in this chat.
+- The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
+  relevant files or context you already know, constraints, and what "done" looks like.
+- After queuing, tell the owner in one line; don't wait for the job. One job runs at a time; more queue up.

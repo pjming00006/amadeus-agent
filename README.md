@@ -96,8 +96,9 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
+  bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
   providers/<name>/     one provider.sh per agent (claude, codex)
-  systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -idle.timer
+  systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
 ```
 
 ## Cost (us-west-2, on-demand)
@@ -325,6 +326,44 @@ $0.75/month.
 
 Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
 them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
+
+### Dev jobs (background dev ⇄ review loop)
+
+Ask in chat, e.g. *"have a dev agent add X to remote-agent"*. The agent queues a job with `agent-dev` and
+replies right away; you keep chatting while the job runs in `remote-agent-jobs.service`:
+
+1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch and commits.
+2. The branch is pushed (repo deploy key) and a **GitHub PR** is opened.
+3. A reviewer agent, in its own conversation and with read-only tools (reading files, `git diff/log/show/status`,
+   `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
+4. On "changes", the same dev agent gets the findings, fixes and pushes, and the reviewer looks again.
+   At most **3 review rounds** and **60 minutes** per job.
+5. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left). You merge
+   the PR and `/deploy`. Jobs never merge, push the default branch, or deploy.
+
+| Command | Does |
+|---|---|
+| `/jobs` | queued, running and recent jobs |
+| `/job ID` | details and the log tail |
+| `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
+
+One job at a time (more queue up), so there are at most two agent sessions: your chat and one job. Jobs run
+at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so both fit in t4g.small's RAM.
+A deploy doesn't restart the worker mid-job; it picks up new code after the job. While a job runs, idle
+auto-stop counts the host as busy.
+
+**One-time: PR token.** Pushing uses the deploy key, but opening PRs needs the GitHub API. After deploying,
+run `make github-pr-token` and paste a **fine-grained** token limited to the agent's repos with only
+*Pull requests: Read and write*. It's stored in SSM `/<name>/secrets/github-pr-token`, which the host
+reads. Without it, jobs still run and send a compare link instead of a PR. The token is yours, so the
+reviewer's verdicts are posted as comment reviews (GitHub doesn't let a PR's author approve it).
+Note that any process on the host can read this token through the instance role, the same as the bot token,
+and PRs and reviews it posts show **you** as the author. A hijacked agent could comment on, edit or close PRs
+in your name, but not push or merge with this permission alone. Scope it to the agent's repos and keep the
+expiry short.
+
+Job worktrees share the clone's `.venv`, so run `make dev` once in each `~/workspace` clone that has it;
+`make validate` then works for both agents.
 
 ### iOS Shortcut / Siri (optional)
 
