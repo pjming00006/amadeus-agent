@@ -6,6 +6,7 @@
 # Usage: wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> telegram [--new-token]
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> shortcut [--rotate]
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-pr-token
+#        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-app
 set -euo pipefail
 
 aws=$1 region=$2 url=${3%/} prefix=$4 cmd=${5:-} flag=${6:-}
@@ -121,9 +122,36 @@ setup_github_pr_token() {
   put_secret github-pr-token <<<"$token"
 }
 
+# GitHub App the host's dev jobs authenticate as, so PRs, reviews and commits show up as
+# "<app-slug>[bot]" instead of you (host/lib/dev_jobs.py). Takes precedence over github-pr-token.
+setup_github_app() {
+  echo "Create the App first (README: \"Dev jobs\"): GitHub Settings -> Developer settings -> GitHub Apps -> New."
+  echo "  Webhook: off. Repository permissions: Pull requests = Read and write, Contents = Read-only,"
+  echo "  Metadata = Read-only. Nothing else. Then generate a private key (.pem) on the App's page."
+  local app_id pem
+  printf "App ID (the number on the App's General page): "
+  read -r app_id
+  [[ "$app_id" =~ ^[0-9]+$ ]] || { echo "error: the App ID is a number" >&2; exit 1; }
+  printf 'Path to the downloaded private key (.pem): '
+  read -r pem
+  pem=${pem/#\~/$HOME}
+  [ -f "$pem" ] && [ -r "$pem" ] || { echo "error: can't read that file" >&2; exit 1; }
+  grep -q -- '-----BEGIN .*PRIVATE KEY-----' "$pem" || { echo "error: that doesn't look like a PEM private key" >&2; exit 1; }
+  put_secret github-app-id <<<"$app_id"
+  put_secret github-app-private-key <"$pem"
+  cat <<EOF
+
+Next: on the App's page -> Install App -> your account -> "Only select repositories", and pick only
+the repos the agent works on. Any agent on the host can read this key, so keep the App's permissions
+minimal. You can delete the downloaded .pem now. Optionally drop the PAT fallback:
+  aws ssm delete-parameter --name $prefix/github-pr-token   (then revoke the token on GitHub)
+EOF
+}
+
 case "$cmd" in
   telegram) setup_telegram ;;
   shortcut) setup_shortcut ;;
   github-pr-token) setup_github_pr_token ;;
-  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token}" >&2; exit 2 ;;
+  github-app) setup_github_app ;;
+  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token|github-app}" >&2; exit 2 ;;
 esac

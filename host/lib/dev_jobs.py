@@ -9,8 +9,9 @@ A job (queued with bin/agent-dev):
   1. gets its own git worktree on a new agent/<slug>-<id> branch off the default branch;
   2. a dev session (any provider with provider_chat) makes the change and commits;
   3. the branch is pushed with the repo's deploy key and a GitHub PR is opened
-     (needs the fine-grained token in SSM /<name>/secrets/github-pr-token;
-     without it, the job reports a compare link instead);
+     (as the GitHub App bot if /<name>/secrets/github-app-{id,private-key} are in SSM, else with
+     the owner's fine-grained token /<name>/secrets/github-pr-token; with neither, the job reports
+     a compare link instead);
   4. a reviewer session with read-only tools (provider RA_READONLY) reviews the diff and answers
      with a JSON verdict; the review is posted on the PR;
   5. on "changes", the same dev session gets the findings, commits fixes, and the
@@ -31,6 +32,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -45,6 +47,11 @@ WORKSPACE = HOME / "workspace"
 MAX_ROUNDS = 3
 JOB_TIMEOUT = 60 * 60
 TOKEN_PARAM = f"/{RA_NAME}/secrets/github-pr-token"
+APP_ID_PARAM = f"/{RA_NAME}/secrets/github-app-id"
+APP_KEY_PARAM = f"/{RA_NAME}/secrets/github-app-private-key"
+GITHUB_API = "https://api.github.com"
+# Installation tokens last 1 h; mint a fresh one when the current one is older than this.
+APP_TOKEN_MAX_AGE = 50 * 60
 ID_RE = re.compile(r"^[a-z0-9]{6}$")
 
 
@@ -181,38 +188,133 @@ def slugify(text):
 
 # --- GitHub (PRs only; pushes go through the repo's deploy key) --------------
 
+def github_request(method, url, token, body=None):
+    """One GitHub REST call; `token` is a PAT, an installation token or an App JWT. Never logged."""
+    req = urllib.request.Request(
+        url if url.startswith("https://") else GITHUB_API + url, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "remote-agent"})
+    try:
+        return json.loads(urllib.request.urlopen(req, timeout=30).read() or "null")
+    except urllib.error.HTTPError as e:
+        path = url.removeprefix(GITHUB_API)
+        raise JobError(f"GitHub {method} {path}: {e.code} {e.read().decode(errors='replace')[:300]}") from e
+
+
+def ssm_secret(name):
+    """SecureString value, or None if it's missing or unreadable (the class name is logged, never the value)."""
+    try:
+        import boto3
+        value = boto3.client("ssm").get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip()
+        return value or None
+    except Exception as e:  # noqa: BLE001  (ParameterNotFound, no access, no boto3)
+        log(f"no {name}: {e.__class__.__name__}")
+        return None
+
+
+def app_jwt(app_id, private_key, now=None):
+    """RS256 JWT that authenticates as the GitHub App itself (10 min max; GitHub allows 60 s clock drift)."""
+    import jwt  # python3-jwt (PyJWT), installed by agentctl install
+    now = int(time.time() if now is None else now)
+    return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, private_key, algorithm="RS256")
+
+
+class GitHubAuth:
+    """Who a job talks to GitHub as: the GitHub App bot, else the owner's PAT, else nobody (links only).
+
+    One per job. App installation tokens are minted per job and re-minted when older than
+    APP_TOKEN_MAX_AGE, so a 60-min job never uses an expired one."""
+
+    def __init__(self, repo, note=log):
+        self.repo, self.note = repo, note
+        self.mode = None  # "app" | "pat" | None
+        self.app_id = self.app_key = self.installation_id = None
+        self.slug = None
+        self._token, self._minted = None, 0.0
+        app_id, app_key = ssm_secret(APP_ID_PARAM), ssm_secret(APP_KEY_PARAM)
+        if app_id and app_key:
+            self.app_id, self.app_key = app_id, app_key
+            try:
+                self._jwt_get_installation()
+                self._mint()
+                self.mode = "app"
+                self.slug = self._app_slug()
+                who = f"{self.slug}[bot]" if self.slug else f"App {self.app_id}"
+                self.note(f"GitHub identity: {who} (GitHub App installation {self.installation_id})")
+                return
+            except Exception as e:  # noqa: BLE001  (not installed on the repo, bad key, missing jwt module...)
+                self.note(f"GitHub App unavailable for {repo} ({str(e)[:300]}); trying the PR token")
+        pat = ssm_secret(TOKEN_PARAM)
+        if pat:
+            self.mode, self._token = "pat", pat
+            self.note(f"GitHub identity: owner's PR token ({TOKEN_PARAM})")
+        else:
+            self.note("GitHub identity: none (no App or PR token in SSM); sending compare links instead of PRs")
+
+    def _jwt(self):
+        return app_jwt(self.app_id, self.app_key)
+
+    def _jwt_get_installation(self):
+        inst = github_request("GET", f"/repos/{self.repo}/installation", self._jwt())
+        self.installation_id = inst["id"]
+
+    def _mint(self):
+        # Scoped to this job's repo only, even if the App is installed on more.
+        name = self.repo.split("/", 1)[1]
+        out = github_request("POST", f"/app/installations/{self.installation_id}/access_tokens",
+                             self._jwt(), {"repositories": [name]})
+        self._token, self._minted = out["token"], time.monotonic()
+
+    def _app_slug(self):
+        try:
+            return github_request("GET", "/app", self._jwt())["slug"]
+        except Exception as e:  # noqa: BLE001
+            self.note(f"couldn't read the App's slug: {str(e)[:200]}")
+            return None
+
+    def token(self):
+        if self.mode == "app" and time.monotonic() - self._minted > APP_TOKEN_MAX_AGE:
+            self._mint()
+            self.note("GitHub App token refreshed")
+        return self._token
+
+    def git_identity(self):
+        """(name, email) of the App's bot user for commits, or None (keep the clone's own identity)."""
+        if self.mode != "app" or not self.slug:
+            return None
+        login = f"{self.slug}[bot]"
+        try:
+            user = github_request("GET", f"/users/{urllib.parse.quote(login)}", self.token())
+            return login, f"{user['id']}+{login}@users.noreply.github.com"
+        except Exception as e:  # noqa: BLE001
+            self.note(f"couldn't look up {login}: {str(e)[:200]}; commits keep the default identity")
+            return None
+
+
 class GitHub:
-    def __init__(self, token, repo):
-        self.token, self.repo = token, repo
+    def __init__(self, auth, repo):
+        self.auth, self.repo = auth, repo
 
     def call(self, method, path, body=None):
-        req = urllib.request.Request(
-            f"https://api.github.com/repos/{self.repo}{path}", method=method,
-            data=json.dumps(body).encode() if body is not None else None,
-            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
-                     "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "remote-agent"})
-        try:
-            return json.loads(urllib.request.urlopen(req, timeout=30).read() or "null")
-        except urllib.error.HTTPError as e:
-            raise JobError(f"GitHub {method} {path}: {e.code} {e.read().decode(errors='replace')[:300]}") from e
+        return github_request(method, f"/repos/{self.repo}{path}", self.auth.token(), body)
 
     def open_pr(self, head, base, title, body):
         return self.call("POST", "/pulls", {"title": title, "head": head, "base": base, "body": body})
 
     def comment(self, number, body):
-        # A COMMENT review: GitHub doesn't let the PR's author approve or block their own PR,
-        # and the token belongs to the owner, who is also the PR's author.
+        # A COMMENT review: GitHub doesn't let a PR's author approve or block their own PR, and the
+        # identity posting the review (the App bot, or the owner with the PAT fallback) also opened it.
         return self.call("POST", f"/pulls/{number}/reviews", {"event": "COMMENT", "body": body})
 
 
-def github_token():
-    try:
-        import boto3
-        ssm = boto3.client("ssm")
-        return ssm.get_parameter(Name=TOKEN_PARAM, WithDecryption=True)["Parameter"]["Value"].strip()
-    except Exception as e:  # noqa: BLE001  (ParameterNotFound or no access: fall back to links)
-        log(f"no GitHub PR token ({TOKEN_PARAM}): {e.__class__.__name__}")
-        return None
+def set_git_identity(repo_dir, worktree, identity):
+    """Commit as `identity` in this worktree only (per-worktree config; the clone's own identity is untouched)."""
+    name, email = identity
+    # Grandfathered for repositoryformatversion 0 (git >= 2.20); lets `config --worktree` stay per worktree.
+    git(repo_dir, "config", "extensions.worktreeConfig", "true")
+    for key, value in (("user.name", name), ("user.email", email)):
+        git(worktree, "config", "--worktree", key, value)
 
 
 # --- Agent turns -------------------------------------------------------------
@@ -334,6 +436,15 @@ class Runner:
         git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
         share_venv(repo_dir, dev_dir)
         self.update(branch=branch, base=base)
+        auth = GitHubAuth(gh_repo, self.note)
+        identity = auth.git_identity()
+        if identity:
+            try:
+                set_git_identity(repo_dir, dev_dir, identity)
+                self.update(git_identity=identity[0])
+                self.note(f"commits as {identity[0]}")
+            except JobError as e:
+                self.note(f"couldn't set the commit identity ({e}); commits keep the default identity")
         self.tell(f"started on {job['repo']} ({branch})")
 
         dev_rules = DEV_RULES.format(branch=branch, repo=gh_repo)
@@ -344,8 +455,7 @@ class Runner:
             raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
 
         git(dev_dir, "push", "--quiet", "-u", "origin", branch)
-        token = github_token()
-        gh = GitHub(token, gh_repo) if token else None
+        gh = GitHub(auth, gh_repo) if auth.mode else None
         pr_number = None
         if gh:
             pr = gh.open_pr(branch, base, job.get("title") or job["task"][:70],
