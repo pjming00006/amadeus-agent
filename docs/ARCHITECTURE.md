@@ -82,6 +82,7 @@ Three ways in, all without inbound ports on the host:
 | Claude app (Remote Control) | App ↔ Anthropic relay ↔ `claude remote-control` (the host dials out) | Yes. Wake it first from Telegram or Siri |
 | Telegram chat | Telegram → Lambda → SQS → bridge on the host → Telegram | No. A message wakes it and waits in the queue |
 | Wake / status / sleep | Telegram or Shortcut → Lambda → EC2 API | No |
+| `/host` (RAM, disk, load, jobs) | Telegram → Lambda → SQS → bridge answers at once, even mid agent turn | Yes. Otherwise the Lambda says so |
 | Scheduled tasks | Scheduler → Lambda → SQS → bridge | No. The Lambda wakes it |
 
 ## 2. The host and its agents
@@ -187,6 +188,9 @@ flowchart TB
   kind -->|button tap| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|/wake /status /sleep /help| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
   kind -->|/tasks /cancel /at /every| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
+  kind -->|/host| hoststate{"host running?"}
+  hoststate -->|no| hostno["Lambda replies 'is stopped; /wake'<br/>nothing queued, no wake"]
+  hoststate -->|yes| q
   kind -->|anything else, incl. /new /agent| q["SQS chat queue"]
   q --> state{"host state?"}
   state -->|running| done["bridge picks it up"]
@@ -222,6 +226,24 @@ sequenceDiagram
   B->>T: reply to your message
   T-->>U: answer
 ```
+
+Inside the bridge, two threads keep commands fast while an agent turn runs (up to 30 min):
+
+```mermaid
+flowchart LR
+  q["SQS chat queue"] --> main["main loop<br/>long poll"]
+  main -->|"/host /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
+  main -->|"chat, /new, /agent, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
+  pending --> worker["worker thread<br/>one agent turn at a time"]
+  worker -->|"delete, then provider_chat"| tg
+```
+
+- `/host` reads `/proc`, disk usage and load, dev jobs (`lib/dev_jobs.py`), the deferred-restart flag and
+  the idle auto-stop estimate (`lib/host_status.py`). The Lambda only forwards it while the host runs.
+- Waiting messages stay in SQS (not deleted) and are re-received every 60 s visibility timeout; the bridge
+  matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
+  still run. A message is deleted just before its turn starts, so a crash mid-turn never replays it.
+- One worker means chat messages run in order and at most one chat turn runs at a time.
 
 The bridge keeps one conversation per chat in `~/.local/state/remote-agent/telegram-chats.json` and
 continues it with `--resume` until you send `/new`.

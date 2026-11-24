@@ -9,6 +9,10 @@ Each Telegram chat has a current agent (any provider whose provider.sh defines
 provider_chat) and a conversation ID, so follow-up messages continue the same
 conversation until /new.
 
+Commands the bridge owns (/host, /jobs, /job, /stopjob) are answered straight
+away, even while an agent turn runs; agent work runs in one worker thread in
+message order (see "Main loop" below).
+
 Scheduled tasks arrive on the same queue with a "task" field; each run gets a
 fresh conversation with the task's agent and the reply is labeled with the task.
 
@@ -21,6 +25,7 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks tool
 """
 
+import collections
 import json
 import os
 import pathlib
@@ -186,8 +191,8 @@ def handle(tg, allowed, state, msg):
             tg.send(chat_id, f"New conversation with {want}.")
             return
         text, command = rest, False
-    if command and re.match(r"^/(jobs|job|stopjob)(@\w+)?(\s|$)", text):
-        tg.send(chat_id, job_command(text))
+    if command and FAST_COMMAND.match(text):  # normally answered by the main loop already
+        tg.send(chat_id, fast_reply(text))
         return
     if command and text.startswith("/agent"):
         tg.send(chat_id, f"Agent: {chat['agent']}\nConversation: {chat['session'] or '(new)'}\n"
@@ -210,6 +215,20 @@ def handle(tg, allowed, state, msg):
         chat["session"] = session
         save_state(state)
     tg.send(chat_id, reply, reply_to=msg.get("message_id"))
+
+
+# Commands the bridge answers itself, straight from the main loop (Bridge.dispatch),
+# even while an agent turn is running: they only read local state and finish in
+# well under a second. /new and /agent stay in the ordered worker queue because
+# they belong to the conversation (/agent after /new must show the new agent).
+FAST_COMMAND = re.compile(r"^/(host|jobs|job|stopjob)(@\w+)?(\s|$)")
+
+
+def fast_reply(text, bridge_note=None):
+    if text.split()[0].split("@")[0] == "/host":
+        import host_status  # same directory; lazy, like dev_jobs below
+        return host_status.report(bridge_note)
+    return job_command(text)
 
 
 def job_command(text):
@@ -242,6 +261,136 @@ def run_task(tg, agents, msg, task):
     tg.send(chat_id, f"{label}\n\n{reply}")
 
 
+# --- Main loop -----------------------------------------------------------------
+# Two threads, so a long agent turn doesn't hold up commands like /host:
+#   main loop (Bridge.poll)  long-polls SQS. FAST_COMMANDs are answered right away;
+#                            everything else (chat, /new, /agent, tasks) is added to
+#                            `pending`.
+#   worker (Bridge.work)     runs pending messages one at a time, oldest first (by
+#                            SQS SentTimestamp). One worker = one agent turn at a time:
+#                            chat order is kept and the small host never runs two
+#                            chat turns at once.
+#
+# SQS bookkeeping (the queue's visibility timeout is 60 s; only Receive/Delete are used):
+#   - A pending message is NOT deleted while it waits. If the bridge stops (deploy
+#     restart, crash), it becomes visible again and the next bridge runs it.
+#   - While it waits it also becomes visible every 60 s and is received again. We
+#     recognise it by MessageId and keep only the newest receipt handle (the one SQS
+#     guarantees will delete it).
+#   - The worker deletes a message just before running it, as before: a crash mid-turn
+#     must not replay the prompt. Its MessageId goes into `done`, so a copy received in
+#     the meantime is deleted and dropped instead of run twice.
+#   - Fast commands are deleted on receipt, then answered.
+
+class Bridge:
+    def __init__(self, tg, sqs_client, queue_url, allowed, state):
+        self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
+        self.allowed = allowed          # replaced (not mutated) by main() on refresh
+        self.state = state              # chat state: only the worker touches it
+        self.pending = {}               # MessageId -> {"handle", "sent", "body"}
+        self.done = collections.deque(maxlen=500)  # MessageIds already taken by the worker
+        self.cond = threading.Condition()  # guards pending/done; wakes the worker
+        self.busy_since = None          # monotonic start of the current worker message
+
+    def start(self):
+        threading.Thread(target=self.work, name="agent-worker", daemon=True).start()
+
+    # Main thread ------------------------------------------------------------
+
+    def poll(self, wait=20):
+        """One SQS long poll; dispatches whatever arrived."""
+        r = self.sqs.receive_message(QueueUrl=self.queue_url, MaxNumberOfMessages=10,
+                                     WaitTimeSeconds=wait, AttributeNames=["SentTimestamp"])
+        for m in r.get("Messages", []):
+            self.dispatch(m)
+
+    def run(self, refresh_allowed=None, stop=None, wait=20, backoff=5):
+        """Main loop. Never lets an AWS/network error end the process: the worker may be
+        in the middle of an agent turn whose message is already deleted, and exiting
+        would lose it. Log, back off briefly, go on; only the worker decides a turn's fate."""
+        refreshed = time.monotonic()
+        while not (stop and stop.is_set()):
+            try:
+                if refresh_allowed and time.monotonic() - refreshed > 300:
+                    refreshed = time.monotonic()
+                    refresh_allowed()
+                self.poll(wait)
+            except Exception as e:  # noqa: BLE001
+                log(f"poll error (retrying in {backoff} s): {e!r}")
+                time.sleep(backoff)
+
+    def dispatch(self, m):
+        mid, receipt = m["MessageId"], m["ReceiptHandle"]
+        with self.cond:
+            if mid in self.done:  # re-delivered after the worker took it
+                self.delete(receipt)
+                return
+            if mid in self.pending:  # still waiting: just remember the newest handle
+                self.pending[mid]["handle"] = receipt
+                return
+        try:
+            body = json.loads(m["Body"])
+        except ValueError:
+            log(f"dropping unreadable message {mid}")
+            self.delete(receipt)
+            return
+        text = (body.get("text") or "").strip()
+        if not body.get("task") and FAST_COMMAND.match(text):
+            self.delete(receipt)
+            if str(body.get("user_id")) not in self.allowed:
+                log(f"ignored command from user {body.get('user_id')}")
+                return
+            try:
+                self.tg.send(body["chat_id"], fast_reply(text, self.bridge_note()))
+            except Exception as e:  # noqa: BLE001
+                log(f"error answering {text.split()[0]}: {e!r}")
+            return
+        sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
+        with self.cond:
+            self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
+            self.cond.notify()
+
+    def bridge_note(self):
+        """One line for /host about the chat queue (read without the lock: display only)."""
+        waiting = len(self.pending)
+        busy = self.busy_since
+        if busy is None:
+            return f"Chat: idle{f', {waiting} waiting' if waiting else ''}"
+        mins = int((time.monotonic() - busy) // 60)
+        return f"Chat: agent turn running {mins}m{f', {waiting} waiting' if waiting else ''}"
+
+    def delete(self, receipt):
+        try:
+            self.sqs.delete_message(QueueUrl=self.queue_url, ReceiptHandle=receipt)
+        except Exception as e:  # noqa: BLE001
+            log(f"sqs delete failed: {e!r}")
+
+    # Worker thread ----------------------------------------------------------
+
+    def next_message(self):
+        """Blocks until something is pending; takes the oldest one."""
+        with self.cond:
+            while not self.pending:
+                self.cond.wait()
+            mid = min(self.pending, key=lambda k: self.pending[k]["sent"])  # dicts keep arrival order on ties
+            item = self.pending.pop(mid)
+            self.done.append(mid)
+            self.busy_since = time.monotonic()
+        return item
+
+    def work(self):
+        while True:
+            item = self.next_message()
+            # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
+            self.delete(item["handle"])
+            try:
+                handle(self.tg, self.allowed, self.state, item["body"])
+            except Exception as e:  # noqa: BLE001
+                log(f"error handling message: {e!r}")
+            finally:
+                self.busy_since = None
+
+
 def main():
     global TIMEZONE
     cfg = load_chat_config()
@@ -251,25 +400,16 @@ def main():
         return 0
     TIMEZONE = cfg.get("timezone") or "UTC"
     token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
-    tg = Telegram(token)
-    allowed = {str(u) for u in cfg.get("telegram_user_ids", [])}
-    state = load_state()
+    bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
+                    {str(u) for u in cfg.get("telegram_user_ids", [])}, load_state())
+    bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
 
-    refreshed = time.monotonic()
-    while True:
-        # Pick up allowlist changes from `make apply` without a restart.
-        if time.monotonic() - refreshed > 300:
-            allowed = {str(u) for u in (load_chat_config() or cfg).get("telegram_user_ids", [])}
-            refreshed = time.monotonic()
-        r = sqs.receive_message(QueueUrl=cfg["queue_url"], MaxNumberOfMessages=1, WaitTimeSeconds=20)
-        for m in r.get("Messages", []):
-            # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
-            sqs.delete_message(QueueUrl=cfg["queue_url"], ReceiptHandle=m["ReceiptHandle"])
-            try:
-                handle(tg, allowed, state, json.loads(m["Body"]))
-            except Exception as e:  # noqa: BLE001
-                log(f"error handling message: {e!r}")
+    def refresh_allowed():
+        # Picks up allowlist changes from `make apply` without a restart.
+        bridge.allowed = {str(u) for u in (load_chat_config() or cfg).get("telegram_user_ids", [])}
+
+    bridge.run(refresh_allowed)
 
 
 if __name__ == "__main__":
