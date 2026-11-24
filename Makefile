@@ -122,6 +122,11 @@ deploy-sync: host-ids ## Copy prod terraform.tfvars to SSM for Telegram deploys 
 	$(DEPLOY_SETUP) sync
 
 ##@ Quality
+LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
+
+lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
+	for d in terraform/bootstrap terraform/envs/*/; do $(TERRAFORM) -chdir=$$d init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$d providers lock $(LOCK_PLATFORMS) >/dev/null || exit 1; done
+
 fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
@@ -135,4 +140,4 @@ validate: ## fmt check + validate every root module (no backend needed)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs deploy-key deploy-sync fmt validate help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs deploy-key deploy-sync lock fmt validate help
