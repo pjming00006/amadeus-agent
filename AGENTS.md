@@ -16,10 +16,10 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
 terraform/bootstrap/        state bucket (local state, run once)
 terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs.tf, files split by concern
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
-                            prod = agent host; account = account-wide guardrails (budget alerts)
+                            prod = agent host + wake bot; account = account-wide guardrails (budget alerts)
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
-scripts/                    laptop-side helpers (dev-setup.sh)
+scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh)
 ```
 
 ## Conventions

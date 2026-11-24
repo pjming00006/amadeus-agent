@@ -18,3 +18,13 @@ agent_settings = {
 }
 
 instance_type = "t4g.small"
+
+# Stop the instance after this many minutes without agent activity (0 = always on).
+# Wake it again from Telegram or the iOS Shortcut (README: "Waking from your phone").
+idle_stop_minutes = 60
+
+# Telegram user IDs allowed to use the wake bot. Message the bot once to learn yours.
+telegram_user_ids = []
+
+# Where the bot points you once the host is up (your Remote Control environment link).
+wake_open_url = "https://claude.ai/code"

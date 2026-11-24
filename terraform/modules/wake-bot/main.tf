@@ -1,0 +1,76 @@
+# Phone-side wake button: a Lambda with a public Function URL that can start,
+# stop and describe one EC2 instance. Callers authenticate with secrets stored
+# in SSM (see src/handler.py), so the URL being public only exposes a 401.
+# Costs nothing while idle.
+
+data "archive_file" "bot" {
+  type        = "zip"
+  source_dir  = "${path.module}/src"
+  output_path = "${path.root}/.build/${var.name}.zip"
+  excludes    = ["__pycache__"]
+}
+
+resource "aws_cloudwatch_log_group" "bot" {
+  name              = "/aws/lambda/${var.name}"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_lambda_function" "bot" {
+  function_name    = var.name
+  description      = "Wake/status/sleep for the agent host from Telegram or an iOS Shortcut"
+  role             = aws_iam_role.bot.arn
+  runtime          = "python3.13"
+  architectures    = ["arm64"]
+  handler          = "handler.handler"
+  filename         = data.archive_file.bot.output_path
+  source_code_hash = data.archive_file.bot.output_base64sha256
+  memory_size      = 128
+  # Covers the async follow-up: waits for "running" (up to 3 min) plus boot time.
+  timeout = 300
+
+  environment {
+    variables = {
+      INSTANCE_ID       = var.instance_id
+      SECRETS_PREFIX    = "/${var.name}/secrets"
+      ALLOWED_USER_IDS  = join(",", var.telegram_user_ids)
+      OPEN_URL          = var.open_url
+      HOST_LABEL        = var.host_label
+      IDLE_STOP_MINUTES = tostring(var.idle_stop_minutes)
+    }
+  }
+
+  logging_config {
+    log_format = "Text"
+    log_group  = aws_cloudwatch_log_group.bot.name
+  }
+
+  depends_on = [aws_iam_role_policy.bot]
+}
+
+# The follow-up message is best-effort; don't retry it.
+resource "aws_lambda_function_event_invoke_config" "bot" {
+  function_name          = aws_lambda_function.bot.function_name
+  maximum_retry_attempts = 0
+}
+
+resource "aws_lambda_function_url" "bot" {
+  function_name      = aws_lambda_function.bot.function_name
+  authorization_type = "NONE"
+}
+
+# Public Function URLs need both permissions.
+resource "aws_lambda_permission" "url" {
+  statement_id           = "PublicFunctionUrl"
+  action                 = "lambda:InvokeFunctionUrl"
+  function_name          = aws_lambda_function.bot.function_name
+  principal              = "*"
+  function_url_auth_type = "NONE"
+}
+
+resource "aws_lambda_permission" "url_invoke" {
+  statement_id             = "PublicFunctionUrlInvoke"
+  action                   = "lambda:InvokeFunction"
+  function_name            = aws_lambda_function.bot.function_name
+  principal                = "*"
+  invoked_via_function_url = true
+}

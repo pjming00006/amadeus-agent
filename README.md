@@ -16,6 +16,7 @@ No inbound ports, no SSH keys: admin access is through AWS SSM Session Manager.
 terraform/
   bootstrap/            one-time S3 state bucket (local state)
   modules/agent-host/   VPC, SG (no ingress), IAM, EC2, persistent EBS, S3 artifacts, SSM config
+  modules/wake-bot/     Lambda + Function URL: wake/status/sleep from Telegram or an iOS Shortcut
   envs/prod/            root module: backend + module call + tfvars
   envs/account/         account-wide guardrails: monthly budget emails at $25 / $50 (all spend)
 host/                   everything that runs on the box (zipped to S3 by Terraform)
@@ -31,6 +32,9 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
 |---------|----------------------------------------------|-----------|
 | Running | t4g.small $12.3 + public IPv4 $3.7 + 36 GB gp3 $2.9 | **~$19** |
 | Stopped | 36 GB gp3 only                               | **~$3**   |
+
+The wake bot (Lambda, Function URL, logs) is free at this volume. With `idle_stop_minutes` set, you pay
+for running hours only: a few hours a day comes to roughly $5–8/month.
 
 Use `t4g.micro` (1 GiB) to save ~$6/mo if you only run one session at a time.
 
@@ -102,8 +106,58 @@ make init ENV=account && make apply ENV=account
 | `make deploy`  | Ship changes to `host/` or `agent_settings`/provider    |
 | `make repo-add REPO=o/r` | Give the agent write access to one repo + clone it |
 | `make shell`   | Root-capable shell (then `sudo -iu agent`)              |
+| `make telegram-setup` / `make wake-shortcut` | Phone wake setup (see below) |
 
 From your phone you can also start/stop the instance in the AWS Console app.
+
+## Waking from your phone
+
+With `idle_stop_minutes` set (e.g. `60`), the host powers itself off when no session has done anything
+for that long, and nobody is in an SSM shell, and the CPU is quiet. This is the same as `make stop`:
+logins and workspaces stay. You wake it again from Telegram or Siri. An open but idle session doesn't keep
+the host on, so if you leave one open for longer than the limit, the host stops and you wake it again.
+
+Where things live, so a new phone, number or laptop needs almost nothing:
+
+| What | Where | After changing... |
+|---|---|---|
+| Bot token, webhook secret, Shortcut token | SSM SecureString under `/remote-agent-wake/secrets/` | nothing to redo |
+| Your allowed Telegram user ID | `telegram_user_ids` in `terraform.tfvars` | nothing: the ID belongs to your Telegram account, not the phone or number |
+| The bot itself | Telegram (@BotFather, under your account) | nothing |
+| The Shortcut | your iPhone, synced by iCloud | **new phone without iCloud**: rebuild it with `make wake-shortcut` |
+
+A new laptop only needs the usual repo setup (`make dev`, AWS profile, `backend.hcl`, `terraform.tfvars`).
+Keep a copy of `terraform.tfvars` somewhere safe (e.g. a password manager); it's gitignored.
+
+### Telegram bot (one-time)
+
+1. In Telegram, message **@BotFather** → `/newbot` → pick a name and a username ending in `bot`.
+   It replies with a token. Optionally `/setjoingroups` → Disable, so nobody can add it to groups.
+2. On your laptop: `make apply` (creates the Lambda), then `make telegram-setup` and paste the token
+   (hidden input). It stores the token in SSM, registers the webhook and the `/wake /status /sleep` menu.
+3. Open the bot in Telegram and send `/status`. It answers **Not authorized. Your Telegram user ID is N**.
+4. Put that in `terraform.tfvars`: `telegram_user_ids = ["N"]`, then `make apply`.
+5. Send `/wake`. It replies *Starting…*, then *is up* with your `wake_open_url` link about a minute later.
+
+Anyone can find a bot and message it, but only IDs on the allowlist can do anything; others just get the
+"not authorized" reply. Telegram signs each webhook call with the secret from step 2, so the Function URL
+ignores requests that don't come from Telegram.
+
+If the token leaks: BotFather → `/revoke`, then `make telegram-setup FLAGS=--new-token`.
+
+### iOS Shortcut / Siri (optional)
+
+1. `make wake-shortcut`: creates a token in SSM, copies it to your clipboard, and prints the URL.
+   AirDrop or paste the token to your phone.
+2. Shortcuts app → **+** → add **Get Contents of URL**:
+   - URL: `<printed URL>/shortcut?action=wake`, Method **GET**
+   - Headers: `X-Wake-Token` = the token
+3. Add **Show Result** (or **Speak Text**) after it, and name the Shortcut **Wake agent**.
+   "Hey Siri, wake agent" now works. Duplicate it with `action=status` / `action=sleep` if you want.
+
+Rotate the token with `make wake-shortcut FLAGS=--rotate` and update the header in the Shortcut.
+
+`make wake-logs` shows the bot's recent requests if something doesn't respond.
 
 ## Switching agent provider
 

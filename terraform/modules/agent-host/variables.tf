@@ -49,3 +49,14 @@ variable "vpc_cidr" {
   type        = string
   default     = "10.42.0.0/16"
 }
+
+variable "idle_stop_minutes" {
+  description = "The host powers itself off (instance stops) after this many minutes without agent activity. 0 disables."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.idle_stop_minutes == 0 || var.idle_stop_minutes >= 15
+    error_message = "Use 0 (off) or at least 15 minutes."
+  }
+}

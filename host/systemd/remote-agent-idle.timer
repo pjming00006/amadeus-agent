@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodic idle check for the agent host
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

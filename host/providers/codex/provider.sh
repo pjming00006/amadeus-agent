@@ -30,3 +30,7 @@ provider_serve() {
   cd "$(workdir)" || return
   codex
 }
+
+provider_last_activity() {
+  find "$HOME/.codex/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+}

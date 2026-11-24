@@ -95,6 +95,20 @@ repo-add: host-ids ## Give the agent one GitHub repo: REPO=owner/name (deploy ke
 shell: host-ids ## Plain shell on the host via SSM
 	$(AWS) ssm start-session --target $(INSTANCE_ID)
 
+##@ Wake from phone (Telegram bot / iOS Shortcut)
+WAKE = ./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,wake_secrets_prefix)"
+
+telegram-setup: host-ids ## Store the Telegram bot token in SSM and register the webhook (FLAGS=--new-token)
+	$(WAKE) telegram $(FLAGS)
+
+wake-shortcut: host-ids ## Create the Shortcut token, copy it to the clipboard, show the URL (FLAGS=--rotate)
+	$(WAKE) shortcut $(FLAGS)
+
+wake-logs: host-ids ## Recent wake bot logs
+	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
+	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
+	  | tr '\t' '\n' | grep -vE '^(START|END|REPORT|Duration|Billed|Memory|Max Memory|Init Duration|$$)'
+
 ##@ Quality
 fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
@@ -103,9 +117,10 @@ validate: ## fmt check + validate every root module (no backend needed)
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
-	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh
+	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh scripts/*.sh
+	$(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/handler.py
 
 help:
-	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-10s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell fmt validate help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs fmt validate help

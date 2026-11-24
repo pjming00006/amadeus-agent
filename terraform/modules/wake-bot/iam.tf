@@ -1,0 +1,95 @@
+data "aws_region" "current" {}
+data "aws_caller_identity" "current" {}
+
+locals {
+  account      = data.aws_caller_identity.current.account_id
+  region       = data.aws_region.current.region
+  function_arn = "arn:aws:lambda:${local.region}:${local.account}:function:${var.name}"
+}
+
+data "aws_iam_policy_document" "assume_lambda" {
+  statement {
+    actions = ["sts:AssumeRole"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "bot" {
+  name               = var.name
+  assume_role_policy = data.aws_iam_policy_document.assume_lambda.json
+}
+
+data "aws_iam_policy_document" "bot" {
+  statement {
+    sid       = "PowerThisInstanceOnly"
+    actions   = ["ec2:StartInstances", "ec2:StopInstances"]
+    resources = ["arn:aws:ec2:${local.region}:${local.account}:instance/${var.instance_id}"]
+  }
+
+  # DescribeInstances has no resource-level permissions.
+  statement {
+    sid       = "DescribeInstances"
+    actions   = ["ec2:DescribeInstances"]
+    resources = ["*"]
+  }
+
+  # The instance's encrypted volumes use the AWS-managed EBS key; starting it needs a grant.
+  statement {
+    sid       = "StartEncryptedVolumes"
+    actions   = ["kms:CreateGrant"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ec2.${local.region}.amazonaws.com"]
+    }
+
+    condition {
+      test     = "Bool"
+      variable = "kms:GrantIsForAWSResource"
+      values   = ["true"]
+    }
+  }
+
+  statement {
+    sid       = "ReadOwnSecrets"
+    actions   = ["ssm:GetParameter"]
+    resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}/secrets/*"]
+  }
+
+  statement {
+    sid       = "DecryptOwnSecureStrings"
+    actions   = ["kms:Decrypt"]
+    resources = ["*"]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["ssm.${local.region}.amazonaws.com"]
+    }
+  }
+
+  # Async self-invoke that reports back once the host is up.
+  statement {
+    sid       = "InvokeSelf"
+    actions   = ["lambda:InvokeFunction"]
+    resources = [local.function_arn]
+  }
+
+  statement {
+    sid       = "WriteOwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.bot.arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "bot" {
+  name   = var.name
+  role   = aws_iam_role.bot.id
+  policy = data.aws_iam_policy_document.bot.json
+}

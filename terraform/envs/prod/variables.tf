@@ -24,3 +24,21 @@ variable "instance_type" {
   type    = string
   default = "t4g.small"
 }
+
+variable "idle_stop_minutes" {
+  description = "Stop the instance after this many minutes without agent activity. 0 = always on."
+  type        = number
+  default     = 0
+}
+
+variable "telegram_user_ids" {
+  description = "Telegram user IDs allowed to use the wake bot (not secret). Send the bot any message to learn yours."
+  type        = list(string)
+  default     = []
+}
+
+variable "wake_open_url" {
+  description = "Link the wake bot sends when the host is up, e.g. your claude.ai/code?environment=... URL."
+  type        = string
+  default     = "https://claude.ai/code"
+}

@@ -6,6 +6,8 @@
 #   provider_login     interactive subscription login           (runs as agent user, needs a TTY)
 #   provider_status    print auth state; exit 0 if logged in     (runs as agent user)
 #   provider_serve     foreground process that serves sessions   (runs as agent user, inside tmux)
+# and optionally:
+#   provider_last_activity  epoch seconds of the agent's last activity (for idle auto-stop)
 #
 # Everything provider-specific stays in that file. Switching providers means
 # changing `agent_provider` in Terraform and running `make deploy`.
@@ -25,6 +27,7 @@ AGENT_HOME=/srv/agent/home
 CONFIG=/etc/remote-agent/config.json
 UNIT=remote-agent.service
 TMUX_SOCKET=agent
+IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 
 log() { printf '[agentctl] %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -89,10 +92,15 @@ EOF
 }
 
 install_unit() {
-  sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
-    "$RA_ROOT/systemd/$UNIT" >/etc/systemd/system/$UNIT
+  local u
+  for u in "$UNIT" "${IDLE_UNITS[@]}"; do
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
+      "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
+  done
   systemctl daemon-reload
   systemctl enable "$UNIT" >/dev/null
+  # The timer always runs; idle-check itself does nothing when idle_stop_minutes is 0.
+  systemctl enable --now remote-agent-idle.timer >/dev/null
 }
 
 # The Claude app lists a Remote Control host by its OS hostname, so make it the
@@ -149,6 +157,7 @@ cmd_login() {
 
 cmd_status() {
   echo "provider: $(provider_name)"
+  echo "idle auto-stop: $(idle_minutes) min (0 = off)"
   systemctl --no-pager --lines=0 status "$UNIT" || true
   as_agent provider_status || true
 }
@@ -164,6 +173,40 @@ cmd_serve() {
     fi
     sleep 15
   done
+}
+
+# --- Idle auto-stop ------------------------------------------------------
+# Powers the machine off once nothing has happened for idle_stop_minutes
+# (Terraform). The instance's shutdown behavior is "stop", so this is the same
+# as `make stop`: disks and logins stay. "Activity" is the newest of: boot,
+# the provider's own last activity, an open SSM session, and CPU load.
+
+idle_minutes() { jq -r '.idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
+
+cmd_idle_check() {
+  need_root idle-check
+  local minutes now last boot provider load
+  minutes=$(idle_minutes)
+  [ "$minutes" -gt 0 ] 2>/dev/null || return 0
+  now=$(date +%s)
+  boot=$(date -d "$(uptime -s)" +%s)
+  provider=$(as_agent provider_last_activity 2>/dev/null) || provider=0
+  [[ "$provider" =~ ^[0-9]+$ ]] || provider=0
+  last=$(( boot > provider ? boot : provider ))
+
+  # Someone is on the box (make shell / login / attach).
+  if pgrep -x ssm-session-wor >/dev/null; then last=$now; fi
+  # Something is still working (builds, tests) even if the agent is quiet.
+  load=$(cut -d' ' -f2 /proc/loadavg)
+  if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; fi
+
+  local idle=$(( (now - last) / 60 ))
+  if [ "$idle" -ge "$minutes" ]; then
+    log "idle for ${idle} min (limit ${minutes}); stopping the instance"
+    systemctl poweroff
+  else
+    log "idle ${idle}/${minutes} min"
+  fi
 }
 
 cmd_attach() {
@@ -220,6 +263,7 @@ case "${1:-}" in
   login) cmd_login ;;
   status) cmd_status ;;
   serve) cmd_serve ;;
+  idle-check) cmd_idle_check ;;
   attach) cmd_attach ;;
   pubkey) cmd_pubkey ;;
   repo-key) need_root repo-key; cmd_repo_key "${2:-}" ;;
@@ -227,7 +271,7 @@ case "${1:-}" in
   restart) systemctl restart "$UNIT" ;;
   logs) journalctl -u "$UNIT" -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install|update|login|status|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
+    echo "usage: agentctl {install|update|login|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
     exit 2
     ;;
 esac

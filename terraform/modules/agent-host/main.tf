@@ -24,6 +24,9 @@ resource "aws_instance" "host" {
   vpc_security_group_ids = [aws_security_group.host.id]
   iam_instance_profile   = aws_iam_instance_profile.host.name
 
+  # Idle auto-stop powers off from inside the OS; that must stop, not terminate.
+  instance_initiated_shutdown_behavior = "stop"
+
   user_data = templatefile("${path.module}/templates/cloud-init.yaml.tftpl", {
     name           = var.name
     region         = data.aws_region.current.region

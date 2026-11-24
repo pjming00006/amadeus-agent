@@ -50,7 +50,8 @@ resource "aws_ssm_parameter" "config" {
   name = "/${var.name}/config"
   type = "String"
   value = jsonencode({
-    provider = var.agent_provider
-    settings = var.agent_settings
+    provider          = var.agent_provider
+    settings          = var.agent_settings
+    idle_stop_minutes = var.idle_stop_minutes
   })
 }

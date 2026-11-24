@@ -51,3 +51,8 @@ provider_serve() {
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
   claude "${args[@]}"
 }
+
+# Newest write to any session transcript, i.e. the last time a session did anything.
+provider_last_activity() {
+  find "$HOME/.claude/projects" -name '*.jsonl' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+}

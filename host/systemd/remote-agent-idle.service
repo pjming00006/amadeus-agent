@@ -1,0 +1,7 @@
+[Unit]
+Description=Stop the instance when the agent has been idle (agentctl idle-check)
+After=remote-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=@RA_ROOT@/bin/agentctl idle-check

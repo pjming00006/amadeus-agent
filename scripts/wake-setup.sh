@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Laptop-side setup for the wake bot (terraform/modules/wake-bot).
+# Secrets go straight into SSM SecureString parameters; nothing is written to
+# disk or printed. Safe to re-run: existing secrets are reused.
+#
+# Usage: wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> telegram [--new-token]
+#        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> shortcut [--rotate]
+set -euo pipefail
+
+aws=$1 region=$2 url=${3%/} prefix=$4 cmd=${5:-} flag=${6:-}
+[ -n "$url" ] && [ -n "$prefix" ] || { echo "error: wake bot not deployed yet (run make apply)" >&2; exit 1; }
+
+get_secret() {
+  "$aws" --region "$region" ssm get-parameter --name "$prefix/$1" --with-decryption \
+    --query Parameter.Value --output text 2>/dev/null || true
+}
+
+# Value arrives on stdin and goes to SSM through a 0600 temp file, so it never
+# appears in a process list or shell history.
+put_secret() {
+  local name=$1 tmp rc=0
+  tmp=$(umask 077; mktemp)
+  python3 -c 'import json,sys; print(json.dumps({"Name": sys.argv[1], "Type": "SecureString", "Overwrite": True, "Value": sys.stdin.read().rstrip("\n")}))' \
+    "$prefix/$name" >"$tmp"
+  "$aws" --region "$region" ssm put-parameter --cli-input-json "file://$tmp" >/dev/null || rc=$?
+  rm -f "$tmp"
+  [ "$rc" -eq 0 ] || { echo "error: could not store $prefix/$name" >&2; exit 1; }
+  echo "stored $prefix/$name"
+}
+
+random_secret() { python3 -c 'import secrets; print(secrets.token_urlsafe(32))'; }
+
+# telegram_api METHOD JSON: calls the Bot API with the token from SSM, keeping
+# the token out of argv (curl reads the URL from a process-substitution config).
+telegram_api() {
+  local token=$1 method=$2 body=$3
+  curl -fsS -K <(printf 'url = "https://api.telegram.org/bot%s/%s"\n' "$token" "$method") \
+    -H 'Content-Type: application/json' --data @- <<<"$body"
+}
+
+setup_telegram() {
+  local token webhook_secret
+  token=$(get_secret telegram-bot-token)
+  if [ -z "$token" ] || [ "$flag" = --new-token ]; then
+    echo "Paste the bot token from @BotFather (input hidden):"
+    read -rs token
+    echo
+    [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { echo "error: that doesn't look like a bot token" >&2; exit 1; }
+    put_secret telegram-bot-token <<<"$token"
+  else
+    echo "using the bot token already in SSM (pass --new-token to replace it)"
+  fi
+
+  webhook_secret=$(get_secret telegram-webhook-secret)
+  if [ -z "$webhook_secret" ]; then
+    webhook_secret=$(random_secret)
+    put_secret telegram-webhook-secret <<<"$webhook_secret"
+  fi
+
+  local me
+  me=$(telegram_api "$token" getMe '{}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["username"])')
+
+  telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message"],"drop_pending_updates":true}' \
+    "$url" "$webhook_secret")" >/dev/null
+  telegram_api "$token" setMyCommands '{"commands":[{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"sleep","description":"Stop the host"}]}' >/dev/null
+  echo "webhook registered for @$me -> $url/telegram"
+  cat <<EOF
+
+Next:
+  1. In Telegram, open https://t.me/$me and send /status.
+  2. The bot replies with your user ID (until you're on the allowlist).
+  3. Add it to terraform/envs/prod/terraform.tfvars:  telegram_user_ids = ["<id>"]
+  4. make apply, then send /status again.
+EOF
+}
+
+setup_shortcut() {
+  local token
+  token=$(get_secret wake-token)
+  if [ -z "$token" ] || [ "$flag" = --rotate ]; then
+    token=$(random_secret)
+    put_secret wake-token <<<"$token"
+  fi
+  if command -v pbcopy >/dev/null; then
+    printf '%s' "$token" | pbcopy
+    echo "wake token copied to the clipboard (not printed)."
+  else
+    echo "no pbcopy here; read it with: aws ssm get-parameter --with-decryption --name $prefix/wake-token" >&2
+  fi
+  cat <<EOF
+
+iOS Shortcut "Wake agent" (README: "Waking from your phone"):
+  URL:     $url/shortcut?action=wake      (also: status, sleep)
+  Method:  GET
+  Header:  X-Wake-Token = <paste from clipboard>
+EOF
+}
+
+case "$cmd" in
+  telegram) setup_telegram ;;
+  shortcut) setup_shortcut ;;
+  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]}" >&2; exit 2 ;;
+esac

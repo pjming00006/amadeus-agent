@@ -1,0 +1,44 @@
+variable "name" {
+  description = "Name prefix for the bot's resources. Its secrets live under /<name>/secrets/ in SSM."
+  type        = string
+}
+
+variable "instance_id" {
+  description = "EC2 instance the bot may start, stop and describe."
+  type        = string
+}
+
+variable "host_label" {
+  description = "How the bot refers to the host in replies."
+  type        = string
+  default     = "agent host"
+}
+
+variable "telegram_user_ids" {
+  description = "Telegram user IDs allowed to control the host. The bot tells an unknown user their ID."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for id in var.telegram_user_ids : can(regex("^[0-9]+$", id))])
+    error_message = "Telegram user IDs are numbers, e.g. \"123456789\"."
+  }
+}
+
+variable "open_url" {
+  description = "Link the bot sends once the host is up (e.g. the claude.ai/code environment URL)."
+  type        = string
+  default     = "https://claude.ai/code"
+}
+
+variable "idle_stop_minutes" {
+  description = "Shown in status replies; the host enforces it. 0 means the host never stops itself."
+  type        = number
+  default     = 0
+}
+
+variable "log_retention_days" {
+  description = "CloudWatch log retention for the function."
+  type        = number
+  default     = 14
+}
