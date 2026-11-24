@@ -304,6 +304,21 @@ class Bridge:
         for m in r.get("Messages", []):
             self.dispatch(m)
 
+    def run(self, refresh_allowed=None, stop=None, wait=20, backoff=5):
+        """Main loop. Never lets an AWS/network error end the process: the worker may be
+        in the middle of an agent turn whose message is already deleted, and exiting
+        would lose it. Log, back off briefly, go on; only the worker decides a turn's fate."""
+        refreshed = time.monotonic()
+        while not (stop and stop.is_set()):
+            try:
+                if refresh_allowed and time.monotonic() - refreshed > 300:
+                    refreshed = time.monotonic()
+                    refresh_allowed()
+                self.poll(wait)
+            except Exception as e:  # noqa: BLE001
+                log(f"poll error (retrying in {backoff} s): {e!r}")
+                time.sleep(backoff)
+
     def dispatch(self, m):
         mid, receipt = m["MessageId"], m["ReceiptHandle"]
         with self.cond:
@@ -390,13 +405,11 @@ def main():
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
 
-    refreshed = time.monotonic()
-    while True:
-        # Pick up allowlist changes from `make apply` without a restart.
-        if time.monotonic() - refreshed > 300:
-            bridge.allowed = {str(u) for u in (load_chat_config() or cfg).get("telegram_user_ids", [])}
-            refreshed = time.monotonic()
-        bridge.poll()
+    def refresh_allowed():
+        # Picks up allowlist changes from `make apply` without a restart.
+        bridge.allowed = {str(u) for u in (load_chat_config() or cfg).get("telegram_user_ids", [])}
+
+    bridge.run(refresh_allowed)
 
 
 if __name__ == "__main__":

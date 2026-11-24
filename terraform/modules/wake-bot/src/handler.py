@@ -271,8 +271,10 @@ def forward_to_chat(chat_id, user_id, msg, text):
 def host_report(chat_id, user_id, msg, text):
     """/host: the bridge on the host answers it (it reads /proc there), but only a
     running host can. Don't queue it or wake the host just to report on it."""
+    if not CHAT_QUEUE_URL:
+        return telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't report. Try /status.")
     state = instance()["State"]["Name"]
-    if state != "running" or not CHAT_QUEUE_URL:
+    if state != "running":
         hint = "it's starting; try /host in a minute" if state == "pending" else "/wake to start it"
         return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; {hint}.")
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({

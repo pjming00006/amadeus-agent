@@ -141,6 +141,34 @@ class BridgeTest(unittest.TestCase):
         self.bridge.poll(wait=0.05)
         self.assertEqual(self.agent_log, ["first", "second", "third"])
 
+    def test_sqs_error_mid_turn_does_not_stop_the_bridge(self):
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])  # the slow turn is running
+        real = self.sqs.receive_message
+        calls = []
+
+        def flaky(**kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise ConnectionError("network blip")
+            return real(**kw)
+
+        self.sqs.receive_message = flaky
+        self.sqs.send("/host")
+        stop = threading.Event()
+        loop = threading.Thread(target=self.bridge.run, kwargs={"stop": stop, "wait": 0.05, "backoff": 0.05})
+        loop.start()
+        try:
+            end = time.monotonic() + 10
+            while "reply to first" not in self.tg.texts():
+                self.assertLess(time.monotonic(), end, f"timed out; sent={self.tg.texts()}")
+                time.sleep(0.02)
+        finally:
+            stop.set()
+            loop.join()
+        self.assertGreater(len(calls), 1, "the loop didn't retry after the error")
+        self.assertTrue(any(t.startswith("HOST REPORT") for t in self.tg.texts()))
+
     def test_waiting_messages_survive_a_bridge_restart(self):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
