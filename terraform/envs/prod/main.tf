@@ -41,5 +41,7 @@ module "wake_bot" {
     project          = "${var.name}-deploy"
     parameter_prefix = "/${var.name}-deploy"
     github_repo      = var.github_repo
+    # The dev jobs' PR token (make github-pr-token), so /deploy can show main with Deploy buttons.
+    github_token_parameter = "/${var.name}/secrets/github-pr-token"
   } : null
 }
