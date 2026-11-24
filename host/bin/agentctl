@@ -30,6 +30,11 @@ UNIT=remote-agent.service
 TMUX_SOCKET=agent
 IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 CHAT_UNIT=remote-agent-chat.service
+# Deferred restart: when install needs a restart while someone is chatting, it
+# leaves this flag instead and idle-check restarts once the agent is quiet.
+# /run is tmpfs, so a reboot (which restarts the service anyway) clears it.
+RESTART_FLAG=/run/remote-agent/restart-pending
+RESTART_QUIET_MINUTES=10
 
 log() { printf '[agentctl] %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -126,8 +131,46 @@ set_hostname() {
 
 fingerprint() { { hostname; cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null; } | sha256sum; }
 
+# Epoch seconds of the agent's last activity (0 if unknown).
+agent_last_activity() {
+  local t
+  t=$(as_agent provider_last_activity 2>/dev/null) || t=0
+  [[ "$t" =~ ^[0-9]+$ ]] || t=0
+  printf '%s' "$t"
+}
+
+# True when the agent hasn't written anything for RESTART_QUIET_MINUTES.
+agent_quiet() {
+  local last; last=$(agent_last_activity)
+  [ $(( $(date +%s) - last )) -ge $(( RESTART_QUIET_MINUTES * 60 )) ]
+}
+
+restart_service() {
+  systemctl restart "$UNIT"
+  rm -f "$RESTART_FLAG"
+  log "service restarted${1:+ ($1)}"
+}
+
+# Called by idle-check: performs a deferred restart once the agent is quiet.
+pending_restart_check() {
+  [ -f "$RESTART_FLAG" ] || return 0
+  if ! systemctl is-active --quiet "$UNIT"; then
+    rm -f "$RESTART_FLAG"
+  elif agent_quiet; then
+    restart_service "deferred since $(cat "$RESTART_FLAG")"
+  else
+    log "restart pending (since $(cat "$RESTART_FLAG")); agent active in the last ${RESTART_QUIET_MINUTES} min"
+  fi
+}
+
 cmd_install() {
   need_root install
+  local now=0
+  case "${1:-}" in
+    --now) now=1 ;;
+    "") ;;
+    *) die "usage: agentctl install [--now]" ;;
+  esac
   local before; before=$(fingerprint)
   refresh_config
   set_hostname
@@ -139,10 +182,21 @@ cmd_install() {
   install_unit
   if ! as_agent provider_status >/dev/null 2>&1; then
     log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
-  elif [ "$before" != "$(fingerprint)" ] || ! systemctl is-active --quiet "$UNIT"; then
+  elif ! systemctl is-active --quiet "$UNIT"; then
+    restart_service "was not running"
+  elif [ "$before" != "$(fingerprint)" ] || [ -f "$RESTART_FLAG" ]; then
     # Only restart when config/unit/provider changed: restarts end open sessions.
-    systemctl restart "$UNIT"
-    log "service restarted"
+    # If the agent is in use, defer to idle-check so the deploy doesn't cut off
+    # the session it was started from. --now forces it.
+    if [ "$now" -eq 1 ]; then
+      restart_service "--now"
+    elif agent_quiet; then
+      restart_service
+    else
+      mkdir -p "$(dirname "$RESTART_FLAG")"
+      [ -f "$RESTART_FLAG" ] || date -u +%Y-%m-%dT%H:%M:%SZ >"$RESTART_FLAG"
+      log "restart deferred: agent active in the last ${RESTART_QUIET_MINUTES} min; idle-check restarts it once quiet (force: agentctl install --now)"
+    fi
   else
     log "no service-affecting changes; open sessions left running"
   fi
@@ -151,7 +205,7 @@ cmd_install() {
 cmd_update() {
   need_root update
   /usr/local/sbin/remote-agent-fetch
-  exec /opt/remote-agent/bin/agentctl install
+  exec /opt/remote-agent/bin/agentctl install "$@"
 }
 
 cmd_login() {
@@ -159,13 +213,14 @@ cmd_login() {
   [ -t 0 ] || die "login is interactive; run it from an SSM session (make login)"
   systemctl stop "$UNIT" 2>/dev/null || true
   # Restart the service however login ends, including Ctrl-C.
-  trap 'systemctl restart "$UNIT"; log "service restarted"' EXIT
+  trap 'restart_service' EXIT
   as_agent provider_login
 }
 
 cmd_status() {
   echo "provider: $(provider_name)"
   echo "idle auto-stop: $(idle_minutes) min (0 = off)"
+  if [ -f "$RESTART_FLAG" ]; then echo "restart pending since $(cat "$RESTART_FLAG")"; fi
   systemctl --no-pager --lines=0 status "$UNIT" || true
   as_agent provider_status || true
 }
@@ -193,13 +248,14 @@ idle_minutes() { jq -r '.idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0
 
 cmd_idle_check() {
   need_root idle-check
+  # Before the auto-stop check: deferred restarts must also run when auto-stop is off.
+  pending_restart_check
   local minutes now last boot provider load
   minutes=$(idle_minutes)
   [ "$minutes" -gt 0 ] 2>/dev/null || return 0
   now=$(date +%s)
   boot=$(date -d "$(uptime -s)" +%s)
-  provider=$(as_agent provider_last_activity 2>/dev/null) || provider=0
-  [[ "$provider" =~ ^[0-9]+$ ]] || provider=0
+  provider=$(agent_last_activity)
   last=$(( boot > provider ? boot : provider ))
 
   # Someone is on the box (make shell / login / attach).
@@ -256,6 +312,13 @@ cmd_clone() {
     [ -f "$KEY" ] || { echo "no deploy key for $REPO; run: agentctl repo-key $REPO" >&2; exit 1; }
     ssh_cmd="ssh -i $KEY -o IdentitiesOnly=yes"
     if [ -d "$DEST/.git" ]; then
+      # An existing clone may use HTTPS (e.g. a temporary token): move it to the deploy key.
+      url="git@github.com:$REPO.git"
+      if [ "$(git -C "$DEST" remote get-url origin)" != "$url" ]; then
+        echo "switching origin from $(git -C "$DEST" remote get-url origin | sed -E "s#//[^@/]*@#//#") to $url"
+        git -C "$DEST" remote set-url origin "$url"
+      fi
+      git -C "$DEST" config core.sshCommand "$ssh_cmd"
       git -C "$DEST" pull --ff-only
     else
       GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:$REPO.git" "$DEST"
@@ -266,8 +329,8 @@ cmd_clone() {
 }
 
 case "${1:-}" in
-  install) cmd_install ;;
-  update) cmd_update ;;
+  install) cmd_install "${2:-}" ;;
+  update) cmd_update "${@:2}" ;;
   login) cmd_login ;;
   status) cmd_status ;;
   serve) cmd_serve ;;
@@ -276,10 +339,10 @@ case "${1:-}" in
   pubkey) cmd_pubkey ;;
   repo-key) need_root repo-key; cmd_repo_key "${2:-}" ;;
   clone) need_root clone; cmd_clone "${2:-}" ;;
-  restart) systemctl restart "$UNIT" ;;
+  restart) need_root restart; restart_service ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install|update|login|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
     exit 2
     ;;
 esac

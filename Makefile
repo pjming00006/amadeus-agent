@@ -62,8 +62,8 @@ plan: ## terraform plan
 apply: ## terraform apply (infra + upload host/ bundle + config)
 	$(TF) apply
 
-deploy: apply host-ids ## Apply, then make the running host pull the new bundle/config
-	$(EXEC) agentctl update
+deploy: apply host-ids ## Apply, then make the running host pull the new bundle/config (NOW=1: restart even mid-session)
+	$(EXEC) agentctl update $(if $(NOW),--now)
 
 ##@ Power (instance stops; data volume and logins persist)
 start: host-ids ## Start the instance

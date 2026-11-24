@@ -96,7 +96,7 @@ flowchart TB
 
   subgraph agentctl["host/bin/agentctl (provider-neutral)"]
     serve["serve: loop provider_serve"]
-    idlechk["idle-check: provider_last_activity,<br/>SSM sessions, CPU load"]
+    idlechk["idle-check: deferred restart,<br/>provider_last_activity, SSM sessions, CPU load"]
     install["install / update / login / status<br/>repo-key / clone"]
   end
 
@@ -271,8 +271,12 @@ flowchart LR
   run --> fetch["remote-agent-fetch<br/>S3 → /opt/remote-agent"]
   fetch --> inst["agentctl install<br/>hostname, units, provider_install"]
   inst --> restart{"config / unit / provider<br/>changed?"}
-  restart -->|yes| rs["restart remote-agent.service"]
   restart -->|no| keep["leave Remote Control sessions running"]
+  restart -->|yes| active{"agent active in last 10 min<br/>(and no --now)?"}
+  active -->|no| rs["restart remote-agent.service"]
+  active -->|yes| pend["write /run/remote-agent/restart-pending"]
+  pend --> idle["idle-check (every 5 min):<br/>restart once quiet 10 min"]
+  idle --> rs
   inst --> chatrs["restart remote-agent-chat"]
 ```
 

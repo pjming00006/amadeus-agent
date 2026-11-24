@@ -177,12 +177,17 @@ make init ENV=account && make apply ENV=account
 | `make state`   | running / stopped                                       |
 | `make status`  | Service + auth status                                   |
 | `make attach`  | Watch the agent's tmux console (detach: `Ctrl-b d`)     |
-| `make deploy`  | Ship changes to `host/` or `agent_settings`/provider    |
+| `make deploy`  | Ship changes to `host/` or `agent_settings`/provider (`NOW=1`: restart even mid-session) |
 | `make repo-add REPO=o/r` | Give the agent write access to one repo + clone it |
 | `make shell`   | Root-capable shell (then `sudo -iu agent`)              |
 | `make telegram-setup` / `make wake-shortcut` | Phone wake setup (see below) |
 
 From your phone you can also start/stop the instance in the AWS Console app.
+
+`make deploy` only restarts the agent service (ending open Remote Control sessions) when the hostname,
+config, service unit or `provider.sh` changed. If the agent was active in the last 10 minutes, it doesn't
+restart right away: it marks a restart as pending (shown by `make status`), and the 5-minute idle check
+restarts the service once the agent has been quiet for 10 minutes. `make deploy NOW=1` restarts immediately.
 
 ## Waking from your phone
 
