@@ -352,15 +352,36 @@ at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so 
 A deploy doesn't restart the worker mid-job; it picks up new code after the job. While a job runs, idle
 auto-stop counts the host as busy.
 
-**One-time: PR token.** Pushing uses the deploy key, but opening PRs needs the GitHub API. After deploying,
-run `make github-pr-token` and paste a **fine-grained** token limited to the agent's repos with only
-*Pull requests: Read and write*. It's stored in SSM `/<name>/secrets/github-pr-token`, which the host
-reads. Without it, jobs still run and send a compare link instead of a PR. The token is yours, so the
-reviewer's verdicts are posted as comment reviews (GitHub doesn't let a PR's author approve it).
-Note that any process on the host can read this token through the instance role, the same as the bot token,
-and PRs and reviews it posts show **you** as the author. A hijacked agent could comment on, edit or close PRs
-in your name, but not push or merge with this permission alone. Scope it to the agent's repos and keep the
-expiry short.
+**One-time: GitHub App (recommended).** Pushing uses the deploy key, but opening PRs and posting reviews
+needs the GitHub API. With a GitHub App, PRs, reviews and the job's commits show up as **`<app-slug>[bot]`**
+instead of you:
+
+1. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**. Any name (it becomes the
+   bot's name), any homepage URL, **Webhook: off** (uncheck *Active*).
+2. Repository permissions: **Pull requests: Read and write**, **Contents: Read-only**,
+   **Metadata: Read-only**. Nothing else; no account permissions. *Only on this account.*
+3. Create it, note the **App ID**, and **Generate a private key** (downloads a `.pem`).
+4. **Install App** → your account → *Only select repositories* → only the repos the agent works on.
+5. `make github-app`: asks for the App ID and the `.pem` path and stores both as SSM SecureStrings
+   (`/<name>/secrets/github-app-id`, `/<name>/secrets/github-app-private-key`), which the host reads.
+   Nothing is printed. Delete the downloaded `.pem` afterwards.
+6. Optional, once a job has opened a PR as the bot: drop the PAT fallback with
+   `aws ssm delete-parameter --name /<name>/secrets/github-pr-token` and revoke the token on GitHub.
+
+Per job, the worker signs a short JWT with the App key, looks up the App's installation on the repo and
+mints an installation token limited to that repo (re-minted after 50 minutes; tokens last an hour).
+The job log says which identity it used. Any process on the host can read the App key through the
+instance role, so a hijacked agent could act as the App on the repos it's installed on: keep the
+permissions above minimal and the installation to the agent's repos. Reviews are still posted as comment
+reviews: the bot opened the PR, and GitHub doesn't let a PR's author approve it.
+
+**Fallback: PR token.** Without the App secrets (or if the App isn't installed on a job's repo), jobs use
+a fine-grained token: run `make github-pr-token` and paste a token limited to the agent's repos with only
+*Pull requests: Read and write* and *Contents: Read-only* (GitHub refuses to open a PR without it:
+`422 not all refs are readable`). It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
+posts show **you** as the author, and a hijacked agent could comment on, edit or close PRs in your name
+(but not push or merge with these permissions alone). Scope it to the agent's repos and keep the expiry
+short. With neither the App nor the token, jobs still run and send a compare link instead of a PR.
 
 Job worktrees share the clone's `.venv`, so run `make dev` once in each `~/workspace` clone that has it;
 `make validate` then works for both agents.

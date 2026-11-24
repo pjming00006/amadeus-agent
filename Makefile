@@ -109,6 +109,9 @@ wake-shortcut: host-ids ## Create the Shortcut token, copy it to the clipboard, 
 github-pr-token: host-ids ## Store a fine-grained GitHub token so dev jobs can open PRs (README: "Dev jobs")
 	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-pr-token
 
+github-app: host-ids ## Store a GitHub App's ID + private key so dev jobs post as the App bot (README: "Dev jobs")
+	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-app
+
 wake-logs: host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
@@ -144,4 +147,4 @@ validate: ## fmt check + validate every root module (no backend needed)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut wake-logs deploy-key deploy-sync lock fmt validate help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut github-pr-token github-app wake-logs deploy-key deploy-sync lock fmt validate help
