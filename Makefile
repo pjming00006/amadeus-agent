@@ -111,7 +111,9 @@ wake-logs: host-ids ## Recent wake bot logs
 	  | tr '\t' '\n' | grep -vE '^(START|END|REPORT|Duration|Billed|Memory|Max Memory|Init Duration|$$)'
 
 ##@ Telegram /deploy (one-time; README: "Deploying from Telegram")
-DEPLOY_SETUP = ./scripts/deploy-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,deploy_parameter_prefix)"
+# The SSM path comes from envs/deployer, which exists before Telegram deploys are enabled in prod.
+DEPLOY_PREFIX = $(shell $(TF_ENV) $(TERRAFORM) -chdir=terraform/envs/deployer output -raw parameter_prefix 2>/dev/null)
+DEPLOY_SETUP  = ./scripts/deploy-setup.sh $(VENV)/bin/aws $(REGION) "$(DEPLOY_PREFIX)"
 
 deploy-key: host-ids ## Read-only GitHub deploy key for CodeBuild, stored in SSM (FLAGS=--rotate)
 	$(DEPLOY_SETUP) key $(FLAGS)

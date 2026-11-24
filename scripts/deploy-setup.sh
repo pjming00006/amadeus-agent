@@ -8,6 +8,12 @@
 set -euo pipefail
 
 aws=$1 region=$2 prefix=$3 cmd=${4:-} flag=${5:-}
+if [[ ! "$prefix" =~ ^/[A-Za-z0-9_.-]+$ ]]; then
+  # sync --if-enabled runs on every prod `make apply`: stay quiet until the deployer exists.
+  [ "${5:-}" = --if-enabled ] && exit 0
+  echo "error: no deployer SSM path (apply envs/deployer first: make init ENV=deployer && make apply ENV=deployer)" >&2
+  exit 1
+fi
 prod_tfvars=terraform/envs/prod/terraform.tfvars
 deployer_tfvars=terraform/envs/deployer/terraform.tfvars
 
