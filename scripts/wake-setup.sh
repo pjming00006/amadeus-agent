@@ -64,12 +64,19 @@ setup_telegram() {
     "$url" "$webhook_secret")" >/dev/null
   telegram_api "$token" setMyCommands '{"commands":[{"command":"new","description":"Fresh conversation (optionally: /new <agent>)"},{"command":"agent","description":"Current agent and conversation"},{"command":"tasks","description":"Scheduled tasks"},{"command":"cancel","description":"Delete a task: /cancel <id>"},{"command":"at","description":"One-time task: /at in 2h: <prompt>"},{"command":"every","description":"Recurring: /every weekday 09:00: <prompt>"},{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"sleep","description":"Stop the host"}]}' >/dev/null
   echo "webhook registered for @$me -> $url/telegram"
+
+  # The allowlist steps are only needed the first time (no user IDs yet).
+  local tfvars=terraform/envs/prod/terraform.tfvars
+  if grep -Eq '^[[:space:]]*telegram_user_ids[[:space:]]*=[[:space:]]*\[[[:space:]]*"' "$tfvars" 2>/dev/null; then
+    echo "allowlist already set in $tfvars: nothing else to do (send /status to @$me to check)."
+    return
+  fi
   cat <<EOF
 
-Next:
+First-time setup (only until your Telegram user ID is on the allowlist):
   1. In Telegram, open https://t.me/$me and send /status.
-  2. The bot replies with your user ID (until you're on the allowlist).
-  3. Add it to terraform/envs/prod/terraform.tfvars:  telegram_user_ids = ["<id>"]
+  2. The bot replies with your user ID.
+  3. Add it to $tfvars:  telegram_user_ids = ["<id>"]
   4. make apply, then send /status again.
 EOF
 }

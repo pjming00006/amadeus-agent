@@ -248,7 +248,8 @@ queue, the host wakes, and the answer arrives a minute or two later.
 - Conversations are listed in `~/.local/state/remote-agent/telegram-chats.json`; they're normal Claude
   sessions in `~/workspace`, so you can also resume one from the box. `make logs` shows the bridge's log.
 - After deploying a new bot feature, run `make telegram-setup` once more: it refreshes the command menu and
-  which update types Telegram sends (button taps need it).
+  which update types Telegram sends (button taps need it). The user-ID / allowlist steps are first-time only;
+  once `telegram_user_ids` is set, the script says so and skips them.
 
 ### Scheduled tasks
 
