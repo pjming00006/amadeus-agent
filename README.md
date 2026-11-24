@@ -207,11 +207,13 @@ How it stays safe when the agent writes the code:
 - **You pick the commit.** Only your allowlisted Telegram account can trigger a deploy, for an exact commit on `main`
   you reviewed. The agent can push code but can't deploy it. GitHub Actions never gets AWS credentials.
 - **The deploy steps aren't in the repo.** A CodeBuild project in a separate stack (`envs/deployer`, applied from
-  the laptop only) runs them, so a commit can't change how it's deployed.
+  the laptop only) runs them, so a commit can't change how it's deployed. The permissions boundary lets only the
+  bot start builds, and only with a commit, `now` and the chat ID: no overriding the build steps, source or image.
 - **Limited permissions.** The deploy role can only change this project's resources. A permissions boundary caps
   every prod IAM role, so a commit can't give the host or the bot more access. Laptop-only: new IAM roles or trust
   policies, the boundary, the deployer itself, new or terminated instances, deleted volumes, inbound ports.
 - **No destroys.** If the plan would destroy or replace anything, the deploy stops and tells you to use the laptop.
+  (Except the host code bundle in S3, which is replaced on every `host/` change by design.)
 
 One-time setup (laptop):
 1. `cp terraform/envs/deployer/backend.hcl.example terraform/envs/deployer/backend.hcl` and the same for
@@ -223,6 +225,9 @@ One-time setup (laptop):
    Then run `make deploy`. This adds the boundary to the prod roles and turns on `/deploy`. From then on, every
    `make apply` also copies your prod `terraform.tfvars` to SSM, so Telegram deploys use the same settings.
 5. Run `make telegram-setup` again to add `/deploy` to the bot's menu.
+6. Check the guardrails once: `/deploy <commit>` should work, and the IAM policy simulator
+   (`aws iam simulate-principal-policy` on the `remote-agent-wake` role) should deny `codebuild:StartBuild` when
+   `codebuild:source.buildspec` is set, and deny it for the `remote-agent-host` role.
 
 If a Telegram deploy fails with AccessDenied, the change needs a permission the deployer doesn't have. Deploy it from
 the laptop, or add the permission in `terraform/modules/deployer/` (`iam.tf` for the deployer,

@@ -5,6 +5,7 @@
 #
 # It lists what the prod roles use today. If a new feature needs another
 # action, add it here and apply envs/deployer from the laptop first.
+# Size: ~5.2k of IAM's 6,144-character policy limit; keep additions small.
 
 data "aws_iam_policy_document" "boundary" {
   # The SSM agent on the host (AmazonSSMManagedInstanceCore) and parameter reads.
@@ -66,6 +67,66 @@ data "aws_iam_policy_document" "boundary" {
     actions   = ["codebuild:StartBuild"]
     resources = [aws_codebuild_project.deploy.arn]
   }
+
+  # StartBuild can override the build steps, source, image and role for one
+  # build, which would run arbitrary code as the deploy role. The bot role
+  # comes from the repo (a deploy can edit its policy and code), so these caps
+  # live here, where deploys can't change them:
+  # - only the wake bot may start builds, not the host or the scheduler;
+  statement {
+    sid       = "OnlyTheBotStartsDeploys"
+    effect    = "Deny"
+    actions   = ["codebuild:*"]
+    resources = ["*"]
+
+    condition {
+      test     = "ArnNotEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.bot_role_arn]
+    }
+  }
+
+  # - and only with the per-build variables (SHA, NOW, CHAT_ID);
+  statement {
+    sid       = "OnlyPerBuildVariables"
+    effect    = "Deny"
+    actions   = ["codebuild:StartBuild"]
+    resources = ["*"]
+
+    condition {
+      test     = "ForAnyValue:StringNotEquals"
+      variable = "codebuild:environment.environmentVariables.name"
+      values   = ["SHA", "NOW", "CHAT_ID"]
+    }
+  }
+
+  # - and no other override (a Null check is the only test these keys support).
+  dynamic "statement" {
+    for_each = local.forbidden_build_overrides
+    content {
+      sid       = "NoOverride${replace(title(replace(statement.value, ".", " ")), " ", "")}"
+      effect    = "Deny"
+      actions   = ["codebuild:StartBuild"]
+      resources = ["*"]
+
+      condition {
+        test     = "Null"
+        variable = "codebuild:${statement.value}"
+        values   = ["false"]
+      }
+    }
+  }
+}
+
+locals {
+  bot_role_arn = "arn:aws:iam::${local.account}:role/${var.project}-wake"
+  forbidden_build_overrides = [
+    "source", "source.buildspec", "source.location", "source.auth.type", "source.auth.resource",
+    "secondarySources", "serviceRole", "encryptionKey",
+    "environment.image", "environment.type", "environment.computeType", "environment.privilegedMode",
+    "environment.fleet.fleetArn", "environment.certificate", "environment.registryCredential",
+    "artifacts", "secondaryArtifacts", "cache", "logsConfig",
+  ]
 }
 
 resource "aws_iam_policy" "boundary" {

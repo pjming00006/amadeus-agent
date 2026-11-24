@@ -3,9 +3,12 @@
 # - Everyday changes (host code, Lambda code, SSM config, queues, schedules,
 #   role policies within the boundary) work.
 # - Laptop-only, denied here: new IAM roles, trust policy changes, removing or
-#   editing the boundary, touching this deployer, new instances, terminating
-#   instances, deleting volumes, opening inbound ports, IMDS changes, and any
-#   EC2 change to resources not tagged Project=<project>.
+#   editing the boundary, touching this deployer, new instances, VPCs, subnets,
+#   security groups or volumes, terminating instances, deleting volumes, opening
+#   inbound ports, IMDS changes, and any EC2 change to resources not tagged
+#   Project=<project>.
+# - The boundary (boundary.tf) lets only the wake bot start builds, with no
+#   overrides beyond SHA/NOW/CHAT_ID.
 # - deploy.sh also refuses any plan that destroys or replaces a resource.
 
 locals {
@@ -93,9 +96,23 @@ data "aws_iam_policy_document" "deploy" {
   }
 
   # --- Prod stack resources -----------------------------------------------------
+  # Read anything; change only what in-place updates of the prod stack need
+  # (tags, egress rules, routes, VPC/subnet attributes, volume size, power).
+  # New network resources, instances and volumes are laptop-only. Shared
+  # account: DenyEc2OutsideProject below limits every change to Project-tagged
+  # resources.
   statement {
-    sid       = "Ec2InRegion"
-    actions   = ["ec2:*"]
+    sid = "Ec2InRegion"
+    actions = [
+      "ec2:Describe*", "ec2:Get*",
+      "ec2:CreateTags", "ec2:DeleteTags",
+      "ec2:StartInstances", "ec2:StopInstances",
+      "ec2:ModifyVolume",
+      "ec2:AuthorizeSecurityGroupEgress", "ec2:RevokeSecurityGroupEgress", "ec2:RevokeSecurityGroupIngress",
+      "ec2:UpdateSecurityGroupRuleDescriptionsEgress",
+      "ec2:CreateRoute", "ec2:ReplaceRoute", "ec2:DeleteRoute",
+      "ec2:ModifyVpcAttribute", "ec2:ModifySubnetAttribute",
+    ]
     resources = ["*"]
 
     condition {
@@ -300,6 +317,9 @@ data "aws_iam_policy_document" "deploy" {
       "ec2:AttachVolume", "ec2:DetachVolume", "ec2:ModifyVolume",
       "ec2:Delete*", "ec2:Revoke*", "ec2:Modify*", "ec2:Replace*", "ec2:Disassociate*",
       "ec2:CreateTags", "ec2:DeleteTags",
+      "ec2:AuthorizeSecurityGroupEgress", "ec2:UpdateSecurityGroupRuleDescriptionsEgress", "ec2:CreateRoute",
+      # Can expose other teams' secrets (Windows passwords, boot logs, screens).
+      "ec2:GetPasswordData", "ec2:GetConsoleOutput", "ec2:GetConsoleScreenshot",
     ]
     resources = ["*"]
 

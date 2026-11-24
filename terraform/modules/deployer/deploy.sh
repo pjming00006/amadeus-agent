@@ -33,7 +33,8 @@ trap finish EXIT
 # --- Commit --------------------------------------------------------------------
 stage="checking the commit"
 [[ "$CHAT_ID" =~ ^-?[0-9]+$ ]] || { echo "bad CHAT_ID" >&2; exit 1; }
-[[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { detail="Not a commit hash: $SHA"; exit 1; }
+# Don't echo a bad value: it may not be what the bot sent.
+[[ "$SHA" =~ ^[0-9a-f]{7,40}$ ]] || { short="?"; detail="Not a commit hash."; exit 1; }
 [ "$NOW" = 1 ] || NOW=0
 
 mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -79,11 +80,15 @@ $tf init -input=false -no-color -backend-config="bucket=$STATE_BUCKET" -backend-
 $tf plan -input=false -no-color -out=tfplan
 summary=$($tf show -json tfplan | python3 -c '
 import json, sys
+# The host bundle is content-addressed (its S3 key holds the hash), so every
+# host/ change replaces this object. Replacing it is how host code ships.
+REPLACEABLE = {"module.agent_host.aws_s3_object.host"}
 plan = json.load(sys.stdin)
 add = change = 0; gone = []
 for rc in plan.get("resource_changes", []):
     a = rc["change"]["actions"]
-    if "delete" in a: gone.append(rc["address"] + (" (replace)" if "create" in a else ""))
+    if "delete" in a and "create" in a and rc["address"] in REPLACEABLE: change += 1
+    elif "delete" in a: gone.append(rc["address"] + (" (replace)" if "create" in a else ""))
     elif "create" in a: add += 1
     elif "update" in a: change += 1
 print(f"{add} to add, {change} to change, {len(gone)} to destroy")
