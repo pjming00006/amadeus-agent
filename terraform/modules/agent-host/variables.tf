@@ -61,6 +61,12 @@ variable "idle_stop_minutes" {
   }
 }
 
+variable "deploy_log_group" {
+  description = "CloudWatch log group of the Telegram deployer's builds; the host may read it. null = no access."
+  type        = string
+  default     = null
+}
+
 variable "permissions_boundary" {
   description = "ARN of the IAM permissions boundary for the host role (set when Telegram deploys are on). null = none."
   type        = string

@@ -29,6 +29,8 @@ ${detail}}
 Log: ${build_url}"
 }
 trap finish EXIT
+# Say in the log which command stopped the build (set -e otherwise exits silently).
+trap 'echo "deploy.sh: line $LINENO: \"$BASH_COMMAND\" exited with $? (stage: $stage)" >&2' ERR
 
 # --- Commit --------------------------------------------------------------------
 stage="checking the commit"

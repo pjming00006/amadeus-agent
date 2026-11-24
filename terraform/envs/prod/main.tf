@@ -18,6 +18,7 @@ module "agent_host" {
 
   idle_stop_minutes    = var.idle_stop_minutes
   permissions_boundary = local.permissions_boundary
+  deploy_log_group     = var.telegram_deploy ? "/aws/codebuild/${var.name}-deploy" : null
 }
 
 module "wake_bot" {

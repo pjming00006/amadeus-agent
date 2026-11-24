@@ -51,6 +51,17 @@ data "aws_iam_policy_document" "host" {
       values   = ["ssm.${data.aws_region.current.region}.amazonaws.com"]
     }
   }
+
+  # Telegram /deploy build logs, so the agent can debug a failed deploy (bin/deploy-logs).
+  # Read-only: the host can't start, stop or change deploys.
+  dynamic "statement" {
+    for_each = var.deploy_log_group == null ? [] : [var.deploy_log_group]
+    content {
+      sid       = "ReadDeployLogs"
+      actions   = ["logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents"]
+      resources = ["arn:aws:logs:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:log-group:${statement.value}:*"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "host" {

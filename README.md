@@ -95,6 +95,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/common.sh         helpers for providers
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
+  bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   providers/<name>/     one provider.sh per agent (claude, codex)
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -idle.timer
 ```
@@ -228,6 +229,9 @@ One-time setup (laptop):
 6. Check the guardrails once: `/deploy <commit>` should work, and the IAM policy simulator
    (`aws iam simulate-principal-policy` on the `remote-agent-wake` role) should deny `codebuild:StartBuild` when
    `codebuild:source.buildspec` is set, and deny it for the `remote-agent-host` role.
+
+If a deploy fails, forward the ❌ message to the agent in Telegram: it can read the build log with `deploy-logs`
+(read-only; it can't start or change deploys).
 
 If a Telegram deploy fails with AccessDenied, the change needs a permission the deployer doesn't have. Deploy it from
 the laptop, or add the permission in `terraform/modules/deployer/` (`iam.tf` for the deployer,

@@ -36,6 +36,7 @@ data "aws_iam_policy_document" "boundary" {
       "scheduler:CreateSchedule", "scheduler:GetSchedule", "scheduler:UpdateSchedule",
       "scheduler:DeleteSchedule", "scheduler:ListSchedules",
       "logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents",
+      "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents",
       "ec2:DescribeInstances",
     ]
     resources = ["*"]

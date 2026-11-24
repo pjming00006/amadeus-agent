@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""deploy-logs: read the logs of Telegram /deploy builds (CodeBuild), to debug a failed deploy.
+
+  deploy-logs                 list recent builds, then print the newest one's log
+  deploy-logs BUILD           print one build's log; BUILD is the build ID, its UUID, or the
+                              console link from the Telegram failure message
+  deploy-logs BUILD --all     don't shorten the log (default: last 200 lines)
+
+Read-only: the host can read these logs but can't start, stop or change deploys.
+The copies of the deploy script that CodeBuild echoes are left out.
+"""
+
+import argparse
+import os
+import re
+import sys
+from datetime import datetime, timezone
+
+import boto3
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def env_file_defaults():
+    # Sessions outside the bridge (e.g. Remote Control) don't inherit RA_NAME/AWS_REGION.
+    try:
+        for line in open("/etc/remote-agent/env"):
+            k, _, v = line.strip().partition("=")
+            if k and v:
+                os.environ.setdefault(k, v)
+    except OSError:
+        pass
+
+
+def recent_streams(logs, group, n):
+    r = logs.describe_log_streams(logGroupName=group, orderBy="LastEventTime", descending=True, limit=n)
+    return r.get("logStreams", [])
+
+
+def events(logs, group, stream):
+    kwargs = {"logGroupName": group, "logStreamName": stream, "startFromHead": True}
+    token = None
+    while True:
+        if token:
+            kwargs["nextToken"] = token
+        r = logs.get_log_events(**kwargs)
+        for e in r.get("events", []):
+            yield from e["message"].rstrip("\n").split("\n")
+        if r.get("nextForwardToken") == token:
+            return
+        token = r.get("nextForwardToken")
+
+
+def without_script_echo(lines):
+    # CodeBuild prints the whole buildspec command (the deploy script) when it starts and
+    # again when it fails. Keep its first line and drop the rest.
+    skipping = False
+    for line in lines:
+        if not skipping and "cat >/tmp/deploy.sh <<'DEPLOY_SH_EOF'" in line:
+            skipping = True
+            yield line + "  [deploy script omitted]"
+            continue
+        if skipping:
+            if line.startswith("bash /tmp/deploy.sh"):
+                skipping = False
+            continue
+        yield line
+
+
+def main():
+    env_file_defaults()
+    p = argparse.ArgumentParser(prog="deploy-logs", description=__doc__.split("\n\n")[0])
+    p.add_argument("build", nargs="?", help="build ID, UUID or console link (default: newest build)")
+    p.add_argument("--all", action="store_true", help="print the whole log")
+    a = p.parse_args()
+
+    group = f"/aws/codebuild/{os.environ.get('RA_NAME') or 'remote-agent'}-deploy"
+    logs = boto3.client("logs", region_name=os.environ.get("AWS_REGION"))
+
+    if a.build:
+        m = UUID.search(a.build)
+        if not m:
+            sys.exit("deploy-logs: no build UUID in that argument")
+        stream = m.group(0)
+    else:
+        streams = recent_streams(logs, group, 5)
+        if not streams:
+            sys.exit(f"deploy-logs: no builds in {group} yet")
+        print("Recent builds (newest first):")
+        for s in streams:
+            t = datetime.fromtimestamp(s.get("lastEventTimestamp", 0) / 1000, timezone.utc)
+            print(f"  {s['logStreamName']}  {t:%Y-%m-%d %H:%M} UTC")
+        print()
+        stream = streams[0]["logStreamName"]
+
+    try:
+        lines = list(without_script_echo(events(logs, group, stream)))
+    except logs.exceptions.ResourceNotFoundException:
+        sys.exit(f"deploy-logs: no log for build {stream} in {group}")
+    if not a.all and len(lines) > 200:
+        print(f"[... {len(lines) - 200} earlier lines; --all for everything]")
+        lines = lines[-200:]
+    print(f"== build {stream} ==")
+    print("\n".join(lines))
+
+
+if __name__ == "__main__":
+    main()

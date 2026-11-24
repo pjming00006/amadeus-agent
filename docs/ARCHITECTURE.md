@@ -311,7 +311,7 @@ Everything after that goes through `make deploy`.
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue | touch other instances or other parameters |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks | read the webhook or Shortcut secrets, enable a task, start/stop instances |
+| Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
 | Agent on the host | push to repos that have a deploy key | reach your whole GitHub account, or deploy anything |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 

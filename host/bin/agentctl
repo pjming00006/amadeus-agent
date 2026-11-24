@@ -176,6 +176,7 @@ cmd_install() {
   set_hostname
   dpkg -s python3-boto3 >/dev/null 2>&1 || apt-get install -y -q python3-boto3 >/dev/null
   ln -sf "$RA_ROOT/bin/agent-tasks" /usr/local/bin/agent-tasks
+  ln -sf "$RA_ROOT/bin/deploy-logs" /usr/local/bin/deploy-logs
   ensure_user
   log "installing provider $(provider_name)"
   as_agent provider_install
