@@ -1,0 +1,41 @@
+# remote-agent: agent guide
+
+Terraform + host scripts for an always-on agent server on AWS. Read README.md for usage.
+
+## Requirements (owner's, don't regress)
+1. **Always on, cheap, can be switched off.** Smallest workable instance (t4g.small). `make stop` and `make start` must
+   keep the login and workspaces (persistent data volume). No NAT gateways, load balancers or other always-billing extras.
+2. **All AWS infra goes through Terraform** in the layout below. No console-created resources.
+3. **Agent provider is swappable.** Changing `agent_provider` + `make deploy` + `make login` is the whole switch.
+   Auth uses the owner's **subscription** (interactive login), never API keys.
+4. **Reachable from the Claude phone app** (Claude Code Remote Control). No inbound ports. Admin access through SSM only.
+5. **Shared AWS account.** Every resource is tagged so it's identifiable as this project's.
+
+## Layout
+```
+terraform/bootstrap/        state bucket (local state, run once)
+terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs.tf, files split by concern
+terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
+                            prod = agent host; account = account-wide guardrails (budget alerts)
+host/bin/agentctl           provider-agnostic control script (runs on the box)
+host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
+scripts/                    laptop-side helpers (dev-setup.sh)
+```
+
+## Conventions
+- **Tooling:** everything comes from `.venv/` (`make dev`). Python deps go in `requirements-dev.in`, then `make dev-lock`
+  to pin them. The Terraform version is in `.terraform-version`. Don't use system or Homebrew tools.
+- **Credentials:** AWS keys live in `~/.aws/`. `.env` (gitignored) holds only `AWS_PROFILE`. Never write or print secrets.
+  No secrets in Terraform either, since they would end up in state. Use SSM SecureString under `/<name>/secrets/` or `make login`.
+- **Tags:** `Project`, `Environment`, `ManagedBy`, `Repository`, `Stack`, set in provider `default_tags`. Where those
+  don't reach (inline volumes, launch templates), merge `var.tags`.
+- **Provider isolation:** provider-specific code goes only in `host/providers/<name>/provider.sh`. agentctl, systemd,
+  and Terraform stay provider-neutral.
+- **Host changes** ship through `make deploy` (S3 bundle + SSM). cloud-init is first-boot only and kept minimal.
+- **Terraform style:** typed variables with descriptions, `prevent_destroy` on stateful resources,
+  `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
+- **Before committing:** `make validate` (fmt, validate, shellcheck) must pass.
+
+## Guardrails
+Ask the owner before running `apply`, `deploy`, `start`, `stop`, `destroy`, or anything else that costs money or changes
+live infrastructure. `plan`, `validate` and read-only `aws` calls are fine.

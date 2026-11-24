@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars (gitignored) and edit.
+region = "us-west-2"
+
+# Switch agents by changing this, then `make deploy`.
+agent_provider = "claude"
+
+# Provider-specific knobs (all strings). For claude:
+#   spawn           = same-dir | worktree | session (worktree needs workdir to be a git repo)
+#   capacity        = max concurrent remote sessions
+#   workdir         = directory under the agent home that remote sessions start in
+#   name            = how the host appears in the Claude app
+#   permission_mode = optional, e.g. "acceptEdits"
+agent_settings = {
+  spawn    = "same-dir"
+  name     = "aws-agent"
+  capacity = "4"
+  workdir  = "workspace"
+}
+
+instance_type = "t4g.small"

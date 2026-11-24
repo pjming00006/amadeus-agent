@@ -1,0 +1,53 @@
+# shellcheck shell=bash
+# Claude Code provider: subscription login + Remote Control server mode,
+# so sessions can be started and driven from the Claude mobile app.
+#
+# Settings (agent_settings in Terraform):
+#   spawn            same-dir | worktree | session   (default same-dir)
+#   capacity         max concurrent sessions          (default 4)
+#   name             name shown in the Claude app     (default remote-agent)
+#   permission_mode  passed to --permission-mode      (default: Claude's own default)
+#
+# Docs: https://code.claude.com/docs/en/remote-control
+
+provider_install() {
+  if ! command -v claude >/dev/null 2>&1; then
+    curl -fsSL https://claude.ai/install.sh | bash
+  fi
+  claude --version
+  # Remote Control refuses API-key auth; make sure none leaks in.
+  if grep -qE 'ANTHROPIC_(API_KEY|AUTH_TOKEN)' ~/.bashrc ~/.profile 2>/dev/null; then
+    echo "warning: ANTHROPIC_API_KEY/AUTH_TOKEN set in shell profile; Remote Control needs subscription login" >&2
+  fi
+}
+
+provider_login() {
+  echo "== Step 1/2: sign in with your Claude subscription."
+  echo "   Copy the URL into your laptop browser, then paste the code back here."
+  claude auth login
+  echo
+  echo "== Step 2/2: one-time Remote Control prompts."
+  echo "   Answer 'y' to 'Enable Remote Control?' and to trusting $(workdir)."
+  echo "   When it shows the session URL / QR code, press Ctrl-C. The service takes over from there."
+  cd "$(workdir)" || return
+  claude remote-control --name "$(setting name remote-agent)" --spawn "$(setting spawn same-dir)" || true
+}
+
+provider_status() {
+  [ -f "$HOME/.claude/.credentials.json" ] || { echo "claude: not logged in"; return 1; }
+  claude auth status --text 2>/dev/null || echo "claude: credentials present"
+}
+
+provider_serve() {
+  cd "$(workdir)" || return
+  local args=(
+    remote-control
+    --name "$(setting name remote-agent)"
+    --spawn "$(setting spawn same-dir)"
+    --capacity "$(setting capacity 4)"
+  )
+  local pm; pm=$(setting permission_mode "")
+  [ -n "$pm" ] && args+=(--permission-mode "$pm")
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+  claude "${args[@]}"
+}

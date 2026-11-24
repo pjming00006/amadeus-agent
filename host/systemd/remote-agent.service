@@ -1,0 +1,17 @@
+[Unit]
+Description=Remote agent (provider-agnostic, runs inside tmux)
+Wants=network-online.target
+After=network-online.target srv-agent.mount
+RequiresMountsFor=/srv/agent
+
+[Service]
+Type=forking
+User=@AGENT_USER@
+# tmux gives the agent a real TTY, which interactive agent CLIs expect.
+ExecStart=/usr/bin/tmux -L @TMUX_SOCKET@ new-session -d -s agent -x 200 -y 50 '@RA_ROOT@/bin/agentctl serve'
+ExecStop=/usr/bin/tmux -L @TMUX_SOCKET@ kill-server
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

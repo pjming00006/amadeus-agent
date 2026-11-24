@@ -1,0 +1,5 @@
+# Top-level dev dependencies. Edit this file, then run `make dev-lock`
+# to regenerate the pinned requirements-dev.txt.
+awscli>=1.36,<2      # AWS CLI (v1 is the pip-installable one; works with SSM sessions)
+shellcheck-py        # shellcheck binary for host/ scripts
+pip-tools            # pip-compile, for requirements-dev.txt

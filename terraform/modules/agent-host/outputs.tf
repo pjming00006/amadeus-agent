@@ -1,0 +1,17 @@
+output "instance_id" {
+  description = "EC2 instance ID (used by make start/stop/ssh)."
+  value       = aws_instance.host.id
+}
+
+output "data_volume_id" {
+  value = aws_ebs_volume.data.id
+}
+
+output "artifacts_bucket" {
+  value = aws_s3_bucket.artifacts.id
+}
+
+output "host_artifact" {
+  description = "S3 URI of the current host/ bundle."
+  value       = "s3://${aws_s3_bucket.artifacts.id}/${aws_s3_object.host.key}"
+}

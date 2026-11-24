@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# agentctl: provider-agnostic control for the agent host.
+#
+# Each provider lives in providers/<name>/provider.sh and defines:
+#   provider_install   install/upgrade the agent CLI           (runs as agent user)
+#   provider_login     interactive subscription login           (runs as agent user, needs a TTY)
+#   provider_status    print auth state; exit 0 if logged in     (runs as agent user)
+#   provider_serve     foreground process that serves sessions   (runs as agent user, inside tmux)
+#
+# Everything provider-specific stays in that file. Switching providers means
+# changing `agent_provider` in Terraform and running `make deploy`.
+set -euo pipefail
+
+export PATH="$PATH:/snap/bin"
+RA_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+# /etc/remote-agent/env is written by cloud-init on the host.
+set -a
+# shellcheck source=/dev/null
+. /etc/remote-agent/env
+set +a
+
+AGENT_USER=agent
+AGENT_UID=2000 # fixed so file ownership on the persistent volume survives rebuilds
+AGENT_HOME=/srv/agent/home
+CONFIG=/etc/remote-agent/config.json
+UNIT=remote-agent.service
+TMUX_SOCKET=agent
+
+log() { printf '[agentctl] %s\n' "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo agentctl $1)"; }
+
+refresh_config() {
+  aws ssm get-parameter --name "/$RA_NAME/config" --query Parameter.Value --output text >"$CONFIG.tmp"
+  mv "$CONFIG.tmp" "$CONFIG"
+  chmod 644 "$CONFIG"
+}
+
+provider_name() { jq -r '.provider' "$CONFIG"; }
+
+# Run a provider function as the agent user, with config + helpers loaded.
+as_agent() {
+  local fn=$1; shift
+  local p; p=$(provider_name)
+  [ -f "$RA_ROOT/providers/$p/provider.sh" ] || die "unknown provider '$p' (no providers/$p/provider.sh)"
+  local cmd="set -euo pipefail; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
+  if [ "$(id -un)" = "$AGENT_USER" ]; then
+    bash -c "$cmd" _ "$@"
+  else
+    sudo -u "$AGENT_USER" -H bash -c "$cmd" _ "$@"
+  fi
+}
+
+ensure_user() {
+  if ! id "$AGENT_USER" >/dev/null 2>&1; then
+    log "creating user $AGENT_USER"
+    groupadd --gid "$AGENT_UID" "$AGENT_USER" 2>/dev/null || true
+    useradd --uid "$AGENT_UID" --gid "$AGENT_UID" --home-dir "$AGENT_HOME" --no-create-home \
+      --shell /bin/bash "$AGENT_USER"
+  fi
+  mkdir -p "$AGENT_HOME"
+  chown "$AGENT_USER:$AGENT_USER" "$AGENT_HOME"
+  chmod 700 "$AGENT_HOME"
+  # Let the SSM login user (ssm-user / ubuntu) switch to agent without a password.
+  echo "%sudo ALL=($AGENT_USER) NOPASSWD: ALL" >/etc/sudoers.d/remote-agent
+  chmod 440 /etc/sudoers.d/remote-agent
+
+  sudo -u "$AGENT_USER" -H bash -s <<'EOF'
+cd ~
+set -euo pipefail
+mkdir -p ~/workspace ~/.ssh && chmod 700 ~/.ssh
+[ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "remote-agent@$(hostname)" -f ~/.ssh/id_ed25519
+ssh-keyscan -t ed25519 github.com >~/.ssh/known_hosts 2>/dev/null || true
+grep -q '.local/bin' ~/.bashrc 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >>~/.bashrc
+git config --global user.name  >/dev/null || git config --global user.name  "remote-agent"
+git config --global user.email >/dev/null || git config --global user.email "remote-agent@users.noreply.github.com"
+git config --global pull.rebase true
+EOF
+}
+
+install_unit() {
+  sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
+    "$RA_ROOT/systemd/$UNIT" >/etc/systemd/system/$UNIT
+  systemctl daemon-reload
+  systemctl enable "$UNIT" >/dev/null
+}
+
+cmd_install() {
+  need_root install
+  refresh_config
+  ensure_user
+  log "installing provider $(provider_name)"
+  as_agent provider_install
+  install_unit
+  if as_agent provider_status >/dev/null 2>&1; then
+    systemctl restart "$UNIT"
+    log "service restarted"
+  else
+    log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
+  fi
+}
+
+cmd_update() {
+  need_root update
+  /usr/local/sbin/remote-agent-fetch
+  exec /opt/remote-agent/bin/agentctl install
+}
+
+cmd_login() {
+  need_root login
+  [ -t 0 ] || die "login is interactive; run it from an SSM session (make login)"
+  systemctl stop "$UNIT" 2>/dev/null || true
+  # Restart the service however login ends, including Ctrl-C.
+  trap 'systemctl restart "$UNIT"; log "service restarted"' EXIT
+  as_agent provider_login
+}
+
+cmd_status() {
+  echo "provider: $(provider_name)"
+  systemctl --no-pager --lines=0 status "$UNIT" || true
+  as_agent provider_status || true
+}
+
+# Called by systemd inside tmux. Restarts the provider if it exits (e.g. the
+# Claude remote-control server exits after ~10 min without network).
+cmd_serve() {
+  while true; do
+    if as_agent provider_status >/dev/null 2>&1; then
+      as_agent provider_serve || log "provider_serve exited with $?"
+    else
+      log "not logged in; waiting (run: make login)"
+    fi
+    sleep 15
+  done
+}
+
+cmd_attach() {
+  exec sudo -u "$AGENT_USER" -H tmux -L "$TMUX_SOCKET" attach -t agent
+}
+
+cmd_pubkey() { cat "$AGENT_HOME/.ssh/id_ed25519.pub"; }
+
+case "${1:-}" in
+  install) cmd_install ;;
+  update) cmd_update ;;
+  login) cmd_login ;;
+  status) cmd_status ;;
+  serve) cmd_serve ;;
+  attach) cmd_attach ;;
+  pubkey) cmd_pubkey ;;
+  restart) systemctl restart "$UNIT" ;;
+  logs) journalctl -u "$UNIT" -n 100 --no-pager ;;
+  *)
+    echo "usage: agentctl {install|update|login|status|attach|pubkey|restart|logs}" >&2
+    exit 2
+    ;;
+esac

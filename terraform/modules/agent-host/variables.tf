@@ -1,0 +1,51 @@
+variable "name" {
+  description = "Name prefix for every resource (also the SSM parameter path prefix)."
+  type        = string
+}
+
+variable "tags" {
+  description = "Project tags. Most resources get them from the provider's default_tags; this covers the few that don't (e.g. the instance root volume)."
+  type        = map(string)
+  default     = {}
+}
+
+variable "host_source_dir" {
+  description = "Path to the repo's host/ directory; zipped and shipped to the instance."
+  type        = string
+}
+
+variable "agent_provider" {
+  description = "Which agent provider the host runs. Must match a folder in host/providers/."
+  type        = string
+  default     = "claude"
+}
+
+variable "agent_settings" {
+  description = "Free-form provider settings passed to the host as JSON (e.g. spawn mode, capacity)."
+  type        = map(string)
+  default     = {}
+}
+
+variable "instance_type" {
+  description = "EC2 instance type. Graviton (t4g) is cheapest; t4g.small = 2 vCPU / 2 GiB."
+  type        = string
+  default     = "t4g.small"
+}
+
+variable "root_volume_gb" {
+  description = "Root (OS) volume size. Disposable: recreated with the instance."
+  type        = number
+  default     = 16
+}
+
+variable "data_volume_gb" {
+  description = "Persistent data volume (agent home, logins, workspaces). Survives instance replacement."
+  type        = number
+  default     = 20
+}
+
+variable "vpc_cidr" {
+  description = "CIDR for the dedicated VPC."
+  type        = string
+  default     = "10.42.0.0/16"
+}

@@ -1,0 +1,2 @@
+bucket = "remote-agent-tfstate-<ACCOUNT_ID>"
+region = "us-west-2"

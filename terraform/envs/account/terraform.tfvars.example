@@ -1,0 +1,3 @@
+# Copy to terraform.tfvars (gitignored). Personal data like your email stays out of git.
+alert_email          = "you@example.com"
+alert_thresholds_usd = [25, 50]

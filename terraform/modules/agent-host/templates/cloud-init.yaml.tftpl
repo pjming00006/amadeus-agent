@@ -1,0 +1,63 @@
+#cloud-config
+# Runs once per new instance. Keep this thin: everything provider-specific
+# lives in host/ (shipped via S3) so it can change without rebuilding the box.
+
+package_update: true
+packages:
+  - git
+  - tmux
+  - jq
+  - unzip
+  - curl
+
+write_files:
+  - path: /etc/remote-agent/env
+    permissions: "0644"
+    content: |
+      RA_NAME=${name}
+      AWS_REGION=${region}
+      AWS_DEFAULT_REGION=${region}
+      RA_DATA_VOLUME_ID=${data_volume_id}
+
+  # Downloads the current host/ bundle named in SSM and unpacks it to /opt/remote-agent.
+  # Also used later by `agentctl update`.
+  - path: /usr/local/sbin/remote-agent-fetch
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      export PATH="$PATH:/snap/bin"
+      set -a; . /etc/remote-agent/env; set +a
+      uri=$(aws ssm get-parameter --name "/$RA_NAME/host/artifact" --query Parameter.Value --output text)
+      tmp=$(mktemp -d)
+      aws s3 cp --only-show-errors "$uri" "$tmp/host.zip"
+      rm -rf /opt/remote-agent.new
+      unzip -q "$tmp/host.zip" -d /opt/remote-agent.new
+      chmod +x /opt/remote-agent.new/bin/* /opt/remote-agent.new/providers/*/*.sh
+      rm -rf /opt/remote-agent.old
+      [ -d /opt/remote-agent ] && mv /opt/remote-agent /opt/remote-agent.old
+      mv /opt/remote-agent.new /opt/remote-agent
+      ln -sf /opt/remote-agent/bin/agentctl /usr/local/bin/agentctl
+      rm -rf "$tmp"
+      echo "fetched $uri"
+
+  # Waits for the persistent EBS volume, formats it only if blank, mounts at /srv/agent.
+  - path: /usr/local/sbin/remote-agent-mount-data
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      . /etc/remote-agent/env
+      dev="/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_$(echo "$RA_DATA_VOLUME_ID" | tr -d -)"
+      for _ in $(seq 1 120); do [ -e "$dev" ] && break; sleep 5; done
+      [ -e "$dev" ] || { echo "data volume $dev never attached" >&2; exit 1; }
+      blkid "$dev" >/dev/null || mkfs.ext4 -q -L agent-data "$dev"
+      mkdir -p /srv/agent
+      grep -q 'LABEL=agent-data' /etc/fstab || echo 'LABEL=agent-data /srv/agent ext4 defaults,nofail 0 2' >> /etc/fstab
+      mountpoint -q /srv/agent || mount /srv/agent
+
+runcmd:
+  - snap install aws-cli --classic
+  - /usr/local/sbin/remote-agent-mount-data
+  - /usr/local/sbin/remote-agent-fetch
+  - /opt/remote-agent/bin/agentctl install
