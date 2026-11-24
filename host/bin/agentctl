@@ -95,12 +95,28 @@ install_unit() {
   systemctl enable "$UNIT" >/dev/null
 }
 
-fingerprint() { cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null | sha256sum; }
+# The Claude app lists a Remote Control host by its OS hostname, so make it the
+# configured name (agent_settings.name). preserve_hostname stops cloud-init from
+# resetting it to ip-x-x-x-x on the next boot.
+set_hostname() {
+  local name
+  name=$(jq -r '.settings.name // empty' "$CONFIG")
+  [[ "$name" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || { log "settings.name '$name' is not a valid hostname; keeping $(hostname)"; return 0; }
+  echo 'preserve_hostname: true' >/etc/cloud/cloud.cfg.d/99-remote-agent-hostname.cfg
+  grep -qE "^127\.0\.1\.1[[:space:]]+$name\$" /etc/hosts || echo "127.0.1.1 $name" >>/etc/hosts
+  if [ "$(hostname)" != "$name" ]; then
+    hostnamectl set-hostname "$name"
+    log "hostname set to $name"
+  fi
+}
+
+fingerprint() { { hostname; cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null; } | sha256sum; }
 
 cmd_install() {
   need_root install
   local before; before=$(fingerprint)
   refresh_config
+  set_hostname
   ensure_user
   log "installing provider $(provider_name)"
   as_agent provider_install
