@@ -205,6 +205,8 @@ change needs a restart; without `now`, the restart waits until the agent is idle
 last Telegram-deployed commit and a GitHub link to review what's new on `main`.
 
 How it stays safe when the agent writes the code:
+- **Checked before you merge.** GitHub Actions runs `make validate` on every push (no AWS access), so each
+  commit shows ✅/❌ on GitHub.
 - **You pick the commit.** Only your allowlisted Telegram account can trigger a deploy, for an exact commit on `main`
   you reviewed. The agent can push code but can't deploy it. GitHub Actions never gets AWS credentials.
 - **The deploy steps aren't in the repo.** A CodeBuild project in a separate stack (`envs/deployer`, applied from

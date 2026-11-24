@@ -1,0 +1,30 @@
+# Runs `make validate` (terraform fmt + validate, shellcheck, Python syntax) on every push and PR,
+# so a commit shows ✅/❌ on GitHub before it's merged or deployed.
+#
+# Rule: this workflow never gets AWS credentials (no secrets, no OIDC role). Deploys are started
+# outside GitHub, from the laptop or Telegram /deploy. See README "Deploying from Telegram".
+name: validate
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dev tools (.venv)
+        run: make dev
+      - name: Validate
+        run: make validate

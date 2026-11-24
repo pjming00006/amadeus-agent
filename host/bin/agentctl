@@ -175,6 +175,8 @@ cmd_install() {
   refresh_config
   set_hostname
   dpkg -s python3-boto3 >/dev/null 2>&1 || apt-get install -y -q python3-boto3 >/dev/null
+  # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
+  dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ln -sf "$RA_ROOT/bin/agent-tasks" /usr/local/bin/agent-tasks
   ln -sf "$RA_ROOT/bin/deploy-logs" /usr/local/bin/deploy-logs
   ensure_user

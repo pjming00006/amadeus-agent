@@ -40,7 +40,10 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
 - **Host changes** ship through `make deploy` (S3 bundle + SSM). cloud-init is first-boot only and kept minimal.
 - **Terraform style:** typed variables with descriptions, `prevent_destroy` on stateful resources,
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
-- **Before committing:** `make validate` (fmt, validate, shellcheck) must pass.
+- **Before committing:** `make validate` (fmt, validate, shellcheck) must pass. On the agent host, run `make dev` once
+  in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on every push.
+- **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
+  outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
   capped once Telegram deploys are on. Telegram deploys can't change the deployer, so say it needs a laptop apply.
 
