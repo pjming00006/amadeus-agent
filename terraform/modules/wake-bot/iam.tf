@@ -129,6 +129,17 @@ data "aws_iam_policy_document" "bot" {
     }
   }
 
+  # /deploy buttons: read main's head and the compare list from GitHub with the
+  # host's PR token. Just this one parameter; kms:Decrypt via SSM is above.
+  dynamic "statement" {
+    for_each = try(var.deploy.github_token_parameter, "") == "" ? [] : [var.deploy]
+    content {
+      sid       = "ReadGithubTokenForDeploy"
+      actions   = ["ssm:GetParameter"]
+      resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${statement.value.github_token_parameter}"]
+    }
+  }
+
   statement {
     sid       = "WriteOwnLogs"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]

@@ -78,11 +78,12 @@ variable "permissions_boundary" {
 }
 
 variable "deploy" {
-  description = "Telegram /deploy: the deployer's CodeBuild project and SSM path (envs/deployer), and owner/repo for review links. null = off."
+  description = "Telegram /deploy: the deployer's CodeBuild project and SSM path (envs/deployer), owner/repo for review links, and the SSM parameter holding a GitHub token (the host's PR token) used to look up main for the one-tap deploy buttons (\"\" = no buttons). null = off."
   type = object({
-    project          = string
-    parameter_prefix = string
-    github_repo      = string
+    project                = string
+    parameter_prefix       = string
+    github_repo            = string
+    github_token_parameter = optional(string, "")
   })
   default = null
 }

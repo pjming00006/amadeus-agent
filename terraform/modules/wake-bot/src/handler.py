@@ -7,6 +7,7 @@ Two entry points on one Lambda Function URL:
                    on the host (host/lib/telegram_bridge.py), waking the host if
                    it's stopped. /host (resource usage) is queued only while the
                    host runs; otherwise it's answered here and wakes nothing.
+                   /deploy and its 🚀 buttons are handled in deploy.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
@@ -23,7 +24,6 @@ Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 import hmac
 import json
 import os
-import re
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -106,60 +106,6 @@ def do_sleep():
     return f"Stopping {HOST_LABEL}. Open sessions end; your login and workspaces are kept."
 
 
-# --- Deploy ----------------------------------------------------------------
-# /deploy <commit> [now] starts the deployer's CodeBuild project
-# (terraform/modules/deployer), which reports the result in this chat.
-# Only reachable from an allowlisted Telegram user: the host can invoke this
-# Lambda, but not with the webhook secret.
-
-DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
-DEPLOY_PARAMETERS = os.environ.get("DEPLOY_PARAMETERS", "")
-DEPLOY_REPO = os.environ.get("DEPLOY_REPO", "")
-
-DEPLOY_USAGE = (
-    "/deploy <commit>  apply it; if the agent must restart, that waits until it's idle\n"
-    "/deploy <commit> now  restart right away if the change needs it"
-)
-
-
-def last_deployed():
-    try:
-        return ssm.get_parameter(Name=f"{DEPLOY_PARAMETERS}/last-sha")["Parameter"]["Value"]
-    except ssm.exceptions.ParameterNotFound:
-        return None
-
-
-def do_deploy(text, chat_id):
-    if not DEPLOY_PROJECT:
-        return "Telegram deploys are off (telegram_deploy in terraform.tfvars)."
-    args = text.split()[1:]
-    if not args:
-        last = last_deployed()
-        lines = [f"Last Telegram deploy: {last[:7] if last else 'none yet'}"]
-        if DEPLOY_REPO:
-            base = f"https://github.com/{DEPLOY_REPO}"
-            lines.append(f"Review: {base}/compare/{last}...main" if last else f"Review: {base}/commits/main")
-        lines.append(DEPLOY_USAGE)
-        return "\n".join(lines)
-    sha = args[0].lower()
-    now = args[1:] == ["now"]
-    if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
-        return DEPLOY_USAGE
-    import botocore.exceptions
-    try:
-        boto3.client("codebuild").start_build(projectName=DEPLOY_PROJECT, environmentVariablesOverride=[
-            {"name": "SHA", "value": sha, "type": "PLAINTEXT"},
-            {"name": "NOW", "value": "1" if now else "0", "type": "PLAINTEXT"},
-            {"name": "CHAT_ID", "value": str(chat_id), "type": "PLAINTEXT"},
-        ])
-    except botocore.exceptions.ClientError as e:
-        if e.response["Error"]["Code"] == "AccountLimitExceededException":
-            return "A deploy is already running. Wait for its result."
-        raise
-    when = "Restarts right away if needed." if now else "If the agent must restart, that waits until it's idle."
-    return f"Deploying {sha[:7]}: plan, apply, update the host. {when} Result here in ~3-5 min."
-
-
 # --- Telegram --------------------------------------------------------------
 
 HELP = (
@@ -177,7 +123,7 @@ HELP = (
     "/status  is it running?\n"
     "/host  RAM, disk, load, jobs and auto-stop (host must be running)\n"
     "/sleep  stop the host\n"
-    "/deploy  ship a reviewed commit (if enabled)"
+    "/deploy  show main and ship it with one tap (if enabled)"
 )
 
 HOST_COMMANDS = {"wake", "up", "on", "status", "state", "sleep", "stop", "off", "start", "help", "deploy"}
@@ -197,11 +143,11 @@ def telegram_send(chat_id, text):
     telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
 
 
-def telegram_reply(chat_id, text):
+def telegram_reply(chat_id, text, **extra):
     # Telegram accepts a Bot API call as the webhook's response body, so a
-    # reply needs no extra request (and no bot token).
+    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup.
     return http(200, json.dumps({"method": "sendMessage", "chat_id": chat_id, "text": text,
-                                 "disable_web_page_preview": True}), "application/json")
+                                 "disable_web_page_preview": True, **extra}), "application/json")
 
 
 def handle_telegram(event, headers):
@@ -209,8 +155,12 @@ def handle_telegram(event, headers):
         return http(401, "unauthorized")
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
+        cq = update["callback_query"]
+        if (cq.get("data") or "").startswith("deploy:"):
+            import deploy
+            return deploy.handle_callback(cq)
         import tasks
-        return tasks.handle_callback(update["callback_query"])
+        return tasks.handle_callback(cq)
     msg = update.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = str((msg.get("from") or {}).get("id", ""))
@@ -239,7 +189,8 @@ def handle_telegram(event, headers):
     elif cmd in ("sleep", "stop", "off"):
         reply = do_sleep()
     elif cmd == "deploy":
-        reply = do_deploy(text, chat_id)
+        import deploy
+        return deploy.do_deploy(text, chat_id)
     else:
         reply = HELP
     return telegram_reply(chat_id, reply)

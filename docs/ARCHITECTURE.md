@@ -347,10 +347,14 @@ flowchart LR
   health -->|no| rb["roll back to /opt/remote-agent.old<br/>and reinstall it"]
 ```
 
-`make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]` runs the same steps in CodeBuild:
+`make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a 🚀 Deploy button,
+runs the same steps in CodeBuild:
 
 ```mermaid
 flowchart LR
+  ask["you: /deploy"] --> gh["Lambda reads main's head + commits since<br/>last-sha from GitHub (PR token)"]
+  gh --> btn["reply: main is at &lt;sha&gt;, subjects,<br/>🚀 buttons bound to that SHA"]
+  btn -->|tap| lam
   you["you: /deploy &lt;sha&gt; [now]"] --> lam["wake-bot Lambda<br/>(allowlisted user only)"]
   lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]
   cb --> co["clone with read-only key,<br/>check out exact SHA on main"]
@@ -373,8 +377,8 @@ Everything after that goes through `make deploy`.
 |---|---|---|
 | Anyone on the internet | reach the Function URL (gets 401/404) and message the bot (gets "not authorized") | reach the host (no inbound ports) |
 | Telegram | call `/telegram` with the webhook secret | call `/shortcut` |
-| Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks | — |
-| Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue | touch other instances or other parameters |
+| Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
+| Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue; with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
 | Agent on the host | push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
