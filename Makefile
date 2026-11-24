@@ -23,6 +23,8 @@ tf_output   = $(shell $(TF_ENV) $(TF) output -raw $(1) 2>/dev/null)
 INSTANCE_ID = $(eval INSTANCE_ID := $(call tf_output,instance_id))$(INSTANCE_ID)
 REGION      = $(eval REGION := $(call tf_output,region))$(REGION)
 AWS         = $(VENV)/bin/aws --region $(REGION)
+# Non-interactive command on the host (as root) via SSM Run Command.
+EXEC        = ./scripts/ssm-exec.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID)
 
 define ssm_run
 	$(AWS) ssm start-session --target $(INSTANCE_ID) \
@@ -61,14 +63,7 @@ apply: ## terraform apply (infra + upload host/ bundle + config)
 	$(TF) apply
 
 deploy: apply host-ids ## Apply, then make the running host pull the new bundle/config
-	@id=$$($(AWS) ssm send-command --instance-ids $(INSTANCE_ID) \
-	    --document-name AWS-RunShellScript \
-	    --parameters 'commands=["agentctl update"]' \
-	    --query Command.CommandId --output text) && \
-	  echo "waiting for command $$id" && \
-	  ($(AWS) ssm wait command-executed --command-id $$id --instance-id $(INSTANCE_ID) || true) && \
-	  $(AWS) ssm get-command-invocation --command-id $$id --instance-id $(INSTANCE_ID) \
-	    --query '[Status,StandardOutputContent,StandardErrorContent]' --output text
+	$(EXEC) agentctl update
 
 ##@ Power (instance stops; data volume and logins persist)
 start: host-ids ## Start the instance
@@ -93,8 +88,9 @@ attach: host-ids ## Attach to the agent's tmux session (detach: Ctrl-b d)
 logs: host-ids ## Recent service logs
 	$(call ssm_run,sudo agentctl logs)
 
-pubkey: host-ids ## Print the host's SSH public key (add as a GitHub deploy key)
-	$(call ssm_run,sudo agentctl pubkey)
+repo-add: host-ids ## Give the agent one GitHub repo: REPO=owner/name (deploy key + clone)
+	@[ -n "$(REPO)" ] || { echo "usage: make repo-add REPO=owner/name" >&2; exit 1; }
+	./scripts/repo-add.sh "$(EXEC)" "$(REPO)"
 
 shell: host-ids ## Plain shell on the host via SSM
 	$(AWS) ssm start-session --target $(INSTANCE_ID)
@@ -112,4 +108,4 @@ validate: ## fmt check + validate every root module (no backend needed)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-10s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs pubkey shell fmt validate help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell fmt validate help

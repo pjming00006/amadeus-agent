@@ -31,12 +31,22 @@ die() { log "error: $*"; exit 1; }
 need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo agentctl $1)"; }
 
 refresh_config() {
-  aws ssm get-parameter --name "/$RA_NAME/config" --query Parameter.Value --output text >"$CONFIG.tmp"
+  # Capture into a variable: the snap-packaged aws CLI writes nothing when its
+  # stdout is redirected straight to a file (pipes and $(...) work).
+  local v
+  v=$(aws ssm get-parameter --name "/$RA_NAME/config" --query Parameter.Value --output text)
+  jq -e '.provider | strings | length > 0' >/dev/null <<<"$v" || die "invalid config from SSM: '$v'"
+  printf '%s\n' "$v" >"$CONFIG.tmp"
   mv "$CONFIG.tmp" "$CONFIG"
   chmod 644 "$CONFIG"
 }
 
-provider_name() { jq -r '.provider' "$CONFIG"; }
+provider_name() {
+  local p
+  p=$(jq -r '.provider // empty' "$CONFIG" 2>/dev/null)
+  [ -n "$p" ] || die "no provider in $CONFIG (run: sudo agentctl update)"
+  printf '%s' "$p"
+}
 
 # Run a provider function as the agent user, with config + helpers loaded.
 as_agent() {
@@ -85,18 +95,24 @@ install_unit() {
   systemctl enable "$UNIT" >/dev/null
 }
 
+fingerprint() { cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null | sha256sum; }
+
 cmd_install() {
   need_root install
+  local before; before=$(fingerprint)
   refresh_config
   ensure_user
   log "installing provider $(provider_name)"
   as_agent provider_install
   install_unit
-  if as_agent provider_status >/dev/null 2>&1; then
+  if ! as_agent provider_status >/dev/null 2>&1; then
+    log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
+  elif [ "$before" != "$(fingerprint)" ] || ! systemctl is-active --quiet "$UNIT"; then
+    # Only restart when config/unit/provider changed: restarts end open sessions.
     systemctl restart "$UNIT"
     log "service restarted"
   else
-    log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
+    log "no service-affecting changes; open sessions left running"
   fi
 }
 
@@ -140,6 +156,48 @@ cmd_attach() {
 
 cmd_pubkey() { cat "$AGENT_HOME/.ssh/id_ed25519.pub"; }
 
+# --- Repos ---------------------------------------------------------------
+# One SSH deploy key per GitHub repo (GitHub allows a key on only one repo),
+# wired into that clone via core.sshCommand, so no ~/.ssh/config aliases.
+
+repo_check() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "expected owner/repo, got '${1:-}'"
+}
+
+# Runs a bash snippet as the agent user with REPO/KEY/DEST set.
+as_agent_repo() {
+  local repo=$1 snippet=$2
+  local key="$AGENT_HOME/.ssh/deploy_${repo//\//__}"
+  local dest="$AGENT_HOME/workspace/${repo#*/}"
+  sudo -u "$AGENT_USER" -H env REPO="$repo" KEY="$key" DEST="$dest" bash -c "set -euo pipefail; cd ~; $snippet"
+}
+
+# Prints the repo's deploy public key, creating it if needed.
+cmd_repo_key() {
+  repo_check "${1:-}"
+  # shellcheck disable=SC2016 # expanded by the agent-user shell, not here
+  as_agent_repo "$1" '
+    [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "remote-agent@$(hostname) $REPO" -f "$KEY"
+    cat "$KEY.pub"'
+}
+
+# Clones (or fast-forwards) the repo into ~/workspace/<name> using its deploy key.
+cmd_clone() {
+  repo_check "${1:-}"
+  # shellcheck disable=SC2016 # expanded by the agent-user shell, not here
+  as_agent_repo "$1" '
+    [ -f "$KEY" ] || { echo "no deploy key for $REPO; run: agentctl repo-key $REPO" >&2; exit 1; }
+    ssh_cmd="ssh -i $KEY -o IdentitiesOnly=yes"
+    if [ -d "$DEST/.git" ]; then
+      git -C "$DEST" pull --ff-only
+    else
+      GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:$REPO.git" "$DEST"
+      git -C "$DEST" config core.sshCommand "$ssh_cmd"
+    fi
+    git -C "$DEST" push --dry-run origin HEAD >/dev/null 2>&1 && echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
+    echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"'
+}
+
 case "${1:-}" in
   install) cmd_install ;;
   update) cmd_update ;;
@@ -148,10 +206,12 @@ case "${1:-}" in
   serve) cmd_serve ;;
   attach) cmd_attach ;;
   pubkey) cmd_pubkey ;;
+  repo-key) need_root repo-key; cmd_repo_key "${2:-}" ;;
+  clone) need_root clone; cmd_clone "${2:-}" ;;
   restart) systemctl restart "$UNIT" ;;
   logs) journalctl -u "$UNIT" -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install|update|login|status|attach|pubkey|restart|logs}" >&2
+    echo "usage: agentctl {install|update|login|status|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
     exit 2
     ;;
 esac

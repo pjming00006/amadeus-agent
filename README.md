@@ -100,7 +100,7 @@ make init ENV=account && make apply ENV=account
 | `make status`  | Service + auth status                                   |
 | `make attach`  | Watch the agent's tmux console (detach: `Ctrl-b d`)     |
 | `make deploy`  | Ship changes to `host/` or `agent_settings`/provider    |
-| `make pubkey`  | Host SSH key → add as a GitHub deploy key per repo      |
+| `make repo-add REPO=o/r` | Give the agent write access to one repo + clone it |
 | `make shell`   | Root-capable shell (then `sudo -iu agent`)              |
 
 From your phone you can also start/stop the instance in the AWS Console app.
@@ -123,15 +123,17 @@ they have one).
 ## Giving the agent repos
 
 ```bash
-make pubkey            # add the key as a deploy key (write access) on each repo
-make shell
-sudo -iu agent
-cd ~/workspace && git clone git@github.com:<you>/<repo>.git
+make repo-add REPO=pjming00006/my-vault
 ```
 
-Use one deploy key per repo rather than a GitHub token for your whole account. A key can
-only be a deploy key on one repo, so for more repos generate extra keys and add
-`~/.ssh/config` host aliases.
+This does three things:
+1. The host creates a per-repo SSH key at `~/.ssh/deploy_<owner>__<repo>`.
+2. Your local `gh` (which needs admin on the repo) registers the key as a **write deploy key** titled "remote-agent (aws)".
+3. The host clones the repo to `~/workspace/<repo>`, with `core.sshCommand` pinned to that key.
+
+The command is idempotent: re-running it just fast-forwards the clone. Each key reaches only its own repo, never
+your whole GitHub account. To revoke access, delete the key under the repo's Settings → Deploy keys. Commits made
+on the host are authored as `remote-agent`.
 
 ## Security notes
 
