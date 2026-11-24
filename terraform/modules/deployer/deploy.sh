@@ -119,7 +119,10 @@ if [ "$state" = stopped ]; then
 fi
 aws ec2 wait instance-running --instance-ids "$id"
 
-cmd="agentctl update$([ "$NOW" = 1 ] && echo ' --now')"
+# Not `cmd="...$([ "$NOW" = 1 ] && echo ...)"`: under set -e that assignment
+# exits the script silently when NOW=0.
+cmd="agentctl update"
+if [ "$NOW" = 1 ]; then cmd+=" --now"; fi
 params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
 # Waits in "Pending" while a just-started host's SSM agent comes online.
 cid=$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript --timeout-seconds 600 \
