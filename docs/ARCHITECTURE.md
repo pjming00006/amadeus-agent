@@ -154,7 +154,7 @@ sequenceDiagram
   Chat-->>You: queued (chat stays free)
   W->>Dev: task
   Dev-->>W: commits on agent/<topic>-<id>
-  W->>GH: push (deploy key), open PR (PR token)
+  W->>GH: push (deploy key), open PR (App bot token, else PR token)
   loop up to 3 rounds
     W->>Rev: review git diff base...HEAD
     Rev-->>W: JSON verdict + findings
@@ -169,6 +169,12 @@ sequenceDiagram
 One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
 swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and stops `agentctl
 install` from restarting the worker mid-job; the worker restarts itself after a job if its code changed.
+
+GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
+(system `python3-jwt`), finds the App's installation on the repo, and mints an installation token scoped to
+that repo (re-minted after 50 min). PRs and reviews then come from `<app-slug>[bot]`, and the dev worktree's
+per-worktree git config commits as `<bot-id>+<app-slug>[bot]@users.noreply.github.com`. Otherwise it falls
+back to the owner's PR token, then to compare links. Pushes always use the repo's deploy key.
 
 ## 3. Telegram message routing
 
@@ -371,13 +377,16 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue | touch other instances or other parameters |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
-| Agent on the host | push to repos that have a deploy key; open PRs and comment on them in the repos the PR token covers (if you stored one) | reach your whole GitHub account, merge (the token has no Contents write), or deploy anything |
+| Agent on the host | push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
 need your Confirm tap. The worst it can do with the bot token is send you messages or break the webhook;
 recover with BotFather `/revoke` and `make telegram-setup FLAGS=--new-token`.
+The GitHub App private key is readable the same way, so the App gets only Pull requests write and
+Contents/Metadata read, and is installed only on the agent's repos. If it leaks, generate a new key on
+the App's page, delete the old one, and re-run `make github-app`.
 
 ## 8. Cost
 
@@ -422,5 +431,6 @@ passes $25 and $50 in a month.
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
-| Dev job PR token | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
+| Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |
+| Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
