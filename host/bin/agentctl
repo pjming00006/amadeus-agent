@@ -129,7 +129,21 @@ cd ~
 set -euo pipefail
 mkdir -p ~/workspace ~/.ssh && chmod 700 ~/.ssh
 [ -f ~/.ssh/id_ed25519 ] || ssh-keygen -q -t ed25519 -N '' -C "remote-agent@$(hostname)" -f ~/.ssh/id_ed25519
-ssh-keyscan -t ed25519 github.com >~/.ssh/known_hosts 2>/dev/null || true
+# Pinned GitHub host key (public; SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU, see
+# docs.github.com "GitHub's SSH key fingerprints"; same key as terraform/modules/deployer/deploy.sh).
+# Only appended when known_hosts has no github.com ed25519 entry: never truncate the file (other
+# hosts' keys stay) and no network fetch. A different existing key is kept but warned about.
+gh_key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+kh=~/.ssh/known_hosts
+touch "$kh"
+gh_entries=$(ssh-keygen -F github.com -f "$kh" 2>/dev/null | grep -v '^#' | grep ' ssh-ed25519 ' || true)
+if [ -z "$gh_entries" ]; then
+  # Don't glue the new line onto a last line that lacks its newline.
+  if [ -s "$kh" ] && [ -n "$(tail -c1 "$kh")" ]; then echo >>"$kh"; fi
+  echo "github.com $gh_key" >>"$kh"
+elif ! grep -qF " $gh_key" <<<"$gh_entries"; then
+  echo "[agentctl] warning: $kh has a github.com ed25519 key that differs from the pinned one; left as is (check it, then fix or remove that line)" >&2
+fi
 grep -q '.local/bin' ~/.bashrc 2>/dev/null || echo 'export PATH="$HOME/.local/bin:$PATH"' >>~/.bashrc
 git config --global user.name  >/dev/null || git config --global user.name  "remote-agent"
 git config --global user.email >/dev/null || git config --global user.email "remote-agent@users.noreply.github.com"
