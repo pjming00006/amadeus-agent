@@ -37,6 +37,7 @@ import argparse
 import base64
 import datetime
 import email.message
+import email.policy
 import email.utils
 import fcntl
 import getpass
@@ -52,6 +53,7 @@ import socket
 import stat
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -241,18 +243,30 @@ class Attachment:
 def attachment_name(p):
     """The file name the recipient sees (basename of the path as given), checked before anything is read."""
     name = os.path.basename(p.rstrip("/"))
-    if CONTROL.search(p) or CONTROL.search(name):
-        raise Refused(f"attachment {p!r}: the path contains a newline or control character")
+    if CONTROL.search(p) or any(unsafe_name_char(c) for c in name):
+        raise Refused(f"attachment {p!r}: the path contains a newline, control or bidi-override character")
     try:
         name.encode("utf-8")  # non-UTF-8 file names arrive as surrogates
     except UnicodeEncodeError:
         raise Refused(f"attachment {p!r}: the file name is not UTF-8") from None
     if name in ("", ".", ".."):
         raise Refused(f"attachment {p!r}: not a file name")
-    ext = os.path.splitext(name.rstrip(". "))[1].lower()  # Windows ignores trailing dots and spaces
+    if "=?" in name:  # RFC 2047 encoded word: the email library would decode it, past the checks below
+        raise Refused(f"attachment {p!r}: the file name contains '=?' (an encoded word); rename the file")
+    stem = name.rstrip(". ")  # Windows ignores trailing dots and spaces; ".exe" alone is an .exe too
+    ext = "." + stem.rsplit(".", 1)[1].lower() if "." in stem else ""
     if ext in BLOCKED_EXTENSIONS:
         raise Refused(f"attachment {name!r}: {ext} files (executables, scripts) are blocked; Gmail refuses them too")
     return name
+
+
+# Bidi embeddings/overrides/isolates and marks: they can make "evil\u202egpj.exe" look like "evil exe.jpg".
+BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def unsafe_name_char(c):
+    """C0/C1 controls, DEL, line/paragraph separators and bidi controls: refused in attachment names."""
+    return unicodedata.category(c) in ("Cc", "Zl", "Zp") or c in BIDI_CONTROLS
 
 
 def too_big(p):
@@ -543,10 +557,24 @@ def access_token(cfg):
     return resp["access_token"]
 
 
-def gmail_send(cfg, msg):
+def serialize(msg, attachments):
+    """The message bytes, refused unless every attachment comes back out with exactly the name that was
+    checked and logged (defence in depth against the email library rewriting a name)."""
+    try:
+        raw = msg.as_bytes()
+    except Exception as e:  # noqa: BLE001 (e.g. HeaderWriteError)
+        raise Refused(f"couldn't build the message ({e})") from None
+    parsed = email.message_from_bytes(raw, policy=email.policy.default)
+    names = [part.get_filename() for part in parsed.iter_attachments()]
+    if names != [a.name for a in attachments]:
+        raise Refused(f"attachment names changed when the message was built ({names!r}); rename the files")
+    return raw
+
+
+def gmail_send(cfg, raw):
     """Media upload: the RFC 2822 bytes as-is, so attachments aren't base64'd twice (raw JSON would be)."""
     token = access_token(cfg)
-    status, resp = http_post(SEND_URL, msg.as_bytes(),
+    status, resp = http_post(SEND_URL, raw,
                              {"Authorization": f"Bearer {token}", "Content-Type": "message/rfc822"})
     if status != 200 or not resp.get("id"):
         hint = " (Gmail rejected the message as too large)" if status == 413 else ""
@@ -560,7 +588,7 @@ def send(to, subject, body_bytes, html=False, attach=()):
     body = check_body(body_bytes)
     rcpts = resolve_recipients(to, load_allowlist())
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
-    msg = build_message(rcpts, subject, body, html, attachments)
+    raw = serialize(build_message(rcpts, subject, body, html, attachments), attachments)
     cfg = load_config()
     with RateLimit() as rl:
         rl.take()
@@ -570,7 +598,7 @@ def send(to, subject, body_bytes, html=False, attach=()):
     except OSError as e:
         raise Failed(f"can't write {path('email.log')} ({e}); not sending without an audit record") from None
     try:
-        msg_id = gmail_send(cfg, msg)
+        msg_id = gmail_send(cfg, raw)
     except Failed as e:
         outcome("failed", rcpts, subject, error=str(e))
         raise

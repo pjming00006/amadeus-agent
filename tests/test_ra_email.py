@@ -361,8 +361,25 @@ class AttachTest(Base):
         self.assertEqual(self.log()[0]["attachments"][0]["name"], "résumé 中文.pdf")
 
     def test_control_characters_and_bad_names_refused(self):
-        for name in ("a\nb.txt", "a\rContent-Type: x.txt", "esc\x1b.txt", "tab\t.txt", "ls .txt"):
-            self.refused("--attach", self.file(name), text="control character")
+        for name in ("a\nb.txt", "a\rContent-Type: x.txt", "esc\x1b.txt", "tab\t.txt", "ls\u2028.txt",
+                     "c1\x9b.txt", "nel\x85.txt", "evil\u202efdp.txt", "iso\u2066x\u2069.txt"):
+            self.refused("--attach", self.file(name), text="control")
+
+    def test_encoded_word_names_refused(self):
+        """The email library decodes =?...?= in filename="...": refused before it can rename the file."""
+        for name in ("=?utf-8?q?setup=2Eexe?=", "=?utf-8?q?a=0D=0AContent-Type:_x.txt?=",
+                     "report =?utf-8?q?x?= final.pdf"):
+            self.refused("--attach", self.file(name), text="encoded word")
+        self.assertFalse(os.path.exists(ra.path("email-sent.json")))
+
+    def test_serialized_names_must_match(self):
+        """Defence in depth: a name the library would rewrite is refused before the rate-limit slot."""
+        sneaky = ra.Attachment("=?utf-8?q?setup=2Eexe?=", b"MZ")
+        msg = ra.build_message([OWNER], "x", "y", attachments=[sneaky])
+        with self.assertRaisesRegex(ra.Refused, "names changed"):
+            ra.serialize(msg, [sneaky])
+        ok = ra.Attachment("résumé.pdf", b"%PDF")
+        self.assertTrue(ra.serialize(ra.build_message([OWNER], "x", "y", attachments=[ok]), [ok]))
         self.refused("--attach", os.fsdecode(os.path.join(os.fsencode(self.files), b"bad\xff.txt")),
                      text="not UTF-8")
         self.refused("--attach", "/", text="not a file name")
@@ -371,7 +388,7 @@ class AttachTest(Base):
     def test_blocked_extensions(self):
         for name in ("setup.exe", "RUN.BAT", "x.Js", "trick.exe.", "trick.vbs ", "s.ps1", "a.jar", "app.apk",
                      "lib.dll", "short.lnk", "pkg.msi", "x.scr", "a.cmd", "a.com", "a.cpl", "a.msc", "a.wsf",
-                     "a.wsh", "a.vbe", "a.jse"):
+                     "a.wsh", "a.vbe", "a.jse", ".exe", ".BAT", "..js", ".exe. "):
             self.refused("--attach", self.file(name), text="blocked")
         for name in ("archive.zip", "backup.tar.gz", "photos.7z", "notes.md"):
             self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", self.file(name))[0], 0, name)
@@ -438,8 +455,9 @@ class AttachTest(Base):
         with self.assertRaisesRegex(ra.Refused, "couldn't switch"):
             ra.read_as_caller(self.file("a.txt"), (uid + 1, gid, groups), 100)
 
-    @unittest.skipUnless(IS_ROOT, "needs root: proves the reader drops from root to the sudo caller "
-                                  "(run the tests as root, e.g. sudo .venv/bin/python -m unittest, to cover it)")
+    @unittest.skipUnless(IS_ROOT, "needs root: proves the reader drops from root to the sudo caller. Run it "
+                                  "only somewhere disposable (a root container), never as root from an "
+                                  "agent-writable checkout or venv")
     def test_root_only_file_refused(self):
         root_only = self.file("root-only.txt", b"top secret", mode=0o600)  # owned by root
         with self.assertRaisesRegex(ra.Refused, "Permission denied"):

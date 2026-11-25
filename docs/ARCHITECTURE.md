@@ -291,7 +291,9 @@ flowchart LR
   forks a child that sets the sudo caller's groups, gid and uid (`SUDO_UID`/`SUDO_GID`, set by sudo; real, effective
   and saved ids), then opens the path (symlinks resolved as that user, `O_NONBLOCK` so a FIFO can't hang), checks
   with `fstat` that it's a regular file and streams it back over a pipe. The parent only counts bytes (stops at the
-  cap) and builds the MIME message, so the agent can attach exactly what user `agent` can already read, and
+  cap) and builds the MIME message. Names with control, bidi-override or `=?` (encoded-word) characters are
+  refused, and the built message is re-parsed to check every file name came out exactly as checked and logged
+  (before the rate-limit slot). So the agent can attach exactly what user `agent` can already read, and
   `/srv/agent/secrets` (root 0700) stays out of reach. `SUDO_UID=0` is refused; with no `SUDO_UID` at all (root
   without sudo, i.e. the owner) files are read as root. The message (multipart/mixed, RFC 2231 file names) goes
   out through Gmail's media upload endpoint as raw `message/rfc822` bytes, which avoids JSON base64 overhead and
