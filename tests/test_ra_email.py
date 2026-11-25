@@ -1,7 +1,9 @@
 """Offline tests for host/bin/ra-email (send-only Gmail for allowlisted recipients).
 
 The script is loaded as a module; SECRETS_DIR points at a temp dir, is_root() is faked and
-http_post is replaced, so nothing needs root or the network.
+http_post is replaced, so nothing needs root or the network. Attachments go through the real
+fork-and-read-as-caller path (SUDO_UID = the test user; as root, nobody); the test that a root-only file
+can't be attached needs root and is skipped otherwise.
 """
 
 import base64
@@ -37,6 +39,7 @@ def load():
 
 
 ra = load()
+REAL_HTTP_POST = ra.http_post  # Base replaces it with FakeGoogle
 
 OWNER = "owner@example.com"
 FRIEND = "friend@example.org"
@@ -50,6 +53,7 @@ class FakeGoogle:
         self.token_status = token_status
         self.token_resp = token_resp or {"access_token": "ya29.fake", "expires_in": 3599}
         self.send_status = send_status
+        self.send_resp = {"error": {"message": "boom"}}
 
     def __call__(self, url, data, headers):
         self.calls.append((url, data, headers))
@@ -57,33 +61,38 @@ class FakeGoogle:
             return self.token_status, self.token_resp
         if url == ra.SEND_URL:
             if self.send_status != 200:
-                return self.send_status, {"error": {"message": "boom"}}
+                return self.send_status, self.send_resp
             return 200, {"id": f"msg{len(self.calls)}", "threadId": "t"}
         raise AssertionError(url)
 
     def sent(self):
-        """Parsed messages POSTed to Gmail."""
-        out = []
-        for url, data, headers in self.calls:
-            if url == ra.SEND_URL:
-                raw = json.loads(data)["raw"]
-                out.append((email.message_from_bytes(base64.urlsafe_b64decode(raw), policy=email.policy.default),
-                            headers))
-        return out
+        """Parsed messages POSTed to Gmail (media upload: the body is the raw message)."""
+        return [(email.message_from_bytes(data, policy=email.policy.default), headers)
+                for url, data, headers in self.calls if url == ra.SEND_URL]
+
+
+IS_ROOT = os.geteuid() == 0
+NOBODY = 65534
+# The user attachments are read as: ourselves, or (as root, which can't be the sudo caller) nobody.
+CALLER = (NOBODY, NOBODY) if IS_ROOT else (os.getuid(), os.getgid())
 
 
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        os.chmod(tmp.name, 0o755)  # as root, the files dir must be reachable by nobody
         self.dir = os.path.join(tmp.name, "secrets")
+        self.files = os.path.join(tmp.name, "files")
+        os.mkdir(self.files, 0o755)
         self.google = FakeGoogle()
         for target, value in (("SECRETS_DIR", self.dir), ("is_root", lambda: True), ("http_post", self.google),
                               ("journal", lambda text: None)):
             p = mock.patch.object(ra, target, value)
             p.start()
             self.addCleanup(p.stop)
-        env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})
+        env = mock.patch.dict(os.environ, {"SUDO_USER": "agent", "SUDO_UID": str(CALLER[0]),
+                                           "SUDO_GID": str(CALLER[1])})
         env.start()
         self.addCleanup(env.stop)
 
@@ -91,6 +100,13 @@ class Base(unittest.TestCase):
         ra.write_private(ra.path("gmail.json"), json.dumps(
             {"client_id": "cid", "client_secret": "csecret", "refresh_token": "1//refresh"}))
         ra.save_allowlist(list(allow))
+
+    def file(self, name, data=b"data", mode=0o644):
+        p = os.path.join(self.files, name)
+        with open(p, "wb") as f:
+            f.write(data)
+        os.chmod(p, mode)
+        return p
 
     def main(self, *argv, stdin=b""):
         out, err = io.StringIO(), io.StringIO()
@@ -281,6 +297,236 @@ class SendTest(Base):
         self.assertEqual(self.main("--test")[0], 0)
         (msg, _), = self.google.sent()
         self.assertEqual(msg["To"], OWNER)
+
+
+class AttachTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.setup_files()
+        self.ident = ra.caller_identity()
+
+    def log(self):
+        return [json.loads(line) for line in pathlib.Path(ra.path("email.log")).read_text().splitlines()]
+
+    def refused(self, *argv, text=""):
+        code, _, err = self.main("--subject", "x", "--body", "y", *argv)
+        self.assertEqual(code, 3, err)
+        self.assertIn(text, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.google.calls, [])
+        return err
+
+    def test_multipart_structure(self):
+        pdf = self.file("report.pdf", b"%PDF-1.4 fake\x00\xff")
+        txt = self.file("notes.txt", "naïve\n".encode())
+        tgz = self.file("logs.tar.gz", b"\x1f\x8b fake")
+        odd = self.file("blob.zzunknown", b"\x00\x01")
+        code, _, err = self.main("--subject", "Report", "--attach", pdf, "--attach", txt, "--attach", tgz,
+                                 "--attach", odd, stdin=b"See attached.\n")
+        self.assertEqual(code, 0, err)
+        (msg, _), = self.google.sent()
+        self.assertEqual(msg.get_content_type(), "multipart/mixed")
+        body, *atts = msg.iter_parts()
+        self.assertEqual(body.get_content_type(), "text/plain")
+        self.assertIsNone(body.get_content_disposition())
+        self.assertEqual(body.get_content(), "See attached.\n")
+        self.assertEqual([(a.get_filename(), a.get_content_type(), a.get_content_disposition()) for a in atts],
+                         [("report.pdf", "application/pdf", "attachment"), ("notes.txt", "text/plain", "attachment"),
+                          ("logs.tar.gz", "application/gzip", "attachment"),
+                          ("blob.zzunknown", "application/octet-stream", "attachment")])
+        self.assertEqual([a.get_payload(decode=True) for a in atts],
+                         [b"%PDF-1.4 fake\x00\xff", "naïve\n".encode(), b"\x1f\x8b fake", b"\x00\x01"])
+        self.assertEqual(msg["To"], OWNER)
+
+    def test_html_body_stays_html(self):
+        code, _, err = self.main("--subject", "x", "--body", "<b>hi</b>", "--html", "--attach", self.file("a.csv"))
+        self.assertEqual(code, 0, err)
+        (msg, _), = self.google.sent()
+        body, att = msg.iter_parts()
+        self.assertEqual((body.get_content_type(), att.get_filename()), ("text/html", "a.csv"))
+
+    def test_without_attachments_still_single_part(self):
+        self.assertEqual(self.main("--subject", "x", "--body", "y")[0], 0)
+        (msg, _), = self.google.sent()
+        self.assertEqual(msg.get_content_type(), "text/plain")
+
+    def test_non_ascii_filename_rfc2231(self):
+        p = self.file("résumé 中文.pdf")
+        self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", p)[0], 0)
+        (_, data, _), = [c for c in self.google.calls if c[0] == ra.SEND_URL]
+        self.assertTrue(data.isascii())
+        self.assertIn(b"filename*=utf-8''r%C3%A9sum%C3%A9%20%E4%B8%AD%E6%96%87.pdf", data)
+        (msg, _), = self.google.sent()
+        self.assertEqual(next(msg.iter_attachments()).get_filename(), "résumé 中文.pdf")
+        self.assertEqual(self.log()[0]["attachments"][0]["name"], "résumé 中文.pdf")
+
+    def test_control_characters_and_bad_names_refused(self):
+        for name in ("a\nb.txt", "a\rContent-Type: x.txt", "esc\x1b.txt", "tab\t.txt", "ls\u2028.txt",
+                     "c1\x9b.txt", "nel\x85.txt", "evil\u202efdp.txt", "iso\u2066x\u2069.txt"):
+            self.refused("--attach", self.file(name), text="control")
+
+    def test_encoded_word_names_refused(self):
+        """The email library decodes =?...?= in filename="...": refused before it can rename the file."""
+        for name in ("=?utf-8?q?setup=2Eexe?=", "=?utf-8?q?a=0D=0AContent-Type:_x.txt?=",
+                     "report =?utf-8?q?x?= final.pdf"):
+            self.refused("--attach", self.file(name), text="encoded word")
+        self.assertFalse(os.path.exists(ra.path("email-sent.json")))
+
+    def test_serialized_names_must_match(self):
+        """Defence in depth: a name the library would rewrite is refused before the rate-limit slot."""
+        sneaky = ra.Attachment("=?utf-8?q?setup=2Eexe?=", b"MZ")
+        msg = ra.build_message([OWNER], "x", "y", attachments=[sneaky])
+        with self.assertRaisesRegex(ra.Refused, "names changed"):
+            ra.serialize(msg, [sneaky])
+        ok = ra.Attachment("résumé.pdf", b"%PDF")
+        self.assertTrue(ra.serialize(ra.build_message([OWNER], "x", "y", attachments=[ok]), [ok]))
+        self.refused("--attach", os.fsdecode(os.path.join(os.fsencode(self.files), b"bad\xff.txt")),
+                     text="not UTF-8")
+        self.refused("--attach", "/", text="not a file name")
+        self.refused("--attach", self.files + "/..", text="not a file name")
+
+    def test_blocked_extensions(self):
+        for name in ("setup.exe", "RUN.BAT", "x.Js", "trick.exe.", "trick.vbs ", "s.ps1", "a.jar", "app.apk",
+                     "lib.dll", "short.lnk", "pkg.msi", "x.scr", "a.cmd", "a.com", "a.cpl", "a.msc", "a.wsf",
+                     "a.wsh", "a.vbe", "a.jse", ".exe", ".BAT", "..js", ".exe. "):
+            self.refused("--attach", self.file(name), text="blocked")
+        for name in ("archive.zip", "backup.tar.gz", "photos.7z", "notes.md"):
+            self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", self.file(name))[0], 0, name)
+
+    def test_count_cap_before_reading(self):
+        paths = [os.path.join(self.files, f"missing{i}.txt") for i in range(ra.MAX_ATTACHMENTS + 1)]
+        self.refused(*[a for p in paths for a in ("--attach", p)], text=f"at most {ra.MAX_ATTACHMENTS}")
+        ok = [self.file(f"f{i}.txt") for i in range(ra.MAX_ATTACHMENTS)]
+        self.assertEqual(self.main("--subject", "x", "--body", "y", *[a for p in ok for a in ("--attach", p)])[0], 0)
+
+    def test_total_size_cap(self):
+        with mock.patch.object(ra, "MAX_ATTACH_TOTAL", 100):
+            a, b = self.file("a.bin", b"a" * 60), self.file("b.bin", b"b" * 41)
+            err = self.refused("--attach", a, "--attach", b, text="MB")
+            self.assertIn("Gmail's limit", err)
+            self.refused("--attach", self.file("big.bin", b"x" * 101), text="MB")
+            self.assertFalse(os.path.exists(ra.path("email-sent.json")))  # no rate-limit slot used
+            c = self.file("c.bin", b"c" * 40)
+            self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", a, "--attach", c)[0], 0)
+
+    @unittest.skipUnless(os.path.exists("/proc/self/status"), "needs Linux /proc")
+    def test_size_counted_while_streaming(self):
+        """A file whose stat size lies (/proc reports 0) is still cut off at the limit by the parent."""
+        self.assertGreater(os.stat("/proc/self/status").st_size, -1)
+        with self.assertRaisesRegex(ra.Refused, "MB"):
+            ra.read_as_caller("/proc/self/status", self.ident, 10)
+        with self.assertRaisesRegex(ra.Refused, "MB"):
+            ra.read_as_caller("/proc/self/status", None, 10)
+
+    def test_non_regular_files_refused(self):
+        fifo = os.path.join(self.files, "pipe.txt")
+        os.mkfifo(fifo)
+        link = os.path.join(self.files, "dirlink.txt")
+        os.symlink(self.files, link)
+        for p in (self.files, fifo, "/dev/null", link):
+            self.refused("--attach", p, text="not a regular file")
+        self.refused("--attach", os.path.join(self.files, "missing.pdf"), text="No such file")
+
+    def test_symlink_to_regular_file_uses_link_name(self):
+        target = self.file("real.txt", b"hello")
+        link = os.path.join(self.files, "link.txt")
+        os.symlink(target, link)
+        self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", link)[0], 0)
+        (msg, _), = self.google.sent()
+        att = next(msg.iter_attachments())
+        self.assertEqual((att.get_filename(), att.get_payload(decode=True)), ("link.txt", b"hello"))
+
+    def test_relative_path_from_callers_cwd(self):
+        self.file("rel.txt", b"rel")
+        cwd = os.getcwd()
+        os.chdir(self.files)
+        self.addCleanup(os.chdir, cwd)
+        self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", "rel.txt")[0], 0)
+
+    @unittest.skipIf(IS_ROOT, "root reads mode-000 files; see test_root_only_file_refused")
+    def test_unreadable_file_refused(self):
+        p = self.file("private.txt", b"secret", mode=0o000)
+        err = self.refused("--attach", p, text="Permission denied")
+        self.assertNotIn("secret", err)
+
+    @unittest.skipIf(IS_ROOT, "as root the child really switches users")
+    def test_child_refuses_when_it_cant_become_the_caller(self):
+        uid, gid, groups = self.ident
+        with self.assertRaisesRegex(ra.Refused, "couldn't switch"):
+            ra.read_as_caller(self.file("a.txt"), (uid + 1, gid, groups), 100)
+
+    @unittest.skipUnless(IS_ROOT, "needs root: proves the reader drops from root to the sudo caller. Run it "
+                                  "only somewhere disposable (a root container), never as root from an "
+                                  "agent-writable checkout or venv")
+    def test_root_only_file_refused(self):
+        root_only = self.file("root-only.txt", b"top secret", mode=0o600)  # owned by root
+        with self.assertRaisesRegex(ra.Refused, "Permission denied"):
+            ra.read_as_caller(root_only, (NOBODY, NOBODY, [NOBODY]), 100)
+        self.refused("--attach", root_only, text="Permission denied")
+        self.refused("--attach", ra.path("gmail.json"), text="Permission denied")  # the secrets dir (0700)
+        # The same files are readable by root itself: the refusal is the privilege drop.
+        self.assertEqual(ra.read_as_caller(root_only, None, 100), b"top secret")
+        self.assertEqual(ra.read_as_caller(self.file("open.txt", b"ok"), (NOBODY, NOBODY, [NOBODY]), 100), b"ok")
+
+    def test_caller_identity(self):
+        self.assertIsNone(ra.caller_identity({}))  # root without sudo (the owner): read as root
+        uid, gid = CALLER
+        got = ra.caller_identity({"SUDO_UID": str(uid), "SUDO_GID": str(gid), "SUDO_USER": "agent"})
+        self.assertEqual(got[:2], (uid, gid))
+        self.assertIn(gid, got[2])
+        for env in ({"SUDO_UID": "0", "SUDO_GID": "0"}, {"SUDO_UID": "x", "SUDO_GID": "1"},
+                    {"SUDO_UID": "1000"}, {"SUDO_USER": "agent"}):
+            with self.assertRaises(ra.Refused, msg=env):
+                ra.caller_identity(env)
+
+    def test_sudo_from_root_refused(self):
+        with mock.patch.dict(os.environ, {"SUDO_UID": "0", "SUDO_GID": "0"}):
+            self.refused("--attach", self.file("a.txt"), text="without sudo")
+
+    def test_root_without_sudo_reads_in_process(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ra.os, "fork", side_effect=AssertionError("forked")):
+            self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", self.file("a.txt"))[0], 0)
+
+    def test_upload_request_shape(self):
+        self.assertEqual(self.main("--subject", "x", "--body", "y", "--attach", self.file("a.pdf"))[0], 0)
+        url, data, headers = self.google.calls[-1]
+        self.assertEqual(url, "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media")
+        self.assertEqual(headers["Content-Type"], "message/rfc822")
+        self.assertEqual(headers["Authorization"], "Bearer ya29.fake")
+        self.assertIsInstance(data, bytes)
+        self.assertTrue(data.startswith(b"To: "), data[:40])  # raw RFC 2822, not JSON {raw}
+
+    def test_gmail_size_rejection_surfaced(self):
+        self.google.send_status, self.google.send_resp = 413, {"error": {"message": "Request Entity Too Large"}}
+        code, _, err = self.main("--subject", "x", "--body", "y", "--attach", self.file("a.pdf"))
+        self.assertEqual(code, 1)
+        self.assertIn("Request Entity Too Large", err)
+        self.assertIn("too large", err)
+        self.assertEqual([e["event"] for e in self.log()], ["attempt", "failed"])
+
+    def test_non_json_error_body_text_kept(self):
+        def fake_urlopen(req, timeout):
+            raise ra.urllib.error.HTTPError(req.full_url, 413, "x", {}, io.BytesIO(b"<html><b>Too big</b>\n</html>"))
+        with mock.patch.object(ra.urllib.request, "urlopen", fake_urlopen):
+            status, resp = REAL_HTTP_POST("https://example.invalid/", b"", {})
+        self.assertEqual(status, 413)
+        self.assertIn("Too big", ra.google_error(resp))
+
+    def test_log_contents(self):
+        a, b = self.file("a.pdf", b"alpha"), self.file("b.txt", b"")
+        self.assertEqual(self.main("--subject", "Report", "--body", "y", "--attach", a, "--attach", b)[0], 0)
+        attempt, sent = self.log()
+        self.assertEqual(attempt["event"], "attempt")
+        self.assertEqual(attempt["attachments"], [
+            {"name": "a.pdf", "size": 5, "sha256": hashlib.sha256(b"alpha").hexdigest()},
+            {"name": "b.txt", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()}])
+        self.assertNotIn("alpha", pathlib.Path(ra.path("email.log")).read_text())
+        self.assertEqual(sent["event"], "sent")
+
+    def test_attach_only_for_sending(self):
+        self.assertEqual(self.main("--test", "--attach", self.file("a.txt"))[0], 2)
 
 
 class AllowlistTest(Base):
