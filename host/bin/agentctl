@@ -153,23 +153,34 @@ EOF
 
 # /etc/sudoers.d/remote-agent:
 # - the SSM login user (ssm-user / ubuntu) may switch to agent without a password;
-# - the agent may run exactly /usr/local/bin/ra-sleep as root (power off when the owner asks)
-#   and nothing else. That's a root-owned copy, not a link into the bundle, so the rule only
-#   ever covers code this script installed.
+# - the agent may run exactly /usr/local/bin/ra-sleep (power off when the owner asks) and
+#   /usr/local/bin/ra-email (email allowlisted people) as root, and nothing else. Those are
+#   root-owned copies, not links into the bundle, so the rule only ever covers code this
+#   script installed.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
 SUDOERS=/etc/sudoers.d/remote-agent
-RA_SLEEP=/usr/local/bin/ra-sleep
+ROOT_TOOLS=(ra-sleep ra-email)
+# ra-email's OAuth token, allowlist, rate-limit state and log: root only, so the agent can't
+# read the token or edit the allowlist (on the data volume, so it survives rebuilds).
+SECRETS_DIR=/srv/agent/secrets
 ensure_sudoers() {
-  install -m 755 -o root -g root "$RA_ROOT/bin/ra-sleep" "$RA_SLEEP"
-  local tmp
+  local t paths=()
+  for t in "${ROOT_TOOLS[@]}"; do
+    install -m 755 -o root -g root "$RA_ROOT/bin/$t" "/usr/local/bin/$t"
+    paths+=("/usr/local/bin/$t")
+  done
+  install -d -m 700 -o root -g root "$SECRETS_DIR"
+  chown root:root "$SECRETS_DIR" && chmod 700 "$SECRETS_DIR" # install -d leaves an existing dir as it was
+  local tmp list
+  list=$(printf '%s, ' "${paths[@]}")
   tmp=$(mktemp /etc/sudoers.d/.remote-agent.XXXXXX) # sudo skips file names with a dot
-  printf '%s\n' "%sudo ALL=($AGENT_USER) NOPASSWD: ALL" "$AGENT_USER ALL=(root) NOPASSWD: $RA_SLEEP" >"$tmp"
+  printf '%s\n' "%sudo ALL=($AGENT_USER) NOPASSWD: ALL" "$AGENT_USER ALL=(root) NOPASSWD: ${list%, }" >"$tmp"
   chmod 440 "$tmp"
   if visudo -cqf "$tmp"; then
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email won't work)"
   fi
 }
 
@@ -345,11 +356,11 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ensure_bwrap
-  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ra-sleep (a
-  # root-owned copy, see ensure_sudoers).
+  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ra-sleep/ra-email
+  # (root-owned copies, see ensure_sudoers).
   local tool
   for tool in "$RA_ROOT"/bin/*; do
-    case "${tool##*/}" in agentctl | ra-sleep) continue ;; esac
+    case "${tool##*/}" in agentctl | ra-sleep | ra-email) continue ;; esac
     ln -sf "$tool" "/usr/local/bin/${tool##*/}"
   done
   ensure_swap

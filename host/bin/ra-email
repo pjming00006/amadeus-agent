@@ -1,0 +1,548 @@
+#!/usr/bin/python3 -I
+"""ra-email: send email to allowlisted people from the host's dedicated Gmail account.
+
+  sudo ra-email --subject TEXT [--to ADDR ...] [--html] (--body TEXT | stdin)
+                                       send (no --to: the first allowlist entry, the owner)
+  sudo ra-email --list-recipients      show the allowlist
+  sudo ra-email --test                 send a test email to the owner
+  sudo ra-email --setup                one-time OAuth setup (owner, in an SSM session)
+  sudo ra-email --add-recipient ADDR   / --remove-recipient ADDR   edit the allowlist (owner)
+
+Examples: `echo "done" | sudo ra-email --subject "Backup finished"`,
+          `cat ~/report.md | sudo ra-email --to friend@example.com --subject "Report"`.
+
+`agentctl install` copies this file to /usr/local/bin/ra-email (root:root, 755) and lets the agent user
+run exactly that path as root (sudoers). Everything it needs lives in /srv/agent/secrets (root, 0700),
+which the agent can't read or change:
+  gmail.json        OAuth client id/secret + refresh token, scope gmail.send only (send, nothing else)
+  email-allowlist   one address per line; every recipient must be in it (case-insensitive)
+  email-sent.json   send times, for the rate limit (MAX_PER_DAY per rolling 24 h)
+  email.log         JSON lines: "attempt" before each API call (no log line, no send), then "sent"
+                    (Gmail message id) or "failed"; also journald
+Limits: no Cc/Bcc/attachments, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
+control characters in the subject or addresses. The body comes only from --body or stdin, so root never
+opens a path the agent chose. --setup and --add/--remove-recipient are refused when the agent user runs
+sudo (SUDO_USER, set by sudo): only the owner, from an SSM shell, changes who may be emailed.
+
+Runs as root: stdlib only, isolated mode (-I), nothing from the bundle or the agent's home is imported.
+"""
+
+import argparse
+import base64
+import datetime
+import email.message
+import email.utils
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SECRETS_DIR = "/srv/agent/secrets"
+SCOPE = "https://www.googleapis.com/auth/gmail.send"
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+REDIRECT_PORT = 8765  # nothing listens there: the owner copies the URL from the address bar
+
+MAX_PER_DAY = 20
+MAX_RECIPIENTS = 10
+MAX_SUBJECT = 200
+MAX_BODY = 200 * 1024
+TIMEOUT = 30
+
+ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
+CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085  ]")
+
+
+class Refused(Exception):
+    """A policy refusal (allowlist, limits, bad input): exit 3, nothing sent."""
+
+
+class Failed(Exception):
+    """Setup or Google API trouble: exit 1."""
+
+
+def path(name):
+    return os.path.join(SECRETS_DIR, name)
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+# ---- files -------------------------------------------------------------------------------------
+
+def check_private(p, kind):
+    """The secrets dir and its files must be ours (root), not symlinks, not group/other-writable:
+    otherwise the agent may have planted or changed them."""
+    st = os.lstat(p)
+    ok_type = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+    if not ok_type or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise Failed(f"{p}: must be a {kind} owned by root and not writable by others; not using it")
+
+
+def ensure_dir():
+    if not os.path.lexists(SECRETS_DIR):
+        os.makedirs(SECRETS_DIR, mode=0o700)
+    check_private(SECRETS_DIR, "dir")
+    os.chmod(SECRETS_DIR, 0o700)
+
+
+def write_private(p, text, mode=0o600):
+    """Atomically replace p with text, created with `mode` (never readable by others first)."""
+    ensure_dir()
+    tmp = f"{p}.tmp{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, p)
+
+
+def read_private(p):
+    check_private(SECRETS_DIR, "dir")
+    check_private(p, "file")
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def load_config():
+    p = path("gmail.json")
+    if not os.path.lexists(p):
+        raise Failed(f"{p} is missing: the owner runs `sudo ra-email --setup` once (README: Email (Gmail))")
+    try:
+        cfg = json.loads(read_private(p))
+    except ValueError as e:
+        raise Failed(f"{p}: not valid JSON ({e})") from None
+    for k in ("client_id", "client_secret", "refresh_token"):
+        if not isinstance(cfg.get(k), str) or not cfg[k]:
+            raise Failed(f"{p}: '{k}' is missing; rerun `sudo ra-email --setup`")
+    return cfg
+
+
+def load_allowlist():
+    """Lower-cased addresses, in file order (the first is the owner). Blank lines and # comments skipped."""
+    p = path("email-allowlist")
+    if not os.path.lexists(p):
+        return []
+    out = []
+    for line in read_private(p).splitlines():
+        line = line.split("#", 1)[0].strip().lower()
+        if line and line not in out:
+            out.append(line)
+    return out
+
+
+def save_allowlist(addrs):
+    write_private(path("email-allowlist"), "".join(a + "\n" for a in addrs), 0o600)
+
+
+# ---- validation --------------------------------------------------------------------------------
+
+def clean_address(addr):
+    if CONTROL.search(addr):
+        raise Refused(f"address {addr!r} contains a newline or control character")
+    a = addr.strip()
+    if not ADDRESS.fullmatch(a) or len(a) > 254:
+        raise Refused(f"{a!r} is not a plain email address (name@domain, no name or <>)")
+    return a.lower()
+
+
+def check_subject(subject):
+    if CONTROL.search(subject):
+        raise Refused("the subject contains a newline or control character")
+    try:
+        subject.encode("utf-8")  # argv bytes that aren't UTF-8 arrive as surrogates
+    except UnicodeEncodeError:
+        raise Refused("the subject is not UTF-8 text") from None
+    if "=?" in subject:  # RFC 2047 encoded words: the recipient would see decoded text, not this
+        raise Refused("the subject contains '=?' (an encoded word); write the text plainly")
+    if not subject.strip():
+        raise Refused("the subject is empty")
+    if len(subject) > MAX_SUBJECT:
+        raise Refused(f"the subject is longer than {MAX_SUBJECT} characters")
+    return subject.strip()
+
+
+def check_body(raw):
+    """raw: bytes from stdin or --body. Returns text."""
+    if len(raw) > MAX_BODY:
+        raise Refused(f"the body is larger than {MAX_BODY // 1024} KB")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("the body is not UTF-8 text") from None
+    if not text.strip():
+        raise Refused("the body is empty")
+    return text
+
+
+def resolve_recipients(to, allowlist):
+    if not allowlist:
+        raise Refused(f"the allowlist {path('email-allowlist')} is empty: the owner adds addresses "
+                      "with `sudo ra-email --add-recipient ADDR`")
+    rcpts = []
+    for a in (clean_address(t) for t in to) if to else [allowlist[0]]:
+        if a not in rcpts:
+            rcpts.append(a)
+    if len(rcpts) > MAX_RECIPIENTS:
+        raise Refused(f"at most {MAX_RECIPIENTS} recipients per email")
+    blocked = [a for a in rcpts if a not in allowlist]
+    if blocked:
+        raise Refused(f"not in the allowlist, nothing sent: {', '.join(blocked)}. Only the owner can add "
+                      "recipients (sudo ra-email --add-recipient ADDR, from an SSM shell)")
+    return rcpts
+
+
+def build_message(rcpts, subject, body, html=False):
+    msg = email.message.EmailMessage()  # From: Gmail fills in the account's own address
+    msg["To"] = ", ".join(rcpts)
+    msg["Subject"] = subject
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid(domain="ra-email.local")
+    msg.set_content(body, subtype="html" if html else "plain")
+    return msg
+
+
+def raw_message(msg):
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+
+# ---- rate limit + log --------------------------------------------------------------------------
+
+class RateLimit:
+    """Rolling 24 h window of send attempts in email-sent.json, under an exclusive lock so two
+    parallel calls can't both take the last slot."""
+
+    def __enter__(self):
+        ensure_dir()
+        lock = path("email-sent.lock")
+        self.fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+    def recent(self, now):
+        p = path("email-sent.json")
+        try:
+            sent = json.loads(read_private(p)) if os.path.lexists(p) else []
+        except ValueError:
+            sent = []
+        return [t for t in sent if isinstance(t, (int, float)) and now - t < 86400]
+
+    def take(self, now=None):
+        now = time.time() if now is None else now
+        sent = self.recent(now)
+        if len(sent) >= MAX_PER_DAY:
+            free = datetime.datetime.fromtimestamp(min(sent) + 86400).strftime("%Y-%m-%d %H:%M")
+            raise Refused(f"rate limit: {MAX_PER_DAY} emails per 24 hours already sent; next one possible after {free}")
+        sent.append(now)
+        write_private(path("email-sent.json"), json.dumps(sent))
+
+
+def log_event(event, rcpts, subject, **extra):
+    """Append one JSON line to email.log (fsynced) and journald. "attempt" is written before the API
+    call and a failure to write it aborts the send, so every send has a record even if the process
+    is killed or the API response is lost; "sent" / "failed" follow with the outcome."""
+    line = json.dumps({"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                       "event": event, "to": rcpts, "subject": subject, **extra}, ensure_ascii=True)
+    journal(line)
+    ensure_dir()
+    fd = os.open(path("email.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "a", encoding="ascii") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def journal(text):
+    """syslog -> journald (journalctl -t ra-email). A bonus: the file log is the record."""
+    try:
+        import syslog
+        syslog.openlog("ra-email")
+        syslog.syslog(syslog.LOG_INFO, text)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---- Google API --------------------------------------------------------------------------------
+
+def http_post(url, data, headers):
+    """POST bytes, return (status, parsed JSON or {}). Tests replace this."""
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            status, body = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, body = e.code, e.read()
+    except (urllib.error.URLError, OSError) as e:
+        raise Failed(f"can't reach {urllib.parse.urlsplit(url).netloc}: {e}") from None
+    try:
+        return status, json.loads(body or b"{}")
+    except ValueError:
+        return status, {}
+
+
+def post_form(url, fields):
+    return http_post(url, urllib.parse.urlencode(fields).encode(),
+                     {"Content-Type": "application/x-www-form-urlencoded"})
+
+
+def google_error(resp):
+    err = resp.get("error")
+    if isinstance(err, dict):
+        return err.get("message") or err.get("status") or "unknown error"
+    return f"{err}: {resp.get('error_description', '')}".strip(": ") if err else "unknown error"
+
+
+def access_token(cfg):
+    status, resp = post_form(TOKEN_URL, {"client_id": cfg["client_id"], "client_secret": cfg["client_secret"],
+                                         "refresh_token": cfg["refresh_token"], "grant_type": "refresh_token"})
+    if status != 200 or not resp.get("access_token"):
+        hint = ""
+        if resp.get("error") == "invalid_grant":
+            hint = (" The refresh token was revoked or expired (an app still in 'Testing' expires after 7 days):"
+                    " publish the app, then rerun `sudo ra-email --setup`.")
+        raise Failed(f"Google token refresh failed ({status}): {google_error(resp)}.{hint}")
+    return resp["access_token"]
+
+
+def gmail_send(cfg, msg):
+    token = access_token(cfg)
+    status, resp = http_post(SEND_URL, json.dumps({"raw": raw_message(msg)}).encode(),
+                             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    if status != 200 or not resp.get("id"):
+        raise Failed(f"Gmail send failed ({status}): {google_error(resp)}")
+    return resp["id"]
+
+
+def send(to, subject, body_bytes, html=False):
+    """Validate everything, take a rate-limit slot, send. Returns (recipients, Gmail message id)."""
+    subject = check_subject(subject)
+    body = check_body(body_bytes)
+    rcpts = resolve_recipients(to, load_allowlist())
+    msg = build_message(rcpts, subject, body, html)
+    cfg = load_config()
+    with RateLimit() as rl:
+        rl.take()
+    try:
+        log_event("attempt", rcpts, subject)
+    except OSError as e:
+        raise Failed(f"can't write {path('email.log')} ({e}); not sending without an audit record") from None
+    try:
+        msg_id = gmail_send(cfg, msg)
+    except Failed as e:
+        outcome("failed", rcpts, subject, error=str(e))
+        raise
+    outcome("sent", rcpts, subject, gmail_id=msg_id)
+    return rcpts, msg_id
+
+
+def outcome(event, rcpts, subject, **extra):
+    """The line after the API call: the attempt is already on record, so a write error here only warns
+    (the result, sent or not, is what the caller must see)."""
+    try:
+        log_event(event, rcpts, subject, **extra)
+    except OSError as e:
+        print(f"ra-email: warning: couldn't log the outcome ({e}); the attempt is logged", file=sys.stderr)
+
+
+# ---- setup (owner, interactive) ----------------------------------------------------------------
+
+def pkce_pair():
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return verifier, challenge
+
+
+def redirect_uri():
+    return f"http://127.0.0.1:{REDIRECT_PORT}"
+
+
+def consent_url(client_id, state, challenge):
+    return AUTH_URL + "?" + urllib.parse.urlencode({
+        "client_id": client_id, "redirect_uri": redirect_uri(), "response_type": "code", "scope": SCOPE,
+        "access_type": "offline", "prompt": "consent", "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256"})
+
+
+def parse_redirect(url, state):
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url.strip()).query)
+    if "error" in q:
+        raise Failed(f"Google returned an error: {q['error'][0]}")
+    if q.get("state", [""])[0] != state:
+        raise Failed("the pasted URL doesn't belong to this setup run (state mismatch); start again")
+    code = q.get("code", [""])[0]
+    if not code:
+        raise Failed("no ?code= in the pasted URL; copy the whole address bar after you click Allow")
+    granted = q.get("scope", [SCOPE])[0].split()
+    if granted != [SCOPE]:
+        raise Failed(f"granted scopes {granted} aren't exactly {SCOPE}; refusing to store a broader token")
+    return code
+
+
+def exchange_code(client_id, client_secret, code, verifier):
+    status, resp = post_form(TOKEN_URL, {"client_id": client_id, "client_secret": client_secret, "code": code,
+                                         "code_verifier": verifier, "grant_type": "authorization_code",
+                                         "redirect_uri": redirect_uri()})
+    if status != 200 or not resp.get("refresh_token"):
+        raise Failed(f"code exchange failed ({status}): {google_error(resp)}")
+    if resp.get("scope") and resp["scope"].split() != [SCOPE]:
+        raise Failed(f"Google granted {resp['scope']!r}, not just {SCOPE}; refusing to store it")
+    return resp["refresh_token"]
+
+
+AGENT_USER = "agent"
+
+
+def need_owner(what):
+    """Allowlist edits and setup are the owner's: refused when sudo was run by the agent user. sudo sets
+    SUDO_USER itself (the caller can't choose it); the owner's SSM shell is ssm-user or root."""
+    if os.environ.get("SUDO_USER") == AGENT_USER:
+        raise Refused(f"{what} is only for the owner, from an SSM shell (make shell, then sudo ra-email ...)")
+
+
+def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
+    need_owner("--setup")
+    say("Gmail send-only setup. You need an OAuth client of type 'Desktop app' (README: Email (Gmail)).")
+    client_id = ask("OAuth client ID: ").strip()
+    client_secret = ask_secret("OAuth client secret (hidden): ").strip()
+    if not client_id or not client_secret:
+        raise Failed("client ID and secret are both needed")
+    verifier, challenge = pkce_pair()
+    state = secrets.token_urlsafe(16)
+    say("\n1. Open this URL in a browser where you're signed in to the bot's Gmail account:\n")
+    say(consent_url(client_id, state, challenge))
+    say("\n2. Allow 'Send email on your behalf' (an 'unverified app' warning is expected: Advanced -> Go to ...).")
+    say(f"3. The browser then fails to load {redirect_uri()}/?... That's fine: copy the whole URL from the"
+        " address bar.\n")
+    code = parse_redirect(ask("Paste the full URL here: "), state)
+    refresh = exchange_code(client_id, client_secret, code, verifier)
+    write_private(path("gmail.json"), json.dumps({"client_id": client_id, "client_secret": client_secret,
+                                                  "refresh_token": refresh, "scope": SCOPE}, indent=2) + "\n")
+    say(f"Saved {path('gmail.json')} (root only, 0600).")
+    allow = load_allowlist()
+    if not allow:
+        owner = ask("Your own address (first allowlist entry, the default recipient): ").strip()
+        if owner:
+            allow = [clean_address(owner)]
+            save_allowlist(allow)
+    say(f"Allowlist: {', '.join(allow) or '(empty)'}. Add more: sudo ra-email --add-recipient ADDR")
+    say("Try it: sudo ra-email --test")
+
+
+def cmd_add(addr):
+    need_owner("--add-recipient")
+    a = clean_address(addr)
+    allow = load_allowlist()
+    if a in allow:
+        return f"{a} is already allowed."
+    save_allowlist(allow + [a])
+    return f"Added {a}. Allowlist: {', '.join(allow + [a])}"
+
+
+def cmd_remove(addr):
+    need_owner("--remove-recipient")
+    a = clean_address(addr)
+    allow = load_allowlist()
+    if a not in allow:
+        return f"{a} isn't in the allowlist."
+    allow.remove(a)
+    save_allowlist(allow)
+    return f"Removed {a}. Allowlist: {', '.join(allow) or '(empty)'}"
+
+
+# ---- CLI ---------------------------------------------------------------------------------------
+
+def parser():
+    p = argparse.ArgumentParser(prog="ra-email", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="Body from stdin: echo hi | sudo ra-email --subject Hi")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--setup", action="store_true", help="one-time OAuth setup (owner, interactive)")
+    mode.add_argument("--test", action="store_true", help="send a test email to the owner")
+    mode.add_argument("--list-recipients", action="store_true", help="print the allowlist")
+    mode.add_argument("--add-recipient", metavar="ADDR", help="allow an address (owner, interactive)")
+    mode.add_argument("--remove-recipient", metavar="ADDR", help="disallow an address (owner, interactive)")
+    p.add_argument("--to", action="append", default=[], metavar="ADDR",
+                   help="recipient (repeatable; must be allowlisted; default: the owner)")
+    p.add_argument("--subject", help="subject line")
+    p.add_argument("--body", help="body text (otherwise read from stdin)")
+    p.add_argument("--html", action="store_true", help="the body is HTML")
+    return p
+
+
+def run(argv, stdin=None):
+    args = parser().parse_args(argv)
+    modes = args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
+    if modes and (args.to or args.subject or args.body or args.html):
+        parser().error("--to/--subject/--body/--html are only for sending")
+    if not is_root():
+        raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
+    if args.setup:
+        cmd_setup()
+        return
+    if args.list_recipients:
+        allow = load_allowlist()
+        print("\n".join(allow) if allow else "(allowlist is empty)")
+        return
+    if args.add_recipient:
+        print(cmd_add(args.add_recipient))
+        return
+    if args.remove_recipient:
+        print(cmd_remove(args.remove_recipient))
+        return
+    if args.test:
+        body = (f"Test email from ra-email on {socket.gethostname()} at "
+                f"{datetime.datetime.now().astimezone():%Y-%m-%d %H:%M %Z}. Sending works.\n")
+        rcpts, msg_id = send([], "ra-email test", body.encode())
+    else:
+        if not args.subject:
+            parser().error("--subject is required")
+        if args.body is not None:
+            raw = args.body.encode("utf-8", "surrogateescape")
+        else:
+            stdin = sys.stdin.buffer if stdin is None else stdin
+            if stdin.isatty():
+                parser().error("give the body with --body TEXT or on stdin (cat FILE | sudo ra-email ...)")
+            raw = stdin.read(MAX_BODY + 1)
+        rcpts, msg_id = send(args.to, args.subject, raw, args.html)
+    print(f"Sent to {', '.join(rcpts)} (Gmail id {msg_id}).")
+
+
+def main(argv=None):
+    try:
+        run(sys.argv[1:] if argv is None else argv)
+    except Refused as e:
+        print(f"ra-email: refused: {e}", file=sys.stderr)
+        return 3
+    except Failed as e:
+        print(f"ra-email: {e}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\nra-email: cancelled", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
