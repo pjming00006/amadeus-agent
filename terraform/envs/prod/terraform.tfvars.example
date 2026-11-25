@@ -10,6 +10,9 @@ agent_provider = "claude"
 #   workdir         = directory under the agent home that remote sessions start in
 #   name            = how the host appears in the Claude app (also set as the OS hostname; letters, digits, -)
 #   permission_mode = optional, e.g. "acceptEdits"
+#   chat_permission_mode = permission mode for Telegram chats (default "auto": Claude's classifier
+#                          decides, nobody is there to approve; e.g. "acceptEdits" forbids shell commands)
+#   review_model    = model for the dev-job reviewer (default "claude-sonnet-5-5"; "default" = Claude's default)
 # Provider-neutral:
 #   chat_fallback   = extra chat-only providers, comma-separated (e.g. "codex"): installed too, and
 #                     offered in Telegram when the main agent hits its usage limit. Log in once:

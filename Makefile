@@ -6,6 +6,18 @@ VENV := $(CURDIR)/.venv
 export PATH := $(VENV)/bin:$(PATH)
 TERRAFORM  := $(VENV)/bin/terraform
 SHELLCHECK := $(VENV)/bin/shellcheck
+RUFF       := $(VENV)/bin/ruff
+
+# Files `make validate` lints, so a new script needs no registering: *.sh / *.py by extension,
+# anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
+HASH      := \#
+LINT_FILES = $(wildcard host/bin/* host/lib/* host/providers/*/* scripts/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
+lint_kind  = $(shell for f in $(LINT_FILES); do [ -f "$$f" ] || continue; case "$$f" in \
+               (*.sh) k=sh ;; (*.py) k=py ;; \
+               (*) case "$$(head -n1 "$$f")" in ('$(HASH)!'*python*) k=py ;; ('$(HASH)!'*sh) k=sh ;; (*) k= ;; esac ;; esac; \
+               [ "$$k" = $(1) ] && echo "$$f"; done)
+SH_FILES   = $(call lint_kind,sh)
+PY_FILES   = $(call lint_kind,py)
 
 # Local, gitignored settings (copy .env.example). Holds the AWS *profile name*
 # only; the credentials themselves live in ~/.aws/, never in this repo.
@@ -142,8 +154,9 @@ validate: ## fmt check + validate every root module (no backend needed), lint, o
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
-	$(SHELLCHECK) -x host/bin/agentctl host/bin/ra-sleep host/providers/*/provider.sh host/lib/common.sh host/lib/shared-memory.sh scripts/*.sh terraform/modules/deployer/deploy.sh
-	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/lib/dev_jobs.py host/lib/host_status.py host/lib/usage_limits.py host/lib/agent_memory.py host/providers/*/usage.py host/bin/agent-tasks host/bin/agent-dev host/bin/deploy-logs
+	$(SHELLCHECK) -x $(SH_FILES)
+	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
+	RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
 	$(MAKE) --no-print-directory test
 
 test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)

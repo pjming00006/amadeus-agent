@@ -1,13 +1,8 @@
 """Offline tests for the PR description handling in host/lib/dev_jobs.py. No network, no GitHub."""
 
-import pathlib
-import sys
 import unittest
 
-# No __pycache__ inside host/: Terraform zips that directory for the host.
-sys.dont_write_bytecode = True
-LIB = pathlib.Path(__file__).resolve().parent.parent / "host/lib"
-sys.path.insert(0, str(LIB))
+import support  # noqa: F401  (sys.path, no __pycache__ in host/)
 import dev_jobs as dj  # noqa: E402
 
 JOB = {"id": "abc123", "task": "Make the thing do X."}

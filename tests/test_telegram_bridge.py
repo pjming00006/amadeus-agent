@@ -6,19 +6,15 @@ Run: make test   (or: python -m unittest discover -s tests)
 import json
 import os
 import pathlib
-import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 
-# No __pycache__ inside host/: Terraform zips that directory for the host.
-sys.dont_write_bytecode = True
-LIB = pathlib.Path(__file__).resolve().parent.parent / "host/lib"
-sys.path.insert(0, str(LIB))
+import support
+
 # The bridge creates boto3 clients at import time; a stub keeps the test offline.
-sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+support.stub_boto3()
 import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
@@ -424,8 +420,7 @@ class RunAgentTest(unittest.TestCase):
         self.addCleanup(__import__("shutil").rmtree, self.tmp)
         (self.tmp / "lib").mkdir()
         (self.tmp / "lib/common.sh").write_text("")
-        (self.tmp / "providers/fake").mkdir(parents=True)
-        (self.tmp / "providers/fake/provider.sh").write_text(FAKE_PROVIDER)
+        support.write_provider(self.tmp, "fake", FAKE_PROVIDER)
         for k, v in {"RA_ROOT": self.tmp, "TIMEZONE": "America/Los_Angeles"}.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
