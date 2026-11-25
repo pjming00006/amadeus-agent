@@ -134,6 +134,7 @@ and Terraform never mention a specific agent.
 | `provider_last_activity` | idle stop (optional) | newest transcript write in `~/.claude/projects` |
 | `provider_check` | `agentctl status` extra health lines (optional, no root) | none (codex: `codex sandbox` self-test) |
 | `provider_chat` | Telegram chat and scheduled tasks (optional) | `claude -p --output-format json [--resume ID] --permission-mode auto --append-system-prompt "$RA_INSTRUCTIONS"` |
+| `provider_native_memory` | marks a CLI with its own memory (optional; see "Shared memory") | `{ :; }`: auto-memory in `~/agent-memory` via `autoMemoryDirectory` |
 
 `provider_chat` takes the message on stdin and an optional conversation ID as `$1`, and prints one JSON
 line: `{"session_id", "text", "error"}`. When the provider's usage limit is hit it also adds
@@ -183,6 +184,41 @@ Dev jobs reuse `provider_chat` with two extra variables: `RA_WORKDIR` (the job's
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
 agent that has `provider_chat` (`/new AGENT`), independently of `agent_provider`.
+
+### Shared memory and instructions
+
+Claude Remote Control, Telegram chat agents, and dev-job agents use one memory folder, `~/agent-memory/` on the EBS volume,
+and one owner-written instructions file in it. Codex Telegram chats and dev jobs get the memory rules/index and writable access;
+the interactive Codex tmux session currently gets only the shared instructions symlink, without injected memory rules/index or writable access.
+
+```mermaid
+flowchart LR
+  subgraph mem["~/agent-memory/ (private, never in the repo)"]
+    idx["MEMORY.md<br/>one line per memory"]
+    facts["&lt;name&gt;.md<br/>one fact each, frontmatter"]
+    instr["INSTRUCTIONS.md<br/>owner's instructions"]
+  end
+  claude["claude<br/>(native auto-memory)"] -->|"autoMemoryDirectory in ~/.claude/settings.json"| mem
+  claude -.->|"~/.claude/CLAUDE.md (symlink)"| instr
+  codex["codex & other providers<br/>(provider_chat)"] -->|"RA_INSTRUCTIONS + lib/agent-memory.md<br/>+ current MEMORY.md; --add-dir"| mem
+  codex -.->|"~/.codex/AGENTS.md (symlink)"| instr
+```
+
+- `agentctl install` runs `lib/shared-memory.sh` as the agent user (idempotent): creates the folder, sets
+  Claude Code's `autoMemoryDirectory` (merged into `~/.claude/settings.json` with jq), and migrates every old
+  per-project `~/.claude/projects/*/memory/` into it. Files move over; identical duplicates are dropped; a
+  name clash with different content is kept as `<name>.<project-slug>.md` (logged) and its index line
+  rewritten; `MEMORY.md` lines are merged. Exact duplicates are skipped; a different line for an already-listed
+  file is preserved in `.migration/<project-slug>.MEMORY.md` and logged. Each emptied
+  old dir becomes a symlink to `~/agent-memory`, so sessions started before the setting still land there.
+- A regular `~/.claude/CLAUDE.md` is moved to `~/agent-memory/INSTRUCTIONS.md`; `~/.claude/CLAUDE.md` and
+  `~/.codex/AGENTS.md` become symlinks to it. agentctl only moves and links it, never writes its contents. A
+  differing file already at a link path is left alone and logged.
+- Providers without native memory get `lib/agent-memory.md` (folder, file format, rules) plus the current
+  `MEMORY.md`, read fresh each turn, appended to `RA_INSTRUCTIONS` by the bridge (`instructions(agent)`) and
+  for the dev agent of a job (`lib/agent_memory.py`). A provider opts out by defining
+  `provider_native_memory` in its `provider.sh` (claude does). A sandboxed CLI must make `$(memory_dir)`
+  writable: codex adds `--add-dir ~/agent-memory` in `workspace-write`; read-only reviewers can only read it.
 
 ### Background dev jobs
 
@@ -524,4 +560,5 @@ passes $25 and $50 in a month.
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |
 | Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
+| Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |

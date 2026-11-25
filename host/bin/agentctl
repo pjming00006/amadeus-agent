@@ -8,6 +8,11 @@
 #   provider_serve     foreground process that serves sessions   (runs as agent user, inside tmux)
 # and optionally:
 #   provider_last_activity  epoch seconds of the agent's last activity (for idle auto-stop)
+#   provider_native_memory  define it (any body, e.g. `{ :; }`) when the CLI has its own memory
+#                           and reads the shared ~/agent-memory by itself (claude: autoMemoryDirectory).
+#                           Without it, chats and dev jobs append lib/agent-memory.md (rules + the
+#                           current MEMORY.md index) to RA_INSTRUCTIONS. Codex-style sandboxes must
+#                           make $(memory_dir) writable (see providers/codex).
 #   provider_check          extra health lines for `agentctl status` (e.g. a sandbox self-test);
 #                           must work without root
 #   provider_chat           one headless chat turn for the Telegram bridge and dev jobs:
@@ -128,6 +133,14 @@ git config --global user.name  >/dev/null || git config --global user.name  "rem
 git config --global user.email >/dev/null || git config --global user.email "remote-agent@users.noreply.github.com"
 git config --global pull.rebase true
 EOF
+}
+
+# One memory folder (~/agent-memory) and one instructions file for every agent:
+# lib/shared-memory.sh (idempotent) sets Claude's autoMemoryDirectory, migrates the old
+# per-project Claude memory and links ~/.claude/CLAUDE.md + ~/.codex/AGENTS.md.
+ensure_shared_memory() {
+  sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/shared-memory.sh" ||
+    log "warning: shared memory setup failed; agents keep their old memory until the next install"
 }
 
 install_unit() {
@@ -284,6 +297,7 @@ cmd_install() {
   ln -sf "$RA_ROOT/bin/agent-dev" /usr/local/bin/agent-dev
   ensure_swap
   ensure_user
+  ensure_shared_memory
   log "installing provider $(provider_name)"
   as_agent provider_install
   local fb

@@ -1,0 +1,58 @@
+"""Shared agent memory: one folder (~/agent-memory) for every agent on the host.
+
+agentctl install (lib/shared-memory.sh) creates the folder, points Claude Code's
+autoMemoryDirectory at it and links the shared instructions file. Providers whose
+CLI has its own memory feature declare it in provider.sh:
+
+    provider_native_memory() { :; }
+
+and get nothing extra. Every other provider gets memory_section(): the rules and
+file format (lib/agent-memory.md) plus the current MEMORY.md index, read fresh on
+each turn, appended to RA_INSTRUCTIONS by the Telegram bridge and dev jobs.
+"""
+
+import os
+import pathlib
+import re
+
+RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+TEMPLATE = RA_ROOT / "lib/agent-memory.md"
+INDEX_MAX_CHARS = 12000  # keeps a runaway index from swamping the prompt
+
+
+def memory_dir():
+    """Same default as lib/shared-memory.sh and common.sh's memory_dir."""
+    return pathlib.Path(os.environ.get("RA_MEMORY_DIR") or pathlib.Path.home() / "agent-memory")
+
+
+def native_memory(agent):
+    """True when providers/<agent>/provider.sh declares provider_native_memory."""
+    try:
+        text = (RA_ROOT / "providers" / agent / "provider.sh").read_text()
+    except OSError:
+        return False
+    return re.search(r"^provider_native_memory\(\)", text, re.M) is not None
+
+
+def memory_section(agent):
+    """Memory instructions for agents without native memory, or "" (native, or no template)."""
+    if native_memory(agent):
+        return ""
+    try:
+        template = TEMPLATE.read_text()
+    except OSError:
+        return ""
+    d = memory_dir()
+    try:
+        index = (d / "MEMORY.md").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        index = ""
+    if len(index) > INDEX_MAX_CHARS:
+        index = index[:INDEX_MAX_CHARS] + "\n… (index truncated; read the file for the rest)"
+    return template.replace("{MEMORY_DIR}", str(d)).replace("{INDEX}", index or "(empty: no memories yet)")
+
+
+def with_memory(agent, instructions):
+    """instructions plus the memory section when the agent needs it."""
+    section = memory_section(agent)
+    return f"{instructions.rstrip()}\n\n{section}" if section else instructions

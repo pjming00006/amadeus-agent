@@ -96,6 +96,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
+  lib/shared-memory.sh  one ~/agent-memory + instructions file for all agents (run by agentctl install)
+  lib/agent_memory.py   memory rules (lib/agent-memory.md) for providers without native memory
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
@@ -470,6 +472,12 @@ Rotate the token with `make wake-shortcut FLAGS=--rotate` and update the header 
 2. Set `agent_provider = "<name>"` in `terraform.tfvars`.
 3. `make deploy && make login`.
 
+Memory and instructions carry over (see "Shared agent memory" below). If the new CLI has its own
+memory feature that can be pointed at `~/agent-memory`, configure that in `provider_install` and define
+`provider_native_memory() { :; }`; otherwise leave it out and the chat/dev-job instructions tell the agent
+how to use the folder. Link the CLI's user-level instructions file to `~/agent-memory/INSTRUCTIONS.md` in
+`lib/shared-memory.sh` (like `~/.codex/AGENTS.md`), and if it sandboxes writes, allow `$(memory_dir)`.
+
 Nothing else changes: the infra, power controls, persistent volume and `make` targets are
 provider-agnostic. Both providers' logins can coexist on the volume, so switching back is
 just steps 2–3 without the login.
@@ -477,6 +485,21 @@ just steps 2–3 without the login.
 Caveat: phone access through the Claude app is a Claude Code feature. Other providers run in
 the same tmux service, and you reach them with `make attach` (or their own remote feature, if
 they have one).
+
+## Shared agent memory
+
+Claude Remote Control, Telegram chat agents, and dev-job agents share `~/agent-memory/` (on the persistent volume).
+For Codex, this applies to Telegram chats and dev jobs; the interactive Codex tmux session currently receives the
+shared `INSTRUCTIONS.md` through `~/.codex/AGENTS.md`, but does not receive the memory rules/index or writable memory access.
+- `MEMORY.md`: the index, one line per memory; `<name>.md`: one fact each, with `name` / `description` /
+  `metadata.type` frontmatter. Claude writes there natively (`autoMemoryDirectory`); Codex and other providers
+  get the rules and the current index with every chat turn and dev job (`host/lib/agent-memory.md`).
+- `INSTRUCTIONS.md`: your instructions for every agent. `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` are
+  symlinks to it. It's private to the host: edit it there (`make shell`), never commit it.
+
+`agentctl install` sets this up and migrates old per-project Claude memories without losing any (name clashes
+are kept under a new name; conflicting index notes are archived under `.migration/` and logged in the deploy output).
+Details in docs/ARCHITECTURE.md.
 
 ## Giving the agent repos
 
