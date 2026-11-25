@@ -61,6 +61,17 @@ variable "idle_stop_minutes" {
   }
 }
 
+variable "task_idle_stop_minutes" {
+  description = "Shorter idle stop when the last thing that happened was a scheduled task: the host powers off this many minutes after it (if the owner's last activity is idle_stop_minutes old too). 0 = off (idle_stop_minutes only). Ignored when idle_stop_minutes is 0."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.task_idle_stop_minutes == 0 || var.task_idle_stop_minutes >= 5
+    error_message = "Use 0 (off) or at least 5 minutes (idle-check runs every 5 minutes)."
+  }
+}
+
 variable "deploy_log_group" {
   description = "CloudWatch log group of the Telegram deployer's builds; the host may read it. null = no access."
   type        = string

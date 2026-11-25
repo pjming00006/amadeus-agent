@@ -31,6 +31,12 @@ variable "idle_stop_minutes" {
   default     = 0
 }
 
+variable "task_idle_stop_minutes" {
+  description = "Stop sooner, this many minutes after a scheduled task, when that task was the last activity. 0 = off."
+  type        = number
+  default     = 10
+}
+
 variable "telegram_user_ids" {
   description = "Telegram user IDs allowed to use the wake bot (not secret). Send the bot any message to learn yours."
   type        = list(string)

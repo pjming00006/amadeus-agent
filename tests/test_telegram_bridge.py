@@ -101,7 +101,9 @@ class BridgeTest(unittest.TestCase):
         self.agent_delay = 1.0
         self.sqs = FakeSQS()
         self.tg = FakeTelegram()
-        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {})
+        self.marker_path = pathlib.Path(self.tmp.name) / "last-turn.json"
+        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {}, marker_path=self.marker_path,
+                                activity=lambda: 0)
         self.bridge.start()
 
     def tearDown(self):
@@ -250,6 +252,46 @@ class BridgeTest(unittest.TestCase):
         self.pump(lambda: len(self.tg.texts()) == 2)
         self.assertEqual(self.aborted, [])
         self.assertEqual(self.tg.texts()[1], "⏰ t1 · Daily\n\nreply to do the task")
+
+    def marker(self):
+        return json.loads(self.marker_path.read_text())
+
+    def idle(self):
+        with self.bridge.cond:
+            return self.bridge.current is None and not self.bridge.pending
+
+    def test_task_alone_leaves_a_task_marker(self):
+        self.agent_delay = 0.3
+        self.sqs.send("ping", task={"id": "t1", "summary": "Daily"})
+        self.pump(lambda: self.agent_log == ["ping"])
+        self.assertEqual(self.marker()["kind"], "busy")  # running: normal clock
+        self.pump(lambda: len(self.tg.texts()) == 1 and self.idle())
+        m = self.marker()
+        self.assertEqual((m["kind"], m["task_id"], m["human_at"]), ("task", "t1", 0))
+
+    def test_chat_after_a_task_resets_to_the_normal_clock(self):
+        self.agent_delay = 0.2
+        self.sqs.send("ping", task={"id": "t1"})
+        self.pump(lambda: len(self.tg.texts()) == 1 and self.idle())
+        self.sqs.send("/host")
+        self.pump(lambda: len(self.tg.texts()) == 2)
+        self.assertEqual(self.marker()["kind"], "chat")
+
+    def test_chat_during_a_task_keeps_the_normal_clock_afterwards(self):
+        self.sqs.send("ping", task={"id": "t1"})
+        self.pump(lambda: self.agent_log == ["ping"])
+        self.sqs.send("hello")
+        self.pump(lambda: len(self.tg.texts()) == 2 and self.idle())
+        self.assertEqual(self.marker()["kind"], "chat")
+
+    def test_two_tasks_close_together_stay_busy_until_both_ran(self):
+        self.sqs.send("a", task={"id": "ta"})
+        self.pump(lambda: self.agent_log == ["a"])
+        self.sqs.send("b", task={"id": "tb"})
+        self.pump(lambda: len(self.tg.texts()) == 1)
+        self.assertEqual(self.marker()["kind"], "busy", "b is waiting or running")
+        self.pump(lambda: len(self.tg.texts()) == 2 and self.idle())
+        self.assertEqual((self.marker()["kind"], self.marker()["task_id"]), ("task", "tb"))
 
     def test_new_with_message_runs_it_as_the_next_turn(self):
         self.sqs.send("first")
