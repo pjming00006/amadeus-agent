@@ -8,14 +8,14 @@ says stop. The normal idle rule in agentctl is unchanged; this can only stop ear
 
 Marker ($HOME/.local/state/remote-agent/last-turn.json, written by the bridge, next to its
 chat state) is one of:
-  {"kind": "chat", "at": T}                      last bridge activity was the owner (chat
-                                                 text, a slash command, a chat turn ending)
+  {"kind": "chat", "at": T}                      last bridge activity was the owner
   {"kind": "busy", "task_id", "since", "human_at"}  a task is queued or running
   {"kind": "task", "task_id", "finished_at", "human_at"}  the last turn was a task and the
                                                  bridge had nothing else waiting
-human_at is the newest activity that wasn't a scheduled task's own run: the owner's chat
-or commands that reach the bridge, plus the agent's transcript activity seen just before
-the task was queued (Remote Control use), but not the previous task's own transcripts.
+human_at is the newest activity that wasn't a scheduled task's own run: owner activity at
+the bridge, plus the agent's transcript activity seen just before the task was queued
+(Remote Control use), but not the previous task's own transcripts. What counts as owner
+activity is described once, in docs/ARCHITECTURE.md ("Shorter idle stop after a task").
 Known limit: transcripts written while a task is queued or running count as the task's,
 so Remote Control use that starts and ends during a task (and nothing after it) doesn't
 keep the normal clock. A bridge that starts with a leftover busy marker resets it to

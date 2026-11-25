@@ -34,6 +34,8 @@ from datetime import datetime, timezone
 
 import boto3
 
+from commands import HELP
+
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
 ALLOWED_USER_IDS = {s.strip() for s in os.environ.get("ALLOWED_USER_IDS", "").split(",") if s.strip()}
@@ -111,26 +113,6 @@ def do_sleep():
 
 
 # --- Telegram --------------------------------------------------------------
-
-HELP = (
-    "Just type to chat with the agent (it wakes the host if needed). "
-    "To schedule something, just ask, e.g. \"every weekday at 9 summarize new commits\"; "
-    "you'll get a Confirm button.\n\n"
-    "/new [agent] [message]  start a fresh conversation (drops an unfinished reply)\n"
-    "/agent  current agent and conversation\n"
-    "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
-    "/tasks  scheduled tasks\n"
-    "/cancel <id>  delete a task\n"
-    "/at in 2h: <prompt>  one-time task (also: tomorrow 18:00, 2026-12-01 09:00)\n"
-    "/every weekday 09:00 until 2026-12-31: <prompt>  recurring task\n"
-    "/wake  start the host\n"
-    "/status  is it running?\n"
-    "/host  RAM, disk, load, jobs and auto-stop (host must be running)\n"
-    "/usage  usage limits of each chat agent (host must be running)\n"
-    "/sleep  stop the host\n"
-    "/bill  AWS account cost this month, top services, forecast\n"
-    "/deploy  show main and ship it with one tap (if enabled)"
-)
 
 UNKNOWN = "Unknown command, send /help."
 
@@ -231,7 +213,8 @@ def cmd_reply(fn):
 #   BRIDGE_IF_UP  same, but only while the host runs; otherwise answered here: nothing queued, no wake
 # Anything else starting with "/" gets UNKNOWN right here. Plain text is chat: queued for the
 # bridge, which runs it in order (one agent turn at a time). The bridge's own table is COMMANDS
-# in host/lib/telegram_bridge.py; tests/test_commands.py checks the two agree with HELP.
+# in host/lib/telegram_bridge.py; the menu and /help text are in commands.py.
+# tests/test_commands.py checks that all four agree.
 LAMBDA, BRIDGE, BRIDGE_IF_UP = "lambda", "bridge", "bridge-if-up"
 COMMANDS = {
     **dict.fromkeys(("wake", "up", "on"), (LAMBDA, cmd_wake)),

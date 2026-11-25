@@ -64,7 +64,8 @@ setup_telegram() {
 
   telegram_api "$token" setWebhook "$(printf '{"url":"%s/telegram","secret_token":"%s","allowed_updates":["message","callback_query"],"drop_pending_updates":true}' \
     "$url" "$webhook_secret")" >/dev/null
-  telegram_api "$token" setMyCommands '{"commands":[{"command":"new","description":"Fresh conversation (optionally: /new <agent>)"},{"command":"agent","description":"Current agent and conversation"},{"command":"tasks","description":"Scheduled tasks"},{"command":"cancel","description":"Delete a task: /cancel <id>"},{"command":"at","description":"One-time task: /at in 2h: <prompt>"},{"command":"every","description":"Recurring: /every weekday 09:00: <prompt>"},{"command":"wake","description":"Start the host"},{"command":"status","description":"Is it running?"},{"command":"host","description":"RAM, disk, load, jobs, auto-stop"},{"command":"usage","description":"Usage limits of each chat agent"},{"command":"sleep","description":"Stop the host"},{"command":"bill","description":"AWS cost this month + forecast"},{"command":"deploy","description":"Show main + one-tap deploy (or /deploy <sha> [now])"},{"command":"jobs","description":"Background dev/review jobs (/job <id>, /stopjob <id>)"}]}' >/dev/null
+  # The menu comes from MENU in the Lambda's commands.py (stdlib only, so -I is safe).
+  telegram_api "$token" setMyCommands "$(python3 -I "$(dirname "$0")/../terraform/modules/wake-bot/src/commands.py")" >/dev/null
   echo "webhook registered for @$me -> $url/telegram"
 
   # The allowlist steps are only needed the first time (no user IDs yet).
