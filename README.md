@@ -95,6 +95,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/common.sh         helpers for providers
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
+  lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
@@ -305,10 +306,17 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
 | `/agent` | shows the current agent, conversation and which agents can chat |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
+| `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
-`/host`, `/jobs`, `/job` and `/stopjob` are answered within seconds even while the agent is busy with a long
-reply; normal messages still run one at a time, in order. `/host` needs the host running: when it's stopped,
+`/host`, `/usage`, `/jobs`, `/job` and `/stopjob` are answered within seconds even while the agent is busy with a long
+reply; normal messages still run one at a time, in order. `/host` and `/usage` need the host running: when it's stopped,
 the bot says so (send `/wake`) instead of waking it.
+
+`/usage` reads each provider's own login on the host (read-only: tokens are never refreshed, sent or shown) and asks
+its usage API with a 10 s timeout. A provider adds support with `host/providers/<name>/usage.py` (contract in
+`host/lib/usage_limits.py`); without one it shows "usage: not available". When the Codex API doesn't answer,
+the last snapshot Codex wrote in `~/.codex/sessions` is shown, labeled with its time. An expired token shows
+"login token expired": the next run of that CLI refreshes it.
 
 - Remote Control keeps working alongside; Telegram is an extra way in, not a replacement.
 - Any provider whose `provider.sh` defines `provider_chat` can chat: `claude` (your Claude subscription) and

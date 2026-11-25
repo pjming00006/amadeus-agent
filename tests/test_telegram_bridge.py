@@ -89,7 +89,7 @@ class BridgeTest(unittest.TestCase):
             "chat_agents": lambda: ["fake"],
             "default_agent": lambda: "fake",
             "run_agent": self.fake_agent,
-            "fast_reply": lambda text, note=None: f"HOST REPORT ({note})",
+            "fast_reply": lambda text, note=None, agent=None: f"HOST REPORT ({note})",
         }
         self.saved = {k: getattr(tb, k) for k in self.patches}
         for k, v in self.patches.items():
@@ -185,6 +185,13 @@ class BridgeTest(unittest.TestCase):
         self.sqs.send("/host", user_id="999")
         self.pump(lambda: not self.sqs.messages)
         self.assertEqual(self.tg.texts(), [])
+
+    def test_usage_answered_during_slow_agent_turn(self):
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])  # the slow turn is running
+        self.sqs.send("/usage")
+        self.pump(lambda: any(t.startswith("HOST REPORT") for t in self.tg.texts()))
+        self.assertNotIn("reply to first", self.tg.texts())
 
     def test_jobs_commands_use_fast_path(self):
         for cmd in ("/host", "/jobs", "/job abc123", "/stopjob abc123", "/host@my_bot"):
