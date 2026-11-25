@@ -2,4 +2,5 @@
 # to regenerate the pinned requirements-dev.txt.
 awscli>=1.36,<2      # AWS CLI (v1 is the pip-installable one; works with SSM sessions)
 shellcheck-py        # shellcheck binary for host/ scripts
+ruff                 # Python lint in make validate (pyflakes-level checks only)
 pip-tools            # pip-compile, for requirements-dev.txt

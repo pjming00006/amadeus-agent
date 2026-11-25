@@ -9,7 +9,6 @@ Fake SQS/Telegram/EC2. No network, no AWS.
 
 import json
 import os
-import pathlib
 import re
 import subprocess
 import sys
@@ -17,15 +16,13 @@ import types
 import unittest
 from datetime import datetime, timezone
 
-# No __pycache__ inside src/ or host/: Terraform zips those directories.
-sys.dont_write_bytecode = True
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SRC = ROOT / "terraform/modules/wake-bot/src"
-sys.path.insert(0, str(SRC))
-sys.path.insert(0, str(ROOT / "host/lib"))
+import support
+from support import ROOT, WAKE_BOT_SRC as SRC
+
+support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
-sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+support.stub_boto3()
 import commands  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
 
@@ -68,10 +65,6 @@ class MenuTest(unittest.TestCase):
         script = (ROOT / "scripts/wake-setup.sh").read_text()
         self.assertIn("terraform/modules/wake-bot/src/commands.py", script)
         self.assertNotIn('"command":', script, "no hand-written menu JSON")
-
-
-def help_commands():
-    return set(re.findall(r"(?:^|\s|\()/([a-z]+)", h.HELP))
 
 
 class CommandTableTest(unittest.TestCase):

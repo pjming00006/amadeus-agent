@@ -4,15 +4,13 @@ fake SSM, GitHub, CodeBuild and Telegram. No network, no AWS.
 
 import json
 import os
-import pathlib
 import sys
 import types
 import unittest
 
-# No __pycache__ inside src/: Terraform zips that directory for the Lambda.
-sys.dont_write_bytecode = True
-SRC = pathlib.Path(__file__).resolve().parent.parent / "terraform/modules/wake-bot/src"
-sys.path.insert(0, str(SRC))
+import support
+
+support.add_wake_bot_src()
 
 
 class ParameterNotFound(Exception):
@@ -110,7 +108,7 @@ class DeployTest(unittest.TestCase):
         r = self.reply()
         self.assertEqual(r["parse_mode"], "HTML")
         text = r["text"]
-        self.assertIn(f"main is at <b>aaaaaaa</b>: Add &lt;deploy&gt; buttons &amp; docs", text)
+        self.assertIn("main is at <b>aaaaaaa</b>: Add &lt;deploy&gt; buttons &amp; docs", text)
         self.assertIn(f"<code>{HEAD}</code>", text)
         self.assertLess(text.index("• second"), text.index("• first"))  # newest first
         self.assertIn(f"compare/{LAST}...{HEAD}", text)

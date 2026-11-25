@@ -4,19 +4,15 @@ a fake Cost Explorer client. No network, no AWS.
 
 import json
 import os
-import pathlib
-import sys
-import types
 import unittest
 from datetime import date
 
-# No __pycache__ inside src/: Terraform zips that directory for the Lambda.
-sys.dont_write_bytecode = True
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
+import support
+
+support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
-sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+support.stub_boto3()
 import bill  # noqa: E402
 
 

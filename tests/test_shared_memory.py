@@ -9,14 +9,10 @@ import os
 import pathlib
 import re
 import subprocess
-import sys
 import tempfile
 import unittest
 
-sys.dont_write_bytecode = True
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-LIB = ROOT / "host/lib"
-sys.path.insert(0, str(LIB))
+from support import LIB
 import agent_memory  # noqa: E402
 
 SCRIPT = LIB / "shared-memory.sh"

@@ -3,11 +3,10 @@ Only argument handling: the power-off itself needs root and systemd.
 """
 
 import os
-import pathlib
 import subprocess
 import unittest
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
+from support import ROOT
 
 
 class RaSleepTest(unittest.TestCase):

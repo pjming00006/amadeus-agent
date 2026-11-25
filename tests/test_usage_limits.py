@@ -12,10 +12,10 @@ import types
 import unittest
 from datetime import datetime, timezone
 
-sys.dont_write_bytecode = True
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "host/lib"))
-sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+import support
+from support import ROOT
+
+support.stub_boto3()
 import telegram_bridge as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
 

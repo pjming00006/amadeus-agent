@@ -10,9 +10,8 @@ import tempfile
 import unittest
 import unittest.mock
 
-sys.dont_write_bytecode = True  # no __pycache__ inside host/ (Terraform zips it)
-LIB = pathlib.Path(__file__).resolve().parent.parent / "host/lib"
-sys.path.insert(0, str(LIB))
+import support
+from support import LIB
 import idle_stop as ist  # noqa: E402
 
 BOOT = 1_000_000
@@ -144,8 +143,7 @@ class HostStatusProvidersTest(unittest.TestCase):
         import host_status
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(host_status, "RA_ROOT", pathlib.Path(d)):
             for p in ("claude", "codex"):
-                (pathlib.Path(d) / "providers" / p).mkdir(parents=True)
-                (pathlib.Path(d) / "providers" / p / "provider.sh").write_text("")
+                support.write_provider(d, p)
             cfg = {"provider": "claude", "settings": {"chat_fallback": " codex, claude,nope,codex "}}
             self.assertEqual(host_status.activity_providers(cfg), ["claude", "codex"])
             self.assertEqual(host_status.activity_providers({"provider": "codex"}), ["codex"])

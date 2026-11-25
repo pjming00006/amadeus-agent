@@ -21,7 +21,13 @@ variable "agent_provider" {
 }
 
 variable "agent_settings" {
-  description = "Free-form provider settings passed to the host as JSON (e.g. spawn mode, capacity)."
+  description = <<-EOT
+    Free-form settings (all strings) passed to the host as JSON and read by provider.sh via `setting <key>`.
+    Unknown keys are ignored. Provider-neutral: workdir (sessions' start dir under the agent home),
+    chat_fallback (extra chat-only providers). claude: spawn, capacity, name, permission_mode,
+    chat_permission_mode, review_model. codex: codex_chat_sandbox, codex_model.
+    Each key is described in envs/prod/terraform.tfvars.example.
+  EOT
   type        = map(string)
   default     = {}
 }
