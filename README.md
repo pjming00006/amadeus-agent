@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep` (the only thing it may run as root), which powers off a minute later. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients only, see [Email](#email-gmail)). These two scripts are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -104,6 +104,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
   bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
+  bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only)
   providers/<name>/     one provider.sh per agent (claude, codex)
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
 tests/                  offline Python tests (`make test`, also run by `make validate`)
@@ -274,9 +275,9 @@ Which actions count as yours: [owner activity](docs/ARCHITECTURE.md#shorter-idle
 With `idle_stop_minutes = 0` (always on) neither clock stops the host.
 
 You can also ask the agent in chat to shut the server down. It runs `sudo ra-sleep`, which powers off one
-minute later (so its reply still reaches you), the same stop as `/sleep`. The agent user's only sudo right is
-that one root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl install` with a rule in
-`/etc/sudoers.d/remote-agent`); the host's IAM role still can't stop instances. It refuses while a dev job runs
+minute later (so its reply still reaches you), the same stop as `/sleep`. The agent user's only sudo rights are
+that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl install` with a rule in
+`/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
 blocked, so send `/sleep` instead.
@@ -559,6 +560,53 @@ The command is idempotent: re-running it just fast-forwards the clone. Each key 
 your whole GitHub account. To revoke access, delete the key under the repo's Settings → Deploy keys. Commits made
 on the host are authored as `remote-agent`.
 
+## Email (Gmail)
+
+The agent (and scheduled tasks, e.g. "every Monday 9:00 … and email me the result") can send email to you and a
+few people you allowlist, from a **separate Gmail account** made just for this. It's free (no AWS resources)
+and locked down:
+
+- The token has only the `gmail.send` scope: it can send mail, not read it, change settings or the password.
+- The token and the allowlist live in `/srv/agent/secrets` (root only, 0700), which the agent can't read or edit.
+  It sends through `sudo ra-email`, a root-owned script that refuses any recipient not on the allowlist.
+- At most 20 emails per 24 hours, 10 recipients each, subject ≤ 200 characters, body ≤ 200 KB, no Cc/Bcc or
+  attachments. Every send is logged to `/srv/agent/secrets/email.log` and the journal (`journalctl -t ra-email`).
+- The agent is told to email only when you asked (in chat or in the task's prompt).
+
+### One-time setup (laptop browser + `make shell`)
+
+1. **Bot account.** Create a new Gmail account (a name like `<you>.agent`) and turn on
+   2-Step Verification (myaccount.google.com → Security). Don't use your main account.
+2. **Google Cloud project** (free; signed in as the bot account), at console.cloud.google.com:
+   create a project, then *APIs & Services → Library → Gmail API → Enable*.
+3. **OAuth consent screen** (*Google Auth Platform* / *OAuth consent screen*): user type **External**, any app
+   name, the bot's address as support/contact email; add the bot account under *Audience → Test users*.
+   No scopes need to be added there.
+4. **Publish it:** *Audience → Publish app → In production*. Skip this and the token expires after 7 days.
+   You don't need Google verification: for your own use, the "Google hasn't verified this app" warning is fine.
+5. **OAuth client:** *Clients → Create client → Application type: Desktop app*. Keep the client ID and secret
+   at hand (you'll paste them in the next step; they don't go anywhere else).
+6. **On the host:** `make shell`, then `sudo ra-email --setup`. Paste the client ID and secret, open the printed
+   URL in a browser **signed in as the bot account**, click *Advanced → Go to … (unsafe)* on the warning, allow
+   "Send email on your behalf". The browser then shows a "can't connect to 127.0.0.1" page: that's expected.
+   Copy the **whole URL from the address bar** and paste it back. Then enter your own address: it becomes the
+   first allowlist entry and the default recipient.
+7. **More recipients** (same shell): `sudo ra-email --add-recipient friend@example.com`,
+   `sudo ra-email --remove-recipient …`, `sudo ra-email --list-recipients`. Or edit
+   `/srv/agent/secrets/email-allowlist` (one address per line, first = you; keep it root-owned, 0600).
+   The agent can list the allowlist but can't change it.
+8. **Test:** `sudo ra-email --test` (sends to you). If it lands in spam, mark it "Not spam" or add a Gmail filter
+   on the recipient side: *from:* the bot address → *Never send it to Spam*.
+
+Then ask in Telegram: "email me a summary of today's commits". The agent runs something like
+`cat summary.md | sudo ra-email --subject "Today's commits"` (`--to ADDR` for others on the allowlist,
+`--html` for an HTML body). In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
+blocked, so ask Claude or a scheduled task instead.
+
+**Revoke:** on the bot account, myaccount.google.com/permissions → your app → *Delete all connections* (or
+delete the OAuth client in Cloud Console). On the host, `sudo rm /srv/agent/secrets/gmail.json` stops it as well.
+After a revoke (or an `invalid_grant` error), run `sudo ra-email --setup` again.
+
 ## Security notes
 
 - The security group has no ingress rules, IMDSv2 is required, and every volume is encrypted.
@@ -572,3 +620,5 @@ on the host are authored as `remote-agent`.
 - The host can read the Telegram bot token (the chat bridge needs it to reply), so a compromised agent could too.
   It can't read the webhook or Shortcut secrets. If you suspect a leak: BotFather `/revoke`, then
   `make telegram-setup FLAGS=--new-token`.
+- Email: the agent can send only through `sudo ra-email`, to the root-owned allowlist, 20 per day, with a
+  send-only Gmail token it can't read (see "Email (Gmail)"). Revoke at myaccount.google.com/permissions.

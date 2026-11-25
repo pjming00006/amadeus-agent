@@ -33,7 +33,9 @@ host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
-host/bin/ra-sleep           root-owned copy in /usr/local/bin: the agent's only sudo right (power off on request)
+host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
+host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
+                            allowlist; token + allowlist in /srv/agent/secrets, root 0700)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh)

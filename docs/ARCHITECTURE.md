@@ -257,6 +257,43 @@ that repo (re-minted after 50 min). PRs and reviews then come from `<app-slug>[b
 per-worktree git config commits as `<bot-id>+<app-slug>[bot]@users.noreply.github.com`. Otherwise it falls
 back to the owner's PR token, then to compare links. Pushes always use the repo's deploy key.
 
+### Email (Gmail, send-only)
+
+The agent and scheduled tasks email the owner (and a few allowlisted people) from a dedicated Gmail account
+through the Gmail API. No AWS resources, no SMTP or app password.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"sudo ra-email --subject …<br/>body on stdin"| ra["/usr/local/bin/ra-email<br/>(root)"]
+  ra -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail.json · email-allowlist<br/>email-sent.json · email.log"]
+  ra -->|"refresh token → access token"| tok["oauth2.googleapis.com/token"]
+  ra -->|"POST messages/send (raw RFC 2822)"| gm["gmail.googleapis.com"]
+  owner["owner (make shell)"] -->|"sudo ra-email --setup / --add-recipient"| sec
+```
+
+- **Send-only token.** `--setup` requests exactly `https://www.googleapis.com/auth/gmail.send` (Desktop-app
+  OAuth client, PKCE, `access_type=offline`, loopback redirect the owner copies from the address bar) and refuses
+  to store a token with any other scope. The token can send mail and nothing else: no reading, settings or
+  password. The OAuth app must be "In production", or Google expires refresh tokens after 7 days.
+- **Root-owned secrets.** Client ID/secret + refresh token (`gmail.json`), the allowlist, the rate-limit state
+  and the log live in `/srv/agent/secrets` on the data volume (`agentctl install` creates it root 0700). Nothing
+  is in the repo, Terraform state or SSM. `ra-email` refuses to use the directory or a file that isn't
+  root-owned or is group/other-writable, or is a symlink.
+- **Enforced in the sudo'd script.** `agentctl install` copies `host/bin/ra-email` to `/usr/local/bin`
+  (root:root 755) and adds it to the agent's sudoers line next to `ra-sleep`. It runs as `python3 -I`, stdlib only.
+  Every recipient must be on the allowlist (case-insensitive, exact; default: the first entry, the owner), max 10
+  per email, no Cc/Bcc/attachments; subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
+  subject or addresses are refused (header injection). The body comes from `--body` or stdin only, so root never
+  opens a path the agent picked. At most 20 sends per rolling 24 h (counted before the API call, under a lock).
+  `--setup` and `--add/--remove-recipient` are refused when `SUDO_USER` is `agent` (sudo sets it; the
+  agent's rule has no SETENV), so only the owner's SSM shell changes who may be emailed.
+- **Audit.** Each send appends time, recipients, subject and Gmail message ID to `email.log` and syslog
+  (`journalctl -t ra-email`).
+- **Revoke.** myaccount.google.com/permissions on the bot account, or delete `gmail.json`.
+
+A prompt-injected agent can at worst send up to 20 emails a day to people already on the allowlist, from the
+bot account.
+
 ## 3. Telegram message routing
 
 One bot does everything. Every slash command is in one table per component: the Lambda's `COMMANDS`
@@ -538,7 +575,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep`. The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email` (ra-email: [Email](#email-gmail-send-only)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
 
@@ -618,12 +655,12 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
-| Agent on the host | power off its own host with `sudo ra-sleep` (its only sudo right; the OS stops the instance, no AWS call); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token; these two scripts are its only sudo rights); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail token, read the bot's mailbox, change the email allowlist, email anyone else; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
-need your Confirm tap. The worst it can do with the bot token is send you messages or break the webhook;
+need your Confirm tap, and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook;
 recover with BotFather `/revoke` and `make telegram-setup FLAGS=--new-token`.
 The GitHub App private key is readable the same way, so the App gets only Pull requests write and
 Contents/Metadata read, and is installed only on the agent's repos. If it leaks, generate a new key on
@@ -644,7 +681,7 @@ us-west-2, on-demand prices, November 2026.
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
-| Telegram bot, GitHub private repo | free | — |
+| Telegram bot, GitHub private repo, Gmail API (`ra-email`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
 Running costs **$0.0218/hour**. Monthly AWS total by how much the host is on:
@@ -679,4 +716,5 @@ passes $25 and $50 in a month.
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |
 | Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
 | Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
+| Email: Gmail OAuth token, recipient allowlist, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
