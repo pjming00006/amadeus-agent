@@ -45,6 +45,9 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
 - **Before committing:** `make validate` (fmt, validate, shellcheck) must pass. On the agent host, run `make dev` once
   in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on every push.
+- **PR descriptions:** four sections, Why / What / Validation / Deployment, as in
+  `.github/pull_request_template.md`. Deployment says `/deploy <sha>` vs `/deploy <sha> now`, what restarts, and any
+  laptop-only steps (or "no deploy needed"). Dev jobs write the same format (`DEV_RULES` in `host/lib/dev_jobs.py`).
 - **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
   outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
