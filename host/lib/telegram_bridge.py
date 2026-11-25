@@ -18,6 +18,10 @@ Scheduled tasks arrive on the same queue with a "task" field; each run gets a
 fresh conversation and the reply is labeled with the task. Agent "auto" means the
 default agent at run time; if the agent hits its usage limit, the fallback runs it.
 
+Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
+queued/finished, the owner active), so `agentctl idle-check` can stop the host after
+task_idle_stop_minutes when a scheduled task was the last thing that happened.
+
 Usage-limit fallback: each chat keeps its last HISTORY_MAX messages (truncated) in
 the state file. When an agent's reply says "limited", and agent_settings.chat_fallback
 names a provider that can chat and is logged in, the bridge offers "Continue with
@@ -55,6 +59,7 @@ from datetime import datetime
 import boto3
 
 import agent_memory  # same directory
+import idle_stop  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RA_NAME = os.environ.get("RA_NAME", "remote-agent")
@@ -119,6 +124,16 @@ def pick_fallback(current, agents):
         if a != current and a in agents and logged_in(a):
             return a
     return None
+
+
+def agent_activity():
+    """The default agent's last activity (provider_last_activity, epoch), or 0."""
+    try:
+        import host_status  # same directory
+        return host_status.provider_last_activity(default_agent())
+    except Exception as e:  # noqa: BLE001
+        log(f"agent activity unknown: {e!r}")
+        return 0
 
 
 def chat_agents():
@@ -695,8 +710,12 @@ def run_task(tg, agents, msg, task):
 #     done again).
 
 class Bridge:
-    def __init__(self, tg, sqs_client, queue_url, allowed, state):
+    def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None):
         self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
+        # idle_stop marker (None: don't keep one, e.g. tests); activity() -> the default
+        # agent's last transcript write (epoch), snapshotted when a task is queued.
+        self.marker_path, self.activity = marker_path, activity or (lambda: 0)
+        self.marker = idle_stop.read_marker(marker_path) if marker_path else {}
         self.allowed = allowed          # replaced (not mutated) by main() on refresh
         self.state = state              # chat state: only under self.lock
         self.lock = threading.RLock()   # guards state (main thread: /new, /agent; worker: turns)
@@ -705,6 +724,10 @@ class Bridge:
         self.cond = threading.Condition()  # guards pending/done/current; wakes the worker
         self.current = None             # Turn the worker is running, or None
         self.busy_since = None          # monotonic start of the current worker message
+        # A busy marker left by a restart or power-off mid-task (nothing runs yet in a new
+        # process) has a stale human_at: fall back to the normal clock from now.
+        with self.cond:
+            self.mark(idle_stop.on_restart(self.marker, int(time.time())))
 
     def start(self):
         threading.Thread(target=self.work, name="agent-worker", daemon=True).start()
@@ -750,7 +773,13 @@ class Bridge:
             return
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()
-        if not body.get("task") and text.startswith("/"):
+        task = body.get("task")
+        if task:
+            activity = self.activity()  # outside the lock: runs provider.sh
+        elif str(body.get("user_id")) in self.allowed:
+            with self.cond:
+                self.mark(idle_stop.on_owner(self.marker, int(time.time())))
+        if not task and text.startswith("/"):
             try:
                 self.command(body, text, mid, receipt, sent)
             except Exception as e:  # noqa: BLE001
@@ -758,7 +787,21 @@ class Bridge:
             return
         with self.cond:
             self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
+            if task:
+                self.mark(idle_stop.on_task_queued(self.marker, task.get("id"), activity, int(time.time())))
             self.cond.notify()
+
+    def mark(self, marker):
+        """Saves the idle_stop marker. Call with self.cond held, so the main thread and the
+        worker write it in order."""
+        if marker == self.marker:
+            return
+        self.marker = marker
+        if self.marker_path:
+            try:
+                idle_stop.write_marker(self.marker_path, marker)
+            except OSError as e:
+                log(f"couldn't write {self.marker_path}: {e!r}")
 
     def command(self, body, text, mid, receipt, sent):
         """A slash command: answered now, never queued behind an agent turn."""
@@ -899,6 +942,9 @@ class Bridge:
                 with self.cond:
                     self.current = None
                     self.busy_since = None
+                    task = item["body"].get("task") or {}
+                    self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
+                                                     not self.pending, int(time.time())))
 
 
 def main():
@@ -911,7 +957,8 @@ def main():
     TIMEZONE = cfg.get("timezone") or "UTC"
     token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
     bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
-                    {str(u) for u in cfg.get("telegram_user_ids", [])}, load_state())
+                    {str(u) for u in cfg.get("telegram_user_ids", [])}, load_state(),
+                    marker_path=idle_stop.MARKER, activity=agent_activity)
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
 

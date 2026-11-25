@@ -50,6 +50,9 @@ CHAT_UNIT=remote-agent-chat.service
 # Background dev/review jobs (lib/dev_jobs.py). The worker keeps this file while a job runs.
 JOBS_UNIT=remote-agent-jobs.service
 JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
+# The chat bridge's "last turn" marker (lib/idle_stop.py): lets idle-check stop sooner
+# (task_idle_stop_minutes) when a scheduled task was the last thing that happened.
+LAST_TURN=$AGENT_HOME/.local/state/remote-agent/last-turn.json
 SWAPFILE=/swapfile
 SWAP_MB=2048
 # Deferred restart: when install needs a restart while someone is chatting, it
@@ -413,7 +416,7 @@ cmd_login() {
 
 cmd_status() {
   echo "provider: $(provider_name)"
-  echo "idle auto-stop: $(idle_minutes) min (0 = off)"
+  echo "idle auto-stop: $(idle_minutes) min, $(task_idle_minutes) min after a scheduled task (0 = off)"
   if [ -f "$RESTART_FLAG" ]; then echo "restart pending since $(cat "$RESTART_FLAG")"; fi
   systemctl --no-pager --lines=0 status "$UNIT" || true
   as_agent provider_status || true
@@ -448,14 +451,21 @@ cmd_serve() {
 # (Terraform). The instance's shutdown behavior is "stop", so this is the same
 # as `make stop`: disks and logins stay. "Activity" is the newest of: boot,
 # the provider's own last activity, an open SSM session, and CPU load.
+#
+# Task clock (task_idle_stop_minutes, lib/idle_stop.py): when the bridge's marker says the
+# last turn was a scheduled task and nothing has happened since (no newer agent activity,
+# SSM session, dev job or load, no chat or other task), the host stops task_idle_stop_minutes
+# after the task instead, as long as the owner's last activity is idle_stop_minutes old too.
+# It can only stop earlier than the normal rule, never later, and is off when either is 0.
 
 idle_minutes() { jq -r '.idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
+task_idle_minutes() { jq -r '.task_idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
 
 cmd_idle_check() {
   need_root idle-check
   # Before the auto-stop check: deferred restarts must also run when auto-stop is off.
   pending_restart_check
-  local minutes now last boot provider load
+  local minutes now last boot provider load busy=0
   minutes=$(idle_minutes)
   [ "$minutes" -gt 0 ] 2>/dev/null || return 0
   now=$(date +%s)
@@ -464,20 +474,33 @@ cmd_idle_check() {
   last=$(( boot > provider ? boot : provider ))
 
   # Someone is on the box (make shell / login / attach).
-  if pgrep -x ssm-session-wor >/dev/null; then last=$now; fi
+  if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
   # A dev job is running (it can sit in a long build without writing transcripts).
-  if [ -f "$JOBS_ACTIVE" ]; then last=$now; fi
+  if [ -f "$JOBS_ACTIVE" ]; then last=$now; busy=1; fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
-  if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; fi
+  if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; busy=1; fi
 
   local idle=$(( (now - last) / 60 ))
   if [ "$idle" -ge "$minutes" ]; then
     log "idle for ${idle} min (limit ${minutes}); stopping the instance"
     systemctl poweroff
-  else
-    log "idle ${idle}/${minutes} min"
+    return
   fi
+  local task_minutes verdict
+  task_minutes=$(task_idle_minutes)
+  if [ "$busy" -eq 0 ] && [ "$task_minutes" -gt 0 ] 2>/dev/null && [ -f "$LAST_TURN" ]; then
+    # Exit 0 = stop; 1 = stay; anything else (a bug) also stays.
+    if verdict=$(python3 -I "$RA_ROOT/lib/idle_stop.py" check --marker "$LAST_TURN" --now "$now" \
+      --boot "$boot" --activity "$provider" --busy "$busy" --idle-minutes "$minutes" --task-minutes "$task_minutes"); then
+      log "idle ${idle}/${minutes} min; $verdict; stopping the instance"
+      systemctl poweroff
+      return
+    fi
+    log "idle ${idle}/${minutes} min; ${verdict:-task clock: error}"
+    return
+  fi
+  log "idle ${idle}/${minutes} min"
 }
 
 cmd_attach() {

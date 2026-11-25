@@ -74,7 +74,7 @@ flowchart LR
 | **Chat from Telegram** | Telegram → webhook → Lambda → SQS → bridge on the host runs the agent → reply via Bot API. |
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
-| **Idle stop** | Every 5 min the host checks agent activity, SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`. |
+| **Idle stop** | Every 5 min the host checks agent activity, SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
 | **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep` (the only thing it may run as root), which powers off a minute later. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
@@ -95,6 +95,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  lib/idle_stop.py      shorter idle stop after a scheduled task (bridge marker + idle-check decision)
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
   lib/shared-memory.sh  one ~/agent-memory + instructions file for all agents (run by agentctl install)
@@ -268,6 +269,19 @@ for that long, and nobody is in an SSM shell, and the CPU is quiet. This is the 
 logins and workspaces stay. You wake it again from Telegram or Siri. An open but idle session doesn't keep
 the host on, so if you leave one open for longer than the limit, the host stops and you wake it again.
 
+**After a scheduled task** the host uses a shorter clock, `task_idle_stop_minutes` (default `10`, `0` = off), so
+a task that woke the host just to run a short prompt doesn't keep it on for an hour. It applies only when the
+task was the last thing that happened: nothing reached the host's chat bridge after it (chat text, `/new`,
+`/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`, a "Continue with" tap), no Remote Control or chat
+transcript written after the task, no other task waiting or running, no dev job, no SSM shell, CPU
+quiet. Your own activity from before the task (chat or Remote Control) still gets its full
+`idle_stop_minutes`. Anything after the task puts the normal clock back. Commands the Lambda answers by itself
+(`/wake`, `/status`, `/at`, `/every`, `/tasks`, `/cancel`, `/deploy`, `/bill`, Confirm/Cancel buttons) don't
+count: `/wake` right after a task doesn't keep the host on. Remote Control use that starts and ends while a
+task runs counts as the task's (send a chat or keep using it afterwards to keep the host on). The chat bridge keeps the "last turn"
+in `~/.local/state/remote-agent/last-turn.json`; `agentctl idle-check` reads it (`host/lib/idle_stop.py`).
+With `idle_stop_minutes = 0` (always on) neither clock stops the host.
+
 You can also ask the agent in chat to shut the server down. It runs `sudo ra-sleep`, which powers off one
 minute later (so its reply still reaches you), the same stop as `/sleep`. The agent user's only sudo right is
 that one root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl install` with a rule in
@@ -417,8 +431,9 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
 
 `/at` and `/every` are handled by the Lambda alone (no agent, active right away), so they work even when
 the host is broken; they run on the default agent at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
-runs. Each wake keeps the host on for `idle_stop_minutes` afterwards, so a daily task costs about
-$0.75/month.
+runs. When a task wakes the host and nothing else happens, the host stops again `task_idle_stop_minutes`
+(10) after it instead of `idle_stop_minutes` (see "Waking from your phone"), so a daily task costs about
+$0.20/month (about $0.75 with `task_idle_stop_minutes = 0`).
 
 Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
 them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).

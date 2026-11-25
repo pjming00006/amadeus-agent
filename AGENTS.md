@@ -27,6 +27,7 @@ host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usag
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
+host/lib/idle_stop.py       task_idle_stop_minutes: bridge's last-turn marker + idle-check's task-clock decision
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)

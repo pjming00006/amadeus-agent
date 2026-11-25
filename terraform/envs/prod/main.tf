@@ -16,9 +16,10 @@ module "agent_host" {
   agent_settings = var.agent_settings
   instance_type  = var.instance_type
 
-  idle_stop_minutes    = var.idle_stop_minutes
-  permissions_boundary = local.permissions_boundary
-  deploy_log_group     = var.telegram_deploy ? "/aws/codebuild/${var.name}-deploy" : null
+  idle_stop_minutes      = var.idle_stop_minutes
+  task_idle_stop_minutes = var.task_idle_stop_minutes
+  permissions_boundary   = local.permissions_boundary
+  deploy_log_group       = var.telegram_deploy ? "/aws/codebuild/${var.name}-deploy" : null
 }
 
 module "wake_bot" {
