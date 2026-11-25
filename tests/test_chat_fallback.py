@@ -277,8 +277,11 @@ class LambdaCallbackTest(unittest.TestCase):
     def setUp(self):
         self.queued, self.api = [], []
         h = self.h
-        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "secret")}
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "secret",
+                                             "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
         self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
+        # Another test module may have imported handler first with a different env.
+        h.CHAT_QUEUE_URL, h.ALLOWED_USER_IDS = "https://sqs/q", {USER}
         h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
             json.loads(MessageBody)))
         h.instance = lambda: {"State": {"Name": "running"}}

@@ -105,7 +105,8 @@ telegram-setup: host-ids ## Store the Telegram bot token in SSM and register the
 wake-shortcut: host-ids ## Create the Shortcut token, copy it to the clipboard, show the URL (FLAGS=--rotate)
 	$(WAKE) shortcut $(FLAGS)
 
-# Stored under the host's own prefix (/<name>/secrets), which the host role can read; the wake bot's can't.
+# Stored under the host's own prefix (/<name>/secrets), which the host role can read. With Telegram deploys on, the
+# wake bot may read this one parameter too (for the /deploy buttons), but not the GitHub App key.
 github-pr-token: host-ids ## Store a fine-grained GitHub token so dev jobs can open PRs (README: "Dev jobs")
 	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-pr-token
 

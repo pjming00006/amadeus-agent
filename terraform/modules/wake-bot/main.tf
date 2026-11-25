@@ -46,6 +46,8 @@ resource "aws_lambda_function" "bot" {
       DEPLOY_PROJECT    = try(var.deploy.project, "")
       DEPLOY_PARAMETERS = try(var.deploy.parameter_prefix, "")
       DEPLOY_REPO       = try(var.deploy.github_repo, "")
+      # Read by the Lambda itself (iam.tf) to look up main for the /deploy buttons.
+      GITHUB_TOKEN_PARAMETER = try(var.deploy.github_token_parameter, "")
     }
   }
 

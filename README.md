@@ -204,8 +204,21 @@ previous `host/` bundle back and reinstalls it, so a broken change can't take th
 
 `/deploy <commit>` ships a commit from your phone. It does what `make deploy` does: plan, apply, then update the host
 (waking it if it's stopped), and replies with the result. `/deploy <commit> now` restarts the agent right away if the
-change needs a restart; without `now`, the restart waits until the agent is idle, as above. `/deploy` alone shows the
-last Telegram-deployed commit and a GitHub link to review what's new on `main`.
+change needs a restart; without `now`, the restart waits until the agent is idle, as above.
+
+`/deploy` alone is the one-tap path: it shows where `main` is (short SHA, commit subject, and the full SHA in
+monospace, tap to copy), up to 10 commit subjects since the last Telegram deploy (or "nothing new"), a GitHub review
+link, and two buttons: **🚀 Deploy `<short>`** and **🚀 Deploy `<short>` now**. Each button carries the exact SHA
+that was shown, so a commit pushed to `main` after the message can't slip in. A tap starts the build and removes the
+buttons, so it can't be tapped twice. Tapping an older message deploys that older commit (a rollback); the
+confirmation then says it's older than `main`.
+
+To look up `main`, the bot reads the dev jobs' PR token (`make github-pr-token`, see "Dev jobs") from
+`/<name>/secrets/github-pr-token`: its IAM role can read that one parameter and nothing else of the host's. If the
+token is missing or GitHub doesn't answer, `/deploy` falls back to the plain reply (last deploy, review link, no
+buttons) with a one-line reason. So **deleting the PAT** when you move dev jobs to the GitHub App **removes the
+buttons**; `/deploy <commit>` still works. The bot can't use the App key instead: the Lambda runtime has no JWT/RSA
+library to sign App tokens.
 
 How it stays safe when the agent writes the code:
 - **Checked before you merge.** GitHub Actions runs `make validate` on every push (no AWS access), so each
@@ -230,7 +243,8 @@ One-time setup (laptop):
 4. In `terraform/envs/prod/terraform.tfvars`, set `telegram_deploy = true` and `github_repo = "owner/repo"`.
    Then run `make deploy`. This adds the boundary to the prod roles and turns on `/deploy`. From then on, every
    `make apply` also copies your prod `terraform.tfvars` to SSM, so Telegram deploys use the same settings.
-5. Run `make telegram-setup` again to add `/deploy` to the bot's menu.
+5. Run `make telegram-setup` again to add `/deploy` to the bot's menu. For the Deploy buttons, also store the PR
+   token (`make github-pr-token`) if you haven't for dev jobs.
 6. Check the guardrails once: `/deploy <commit>` should work, and the IAM policy simulator
    (`aws iam simulate-principal-policy` on the `remote-agent-wake` role) should deny `codebuild:StartBuild` when
    `codebuild:source.buildspec` is set, and deny it for the `remote-agent-host` role.
@@ -370,6 +384,8 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
 2. The branch is pushed (repo deploy key) and a **GitHub PR** is opened.
 3. A reviewer agent, in its own conversation and with read-only tools (reading files, `git diff/log/show/status`,
    `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
+   With Claude the reviewer runs on Sonnet (`claude-sonnet-5-5`) to save usage. Change it with `review_model`
+   in `agent_settings`, or set it to `default` to use Claude's default model.
 4. On "changes", the same dev agent gets the findings, fixes and pushes, and the reviewer looks again.
    At most **3 review rounds** and **60 minutes** per job.
 5. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left). You merge
@@ -401,6 +417,7 @@ instead of you:
    Nothing is printed. Delete the downloaded `.pem` afterwards.
 6. Optional, once a job has opened a PR as the bot: drop the PAT fallback with
    `aws ssm delete-parameter --name /<name>/secrets/github-pr-token` and revoke the token on GitHub.
+   This also removes the Telegram `/deploy` buttons, which use the PAT (see "Deploying from Telegram").
 
 Per job, the worker signs a short JWT with the App key, looks up the App's installation on the repo and
 mints an installation token limited to that repo (re-minted after 50 minutes; tokens last an hour).
