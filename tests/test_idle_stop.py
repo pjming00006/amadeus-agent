@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True  # no __pycache__ inside host/ (Terraform zips it)
 LIB = pathlib.Path(__file__).resolve().parent.parent / "host/lib"
@@ -118,7 +119,54 @@ class MarkerTransitionTest(unittest.TestCase):
         self.assertEqual(ist.human_at(prev, FIN + 600), FIN + 600)
 
 
+class OwnerAtTest(unittest.TestCase):
+    """owner_at: the bridge marker's owner activity, counted by agentctl's normal idle rule
+    (e.g. a Telegram chat with a chat_fallback agent whose transcripts agentctl can't see)."""
+
+    def test_each_marker_kind(self):
+        self.assertEqual(ist.owner_at({"kind": "chat", "at": FIN}), FIN)
+        self.assertEqual(ist.owner_at({"kind": "busy", "task_id": "x", "since": FIN, "human_at": FIN - 5}), FIN - 5)
+        self.assertEqual(ist.owner_at(task_marker(human_at=FIN - 9)), FIN - 9)
+
+    def test_task_finish_is_not_owner_activity(self):
+        self.assertEqual(ist.owner_at(task_marker()), 0)
+
+    def test_missing_or_garbage_is_zero(self):
+        for m in ({}, {"kind": "chat"}, {"kind": "chat", "at": "x"}, {"kind": "other", "at": FIN},
+                  {"kind": "busy", "human_at": None}, {"kind": "chat", "at": -5}):
+            self.assertEqual(ist.owner_at(m), 0, m)
+
+
+class HostStatusProvidersTest(unittest.TestCase):
+    """/host's auto-stop estimate counts the same agents as agentctl idle-check."""
+
+    def test_main_plus_known_fallbacks(self):
+        import host_status
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(host_status, "RA_ROOT", pathlib.Path(d)):
+            for p in ("claude", "codex"):
+                (pathlib.Path(d) / "providers" / p).mkdir(parents=True)
+                (pathlib.Path(d) / "providers" / p / "provider.sh").write_text("")
+            cfg = {"provider": "claude", "settings": {"chat_fallback": " codex, claude,nope,codex "}}
+            self.assertEqual(host_status.activity_providers(cfg), ["claude", "codex"])
+            self.assertEqual(host_status.activity_providers({"provider": "codex"}), ["codex"])
+
+
 class CliTest(unittest.TestCase):
+    def owner_cli(self, marker):
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "last-turn.json"
+            if marker is not None:
+                path.write_text(json.dumps(marker) if isinstance(marker, dict) else marker)
+            return subprocess.run([sys.executable, "-I", str(LIB / "idle_stop.py"), "owner-at",
+                                   "--marker", str(path)], capture_output=True, text=True)
+
+    def test_owner_at_cli(self):
+        r = self.owner_cli({"kind": "chat", "at": FIN})
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, str(FIN)))
+        for bad in (None, "{not json", "[]"):
+            r = self.owner_cli(bad)
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, "0"), bad)
+
     def run_cli(self, marker, now):
         with tempfile.TemporaryDirectory() as d:
             path = pathlib.Path(d) / "last-turn.json"

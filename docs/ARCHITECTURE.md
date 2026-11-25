@@ -99,7 +99,7 @@ flowchart TB
 
   subgraph agentctl["host/bin/agentctl (provider-neutral)"]
     serve["serve: loop provider_serve"]
-    idlechk["idle-check: deferred restart,<br/>provider_last_activity, SSM sessions, CPU load,<br/>last-turn marker (task clock)"]
+    idlechk["idle-check: deferred restart,<br/>provider_last_activity (main + chat_fallback), SSM sessions, CPU load,<br/>last-turn marker (owner activity, task clock)"]
     install["install / update / login / status<br/>repo-key / clone"]
   end
 
@@ -131,7 +131,7 @@ and Terraform never mention a specific agent.
 | `provider_login` | all | `claude auth login` (subscription), then Remote Control prompts |
 | `provider_status` | all | credentials file + `claude auth status` |
 | `provider_serve` | Remote Control / tmux | `claude remote-control --name … --spawn … --capacity …` |
-| `provider_last_activity` | idle stop (optional) | newest transcript write in `~/.claude/projects` |
+| `provider_last_activity` | idle stop (optional; asked for the main and every `chat_fallback` provider) | newest transcript write in `~/.claude/projects` |
 | `provider_check` | `agentctl status` extra health lines (optional, no root) | none (codex: `codex sandbox` self-test) |
 | `provider_chat` | Telegram chat and scheduled tasks (optional) | `claude -p --output-format json [--resume ID] --permission-mode auto --append-system-prompt "$RA_INSTRUCTIONS"` |
 | `provider_native_memory` | marks a CLI with its own memory (optional; see "Shared memory") | `{ :; }`: auto-memory in `~/agent-memory` via `autoMemoryDirectory` |
@@ -495,9 +495,12 @@ Commands the Lambda handles alone (`/wake`, `/status`, `/at`, `/every`, `/tasks`
 written while a task is queued or running count as the task's, so Remote Control use only during the task
 doesn't keep the normal clock.
 
-`agentctl idle-check` (root, every 5 min) first applies the normal rule unchanged. If that doesn't stop the
-host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no
-transcript was written after it (60 s grace), there's no SSM session, dev job (`jobs/ACTIVE`) or load, at
+`agentctl idle-check` (root, every 5 min) first applies the normal rule: idle since the newest of boot,
+`provider_last_activity` of the main provider **and** every `chat_fallback` provider (so a Telegram chat that
+continued on codex after a usage limit counts), the marker's owner activity (`at` of `chat`, `human_at` of
+`busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job or load meaning "now". If that doesn't stop
+the host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no
+transcript (main or fallback agent) was written after it (60 s grace), there's no SSM session, dev job (`jobs/ACTIVE`) or load, at
 least `task_idle_stop_minutes` passed since the task **and** `idle_stop_minutes` since the owner's last
 activity. So a chat right after the task, a second task close behind (`busy` until both ran), Remote
 Control use or a dev job all keep the normal clock. `task_idle_stop_minutes = 0` (or `idle_stop_minutes = 0`)
