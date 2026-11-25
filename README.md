@@ -357,6 +357,8 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
 2. The branch is pushed (repo deploy key) and a **GitHub PR** is opened.
 3. A reviewer agent, in its own conversation and with read-only tools (reading files, `git diff/log/show/status`,
    `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
+   With Claude the reviewer runs on Sonnet (`claude-sonnet-5-5`) to save usage. Change it with `review_model`
+   in `agent_settings`, or set it to `default` to use Claude's default model.
 4. On "changes", the same dev agent gets the findings, fixes and pushes, and the reviewer looks again.
    At most **3 review rounds** and **60 minutes** per job.
 5. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left). You merge

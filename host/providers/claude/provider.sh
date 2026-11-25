@@ -9,6 +9,8 @@
 #   permission_mode  passed to --permission-mode      (default: Claude's own default)
 #   chat_permission_mode  permission mode for Telegram chats (default auto: nobody
 #                         is there to approve tool use, so Claude's classifier decides)
+#   review_model     model for the dev-job reviewer (default claude-sonnet-5-5, cheaper
+#                    than the dev agent; "default" = Claude's default model)
 #
 # Docs: https://code.claude.com/docs/en/remote-control
 
@@ -73,6 +75,8 @@ provider_chat() {
     args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk
       --allowedTools Read Grep Glob "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)"
       "Bash(git status:*)" "Bash(make validate)")
+    local model; model=$(setting review_model claude-sonnet-5-5)
+    [ "$model" != default ] && args+=(--model "$model")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
   fi

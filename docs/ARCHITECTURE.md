@@ -134,7 +134,7 @@ and Terraform never mention a specific agent.
 | `provider_chat` | Telegram chat and scheduled tasks (optional) | `claude -p --output-format json [--resume ID] --permission-mode auto --append-system-prompt "$RA_INSTRUCTIONS"` |
 
 Dev jobs reuse `provider_chat` with two extra variables: `RA_WORKDIR` (the job's git worktree) and
-`RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`).
+`RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
 agent that has `provider_chat` (`/new AGENT`), independently of `agent_provider`.
