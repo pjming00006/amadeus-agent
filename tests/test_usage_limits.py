@@ -226,10 +226,10 @@ class BridgeUsageTest(unittest.TestCase):
 
 class LambdaUsageTest(unittest.TestCase):
     def test_help_lists_usage(self):
-        src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
-        self.assertIn('"/usage  ', src)
-        self.assertIn('("host", "usage"), (BRIDGE_IF_UP', src)
-        self.assertIn('"command":"usage"', (ROOT / "scripts/wake-setup.sh").read_text())
+        src = ROOT / "terraform/modules/wake-bot/src"
+        self.assertIn('"/usage  ', (src / "commands.py").read_text())
+        self.assertIn('("host", "usage"), (BRIDGE_IF_UP', (src / "handler.py").read_text())
+        self.assertIn('("usage", ', (src / "commands.py").read_text())  # in the menu
 
 
 if __name__ == "__main__":

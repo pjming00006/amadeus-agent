@@ -1,12 +1,11 @@
-"""Offline tests for the wake bot's scheduled tasks (terraform/modules/wake-bot/src/tasks.py)
-and the command tables of the Lambda (handler.COMMANDS) and the bridge (telegram_bridge.COMMANDS):
-fake EventBridge Scheduler, SQS and Telegram. No network, no AWS.
+"""Offline tests for the wake bot's scheduled tasks (terraform/modules/wake-bot/src/tasks.py):
+fake EventBridge Scheduler and Telegram. No network, no AWS. The command tables are
+checked in test_commands.py.
 """
 
 import json
 import os
 import pathlib
-import re
 import sys
 import types
 import unittest
@@ -23,7 +22,6 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
 sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
 
 LA = ZoneInfo("America/Los_Angeles")
 NOW = datetime(2026, 11, 24, 18, 28, tzinfo=LA)  # a Tuesday evening
@@ -199,68 +197,6 @@ class TasksTest(unittest.TestCase):
         for s in self.sched.schedules.values():
             self.assertEqual(json.loads(s["Target"]["Input"])["scheduled_task"]["agent"], "auto")
             self.assertEqual(s["State"], "ENABLED")
-
-
-def help_commands():
-    return set(re.findall(r"(?:^|\s|\()/([a-z]+)", h.HELP))
-
-
-class CommandTableTest(unittest.TestCase):
-    """Every command is handled somewhere; none waits in the queue only to hear "Unknown command"."""
-
-    def setUp(self):
-        self.queued = []
-        state = {"Name": "running"}
-        self.state = state
-        patches = [(h, "CHAT_QUEUE_URL", "https://sqs/q"), (h, "ALLOWED_USER_IDS", {"42"}),
-                   (h, "secret", lambda name: "s3cret"),
-                   (h, "sqs", types.SimpleNamespace(
-                       send_message=lambda QueueUrl, MessageBody: self.queued.append(json.loads(MessageBody)))),
-                   (h, "instance", lambda: {"State": state, "LaunchTime": datetime.now(LA)})]
-        for mod, k, v in patches:
-            self.addCleanup(setattr, mod, k, getattr(mod, k))
-            setattr(mod, k, v)
-
-    def send(self, text):
-        event = {"body": json.dumps({"message": {"message_id": 1, "chat": {"id": 7}, "from": {"id": 42},
-                                                 "text": text}})}
-        r = h.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
-        return json.loads(r["body"]).get("text") if r["body"].startswith("{") else None
-
-    def test_every_help_command_is_routed(self):
-        cmds = help_commands()
-        self.assertGreaterEqual(cmds, {"new", "agent", "jobs", "job", "stopjob", "tasks", "cancel", "at", "every",
-                                       "wake", "status", "host", "usage", "sleep", "deploy", "bill"})
-        for c in cmds:
-            self.assertIn(c, h.COMMANDS, f"/{c} is in HELP but not in the Lambda's COMMANDS")
-
-    def test_lambda_and_bridge_tables_agree(self):
-        to_bridge = {c for c, (where, _) in h.COMMANDS.items() if where in (h.BRIDGE, h.BRIDGE_IF_UP)}
-        self.assertEqual(to_bridge, set(tb.COMMANDS),
-                         "commands the Lambda queues must be exactly the ones the bridge answers")
-        for c, (where, run) in h.COMMANDS.items():
-            self.assertIn(where, (h.LAMBDA, h.BRIDGE, h.BRIDGE_IF_UP))
-            self.assertEqual(callable(run), where == h.LAMBDA, c)
-        for c, how in tb.COMMANDS.items():
-            self.assertTrue(callable(getattr(tb.Bridge, f"cmd_{how}", None)), c)
-
-    def test_unknown_command_answered_by_the_lambda(self):
-        self.assertEqual(self.send("/frobnicate"), h.UNKNOWN)
-        self.assertEqual(self.send("/hostname"), h.UNKNOWN)
-        self.assertEqual(self.queued, [])
-
-    def test_routing(self):
-        self.assertEqual(self.send("/help"), h.HELP)
-        self.assertEqual(self.send("/start"), h.HELP)
-        self.assertIn("is running", self.send("/status"))
-        for text in ("hello there", "/new codex hi", "/agent", "/jobs", "/host", "/Usage@my_bot"):
-            self.send(text)
-        self.assertEqual([q["text"] for q in self.queued],
-                         ["hello there", "/new codex hi", "/agent", "/jobs", "/host", "/Usage@my_bot"])
-        self.queued.clear()
-        self.state["Name"] = "stopped"
-        self.assertIn("/wake to start it", self.send("/host"))
-        self.assertEqual(self.queued, [], "/host doesn't queue or wake a stopped host")
 
 
 if __name__ == "__main__":

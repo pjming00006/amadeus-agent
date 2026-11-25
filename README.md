@@ -197,20 +197,15 @@ make init ENV=account && make apply ENV=account
 
 From your phone you can also start/stop the instance in the AWS Console app.
 
-`make deploy` only restarts the agent service (ending open Remote Control sessions) when the hostname,
-config, service unit or `provider.sh` changed. If the agent was active in the last 10 minutes, it doesn't
-restart right away: it marks a restart as pending (shown by `make status`), and the 5-minute idle check
-restarts the service once the agent has been quiet for 10 minutes. `make deploy NOW=1` restarts immediately.
-
-Every host update ends with a health check (both services up and staying up). If it fails, the host puts the
-previous `host/` bundle back and reinstalls it, so a broken change can't take the agent offline. Terraform changes
-(including the config in SSM) are not rolled back. The failed bundle stays in `/opt/remote-agent.bad`.
+`make deploy` restarts the agent (ending Remote Control sessions) only when needed, and waits until it's idle
+unless you pass `NOW=1`. A failed health check rolls the host back. Details:
+[what restarts after a deploy](docs/ARCHITECTURE.md#6-shipping-changes).
 
 ## Deploying from Telegram
 
 `/deploy <commit>` ships a commit from your phone. It does what `make deploy` does: plan, apply, then update the host
 (waking it if it's stopped), and replies with the result. `/deploy <commit> now` restarts the agent right away if the
-change needs a restart; without `now`, the restart waits until the agent is idle, as above.
+change needs a restart; without `now`, the restart waits until the agent is idle, like `make deploy`.
 
 `/deploy` alone is the one-tap path: it shows where `main` is (short SHA, commit subject, and the full SHA in
 monospace, tap to copy), up to 10 commit subjects since the last Telegram deploy (or "nothing new"), a GitHub review
@@ -273,15 +268,9 @@ the host on, so if you leave one open for longer than the limit, the host stops 
 
 **After a scheduled task** the host uses a shorter clock, `task_idle_stop_minutes` (default `10`, `0` = off), so
 a task that woke the host just to run a short prompt doesn't keep it on for an hour. It applies only when the
-task was the last thing that happened: nothing reached the host's chat bridge after it (chat text, `/new`,
-`/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`, a "Continue with" tap), no Remote Control or chat
-transcript written after the task, no other task waiting or running, no dev job, no SSM shell, CPU
-quiet. Your own activity from before the task (chat or Remote Control) still gets its full
-`idle_stop_minutes`. Anything after the task puts the normal clock back. Commands the Lambda answers by itself
-(`/wake`, `/status`, `/at`, `/every`, `/tasks`, `/cancel`, `/deploy`, `/bill`, Confirm/Cancel buttons) don't
-count: `/wake` right after a task doesn't keep the host on. Remote Control use that starts and ends while a
-task runs counts as the task's (send a chat or keep using it afterwards to keep the host on). The chat bridge keeps the "last turn"
-in `~/.local/state/remote-agent/last-turn.json`; `agentctl idle-check` reads it (`host/lib/idle_stop.py`).
+task was the last thing that happened: no chat or bridge command from you, no Remote Control use, other task,
+dev job or SSM shell after it. Commands the Lambda answers by itself (like `/wake` or `/status`) don't count.
+Which actions count as yours: [owner activity](docs/ARCHITECTURE.md#shorter-idle-stop-after-a-task).
 With `idle_stop_minutes = 0` (always on) neither clock stops the host.
 
 You can also ask the agent in chat to shut the server down. It runs `sudo ra-sleep`, which powers off one
@@ -467,7 +456,7 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
 
 One job at a time (more queue up), so there are at most two agent sessions: your chat and one job. Jobs run
 at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so both fit in t4g.small's RAM.
-A deploy doesn't restart the worker mid-job; it picks up new code after the job. While a job runs, idle
+A deploy doesn't interrupt a running job ([what restarts](docs/ARCHITECTURE.md#6-shipping-changes)). While a job runs, idle
 auto-stop counts the host as busy.
 
 **One-time: GitHub App (recommended).** Pushing uses the deploy key, but opening PRs and posting reviews

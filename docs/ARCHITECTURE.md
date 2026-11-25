@@ -248,8 +248,8 @@ sequenceDiagram
 ```
 
 One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
-swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and stops `agentctl
-install` from restarting the worker mid-job; the worker restarts itself after a job if its code changed.
+swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
+worker's restart on deploy ([what restarts](#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
 (system `python3-jwt`), finds the App's installation on the repo, and mints an installation token scoped to
@@ -479,19 +479,23 @@ sequenceDiagram
   Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
 ```
 
-**Shorter idle stop after a task.** The bridge keeps a small "last turn" marker
+### Shorter idle stop after a task
+
+This is the full rule for what counts as **owner activity** (README and `host/lib/idle_stop.py` link here). The bridge keeps a small "last turn" marker
 (`~/.local/state/remote-agent/last-turn.json`, `host/lib/idle_stop.py`), written under its queue lock so the
 main thread and the worker can't overwrite each other out of order:
 
 | Event (bridge) | Marker |
 |---|---|
 | a task is queued | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
-| a message from the owner reaches the bridge (chat text, `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`, "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
+| a message from the owner reaches the bridge (chat text, any command the Lambda routes to the bridge: `BRIDGE`/`BRIDGE_IF_UP` in `COMMANDS` of `terraform/modules/wake-bot/src/handler.py`, today `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`; a "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
 | a task turn ends with nothing else waiting | `task` with `finished_at` and the owner's last activity |
 | the bridge (re)starts with a `busy` marker (restart or power-off mid-task) | `chat` at that time, so a stale `human_at` isn't reused |
 
-Commands the Lambda handles alone (`/wake`, `/status`, `/at`, `/every`, `/tasks`, `/cancel`, `/deploy`,
-`/bill`, task and deploy buttons, "Wait") never reach the bridge and don't touch the marker. Transcripts
+Commands the Lambda handles alone (`LAMBDA` in `COMMANDS`: `/wake`, `/status`, `/at`, `/every`, `/tasks`,
+`/cancel`, `/deploy`, `/bill`, ...; task and deploy buttons, "Wait") never reach the bridge and don't touch the
+marker, so `/wake` right after a task doesn't keep the host on. Owner activity from before a task still gets the
+full `idle_stop_minutes`; anything after it puts the normal clock back. Transcripts
 written while a task is queued or running count as the task's, so Remote Control use only during the task
 doesn't keep the normal clock.
 
@@ -567,6 +571,18 @@ flowchart LR
   inst --> health{"health check:<br/>both services up?"}
   health -->|no| rb["roll back to /opt/remote-agent.old<br/>and reinstall it"]
 ```
+
+**What restarts after a host deploy** (`agentctl install`, run by `make deploy` and Telegram `/deploy`):
+
+| Service | When it restarts |
+|---|---|
+| `remote-agent-chat` (Telegram bridge) | every deploy; it only interrupts a Telegram reply in progress |
+| `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker exits by itself after the job if its code changed |
+| `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
+
+Every host update ends with a health check (both services up and staying up). If it fails, the host puts the
+previous `host/` bundle back and reinstalls it, so a broken change can't take the agent offline. Terraform changes
+(including the config in SSM) are not rolled back. The failed bundle stays in `/opt/remote-agent.bad`.
 
 `make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a 🚀 Deploy button,
 runs the same steps in CodeBuild:
