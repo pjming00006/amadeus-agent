@@ -486,8 +486,14 @@ main thread and the worker can't overwrite each other out of order:
 | Event (bridge) | Marker |
 |---|---|
 | a task is queued | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
-| the owner sends anything (chat, any slash command, a button tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
+| a message from the owner reaches the bridge (chat text, `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`, "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
 | a task turn ends with nothing else waiting | `task` with `finished_at` and the owner's last activity |
+| the bridge (re)starts with a `busy` marker (restart or power-off mid-task) | `chat` at that time, so a stale `human_at` isn't reused |
+
+Commands the Lambda handles alone (`/wake`, `/status`, `/at`, `/every`, `/tasks`, `/cancel`, `/deploy`,
+`/bill`, task and deploy buttons, "Wait") never reach the bridge and don't touch the marker. Transcripts
+written while a task is queued or running count as the task's, so Remote Control use only during the task
+doesn't keep the normal clock.
 
 `agentctl idle-check` (root, every 5 min) first applies the normal rule unchanged. If that doesn't stop the
 host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no

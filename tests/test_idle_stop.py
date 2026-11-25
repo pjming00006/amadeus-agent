@@ -104,6 +104,11 @@ class MarkerTransitionTest(unittest.TestCase):
         self.assertEqual((m["kind"], m["human_at"]), ("busy", self.T + 90))
         self.assertEqual(ist.on_turn_done(m, "chat", None, True, self.T + 99), {"kind": "chat", "at": self.T + 99})
 
+    def test_restart_turns_a_leftover_busy_marker_into_owner_activity(self):
+        busy = {"kind": "busy", "task_id": "old", "since": 1, "human_at": 1}
+        self.assertEqual(ist.on_restart(busy, self.T), {"kind": "chat", "at": self.T})
+        self.assertEqual(ist.on_restart(task_marker(), self.T), task_marker())
+
     def test_human_at_uses_agent_activity_but_not_the_previous_tasks_own(self):
         # Remote Control used before the task was queued.
         self.assertEqual(ist.human_at({}, self.T - 100), self.T - 100)

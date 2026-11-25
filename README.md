@@ -271,10 +271,14 @@ the host on, so if you leave one open for longer than the limit, the host stops 
 
 **After a scheduled task** the host uses a shorter clock, `task_idle_stop_minutes` (default `10`, `0` = off), so
 a task that woke the host just to run a short prompt doesn't keep it on for an hour. It applies only when the
-task was the last thing that happened: no Telegram message or command (any, even `/host`), no Remote Control
-or chat transcript written after the task, no other task waiting or running, no dev job, no SSM shell, CPU
+task was the last thing that happened: nothing reached the host's chat bridge after it (chat text, `/new`,
+`/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`, a "Continue with" tap), no Remote Control or chat
+transcript written after the task, no other task waiting or running, no dev job, no SSM shell, CPU
 quiet. Your own activity from before the task (chat or Remote Control) still gets its full
-`idle_stop_minutes`. Anything after the task puts the normal clock back. The chat bridge keeps the "last turn"
+`idle_stop_minutes`. Anything after the task puts the normal clock back. Commands the Lambda answers by itself
+(`/wake`, `/status`, `/at`, `/every`, `/tasks`, `/cancel`, `/deploy`, `/bill`, Confirm/Cancel buttons) don't
+count: `/wake` right after a task doesn't keep the host on. Remote Control use that starts and ends while a
+task runs counts as the task's (send a chat or keep using it afterwards to keep the host on). The chat bridge keeps the "last turn"
 in `~/.local/state/remote-agent/last-turn.json`; `agentctl idle-check` reads it (`host/lib/idle_stop.py`).
 With `idle_stop_minutes = 0` (always on) neither clock stops the host.
 

@@ -724,6 +724,10 @@ class Bridge:
         self.cond = threading.Condition()  # guards pending/done/current; wakes the worker
         self.current = None             # Turn the worker is running, or None
         self.busy_since = None          # monotonic start of the current worker message
+        # A busy marker left by a restart or power-off mid-task (nothing runs yet in a new
+        # process) has a stale human_at: fall back to the normal clock from now.
+        with self.cond:
+            self.mark(idle_stop.on_restart(self.marker, int(time.time())))
 
     def start(self):
         threading.Thread(target=self.work, name="agent-worker", daemon=True).start()

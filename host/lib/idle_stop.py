@@ -14,8 +14,12 @@ chat state) is one of:
   {"kind": "task", "task_id", "finished_at", "human_at"}  the last turn was a task and the
                                                  bridge had nothing else waiting
 human_at is the newest activity that wasn't a scheduled task's own run: the owner's chat
-or commands, plus the agent's transcript activity seen just before the task was queued
-(Remote Control use), but not the previous task's own transcripts.
+or commands that reach the bridge, plus the agent's transcript activity seen just before
+the task was queued (Remote Control use), but not the previous task's own transcripts.
+Known limit: transcripts written while a task is queued or running count as the task's,
+so Remote Control use that starts and ends during a task (and nothing after it) doesn't
+keep the normal clock. A bridge that starts with a leftover busy marker resets it to
+"chat" (on_restart).
 
 The task clock stops the host when the marker says "task", the task finished after boot,
 nothing happened since (no transcript writes past finished_at + GRACE, no SSM session, no
@@ -72,6 +76,12 @@ def on_owner(prev, now):
     return {"kind": "chat", "at": now}
 
 
+def on_restart(prev, now):
+    """A new bridge process starts: a leftover busy marker (restart or power-off mid-task)
+    becomes owner activity now, so the next task can't reuse its stale human_at."""
+    return {"kind": "chat", "at": now} if prev.get("kind") == "busy" else prev
+
+
 def on_turn_done(prev, kind, task_id, nothing_waiting, now):
     """The worker finished a turn of `kind` ("task" or "chat")."""
     if kind != "task":
@@ -81,7 +91,7 @@ def on_turn_done(prev, kind, task_id, nothing_waiting, now):
     return prev
 
 
-# --- Decision (idle-check and /host) -----------------------------------------------
+# --- Decision (agentctl idle-check, via the CLI below) -----------------------------------------------
 
 def task_clock(marker, now, boot, activity, busy, idle_minutes, task_minutes):
     """-> {"applies": bool, "stop": bool, "stops_at": epoch|None, "why": str}.
