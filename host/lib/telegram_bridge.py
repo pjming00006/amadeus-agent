@@ -16,9 +16,19 @@ message order (see "Main loop" below).
 Scheduled tasks arrive on the same queue with a "task" field; each run gets a
 fresh conversation with the task's agent and the reply is labeled with the task.
 
+Usage-limit fallback: each chat keeps its last HISTORY_MAX messages (truncated) in
+the state file. When an agent's reply says "limited", and agent_settings.chat_fallback
+names a provider that can chat and is logged in, the bridge offers "Continue with
+<fallback>" / "Wait" buttons. The tap reaches the wake-bot Lambda, which queues a
+{"command": "fallback", "agent": ...} message; the bridge then starts a new
+conversation with that agent, hands over the history (labeled as context) plus the
+unanswered message, and answers. /new <agent> switches back.
+
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin; prints one JSON line:
                                     {"session_id": "...", "text": "...", "error": null|"..."}
+                                    plus "limited": true, "resets": "<text>" when the
+                                    provider's usage limit is hit
   Environment it gets:
     RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in);
                       pass them however the CLI supports (system prompt, instructions file)
@@ -47,6 +57,8 @@ RUN_TIMEOUT = 30 * 60
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
 INSTRUCTIONS = RA_ROOT / "lib/agent-tasks.md"
 TIMEZONE = "UTC"  # replaced from the chat config at startup
+HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
+HISTORY_CHARS = 1500  # each one truncated to this
 
 ssm = boto3.client("ssm")
 sqs = boto3.client("sqs")
@@ -69,6 +81,36 @@ def default_agent():
         return json.loads(HOST_CONFIG.read_text()).get("provider") or "claude"
     except (OSError, ValueError):
         return "claude"
+
+
+def host_settings():
+    try:
+        return json.loads(HOST_CONFIG.read_text()).get("settings") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def fallback_agents():
+    """agent_settings.chat_fallback: providers to offer when an agent hits its usage limit."""
+    return [a.strip() for a in (host_settings().get("chat_fallback") or "").split(",") if a.strip()]
+
+
+def logged_in(agent):
+    """provider_status exits 0 when the provider is logged in."""
+    script = (f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
+              "cd ~; provider_status")
+    try:
+        return subprocess.run(["bash", "-c", script], capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def pick_fallback(current, agents):
+    """First configured fallback that isn't the current agent, can chat and is logged in."""
+    for a in fallback_agents():
+        if a != current and a in agents and logged_in(a):
+            return a
+    return None
 
 
 def chat_agents():
@@ -111,12 +153,16 @@ class Telegram:
             log(f"telegram {method} failed: {e}")
             return None
 
-    def send(self, chat_id, text, reply_to=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None):
+        """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part."""
         text = text.strip() or "(empty reply)"
         for i in range(0, len(text), TG_LIMIT):
             params = {"chat_id": chat_id, "text": text[i:i + TG_LIMIT], "disable_web_page_preview": True}
             if reply_to and i == 0:
                 params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+            if buttons and i + TG_LIMIT >= len(text):
+                params["reply_markup"] = {"inline_keyboard": [
+                    [{"text": label, "callback_data": data} for label, data in buttons]]}
             self.call("sendMessage", **params)
 
     def typing_while(self, chat_id, stop):
@@ -138,6 +184,8 @@ def instructions():
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None):
+    """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
+    {"resets": "<text>"|None} when the provider reported its usage limit."""
     script = (
         "set -euo pipefail; "
         f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
@@ -149,15 +197,59 @@ def run_agent(agent, session, text, chat_id=None, user_id=None):
         p = subprocess.run(["bash", "-c", script, "_", session or ""], input=text, capture_output=True,
                            text=True, timeout=RUN_TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
-        return None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped."
-    lines = [ln for ln in p.stdout.strip().splitlines() if ln.startswith("{")]
+        return None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None
+    return parse_reply(agent, p.returncode, p.stdout, p.stderr)
+
+
+def parse_reply(agent, returncode, stdout, stderr):
+    lines = [ln for ln in stdout.strip().splitlines() if ln.startswith("{")]
     if not lines:
-        tail = (p.stderr or p.stdout).strip()[-800:]
-        return None, f"{agent} failed (exit {p.returncode}):\n{tail}"
+        tail = (stderr or stdout).strip()[-800:]
+        return None, f"{agent} failed (exit {returncode}):\n{tail}", None
     out = json.loads(lines[-1])
+    limit = {"resets": out.get("resets")} if out.get("limited") else None
     if out.get("error"):
-        return out.get("session_id"), f"{agent} error: {out['error']}"
-    return out.get("session_id"), out.get("text") or ""
+        return out.get("session_id"), f"{agent} error: {out['error']}", limit
+    return out.get("session_id"), out.get("text") or "", limit
+
+
+# --- History (for a fallback handoff) ------------------------------------------
+
+def remember(chat, role, text, agent=None):
+    """Adds a message to the chat's rolling history (last HISTORY_MAX, each truncated)."""
+    text = (text or "").strip()
+    if len(text) > HISTORY_CHARS:
+        text = text[:HISTORY_CHARS] + " […]"
+    entry = {"role": role, "text": text}
+    if agent:
+        entry["agent"] = agent
+    chat["history"] = (chat.get("history") or [])[-(HISTORY_MAX - 1):] + [entry]
+
+
+def handoff_prompt(prev, history, last):
+    """First message to the fallback agent: earlier messages as labeled context, then the
+    user's message that the previous agent couldn't answer."""
+    lines = [f"[Context handoff] You are taking over a Telegram conversation from {prev}, "
+             "which hit its usage limit. The earlier messages are below for context only; "
+             "don't reply to them."]
+    if history:
+        lines.append("\n=== Earlier conversation (oldest first) ===")
+        for h in history:
+            who = "User" if h.get("role") == "user" else (h.get("agent") or prev)
+            lines.append(f"--- {who}:\n{h.get('text', '')}")
+        lines.append("=== End of earlier conversation ===")
+    else:
+        lines.append("(No earlier messages were kept.)")
+    if last:
+        lines.append(f"\nThe user's latest message, not answered yet. Answer it now:\n\n{last}")
+    else:
+        lines.append("\nThere's no unanswered message. Reply in one short sentence that you're ready to continue.")
+    return "\n".join(lines)
+
+
+def labeled(agent, reply):
+    """Show which agent answered when it isn't the default one."""
+    return reply if agent == default_agent() else f"[{agent}] {reply}"
 
 
 # --- Messages ----------------------------------------------------------------
@@ -174,6 +266,9 @@ def handle(tg, allowed, state, msg):
     task = msg.get("task")
     if task:
         run_task(tg, agents, msg, task)
+        return
+    if msg.get("command") == "fallback":
+        switch_agent(tg, state, key, msg, agents)
         return
 
     command = text.startswith("/")
@@ -196,7 +291,9 @@ def handle(tg, allowed, state, msg):
         return
     if command and text.startswith("/agent"):
         tg.send(chat_id, f"Agent: {chat['agent']}\nConversation: {chat['session'] or '(new)'}\n"
-                         f"Available: {', '.join(agents) or 'none'}\nSwitch with /new <agent>.")
+                         f"Available: {', '.join(agents) or 'none'}\n"
+                         f"Usage-limit fallback: {', '.join(fallback_agents()) or 'none'}\n"
+                         "Switch with /new <agent>.")
         return
     if command:
         tg.send(chat_id, "Unknown command. Send /help.")
@@ -205,16 +302,78 @@ def handle(tg, allowed, state, msg):
         tg.send(chat_id, f"Agent '{chat['agent']}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
 
-    stop = threading.Event()
-    threading.Thread(target=tg.typing_while, args=(chat_id, stop), daemon=True).start()
-    try:
-        session, reply = run_agent(chat["agent"], chat["session"], text, chat_id, msg.get("user_id"))
-    finally:
-        stop.set()
+    agent = chat["agent"]
+    session, reply, limit = turn(tg, agent, chat["session"], text, msg)
     if session:
         chat["session"] = session
+    if limit is not None:
+        offer_fallback(tg, state, chat, msg, text, limit)
+        return
+    remember(chat, "user", text)
+    remember(chat, "assistant", reply, agent)
+    save_state(state)
+    tg.send(chat_id, labeled(agent, reply), reply_to=msg.get("message_id"))
+
+
+def turn(tg, agent, session, text, msg):
+    """run_agent with a typing indicator."""
+    stop = threading.Event()
+    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
+    try:
+        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"))
+    finally:
+        stop.set()
+
+
+def offer_fallback(tg, state, chat, msg, text, limit):
+    """The agent hit its usage limit: keep the unanswered message and offer the fallback."""
+    agent, resets = chat["agent"], limit.get("resets")
+    chat["stalled"] = {"text": text, "agent": agent, "resets": resets}
+    save_state(state)
+    head = f"{agent} hit its usage limit{f' (resets {resets})' if resets else ''}."
+    fb = pick_fallback(agent, chat_agents())
+    if fb:
+        tg.send(msg["chat_id"], head, reply_to=msg.get("message_id"),
+                buttons=[(f"Continue with {fb}", f"chat:fallback:{fb}"), ("Wait", "chat:wait")])
+        return
+    configured = [a for a in fallback_agents() if a != agent]
+    hint = (f"Fallback {', '.join(configured)} isn't available (not logged in?)." if configured else
+            "No fallback agent is set up (agent_settings.chat_fallback).")
+    tg.send(msg["chat_id"], f"{head} {hint}", reply_to=msg.get("message_id"))
+
+
+def switch_agent(tg, state, key, msg, agents):
+    """'Continue with <agent>' was tapped: new conversation with it, history as context,
+    then the message the previous agent couldn't answer."""
+    chat_id, agent = msg["chat_id"], msg.get("agent") or ""
+    old = state.get(key) or {}
+    if agent not in agents:
+        tg.send(chat_id, f"Agent '{agent}' can't chat here ({', '.join(agents)}).")
+        return
+    stalled = old.get("stalled") or {}
+    prev = stalled.get("agent") or old.get("agent") or default_agent()
+    history = old.get("history") or []
+    last = stalled.get("text")
+    chat = state[key] = {"agent": agent, "session": None, "history": list(history)}
+    save_state(state)
+    resets = stalled.get("resets")
+    back = f"{prev} resets {resets}; " if resets else ""
+    tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context. "
+                     f"{back}/new {prev} switches back.")
+    session, reply, limit = turn(tg, agent, None, handoff_prompt(prev, history, last), msg)
+    if session:
+        chat["session"] = session
+    if limit is not None:
+        if last:
+            chat["stalled"] = {"text": last, "agent": agent, "resets": limit.get("resets")}
         save_state(state)
-    tg.send(chat_id, reply, reply_to=msg.get("message_id"))
+        tg.send(chat_id, labeled(agent, reply))
+        return
+    if last:
+        remember(chat, "user", last)
+    remember(chat, "assistant", reply, agent)
+    save_state(state)
+    tg.send(chat_id, labeled(agent, reply))
 
 
 # Commands the bridge answers itself, straight from the main loop (Bridge.dispatch),
@@ -257,7 +416,7 @@ def run_task(tg, agents, msg, task):
         tg.send(chat_id, f"{label}\n\nCan't run: agent '{agent}' isn't available here ({', '.join(agents)}).")
         return
     log(f"running task {task.get('id')} with {agent}")
-    _, reply = run_agent(agent, None, msg.get("text") or "", chat_id, msg.get("user_id"))
+    _, reply, _ = run_agent(agent, None, msg.get("text") or "", chat_id, msg.get("user_id"))
     tg.send(chat_id, f"{label}\n\n{reply}")
 
 

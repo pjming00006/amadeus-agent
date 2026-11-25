@@ -1,0 +1,323 @@
+"""Offline tests for the usage-limit fallback: provider limit detection (claude, codex),
+the codex JSONL parser and flags, the bridge's fallback offer + history handoff, and the
+wake-bot Lambda routing the "Continue with ..." button to the chat queue.
+
+Provider tests run the real provider.sh functions with bash + jq and a fake `codex`
+on PATH; nothing talks to a real agent, AWS or Telegram.
+"""
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+
+sys.dont_write_bytecode = True
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "host/lib"))
+sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+import telegram_bridge as tb  # noqa: E402
+
+USER = "42"
+HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
+
+
+def provider_call(provider, snippet, stdin="", env=None):
+    script = f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; {snippet}"
+    p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input=stdin, capture_output=True,
+                       text=True, env=dict(os.environ, **(env or {})), timeout=30)
+    if p.returncode:
+        raise AssertionError(f"exit {p.returncode}: {p.stderr}")
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+CODE_MODE_ERROR = {"type": "item.completed", "item": {
+    "id": "item_0", "type": "error",
+    "message": "Code Mode is unavailable because failed to spawn code-mode host "
+               "/srv/agent/home/.local/bin/codex-code-mode-host: host executable was not found."}}
+
+
+def jsonl(*events):
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class ClaudeLimitTest(unittest.TestCase):
+    def parse(self, out):
+        return provider_call("claude", "claude_chat_json", json.dumps(out))
+
+    def test_five_hour_limit(self):
+        r = self.parse({"session_id": "s1", "is_error": True,
+                        "result": "You've hit your 5-hour limit · resets 9pm (UTC)"})
+        self.assertTrue(r["limited"])
+        self.assertEqual(r["resets"], "9pm (UTC)")
+        self.assertEqual(r["session_id"], "s1")
+        self.assertTrue(r["error"])
+
+    def test_weekly_limit_case_insensitive(self):
+        r = self.parse({"session_id": "s1", "is_error": True,
+                        "result": "YOU'VE HIT YOUR WEEKLY LIMIT · RESETS Mon 9pm (UTC)"})
+        self.assertTrue(r["limited"])
+        self.assertEqual(r["resets"], "Mon 9pm (UTC)")
+
+    def test_other_errors_and_success_are_not_limits(self):
+        r = self.parse({"session_id": "s1", "is_error": True, "result": "API Error: 500"})
+        self.assertNotIn("limited", r)
+        r = self.parse({"session_id": "s1", "is_error": False, "result": "You hit your limit, said the user"})
+        self.assertEqual((r["error"], r["text"]), (None, "You hit your limit, said the user"))
+        self.assertNotIn("limited", r)
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class CodexParserTest(unittest.TestCase):
+    def parse(self, events, resume="", rc=0, stderr=""):
+        return provider_call("codex", f"codex_parse '{resume}' {rc} '{stderr}'", events)
+
+    def test_success_with_non_fatal_code_mode_error(self):
+        r = self.parse(jsonl({"type": "thread.started", "thread_id": "t-1"}, CODE_MODE_ERROR,
+                             {"type": "turn.started"},
+                             {"type": "item.completed", "item": {"type": "agent_message", "text": "first"}},
+                             {"type": "item.completed", "item": {"type": "agent_message", "text": "ok!"}},
+                             {"type": "turn.completed", "usage": {"input_tokens": 1}}))
+        self.assertEqual(r, {"session_id": "t-1", "text": "ok!", "error": None})
+
+    def test_turn_failed_usage_limit(self):
+        msg = "You've hit your usage limit. Upgrade to Plus to continue, or try again at 9:05 PM."
+        r = self.parse(jsonl({"type": "thread.started", "thread_id": "t-1"}, CODE_MODE_ERROR,
+                             {"type": "error", "message": msg},
+                             {"type": "turn.failed", "error": {"message": msg}}), rc=1)
+        self.assertEqual(r["error"], msg)
+        self.assertTrue(r["limited"])
+        self.assertEqual(r["resets"], "at 9:05 PM")
+
+    def test_no_events_uses_stderr_and_keeps_resumed_session(self):
+        r = self.parse("", resume="t-9", rc=1, stderr="Error: no rollout found")
+        self.assertEqual(r, {"session_id": "t-9", "text": "", "error": "Error: no rollout found"})
+        r = self.parse("not json\n", rc=2)
+        self.assertEqual(r["error"], "codex exited 2 without a reply")
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class CodexChatFlagsTest(unittest.TestCase):
+    """provider_chat with a fake codex that records its arguments and stdin."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / ".local/bin").mkdir(parents=True)
+        fake = self.tmp / ".local/bin/codex"
+        fake.write_text('#!/bin/bash\nprintf "%s\\n" "$@" >"$HOME/args"; cat >"$HOME/stdin"\n'
+                        + "cat <<'EOF'\n"
+                        + jsonl({"type": "thread.started", "thread_id": "t-new"}, CODE_MODE_ERROR,
+                                {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}},
+                                {"type": "turn.completed"})
+                        + "EOF\n")
+        fake.chmod(0o755)
+        self.work = self.tmp / "alt"
+        self.work.mkdir()
+
+    def chat(self, settings=None, session="", **env):
+        cfg = self.tmp / "config.json"
+        cfg.write_text(json.dumps({"provider": "claude", "settings": settings or {}}))
+        out = provider_call("codex", f"provider_chat '{session}'", "hello\nthere",
+                            env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.work),
+                                 "RA_INSTRUCTIONS": env.get("instr", ""), "RA_READONLY": env.get("ro", "")})
+        return out, (self.tmp / "args").read_text().splitlines(), (self.tmp / "stdin").read_text()
+
+    def test_new_chat_default_sandbox_and_instructions(self):
+        out, args, stdin = self.chat(instr='Use "agent-tasks".\nTZ: UTC')
+        self.assertEqual(out, {"session_id": "t-new", "text": "hi", "error": None})
+        self.assertEqual(args[:2], ["exec", "--json"])
+        self.assertEqual(args[args.index("-C") + 1], str(self.work))
+        self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
+        self.assertIn("sandbox_workspace_write.network_access=true", args)
+        instr = [a for a in args if a.startswith("developer_instructions=")]
+        self.assertEqual(len(instr), 1)
+        self.assertEqual(json.loads(instr[0].split("=", 1)[1]), 'Use "agent-tasks".\nTZ: UTC\n')
+        self.assertNotIn("resume", args)
+        self.assertEqual(args[-1], "-")
+        self.assertEqual(stdin.rstrip("\n"), "hello\nthere")
+
+    def test_resume_readonly_and_settings(self):
+        _, args, _ = self.chat(session="t-old", ro="1")
+        self.assertEqual(args[-3:], ["resume", "t-old", "-"])
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertFalse(any("network_access" in a for a in args))
+        _, args, _ = self.chat(settings={"codex_chat_sandbox": "danger-full-access", "codex_model": "gpt-x"})
+        self.assertEqual(args[args.index("--sandbox") + 1], "danger-full-access")
+        self.assertEqual(args[args.index("-m") + 1], "gpt-x")
+        self.assertFalse(any("network_access" in a for a in args))
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.sent = []  # (chat_id, text, buttons)
+
+    def send(self, chat_id, text, reply_to=None, buttons=None):
+        self.sent.append((chat_id, text, buttons))
+
+    def typing_while(self, chat_id, stop):
+        stop.wait()
+
+
+class BridgeFallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.limited = set()  # agents currently at their limit
+        self.calls = []       # (agent, session, text)
+        patches = {
+            "STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json",
+            "chat_agents": lambda: ["claude", "codex"],
+            "default_agent": lambda: "claude",
+            "fallback_agents": lambda: ["codex"],
+            "logged_in": lambda agent: True,
+            "run_agent": self.fake_agent,
+        }
+        for k, v in patches.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        self.tg = FakeTelegram()
+        self.state = {}
+
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None):
+        self.calls.append((agent, session, text))
+        if agent in self.limited:
+            return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \
+                {"resets": "9pm (UTC)"}
+        return session or f"{agent}-s", f"{agent} says: {text[-20:]}", None
+
+    def say(self, text, **extra):
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, **extra})
+
+    def test_history_is_rolling_and_truncated(self):
+        chat = {}
+        for i in range(15):
+            tb.remember(chat, "user", f"m{i}" + "x" * 3000)
+        self.assertEqual(len(chat["history"]), tb.HISTORY_MAX)
+        self.assertTrue(chat["history"][0]["text"].startswith("m5"))
+        self.assertLessEqual(len(chat["history"][-1]["text"]), tb.HISTORY_CHARS + 10)
+
+    def test_limit_offers_fallback_then_handoff_carries_history(self):
+        self.say("what is 2+2")
+        self.say("and 3+3")
+        self.assertEqual(self.tg.sent[-1][1], "claude says: and 3+3")  # default agent: no label
+        self.limited.add("claude")
+        self.say("now summarize our chat")
+
+        _, text, buttons = self.tg.sent[-1]
+        self.assertEqual(text, "claude hit its usage limit (resets 9pm (UTC)).")
+        self.assertEqual(buttons, [("Continue with codex", "chat:fallback:codex"), ("Wait", "chat:wait")])
+        chat = self.state["1"]
+        self.assertEqual(chat["stalled"]["text"], "now summarize our chat")
+        self.assertEqual(len(chat["history"]), 4, "the unanswered message isn't history yet")
+
+        # The button tap comes back from the Lambda as a command message.
+        self.say("", command="fallback", agent="codex")
+        agent, session, prompt = self.calls[-1]
+        self.assertEqual((agent, session), ("codex", None), "fallback starts a new conversation")
+        self.assertIn("[Context handoff]", prompt)
+        self.assertIn("=== Earlier conversation", prompt)
+        self.assertLess(prompt.index("what is 2+2"), prompt.index("claude says: and 3+3"))
+        self.assertTrue(prompt.rstrip().endswith("now summarize our chat"))
+        switched, answer = self.tg.sent[-2][1], self.tg.sent[-1][1]
+        self.assertIn("Switched to codex", switched)
+        self.assertIn("claude resets 9pm (UTC)", switched)
+        self.assertIn("/new claude switches back", switched)
+        self.assertTrue(answer.startswith("[codex] "), answer)
+
+        chat = self.state["1"]
+        self.assertEqual((chat["agent"], chat["session"]), ("codex", "codex-s"))
+        self.assertNotIn("stalled", chat)
+        self.assertEqual(chat["history"][-2], {"role": "user", "text": "now summarize our chat"})
+
+        # Follow-ups continue with codex; /new claude switches back.
+        self.say("thanks")
+        self.assertEqual(self.calls[-1], ("codex", "codex-s", "thanks"))
+        self.say("/new claude")
+        self.assertEqual(self.state["1"]["agent"], "claude")
+        self.assertEqual(json.loads(tb.STATE_FILE.read_text())["1"]["agent"], "claude")
+
+    def test_no_fallback_logged_in(self):
+        tb.logged_in = lambda agent: False
+        self.limited.add("claude")
+        self.say("hi")
+        _, text, buttons = self.tg.sent[-1]
+        self.assertIsNone(buttons)
+        self.assertIn("claude hit its usage limit (resets 9pm (UTC)).", text)
+        self.assertIn("isn't available", text)
+
+    def test_fallback_command_from_unknown_user_is_ignored(self):
+        tb.handle(self.tg, {USER}, self.state,
+                  {"chat_id": 1, "user_id": "999", "text": "", "command": "fallback", "agent": "codex"})
+        self.assertEqual((self.tg.sent, self.calls), ([], []))
+
+    def test_parse_reply_limit_fields(self):
+        out = json.dumps({"session_id": "s", "text": "", "error": "limit!", "limited": True, "resets": "Mon"})
+        self.assertEqual(tb.parse_reply("claude", 1, out, ""), ("s", "claude error: limit!", {"resets": "Mon"}))
+        out = json.dumps({"session_id": "s", "text": "hi", "error": None})
+        self.assertEqual(tb.parse_reply("codex", 0, out, ""), ("s", "hi", None))
+
+
+class LambdaCallbackTest(unittest.TestCase):
+    """The wake-bot Lambda routes "chat:" button taps to the chat queue."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.update(INSTANCE_ID="i-1", SECRETS_PREFIX="/ra/secrets", ALLOWED_USER_IDS=USER,
+                          CHAT_QUEUE_URL="https://sqs/q")
+        sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
+        import handler
+        cls.h = handler
+
+    def setUp(self):
+        self.queued, self.api = [], []
+        h = self.h
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "secret")}
+        self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
+        h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
+            json.loads(MessageBody)))
+        h.instance = lambda: {"State": {"Name": "running"}}
+        h.telegram_api = lambda method, **kw: self.api.append((method, kw))
+
+    def tap(self, data, user=USER):
+        return self.h.handle_chat_callback({
+            "id": "cb1", "data": data, "from": {"id": int(user)},
+            "message": {"message_id": 7, "chat": {"id": 1}, "text": "claude hit its usage limit."}})
+
+    def test_continue_queues_a_fallback_command(self):
+        r = self.tap("chat:fallback:codex")
+        self.assertEqual(self.queued, [{"chat_id": 1, "user_id": USER, "text": "", "command": "fallback",
+                                        "agent": "codex", "message_id": 7, "date": None}])
+        body = json.loads(r["body"])
+        self.assertEqual(body["method"], "editMessageText")
+        self.assertIn("Continuing with codex", body["text"])
+        self.assertEqual(self.api[0][0], "answerCallbackQuery")
+
+    def test_wait_and_bad_input(self):
+        self.tap("chat:wait")
+        self.assertEqual(self.queued, [])
+        self.assertIn("waiting", self.api[-1][1]["text"])
+        for data, user in (("chat:fallback:codex", "999"), ("chat:fallback:../x", USER), ("chat:rm", USER)):
+            self.tap(data, user)
+            self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        self.assertEqual(self.queued, [])
+
+    def test_webhook_routes_chat_prefix_but_not_task_buttons(self):
+        h = self.h
+        h.secret = lambda name: "s3cret"
+        called = []
+        saved = h.handle_chat_callback
+        self.addCleanup(setattr, h, "handle_chat_callback", saved)
+        h.handle_chat_callback = lambda cq: called.append(cq["data"]) or h.http(200, "ok")
+        event = {"body": json.dumps({"callback_query": {"id": "c", "data": "chat:wait"}})}
+        h.handle_telegram(event, {"x-telegram-bot-api-secret-token": "s3cret"})
+        self.assertEqual(called, ["chat:wait"])
+
+
+if __name__ == "__main__":
+    unittest.main()

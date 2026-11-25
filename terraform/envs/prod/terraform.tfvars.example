@@ -10,11 +10,19 @@ agent_provider = "claude"
 #   workdir         = directory under the agent home that remote sessions start in
 #   name            = how the host appears in the Claude app (also set as the OS hostname; letters, digits, -)
 #   permission_mode = optional, e.g. "acceptEdits"
+# Provider-neutral:
+#   chat_fallback   = extra chat-only providers, comma-separated (e.g. "codex"): installed too, and
+#                     offered in Telegram when the main agent hits its usage limit. Log in once:
+#                     make shell, then: sudo agentctl login codex (README: "Chatting from Telegram")
+# For codex (as a chat agent):
+#   codex_chat_sandbox = read-only | workspace-write (default, with network) | danger-full-access
+#   codex_model        = optional model override
 agent_settings = {
   spawn    = "same-dir"
   name     = "aws-agent"
   capacity = "4"
   workdir  = "workspace"
+  # chat_fallback = "codex"
 }
 
 instance_type = "t4g.small"

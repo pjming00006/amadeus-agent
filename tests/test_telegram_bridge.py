@@ -70,8 +70,9 @@ class FakeTelegram:
     def __init__(self):
         self.sent = []  # (monotonic time, chat_id, text)
 
-    def send(self, chat_id, text, reply_to=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None):
         self.sent.append((time.monotonic(), chat_id, text))
+        self.buttons = buttons
 
     def typing_while(self, chat_id, stop):
         stop.wait()
@@ -108,7 +109,7 @@ class BridgeTest(unittest.TestCase):
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None):
         self.agent_log.append(text)
         time.sleep(self.agent_delay)
-        return "sess", f"reply to {text}"
+        return "sess", f"reply to {text}", None
 
     def pump(self, until, timeout=10):
         """Runs the main loop (short polls) until `until()` is true."""

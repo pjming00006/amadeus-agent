@@ -297,9 +297,9 @@ reply; normal messages still run one at a time, in order. `/host` needs the host
 the bot says so (send `/wake`) instead of waking it.
 
 - Remote Control keeps working alongside; Telegram is an extra way in, not a replacement.
-- Any provider whose `provider.sh` defines `provider_chat` can chat. Right now that's `claude`, so chats use your
-  Claude subscription. To add a free or third-party agent later, give its provider a `provider_chat` and a
-  login. `agent_provider` (the Remote Control agent) doesn't need to change.
+- Any provider whose `provider.sh` defines `provider_chat` can chat: `claude` (your Claude subscription) and
+  `codex` (OpenAI Codex CLI on your ChatGPT plan). `agent_provider` (the Remote Control agent) doesn't need
+  to change. Replies from an agent other than `agent_provider` start with `[agent]`.
 - Nobody is there to approve tool use, so Claude chats run with `--permission-mode auto` (Claude's classifier
   decides). Override with `chat_permission_mode` in `agent_settings` (e.g. `acceptEdits` to forbid shell
   commands).
@@ -308,6 +308,33 @@ the bot says so (send `/wake`) instead of waking it.
 - After deploying a new bot feature, run `make telegram-setup` once more: it refreshes the command menu and
   which update types Telegram sends (button taps need it). The user-ID / allowlist steps are first-time only;
   once `telegram_user_ids` is set, the script says so and skips them.
+
+#### When Claude hits its usage limit: continue with Codex
+
+Set `chat_fallback = "codex"` in `agent_settings` (comma-separated for several) and `make deploy`: the host
+installs the Codex CLI next to Claude. Then log it in once with your ChatGPT account (no API key):
+
+```bash
+make shell
+sudo agentctl login codex          # or: sudo -iu agent codex login --device-auth
+```
+
+It prints a link and a code. Tip: open the link in a **private browser window**, so it signs in with the
+ChatGPT account you mean (and not whatever OpenAI login your browser already has); enter the code there.
+`make status` shows `chat fallback codex: Logged in using ChatGPT`. The login lives on the persistent volume.
+
+When Claude answers with its 5-hour or weekly limit, the bot replies *"claude hit its usage limit (resets
+9pm (UTC))."* with two buttons:
+
+- **Continue with codex** starts a new Codex conversation, gives it your last ~10 messages as labeled context,
+  re-sends the message Claude couldn't answer, and replies. Further messages go to Codex.
+  `/new claude` switches back (once Claude's limit has reset).
+- **Wait** does nothing; send the message again after the reset.
+
+Codex chats run in `~/workspace` in Codex's `workspace-write` sandbox with network access, so it can edit,
+commit and `git push` with the repos' deploy keys but can't write elsewhere. Change that with
+`codex_chat_sandbox` (`read-only`, `workspace-write`, `danger-full-access`); `codex_model` picks the model.
+You can also chat with Codex any time with `/new codex`.
 
 ### Scheduled tasks
 
