@@ -71,6 +71,21 @@ class ClaudeLimitTest(unittest.TestCase):
         self.assertEqual((r["error"], r["text"]), (None, "You hit your limit, said the user"))
         self.assertNotIn("limited", r)
 
+    def test_bridge_detects_limit_in_raw_stderr(self):
+        _, reply, limit = tb.parse_reply("claude", 1, "", "You've hit your weekly limit · resets Mon 9pm (UTC)")
+        self.assertIn("weekly limit", reply)
+        self.assertEqual(limit, {"resets": "Mon 9pm (UTC)"})
+
+    def test_bridge_detects_limit_in_structured_error_without_flag(self):
+        out = json.dumps({"session_id": "s1", "text": "", "error": "You've hit your 5-hour limit · resets 9pm (UTC)"})
+        _, _, limit = tb.parse_reply("claude", 1, out, "")
+        self.assertEqual(limit, {"resets": "9pm (UTC)"})
+
+    def test_bridge_reports_malformed_output_instead_of_raising(self):
+        _, reply, limit = tb.parse_reply("claude", 1, "{not-json", "")
+        self.assertIn("invalid JSON", reply)
+        self.assertIsNone(limit)
+
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
 class CodexParserTest(unittest.TestCase):

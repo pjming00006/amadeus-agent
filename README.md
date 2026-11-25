@@ -355,8 +355,9 @@ When Claude answers with its 5-hour or weekly limit, the bot replies *"claude hi
   `/new claude` switches back (once Claude's limit has reset).
 - **Wait** does nothing; send the message again after the reset.
 
-Codex chats run in `~/workspace` in Codex's `workspace-write` sandbox with network access, so it can edit,
-commit and `git push` with the repos' deploy keys but can't write elsewhere. Change that with
+Codex chats run in `~/workspace` in Codex's `workspace-write` sandbox (bubblewrap, which `agentctl install`
+sets up; `agentctl status` checks it) with network access, so it can edit, commit and `git push` with the
+repos' deploy keys but can't write elsewhere. Change that with
 `codex_chat_sandbox` (`read-only`, `workspace-write`, `danger-full-access`); `codex_model` picks the model.
 You can also chat with Codex any time with `/new codex`.
 
@@ -487,7 +488,9 @@ they have one).
 
 ## Shared agent memory
 
-All agents on the host share `~/agent-memory/` (on the persistent volume):
+Claude Remote Control, Telegram chat agents, and dev-job agents share `~/agent-memory/` (on the persistent volume).
+For Codex, this applies to Telegram chats and dev jobs; the interactive Codex tmux session currently receives the
+shared `INSTRUCTIONS.md` through `~/.codex/AGENTS.md`, but does not receive the memory rules/index or writable memory access.
 - `MEMORY.md`: the index, one line per memory; `<name>.md`: one fact each, with `name` / `description` /
   `metadata.type` frontmatter. Claude writes there natively (`autoMemoryDirectory`); Codex and other providers
   get the rules and the current index with every chat turn and dev job (`host/lib/agent-memory.md`).
@@ -495,7 +498,8 @@ All agents on the host share `~/agent-memory/` (on the persistent volume):
   symlinks to it. It's private to the host: edit it there (`make shell`), never commit it.
 
 `agentctl install` sets this up and migrates old per-project Claude memories without losing any (name clashes
-are kept under a new name and logged in the deploy output). Details in docs/ARCHITECTURE.md.
+are kept under a new name; conflicting index notes are archived under `.migration/` and logged in the deploy output).
+Details in docs/ARCHITECTURE.md.
 
 ## Giving the agent repos
 

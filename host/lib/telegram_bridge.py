@@ -201,19 +201,47 @@ def run_agent(agent, session, text, chat_id=None, user_id=None):
         env = dict(os.environ, RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
                    RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""))
         p = subprocess.run(["bash", "-c", script, "_", session or ""], input=text, capture_output=True,
-                           text=True, timeout=RUN_TIMEOUT, env=env)
+                           text=True, errors="replace", timeout=RUN_TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         return None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None
     return parse_reply(agent, p.returncode, p.stdout, p.stderr)
 
 
+def usage_limit(text):
+    """Extract a provider usage-limit signal from raw CLI error output.
+
+    Some CLI versions put limit errors on stderr or fail before emitting their JSON result.
+    Keep the patterns specific enough that normal assistant text mentioning a limit is ignored.
+    """
+    text = str(text or "")
+    hit = re.search(
+        r"(?:you['’]ve|you have)\s+(?:hit|reached)\s+your\s+(?:[\w-]+\s+){0,2}limit"
+        r"|(?:usage|rate)\s+limit\s+(?:has\s+been\s+)?(?:reached|exceeded)",
+        text, re.I,
+    )
+    if not hit:
+        return None
+    resets = None
+    m = re.search(r"\b(?:resets?|try again)\s+(?:at\s+)?([^\n.]+)", text[hit.start():], re.I)
+    if m:
+        resets = m.group(1).strip().rstrip(" ,;") or None
+    return {"resets": resets}
+
+
 def parse_reply(agent, returncode, stdout, stderr):
     lines = [ln for ln in stdout.strip().splitlines() if ln.startswith("{")]
+    raw = "\n".join(part for part in (stdout, stderr) if part)
     if not lines:
         tail = (stderr or stdout).strip()[-800:]
-        return None, f"{agent} failed (exit {returncode}):\n{tail}", None
-    out = json.loads(lines[-1])
+        return None, f"{agent} failed (exit {returncode}):\n{tail}", usage_limit(raw)
+    try:
+        out = json.loads(lines[-1])
+    except (TypeError, ValueError):
+        tail = raw.strip()[-800:]
+        return None, f"{agent} returned invalid JSON (exit {returncode}):\n{tail}", usage_limit(raw)
     limit = {"resets": out.get("resets")} if out.get("limited") else None
+    if limit is None and out.get("error"):
+        limit = usage_limit(out["error"])
     if out.get("error"):
         return out.get("session_id"), f"{agent} error: {out['error']}", limit
     return out.get("session_id"), out.get("text") or "", limit

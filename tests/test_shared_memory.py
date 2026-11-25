@@ -94,6 +94,9 @@ class SharedMemoryScript(unittest.TestCase):
         self.assertEqual(clash["clash.md"], "main version")
         renamed = next(n for n, t in clash.items() if t == "other version")
         self.assertIn("name clash", err)
+        archive = self.mem / ".migration" / "aaa-sorts-first.MEMORY.md"
+        self.assertIn("- [Same](same.md) — s again", archive.read_text())
+        self.assertIn("conflicting index line", err)
 
         index = (self.mem / "MEMORY.md").read_text().splitlines()
         self.assertEqual(index, [
@@ -169,6 +172,11 @@ class MemorySection(unittest.TestCase):
         self.assertIn("- [X](x.md) — the x fact", out)
         self.assertNotIn("{INDEX}", out)
         self.assertNotIn("{MEMORY_DIR}", out)
+
+    def test_invalid_utf8_in_index_is_replaced(self):
+        pathlib.Path(self.tmp.name, "MEMORY.md").write_bytes(b"- fact \xff\n")
+        out = agent_memory.with_memory("codex", "base")
+        self.assertIn("- fact \ufffd", out)
 
     def test_unknown_provider_gets_section(self):
         self.assertIn("# Memory", agent_memory.memory_section("nonexistent"))

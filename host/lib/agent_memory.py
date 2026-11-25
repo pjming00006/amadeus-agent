@@ -44,7 +44,7 @@ def memory_section(agent):
         return ""
     d = memory_dir()
     try:
-        index = (d / "MEMORY.md").read_text().strip()
+        index = (d / "MEMORY.md").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         index = ""
     if len(index) > INDEX_MAX_CHARS:

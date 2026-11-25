@@ -61,13 +61,21 @@ free_name() {
 # Link target of an index line "- [Title](file.md) — hook", or "" if it has none.
 line_target() { sed -nE 's/^[^]]*\]\(([^)]+)\).*/\1/p' <<<"$1" | head -1; }
 
-# Appends LINE to the index unless the same line, or another line linking the same file, is there.
+# Appends LINE unless it is an exact duplicate. If another line points to the same file,
+# keep this differing line in a migration archive rather than silently discarding its notes.
 add_index_line() {
   local line=$1 target
   [ -n "${line//[[:space:]]/}" ] || return 0
   grep -qxF -- "$line" "$INDEX" && return 0
   target=$(line_target "$line")
-  if [ -n "$target" ] && grep -qF -- "]($target)" "$INDEX"; then return 0; fi
+  if [ -n "$target" ] && grep -qF -- "]($target)" "$INDEX"; then
+    local archive=$MEM/.migration/${slug}.MEMORY.md
+    mkdir -p "$MEM/.migration"
+    [ ! -s "$archive" ] || [ -z "$(tail -c1 "$archive")" ] || echo >>"$archive"
+    printf '%s\n' "$line" >>"$archive"
+    log "warning: kept conflicting index line in $archive: $line"
+    return 0
+  fi
   # Keep the index newline-terminated before appending.
   [ ! -s "$INDEX" ] || [ -z "$(tail -c1 "$INDEX")" ] || echo >>"$INDEX"
   printf '%s\n' "$line" >>"$INDEX"
@@ -77,7 +85,7 @@ migrate_dir() {
   local src=$1 slug entry name dest new line
   slug=$(basename "$(dirname "$src")")
   slug=${slug#-}
-  local renames=()  # "old<TAB>new" for this dir's index lines
+  local renames=("")  # "old<TAB>new" for this dir's index lines; empty sentinel is safe under Bash set -u
   shopt -s nullglob dotglob
   for entry in "$src"/*; do
     name=$(basename "$entry")
@@ -100,6 +108,7 @@ migrate_dir() {
     while IFS= read -r line || [ -n "$line" ]; do
       local r
       for r in "${renames[@]}"; do
+        [ -n "$r" ] || continue
         line=${line//"](${r%%$'\t'*})"/"](${r#*$'\t'})"}
       done
       add_index_line "$line"

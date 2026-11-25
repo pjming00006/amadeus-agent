@@ -132,6 +132,7 @@ and Terraform never mention a specific agent.
 | `provider_status` | all | credentials file + `claude auth status` |
 | `provider_serve` | Remote Control / tmux | `claude remote-control --name … --spawn … --capacity …` |
 | `provider_last_activity` | idle stop (optional) | newest transcript write in `~/.claude/projects` |
+| `provider_check` | `agentctl status` extra health lines (optional, no root) | none (codex: `codex sandbox` self-test) |
 | `provider_chat` | Telegram chat and scheduled tasks (optional) | `claude -p --output-format json [--resume ID] --permission-mode auto --append-system-prompt "$RA_INSTRUCTIONS"` |
 | `provider_native_memory` | marks a CLI with its own memory (optional; see "Shared memory") | `{ :; }`: auto-memory in `~/agent-memory` via `autoMemoryDirectory` |
 
@@ -145,10 +146,33 @@ Codex's `provider_chat` is `codex exec --json --skip-git-repo-check -C DIR --san
 developer_instructions=…] [resume ID] -`. It reads the JSONL events: `thread.started` (session id), the
 last `agent_message` item (reply), `turn.completed` (success) or `turn.failed` / top-level `error`
 (failure). `error` *items* are non-fatal warnings (e.g. "Code Mode is unavailable") and are ignored.
-Chats run in the `workspace-write` sandbox with network access on, so the agent can `git push` with the
-deploy keys but can't write outside its working directory (setting `codex_chat_sandbox`); dev-job
+Chats run in the `workspace-write` sandbox with network access on (setting `codex_chat_sandbox`); dev-job
 reviewers get `read-only`. `RA_INSTRUCTIONS` goes in as `developer_instructions` (codex has no
 `--append-system-prompt`).
+
+**Codex sandbox (bubblewrap + AppArmor).** Codex runs every shell command inside `bwrap` (the
+`bubblewrap` package; codex looks for it on `PATH` or as `codex-resources/bwrap` next to its binary).
+Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`, so a plain `bwrap` fails with
+"setting up uid map: Permission denied". `agentctl install` therefore installs `bubblewrap` and, while
+the restriction is on, `/etc/apparmor.d/bwrap`: an unconfined profile for `/usr/bin/bwrap` with
+`userns`, the same shape as Ubuntu's own `chrome`/`linux-sandbox` profiles (the sysctl stays on for
+everything else). `agentctl status` runs `provider_check`, which for codex is
+`codex sandbox -c sandbox_mode="workspace-write" -- true` as the agent user.
+
+What `workspace-write` allows (from Codex's sandbox rules; re-check after codex upgrades):
+
+- Reads: the whole disk, including `~/.ssh/deploy_*` keys. Writes: the working directory (`-C`), `/tmp`
+  and `$TMPDIR`, except that each writable root's *top-level* `.git` (and the gitdir a `.git` file
+  points to, for worktrees), `.codex` and `.agents` stay read-only.
+- Network: on (`sandbox_workspace_write.network_access=true`), so `ssh` to GitHub works.
+- **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
+  top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
+- **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
+  the clone's common `.git` (objects, refs) lies outside the writable roots, so `git commit` and `git fetch`
+  fail; reading (`git diff/log/status`) works. The default dev agent is `agent_provider` (claude), so this only bites with `--agent codex`. Options, none enabled by default: run codex dev jobs with
+  `danger-full-access` (a separate setting such as `codex_dev_sandbox`, so chats keep `workspace-write`),
+  or add the clone's common `.git` with `-c sandbox_workspace_write.writable_roots=[...]` (unverified: the
+  worktree's own gitdir, with the index and HEAD, may still be bound read-only).
 
 **Secondary providers.** `agent_settings.chat_fallback = "codex"` (comma-separated) lists providers that
 `agentctl install` installs too (`provider_install` as the agent user) and `agentctl status` reports on.
@@ -163,8 +187,9 @@ agent that has `provider_chat` (`/new AGENT`), independently of `agent_provider`
 
 ### Shared memory and instructions
 
-Every agent on the host (Remote Control, Telegram chats, dev jobs; Claude, Codex, future providers) uses one
-memory folder, `~/agent-memory/` on the EBS volume, and one owner-written instructions file in it.
+Claude Remote Control, Telegram chat agents, and dev-job agents use one memory folder, `~/agent-memory/` on the EBS volume,
+and one owner-written instructions file in it. Codex Telegram chats and dev jobs get the memory rules/index and writable access;
+the interactive Codex tmux session currently gets only the shared instructions symlink, without injected memory rules/index or writable access.
 
 ```mermaid
 flowchart LR
@@ -183,7 +208,8 @@ flowchart LR
   Claude Code's `autoMemoryDirectory` (merged into `~/.claude/settings.json` with jq), and migrates every old
   per-project `~/.claude/projects/*/memory/` into it. Files move over; identical duplicates are dropped; a
   name clash with different content is kept as `<name>.<project-slug>.md` (logged) and its index line
-  rewritten; `MEMORY.md` lines are merged, skipping lines that link a file already in the index. Each emptied
+  rewritten; `MEMORY.md` lines are merged. Exact duplicates are skipped; a different line for an already-listed
+  file is preserved in `.migration/<project-slug>.MEMORY.md` and logged. Each emptied
   old dir becomes a symlink to `~/agent-memory`, so sessions started before the setting still land there.
 - A regular `~/.claude/CLAUDE.md` is moved to `~/agent-memory/INSTRUCTIONS.md`; `~/.claude/CLAUDE.md` and
   `~/.codex/AGENTS.md` become symlinks to it. agentctl only moves and links it, never writes its contents. A
