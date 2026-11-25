@@ -1,8 +1,9 @@
 """Telegram /host: a compact resource report for the agent host (runs inside the chat bridge).
 
 Reads /proc, shutil.disk_usage and os.getloadavg only (no extra dependencies) and
-never prints secrets. Provider-neutral: the agent's last activity (for the idle
-auto-stop estimate) comes from the provider's optional provider_last_activity.
+never prints secrets. Provider-neutral: the agents' last activity (for the idle
+auto-stop estimate) comes from the optional provider_last_activity of the main and
+chat_fallback providers, plus the bridge's owner-activity marker (lib/idle_stop.py).
 """
 
 import json
@@ -75,6 +76,23 @@ def provider_last_activity(provider):
         return 0
 
 
+def activity_providers(cfg):
+    """The main provider plus settings.chat_fallback (agentctl all_agents_last_activity)."""
+    main = cfg.get("provider") or "claude"
+    extra = [p.strip() for p in str((cfg.get("settings") or {}).get("chat_fallback") or "").split(",")]
+    return [main] + [p for p in dict.fromkeys(extra)
+                     if p and p != main and (RA_ROOT / "providers" / p / "provider.sh").is_file()]
+
+
+def owner_activity():
+    """The owner's last activity in the bridge's last-turn marker (idle_stop.owner_at), or 0."""
+    try:
+        import idle_stop  # same directory
+        return idle_stop.owner_at(idle_stop.read_marker(idle_stop.MARKER))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def idle_line(cfg, jobs_active):
     """Auto-stop status, mirroring `agentctl idle-check` (which runs on a timer, so it's approximate)."""
     minutes = int(cfg.get("idle_stop_minutes") or 0)
@@ -92,7 +110,7 @@ def idle_line(cfg, jobs_active):
         return f"{head} · busy ({', '.join(busy)})"
     now = time.time()
     boot = now - uptime_seconds()
-    last = max(boot, provider_last_activity(cfg.get("provider") or "claude"))
+    last = max(boot, owner_activity(), *map(provider_last_activity, activity_providers(cfg)))
     idle = max(0, now - last)
     left = minutes * 60 - idle
     return f"{head} · idle {duration(idle)}, stops in ~{duration(max(0, left))}"

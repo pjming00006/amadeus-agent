@@ -26,8 +26,13 @@ nothing happened since (no transcript writes past finished_at + GRACE, no SSM se
 dev job, load quiet), task_idle_stop_minutes have passed since the task and
 idle_stop_minutes have passed since human_at. Anything else: normal rule only.
 
-Pure functions below; the CLI (`idle_stop.py check ...`) is what agentctl runs.
+The normal rule also counts the marker's owner activity (owner_at: "at" of a chat marker,
+"human_at" of busy/task), so a Telegram chat with any agent, including a chat-fallback
+provider whose transcripts agentctl may not see, keeps the host up.
+
+Pure functions below; the CLI (`idle_stop.py check|owner-at ...`) is what agentctl runs.
 Exit codes of `check`: 0 = stop now, 1 = keep running, other = error (agentctl keeps running).
+`owner-at` prints owner_at(marker) (0 when there's no usable marker) and exits 0.
 """
 
 import argparse
@@ -91,6 +96,17 @@ def on_turn_done(prev, kind, task_id, nothing_waiting, now):
     return prev
 
 
+def owner_at(marker):
+    """Epoch of the owner's last activity the bridge saw (0 = none): a chat marker's "at",
+    or a busy/task marker's "human_at". Counted by agentctl's normal idle rule."""
+    kind = marker.get("kind")
+    if kind == "chat":
+        return num(marker.get("at"))
+    if kind in ("busy", "task"):
+        return num(marker.get("human_at"))
+    return 0
+
+
 # --- Decision (agentctl idle-check, via the CLI below) -----------------------------------------------
 
 def task_clock(marker, now, boot, activity, busy, idle_minutes, task_minutes):
@@ -144,7 +160,12 @@ def main(argv=None):
     c.add_argument("--marker", required=True)
     for name in ("now", "boot", "activity", "busy", "idle-minutes", "task-minutes"):
         c.add_argument(f"--{name}", type=int, required=True)
+    o = sub.add_parser("owner-at")
+    o.add_argument("--marker", required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "owner-at":
+        print(owner_at(read_marker(a.marker)))
+        return 0
     r = task_clock(read_marker(a.marker), a.now, a.boot, a.activity, bool(a.busy),
                    a.idle_minutes, a.task_minutes)
     print(f"task clock: {r['why']}")

@@ -74,7 +74,7 @@ flowchart LR
 | **Chat from Telegram** | Telegram → webhook → Lambda → SQS → bridge on the host runs the agent → reply via Bot API. |
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
-| **Idle stop** | Every 5 min the host checks agent activity, SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
+| **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
 | **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep` (the only thing it may run as root), which powers off a minute later. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
@@ -95,7 +95,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
-  lib/idle_stop.py      shorter idle stop after a scheduled task (bridge marker + idle-check decision)
+  lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
   lib/shared-memory.sh  one ~/agent-memory + instructions file for all agents (run by agentctl install)
@@ -265,7 +265,9 @@ the laptop, or add the permission in `terraform/modules/deployer/` (`iam.tf` for
 ## Waking from your phone
 
 With `idle_stop_minutes` set (e.g. `60`), the host powers itself off when no session has done anything
-for that long, and nobody is in an SSM shell, and the CPU is quiet. This is the same as `make stop`:
+for that long, and nobody is in an SSM shell, and the CPU is quiet. "Session" means Remote Control or
+transcript activity of the main agent or any `chat_fallback` agent (e.g. Telegram chat that continued on
+codex after a usage limit), and your messages and commands that reach the chat bridge (its last-turn marker). This is the same as `make stop`:
 logins and workspaces stay. You wake it again from Telegram or Siri. An open but idle session doesn't keep
 the host on, so if you leave one open for longer than the limit, the host stops and you wake it again.
 

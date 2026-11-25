@@ -275,6 +275,21 @@ agent_last_activity() {
   printf '%s' "$t"
 }
 
+# Newest last activity of the main provider and every chat_fallback provider (0 if unknown):
+# Telegram chats can run on a fallback agent (e.g. after a usage limit) whose transcripts
+# the main provider's provider_last_activity doesn't see. Providers without
+# provider_last_activity, errors and non-numeric output count as 0.
+all_agents_last_activity() {
+  local best t fb
+  best=$(agent_last_activity)
+  for fb in $(fallback_providers); do
+    t=$(as_provider "$fb" provider_last_activity 2>/dev/null) || t=0
+    [[ "$t" =~ ^[0-9]+$ ]] || t=0
+    if [ "$t" -gt "$best" ]; then best=$t; fi
+  done
+  printf '%s' "$best"
+}
+
 # True when the agent hasn't written anything for RESTART_QUIET_MINUTES.
 agent_quiet() {
   local last; last=$(agent_last_activity)
@@ -450,7 +465,10 @@ cmd_serve() {
 # Powers the machine off once nothing has happened for idle_stop_minutes
 # (Terraform). The instance's shutdown behavior is "stop", so this is the same
 # as `make stop`: disks and logins stay. "Activity" is the newest of: boot,
-# the provider's own last activity, an open SSM session, and CPU load.
+# provider_last_activity of the main provider and of every chat_fallback provider
+# (all_agents_last_activity), the owner's last activity in the bridge's last-turn marker
+# (Telegram chat or commands, any agent: idle_stop.py owner-at), an open SSM session,
+# a running dev job, and CPU load.
 #
 # Task clock (task_idle_stop_minutes, lib/idle_stop.py): when the bridge's marker says the
 # last turn was a scheduled task and nothing has happened since (no newer agent activity,
@@ -465,13 +483,20 @@ cmd_idle_check() {
   need_root idle-check
   # Before the auto-stop check: deferred restarts must also run when auto-stop is off.
   pending_restart_check
-  local minutes now last boot provider load busy=0
+  local minutes now last boot provider owner=0 load busy=0
   minutes=$(idle_minutes)
   [ "$minutes" -gt 0 ] 2>/dev/null || return 0
   now=$(date +%s)
   boot=$(date -d "$(uptime -s)" +%s)
-  provider=$(agent_last_activity)
+  # Transcript activity of the main and chat_fallback agents (also fed to the task clock).
+  provider=$(all_agents_last_activity)
   last=$(( boot > provider ? boot : provider ))
+  # The owner's last activity the chat bridge saw (lib/idle_stop.py owner_at; 0 if none).
+  if [ -f "$LAST_TURN" ]; then
+    owner=$(python3 -I "$RA_ROOT/lib/idle_stop.py" owner-at --marker "$LAST_TURN" 2>/dev/null) || owner=0
+    [[ "$owner" =~ ^[0-9]+$ ]] || owner=0
+    if [ "$owner" -gt "$last" ]; then last=$owner; fi
+  fi
 
   # Someone is on the box (make shell / login / attach).
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
