@@ -8,6 +8,8 @@
 #   provider_serve     foreground process that serves sessions   (runs as agent user, inside tmux)
 # and optionally:
 #   provider_last_activity  epoch seconds of the agent's last activity (for idle auto-stop)
+#   provider_check          extra health lines for `agentctl status` (e.g. a sandbox self-test);
+#                           must work without root
 #   provider_chat           one headless chat turn for the Telegram bridge and dev jobs:
 #                           message on stdin, optional conversation ID as $1; prints ONE JSON line
 #                           {"session_id": "...", "text": "...", "error": null|"..."} and, when the
@@ -181,6 +183,51 @@ set_hostname() {
   fi
 }
 
+# Agent CLIs sandbox their shell commands with bubblewrap (codex always; claude's
+# optional sandbox too). Ubuntu 24.04 sets kernel.apparmor_restrict_unprivileged_userns=1:
+# an unconfined process may still create a user namespace, but lands in the
+# `unprivileged_userns` profile without capabilities, so bwrap dies with "setting up
+# uid map: Permission denied". Ubuntu's fix for such apps (chrome, linux-sandbox, ...)
+# is a named, unconfined profile that grants `userns`; this does the same for
+# /usr/bin/bwrap only, instead of turning the restriction off system-wide.
+BWRAP_PROFILE=/etc/apparmor.d/bwrap
+bwrap_profile() {
+  cat <<'EOF'
+# remote-agent (agentctl install): lets bubblewrap create user namespaces under
+# kernel.apparmor_restrict_unprivileged_userns=1, like Ubuntu's chrome profile.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/bwrap>
+}
+EOF
+}
+
+ensure_bwrap() {
+  dpkg -s bubblewrap >/dev/null 2>&1 || apt-get install -y -q bubblewrap >/dev/null
+  [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] || return 0
+  if ! command -v apparmor_parser >/dev/null 2>&1; then
+    log "warning: user namespaces are restricted but apparmor_parser is missing; bwrap sandboxes won't work"
+    return 0
+  fi
+  local want; want=$(bwrap_profile)
+  # Rewrite and reload only when the file changed or the profile isn't loaded (e.g. an
+  # older apparmor that rejected it): reloading is idempotent but logs to the journal.
+  if [ "$(cat "$BWRAP_PROFILE" 2>/dev/null)" != "$want" ] ||
+    ! grep -q '^bwrap (' /sys/kernel/security/apparmor/profiles 2>/dev/null; then
+    printf '%s\n' "$want" >"$BWRAP_PROFILE"
+    if apparmor_parser -r "$BWRAP_PROFILE"; then
+      log "AppArmor profile for /usr/bin/bwrap loaded ($BWRAP_PROFILE)"
+    else
+      log "warning: couldn't load $BWRAP_PROFILE; bwrap sandboxes won't work"
+    fi
+  fi
+}
+
 fingerprint() { { hostname; cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null; } | sha256sum; }
 
 # Epoch seconds of the agent's last activity (0 if unknown).
@@ -231,6 +278,7 @@ cmd_install() {
     apt-get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
+  ensure_bwrap
   ln -sf "$RA_ROOT/bin/agent-tasks" /usr/local/bin/agent-tasks
   ln -sf "$RA_ROOT/bin/deploy-logs" /usr/local/bin/deploy-logs
   ln -sf "$RA_ROOT/bin/agent-dev" /usr/local/bin/agent-dev
@@ -334,10 +382,17 @@ cmd_status() {
   if [ -f "$RESTART_FLAG" ]; then echo "restart pending since $(cat "$RESTART_FLAG")"; fi
   systemctl --no-pager --lines=0 status "$UNIT" || true
   as_agent provider_status || true
+  provider_check_status "$(provider_name)"
   local fb
   for fb in $(fallback_providers); do
     echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
+    provider_check_status "$fb"
   done
+}
+
+# Prints provider_check's lines, prefixed with the provider (no-op if it has none).
+provider_check_status() {
+  as_provider "$1" 'declare -F provider_check >/dev/null || exit 0; provider_check' 2>&1 | sed "s/^/$1 /" || true
 }
 
 # Called by systemd inside tmux. Restarts the provider if it exits (e.g. the

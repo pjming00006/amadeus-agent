@@ -345,8 +345,9 @@ When Claude answers with its 5-hour or weekly limit, the bot replies *"claude hi
   `/new claude` switches back (once Claude's limit has reset).
 - **Wait** does nothing; send the message again after the reset.
 
-Codex chats run in `~/workspace` in Codex's `workspace-write` sandbox with network access, so it can edit,
-commit and `git push` with the repos' deploy keys but can't write elsewhere. Change that with
+Codex chats run in `~/workspace` in Codex's `workspace-write` sandbox (bubblewrap, which `agentctl install`
+sets up; `agentctl status` checks it) with network access, so it can edit, commit and `git push` with the
+repos' deploy keys but can't write elsewhere. Change that with
 `codex_chat_sandbox` (`read-only`, `workspace-write`, `danger-full-access`); `codex_model` picks the model.
 You can also chat with Codex any time with `/new codex`.
 

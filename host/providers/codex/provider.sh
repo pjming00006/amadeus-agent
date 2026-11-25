@@ -58,6 +58,19 @@ provider_status() {
   codex login status 2>&1
 }
 
+# Sandbox self-test for `agentctl status`: codex runs every shell command inside
+# bubblewrap; without /usr/bin/bwrap (and its AppArmor profile, see agentctl
+# ensure_bwrap) every command in a chat fails. Runs as the agent user, no root.
+provider_check() {
+  local out
+  if out=$(cd /tmp && timeout 30 codex sandbox -c 'sandbox_mode="workspace-write"' -- true 2>&1); then
+    echo "sandbox (workspace-write): ok"
+  else
+    echo "sandbox (workspace-write): FAILED: $(printf '%s' "$out" | grep -v -e '^note:' -e '^$' | tail -2 | tr '\n' ' ' | cut -c1-300)"
+    return 1
+  fi
+}
+
 provider_serve() {
   cd "$(workdir)" || return
   codex
