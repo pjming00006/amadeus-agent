@@ -202,8 +202,8 @@ class UsageTest(unittest.TestCase):
 class BridgeUsageTest(unittest.TestCase):
     def test_usage_is_a_fast_command(self):
         for cmd in ("/usage", "/usage@my_bot", "/usage please"):
-            self.assertTrue(tb.FAST_COMMAND.match(cmd), cmd)
-        self.assertFalse(tb.FAST_COMMAND.match("/usages"))
+            self.assertEqual(tb.COMMANDS.get(tb.command_name(cmd)), "slow", cmd)
+        self.assertNotIn(tb.command_name("/usages"), tb.COMMANDS)
 
     def test_fast_reply_passes_chat_agent_and_fallback(self):
         seen = {}
@@ -228,7 +228,7 @@ class LambdaUsageTest(unittest.TestCase):
     def test_help_lists_usage(self):
         src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
         self.assertIn('"/usage  ', src)
-        self.assertIn('cmd in ("host", "usage")', src)
+        self.assertIn('("host", "usage"), (BRIDGE_IF_UP', src)
         self.assertIn('"command":"usage"', (ROOT / "scripts/wake-setup.sh").read_text())
 
 

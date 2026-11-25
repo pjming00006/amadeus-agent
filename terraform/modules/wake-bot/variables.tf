@@ -59,12 +59,6 @@ variable "timezone" {
   default     = "UTC"
 }
 
-variable "default_agent" {
-  description = "Agent that runs tasks created with /at and /every (provider name)."
-  type        = string
-  default     = "claude"
-}
-
 variable "max_tasks" {
   description = "Cap on scheduled tasks (pending + active), against runaway schedules."
   type        = number

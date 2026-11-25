@@ -41,7 +41,6 @@ resource "aws_lambda_function" "bot" {
       TASK_GROUP        = aws_scheduler_schedule_group.tasks.name
       SCHEDULER_ROLE    = aws_iam_role.scheduler.arn
       TIMEZONE          = var.timezone
-      DEFAULT_AGENT     = var.default_agent
       MAX_TASKS         = tostring(var.max_tasks)
       DEPLOY_PROJECT    = try(var.deploy.project, "")
       DEPLOY_PARAMETERS = try(var.deploy.parameter_prefix, "")

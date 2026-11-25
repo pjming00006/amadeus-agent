@@ -259,7 +259,11 @@ back to the owner's PR token, then to compare links. Pushes always use the repo'
 
 ## 3. Telegram message routing
 
-One bot does everything. The Lambda answers host commands itself and forwards the rest.
+One bot does everything. Every slash command is in one table per component: the Lambda's `COMMANDS`
+(`handler.py`: answered there, queued for the bridge, or queued only while the host runs) and the bridge's
+`COMMANDS` (`telegram_bridge.py`: all answered on arrival). `tests/test_wake_bot_tasks.py` checks that every
+command in `/help` is routed and that the two tables agree. Unknown commands get "Unknown command, send
+/help" from the Lambda straight away.
 
 ```mermaid
 flowchart TB
@@ -269,12 +273,13 @@ flowchart TB
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
   chatcb --> q
-  kind -->|/wake /status /sleep /help| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
-  kind -->|/tasks /cancel /at /every| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
-  kind -->|/host /usage| hoststate{"host running?"}
+  kind -->|"lambda: /wake /status /sleep /help /deploy"| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
+  kind -->|"lambda: /tasks /cancel /at /every"| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
+  kind -->|"bridge-if-up: /host /usage"| hoststate{"host running?"}
   hoststate -->|no| hostno["Lambda replies 'is stopped; /wake'<br/>nothing queued, no wake"]
   hoststate -->|yes| q
-  kind -->|anything else, incl. /new /agent| q["SQS chat queue"]
+  kind -->|"unknown /command"| unknown["'Unknown command, send /help'"]
+  kind -->|"text, bridge: /new /agent /jobs /job /stopjob"| q["SQS chat queue"]
   q --> state{"host state?"}
   state -->|running| done["bridge picks it up"]
   state -->|stopped| start["start instance<br/>'waking it'"]
@@ -315,11 +320,32 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"/host /usage /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
-  main -->|"chat, /new, /agent, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
+  main -->|"every /command: /new /agent /host /usage /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
+  main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
+  main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
   pending --> worker["worker thread<br/>one agent turn at a time"]
-  worker -->|"delete, then provider_chat"| tg
+  worker -->|"delete, then provider_chat<br/>(own process group)"| tg
 ```
+
+- `/new [agent] [message]` takes effect at once, even mid-turn: there's one conversation per chat, so the
+  bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
+  sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
+  messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
+  message) and replies "New conversation with X" ("Stopped the unfinished reply." if one was killed). A
+  message after `/new` becomes the next turn. The chat queue is a standard SQS queue (no ordering), so
+  `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
+  chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
+  older `/new` delivered late changes nothing; a message sent after the `/new` that the worker had already
+  started is restarted in the new conversation instead of being lost. A killed turn whose output pipes
+  stay open (a detached child) is given up on after 10 s, so the worker can't hang. Scheduled task runs aren't conversation and are left alone,
+  and background dev jobs run in their own service.
+- `/agent` reads the chat state under the same lock as `/new` and the worker, so it's right straight
+  after a `/new`.
+- Every message to an agent (chat turns, handoffs, task prompts) starts with a fresh
+  `[Now: Tuesday 2026-11-24 18:29 America/Los_Angeles]` line. `RA_INSTRUCTIONS` has the time too, but
+  Codex applies its `developer_instructions` only when a conversation starts, so a resumed Codex chat
+  would otherwise see the time the conversation began. The line isn't stored in the fallback history,
+  and a reply that echoes it has it stripped.
 
 - `/host` reads `/proc`, disk usage and load, dev jobs (`lib/dev_jobs.py`), the deferred-restart flag and
   the idle auto-stop estimate (`lib/host_status.py`). The Lambda only forwards it while the host runs.
@@ -333,6 +359,8 @@ flowchart LR
   matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
   still run. A message is deleted just before its turn starts, so a crash mid-turn never replays it.
 - One worker means chat messages run in order and at most one chat turn runs at a time.
+- Commands are deleted on receipt and answered. `/new <message>` instead stays in SQS as the pending turn
+  for `<message>`; if the bridge restarts before it runs, the `/new` is simply done again.
 
 The bridge keeps one conversation per chat in `~/.local/state/remote-agent/telegram-chats.json` and
 continues it with `--resume` until you send `/new`. Next to it, each chat keeps its last 10 messages
@@ -377,6 +405,21 @@ Tasks are EventBridge Scheduler schedules in the `remote-agent-wake-tasks` group
 the Lambda, and its input carries the task (chat, agent, prompt, summary). Terraform owns the group, role
 and permissions; the schedules themselves are runtime data created by the bot.
 
+- **Agent:** `auto` unless the owner names one (`agent-tasks --agent`). The bridge resolves `auto` to the
+  default agent when the task fires, so changing `agent_provider` later also moves existing `auto` tasks.
+  Tasks created before `auto` existed keep the agent they were created with.
+- **Times are local** (`timezone`, the schedule's `ScheduleExpressionTimezone`), never UTC. The agent
+  passes `--at "YYYY-MM-DD HH:MM"` for one-time tasks (or `--schedule` with `cron(…)`/`rate(…)`; raw
+  `at(…)` still works). Values with a trailing `Z` or a UTC offset are rejected with "Times are local
+  <zone>, not UTC". This exists because on 2026-11-24 a reminder for "8:30pm PT" was created as
+  `at(2026-11-26T04:30:00)`: Codex converted to UTC first, and on a resumed conversation it saw a stale
+  "now" (see the `[Now: …]` line in section 3).
+- **Next run:** the create reply (`next_run`) and the Confirm message show the next run in plain local
+  time plus how far away it is, e.g. `Next run: Tue Nov 24 20:30 PST (in 1h 2m)`, worked out from
+  `at(…)` and `cron(…)` (a `rate(…)` counts from when it's switched on). A one-time task whose summary
+  says today/tonight/tomorrow but runs on another day gets a ⚠️ line saying the summary and the time
+  don't match (also `warning` in the reply, so the agent can fix it before the owner confirms).
+
 ### Creating a task in plain words (agent + Confirm button)
 
 ```mermaid
@@ -390,8 +433,10 @@ sequenceDiagram
   U->>B: "every weekday at 9 summarize new commits, until Christmas" (via Lambda and SQS)
   Note over B: agent reads lib/agent-tasks.md (time zone, now, rules)
   B->>L: agent-tasks create --schedule cron(0 9 ? * MON-FRI *) --until 2026-12-25 ...
-  L->>S: CreateSchedule, State DISABLED
-  L->>U: "New task (needs your OK)" with Confirm / Cancel buttons
+  L->>S: CreateSchedule, State DISABLED, agent "auto"
+  L->>U: "New task (needs your OK)", "Next run: Wed Nov 25 09:00 PST (in 14h 32m)", Confirm / Cancel
+  L-->>B: {"ok", "id", "next_run", "warning"?}
+  Note over B: agent checks next_run against what the owner meant
   B-->>U: "Created, tap Confirm to activate"
   U->>L: taps Confirm (callback_query, allowlisted user)
   L->>S: UpdateSchedule, State ENABLED
@@ -401,7 +446,8 @@ sequenceDiagram
 ### Strict commands (no agent, works while the host is broken)
 
 `/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,
-`/cancel ID`. The Lambda parses these itself and creates the schedule already enabled, since you typed it.
+`/cancel ID`. The Lambda parses these itself and creates the schedule already enabled, since you typed it,
+with agent `auto`. The reply shows the next run.
 
 ### When a task fires
 
@@ -421,11 +467,20 @@ sequenceDiagram
   L->>E: start if stopped (waits out a shutdown in progress)
   B->>Q: long poll
   Q-->>B: task message
+  Note over B: agent "auto" → default agent now
   B->>A: provider_chat with a fresh conversation
   A-->>B: result
+  opt agent hit its usage limit
+    B->>A: same prompt on the chat_fallback agent (no buttons)
+  end
   B->>U: "⏰ t1a2b · Weekdays 09:00" + result
   Note over E: host stops again after idle_stop_minutes
 ```
+
+If the agent hits its usage limit, the run retries on the first logged-in `chat_fallback` agent and the
+reply says so: `⏰ t1a2b · Weekdays 09:00 (claude hit its limit, ran on codex)` then `[codex] …`. If there's
+no fallback (or it's limited too), the message says the task didn't run and why. A pinned agent falls
+back the same way. `/new` never stops a task run.
 
 Guardrails: at most 20 tasks (`max_tasks`), at least 15 minutes between runs, prompts up to 4,000
 characters, one-time tasks delete themselves after running, and messages wait in the queue for up to a day.

@@ -296,23 +296,29 @@ If the token leaks: BotFather → `/revoke`, then `make telegram-setup FLAGS=--n
 
 ### Chatting from Telegram
 
-The same bot is also a chat window. Anything that isn't `/wake`, `/status`, `/sleep` or `/help` goes to the
-agent on the host, and the answer comes back as a reply. If the host is asleep, the message waits in a
+The same bot is also a chat window. Any text that isn't a command goes to the agent on the host, and the
+answer comes back as a reply. If the host is asleep, the message waits in a
 queue, the host wakes, and the answer arrives a minute or two later.
 
 | Send | Does |
 |---|---|
 | any text | continues the current conversation with the current agent |
-| `/new` | starts a fresh conversation (same agent) |
+| `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped |
 | `/new <message>` | starts a fresh conversation and sends the message in one go |
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
 | `/agent` | shows the current agent, conversation and which agents can chat |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
-`/host`, `/usage`, `/jobs`, `/job` and `/stopjob` are answered within seconds even while the agent is busy with a long
-reply; normal messages still run one at a time, in order. `/host` and `/usage` need the host running: when it's stopped,
-the bot says so (send `/wake`) instead of waking it.
+Every command (`/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within seconds even
+while the agent is busy with a long reply; normal messages still run one at a time, in order. There's one
+conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat (nothing from it is sent
+or saved), drops your messages still waiting for it, and starts over. Scheduled task runs and dev jobs keep
+running. Unknown commands get "Unknown command, send /help" at once. `/host` and `/usage` need the host
+running: when it's stopped, the bot says so (send `/wake`) instead of waking it.
+
+Each message to the agent starts with a `[Now: <local date and time> <timezone>]` line, so "today", "tonight"
+and "in an hour" are right even deep into a resumed conversation.
 
 `/usage` reads each provider's own login on the host (read-only: tokens are never refreshed, sent or shown) and asks
 its usage API with a 10 s timeout. A provider adds support with `host/providers/<name>/usage.py` (contract in
@@ -371,6 +377,14 @@ You can also ask *"what's scheduled?"* or *"cancel the commit summary"*.
 When a task is due, EventBridge Scheduler wakes the host if needed, the task's agent runs the prompt in a
 fresh conversation, and the result arrives as **⏰ ID · summary**.
 
+- **Which agent:** the default agent (`agent_provider`) at the time the task runs, unless you named one when
+  asking ("…with codex"). If it has hit its usage limit, the task runs on your `chat_fallback` agent
+  automatically and the reply says *"(claude hit its limit, ran on codex)"*; with no fallback available, you
+  get a message saying it didn't run and why.
+- **Times** are always your `timezone`, never UTC. The Confirm message shows the next run in plain local time,
+  e.g. *Next run: Tue Nov 24 20:30 PST (in 1h 2m)*, and warns with ⚠️ when a one-time task's summary says
+  "today"/"tonight"/"tomorrow" but the time is on another day. Check that line before tapping Confirm.
+
 | Command | Does |
 |---|---|
 | `/tasks` | lists tasks (active or pending confirmation) |
@@ -379,7 +393,7 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
 | `/every weekday 09:00 until 2026-12-31: PROMPT` | recurring; also `day`, `weekend`, `mon,thu`, `hourly`, `6h` |
 
 `/at` and `/every` are handled by the Lambda alone (no agent, active right away), so they work even when
-the host is broken. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
+the host is broken; they run on the default agent at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
 runs. Each wake keeps the host on for `idle_stop_minutes` afterwards, so a daily task costs about
 $0.75/month.
 
