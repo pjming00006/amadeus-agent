@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# ra-sleep: power off this host on the owner's request (like Telegram /sleep).
+#
+#   sudo ra-sleep            power off in 1 minute, unless a dev job is running
+#   sudo ra-sleep --force    same, even while a dev job runs (the job is marked failed on the next boot)
+#   sudo ra-sleep --cancel   cancel a pending power-off
+#
+# `agentctl install` copies this file to /usr/local/bin/ra-sleep (root:root, 755) and adds a
+# sudoers rule that lets the agent user run exactly that path as root, nothing else. The
+# instance's shutdown behavior is "stop", so this is the same as /sleep or `make stop`: disks
+# and logins stay, and any Telegram message wakes the host again. The 1-minute delay lets the
+# agent's current reply reach Telegram first.
+#
+# Runs as root: keep it self-contained (no files from the bundle or the agent's home are
+# sourced) and don't read the contents of agent-writable files.
+set -euo pipefail
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+JOBS_ACTIVE=/srv/agent/home/.local/state/remote-agent/jobs/ACTIVE # kept by lib/dev_jobs.py while a job runs
+JOBS_UNIT=remote-agent-jobs.service
+SCHEDULED=/run/systemd/shutdown/scheduled # systemd-logind's pending shutdown
+DELAY_MINUTES=1
+
+usage() { sed -n '4,6s/^# \{0,3\}//p' "$0"; }
+
+pending() {
+  [ -f "$SCHEDULED" ] || return 1
+  local usec
+  usec=$(sed -n 's/^USEC=\([0-9]*\)$/\1/p' "$SCHEDULED")
+  [ -n "$usec" ] && date -d "@$((usec / 1000000))" '+%H:%M %Z'
+}
+
+force=0
+case "${1:-}" in
+  "") ;;
+  --force) force=1 ;;
+  --cancel) ;;
+  -h | --help) usage; exit 0 ;;
+  *) usage >&2; exit 2 ;;
+esac
+[ $# -le 1 ] || { usage >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "ra-sleep: needs root; run: sudo ra-sleep${1:+ $1}" >&2; exit 1; }
+
+if [ "${1:-}" = --cancel ]; then
+  if when=$(pending); then
+    shutdown -c "ra-sleep: power-off cancelled"
+    echo "Cancelled the power-off planned for $when. The host stays on."
+  else
+    echo "No power-off is pending; nothing to cancel."
+  fi
+  exit 0
+fi
+
+if [ "$force" -eq 0 ] && [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$JOBS_UNIT"; then
+  echo "Not powering off: a background dev job is running (agent-dev list). It would be cut off and marked failed." >&2
+  echo "Wait for it to finish, cancel it (agent-dev cancel ID), or run: sudo ra-sleep --force" >&2
+  exit 3
+fi
+
+shutdown -h "+$DELAY_MINUTES" "ra-sleep: powering off (requested through the agent)"
+when=$(pending || date -d "+$DELAY_MINUTES min" '+%H:%M %Z')
+echo "Powering off at $when (in $DELAY_MINUTES min). The instance stops; disks and logins stay."
+echo "Any Telegram message or /wake starts it again. Undo before then: sudo ra-sleep --cancel"

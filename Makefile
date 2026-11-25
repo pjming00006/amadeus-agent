@@ -142,7 +142,7 @@ validate: ## fmt check + validate every root module (no backend needed), lint, o
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
-	$(SHELLCHECK) -x host/bin/agentctl host/providers/*/provider.sh host/lib/common.sh host/lib/shared-memory.sh scripts/*.sh terraform/modules/deployer/deploy.sh
+	$(SHELLCHECK) -x host/bin/agentctl host/bin/ra-sleep host/providers/*/provider.sh host/lib/common.sh host/lib/shared-memory.sh scripts/*.sh terraform/modules/deployer/deploy.sh
 	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile terraform/modules/wake-bot/src/*.py host/lib/telegram_bridge.py host/lib/dev_jobs.py host/lib/host_status.py host/lib/usage_limits.py host/lib/agent_memory.py host/providers/*/usage.py host/bin/agent-tasks host/bin/agent-dev host/bin/deploy-logs
 	$(MAKE) --no-print-directory test
 

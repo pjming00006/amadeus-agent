@@ -6,7 +6,8 @@ Two entry points on one Lambda Function URL:
                    COMMANDS table (answered here, or queued for the chat bridge on
                    the host, host/lib/telegram_bridge.py); unknown ones are answered
                    here. Plain text is queued for the bridge, waking the host if
-                   it's stopped. /deploy and its 🚀 buttons are handled in deploy.py.
+                   it's stopped. /deploy and its 🚀 buttons are handled in deploy.py,
+                   /bill (Cost Explorer) in bill.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
@@ -127,6 +128,7 @@ HELP = (
     "/host  RAM, disk, load, jobs and auto-stop (host must be running)\n"
     "/usage  usage limits of each chat agent (host must be running)\n"
     "/sleep  stop the host\n"
+    "/bill  AWS account cost this month, top services, forecast\n"
     "/deploy  show main and ship it with one tap (if enabled)"
 )
 
@@ -213,12 +215,17 @@ def cmd_deploy(text, chat_id, user_id):
     return deploy.do_deploy(text, chat_id)
 
 
+def cmd_bill(text, chat_id, user_id):
+    import bill
+    return telegram_reply(chat_id, bill.report())
+
+
 def cmd_reply(fn):
     return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
 
 
 # Every slash command, in one place, and where it runs:
-#   LAMBDA        answered here (EC2, Scheduler, /deploy): works while the host is down or broken
+#   LAMBDA        answered here (EC2, Scheduler, Cost Explorer, /deploy): works while the host is down or broken
 #   BRIDGE        queued for the host's chat bridge, which answers it as soon as it arrives, even
 #                 while an agent turn runs; wakes a stopped host
 #   BRIDGE_IF_UP  same, but only while the host runs; otherwise answered here: nothing queued, no wake
@@ -232,6 +239,7 @@ COMMANDS = {
     **dict.fromkeys(("sleep", "stop", "off"), (LAMBDA, cmd_reply(lambda: do_sleep()))),
     **dict.fromkeys(("help", "start"), (LAMBDA, cmd_reply(lambda: HELP))),
     "deploy": (LAMBDA, cmd_deploy),
+    "bill": (LAMBDA, cmd_bill),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),

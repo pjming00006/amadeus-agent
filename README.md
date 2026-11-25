@@ -75,6 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity, SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep` (the only thing it may run as root), which powers off a minute later. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -101,6 +102,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
+  bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
   providers/<name>/     one provider.sh per agent (claude, codex)
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
 tests/                  offline Python tests (`make test`, also run by `make validate`)
@@ -266,6 +268,27 @@ for that long, and nobody is in an SSM shell, and the CPU is quiet. This is the 
 logins and workspaces stay. You wake it again from Telegram or Siri. An open but idle session doesn't keep
 the host on, so if you leave one open for longer than the limit, the host stops and you wake it again.
 
+You can also ask the agent in chat to shut the server down. It runs `sudo ra-sleep`, which powers off one
+minute later (so its reply still reaches you), the same stop as `/sleep`. The agent user's only sudo right is
+that one root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl install` with a rule in
+`/etc/sudoers.d/remote-agent`); the host's IAM role still can't stop instances. It refuses while a dev job runs
+unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
+to use it only when you ask. In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
+blocked, so send `/sleep` instead.
+
+### AWS bill from Telegram
+
+`/bill` shows the whole AWS account's cost for the month to date (Cost Explorer, `UnblendedCost`, not
+filtered to this project): the total, the top 5 services and the end-of-month forecast. The Lambda answers it,
+so it works while the host is stopped. Cost Explorer data lags about a day, so today isn't included; on the
+1st it shows last month instead. AWS charges **$0.01 per Cost Explorer API call**, and `/bill` makes two
+(usage + forecast), so $0.02 each time. The forecast is skipped when Cost Explorer can't make one yet
+(e.g. early in the month or on a new account).
+
+It needs `ce:GetCostAndUsage` and `ce:GetCostForecast` on the bot's role, so roll it out with a Terraform
+apply from the laptop: `make apply ENV=deployer` first if Telegram deploys are on (the permissions boundary
+must allow the two actions), then `make deploy`. Run `make telegram-setup` again to add `/bill` to the menu.
+
 Where things live, so a new phone, number or laptop needs almost nothing:
 
 | What | Where | After changing... |
@@ -283,7 +306,7 @@ Keep a copy of `terraform.tfvars` somewhere safe (e.g. a password manager); it's
 1. In Telegram, message **@BotFather** → `/newbot` → pick a name and a username ending in `bot`.
    It replies with a token. Optionally `/setjoingroups` → Disable, so nobody can add it to groups.
 2. On your laptop: `make apply` (creates the Lambda), then `make telegram-setup` and paste the token
-   (hidden input). It stores the token in SSM, registers the webhook and the `/wake /status /sleep` menu.
+   (hidden input). It stores the token in SSM, registers the webhook and the command menu (`/wake /status /sleep /bill …`).
 3. Open the bot in Telegram and send `/status`. It answers **Not authorized. Your Telegram user ID is N**.
 4. Put that in `terraform.tfvars`: `telegram_user_ids = ["N"]`, then `make apply`.
 5. Send `/wake`. It replies *Starting…*, then *is up* with your `wake_open_url` link about a minute later.

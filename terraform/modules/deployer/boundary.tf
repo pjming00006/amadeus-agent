@@ -5,7 +5,7 @@
 #
 # It lists what the prod roles use today. If a new feature needs another
 # action, add it here and apply envs/deployer from the laptop first.
-# Size: ~5.2k of IAM's 6,144-character policy limit; keep additions small.
+# Size: ~5.3k of IAM's 6,144-character policy limit; keep additions small.
 
 data "aws_iam_policy_document" "boundary" {
   # The SSM agent on the host (AmazonSSMManagedInstanceCore) and parameter reads.
@@ -38,6 +38,7 @@ data "aws_iam_policy_document" "boundary" {
       "logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents",
       "logs:DescribeLogStreams", "logs:GetLogEvents", "logs:FilterLogEvents",
       "ec2:DescribeInstances",
+      "ce:GetCostAndUsage", "ce:GetCostForecast",
     ]
     resources = ["*"]
   }
