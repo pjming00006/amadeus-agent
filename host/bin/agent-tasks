@@ -6,10 +6,15 @@ chat bridge hands to the agent). It asks the wake-bot Lambda to do the work;
 new tasks are created disabled and only start after the user taps Confirm in
 Telegram.
 
+  agent-tasks create --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Remind the owner to ...'
   agent-tasks create --schedule 'cron(0 9 ? * MON-FRI *)' --summary 'Weekdays 09:00' \
                      --prompt 'Summarize new commits in ~/workspace/my-vault' [--until 2026-12-31] [--agent claude]
   agent-tasks list
   agent-tasks cancel t1a2b
+
+Times are the owner's local time (the time zone in the /<name>/chat config), never
+UTC. The create reply includes "next_run" in plain local time to check against.
+--agent defaults to "auto": the default agent at the time the task runs.
 
 Prints JSON. Chat and user come from RA_CHAT_ID / RA_USER_ID (set by the bridge),
 falling back to the first allowlisted Telegram user.
@@ -41,12 +46,15 @@ def main():
     p = argparse.ArgumentParser(prog="agent-tasks", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="action", required=True)
     c = sub.add_parser("create", help="schedule a task (the user confirms in Telegram)")
-    c.add_argument("--schedule", required=True,
-                   help="at(YYYY-MM-DDThh:mm:ss) | rate(N minutes|hours|days) | cron(min hour dom month dow year)")
+    when = c.add_mutually_exclusive_group(required=True)
+    when.add_argument("--at", help="one time, 'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
+    when.add_argument("--schedule",
+                      help="cron(min hour dom month dow year) | rate(N minutes|hours|days) | at(YYYY-MM-DDThh:mm:ss)")
     c.add_argument("--prompt", required=True, help="self-contained instructions for the run")
     c.add_argument("--summary", required=True, help="the schedule in plain words, e.g. 'Weekdays 09:00 until Dec 31'")
     c.add_argument("--until", help="last day it may run, YYYY-MM-DD (recurring tasks)")
-    c.add_argument("--agent", default=os.environ.get("RA_AGENT"), help="agent that runs it (default: this one)")
+    c.add_argument("--agent", default="auto",
+                   help="agent that runs it, only if the owner named one (default: auto = the default agent then)")
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
@@ -63,7 +71,7 @@ def main():
     if a.action == "create":
         if not chat_id:
             sys.exit("no Telegram chat to confirm in (telegram_user_ids is empty)")
-        req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, prompt=a.prompt,
+        req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent)
     elif a.action == "cancel":
         req["id"] = a.id

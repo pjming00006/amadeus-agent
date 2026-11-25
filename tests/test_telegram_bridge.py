@@ -4,6 +4,7 @@ Run: make test   (or: python -m unittest discover -s tests)
 """
 
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -95,6 +96,7 @@ class BridgeTest(unittest.TestCase):
         for k, v in self.patches.items():
             setattr(tb, k, v)
         self.agent_log = []   # prompts in the order the agent ran them
+        self.aborted = []     # prompts whose turn /new stopped
         self.agent_delay = 1.0
         self.sqs = FakeSQS()
         self.tg = FakeTelegram()
@@ -106,9 +108,16 @@ class BridgeTest(unittest.TestCase):
             setattr(tb, k, v)
         self.tmp.cleanup()
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None):
+        """Sleeps agent_delay like a slow turn; stops early when /new aborts the turn (as
+        killing provider_chat's process group would)."""
         self.agent_log.append(text)
-        time.sleep(self.agent_delay)
+        end = time.monotonic() + self.agent_delay
+        while time.monotonic() < end and not (turn and turn.aborted):
+            time.sleep(0.01)
+        if turn and turn.aborted:
+            self.aborted.append(text)
+            return None, "", None
         return "sess", f"reply to {text}", None
 
     def pump(self, until, timeout=10):
@@ -193,11 +202,177 @@ class BridgeTest(unittest.TestCase):
         self.pump(lambda: any(t.startswith("HOST REPORT") for t in self.tg.texts()))
         self.assertNotIn("reply to first", self.tg.texts())
 
-    def test_jobs_commands_use_fast_path(self):
-        for cmd in ("/host", "/jobs", "/job abc123", "/stopjob abc123", "/host@my_bot"):
-            self.assertTrue(tb.FAST_COMMAND.match(cmd), cmd)
-        for cmd in ("/hostname", "/new", "/agent", "hello /host"):
-            self.assertFalse(tb.FAST_COMMAND.match(cmd), cmd)
+    def test_command_names(self):
+        for cmd, name in (("/host", "host"), ("/job abc123", "job"), ("/Host@my_bot x", "host"),
+                          ("/usage", "usage"), ("/new codex hi", "new")):
+            self.assertEqual(tb.command_name(cmd), name)
+            self.assertIn(name, tb.COMMANDS)
+        self.assertNotIn("hostname", tb.COMMANDS)
+
+    # --- /new and the fast path ---
+
+    def chat_state(self):
+        with self.bridge.lock:
+            return dict(self.bridge.state.get("1") or {})
+
+    def test_new_stops_the_running_turn_and_drops_waiting_messages(self):
+        self.agent_delay = 5.0
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])  # the slow turn is running
+        self.sqs.send("second")  # waits behind it
+        self.sqs.send("third", chat_id=2)  # another chat: not affected
+        self.sqs.send("do the task", task={"id": "t1", "summary": "Daily"})  # not conversation
+        self.pump(lambda: len(self.bridge.pending) == 3)
+        start = time.monotonic()
+        self.sqs.send("/new")
+        self.pump(lambda: any(t.startswith("New conversation") for t in self.tg.texts()))
+        self.assertLess(time.monotonic() - start, 1.0, "/new waited for the running turn")
+        self.assertEqual(self.tg.texts()[0],
+                         "New conversation with fake. Stopped the unfinished reply. Dropped 1 waiting message.")
+        self.pump(lambda: self.aborted == ["first"])
+        self.agent_delay = 0.05
+        self.pump(lambda: len(self.tg.texts()) == 3)
+        time.sleep(0.2)
+        self.assertNotIn("second", self.agent_log)
+        self.assertNotIn("reply to first", self.tg.texts(), "a killed turn sends nothing")
+        self.assertIn("⏰ t1 · Daily\n\nreply to do the task", self.tg.texts())
+        self.assertIn("reply to third", self.tg.texts())
+        self.assertEqual(self.chat_state(), {"agent": "fake", "session": None}, "nothing saved from the killed turn")
+        self.pump(lambda: not self.sqs.messages)
+
+    def test_new_does_not_stop_a_scheduled_task(self):
+        self.sqs.send("do the task", task={"id": "t1", "summary": "Daily"})
+        self.pump(lambda: self.agent_log == ["do the task"])
+        self.sqs.send("/new")
+        self.pump(lambda: "New conversation with fake." in self.tg.texts())
+        self.pump(lambda: len(self.tg.texts()) == 2)
+        self.assertEqual(self.aborted, [])
+        self.assertEqual(self.tg.texts()[1], "⏰ t1 · Daily\n\nreply to do the task")
+
+    def test_new_with_message_runs_it_as_the_next_turn(self):
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])
+        self.sqs.send("/new fake what now")
+        self.pump(lambda: "reply to what now" in self.tg.texts())
+        self.assertEqual(self.agent_log, ["first", "what now"])
+        self.assertEqual(self.tg.texts(), ["New conversation with fake. Stopped the unfinished reply.",
+                                           "reply to what now"])
+        self.assertEqual(self.chat_state()["session"], "sess")
+        self.pump(lambda: not self.sqs.messages)
+        time.sleep(0.4)  # re-delivery after the visibility timeout must not run it twice
+        self.bridge.poll(wait=0.05)
+        self.assertEqual(self.agent_log, ["first", "what now"])
+
+    def test_agent_answers_immediately_and_sees_new(self):
+        tb.chat_agents = lambda: ["fake", "other"]
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])
+        self.sqs.send("/agent")
+        self.pump(lambda: any(t.startswith("Agent: fake") for t in self.tg.texts()))
+        self.sqs.send("/new other")
+        self.sqs.send("/agent")
+        self.pump(lambda: any(t.startswith("Agent: other") for t in self.tg.texts()))
+        self.assertNotIn("reply to first", self.tg.texts())
+        self.assertIn("New conversation with other. Stopped the unfinished reply.", self.tg.texts())
+
+    def test_unknown_command_is_answered_immediately(self):
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])
+        self.sqs.send("/frobnicate now")
+        self.pump(lambda: tb.UNKNOWN in self.tg.texts())
+        self.assertNotIn("reply to first", self.tg.texts())
+        self.assertEqual(self.agent_log, ["first"])
+
+    def test_new_from_unknown_user_is_ignored(self):
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])
+        self.sqs.send("/new", user_id="999")
+        self.pump(lambda: "reply to first" in self.tg.texts())
+        self.assertEqual(self.aborted, [])
+
+
+FAKE_PROVIDER = r"""
+provider_chat() {
+  cat >"$OUT/stdin"
+  if [ -n "${SLOW:-}" ]; then
+    sleep 60 &
+    echo $! >"$OUT/child"
+    wait
+  fi
+  printf '{"session_id":"s1","text":"[Now: Monday 2026-01-01 00:00 UTC]\\nhello","error":null}\n'
+}
+"""
+
+
+class RunAgentTest(unittest.TestCase):
+    """run_agent against a fake provider.sh (real bash, real process group)."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp)
+        (self.tmp / "lib").mkdir()
+        (self.tmp / "lib/common.sh").write_text("")
+        (self.tmp / "providers/fake").mkdir(parents=True)
+        (self.tmp / "providers/fake/provider.sh").write_text(FAKE_PROVIDER)
+        for k, v in {"RA_ROOT": self.tmp, "TIMEZONE": "America/Los_Angeles"}.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        os.environ["OUT"] = str(self.tmp)
+        self.addCleanup(os.environ.pop, "OUT", None)
+        self.addCleanup(os.environ.pop, "SLOW", None)
+
+    def test_message_starts_with_fresh_now_line_and_reply_has_none(self):
+        session, reply, limit = tb.run_agent("fake", None, "remind me at 8:30pm")
+        self.assertEqual((session, reply, limit), ("s1", "hello", None))
+        first, rest = (self.tmp / "stdin").read_text().split("\n", 1)
+        self.assertRegex(first, r"^\[Now: \w+day \d{4}-\d{2}-\d{2} \d{2}:\d{2} America/Los_Angeles\]$")
+        self.assertEqual(rest, "remind me at 8:30pm")
+
+    def test_now_line_stays_out_of_history_and_replies(self):
+        for k, v in {"chat_agents": lambda: ["fake"], "default_agent": lambda: "fake"}.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        tg, state = FakeTelegram(), {}
+        for text in ("one", "two"):
+            tb.handle(tg, {USER}, state, {"chat_id": 1, "user_id": USER, "text": text})
+        self.assertEqual(tg.texts(), ["hello", "hello"])
+        self.assertEqual([h["text"] for h in state["1"]["history"]], ["one", "hello", "two", "hello"])
+        handoff = tb.handoff_prompt("fake", state["1"]["history"], "three")
+        self.assertNotIn("[Now:", handoff)
+        tb.run_agent("fake", None, handoff)
+        self.assertEqual((self.tmp / "stdin").read_text().count("[Now:"), 1)
+
+    def test_abort_kills_the_whole_process_group(self):
+        os.environ["SLOW"] = "1"
+        turn = tb.Turn("1")
+        result = {}
+        t = threading.Thread(target=lambda: result.update(r=tb.run_agent("fake", None, "hi", turn=turn)))
+        start = time.monotonic()
+        t.start()
+        child = self.tmp / "child"
+        while not child.exists() or not child.read_text().strip():
+            self.assertLess(time.monotonic() - start, 10)
+            time.sleep(0.02)
+        turn.abort()
+        t.join(10)
+        self.assertFalse(t.is_alive())
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertEqual(result["r"], (None, "", None))
+        pid = int(child.read_text())
+        end = time.monotonic() + 3
+        while pathlib.Path(f"/proc/{pid}").exists() and time.monotonic() < end:  # reaped by init
+            time.sleep(0.05)
+        alive = pathlib.Path(f"/proc/{pid}/stat").exists() and \
+            pathlib.Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] != "Z"
+        self.assertFalse(alive, "the provider's child process survived the abort")
+
+    def test_abort_before_start_kills_at_once(self):
+        os.environ["SLOW"] = "1"
+        turn = tb.Turn("1")
+        turn.abort()
+        start = time.monotonic()
+        self.assertEqual(tb.run_agent("fake", None, "hi", turn=turn), (None, "", None))
+        self.assertLess(time.monotonic() - start, 10)
 
 
 @unittest.skipUnless(pathlib.Path("/proc/meminfo").exists(), "needs Linux /proc (the host is Linux)")

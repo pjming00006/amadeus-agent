@@ -2,13 +2,11 @@
 
 Two entry points on one Lambda Function URL:
   POST /telegram   Telegram webhook. Checked with the webhook secret header and an
-                   allowlist of Telegram user IDs. /wake /status /sleep are handled
-                   here; every other message is queued in SQS for the chat bridge
-                   on the host (host/lib/telegram_bridge.py), waking the host if
-                   it's stopped. /host (resource usage) and /usage (agents' usage
-                   limits) are queued only while the host runs; otherwise they're
-                   answered here and wake nothing.
-                   /deploy and its 🚀 buttons are handled in deploy.py.
+                   allowlist of Telegram user IDs. Every slash command is in the
+                   COMMANDS table (answered here, or queued for the chat bridge on
+                   the host, host/lib/telegram_bridge.py); unknown ones are answered
+                   here. Plain text is queued for the bridge, waking the host if
+                   it's stopped. /deploy and its 🚀 buttons are handled in deploy.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
@@ -117,7 +115,7 @@ HELP = (
     "Just type to chat with the agent (it wakes the host if needed). "
     "To schedule something, just ask, e.g. \"every weekday at 9 summarize new commits\"; "
     "you'll get a Confirm button.\n\n"
-    "/new [agent] [message]  start a fresh conversation\n"
+    "/new [agent] [message]  start a fresh conversation (drops an unfinished reply)\n"
     "/agent  current agent and conversation\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/tasks  scheduled tasks\n"
@@ -132,7 +130,7 @@ HELP = (
     "/deploy  show main and ship it with one tap (if enabled)"
 )
 
-HOST_COMMANDS = {"wake", "up", "on", "status", "state", "sleep", "stop", "off", "start", "help", "deploy"}
+UNKNOWN = "Unknown command, send /help."
 
 
 def telegram_api(method, **params):
@@ -181,28 +179,63 @@ def handle_telegram(event, headers):
         print(f"rejected telegram user {user_id}")
         return telegram_reply(chat_id, f"Not authorized. Your Telegram user ID is {user_id}.")
 
-    cmd = text.split()[0].split("@")[0].lstrip("/").lower() if text.startswith("/") else ""
-    import tasks
-    if cmd in tasks.TASK_COMMANDS:
-        return telegram_reply(chat_id, tasks.handle_command(cmd, text, chat_id, user_id))
-    if cmd in ("host", "usage"):
-        return host_report(chat_id, user_id, msg, text)
-    if cmd not in HOST_COMMANDS:
+    if not text.startswith("/"):
+        return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
+    where, run = COMMANDS.get(command_name(text), (None, None))
+    if where == LAMBDA:
+        return run(text, chat_id, user_id)
+    if where == BRIDGE:
         return forward_to_chat(chat_id, user_id, msg, text)
-    if cmd in ("wake", "up", "on"):
-        reply, started = do_wake()
-        if started:
-            invoke_self({"follow_up_chat_id": chat_id})
-    elif cmd in ("status", "state"):
-        reply = do_status()
-    elif cmd in ("sleep", "stop", "off"):
-        reply = do_sleep()
-    elif cmd == "deploy":
-        import deploy
-        return deploy.do_deploy(text, chat_id)
-    else:
-        reply = HELP
+    if where == BRIDGE_IF_UP:
+        return host_report(chat_id, user_id, msg, text)
+    return telegram_reply(chat_id, UNKNOWN)
+
+
+def command_name(text):
+    """'/Usage@my_bot now' -> 'usage'."""
+    return text.split()[0].split("@")[0].lstrip("/").lower()
+
+
+def cmd_wake(text, chat_id, user_id):
+    reply, started = do_wake()
+    if started:
+        invoke_self({"follow_up_chat_id": chat_id})
     return telegram_reply(chat_id, reply)
+
+
+def cmd_task(text, chat_id, user_id):
+    import tasks
+    return telegram_reply(chat_id, tasks.handle_command(command_name(text), text, chat_id, user_id))
+
+
+def cmd_deploy(text, chat_id, user_id):
+    import deploy
+    return deploy.do_deploy(text, chat_id)
+
+
+def cmd_reply(fn):
+    return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
+
+
+# Every slash command, in one place, and where it runs:
+#   LAMBDA        answered here (EC2, Scheduler, /deploy): works while the host is down or broken
+#   BRIDGE        queued for the host's chat bridge, which answers it as soon as it arrives, even
+#                 while an agent turn runs; wakes a stopped host
+#   BRIDGE_IF_UP  same, but only while the host runs; otherwise answered here: nothing queued, no wake
+# Anything else starting with "/" gets UNKNOWN right here. Plain text is chat: queued for the
+# bridge, which runs it in order (one agent turn at a time). The bridge's own table is COMMANDS
+# in host/lib/telegram_bridge.py; tests/test_commands.py checks the two agree with HELP.
+LAMBDA, BRIDGE, BRIDGE_IF_UP = "lambda", "bridge", "bridge-if-up"
+COMMANDS = {
+    **dict.fromkeys(("wake", "up", "on"), (LAMBDA, cmd_wake)),
+    **dict.fromkeys(("status", "state"), (LAMBDA, cmd_reply(lambda: do_status()))),
+    **dict.fromkeys(("sleep", "stop", "off"), (LAMBDA, cmd_reply(lambda: do_sleep()))),
+    **dict.fromkeys(("help", "start"), (LAMBDA, cmd_reply(lambda: HELP))),
+    "deploy": (LAMBDA, cmd_deploy),
+    **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
+    **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
+}
 
 
 def forward_to_chat(chat_id, user_id, msg, text):

@@ -5,6 +5,14 @@ target input carries the task: {"scheduled_task": {id, chat_id, user_id, agent,
 prompt, summary}}. When it fires, handler.handle_scheduled() queues the prompt
 for the host and wakes the host if needed.
 
+agent is "auto" unless the owner named one: the host's bridge picks the default
+agent when the task fires (and falls back if that agent hit its usage limit).
+Tasks created before "auto" existed keep the agent they were created with.
+
+Times are always local (TZ_NAME, the schedule's ScheduleExpressionTimezone). An
+at() or --at value with a trailing Z or a UTC offset is rejected rather than
+guessed at: that's how a reminder once ended up 8 hours late.
+
 Ways to create a task:
   - Telegram /at and /every (strict syntax, parsed here): created ENABLED, since
     the allowlisted user typed it.
@@ -26,7 +34,7 @@ import handler as h
 GROUP = os.environ.get("TASK_GROUP", "")
 SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
 TZ_NAME = os.environ.get("TIMEZONE", "UTC")
-DEFAULT_AGENT = os.environ.get("DEFAULT_AGENT", "claude")
+AUTO_AGENT = "auto"  # the bridge picks the default agent when the task fires
 MAX_TASKS = int(os.environ.get("MAX_TASKS", "20") or 20)
 MIN_INTERVAL_MINUTES = 15
 MAX_PROMPT = 4000  # schedule target input is capped at 8 KB
@@ -50,8 +58,31 @@ def now_local():
 
 # --- Validation --------------------------------------------------------------
 
+def not_utc_error():
+    return ValueError(f"Times are local {TZ_NAME}, not UTC: give the owner's local time "
+                      "without a trailing 'Z' or a UTC offset (no time-zone conversion needed).")
+
+
+OFFSET = r"\s*(?:Z|UTC|[+-]\d{2}(?::?\d{2})?)"
+LOCAL_DT = r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+
+
+def at_expression(value):
+    """'YYYY-MM-DD HH:MM' (owner's local time) -> at(YYYY-MM-DDThh:mm:00)."""
+    v = (value or "").strip()
+    if re.fullmatch(LOCAL_DT + OFFSET, v, re.I):
+        raise not_utc_error()
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})(?::00)?", v)
+    if not m:
+        raise ValueError(f"--at must be 'YYYY-MM-DD HH:MM' in {TZ_NAME}, e.g. '2026-12-01 20:30'.")
+    when = datetime.strptime(f"{m[1]} {int(m[2]):02d}:{m[3]}", "%Y-%m-%d %H:%M")
+    return f"at({when:%Y-%m-%dT%H:%M:00})"
+
+
 def validate_expression(expr):
     """Raise ValueError unless expr is a Scheduler expression we allow."""
+    if re.fullmatch(r"at\(" + LOCAL_DT + OFFSET + r"\)", expr, re.I):
+        raise not_utc_error()
     if re.fullmatch(r"at\(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\)", expr):
         when = datetime.strptime(expr[3:-1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=tz())
         if when <= now_local():
@@ -84,6 +115,101 @@ def end_of_day_utc(day):
     if d <= now_local():
         raise ValueError(f"'until {day}' is already past.")
     return d.astimezone(timezone.utc)
+
+
+# --- Next run (shown in plain local time, so the owner can check it) ----------
+
+MONTHS = {m: i + 1 for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
+CRON_DAYS = {d: i + 1 for i, d in enumerate("SUN MON TUE WED THU FRI SAT".split())}  # AWS: 1 = Sunday
+
+
+def _cron_field(spec, lo, hi, names=None):
+    """One AWS cron field -> set of ints, or None for "any". ValueError on L, W, # etc."""
+    if spec in ("*", "?"):
+        return None
+    out = set()
+    for part in spec.split(","):
+        rng, _, step = part.partition("/")
+        val = lambda x: (names or {}).get(x.upper()) or int(x)  # noqa: E731
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            a, b = (val(x) for x in rng.split("-", 1))
+        else:
+            a = val(rng)
+            b = hi if step else a
+        out.update(range(a, b + 1, int(step or 1)))
+    return out
+
+
+def next_cron(fields, now):
+    mins, hours = _cron_field(fields[0], 0, 59), _cron_field(fields[1], 0, 23)
+    dom, months = _cron_field(fields[2], 1, 31), _cron_field(fields[3], 1, 12, MONTHS)
+    dow, years = _cron_field(fields[4], 1, 7, CRON_DAYS), _cron_field(fields[5], 1970, 2199)
+    for i in range(400):
+        day = now.date() + timedelta(days=i)
+        if ((dom and day.day not in dom) or (months and day.month not in months)
+                or (dow and (day.weekday() + 1) % 7 + 1 not in dow) or (years and day.year not in years)):
+            continue
+        for hh in sorted(hours if hours is not None else range(24)):
+            for mm in sorted(mins if mins is not None else range(60)):
+                when = datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz())
+                if when > now:
+                    return when
+    return None
+
+
+def next_run(expr, now=None):
+    """Next time a schedule fires (local datetime), or None when it can't be worked out
+    here (rate(): counted from when it's switched on; unusual cron syntax)."""
+    now = now or now_local()
+    try:
+        if expr.startswith("at("):
+            return datetime.strptime(expr[3:-1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=tz())
+        m = re.fullmatch(r"cron\((.+)\)", expr)
+        if m and len(m[1].split()) == 6:
+            return next_cron(m[1].split(), now)
+    except ValueError:
+        pass
+    return None
+
+
+def relative(when, now):
+    mins = int((when - now).total_seconds() // 60)
+    if mins < 1:
+        return "in under a minute" if mins >= 0 else "in the past"
+    d, rest = divmod(mins, 1440)
+    hh, mm = divmod(rest, 60)
+    parts = [f"{d}d"] * bool(d) + [f"{hh}h"] * bool(hh) + [f"{mm}m"] * bool(mm and not d)
+    return "in " + " ".join(parts)
+
+
+def next_run_text(expr, now=None):
+    """'Tue Nov 24 20:30 PST (in 1h 2m)', or a plain explanation for rate()."""
+    now = now or now_local()
+    when = next_run(expr, now)
+    if when is None:
+        if expr.startswith("rate("):
+            return f"{expr[5:-1]} after it's switched on, then every {expr[5:-1]}"
+        return None
+    return f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
+
+
+def mismatch_warning(summary, expr, now=None):
+    """One-time task whose summary says today/tonight/tomorrow but runs on another day."""
+    m = re.search(r"\b(today|tonight|tomorrow)\b", summary or "", re.I)
+    if not m or not expr.startswith("at("):
+        return None
+    now = now or now_local()
+    when = next_run(expr, now)
+    if when is None:
+        return None
+    word = m[1].lower()
+    want = now.date() + timedelta(days=1 if word == "tomorrow" else 0)
+    if when.date() == want:
+        return None
+    return (f"⚠️ The summary says \"{word}\" but it runs {when:%a %b} {when.day} {when:%H:%M} "
+            f"{when.tzname()}. The summary and the time don't match: check before you confirm.")
 
 
 # --- Schedules ---------------------------------------------------------------
@@ -164,14 +290,20 @@ def as_dict(s, t):
         "id": t["id"], "state": "active" if s["State"] == "ENABLED" else "pending",
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
-        "summary": t.get("summary"), "agent": t.get("agent"), "prompt": t.get("prompt"),
+        "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT, "prompt": t.get("prompt"),
+        "next_run": next_run_text(s["ScheduleExpression"]),
     }
 
 
-def describe(d):
+def agent_label(agent):
+    return "default agent when it runs" if agent == AUTO_AGENT else agent
+
+
+def describe(d, next_line=True):
     until = f" until {d['until']}" if d["until"] else ""
-    return (f"{d['id']} · {d['state']} · {d['summary']}\n"
-            f"   {d['schedule']} {d['timezone']}{until} · {d['agent']}\n"
+    nxt = f"\n   Next run: {d['next_run']}" if next_line and d.get("next_run") else ""
+    return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
+            f"   {d['schedule']} {d['timezone']}{until} · {agent_label(d['agent'])}\n"
             f"   {d['prompt'][:100]}")
 
 
@@ -183,16 +315,24 @@ def handle_request(req):
         action = req.get("action")
         if action == "create":
             chat_id = int(req["chat_id"])
-            task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or DEFAULT_AGENT, req.get("prompt"),
-                             req.get("summary"), (req.get("schedule") or "").strip(), req.get("until"),
-                             enabled=False)
+            expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
+            task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
+                             req.get("summary"), expr, req.get("until"), enabled=False)
             d = as_dict(*get(task_id))
+            warning = mismatch_warning(d["summary"], d["schedule"])
+            head = "\n".join(x for x in (d["next_run"] and f"Next run: {d['next_run']}", warning) if x)
+            parts = ["⏰ New task (needs your OK)", head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
             h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True,
-                           text=f"⏰ New task (needs your OK)\n\n{describe(d)}\n\nFull prompt:\n{d['prompt']}",
+                           text="\n\n".join(x for x in parts if x),
                            reply_markup={"inline_keyboard": [[
                                {"text": "✅ Confirm", "callback_data": f"task:on:{task_id}"},
                                {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
-            return {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram"}
+            out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
+                   "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
+                   "agent": d["agent"]}
+            if warning:
+                out["warning"] = warning
+            return out
         if action == "list":
             return {"ok": True, "timezone": TZ_NAME, "tasks": [as_dict(s, t) for s, t in list_all()]}
         if action == "cancel":
@@ -293,9 +433,6 @@ def parse_every(spec):
     return expr, summary, until
 
 
-TASK_COMMANDS = {"tasks", "cancel", "at", "every"}
-
-
 def handle_command(cmd, text, chat_id, user_id):
     """Returns the reply text for /tasks, /cancel, /at, /every."""
     try:
@@ -319,8 +456,10 @@ def handle_command(cmd, text, chat_id, user_id):
             until = None
         else:
             expr, summary, until = parse_every(spec)
-        task_id = create(chat_id, user_id, DEFAULT_AGENT, prompt, summary, expr, until, enabled=True)
-        return f"⏰ Scheduled {task_id}: {summary} ({TZ_NAME}), runs with {DEFAULT_AGENT}.\n/cancel {task_id} to stop it."
+        task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True)
+        nxt = next_run_text(expr)
+        return (f"⏰ Scheduled {task_id}: {summary} ({TZ_NAME}).\n"
+                + (f"Next run: {nxt}\n" if nxt else "") + f"/cancel {task_id} to stop it.")
     except ValueError as e:
         return str(e)
     except sched.exceptions.ValidationException as e:

@@ -199,7 +199,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.tg = FakeTelegram()
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None):
         self.calls.append((agent, session, text))
         if agent in self.limited:
             return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \
@@ -207,6 +207,9 @@ class BridgeFallbackTest(unittest.TestCase):
         return session or f"{agent}-s", f"{agent} says: {text[-20:]}", None
 
     def say(self, text, **extra):
+        if text.startswith("/new"):  # the bridge's main loop handles /new (Bridge.cmd_new)
+            tb.new_conversation(self.state, "1", text, tb.chat_agents())
+            return
         tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, **extra})
 
     def test_history_is_rolling_and_truncated(self):
@@ -311,6 +314,54 @@ class BridgeFallbackTest(unittest.TestCase):
         tb.handle(self.tg, {USER}, self.state,
                   {"chat_id": 1, "user_id": "999", "text": "", "command": "fallback", "agent": "codex"})
         self.assertEqual((self.tg.sent, self.calls), ([], []))
+
+    # --- Scheduled tasks: agent picked at fire time, automatic fallback ---
+
+    def fire(self, agent):
+        task = {"id": "t1", "summary": "Daily"}
+        if agent is not None:
+            task["agent"] = agent
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": task})
+        return self.tg.sent[-1]
+
+    def test_auto_task_uses_the_default_agent_at_fire_time(self):
+        for agent in ("auto", None):
+            _, text, buttons = self.fire(agent)
+            self.assertEqual(text, "⏰ t1 · Daily\n\nclaude says: run it")
+            self.assertIsNone(buttons)
+        tb.default_agent = lambda: "codex"  # owner switched agent_provider since the task was made
+        self.assertEqual(self.fire("auto")[1], "⏰ t1 · Daily\n\ncodex says: run it")
+        self.assertEqual([c[0] for c in self.calls], ["claude", "claude", "codex"])
+        self.assertEqual(self.state, {}, "tasks don't touch the chat's conversation")
+
+    def test_task_falls_back_automatically_on_a_usage_limit(self):
+        self.limited.add("claude")
+        _, text, buttons = self.fire("auto")
+        self.assertIsNone(buttons, "nobody is there to tap a button")
+        self.assertEqual(text, "⏰ t1 · Daily (claude hit its limit, ran on codex)\n\n[codex] codex says: run it")
+        self.assertEqual([(c[0], c[1]) for c in self.calls], [("claude", None), ("codex", None)])
+
+    def test_pinned_task_falls_back_too(self):
+        tb.fallback_agents = lambda: ["claude"]
+        self.limited.add("codex")
+        text = self.fire("codex")[1]
+        self.assertEqual(text, "⏰ t1 · Daily (codex hit its limit, ran on claude)\n\nclaude says: run it")
+
+    def test_task_without_fallback_says_why_it_did_not_run(self):
+        tb.logged_in = lambda agent: False
+        self.limited.add("claude")
+        text = self.fire("auto")[1]
+        self.assertTrue(text.startswith("⏰ t1 · Daily\n\nDidn't run: claude hit its usage limit (resets 9pm (UTC))."),
+                        text)
+        self.assertIn("isn't available", text)
+        tb.fallback_agents = lambda: []
+        self.assertIn("No fallback agent is set up", self.fire("auto")[1])
+
+    def test_task_when_fallback_is_limited_too(self):
+        self.limited.update({"claude", "codex"})
+        text = self.fire("auto")[1]
+        self.assertIn("Didn't run: claude hit its usage limit", text)
+        self.assertIn("codex hit its usage limit (resets 9pm (UTC)) too", text)
 
     def test_parse_reply_limit_fields(self):
         out = json.dumps({"session_id": "s", "text": "", "error": "limit!", "limited": True, "resets": "Mon"})

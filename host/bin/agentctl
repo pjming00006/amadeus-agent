@@ -16,7 +16,8 @@
 #   provider_check          extra health lines for `agentctl status` (e.g. a sandbox self-test);
 #                           must work without root
 #   provider_chat           one headless chat turn for the Telegram bridge and dev jobs:
-#                           message on stdin, optional conversation ID as $1; prints ONE JSON line
+#                           message on stdin (the bridge starts it with a "[Now: <local time>]"
+#                           line), optional conversation ID as $1; prints ONE JSON line
 #                           {"session_id": "...", "text": "...", "error": null|"..."} and, when the
 #                           provider's usage limit is hit, also "limited": true, "resets": "<text>"
 #                           (the bridge then offers to continue with a chat_fallback provider)

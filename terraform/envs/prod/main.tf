@@ -31,7 +31,6 @@ module "wake_bot" {
   open_url          = var.wake_open_url
 
   timezone              = var.timezone
-  default_agent         = var.agent_provider
   host_role_name        = module.agent_host.role_name
   host_parameter_prefix = "/${var.name}"
   idle_stop_minutes     = var.idle_stop_minutes
