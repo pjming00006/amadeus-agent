@@ -16,3 +16,9 @@ workdir() {
   mkdir -p "$d"
   printf '%s' "$d"
 }
+
+# Shared memory folder for every agent (lib/shared-memory.sh sets it up; lib/agent_memory.py
+# describes it to providers without native memory). Same default in both.
+memory_dir() {
+  printf '%s' "${RA_MEMORY_DIR:-$HOME/agent-memory}"
+}

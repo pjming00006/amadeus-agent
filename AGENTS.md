@@ -24,6 +24,8 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             provider_chat prints {"session_id","text","error"} and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
+host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
+host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)

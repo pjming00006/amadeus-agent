@@ -30,7 +30,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                                     plus "limited": true, "resets": "<text>" when the
                                     provider's usage limit is hit
   Environment it gets:
-    RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in);
+    RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in, plus
+                      lib/agent-memory.md unless provider.sh defines provider_native_memory);
                       pass them however the CLI supports (system prompt, instructions file)
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks tool
 """
@@ -48,6 +49,8 @@ import urllib.request
 from datetime import datetime
 
 import boto3
+
+import agent_memory  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RA_NAME = os.environ.get("RA_NAME", "remote-agent")
@@ -173,14 +176,17 @@ class Telegram:
 
 # --- Agent -------------------------------------------------------------------
 
-def instructions():
+def instructions(agent=None):
+    """lib/agent-tasks.md filled in, plus the shared-memory section (lib/agent-memory.md,
+    with the current ~/agent-memory/MEMORY.md) for agents without native memory."""
     try:
         from zoneinfo import ZoneInfo
         now = datetime.now(ZoneInfo(TIMEZONE))
     except Exception:  # noqa: BLE001
         now = datetime.now()
-    return (INSTRUCTIONS.read_text().replace("{TIMEZONE}", TIMEZONE)
+    text = (INSTRUCTIONS.read_text().replace("{TIMEZONE}", TIMEZONE)
             .replace("{NOW}", now.strftime("%A %Y-%m-%d %H:%M")))
+    return agent_memory.with_memory(agent, text) if agent else text
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None):
@@ -192,7 +198,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None):
         'cd ~; provider_chat "$1"'
     )
     try:
-        env = dict(os.environ, RA_INSTRUCTIONS=instructions(), RA_AGENT=agent,
+        env = dict(os.environ, RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
                    RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""))
         p = subprocess.run(["bash", "-c", script, "_", session or ""], input=text, capture_output=True,
                            text=True, timeout=RUN_TIMEOUT, env=env)

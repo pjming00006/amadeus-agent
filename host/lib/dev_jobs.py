@@ -483,6 +483,11 @@ class Runner:
         self.tell(f"started on {job['repo']} ({branch})")
 
         dev_rules = DEV_RULES.format(branch=branch, repo=gh_repo)
+        try:
+            import agent_memory  # same directory; lazy, a memory bug mustn't stop the job
+            dev_rules = agent_memory.with_memory(job["agent"], dev_rules)
+        except Exception as e:  # noqa: BLE001
+            self.note(f"shared memory section skipped: {e}")
         dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, dev_rules)
         self.update(dev_session=dev_session)
         self.note(f"dev:\n{summary}")

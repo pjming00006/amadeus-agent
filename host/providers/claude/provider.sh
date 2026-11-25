@@ -56,6 +56,10 @@ provider_serve() {
   claude "${args[@]}"
 }
 
+# Claude Code has its own auto-memory; agentctl install points its autoMemoryDirectory
+# at the shared ~/agent-memory, so the bridge doesn't add lib/agent-memory.md for it.
+provider_native_memory() { :; }
+
 # Newest write to any session transcript, i.e. the last time a session did anything.
 provider_last_activity() {
   find "$HOME/.claude/projects" -name '*.jsonl' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1

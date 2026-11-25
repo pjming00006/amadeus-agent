@@ -9,7 +9,8 @@
 #   codex_chat_sandbox  sandbox for Telegram chats: read-only | workspace-write | danger-full-access
 #                       (default workspace-write, with network access turned on so the agent can
 #                       git fetch/push with the repos' deploy keys and install packages; it still
-#                       can't write outside the working directory and /tmp)
+#                       can't write outside the working directory, /tmp and the shared
+#                       memory folder ~/agent-memory)
 #   codex_model         optional model for chats (codex -m)
 
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
@@ -81,7 +82,12 @@ provider_chat() {
   else
     local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
     args+=(--sandbox "$sandbox")
-    [ "$sandbox" = workspace-write ] && args+=(-c sandbox_workspace_write.network_access=true)
+    if [ "$sandbox" = workspace-write ]; then
+      args+=(-c sandbox_workspace_write.network_access=true)
+      # The shared memory folder (lib/agent-memory.md) must be writable too.
+      local mem; mem=$(memory_dir)
+      [ -d "$mem" ] && args+=(--add-dir "$mem")
+    fi
   fi
   local model; model=$(setting codex_model "")
   [ -n "$model" ] && args+=(-m "$model")
