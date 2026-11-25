@@ -9,7 +9,7 @@ Each Telegram chat has a current agent (any provider whose provider.sh defines
 provider_chat) and a conversation ID, so follow-up messages continue the same
 conversation until /new.
 
-Commands the bridge owns (/host, /jobs, /job, /stopjob) are answered straight
+Commands the bridge owns (/host, /usage, /jobs, /job, /stopjob) are answered straight
 away, even while an agent turn runs; agent work runs in one worker thread in
 message order (see "Main loop" below).
 
@@ -287,7 +287,7 @@ def handle(tg, allowed, state, msg):
             return
         text, command = rest, False
     if command and FAST_COMMAND.match(text):  # normally answered by the main loop already
-        tg.send(chat_id, fast_reply(text))
+        tg.send(chat_id, fast_reply(text, chat_agent=chat["agent"]))
         return
     if command and text.startswith("/agent"):
         tg.send(chat_id, f"Agent: {chat['agent']}\nConversation: {chat['session'] or '(new)'}\n"
@@ -385,15 +385,21 @@ def switch_agent(tg, state, key, msg, agents):
 
 # Commands the bridge answers itself, straight from the main loop (Bridge.dispatch),
 # even while an agent turn is running: they only read local state and finish in
-# well under a second. /new and /agent stay in the ordered worker queue because
+# well under a second. /usage asks the providers' usage APIs (up to ~10 s), so it's
+# answered on a short-lived thread of its own to keep the main loop polling. /new and /agent stay in the ordered worker queue because
 # they belong to the conversation (/agent after /new must show the new agent).
-FAST_COMMAND = re.compile(r"^/(host|jobs|job|stopjob)(@\w+)?(\s|$)")
+FAST_COMMAND = re.compile(r"^/(host|usage|jobs|job|stopjob)(@\w+)?(\s|$)")
 
 
-def fast_reply(text, bridge_note=None):
-    if text.split()[0].split("@")[0] == "/host":
+def fast_reply(text, bridge_note=None, chat_agent=None):
+    cmd = text.split()[0].split("@")[0]
+    if cmd == "/host":
         import host_status  # same directory; lazy, like dev_jobs below
         return host_status.report(bridge_note)
+    if cmd == "/usage":
+        import usage_limits  # same directory; lazy, so a bug there can't break chat
+        return usage_limits.report(chat_agents(), current=chat_agent or default_agent(),
+                                   fallbacks=fallback_agents(), tz_name=TIMEZONE)
     return job_command(text)
 
 
@@ -506,15 +512,23 @@ class Bridge:
             if str(body.get("user_id")) not in self.allowed:
                 log(f"ignored command from user {body.get('user_id')}")
                 return
-            try:
-                self.tg.send(body["chat_id"], fast_reply(text, self.bridge_note()))
-            except Exception as e:  # noqa: BLE001
-                log(f"error answering {text.split()[0]}: {e!r}")
+            chat = self.state.get(str(body["chat_id"])) or {}  # read-only, display only
+            args = (body["chat_id"], text, self.bridge_note(), chat.get("agent"))
+            if text.split()[0].split("@")[0] == "/usage":
+                threading.Thread(target=self.answer_fast, args=args, daemon=True).start()
+            else:
+                self.answer_fast(*args)
             return
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         with self.cond:
             self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
             self.cond.notify()
+
+    def answer_fast(self, chat_id, text, note, agent):
+        try:
+            self.tg.send(chat_id, fast_reply(text, note, agent))
+        except Exception as e:  # noqa: BLE001
+            log(f"error answering {text.split()[0]}: {e!r}")
 
     def bridge_note(self):
         """One line for /host about the chat queue (read without the lock: display only)."""

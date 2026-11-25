@@ -83,6 +83,7 @@ Three ways in, all without inbound ports on the host:
 | Telegram chat | Telegram → Lambda → SQS → bridge on the host → Telegram | No. A message wakes it and waits in the queue |
 | Wake / status / sleep | Telegram or Shortcut → Lambda → EC2 API | No |
 | `/host` (RAM, disk, load, jobs) | Telegram → Lambda → SQS → bridge answers at once, even mid agent turn | Yes. Otherwise the Lambda says so |
+| `/usage` (agents' usage limits) | Telegram → Lambda → SQS → bridge asks each provider's usage API, answers within ~10 s | Yes. Otherwise the Lambda says so |
 | Scheduled tasks | Scheduler → Lambda → SQS → bridge | No. The Lambda wakes it |
 
 ## 2. The host and its agents
@@ -210,7 +211,7 @@ flowchart TB
   chatcb --> q
   kind -->|/wake /status /sleep /help| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
   kind -->|/tasks /cancel /at /every| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
-  kind -->|/host| hoststate{"host running?"}
+  kind -->|/host /usage| hoststate{"host running?"}
   hoststate -->|no| hostno["Lambda replies 'is stopped; /wake'<br/>nothing queued, no wake"]
   hoststate -->|yes| q
   kind -->|anything else, incl. /new /agent| q["SQS chat queue"]
@@ -254,7 +255,7 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"/host /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
+  main -->|"/host /usage /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
   main -->|"chat, /new, /agent, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   pending --> worker["worker thread<br/>one agent turn at a time"]
   worker -->|"delete, then provider_chat"| tg
@@ -262,6 +263,12 @@ flowchart LR
 
 - `/host` reads `/proc`, disk usage and load, dev jobs (`lib/dev_jobs.py`), the deferred-restart flag and
   the idle auto-stop estimate (`lib/host_status.py`). The Lambda only forwards it while the host runs.
+- `/usage` (`lib/usage_limits.py`) runs each chat provider's optional `providers/<name>/usage.py` in parallel
+  (10 s HTTP timeout, on its own thread so the main loop keeps polling): Claude asks
+  `api.anthropic.com/api/oauth/usage`, Codex `chatgpt.com/backend-api/wham/usage` (falling back to the last
+  `rate_limits` in `~/.codex/sessions`), each with the CLI's own stored token, read-only. Only percentages,
+  windows, reset times and the plan name are shown; tokens, e-mail and account IDs never leave the module.
+  Like `/host`, the Lambda only forwards it while the host runs.
 - Waiting messages stay in SQS (not deleted) and are re-received every 60 s visibility timeout; the bridge
   matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
   still run. A message is deleted just before its turn starts, so a crash mid-turn never replays it.

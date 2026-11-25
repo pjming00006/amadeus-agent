@@ -1,0 +1,237 @@
+"""Offline tests for Telegram /usage: host/lib/usage_limits.py and host/providers/*/usage.py,
+with canned API responses (a fake fetch), fake credential files in a temp HOME and no network.
+"""
+
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import time
+import types
+import unittest
+from datetime import datetime, timezone
+
+sys.dont_write_bytecode = True
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "host/lib"))
+sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+import telegram_bridge as tb  # noqa: E402
+import usage_limits as ul  # noqa: E402
+
+TZ = "America/Los_Angeles"
+# Wed 2026-11-25 18:19 PST
+NOW = datetime(2026, 11, 26, 2, 19, tzinfo=timezone.utc).timestamp()
+SECRET = "sk-ant-oat01-SECRET-TOKEN"
+CODEX_SECRET = "eyJhbGciOi.SECRET.codex"
+
+CLAUDE_OK = {
+    "five_hour": {"utilization": 65.0, "resets_at": "2026-11-26T04:29:00.412+00:00"},
+    "seven_day": {"utilization": 6.0, "resets_at": "2026-12-01T20:59:59Z"},
+    "seven_day_oauth_apps": None,
+    "seven_day_opus": None,
+    "seven_day_sonnet": {"utilization": 1.0, "resets_at": None},
+    "extra_usage": {"is_enabled": False, "utilization": None},
+}
+CODEX_OK = {
+    "user_id": "user-PRIVATE", "account_id": "acct-PRIVATE", "email": "someone@example.com",
+    "plan_type": "free",
+    "rate_limit": {"allowed": True, "limit_reached": False,
+                   "primary_window": {"used_percent": 0, "limit_window_seconds": 2592000,
+                                      "reset_after_seconds": 2400000,
+                                      "reset_at": int(datetime(2026, 12, 24, 20, tzinfo=timezone.utc).timestamp())},
+                   "secondary_window": None},
+}
+
+
+class FakeFetch:
+    def __init__(self, responses):
+        self.responses = responses  # url substring -> (status, json) or an exception
+        self.calls = []
+
+    def __call__(self, url, headers):
+        self.calls.append((url, headers))
+        for key, r in self.responses.items():
+            if key in url:
+                if isinstance(r, Exception):
+                    raise r
+                return r
+        raise AssertionError(f"unexpected url {url}")
+
+
+class UsageTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def claude_login(self, expires=NOW + 3600):
+        p = self.home / ".claude/.credentials.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"claudeAiOauth": {"accessToken": SECRET, "refreshToken": "r-SECRET",
+                                                   "expiresAt": int(expires * 1000), "subscriptionType": "max"}}))
+
+    def codex_login(self):
+        p = self.home / ".codex/auth.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"tokens": {"access_token": CODEX_SECRET, "account_id": "acct-PRIVATE",
+                                            "refresh_token": "r-SECRET"}}))
+
+    def codex_session(self, ts="2026-11-25T07:55:18.941Z", used=12.5):
+        d = self.home / ".codex/sessions/2026/11/25"
+        d.mkdir(parents=True, exist_ok=True)
+        rl = {"primary": {"used_percent": used, "window_minutes": 43200, "resets_at": CODEX_OK["rate_limit"]
+                          ["primary_window"]["reset_at"]}, "secondary": None, "plan_type": "free"}
+        (d / "rollout-x.jsonl").write_text(
+            json.dumps({"timestamp": ts, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": rl}})
+            + "\n" + json.dumps({"timestamp": ts, "type": "event_msg", "payload": {"type": "agent_message"}}) + "\n")
+
+    def report(self, fetch, current="claude", fallbacks=("codex",), providers=("claude", "codex")):
+        text = ul.report(list(providers), current=current, fallbacks=list(fallbacks), tz_name=TZ,
+                         home=self.home, now=NOW, fetcher=fetch)
+        for secret in (SECRET, CODEX_SECRET, "r-SECRET", "PRIVATE", "someone@example.com"):
+            self.assertNotIn(secret, text)
+        return text
+
+    def test_both_providers_render(self):
+        self.claude_login()
+        self.codex_login()
+        fetch = FakeFetch({"anthropic.com": (200, CLAUDE_OK), "chatgpt.com": (200, CODEX_OK)})
+        text = self.report(fetch)
+        self.assertEqual(text, "\n".join([
+            "Claude (max plan, current chat agent)",
+            "5-hour: 65% used, resets 8:29 PM (in 2h 10m)",
+            "7-day: 6% used, resets Tue Dec 1 12:59 PM (in 5d 18h)",
+            "7-day Sonnet: 1% used",
+            "",
+            "Codex (free plan, usage-limit fallback)",
+            "30-day: 0% used, resets Dec 24 (in 28d)",
+            "",
+            "Usage-limit fallback (chat_fallback): codex",
+            "Switch with /new <agent>.",
+        ]))
+        claude_headers = dict(fetch.calls[0][1]) if "anthropic" in fetch.calls[0][0] else dict(fetch.calls[1][1])
+        self.assertEqual(claude_headers["Authorization"], f"Bearer {SECRET}")
+        self.assertEqual(claude_headers["anthropic-beta"], "oauth-2025-04-20")
+
+    def test_codex_headers_and_limit_reached(self):
+        self.codex_login()
+        data = json.loads(json.dumps(CODEX_OK))
+        data["rate_limit"].update(allowed=False, limit_reached=True)
+        data["rate_limit"]["primary_window"]["used_percent"] = 100
+        data["rate_limit"]["secondary_window"] = {"used_percent": 40, "limit_window_seconds": 604800,
+                                                  "reset_at": NOW + 3 * 86400}
+        fetch = FakeFetch({"chatgpt.com": (200, data)})
+        text = self.report(fetch, current="codex", fallbacks=(), providers=("codex",))
+        self.assertIn("Codex (free plan, current chat agent)\nlimit reached\n30-day: 100% used", text)
+        self.assertIn("7-day: 40% used, resets Sat Nov 28 6:19 PM (in 3d)", text)
+        self.assertNotIn("chat_fallback", text)
+        headers = fetch.calls[0][1]
+        self.assertEqual((headers["ChatGPT-Account-Id"], headers["User-Agent"]), ("acct-PRIVATE", "codex-cli"))
+
+    def test_claude_expired_token_is_not_sent(self):
+        self.claude_login(expires=NOW - 60)
+        fetch = FakeFetch({})
+        text = self.report(fetch, providers=("claude",))
+        self.assertIn("claude: login token expired; it refreshes on the next Claude run", text)
+        self.assertEqual(fetch.calls, [])
+
+    def test_unauthorized_and_failure_dont_hide_the_other(self):
+        self.claude_login()
+        self.codex_login()
+        fetch = FakeFetch({"anthropic.com": (401, None), "chatgpt.com": OSError("timed out")})
+        text = self.report(fetch)
+        self.assertIn("claude: login token expired; it refreshes on the next Claude run", text)
+        self.assertIn("codex: usage request failed (timed out)", text)
+
+    def test_codex_falls_back_to_session_snapshot(self):
+        self.codex_login()
+        self.codex_session()
+        text = self.report(FakeFetch({"chatgpt.com": (500, None)}), providers=("codex",))
+        self.assertIn("30-day: 12% used, resets Dec 24 (in 28d)", text)
+        self.assertIn("as of last Codex run Tue Nov 24 11:55 PM", text)
+        self.assertIn("(live check failed: HTTP 500)", text)
+
+    def test_codex_403_without_snapshot(self):
+        self.codex_login()
+        text = self.report(FakeFetch({"chatgpt.com": (403, None)}), providers=("codex",))
+        self.assertIn("codex: login token expired; it refreshes on the next Codex run", text)
+
+    def test_not_logged_in(self):
+        text = self.report(FakeFetch({}))
+        self.assertIn("claude: not logged in", text)
+        self.assertIn("codex: not logged in", text)
+
+    def test_provider_without_usage_and_buggy_provider(self):
+        root = self.home / "ra"
+        (root / "providers/plain").mkdir(parents=True)
+        (root / "providers/buggy").mkdir(parents=True)
+        (root / "providers/buggy/usage.py").write_text("def usage(fetch, home, now):\n    return 1 / 0\n")
+        text = ul.report(["plain", "buggy"], current="plain", tz_name=TZ, home=self.home, now=NOW,
+                         fetcher=FakeFetch({}), root=root)
+        self.assertIn("Plain (current chat agent)\nusage: not available", text)
+        self.assertIn("Buggy\nbuggy: usage check failed (ZeroDivisionError)", text)
+        self.assertFalse(list(root.rglob("__pycache__")))
+
+    def test_slow_provider_times_out(self):
+        root = self.home / "ra"
+        (root / "providers/slow").mkdir(parents=True)
+        (root / "providers/slow/usage.py").write_text(
+            "import time\ndef usage(fetch, home, now):\n    time.sleep(1)\n    return {}\n")
+        old = ul.OVERALL_TIMEOUT
+        ul.OVERALL_TIMEOUT = 0.2
+        try:
+            start = time.monotonic()
+            text = ul.report(["slow"], tz_name=TZ, home=self.home, now=NOW, fetcher=FakeFetch({}), root=root)
+        finally:
+            ul.OVERALL_TIMEOUT = old
+        self.assertLess(time.monotonic() - start, 0.9)
+        self.assertIn("slow: usage check timed out", text)
+
+    def test_formatting_helpers(self):
+        self.assertEqual(ul.window_label(18000), "5-hour")
+        self.assertEqual(ul.window_label(604800), "7-day")
+        self.assertEqual(ul.window_label(2592000), "30-day")
+        self.assertEqual(ul.percent(0.4), "0.4")
+        self.assertEqual(ul.percent(65.4), "65")
+        self.assertEqual(ul.when(NOW + 30, NOW, ul.zone(TZ)), "now")
+
+
+class BridgeUsageTest(unittest.TestCase):
+    def test_usage_is_a_fast_command(self):
+        for cmd in ("/usage", "/usage@my_bot", "/usage please"):
+            self.assertTrue(tb.FAST_COMMAND.match(cmd), cmd)
+        self.assertFalse(tb.FAST_COMMAND.match("/usages"))
+
+    def test_fast_reply_passes_chat_agent_and_fallback(self):
+        seen = {}
+
+        def fake_report(providers, current=None, fallbacks=(), tz_name="UTC"):
+            seen.update(providers=providers, current=current, fallbacks=fallbacks, tz=tz_name)
+            return "usage report"
+
+        sys.modules["usage_limits"] = types.SimpleNamespace(report=fake_report)
+        old = (tb.chat_agents, tb.fallback_agents)
+        tb.chat_agents, tb.fallback_agents = (lambda: ["claude", "codex"]), (lambda: ["codex"])
+        try:
+            self.assertEqual(tb.fast_reply("/usage", chat_agent="codex"), "usage report")
+        finally:
+            tb.chat_agents, tb.fallback_agents = old
+            sys.modules["usage_limits"] = ul
+        self.assertEqual(seen["providers"], ["claude", "codex"])
+        self.assertEqual((seen["current"], seen["fallbacks"]), ("codex", ["codex"]))
+
+
+class LambdaUsageTest(unittest.TestCase):
+    def test_help_lists_usage(self):
+        src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
+        self.assertIn('"/usage  ', src)
+        self.assertIn('cmd in ("host", "usage")', src)
+        self.assertIn('"command":"usage"', (ROOT / "scripts/wake-setup.sh").read_text())
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("TZ", "UTC")
+    unittest.main()

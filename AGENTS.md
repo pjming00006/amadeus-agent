@@ -23,8 +23,10 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram;
                             provider_chat prints {"session_id","text","error"} and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header)
+host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
+host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
@@ -40,7 +42,8 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
   No secrets in Terraform either, since they would end up in state. Use SSM SecureString under `/<name>/secrets/` or `make login`.
 - **Tags:** `Project`, `Environment`, `ManagedBy`, `Repository`, `Stack`, set in provider `default_tags`. Where those
   don't reach (inline volumes, launch templates), merge `var.tags`.
-- **Provider isolation:** provider-specific code goes only in `host/providers/<name>/provider.sh`. agentctl, systemd,
+- **Provider isolation:** provider-specific code goes only in `host/providers/<name>/` (`provider.sh`, plus the optional
+  `usage.py` for `/usage`). agentctl, systemd,
   the bridge and Terraform stay provider-neutral. Extra chat-only providers come from `agent_settings.chat_fallback`
   (installed by `agentctl install`, used for the Telegram usage-limit fallback).
 - **Host changes** ship through `make deploy` (S3 bundle + SSM). cloud-init is first-boot only and kept minimal.

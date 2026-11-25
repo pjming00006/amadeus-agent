@@ -5,8 +5,9 @@ Two entry points on one Lambda Function URL:
                    allowlist of Telegram user IDs. /wake /status /sleep are handled
                    here; every other message is queued in SQS for the chat bridge
                    on the host (host/lib/telegram_bridge.py), waking the host if
-                   it's stopped. /host (resource usage) is queued only while the
-                   host runs; otherwise it's answered here and wakes nothing.
+                   it's stopped. /host (resource usage) and /usage (agents' usage
+                   limits) are queued only while the host runs; otherwise they're
+                   answered here and wake nothing.
                    /deploy and its 🚀 buttons are handled in deploy.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
@@ -126,6 +127,7 @@ HELP = (
     "/wake  start the host\n"
     "/status  is it running?\n"
     "/host  RAM, disk, load, jobs and auto-stop (host must be running)\n"
+    "/usage  usage limits of each chat agent (host must be running)\n"
     "/sleep  stop the host\n"
     "/deploy  show main and ship it with one tap (if enabled)"
 )
@@ -183,7 +185,7 @@ def handle_telegram(event, headers):
     import tasks
     if cmd in tasks.TASK_COMMANDS:
         return telegram_reply(chat_id, tasks.handle_command(cmd, text, chat_id, user_id))
-    if cmd == "host":
+    if cmd in ("host", "usage"):
         return host_report(chat_id, user_id, msg, text)
     if cmd not in HOST_COMMANDS:
         return forward_to_chat(chat_id, user_id, msg, text)
@@ -261,13 +263,15 @@ def handle_chat_callback(cq):
 
 
 def host_report(chat_id, user_id, msg, text):
-    """/host: the bridge on the host answers it (it reads /proc there), but only a
-    running host can. Don't queue it or wake the host just to report on it."""
+    """/host, /usage: the bridge on the host answers them (it reads /proc and the agents'
+    logins there), but only a running host can. Don't queue them or wake the host just
+    to report on it."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't report. Try /status.")
     state = instance()["State"]["Name"]
     if state != "running":
-        hint = "it's starting; try /host in a minute" if state == "pending" else "/wake to start it"
+        cmd = text.split()[0].split("@")[0]
+        hint = f"it's starting; try {cmd} in a minute" if state == "pending" else "/wake to start it"
         return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; {hint}.")
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
         "chat_id": chat_id, "user_id": user_id, "text": text,
