@@ -569,9 +569,16 @@ and locked down:
 - The token has only the `gmail.send` scope: it can send mail, not read it, change settings or the password.
 - The token and the allowlist live in `/srv/agent/secrets` (root only, 0700), which the agent can't read or edit.
   It sends through `sudo ra-email`, a root-owned script that refuses any recipient not on the allowlist.
-- At most 20 emails per 24 hours, 10 recipients each, subject ≤ 200 characters, body ≤ 200 KB, no Cc/Bcc or
-  attachments. Every attempt is logged to `/srv/agent/secrets/email.log` and the journal (`journalctl -t ra-email`)
-  before it's sent (no log line, no email), then its outcome.
+- At most 20 emails per 24 hours, 10 recipients each, subject ≤ 200 characters, body ≤ 200 KB, no Cc/Bcc.
+  Up to 10 attachments, 25 MB in total (Gmail's limit); executables and scripts (`.exe`, `.bat`, `.js`, `.msi`,
+  `.ps1`, `.jar`, `.apk`, …) are refused, archives are fine. Every attempt is logged to
+  `/srv/agent/secrets/email.log` and the journal (`journalctl -t ra-email`) before it's sent (no log line, no
+  email), with each attachment's name, size and SHA-256, then its outcome.
+- Attachments are read with the **caller's** permissions, not root's: a child process drops to the user who ran
+  sudo and streams the file back. So the agent can attach only files user `agent` can already read, never
+  `/srv/agent/secrets` or other root-only files. From an SSM shell (`sudo ra-email`, also inside `sudo -s`)
+  they're read as `ssm-user`; only a root process without sudo's `SUDO_UID` (e.g. after `sudo su -`) reads them
+  as root.
 - The agent is told to email only when you asked (in chat or in the task's prompt).
 
 ### One-time setup (laptop browser + `make shell`)
@@ -601,7 +608,8 @@ and locked down:
 
 Then ask in Telegram: "email me a summary of today's commits". The agent runs something like
 `cat summary.md | sudo ra-email --subject "Today's commits"` (`--to ADDR` for others on the allowlist,
-`--html` for an HTML body). In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
+`--html` for an HTML body). With a file: `cat body.md | sudo ra-email --subject "Report" --attach report.pdf`
+(`--attach` is repeatable; relative paths are from the caller's directory). In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
 blocked, so ask Claude or a scheduled task instead.
 
 **Revoke:** on the bot account, myaccount.google.com/permissions → your app → *Delete all connections* (or
@@ -622,4 +630,5 @@ After a revoke (or an `invalid_grant` error), run `sudo ra-email --setup` again.
   It can't read the webhook or Shortcut secrets. If you suspect a leak: BotFather `/revoke`, then
   `make telegram-setup FLAGS=--new-token`.
 - Email: the agent can send only through `sudo ra-email`, to the root-owned allowlist, 20 per day, with a
-  send-only Gmail token it can't read (see "Email (Gmail)"). Revoke at myaccount.google.com/permissions.
+  send-only Gmail token it can't read (see "Email (Gmail)"). Attachments are opened as the agent user, so it
+  can't mail out root-only files. Revoke at myaccount.google.com/permissions.

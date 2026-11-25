@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """ra-email: send email to allowlisted people from the host's dedicated Gmail account.
 
-  sudo ra-email --subject TEXT [--to ADDR ...] [--html] (--body TEXT | stdin)
+  sudo ra-email --subject TEXT [--to ADDR ...] [--html] [--attach PATH ...] (--body TEXT | stdin)
                                        send (no --to: the first allowlist entry, the owner)
   sudo ra-email --list-recipients      show the allowlist
   sudo ra-email --test                 send a test email to the owner
@@ -9,7 +9,8 @@
   sudo ra-email --add-recipient ADDR   / --remove-recipient ADDR   edit the allowlist (owner)
 
 Examples: `echo "done" | sudo ra-email --subject "Backup finished"`,
-          `cat ~/report.md | sudo ra-email --to friend@example.com --subject "Report"`.
+          `cat ~/report.md | sudo ra-email --to friend@example.com --subject "Report"`,
+          `cat body.md | sudo ra-email --subject "Report" --attach report.pdf`.
 
 `agentctl install` copies this file to /usr/local/bin/ra-email (root:root, 755) and lets the agent user
 run exactly that path as root (sudoers). Everything it needs lives in /srv/agent/secrets (root, 0700),
@@ -17,12 +18,17 @@ which the agent can't read or change:
   gmail.json        OAuth client id/secret + refresh token, scope gmail.send only (send, nothing else)
   email-allowlist   one address per line; every recipient must be in it (case-insensitive)
   email-sent.json   send times, for the rate limit (MAX_PER_DAY per rolling 24 h)
-  email.log         JSON lines: "attempt" before each API call (no log line, no send), then "sent"
-                    (Gmail message id) or "failed"; also journald
-Limits: no Cc/Bcc/attachments, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
-control characters in the subject or addresses. The body comes only from --body or stdin, so root never
-opens a path the agent chose. --setup and --add/--remove-recipient are refused when the agent user runs
-sudo (SUDO_USER, set by sudo): only the owner, from an SSM shell, changes who may be emailed.
+  email.log         JSON lines: "attempt" before each API call (no log line, no send; lists each
+                    attachment's name, size and sha256), then "sent" (Gmail message id) or "failed";
+                    also journald
+Limits: no Cc/Bcc, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or control characters
+in the subject, addresses or attachment names; <= MAX_ATTACHMENTS attachments, <= MAX_ATTACH_TOTAL bytes in
+total, no BLOCKED_EXTENSIONS. The body comes only from --body or stdin. Attachments are never opened as
+root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that user's groups) and streams the
+bytes back over a pipe (read_as_caller), so the agent can attach only what user `agent` can already read
+(not /srv/agent/secrets). Run directly by root (no sudo, so no SUDO_UID), files are read as root.
+--setup and --add/--remove-recipient are refused when the agent user runs sudo (SUDO_USER, set by sudo):
+only the owner, from an SSM shell, changes who may be emailed.
 
 Runs as root: stdlib only, isolated mode (-I), nothing from the bundle or the agent's home is imported.
 """
@@ -36,9 +42,12 @@ import fcntl
 import getpass
 import hashlib
 import json
+import mimetypes
 import os
+import pwd
 import re
 import secrets
+import signal
 import socket
 import stat
 import sys
@@ -51,14 +60,22 @@ SECRETS_DIR = "/srv/agent/secrets"
 SCOPE = "https://www.googleapis.com/auth/gmail.send"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
-SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+# Media upload: the raw MIME bytes as the request body (no base64 + JSON wrapping, 35 MB limit).
+SEND_URL = "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media"
 REDIRECT_PORT = 8765  # nothing listens there: the owner copies the URL from the address bar
 
 MAX_PER_DAY = 20
 MAX_RECIPIENTS = 10
 MAX_SUBJECT = 200
 MAX_BODY = 200 * 1024
-TIMEOUT = 30
+MAX_ATTACHMENTS = 10
+MAX_ATTACH_TOTAL = 25 * 1024 * 1024  # raw bytes, all attachments together (Gmail's own limit)
+# Executables and scripts Gmail refuses anyway; matched case-insensitively on the last suffix.
+BLOCKED_EXTENSIONS = frozenset(
+    ".ade .adp .apk .appx .appxbundle .bat .cab .chm .cmd .com .cpl .diagcab .diagcfg .diagpack .dll .dmg .ex "
+    ".ex_ .exe .hta .img .ins .isp .iso .jar .jnlp .js .jse .lib .lnk .mde .msc .msi .msix .msixbundle .msp .mst "
+    ".nsh .pif .ps1 .scr .sct .shb .sys .vb .vbe .vbs .vhd .vxd .wsc .wsf .wsh .xll".split())
+TIMEOUT = 60
 
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085  ]")
@@ -210,18 +227,217 @@ def resolve_recipients(to, allowlist):
     return rcpts
 
 
-def build_message(rcpts, subject, body, html=False):
+# ---- attachments (read as the sudo caller, never as root) --------------------------------------
+
+class Attachment:
+    def __init__(self, name, data):
+        self.name, self.data = name, data
+
+    def record(self):
+        """What the log keeps: never the content."""
+        return {"name": self.name, "size": len(self.data), "sha256": hashlib.sha256(self.data).hexdigest()}
+
+
+def attachment_name(p):
+    """The file name the recipient sees (basename of the path as given), checked before anything is read."""
+    name = os.path.basename(p.rstrip("/"))
+    if CONTROL.search(p) or CONTROL.search(name):
+        raise Refused(f"attachment {p!r}: the path contains a newline or control character")
+    try:
+        name.encode("utf-8")  # non-UTF-8 file names arrive as surrogates
+    except UnicodeEncodeError:
+        raise Refused(f"attachment {p!r}: the file name is not UTF-8") from None
+    if name in ("", ".", ".."):
+        raise Refused(f"attachment {p!r}: not a file name")
+    ext = os.path.splitext(name.rstrip(". "))[1].lower()  # Windows ignores trailing dots and spaces
+    if ext in BLOCKED_EXTENSIONS:
+        raise Refused(f"attachment {name!r}: {ext} files (executables, scripts) are blocked; Gmail refuses them too")
+    return name
+
+
+def too_big(p):
+    return Refused(f"attachment {p!r}: attachments add up to more than {MAX_ATTACH_TOTAL // (1024 * 1024)} MB "
+                   "(Gmail's limit); nothing sent")
+
+
+def caller_identity(environ=None):
+    """(uid, gid, groups) to read attachments as: the user who ran sudo (sudo sets SUDO_UID/SUDO_GID
+    itself; the agent's rule has no SETENV). None: run directly by root (no sudo), read as root."""
+    env = os.environ if environ is None else environ
+    if "SUDO_UID" not in env:
+        if env.get("SUDO_USER"):
+            raise Refused("SUDO_USER is set but SUDO_UID isn't; can't tell whose files may be attached")
+        return None
+    try:
+        uid, gid = int(env["SUDO_UID"]), int(env.get("SUDO_GID", ""))
+    except ValueError:
+        raise Refused("SUDO_UID/SUDO_GID aren't numbers; can't tell whose files may be attached") from None
+    if uid <= 0 or gid < 0:
+        raise Refused("attachments through sudo from root (SUDO_UID=0) are refused; as root, run ra-email "
+                      "without sudo")
+    try:
+        groups = os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+    except KeyError:
+        groups = [gid]
+    return uid, gid, groups
+
+
+def drop_privileges(uid, gid, groups):
+    """Become uid/gid with exactly `groups`, for good (real, effective and saved ids). Without root this
+    can only confirm we already are uid (tests)."""
+    was_root = os.geteuid() == 0
+    try:
+        if was_root:
+            os.setgroups(groups)
+            os.setresgid(gid, gid, gid)
+            os.setresuid(uid, uid, uid)
+    except OSError as e:
+        raise Refused(f"couldn't switch to uid {uid} to read attachments ({e.strerror})") from None
+    ok = os.getresuid() == (uid, uid, uid)
+    if was_root:
+        ok = ok and os.getresgid() == (gid, gid, gid) and set(os.getgroups()) == set(groups)
+    if not ok:
+        raise Refused(f"couldn't switch to uid {uid} to read attachments")
+
+
+def open_regular(p, limit):
+    """fd of p if it's a regular file of at most `limit` bytes. Symlinks are followed with the current
+    (already dropped) privileges; O_NONBLOCK so a FIFO can't hang the open, fstat decides the type."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError as e:
+        raise Refused(f"attachment {p!r}: can't read it ({e.strerror})") from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise Refused(f"attachment {p!r}: not a regular file (directory, device, FIFO or socket)")
+    if st.st_size > limit:
+        os.close(fd)
+        raise too_big(p)
+    os.set_blocking(fd, True)
+    return fd
+
+
+def read_fd(fd, limit):
+    """Up to limit + 1 bytes (one more than allowed, so the caller notices a file that grew)."""
+    chunks, n = [], 0
+    while n <= limit:
+        chunk = os.read(fd, min(1 << 16, limit + 1 - n))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        n += len(chunk)
+    return b"".join(chunks)
+
+
+def write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def read_as_caller(p, ident, limit):
+    """Bytes of the regular file p, opened with ident's (uid, gid, groups) privileges, at most `limit`.
+    Root never opens p: a forked child drops to ident, opens and checks the file, and streams it over a
+    pipe ("E" + reason, or "O" + the bytes); the parent only counts and collects. ident None (root
+    without sudo): read in-process as root."""
+    if ident is None:
+        fd = open_regular(p, limit)
+        try:
+            data = read_fd(fd, limit)
+        finally:
+            os.close(fd)
+        if len(data) > limit:
+            raise too_big(p)
+        return data
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child: never returns into the caller's code
+        code = 1
+        try:
+            os.close(r)
+            try:
+                drop_privileges(*ident)
+                fd = open_regular(p, limit)
+            except Refused as e:
+                write_all(w, b"E" + str(e).encode("utf-8", "replace"))
+            else:
+                write_all(w, b"O")
+                while chunk := os.read(fd, 1 << 16):
+                    write_all(w, chunk)
+                code = 0
+        except BaseException:  # noqa: BLE001 (parent sees the exit code)
+            pass
+        finally:
+            os._exit(code)
+    os.close(w)
+    chunks, n, error, over = [], 0, None, False
+    try:
+        with os.fdopen(r, "rb") as f:
+            tag = f.read(1)
+            if tag == b"E":
+                error = f.read(2000).decode("utf-8", "replace")
+            elif tag == b"O":
+                while chunk := f.read(1 << 16):
+                    n += len(chunk)
+                    if n > limit:
+                        over = True
+                        os.kill(pid, signal.SIGKILL)
+                        break
+                    chunks.append(chunk)
+    finally:
+        status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if error is not None:
+        raise Refused(error)
+    if over:
+        raise too_big(p)
+    if tag != b"O" or status != 0:
+        raise Failed(f"attachment {p!r}: reading it failed (reader exit status {status})")
+    return b"".join(chunks)
+
+
+def read_attachments(paths):
+    """Attachment objects for --attach paths: count, names and extensions are checked before any file
+    is opened; each file is read as the sudo caller, within what's left of the total size budget."""
+    if len(paths) > MAX_ATTACHMENTS:
+        raise Refused(f"at most {MAX_ATTACHMENTS} attachments per email")
+    if not paths:
+        return []
+    names = [attachment_name(p) for p in paths]
+    ident = caller_identity()
+    out, total = [], 0
+    for p, name in zip(paths, names):
+        data = read_as_caller(p, ident, MAX_ATTACH_TOTAL - total)
+        total += len(data)
+        out.append(Attachment(name, data))
+    return out
+
+
+COMPRESSED_TYPES = {"gzip": "application/gzip", "bzip2": "application/x-bzip2", "xz": "application/x-xz",
+                    "compress": "application/x-compress", "br": "application/x-brotli"}
+
+
+def content_type(name):
+    """(maintype, subtype) guessed from the file name; application/octet-stream when unknown."""
+    ctype, encoding = mimetypes.guess_type(name, strict=False)
+    if encoding:  # report.tar.gz is a gzip file, not a tar file
+        ctype = COMPRESSED_TYPES.get(encoding)
+    if not ctype or ctype.split("/")[0] in ("multipart", "message"):  # those can't be base64 leaves
+        ctype = "application/octet-stream"
+    return tuple(ctype.split("/", 1))
+
+
+def build_message(rcpts, subject, body, html=False, attachments=()):
     msg = email.message.EmailMessage()  # From: Gmail fills in the account's own address
     msg["To"] = ", ".join(rcpts)
     msg["Subject"] = subject
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg["Message-ID"] = email.utils.make_msgid(domain="ra-email.local")
     msg.set_content(body, subtype="html" if html else "plain")
+    for a in attachments:  # turns the message into multipart/mixed; non-ASCII names get RFC 2231 encoding
+        maintype, subtype = content_type(a.name)
+        msg.add_attachment(a.data, maintype=maintype, subtype=subtype, filename=a.name)
     return msg
-
-
-def raw_message(msg):
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
 
 
 # ---- rate limit + log --------------------------------------------------------------------------
@@ -298,8 +514,9 @@ def http_post(url, data, headers):
         raise Failed(f"can't reach {urllib.parse.urlsplit(url).netloc}: {e}") from None
     try:
         return status, json.loads(body or b"{}")
-    except ValueError:
-        return status, {}
+    except ValueError:  # e.g. an HTML error page: keep its text so the error says something
+        text = " ".join(body.decode("utf-8", "replace").split())[:300]
+        return status, ({"error": {"message": text}} if text else {})
 
 
 def post_form(url, fields):
@@ -327,25 +544,29 @@ def access_token(cfg):
 
 
 def gmail_send(cfg, msg):
+    """Media upload: the RFC 2822 bytes as-is, so attachments aren't base64'd twice (raw JSON would be)."""
     token = access_token(cfg)
-    status, resp = http_post(SEND_URL, json.dumps({"raw": raw_message(msg)}).encode(),
-                             {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    status, resp = http_post(SEND_URL, msg.as_bytes(),
+                             {"Authorization": f"Bearer {token}", "Content-Type": "message/rfc822"})
     if status != 200 or not resp.get("id"):
-        raise Failed(f"Gmail send failed ({status}): {google_error(resp)}")
+        hint = " (Gmail rejected the message as too large)" if status == 413 else ""
+        raise Failed(f"Gmail send failed ({status}): {google_error(resp)}{hint}")
     return resp["id"]
 
 
-def send(to, subject, body_bytes, html=False):
+def send(to, subject, body_bytes, html=False, attach=()):
     """Validate everything, take a rate-limit slot, send. Returns (recipients, Gmail message id)."""
     subject = check_subject(subject)
     body = check_body(body_bytes)
     rcpts = resolve_recipients(to, load_allowlist())
-    msg = build_message(rcpts, subject, body, html)
+    attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
+    msg = build_message(rcpts, subject, body, html, attachments)
     cfg = load_config()
     with RateLimit() as rl:
         rl.take()
+    extra = {"attachments": [a.record() for a in attachments]} if attachments else {}
     try:
-        log_event("attempt", rcpts, subject)
+        log_event("attempt", rcpts, subject, **extra)
     except OSError as e:
         raise Failed(f"can't write {path('email.log')} ({e}); not sending without an audit record") from None
     try:
@@ -488,14 +709,17 @@ def parser():
     p.add_argument("--subject", help="subject line")
     p.add_argument("--body", help="body text (otherwise read from stdin)")
     p.add_argument("--html", action="store_true", help="the body is HTML")
+    p.add_argument("--attach", action="append", default=[], metavar="PATH",
+                   help=f"attach a file (repeatable; max {MAX_ATTACHMENTS}, {MAX_ATTACH_TOTAL // (1024 * 1024)} MB "
+                        "in total; read as the sudo caller, so only files you can read yourself)")
     return p
 
 
 def run(argv, stdin=None):
     args = parser().parse_args(argv)
     modes = args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
-    if modes and (args.to or args.subject or args.body or args.html):
-        parser().error("--to/--subject/--body/--html are only for sending")
+    if modes and (args.to or args.subject or args.body or args.html or args.attach):
+        parser().error("--to/--subject/--body/--html/--attach are only for sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     if args.setup:
@@ -525,7 +749,7 @@ def run(argv, stdin=None):
             if stdin.isatty():
                 parser().error("give the body with --body TEXT or on stdin (cat FILE | sudo ra-email ...)")
             raw = stdin.read(MAX_BODY + 1)
-        rcpts, msg_id = send(args.to, args.subject, raw, args.html)
+        rcpts, msg_id = send(args.to, args.subject, raw, args.html, args.attach)
     print(f"Sent to {', '.join(rcpts)} (Gmail id {msg_id}).")
 
 
