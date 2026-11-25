@@ -242,6 +242,47 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual(self.state["1"]["agent"], "claude")
         self.assertEqual(json.loads(tb.STATE_FILE.read_text())["1"]["agent"], "claude")
 
+    def test_successful_turn_clears_stalled(self):
+        self.limited.add("claude")
+        self.say("first try")
+        self.assertEqual(self.state["1"]["stalled"]["text"], "first try")
+        self.limited.discard("claude")
+        self.say("second try")
+        self.assertNotIn("stalled", self.state["1"])
+        self.assertNotIn("stalled", json.loads(tb.STATE_FILE.read_text())["1"])
+
+    def test_new_drops_stalled(self):
+        self.limited.add("claude")
+        self.say("hi")
+        self.assertIn("stalled", self.state["1"])
+        self.say("/new")
+        self.assertNotIn("stalled", self.state["1"])
+        n = len(self.calls)
+        self.say("", command="fallback", agent="codex")
+        self.assertEqual(len(self.calls), n)
+        self.assertIn("out of date", self.tg.sent[-1][1])
+        self.assertEqual(self.state["1"]["agent"], "claude")
+
+    def test_stale_continue_after_wait_changes_nothing(self):
+        self.say("hello")
+        self.limited.add("claude")
+        self.say("old question")
+        self.assertEqual(self.tg.sent[-1][2][0], ("Continue with codex", "chat:fallback:codex"))
+        # The user taps Wait (nothing reaches the bridge), the limit resets, chatting goes on.
+        self.limited.discard("claude")
+        self.say("old question again")
+        before = json.loads(json.dumps(self.state))
+        n = len(self.calls)
+
+        self.say("", command="fallback", agent="codex")  # the old Continue button
+        self.assertEqual(len(self.calls), n, "no agent turn for a stale button")
+        self.assertEqual(self.state, before, "chat state untouched")
+        text = self.tg.sent[-1][1]
+        self.assertIn("out of date", text)
+        self.assertIn("Still chatting with claude", text)
+        chat = self.state["1"]
+        self.assertEqual((chat["agent"], chat["session"]), ("claude", "claude-s"))
+
     def test_no_fallback_logged_in(self):
         tb.logged_in = lambda agent: False
         self.limited.add("claude")

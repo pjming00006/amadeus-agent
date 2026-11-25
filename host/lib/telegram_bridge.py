@@ -309,6 +309,7 @@ def handle(tg, allowed, state, msg):
     if limit is not None:
         offer_fallback(tg, state, chat, msg, text, limit)
         return
+    chat.pop("stalled", None)  # answered normally: an old "Continue with" button is now stale
     remember(chat, "user", text)
     remember(chat, "assistant", reply, agent)
     save_state(state)
@@ -344,13 +345,19 @@ def offer_fallback(tg, state, chat, msg, text, limit):
 
 def switch_agent(tg, state, key, msg, agents):
     """'Continue with <agent>' was tapped: new conversation with it, history as context,
-    then the message the previous agent couldn't answer."""
+    then the message the previous agent couldn't answer. A stale button (the stalled message
+    was answered since, or /new reset the chat) changes nothing."""
     chat_id, agent = msg["chat_id"], msg.get("agent") or ""
     old = state.get(key) or {}
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat here ({', '.join(agents)}).")
         return
-    stalled = old.get("stalled") or {}
+    stalled = old.get("stalled")
+    if not stalled:
+        current = old.get("agent") or default_agent()
+        tg.send(chat_id, "Nothing is waiting for an answer, so that button is out of date. "
+                         f"Still chatting with {current}; /new <agent> switches.")
+        return
     prev = stalled.get("agent") or old.get("agent") or default_agent()
     history = old.get("history") or []
     last = stalled.get("text")

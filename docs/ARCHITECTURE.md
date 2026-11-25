@@ -301,6 +301,8 @@ sequenceDiagram
 "Wait" is answered by the Lambda alone (nothing queued). Replies from an agent other than
 `agent_provider` are prefixed with `[agent]`. If no fallback is configured or logged in, the limit message
 says so instead of showing buttons.
+The unanswered message is dropped once a later turn succeeds (or on `/new`), so tapping an old "Continue"
+button afterwards only replies that it's out of date: no agent switch, no turn, chat state unchanged.
 
 ## 4. Scheduled tasks
 
