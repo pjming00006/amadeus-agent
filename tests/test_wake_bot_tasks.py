@@ -230,7 +230,7 @@ class CommandTableTest(unittest.TestCase):
     def test_every_help_command_is_routed(self):
         cmds = help_commands()
         self.assertGreaterEqual(cmds, {"new", "agent", "jobs", "job", "stopjob", "tasks", "cancel", "at", "every",
-                                       "wake", "status", "host", "usage", "sleep", "deploy"})
+                                       "wake", "status", "host", "usage", "sleep", "deploy", "bill"})
         for c in cmds:
             self.assertIn(c, h.COMMANDS, f"/{c} is in HELP but not in the Lambda's COMMANDS")
 

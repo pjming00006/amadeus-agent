@@ -274,6 +274,7 @@ flowchart TB
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
   chatcb --> q
   kind -->|"lambda: /wake /status /sleep /help /deploy"| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
+  kind -->|"lambda: /bill"| billcmd["Lambda handles it<br/>Cost Explorer: month to date<br/>by service + forecast"]
   kind -->|"lambda: /tasks /cancel /at /every"| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
   kind -->|"bridge-if-up: /host /usage"| hoststate{"host running?"}
   hoststate -->|no| hostno["Lambda replies 'is stopped; /wake'<br/>nothing queued, no wake"]
@@ -491,7 +492,7 @@ characters, one-time tasks delete themselves after running, and messages wait in
 stateDiagram-v2
   [*] --> running: make start / /wake / Siri / chat message / task fires
   running --> running: activity (session transcript writes, SSM shell, CPU load >= 0.5, a dev job running)
-  running --> stopping: idle-check finds idle >= idle_stop_minutes (poweroff), or /sleep, make stop
+  running --> stopping: idle-check finds idle >= idle_stop_minutes (poweroff), or /sleep, make stop, or sudo ra-sleep (agent, on request; +1 min)
   stopping --> stopped
   stopped --> pending: any wake path
   stopping --> pending: chat message or task arrives (Lambda waits, then starts)
@@ -500,6 +501,19 @@ stateDiagram-v2
 
 The instance's shutdown behavior is `stop`, so powering off from inside the OS is the same as
 `make stop`: the EBS volumes, Claude login and workspaces stay.
+
+The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
+`agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
+`/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep`. The script refuses while a dev job runs (the jobs
+worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
+`shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
+
+`/bill` doesn't need the host: the Lambda calls Cost Explorer (`us-east-1`) with `GetCostAndUsage`
+(`UnblendedCost`, month to date through yesterday, grouped by `SERVICE`, whole account) and `GetCostForecast`
+(today to the 1st of next month); the reply is the total, the top 5 services and actual + forecast for the
+month. Cost Explorer dates are UTC with an exclusive end, so on the 1st (Start would equal End) it shows last
+month. The forecast is skipped if Cost Explorer can't make one. Each call is $0.01.
 
 ## 6. Shipping changes
 
@@ -556,10 +570,10 @@ Everything after that goes through `make deploy`.
 | Anyone on the internet | reach the Function URL (gets 401/404) and message the bot (gets "not authorized") | reach the host (no inbound ports) |
 | Telegram | call `/telegram` with the webhook secret | call `/shortcut` |
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
-| Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue; with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
+| Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
-| Agent on the host | push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | power off its own host with `sudo ra-sleep` (its only sudo right; the OS stops the instance, no AWS call); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
@@ -584,6 +598,7 @@ us-west-2, on-demand prices, November 2026.
 | EventBridge Scheduler | free tier: 14M invocations/month | — |
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
+| Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
 | Telegram bot, GitHub private repo | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 

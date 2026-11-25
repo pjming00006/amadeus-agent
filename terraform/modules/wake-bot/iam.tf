@@ -140,6 +140,14 @@ data "aws_iam_policy_document" "bot" {
     }
   }
 
+  # Telegram /bill: the whole account's cost (Cost Explorer has no resource-level
+  # permissions). Read-only; each call costs $0.01.
+  statement {
+    sid       = "ReadAccountCost"
+    actions   = ["ce:GetCostAndUsage", "ce:GetCostForecast"]
+    resources = ["*"]
+  }
+
   statement {
     sid       = "WriteOwnLogs"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
