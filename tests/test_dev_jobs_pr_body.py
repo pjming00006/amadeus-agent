@@ -27,8 +27,9 @@ class FakeGitHub:
 
 
 class FakeRunner:
-    """Just what Runner.refresh_pr_body touches."""
+    """Just what Runner.publish_fix / refresh_pr_body touch."""
     refresh_pr_body = dj.Runner.refresh_pr_body
+    publish_fix = dj.Runner.publish_fix
 
     def __init__(self):
         self.job, self.notes = JOB, []
@@ -75,6 +76,16 @@ class PrBodyTest(unittest.TestCase):
         self.assertTrue(body.startswith("## Why\nX was missing (updated)."))
         self.assertIsNone(dj.extract_pr_body("Fixed finding 1."))
 
+    def test_fenced_body(self):
+        for fence in ("```", "```markdown"):
+            body = dj.pr_body(f"Here it is:\n\n{fence}\n{GOOD}\n```\n", JOB)
+            self.assertTrue(body.startswith("## Why"))
+            self.assertNotIn("```", body)
+            self.assertTrue(body.endswith(dj.PR_FOOTER))
+        # Balanced fences inside the body (a code sample) are kept.
+        sample = GOOD.replace("- host/lib/x.py: does X", "- host/lib/x.py:\n```\nx()\n```")
+        self.assertEqual(dj.extract_pr_body(sample), sample)
+
     def test_refresh_patches_pr(self):
         r, gh = FakeRunner(), FakeGitHub()
         r.refresh_pr_body(gh, 7, "Fixed it.\n\n" + GOOD)
@@ -89,6 +100,34 @@ class PrBodyTest(unittest.TestCase):
         r.refresh_pr_body(FakeGitHub(fail=True), 7, GOOD)  # must not raise
         self.assertIn("couldn't update the PR description", r.notes[-1])
         r.refresh_pr_body(None, None, GOOD)  # no GitHub access: nothing to do
+
+
+class FixRoundTest(unittest.TestCase):
+    """Runner.publish_fix: push only new commits, update the PR description either way."""
+
+    def run_fix(self, new_head, reply):
+        calls, r, gh = [], FakeRunner(), FakeGitHub()
+
+        def fake_git(cwd, *args, check=True):
+            calls.append(args)
+            return new_head if args[0] == "rev-parse" else ""
+
+        orig, dj.git = dj.git, fake_git
+        try:
+            r.publish_fix("/wt", "agent/b", "old", gh, 7, reply)
+        finally:
+            dj.git = orig
+        return [c for c in calls if c[0] == "push"], gh.patched
+
+    def test_description_only_fix(self):
+        pushes, patched = self.run_fix("old", "Fixed the Deployment section.\n\n" + GOOD)
+        self.assertEqual(pushes, [])
+        self.assertEqual(len(patched), 1)
+
+    def test_code_fix(self):
+        pushes, patched = self.run_fix("new", "Fixed it.\n\n" + GOOD)
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(len(patched), 1)
 
 
 if __name__ == "__main__":
