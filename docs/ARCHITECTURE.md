@@ -548,7 +548,7 @@ month. The forecast is skipped if Cost Explorer can't make one. Each call is $0.
 
 ```mermaid
 flowchart LR
-  edit["edit host/ or Terraform"] --> validate["make validate<br/>fmt, validate, shellcheck, py_compile"]
+  edit["edit host/ or Terraform"] --> validate["make validate<br/>fmt, validate, shellcheck, py_compile, ruff"]
   validate --> apply["make deploy = terraform apply"]
   apply --> s3["host/ zipped to S3<br/>(hash in the key)"]
   apply --> ssmc["/remote-agent/config<br/>/remote-agent/chat"]

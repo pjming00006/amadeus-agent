@@ -10,14 +10,16 @@ RUFF       := $(VENV)/bin/ruff
 
 # Files `make validate` lints, so a new script needs no registering: *.sh / *.py by extension,
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
+# A host/bin file that is neither fails validate instead of going unchecked.
 HASH      := \#
 LINT_FILES = $(wildcard host/bin/* host/lib/* host/providers/*/* scripts/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
 lint_kind  = $(shell for f in $(LINT_FILES); do [ -f "$$f" ] || continue; case "$$f" in \
                (*.sh) k=sh ;; (*.py) k=py ;; \
-               (*) case "$$(head -n1 "$$f")" in ('$(HASH)!'*python*) k=py ;; ('$(HASH)!'*sh) k=sh ;; (*) k= ;; esac ;; esac; \
+               (*) case "$$(head -n1 "$$f")" in ('$(HASH)!'*python*) k=py ;; ('$(HASH)!'*sh | '$(HASH)!'*sh' '*) k=sh ;; (*) k=other ;; esac ;; esac; \
                [ "$$k" = $(1) ] && echo "$$f"; done)
 SH_FILES   = $(call lint_kind,sh)
 PY_FILES   = $(call lint_kind,py)
+UNLINTED   = $(filter host/bin/%,$(call lint_kind,other))
 
 # Local, gitignored settings (copy .env.example). Holds the AWS *profile name*
 # only; the credentials themselves live in ~/.aws/, never in this repo.
@@ -154,6 +156,7 @@ validate: ## fmt check + validate every root module (no backend needed), lint, o
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
+	@[ -z "$(UNLINTED)" ] || { echo "error: not a shell or python script (shebang?): $(UNLINTED)" >&2; exit 1; }
 	$(SHELLCHECK) -x $(SH_FILES)
 	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
 	RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
