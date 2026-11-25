@@ -128,8 +128,10 @@ github-app: host-ids ## Store a GitHub App's ID + private key so dev jobs post a
 	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-app
 
 # Lambda-only SecureString + root-only file on the host; signs Telegram taps that approve email to people
-# off the ra-email allowlist (README: "Email to anyone else"). Re-run to rotate.
-email-approval-key: host-ids ## Create/rotate the key for Telegram-approved emails (SSM, Lambda-only + host root file)
+# off the ra-email allowlist (README: "Email to anyone else"). Rotates the webhook secret first: the host
+# could read it before the IAM Deny, and a forged tap would be signed. Re-run to rotate both.
+email-approval-key: host-ids ## Rotate the webhook secret, then create/rotate the key for Telegram-approved emails
+	$(WAKE) telegram --new-webhook-secret
 	./scripts/email-approval-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(call tf_output,wake_secrets_prefix)"
 
 wake-logs: host-ids ## Recent wake bot logs

@@ -106,6 +106,9 @@ buttons. It prints `NOT sent yet: draft <id> ... waiting for the owner's approva
 - To change a draft, propose a new one with the changes and discard the old one:
   `sudo ra-email --discard <id>`. `sudo ra-email --list-pending` shows what's waiting. Drafts expire after
   24 hours; at most 10 wait at once.
+- The owner must see the whole email: keep the body under about 3,500 characters and use plain text
+  (longer bodies are refused); invisible characters (zero-width spaces, joiners, emoji variation selectors…)
+  are refused too, so write plain text without them.
 - `--propose` asks first even for allowlisted recipients, if the owner wants to check an email before it goes.
 
 Rules:

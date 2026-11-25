@@ -12,7 +12,7 @@ only after the owner taps Send in Telegram.
   sudo ra-email --setup                one-time OAuth setup (owner, in an SSM shell)
   sudo ra-email --add-recipient ADDR   / --remove-recipient ADDR   edit the allowlist (owner)
   sudo ra-email --set-from ADDR|none   From for external mail, a Gmail "Send mail as" alias (owner)
-  ra-email --new-approval-key          new Telegram approval key, printed once (owner: make email-approval-key)
+  ra-email --new-approval-key PUB      new Telegram approval key by DH with the laptop (owner: make email-approval-key)
   ra-email --approval < TOKEN          apply a signed Telegram approval (the chat bridge runs this)
 
 Examples: `echo "done" | sudo ra-email --subject "Backup finished"`,
@@ -48,7 +48,8 @@ be emailed.
 External mail (any recipient not on the permanent allowlist): Cc the owner (first allowlist entry) unless
 they're a recipient, Reply-To the owner, From the --set-from alias if set; at most MAX_EXTERNAL_PER_DAY a
 day on top of MAX_PER_DAY. A draft is frozen when proposed (message bytes and metadata hashed) and shown to
-the owner in full (body truncated to fit one Telegram message) through the wake-bot Lambda. The owner's tap
+the owner in full (a body that doesn't fit one Telegram message, or invisible characters, are refused) through
+the wake-bot Lambda. The owner's tap
 reaches the Lambda (webhook secret + Telegram user ID), which signs {draft id, draft hash, action, expiry,
 sha256 of the message text the owner saw, user} with approval.key and queues it for the host. --approval
 checks the signature, expiry, that the draft is still pending and unchanged, and that the text the owner saw
@@ -250,7 +251,7 @@ def check_body(raw):
         raise Refused("the body is not UTF-8 text") from None
     if not text.strip():
         raise Refused("the body is empty")
-    return text
+    return text.replace("\r\n", "\n")  # MIME normalises line ends anyway; keeps \r out of the preview
 
 
 def parse_recipients(to, allowlist):
@@ -831,12 +832,36 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
+# Default-ignorable code points that aren't format (Cf) characters: invisible in Telegram too.
+INVISIBLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2060, 0x206F),
+                    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+                    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+
+
+def hidden_char(c):
+    """True for characters the owner can't see in a preview: controls (but newline and tab), format
+    characters (zero-width space/joiners, U+FEFF, soft hyphen, tag characters, bidi controls), variation
+    selectors and other default-ignorables, separators, surrogates, private-use and unassigned."""
+    if c in "\n\t":
+        return False
+    if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or c in BIDI_CONTROLS:
+        return True
+    o = ord(c)
+    return any(lo <= o <= hi for lo, hi in INVISIBLE_RANGES)
+
+
 def display_safe(text):
-    """Text as Telegram should show it: controls (but newline and tab), separators, surrogates,
-    private-use, unassigned and bidi-control characters become U+FFFD, so nothing in the preview is
-    invisible or reorders what's around it."""
-    return "".join("�" if (c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cs", "Co", "Cn", "Zl", "Zp"))
-                   or c in BIDI_CONTROLS else c for c in text)
+    """Text as Telegram should show it: every hidden_char becomes U+FFFD, so nothing in the preview is
+    invisible or reorders what's around it (defence in depth: drafts with them are refused)."""
+    return "".join("\ufffd" if hidden_char(c) else c for c in text)
+
+
+def refuse_hidden(what, text):
+    """Drafts must show the owner everything: no invisible characters anywhere in them."""
+    found = sorted({f"U+{ord(c):04X}" for c in text if hidden_char(c)})
+    if found:
+        raise Refused(f"the {what} contains invisible characters ({', '.join(found[:5])}); remove them: "
+                      "an email the owner approves must show them everything")
 
 
 def size_text(n):
@@ -844,9 +869,9 @@ def size_text(n):
 
 
 def render_preview(meta, h):
-    """The Telegram message for a draft: everything that is sent, the body truncated to fit. Deterministic:
+    """The Telegram message for a draft: everything that is sent, the whole body. Deterministic:
     --approval renders it again and compares with the text the owner tapped under."""
-    lines = [f"✉️ Approve this email? (draft {meta['id']})",
+    lines = [f"📧 Approve this email? (draft {meta['id']})",
              f"From: {meta.get('from') or 'the bot Gmail account'}",
              f"To: {', '.join(meta['to'])}"]
     if meta.get("cc"):
@@ -866,11 +891,9 @@ def render_preview(meta, h):
     if room < 200:
         raise Refused("the recipients, subject and attachment names are too long to show in one Telegram "
                       "message; use fewer recipients or shorter names")
-    if utf16_len(body) > room:
-        cut = body[:room]
-        while utf16_len(cut) > room:
-            cut = cut[:-1]
-        body = f"{cut}\n[… {len(body) - len(cut)} more characters not shown]"
+    if utf16_len(body) > room:  # the owner must see the whole body: no truncation
+        raise Refused(f"the body is too long to show the owner in one Telegram message (about {room} "
+                      f"characters fit, it has {utf16_len(body)}); shorten it")
     return head + body + tail
 
 
@@ -933,7 +956,11 @@ def invoke_bot(payload):
 
 def propose_draft(rcpts, allowlist, subject, body, html, attach):
     """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram."""
+    refuse_hidden("subject", subject)
+    refuse_hidden("body", body)
     attachments = read_attachments(list(attach))
+    for a in attachments:
+        refuse_hidden(f"attachment name {a.name!r}", a.name)
     external = any(a not in allowlist for a in rcpts)
     headers = external_headers(rcpts, allowlist) if external else {}
     raw = serialize(build_message(rcpts, subject, body, html, attachments, **headers), attachments)
@@ -1063,16 +1090,19 @@ def apply_approval(token, now=None):
     msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
     text = f"✅ Sent draft {did} to {', '.join(rcpts)}{cc_note(meta['cc'])}: {subject} (Gmail id {msg_id})."
     if token["a"] == "allow":
-        allowlist = load_allowlist()
-        add = [a for a in rcpts if a not in allowlist]
-        until = now + TEMP_ALLOW_DAYS * 86400
-        with Lock("email-pending"):
-            temp = housekeeping(now)
-            temp.update({a: until for a in add})
-            save_temp_allowlist(temp)
-        log_event("temp-allow", add, subject, draft=did, until=utc(until))
-        if add:
-            text += f" Allowed {', '.join(add)} until {utc(until)}."
+        try:  # it's sent: whatever happens here must not read as "not sent"
+            allowlist = load_allowlist()
+            add = [a for a in rcpts if a not in allowlist]
+            until = now + TEMP_ALLOW_DAYS * 86400
+            with Lock("email-pending"):
+                temp = housekeeping(now)
+                temp.update({a: until for a in add})
+                save_temp_allowlist(temp)
+            outcome("temp-allow", add, subject, draft=did, until=utc(until))
+            if add:
+                text += f" Allowed {', '.join(add)} until {utc(until)}."
+        except (OSError, ValueError, Refused, Failed) as e:
+            text += f" But couldn't allow the recipients for {TEMP_ALLOW_DAYS} days: {e}"
     return text
 
 
@@ -1148,13 +1178,44 @@ def cmd_set_from(addr):
     return msg
 
 
-def cmd_new_approval_key():
-    """Owner only (make email-approval-key over SSM Run Command): a new key in approval.key, printed once
-    for the laptop to put in the Lambda-only SSM parameter."""
+# Key agreement for --new-approval-key: finite-field Diffie-Hellman, RFC 3526 group 14 (2048-bit MODP,
+# generator 2), stdlib only. Only public values cross SSM Run Command (stored in its history and on the
+# host's SSM agent disk); the key itself never does. scripts/email-approval-key.sh loads this file on the
+# laptop to run the other side.
+DH_P = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+    "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+    "83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+    "15728E5A8AACAA68FFFFFFFFFFFFFFFF", 16)
+DH_G = 2
+
+
+def dh_keypair():
+    """(private exponent, public value as hex)."""
+    x = secrets.randbits(256) | (1 << 255)
+    return x, format(pow(DH_G, x, DH_P), "x")
+
+
+def dh_key(private, peer_hex):
+    """The shared approval key (64 hex) from our private exponent and the peer's public value."""
+    if not re.fullmatch(r"[0-9a-f]{1,600}", peer_hex or ""):
+        raise Refused("the peer's public value isn't hex")
+    y = int(peer_hex, 16)
+    if not 1 < y < DH_P - 1:
+        raise Refused("the peer's public value is out of range")
+    shared = pow(y, private, DH_P).to_bytes(256, "big")
+    return hashlib.sha256(b"ra-email-approval-key/v1\n" + shared).hexdigest()
+
+
+def cmd_new_approval_key(peer_hex):
+    """Owner only (make email-approval-key over SSM Run Command): agree on a new key with the laptop's
+    public value, store it in approval.key and print only our public value."""
     need_owner("--new-approval-key")
-    key = secrets.token_hex(32)
-    write_private(path("approval.key"), key + "\n")
-    return key
+    private, public = dh_keypair()
+    write_private(path("approval.key"), dh_key(private, peer_hex.strip().lower()) + "\n")
+    return public
 
 
 # ---- setup (owner, interactive) ----------------------------------------------------------------
@@ -1303,8 +1364,9 @@ def parser():
     mode.add_argument("--list-pending", action="store_true", help="drafts waiting for the owner's approval")
     mode.add_argument("--discard", metavar="ID", help="drop a pending draft")
     mode.add_argument("--set-from", metavar="ADDR", help="From for external mail, or 'none' (owner)")
-    mode.add_argument("--new-approval-key", action="store_true",
-                      help="new Telegram approval key, printed once (owner: make email-approval-key)")
+    mode.add_argument("--new-approval-key", metavar="PUBLIC_HEX",
+                      help="agree on a new Telegram approval key with the laptop's DH public value; prints ours "
+                           "(owner: make email-approval-key)")
     mode.add_argument("--approval", action="store_true",
                       help="apply a signed Telegram approval read from stdin (the chat bridge runs this)")
     p.add_argument("--to", action="append", default=[], metavar="ADDR",
@@ -1325,21 +1387,20 @@ def run(argv, stdin=None):
     """Returns the exit code (None: 0)."""
     args = parser().parse_args(argv)
     modes = (args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
-             or args.list_pending or args.discard or args.set_from is not None or args.new_approval_key
+             or args.list_pending or args.discard or args.set_from is not None or args.new_approval_key is not None
              or args.approval)
     if modes and (args.to or args.subject or args.body or args.html or args.attach or args.propose):
         parser().error("--to/--subject/--body/--html/--attach/--propose are only for sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
-    simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending,
-              "new_approval_key": cmd_new_approval_key}
+    simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending}
     for name, fn in simple.items():
         if getattr(args, name):
             print(fn())
             return None
     for name, fn in {"add_recipient": cmd_add, "remove_recipient": cmd_remove, "discard": cmd_discard,
-                     "set_from": cmd_set_from}.items():
+                     "set_from": cmd_set_from, "new_approval_key": cmd_new_approval_key}.items():
         if getattr(args, name) is not None:
             print(fn(getattr(args, name)))
             return None

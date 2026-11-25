@@ -625,8 +625,11 @@ After a revoke (or an `invalid_grant` error), run `sudo ra-email --setup` again.
 Say in Telegram "email the hotel at reservations@… and ask for a quiet room and a late check-in". The agent
 writes it and runs the usual `sudo ra-email --to … --subject …`. Since the hotel isn't on the allowlist,
 nothing is sent: ra-email stores the exact message as a root-only draft and the bot shows it to you, with
-recipients, Cc/Reply-To, subject, the body (cut to fit one message, with a note if so) and each attachment's
-name and size, under three buttons:
+recipients, Cc/Reply-To, subject, the **whole** body and each attachment's name and size, under three buttons.
+A body too long for one Telegram message (about 3,500 characters) or with invisible characters (zero-width,
+tag or bidi characters …) is refused, so what you see is what is sent; attachments you only see by name.
+
+
 
 - **Send**: sends exactly this draft, once.
 - **Send + allow 7 days**: sends it and lets the agent email these recipients directly for 7 days (for the
@@ -646,8 +649,14 @@ you saw; root-run ra-email checks all of that, plus expiry and single use, befor
 **One-time setup** (laptop, after the change is deployed with `/deploy` or `make deploy`, host running):
 
 ```bash
-make email-approval-key   # key made on the host by root, stored Lambda-only in SSM; re-run to rotate
+make email-approval-key   # 1. new webhook secret (re-registers the webhook), 2. new approval key; re-run to rotate
 ```
+
+The webhook secret is rotated **first, every time**: before this version the host (and so the agent) could
+read it, and with it a fake "tap" would get signed. Approvals stay off until this has run (no key, no
+signature). The key itself is agreed by Diffie-Hellman between your laptop and root on the host, so only
+public values pass through SSM Run Command (whose history keeps parameters and output); it ends up only in
+the Lambda-only SSM parameter and `/srv/agent/secrets/approval.key`.
 
 **Optional: send as your own address.** By default external mail comes from the bot's Gmail address. To
 have it come from your main address instead:
@@ -675,8 +684,9 @@ have it come from your main address instead:
 - Telegram `/deploy` only runs commits you pick, with steps and permissions the repo can't change
   (see "Deploying from Telegram").
 - The host can read the Telegram bot token (the chat bridge needs it to reply), so a compromised agent could too.
-  It can't read the webhook or Shortcut secrets (explicit Deny, see above; before that Deny existed it could:
-  rotate them once with `make telegram-setup FLAGS=--new-webhook-secret` and `make wake-shortcut FLAGS=--rotate`).
+  It can't read the webhook or Shortcut secrets (explicit Deny, see above). Before that Deny existed it could:
+  `make email-approval-key` rotates the webhook secret (or `make telegram-setup FLAGS=--new-webhook-secret`);
+  rotate the Shortcut token once with `make wake-shortcut FLAGS=--rotate` if you use it.
   If you suspect a leak: BotFather `/revoke`, then `make telegram-setup FLAGS=--new-token`.
 - Email: the agent can send only through `sudo ra-email`, to the root-owned allowlist, 20 per day, with a
   send-only Gmail token it can't read (see "Email (Gmail)"). Anyone else only after you tap Send on that exact

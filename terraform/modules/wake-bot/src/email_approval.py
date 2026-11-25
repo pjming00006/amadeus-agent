@@ -70,6 +70,16 @@ def approval_key():
     return key if len(key) >= 32 else None
 
 
+def webhook_secret_now():
+    """The webhook secret straight from SSM, not the per-environment cache: after a rotation a warm
+    environment could otherwise still accept the old one, which the host could read before the IAM Deny."""
+    try:
+        return h.ssm.get_parameter(Name=f"{h.SECRETS_PREFIX}/telegram-webhook-secret",
+                                   WithDecryption=True)["Parameter"]["Value"]
+    except h.ssm.exceptions.ParameterNotFound:
+        return None
+
+
 def owner_chat():
     """The first allowlisted Telegram user (a private chat's ID is the user's ID)."""
     ids = [s.strip() for s in os.environ.get("ALLOWED_USER_IDS", "").split(",") if s.strip()]
@@ -116,8 +126,12 @@ def answer(cq, text):
     return h.http(200, "ok")
 
 
-def handle_callback(cq):
-    """Send / Send + allow / Discard under a draft: sign what was tapped and queue it for the host."""
+def handle_callback(cq, headers):
+    """Send / Send + allow / Discard under a draft: sign what was tapped and queue it for the host.
+    headers: the webhook request's (lower-cased); the secret is checked again against SSM itself."""
+    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+        print("email callback with a stale or wrong webhook secret")
+        return h.http(401, "unauthorized")
     user_id = str((cq.get("from") or {}).get("id", ""))
     msg = cq.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")

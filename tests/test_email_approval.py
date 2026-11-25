@@ -68,7 +68,8 @@ class EmailBase(Base):
         lambda_modules()
         self.tg = []         # (method, params) the Lambda sent to Telegram
         self.queued = []     # bodies the Lambda queued for the bridge
-        self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY})
+        self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY,
+                            f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
         patches = [(h, "telegram_api", self.fake_telegram), (h, "ssm", self.ssm),
                    (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG})]
@@ -171,15 +172,34 @@ class ProposeTest(EmailBase):
         meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
         self.assertEqual(meta["attachments"][0]["size"], 3000)
 
-    def test_long_body_truncated_to_fit_one_message(self):
-        _, _, text = self.propose(body="é" * 20000)
+    def test_body_must_fit_one_message_whole(self):
+        _, _, text = self.propose(body="é" * 3000)
         self.assertLessEqual(ra.utf16_len(text), 4096)
-        self.assertIn("more characters not shown", text)
+        self.assertIn("é" * 3000, text)
+        code, _, err = self.main("--to", HOTEL, "--subject", "x", stdin=("é" * 20000).encode())
+        self.assertEqual(code, 3)
+        self.assertIn("too long to show", err)
+        self.assertEqual(len(self.bot.proposals()), 1)
 
-    def test_invisible_and_bidi_characters_shown_as_replacement(self):
-        _, _, text = self.propose(body="pay ‮to evil\x07 here")
-        self.assertNotIn("‮", text)
-        self.assertIn("pay �to evil� here", text)
+    def test_invisible_characters_refused(self):
+        for where, argv, body in [
+                ("body", ["--subject", "x"], "zero\u200bwidth"),
+                ("body", ["--subject", "x"], "tags \U000e0041\U000e0042"),
+                ("body", ["--subject", "x"], "bidi \u202e and bell \x07"),
+                ("body", ["--subject", "x"], "variation \ufe0f selector, soft\u00adhyphen"),
+                ("subject", ["--subject", "hi\u2060there"], "ok"),
+                ("attachment name", ["--subject", "x", "--attach", self.file("a\u200d.pdf")], "ok")]:
+            code, _, err = self.main("--to", HOTEL, *argv, stdin=body.encode())
+            self.assertEqual(code, 3, (where, err))
+            self.assertIn(f"the {where}", err)
+            self.assertIn("invisible characters", err)
+        self.assertEqual(self.bot.calls, [])
+        self.assertEqual(ra.display_safe("a\u200bb\U000e0041"), "a\ufffdb\ufffd")  # preview too, in depth
+
+    def test_crlf_body_shows_plain_lines(self):
+        _, _, text = self.propose(body="line one\r\nline two\r\n")
+        self.assertIn("line one\nline two", text)
+        self.assertNotIn("\ufffd", text)
 
     def test_undelivered_proposal_leaves_nothing(self):
         self.bot.error = ra.Failed("no bot")
@@ -290,6 +310,15 @@ class ApprovalTest(EmailBase):
         self.assertEqual(code, 1)
         self.assertIn("make email-approval-key", result["text"])
 
+    def test_failure_after_send_still_says_sent(self):
+        did, dh, text = self.propose()
+        with mock.patch.object(ra, "save_temp_allowlist", side_effect=OSError("disk full")):
+            code, result, _ = self.approve(self.token(did, dh, text, action="allow"))
+        self.assertEqual(code, 0)
+        self.assertIn("Sent draft", result["text"])
+        self.assertIn("couldn't allow", result["text"])
+        self.assertNotIn("not sent", result["text"])
+
     def test_notice_failure_reported_to_bridge(self):
         did, dh, text = self.propose()
         self.bot.error = ra.Failed("down")
@@ -358,16 +387,26 @@ class SendAsTest(EmailBase):
 
 
 class KeyTest(EmailBase):
-    def test_new_key_only_for_the_owner(self):
-        code, _, err = self.main("--new-approval-key")
+    def test_new_key_by_dh_only_for_the_owner(self):
+        laptop_private, laptop_public = ra.dh_keypair()
+        code, _, err = self.main("--new-approval-key", laptop_public)
         self.assertEqual(code, 3)
         self.assertIn("only for the owner", err)
         with mock.patch.dict(os.environ, {}, clear=True):  # SSM Run Command: root, no sudo
-            code, out, _ = self.main("--new-approval-key")
+            code, out, _ = self.main("--new-approval-key", laptop_public)
         self.assertEqual(code, 0)
-        self.assertRegex(out.strip(), r"^[0-9a-f]{64}$")
-        self.assertEqual(pathlib.Path(ra.path("approval.key")).read_text().strip(), out.strip())
+        host_public = out.strip()
+        stored = pathlib.Path(ra.path("approval.key")).read_text().strip()
+        self.assertRegex(stored, r"^[0-9a-f]{64}$")
+        self.assertNotIn(stored, out)  # only the public value crosses SSM
+        self.assertEqual(ra.dh_key(laptop_private, host_public), stored)
         self.assertEqual(stat.S_IMODE(os.stat(ra.path("approval.key")).st_mode), 0o600)
+
+    def test_bad_public_values_refused(self):
+        private, _ = ra.dh_keypair()
+        for bad in ("", "1", format(ra.DH_P - 1, "x"), format(ra.DH_P + 5, "x"), "xyz"):
+            with self.assertRaises(ra.Refused):
+                ra.dh_key(private, bad)
 
 
 class RootBoto3Test(Base):
@@ -435,6 +474,20 @@ class LambdaTest(EmailBase):
         self.assertEqual(self.queued, [])
         self.assertTrue(all(p["text"] == "Not allowed." for _, p in self.tg))
 
+    def test_stale_cached_webhook_secret_cant_sign(self):
+        """After rotation a warm environment still caches the old secret (which the host could read before
+        the IAM Deny): an email tap is checked against SSM itself."""
+        self.ssm.params[f"{h.SECRETS_PREFIX}/telegram-webhook-secret"] = "rotated"
+        r = self.tap(f"email:s:{'a' * 12}:{'b' * 32}", "t", secret="s")  # tap() caches "s"
+        self.assertEqual(r["statusCode"], 401)
+        self.assertEqual(self.queued, [])
+        h._secrets["telegram-webhook-secret"] = "rotated"
+        h.handle_telegram({"body": json.dumps({"callback_query": {
+            "id": "q", "from": {"id": 42}, "data": f"email:s:{'a' * 12}:{'b' * 32}",
+            "message": {"message_id": 5, "chat": {"id": 42}, "text": "t"}}})},
+            {"x-telegram-bot-api-secret-token": "rotated"})
+        self.assertEqual(len(self.queued), 1)
+
     def test_wrong_webhook_secret(self):
         self.assertEqual(self.tap(f"email:s:{'a' * 12}:{'b' * 32}", "t", secret="guess")["statusCode"], 401)
         self.assertEqual(self.queued, [])
@@ -446,7 +499,7 @@ class LambdaTest(EmailBase):
         self.assertEqual(len(self.queued), 1)
 
     def test_without_key_nothing_queued(self):
-        self.ssm.params.clear()
+        del self.ssm.params[f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}"]
         self.tap(f"email:s:{'a' * 12}:{'b' * 32}", "t")
         self.assertEqual(self.queued, [])
         self.assertIn("make email-approval-key", self.tg[-1][1]["text"])

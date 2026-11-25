@@ -158,7 +158,7 @@ def handle_telegram(event, headers):
             return deploy.handle_callback(cq)
         if data.startswith("email:"):
             import email_approval
-            return email_approval.handle_callback(cq)
+            return email_approval.handle_callback(cq, headers)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
