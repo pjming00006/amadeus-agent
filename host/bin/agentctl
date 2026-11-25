@@ -154,14 +154,15 @@ EOF
 # /etc/sudoers.d/remote-agent:
 # - the SSM login user (ssm-user / ubuntu) may switch to agent without a password;
 # - the agent may run exactly /usr/local/bin/ra-sleep (power off when the owner asks) and
-#   /usr/local/bin/ra-email (email allowlisted people) as root, and nothing else. Those are
+#   /usr/local/bin/ra-email (email allowlisted people; anyone else only after the owner taps Send
+#   in Telegram) as root, and nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
 SUDOERS=/etc/sudoers.d/remote-agent
 ROOT_TOOLS=(ra-sleep ra-email)
-# ra-email's OAuth token, allowlist, rate-limit state and log: root only, so the agent can't
-# read the token or edit the allowlist (on the data volume, so it survives rebuilds).
+# ra-email's OAuth token, allowlist, rate-limit state, log, approval key and drafts: root only, so the
+# agent can't read the token or the approval key, or edit the allowlist or a draft (on the data volume, so it survives rebuilds).
 SECRETS_DIR=/srv/agent/secrets
 ensure_sudoers() {
   local t paths=()

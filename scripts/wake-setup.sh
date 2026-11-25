@@ -54,7 +54,7 @@ setup_telegram() {
   fi
 
   webhook_secret=$(get_secret telegram-webhook-secret)
-  if [ -z "$webhook_secret" ]; then
+  if [ -z "$webhook_secret" ] || [ "$flag" = --new-webhook-secret ]; then
     webhook_secret=$(random_secret)
     put_secret telegram-webhook-secret <<<"$webhook_secret"
   fi

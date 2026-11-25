@@ -44,6 +44,25 @@ data "aws_iam_policy_document" "host_chat" {
     actions   = ["ssm:GetParameter"]
     resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}/secrets/telegram-bot-token"]
   }
+
+  # AmazonSSMManagedInstanceCore (on the host role for SSM) allows ssm:GetParameter(s) on every
+  # parameter in the account, so "Lambda-only" needs an explicit Deny. With the webhook secret the
+  # host could forge the owner's Telegram taps; with the approval key it could approve its own
+  # emails to anyone (ra-email). Add any new Lambda-only secret here.
+  statement {
+    sid     = "DenyLambdaOnlySecrets"
+    effect  = "Deny"
+    actions = ["ssm:GetParameter", "ssm:GetParameters", "ssm:GetParametersByPath", "ssm:GetParameterHistory"]
+    resources = concat(
+      [for s in local.lambda_only_secrets : "arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}/secrets/${s}"],
+      ["arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}/secrets",
+      "arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}"],
+    )
+  }
+}
+
+locals {
+  lambda_only_secrets = ["telegram-webhook-secret", "wake-token", "email-approval-key"]
 }
 
 resource "aws_iam_role_policy" "host_chat" {

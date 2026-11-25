@@ -113,7 +113,7 @@ shell: host-ids ## Plain shell on the host via SSM
 ##@ Wake from phone (Telegram bot / iOS Shortcut)
 WAKE = ./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,wake_secrets_prefix)"
 
-telegram-setup: host-ids ## Store the Telegram bot token in SSM and register the webhook (FLAGS=--new-token)
+telegram-setup: host-ids ## Store the Telegram bot token in SSM and register the webhook (FLAGS=--new-token | --new-webhook-secret)
 	$(WAKE) telegram $(FLAGS)
 
 wake-shortcut: host-ids ## Create the Shortcut token, copy it to the clipboard, show the URL (FLAGS=--rotate)
@@ -126,6 +126,11 @@ github-pr-token: host-ids ## Store a fine-grained GitHub token so dev jobs can o
 
 github-app: host-ids ## Store a GitHub App's ID + private key so dev jobs post as the App bot (README: "Dev jobs")
 	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-app
+
+# Lambda-only SecureString + root-only file on the host; signs Telegram taps that approve email to people
+# off the ra-email allowlist (README: "Email to anyone else"). Re-run to rotate.
+email-approval-key: host-ids ## Create/rotate the key for Telegram-approved emails (SSM, Lambda-only + host root file)
+	./scripts/email-approval-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(call tf_output,wake_secrets_prefix)"
 
 wake-logs: host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
@@ -168,4 +173,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut github-pr-token github-app wake-logs deploy-key deploy-sync lock fmt validate test help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut github-pr-token github-app email-approval-key wake-logs deploy-key deploy-sync lock fmt validate test help

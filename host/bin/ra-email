@@ -1,12 +1,19 @@
 #!/usr/bin/python3 -I
-"""ra-email: send email to allowlisted people from the host's dedicated Gmail account.
+"""ra-email: send email from the host's dedicated Gmail account: allowlisted people at once, anyone else
+only after the owner taps Send in Telegram.
 
-  sudo ra-email --subject TEXT [--to ADDR ...] [--html] [--attach PATH ...] (--body TEXT | stdin)
-                                       send (no --to: the first allowlist entry, the owner)
-  sudo ra-email --list-recipients      show the allowlist
+  sudo ra-email --subject TEXT [--to ADDR ...] [--html] [--attach PATH ...] [--propose] (--body TEXT | stdin)
+                                       send (no --to: the first allowlist entry, the owner). A recipient
+                                       not on the allowlist (or --propose) makes it a draft for the owner
+                                       to approve in Telegram instead: nothing is sent until they tap Send
+  sudo ra-email --list-recipients      show the allowlist (temporary entries with their expiry)
+  sudo ra-email --list-pending         drafts waiting for the owner;  --discard ID  drops one
   sudo ra-email --test                 send a test email to the owner
-  sudo ra-email --setup                one-time OAuth setup (owner, in an SSM session)
+  sudo ra-email --setup                one-time OAuth setup (owner, in an SSM shell)
   sudo ra-email --add-recipient ADDR   / --remove-recipient ADDR   edit the allowlist (owner)
+  sudo ra-email --set-from ADDR|none   From for external mail, a Gmail "Send mail as" alias (owner)
+  ra-email --new-approval-key          new Telegram approval key, printed once (owner: make email-approval-key)
+  ra-email --approval < TOKEN          apply a signed Telegram approval (the chat bridge runs this)
 
 Examples: `echo "done" | sudo ra-email --subject "Backup finished"`,
           `cat ~/report.md | sudo ra-email --to friend@example.com --subject "Report"`,
@@ -17,18 +24,38 @@ run exactly that path as root (sudoers). Everything it needs lives in /srv/agent
 which the agent can't read or change:
   gmail.json        OAuth client id/secret + refresh token, scope gmail.send only (send, nothing else)
   email-allowlist   one address per line; every recipient must be in it (case-insensitive)
-  email-sent.json   send times, for the rate limit (MAX_PER_DAY per rolling 24 h)
+  email-allowlist-temp.json   {address: expiry}: "Send + allow 7 days" entries, pruned once expired
+  email-settings.json         {"from": alias} for external mail (--set-from)
+  email-sent.json   send times, for the rate limit (MAX_PER_DAY per rolling 24 h); email-external-sent.json
+                    (MAX_EXTERNAL_PER_DAY) and email-proposed.json (MAX_PROPOSALS_PER_DAY) likewise
+  approval.key      HMAC key shared with the wake-bot Lambda only (hex); signs the owner's Telegram taps
+  pending/          drafts: <id>.json (metadata) + <id>.eml (the exact message bytes); <id>.used.json once
+                    approved or discarded (single use), all pruned after USED_KEEP
   email.log         JSON lines: "attempt" before each API call (no log line, no send; lists each
                     attachment's name, size and sha256), then "sent" (Gmail message id) or "failed";
-                    also journald
-Limits: no Cc/Bcc, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or control characters
-in the subject, addresses or attachment names; <= MAX_ATTACHMENTS attachments, <= MAX_ATTACH_TOTAL bytes in
-total, no BLOCKED_EXTENSIONS. The body comes only from --body or stdin. Attachments are never opened as
-root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that user's groups) and streams the
-bytes back over a pipe (read_as_caller), so the agent can attach only what user `agent` can already read
-(not /srv/agent/secrets). Run directly by root (no sudo, so no SUDO_UID), files are read as root.
---setup and --add/--remove-recipient are refused when the agent user runs sudo (SUDO_USER, set by sudo):
-only the owner, from an SSM shell, changes who may be emailed.
+                    "proposed", "approved", "discarded", "approval-refused", "temp-allow" with the draft
+                    id and hash; also journald
+Limits: no Cc/Bcc from the caller, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
+control characters in the subject, addresses or attachment names; <= MAX_ATTACHMENTS attachments,
+<= MAX_ATTACH_TOTAL bytes in total, no BLOCKED_EXTENSIONS. The body comes only from --body or stdin.
+Attachments are never opened as root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that
+user's groups) and streams the bytes back over a pipe (read_as_caller), so the agent can attach only what
+user `agent` can already read (not /srv/agent/secrets). Run directly by root (no sudo, so no SUDO_UID),
+files are read as root. --setup, --add/--remove-recipient, --set-from and --new-approval-key are refused
+when the agent user runs sudo (SUDO_USER, set by sudo): only the owner, from an SSM shell, changes who may
+be emailed.
+
+External mail (any recipient not on the permanent allowlist): Cc the owner (first allowlist entry) unless
+they're a recipient, Reply-To the owner, From the --set-from alias if set; at most MAX_EXTERNAL_PER_DAY a
+day on top of MAX_PER_DAY. A draft is frozen when proposed (message bytes and metadata hashed) and shown to
+the owner in full (body truncated to fit one Telegram message) through the wake-bot Lambda. The owner's tap
+reaches the Lambda (webhook secret + Telegram user ID), which signs {draft id, draft hash, action, expiry,
+sha256 of the message text the owner saw, user} with approval.key and queues it for the host. --approval
+checks the signature, expiry, that the draft is still pending and unchanged, and that the text the owner saw
+is exactly this draft's preview; then it uses the draft up (single use) and sends, discards or sends and
+allows the recipients for TEMP_ALLOW_DAYS. The agent can't read approval.key (root here, Lambda-only in
+SSM), so nothing it writes (files, SQS messages via the Lambda, Telegram messages via the bot token) can
+approve an email. Threat model: docs/ARCHITECTURE.md, "Email to anyone else".
 
 Runs as root: stdlib only, isolated mode (-I), nothing from the bundle or the agent's home is imported.
 """
@@ -42,6 +69,7 @@ import email.utils
 import fcntl
 import getpass
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
@@ -78,6 +106,19 @@ BLOCKED_EXTENSIONS = frozenset(
     ".ex_ .exe .hta .img .ins .isp .iso .jar .jnlp .js .jse .lib .lnk .mde .msc .msi .msix .msixbundle .msp .mst "
     ".nsh .pif .ps1 .scr .sct .shb .sys .vb .vbe .vbs .vhd .vxd .wsc .wsf .wsh .xll".split())
 TIMEOUT = 60
+
+MAX_EXTERNAL_PER_DAY = 10      # approved or temporarily allowed external emails per rolling 24 h
+MAX_PENDING = 10               # drafts waiting for the owner at once
+MAX_PROPOSALS_PER_DAY = 30     # drafts proposed per rolling 24 h (each one is a Telegram message)
+DRAFT_TTL = 24 * 3600          # a draft not approved by then is dropped
+APPROVAL_TTL = 3600            # the Lambda's signature is valid this long (host asleep: it wakes first)
+TEMP_ALLOW_DAYS = 7            # "Send + allow 7 days"
+USED_KEEP = 7 * 86400          # how long used drafts' metadata stays (replay answers, audit)
+PREVIEW_LIMIT = 3900           # Telegram message size, in UTF-16 code units (Telegram's limit is 4096)
+ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl install)
+DRAFT_ID = re.compile(r"[0-9a-f]{12}")
+DRAFT_HASH = re.compile(r"[0-9a-f]{32}")
+ACTIONS = ("send", "allow", "discard")
 
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085  ]")
@@ -118,13 +159,13 @@ def ensure_dir():
 
 
 def write_private(p, text, mode=0o600):
-    """Atomically replace p with text, created with `mode` (never readable by others first)."""
+    """Atomically replace p with text (str or bytes), created with `mode` (never readable by others first)."""
     ensure_dir()
     tmp = f"{p}.tmp{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "wb" if isinstance(text, bytes) else "w") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
@@ -212,7 +253,8 @@ def check_body(raw):
     return text
 
 
-def resolve_recipients(to, allowlist):
+def parse_recipients(to, allowlist):
+    """Cleaned, de-duplicated recipients (default: the owner). Doesn't check the allowlist."""
     if not allowlist:
         raise Refused(f"the allowlist {path('email-allowlist')} is empty: the owner adds addresses "
                       "with `sudo ra-email --add-recipient ADDR`")
@@ -222,10 +264,6 @@ def resolve_recipients(to, allowlist):
             rcpts.append(a)
     if len(rcpts) > MAX_RECIPIENTS:
         raise Refused(f"at most {MAX_RECIPIENTS} recipients per email")
-    blocked = [a for a in rcpts if a not in allowlist]
-    if blocked:
-        raise Refused(f"not in the allowlist, nothing sent: {', '.join(blocked)}. Only the owner can add "
-                      "recipients (sudo ra-email --add-recipient ADDR, from an SSM shell)")
     return rcpts
 
 
@@ -441,9 +479,15 @@ def content_type(name):
     return tuple(ctype.split("/", 1))
 
 
-def build_message(rcpts, subject, body, html=False, attachments=()):
-    msg = email.message.EmailMessage()  # From: Gmail fills in the account's own address
+def build_message(rcpts, subject, body, html=False, attachments=(), cc=(), reply_to=None, sender=None):
+    msg = email.message.EmailMessage()
+    if sender:  # a "Send mail as" alias; otherwise Gmail fills in the account's own address
+        msg["From"] = sender
     msg["To"] = ", ".join(rcpts)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    if reply_to:
+        msg["Reply-To"] = reply_to
     msg["Subject"] = subject
     msg["Date"] = email.utils.formatdate(localtime=True)
     msg["Message-ID"] = email.utils.make_msgid(domain="ra-email.local")
@@ -456,14 +500,15 @@ def build_message(rcpts, subject, body, html=False, attachments=()):
 
 # ---- rate limit + log --------------------------------------------------------------------------
 
-class RateLimit:
-    """Rolling 24 h window of send attempts in email-sent.json, under an exclusive lock so two
-    parallel calls can't both take the last slot."""
+class Lock:
+    """Exclusive flock on <secrets>/<name>.lock for the with-block."""
+
+    def __init__(self, name):
+        self.name = name
 
     def __enter__(self):
         ensure_dir()
-        lock = path("email-sent.lock")
-        self.fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.fd = os.open(path(f"{self.name}.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         return self
 
@@ -471,22 +516,49 @@ class RateLimit:
         fcntl.flock(self.fd, fcntl.LOCK_UN)
         os.close(self.fd)
 
+
+class RateLimit(Lock):
+    """Rolling 24 h window of times in <name>.json (default: send attempts in email-sent.json, MAX_PER_DAY),
+    under an exclusive lock so two parallel calls can't both take the last slot."""
+
+    def __init__(self, name="email-sent", limit=None, what="emails"):
+        super().__init__(name)
+        self.limit, self.what = limit, what
+
     def recent(self, now):
-        p = path("email-sent.json")
+        p = path(f"{self.name}.json")
         try:
             sent = json.loads(read_private(p)) if os.path.lexists(p) else []
         except ValueError:
             sent = []
-        return [t for t in sent if isinstance(t, (int, float)) and now - t < 86400]
+        return [t for t in sent if isinstance(t, (int, float)) and now - t < 86400] if isinstance(sent, list) else []
+
+    def check(self, now):
+        sent = self.recent(now)
+        limit = MAX_PER_DAY if self.limit is None else self.limit
+        if len(sent) >= limit:
+            free = datetime.datetime.fromtimestamp(min(sent) + 86400).strftime("%Y-%m-%d %H:%M")
+            raise Refused(f"rate limit: {limit} {self.what} per 24 hours already; next one possible after {free}")
+        return sent
 
     def take(self, now=None):
         now = time.time() if now is None else now
-        sent = self.recent(now)
-        if len(sent) >= MAX_PER_DAY:
-            free = datetime.datetime.fromtimestamp(min(sent) + 86400).strftime("%Y-%m-%d %H:%M")
-            raise Refused(f"rate limit: {MAX_PER_DAY} emails per 24 hours already sent; next one possible after {free}")
+        sent = self.check(now)
         sent.append(now)
-        write_private(path("email-sent.json"), json.dumps(sent))
+        write_private(path(f"{self.name}.json"), json.dumps(sent))
+
+
+def take_send_slots(external, now=None):
+    """One slot of MAX_PER_DAY, plus one of MAX_EXTERNAL_PER_DAY for external mail: both or neither."""
+    now = time.time() if now is None else now
+    with RateLimit(what="emails sent") as rl:
+        if not external:
+            rl.take(now)
+            return
+        with RateLimit("email-external-sent", MAX_EXTERNAL_PER_DAY, "emails to people off the allowlist") as ext:
+            ext.check(now)
+            rl.take(now)
+            ext.take(now)
 
 
 def log_event(event, rcpts, subject, **extra):
@@ -582,17 +654,33 @@ def gmail_send(cfg, raw):
     return resp["id"]
 
 
-def send(to, subject, body_bytes, html=False, attach=()):
-    """Validate everything, take a rate-limit slot, send. Returns (recipients, Gmail message id)."""
+def send(to, subject, body_bytes, html=False, attach=(), propose=False):
+    """Validate everything, then either send now (every recipient allowlisted, permanently or for now)
+    or store a draft for the owner to approve in Telegram (anyone else, or propose=True).
+    Returns the line to print."""
     subject = check_subject(subject)
     body = check_body(body_bytes)
-    rcpts = resolve_recipients(to, load_allowlist())
+    allowlist = load_allowlist()
+    rcpts = parse_recipients(to, allowlist)
+    with Lock("email-pending"):
+        temp = housekeeping()
+    external = any(a not in allowlist for a in rcpts)
+    if propose or any(a not in allowlist and a not in temp for a in rcpts):
+        return propose_draft(rcpts, allowlist, subject, body, html, attach)
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
-    raw = serialize(build_message(rcpts, subject, body, html, attachments), attachments)
-    cfg = load_config()
-    with RateLimit() as rl:
-        rl.take()
+    headers = external_headers(rcpts, allowlist) if external else {}
+    raw = serialize(build_message(rcpts, subject, body, html, attachments, **headers), attachments)
     extra = {"attachments": [a.record() for a in attachments]} if attachments else {}
+    if external:
+        extra.update(external=True, cc=list(headers["cc"]), temporary=[a for a in rcpts if a in temp])
+    msg_id = deliver(raw, rcpts, subject, external, **extra)
+    return f"Sent to {', '.join(rcpts)}{cc_note(headers.get('cc'))} (Gmail id {msg_id})."
+
+
+def deliver(raw, rcpts, subject, counts_external, **extra):
+    """Rate-limit slots, the "attempt" log line, the Gmail call and its outcome. Returns the Gmail id."""
+    cfg = load_config()
+    take_send_slots(counts_external)
     try:
         log_event("attempt", rcpts, subject, **extra)
     except OSError as e:
@@ -600,10 +688,14 @@ def send(to, subject, body_bytes, html=False, attach=()):
     try:
         msg_id = gmail_send(cfg, raw)
     except Failed as e:
-        outcome("failed", rcpts, subject, error=str(e))
+        outcome("failed", rcpts, subject, error=str(e), **{k: v for k, v in extra.items() if k == "draft"})
         raise
-    outcome("sent", rcpts, subject, gmail_id=msg_id)
-    return rcpts, msg_id
+    outcome("sent", rcpts, subject, gmail_id=msg_id, **{k: v for k, v in extra.items() if k == "draft"})
+    return msg_id
+
+
+def cc_note(cc):
+    return f" (cc {', '.join(cc)})" if cc else ""
 
 
 def outcome(event, rcpts, subject, **extra):
@@ -613,6 +705,456 @@ def outcome(event, rcpts, subject, **extra):
         log_event(event, rcpts, subject, **extra)
     except OSError as e:
         print(f"ra-email: warning: couldn't log the outcome ({e}); the attempt is logged", file=sys.stderr)
+
+
+# ---- external mail: drafts the owner approves in Telegram ----------------------------------------
+
+def utc(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def load_settings():
+    p = path("email-settings.json")
+    if not os.path.lexists(p):
+        return {}
+    try:
+        data = json.loads(read_private(p))
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def external_headers(rcpts, allowlist):
+    """Cc and Reply-To the owner (first allowlist entry), so replies land in their own inbox; From the
+    owner's "Send mail as" alias if they set one."""
+    owner = allowlist[0]
+    sender = load_settings().get("from")
+    return {"cc": [] if owner in rcpts else [owner], "reply_to": owner,
+            "sender": sender if isinstance(sender, str) and ADDRESS.fullmatch(sender) else None}
+
+
+def load_temp_allowlist(now=None):
+    """{address: expiry} of temporary entries ("Send + allow 7 days") that haven't expired yet."""
+    p = path("email-allowlist-temp.json")
+    if not os.path.lexists(p):
+        return {}
+    try:
+        data = json.loads(read_private(p))
+    except ValueError:
+        return {}
+    now = time.time() if now is None else now
+    if not isinstance(data, dict):
+        return {}
+    return {a: t for a, t in data.items() if isinstance(a, str) and isinstance(t, (int, float)) and t > now}
+
+
+def save_temp_allowlist(entries):
+    write_private(path("email-allowlist-temp.json"), json.dumps(entries, indent=1, sort_keys=True) + "\n")
+
+
+def pending_dir():
+    return path("pending")
+
+
+def ensure_pending_dir():
+    ensure_dir()
+    p = pending_dir()
+    if not os.path.lexists(p):
+        os.mkdir(p, 0o700)
+    check_private(p, "dir")
+    os.chmod(p, 0o700)
+    return p
+
+
+def draft_file(did, kind="json"):
+    return os.path.join(pending_dir(), f"{did}.{kind}")
+
+
+def housekeeping(now=None):
+    """Drop expired drafts, old used-draft records and expired temporary allowlist entries. Call with
+    the email-pending lock held. Returns the live temporary allowlist."""
+    now = time.time() if now is None else now
+    if os.path.lexists(pending_dir()):
+        d = ensure_pending_dir()
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            did, _, kind = name.partition(".")
+            try:
+                if kind == "json":
+                    meta = json.loads(read_private(p))
+                    if meta.get("expires", 0) <= now:
+                        log_event("expired", meta.get("to", []), meta.get("subject", ""), draft=did)
+                        os.unlink(p)
+                        if os.path.lexists(draft_file(did, "eml")):
+                            os.unlink(draft_file(did, "eml"))
+                elif kind == "eml" and not os.path.lexists(draft_file(did)):
+                    os.unlink(p)
+                elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
+                    os.unlink(p)
+            except (OSError, ValueError, AttributeError, Failed):
+                continue
+    temp = load_temp_allowlist(now)
+    p = path("email-allowlist-temp.json")
+    if os.path.lexists(p):
+        try:
+            stored = json.loads(read_private(p))
+        except ValueError:
+            stored = None
+        if stored != temp:
+            save_temp_allowlist(temp)
+    return temp
+
+
+def pending_drafts():
+    """Metadata of the drafts waiting for the owner, oldest first."""
+    if not os.path.lexists(pending_dir()):
+        return []
+    out = []
+    for name in sorted(os.listdir(ensure_pending_dir())):
+        did, _, kind = name.partition(".")
+        if kind == "json" and DRAFT_ID.fullmatch(did):
+            try:
+                out.append(json.loads(read_private(draft_file(did))))
+            except (ValueError, Failed):
+                continue
+    return sorted(out, key=lambda m: m.get("created", 0))
+
+
+def draft_hash(meta):
+    """What the owner approves: 128 bits of sha256 over the canonical metadata, which includes the
+    sha256 of the exact message bytes."""
+    canon = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def display_safe(text):
+    """Text as Telegram should show it: controls (but newline and tab), separators, surrogates,
+    private-use, unassigned and bidi-control characters become U+FFFD, so nothing in the preview is
+    invisible or reorders what's around it."""
+    return "".join("�" if (c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cs", "Co", "Cn", "Zl", "Zp"))
+                   or c in BIDI_CONTROLS else c for c in text)
+
+
+def size_text(n):
+    return f"{n} B" if n < 1024 else f"{n / 1024:.0f} KB" if n < 1024 * 1024 else f"{n / (1024 * 1024):.1f} MB"
+
+
+def render_preview(meta, h):
+    """The Telegram message for a draft: everything that is sent, the body truncated to fit. Deterministic:
+    --approval renders it again and compares with the text the owner tapped under."""
+    lines = [f"✉️ Approve this email? (draft {meta['id']})",
+             f"From: {meta.get('from') or 'the bot Gmail account'}",
+             f"To: {', '.join(meta['to'])}"]
+    if meta.get("cc"):
+        lines.append(f"Cc: {', '.join(meta['cc'])}")
+    if meta.get("reply_to"):
+        lines.append(f"Reply-To: {meta['reply_to']}")
+    lines.append(f"Subject: {meta['subject']}")
+    for a in meta.get("attachments") or []:
+        name = a["name"] if len(a["name"]) <= 80 else a["name"][:77] + "..."
+        lines.append(f"Attachment: {name} ({size_text(a['size'])})")
+    lines += [f"Expires: {utc(meta['expires'])}  ·  hash {h}",
+              "── body (HTML source) ──" if meta.get("html") else "── body ──"]
+    head = display_safe("\n".join(lines)) + "\n"
+    body = display_safe(meta["body"].strip())
+    tail = "\n── end ──\nNothing is sent until you tap Send."
+    room = PREVIEW_LIMIT - utf16_len(head) - utf16_len(tail) - 80
+    if room < 200:
+        raise Refused("the recipients, subject and attachment names are too long to show in one Telegram "
+                      "message; use fewer recipients or shorter names")
+    if utf16_len(body) > room:
+        cut = body[:room]
+        while utf16_len(cut) > room:
+            cut = cut[:-1]
+        body = f"{cut}\n[… {len(body) - len(cut)} more characters not shown]"
+    return head + body + tail
+
+
+def normalize_preview(text):
+    """What both sides hash: NFC, whitespace runs collapsed (Telegram trims and may rewrite line ends).
+    Same as normalize() in the wake bot's email_approval.py."""
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def preview_sha(text):
+    return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
+
+
+def read_env_file():
+    env = {}
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k and v:
+                    env[k] = v
+    except OSError:
+        pass
+    return env
+
+
+def root_aws_environment():
+    """boto3 runs as root here, so none of the caller's AWS settings may reach it: with sudo's HOME or an
+    AWS_CONFIG_FILE it would read the agent's ~/.aws/config, whose credential_process runs a command (as
+    root) and whose endpoint_url could redirect calls. Instance-role credentials (IMDS) only."""
+    for k in list(os.environ):
+        if k.startswith(("AWS_", "BOTO")):
+            del os.environ[k]
+    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
+                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
+
+
+def invoke_bot(payload):
+    """Direct-invoke the wake-bot Lambda (function name from the /<name>/chat parameter) with the instance
+    role, through the system python3-boto3 (root-owned, apt). Tests replace this. Returns its reply."""
+    env = read_env_file()
+    root_aws_environment()
+    try:
+        import boto3
+    except ImportError:
+        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
+    region = env.get("AWS_REGION")
+    try:
+        ssm = boto3.client("ssm", region_name=region)
+        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
+        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
+                                                               Payload=json.dumps(payload).encode())
+        out = json.loads(r["Payload"].read() or b"null")
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
+    if not isinstance(out, dict) or not out.get("ok"):
+        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
+    return out
+
+
+def propose_draft(rcpts, allowlist, subject, body, html, attach):
+    """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram."""
+    attachments = read_attachments(list(attach))
+    external = any(a not in allowlist for a in rcpts)
+    headers = external_headers(rcpts, allowlist) if external else {}
+    raw = serialize(build_message(rcpts, subject, body, html, attachments, **headers), attachments)
+    now = int(time.time())
+    with Lock("email-pending"):
+        housekeeping(now)
+        if len(pending_drafts()) >= MAX_PENDING:
+            raise Refused(f"{MAX_PENDING} drafts are already waiting for the owner; discard some first "
+                          "(sudo ra-email --list-pending, --discard ID)")
+        with RateLimit("email-proposed", MAX_PROPOSALS_PER_DAY, "drafts proposed") as rl:
+            rl.take(now)
+        d = ensure_pending_dir()
+        while True:
+            did = secrets.token_hex(6)
+            if not any(n.startswith(did + ".") for n in os.listdir(d)):
+                break
+        meta = {"v": 1, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
+                "cc": list(headers.get("cc") or []), "reply_to": headers.get("reply_to"),
+                "from": headers.get("sender"), "subject": subject, "html": bool(html), "body": body,
+                "attachments": [a.record() for a in attachments], "external": external,
+                "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
+        h = draft_hash(meta)
+        preview = render_preview(meta, h)
+        write_private(draft_file(did, "eml"), raw)
+        write_private(draft_file(did), json.dumps(meta, ensure_ascii=False))
+    try:
+        log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
+                  **({"attachments": meta["attachments"]} if attachments else {}))
+        invoke_bot({"email_proposal": {"id": did, "hash": h, "text": preview}})
+    except (OSError, Failed) as e:
+        with Lock("email-pending"):
+            for kind in ("json", "eml"):
+                if os.path.lexists(draft_file(did, kind)):
+                    os.unlink(draft_file(did, kind))
+        outcome("proposal-undelivered", rcpts, subject, draft=did, error=str(e))
+        raise Failed(f"couldn't show the draft to the owner ({e}); nothing proposed or sent") from None
+    return (f"NOT sent yet: draft {did} to {', '.join(rcpts)}{cc_note(meta['cc'])} is waiting for the owner's "
+            f"approval in Telegram (Send / Send + allow {TEMP_ALLOW_DAYS} days / Discard; expires "
+            f"{utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it yourself.")
+
+
+def load_approval_key():
+    p = path("approval.key")
+    if not os.path.lexists(p):
+        raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
+    try:
+        key = bytes.fromhex(read_private(p).strip())
+    except ValueError:
+        raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
+    if len(key) < 32:
+        raise Failed(f"{p}: key too short; rerun `make email-approval-key`")
+    return key
+
+
+def signing_input(t):
+    """Same as signing_input() in the wake bot's email_approval.py."""
+    return "\n".join(["ra-email-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def check_token(token, key, now):
+    """The Lambda's signed approval: well-formed, authentic, not expired. Returns it."""
+    shape = {"v": lambda v: v == 1, "id": DRAFT_ID.fullmatch, "h": DRAFT_HASH.fullmatch,
+             "a": ACTIONS.__contains__, "exp": lambda v: type(v) is int,
+             "p": re.compile(r"[0-9a-f]{64}").fullmatch, "u": re.compile(r"[0-9]{1,20}").fullmatch,
+             "sig": re.compile(r"[0-9a-f]{64}").fullmatch}
+    if not isinstance(token, dict) or set(token) != set(shape) or not all(
+            (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in shape.items()):
+        raise Refused("not a well-formed approval")
+    want = hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, token["sig"]):
+        raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
+    if token["exp"] <= now:
+        raise Refused("the approval expired; ask the agent to propose the email again")
+    if token["exp"] > now + APPROVAL_TTL + 300:
+        raise Refused("the approval's expiry is too far ahead")
+    return token
+
+
+def take_draft(token, now):
+    """Under the lock: the pending draft the token names, unchanged and matching what the owner saw,
+    used up (renamed to <id>.used.json) before anything is sent. Returns (meta, raw bytes)."""
+    did = token["id"]
+    with Lock("email-pending"):
+        housekeeping(now)
+        if not os.path.lexists(draft_file(did)):
+            if os.path.lexists(draft_file(did, "used.json")):
+                raise Refused(f"draft {did} was already approved or discarded (each approval works once)")
+            raise Refused(f"draft {did} isn't pending (expired or discarded)")
+        meta = json.loads(read_private(draft_file(did)))
+        h = draft_hash(meta)
+        if meta.get("id") != did or not hmac.compare_digest(h, token["h"]):
+            raise Refused(f"draft {did} doesn't match the approved one")
+        if meta["expires"] <= now:
+            raise Refused(f"draft {did} expired")
+        if not hmac.compare_digest(preview_sha(render_preview(meta, h)), token["p"]):
+            raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
+        raw = b""
+        if token["a"] != "discard":
+            check_private(draft_file(did, "eml"), "file")
+            with open(draft_file(did, "eml"), "rb") as f:
+                raw = f.read()
+            if hashlib.sha256(raw).hexdigest() != meta["eml_sha256"]:
+                raise Refused(f"draft {did}'s message bytes changed")
+        used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
+        used.pop("body", None)
+        write_private(draft_file(did, "used.json"), json.dumps(used, ensure_ascii=False))
+        os.unlink(draft_file(did))
+        if os.path.lexists(draft_file(did, "eml")):
+            os.unlink(draft_file(did, "eml"))
+    return meta, h, raw
+
+
+def apply_approval(token, now=None):
+    """Verify a signed approval and carry it out. Returns the line for the owner."""
+    now = int(time.time()) if now is None else now
+    token = check_token(token, load_approval_key(), now)
+    meta, h, raw = take_draft(token, now)
+    rcpts, subject, did = meta["to"], meta["subject"], meta["id"]
+    if token["a"] == "discard":
+        log_event("discarded", rcpts, subject, draft=did, hash=h, by="telegram")
+        return f"🗑 Discarded draft {did} to {', '.join(rcpts)} ({subject})."
+    log_event("approved", rcpts, subject, draft=did, hash=h, action=token["a"], by=token["u"])
+    extra = {"draft": did, "hash": h, "external": meta["external"], "cc": meta["cc"],
+             "eml_sha256": meta["eml_sha256"]}
+    if meta.get("attachments"):
+        extra["attachments"] = meta["attachments"]
+    msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
+    text = f"✅ Sent draft {did} to {', '.join(rcpts)}{cc_note(meta['cc'])}: {subject} (Gmail id {msg_id})."
+    if token["a"] == "allow":
+        allowlist = load_allowlist()
+        add = [a for a in rcpts if a not in allowlist]
+        until = now + TEMP_ALLOW_DAYS * 86400
+        with Lock("email-pending"):
+            temp = housekeeping(now)
+            temp.update({a: until for a in add})
+            save_temp_allowlist(temp)
+        log_event("temp-allow", add, subject, draft=did, until=utc(until))
+        if add:
+            text += f" Allowed {', '.join(add)} until {utc(until)}."
+    return text
+
+
+def cmd_approval(stdin):
+    """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
+    {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
+    code = 0
+    try:
+        try:
+            token = json.loads(stdin.read(4096))
+        except ValueError:
+            raise Refused("not a well-formed approval") from None
+        text = apply_approval(token)
+    except (ValueError, KeyError, TypeError, OSError) as e:  # e.g. a damaged draft file
+        code, text = 1, f"✉️ Email not sent: internal error ({e.__class__.__name__}: {e})"
+    except Refused as e:
+        code, text = 3, f"✉️ Email not sent: {e}"
+        try:
+            log_event("approval-refused", [], "", reason=str(e))
+        except OSError:
+            pass
+    except Failed as e:
+        code, text = 1, f"✉️ Email not sent: {e}"
+    notified = True
+    try:
+        invoke_bot({"email_notice": {"text": text}})
+    except Failed:
+        notified = False
+    print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
+    return code
+
+
+def cmd_discard(did):
+    if not DRAFT_ID.fullmatch(did or ""):
+        raise Refused(f"{did!r} isn't a draft id (12 hex digits; see --list-pending)")
+    with Lock("email-pending"):
+        housekeeping()
+        if not os.path.lexists(draft_file(did)):
+            raise Refused(f"draft {did} isn't pending")
+        meta = json.loads(read_private(draft_file(did)))
+        used = dict(meta, used={"action": "discard", "by": os.environ.get("SUDO_USER") or "root",
+                                "at": int(time.time())})
+        used.pop("body", None)
+        write_private(draft_file(did, "used.json"), json.dumps(used, ensure_ascii=False))
+        for kind in ("json", "eml"):
+            if os.path.lexists(draft_file(did, kind)):
+                os.unlink(draft_file(did, kind))
+    log_event("discarded", meta["to"], meta["subject"], draft=did, by=used["used"]["by"])
+    return f"Discarded draft {did} (its Telegram buttons no longer work)."
+
+
+def cmd_list_pending():
+    with Lock("email-pending"):
+        housekeeping()
+        drafts = pending_drafts()
+    if not drafts:
+        return "(no drafts waiting)"
+    return "\n".join(f"{m['id']}  to {', '.join(m['to'])}  \"{m['subject']}\"  expires {utc(m['expires'])}"
+                     for m in drafts)
+
+
+def cmd_set_from(addr):
+    need_owner("--set-from")
+    settings = load_settings()
+    if addr.strip().lower() in ("", "none", "-"):
+        settings.pop("from", None)
+        msg = "External mail goes out from the bot account's own address."
+    else:
+        settings["from"] = clean_address(addr)
+        msg = (f"External mail goes out From {settings['from']} (needs Gmail 'Send mail as' on the bot account, "
+               "README: Email (Gmail); otherwise Gmail uses the bot's own address).")
+    write_private(path("email-settings.json"), json.dumps(settings, indent=1) + "\n")
+    return msg
+
+
+def cmd_new_approval_key():
+    """Owner only (make email-approval-key over SSM Run Command): a new key in approval.key, printed once
+    for the laptop to put in the Lambda-only SSM parameter."""
+    need_owner("--new-approval-key")
+    key = secrets.token_hex(32)
+    write_private(path("approval.key"), key + "\n")
+    return key
 
 
 # ---- setup (owner, interactive) ----------------------------------------------------------------
@@ -703,16 +1245,42 @@ def cmd_add(addr):
     need_owner("--add-recipient")
     a = clean_address(addr)
     allow = load_allowlist()
+    drop_temporary(a)  # permanent now
     if a in allow:
         return f"{a} is already allowed."
     save_allowlist(allow + [a])
     return f"Added {a}. Allowlist: {', '.join(allow + [a])}"
 
 
+def drop_temporary(a):
+    """Remove a from the temporary allowlist; True if it was there."""
+    with Lock("email-pending"):
+        temp = housekeeping()
+        if a not in temp:
+            return False
+        del temp[a]
+        save_temp_allowlist(temp)
+        return True
+
+
+def list_recipients():
+    allow = load_allowlist()
+    with Lock("email-pending"):
+        temp = housekeeping()
+    lines = list(allow) or ["(allowlist is empty)"]
+    lines += [f"{a}  (temporary, until {utc(t)})" for a, t in sorted(temp.items()) if a not in allow]
+    sender = load_settings().get("from")
+    if sender:
+        lines.append(f"(external mail goes out From {sender})")
+    return "\n".join(lines)
+
+
 def cmd_remove(addr):
     need_owner("--remove-recipient")
     a = clean_address(addr)
     allow = load_allowlist()
+    if drop_temporary(a) and a not in allow:
+        return f"Removed {a} from the temporary allowlist."
     if a not in allow:
         return f"{a} isn't in the allowlist."
     allow.remove(a)
@@ -732,8 +1300,18 @@ def parser():
     mode.add_argument("--list-recipients", action="store_true", help="print the allowlist")
     mode.add_argument("--add-recipient", metavar="ADDR", help="allow an address (owner, interactive)")
     mode.add_argument("--remove-recipient", metavar="ADDR", help="disallow an address (owner, interactive)")
+    mode.add_argument("--list-pending", action="store_true", help="drafts waiting for the owner's approval")
+    mode.add_argument("--discard", metavar="ID", help="drop a pending draft")
+    mode.add_argument("--set-from", metavar="ADDR", help="From for external mail, or 'none' (owner)")
+    mode.add_argument("--new-approval-key", action="store_true",
+                      help="new Telegram approval key, printed once (owner: make email-approval-key)")
+    mode.add_argument("--approval", action="store_true",
+                      help="apply a signed Telegram approval read from stdin (the chat bridge runs this)")
     p.add_argument("--to", action="append", default=[], metavar="ADDR",
-                   help="recipient (repeatable; must be allowlisted; default: the owner)")
+                   help="recipient (repeatable; default: the owner). Anyone not on the allowlist makes it a "
+                        "draft the owner approves in Telegram")
+    p.add_argument("--propose", action="store_true",
+                   help="always ask the owner in Telegram first, even for allowlisted recipients")
     p.add_argument("--subject", help="subject line")
     p.add_argument("--body", help="body text (otherwise read from stdin)")
     p.add_argument("--html", action="store_true", help="the body is HTML")
@@ -744,46 +1322,52 @@ def parser():
 
 
 def run(argv, stdin=None):
+    """Returns the exit code (None: 0)."""
     args = parser().parse_args(argv)
-    modes = args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
-    if modes and (args.to or args.subject or args.body or args.html or args.attach):
-        parser().error("--to/--subject/--body/--html/--attach are only for sending")
+    modes = (args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
+             or args.list_pending or args.discard or args.set_from is not None or args.new_approval_key
+             or args.approval)
+    if modes and (args.to or args.subject or args.body or args.html or args.attach or args.propose):
+        parser().error("--to/--subject/--body/--html/--attach/--propose are only for sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending,
+              "new_approval_key": cmd_new_approval_key}
+    for name, fn in simple.items():
+        if getattr(args, name):
+            print(fn())
+            return None
+    for name, fn in {"add_recipient": cmd_add, "remove_recipient": cmd_remove, "discard": cmd_discard,
+                     "set_from": cmd_set_from}.items():
+        if getattr(args, name) is not None:
+            print(fn(getattr(args, name)))
+            return None
     if args.setup:
         cmd_setup()
-        return
-    if args.list_recipients:
-        allow = load_allowlist()
-        print("\n".join(allow) if allow else "(allowlist is empty)")
-        return
-    if args.add_recipient:
-        print(cmd_add(args.add_recipient))
-        return
-    if args.remove_recipient:
-        print(cmd_remove(args.remove_recipient))
-        return
+        return None
+    if args.approval:
+        return cmd_approval(stdin)
     if args.test:
         body = (f"Test email from ra-email on {socket.gethostname()} at "
                 f"{datetime.datetime.now().astimezone():%Y-%m-%d %H:%M %Z}. Sending works.\n")
-        rcpts, msg_id = send([], "ra-email test", body.encode())
+        print(send([], "ra-email test", body.encode()))
     else:
         if not args.subject:
             parser().error("--subject is required")
         if args.body is not None:
             raw = args.body.encode("utf-8", "surrogateescape")
         else:
-            stdin = sys.stdin.buffer if stdin is None else stdin
             if stdin.isatty():
                 parser().error("give the body with --body TEXT or on stdin (cat FILE | sudo ra-email ...)")
             raw = stdin.read(MAX_BODY + 1)
-        rcpts, msg_id = send(args.to, args.subject, raw, args.html, args.attach)
-    print(f"Sent to {', '.join(rcpts)} (Gmail id {msg_id}).")
+        print(send(args.to, args.subject, raw, args.html, args.attach, args.propose))
+    return None
 
 
 def main(argv=None):
     try:
-        run(sys.argv[1:] if argv is None else argv)
+        code = run(sys.argv[1:] if argv is None else argv)
     except Refused as e:
         print(f"ra-email: refused: {e}", file=sys.stderr)
         return 3
@@ -793,7 +1377,7 @@ def main(argv=None):
     except (KeyboardInterrupt, EOFError):
         print("\nra-email: cancelled", file=sys.stderr)
         return 1
-    return 0
+    return code or 0
 
 
 if __name__ == "__main__":

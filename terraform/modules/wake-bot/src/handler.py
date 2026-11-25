@@ -12,13 +12,17 @@ Two entry points on one Lambda Function URL:
                    X-Wake-Token header.
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
-"chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge).
+"chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
+"email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist).
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
   {"task_request": ...}     the host's agent-tasks tool (create/list/cancel)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
+  {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
+  {"email_notice": ...}     host's ra-email: the outcome of an approved email
+The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 `make telegram-setup` / `make wake-shortcut`, never by Terraform.
@@ -140,7 +144,9 @@ def telegram_reply(chat_id, text, **extra):
 
 def handle_telegram(event, headers):
     if not same(headers.get("x-telegram-bot-api-secret-token"), secret("telegram-webhook-secret")):
-        return http(401, "unauthorized")
+        _secrets.pop("telegram-webhook-secret", None)  # rotated (make telegram-setup)? read it once more
+        if not same(headers.get("x-telegram-bot-api-secret-token"), secret("telegram-webhook-secret")):
+            return http(401, "unauthorized")
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
         cq = update["callback_query"]
@@ -150,6 +156,9 @@ def handle_telegram(event, headers):
         if data.startswith("deploy:"):
             import deploy
             return deploy.handle_callback(cq)
+        if data.startswith("email:"):
+            import email_approval
+            return email_approval.handle_callback(cq)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
@@ -348,7 +357,9 @@ def follow_up(chat_id):
 
 def handle_shortcut(event, headers):
     if not same(headers.get("x-wake-token"), secret("wake-token")):
-        return http(401, "unauthorized")
+        _secrets.pop("wake-token", None)  # rotated (make wake-shortcut FLAGS=--rotate)? read it once more
+        if not same(headers.get("x-wake-token"), secret("wake-token")):
+            return http(401, "unauthorized")
     action = ((event.get("queryStringParameters") or {}).get("action") or "status").lower()
     if action == "wake":
         reply, _ = do_wake()
@@ -391,6 +402,12 @@ def handler(event, context):
     if "task_request" in event:
         import tasks
         return tasks.handle_request(event["task_request"])
+    if "email_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["email_proposal"])
+    if "email_notice" in event:
+        import email_approval
+        return email_approval.handle_notice(event["email_notice"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:
