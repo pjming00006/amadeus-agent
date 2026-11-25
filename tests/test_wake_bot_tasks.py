@@ -5,22 +5,18 @@ fake EventBridge Scheduler, SQS and Telegram. No network, no AWS.
 
 import json
 import os
-import pathlib
 import re
-import sys
 import types
 import unittest
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-# No __pycache__ inside src/ or host/: Terraform zips those directories.
-sys.dont_write_bytecode = True
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
-sys.path.insert(0, str(ROOT / "host/lib"))
+import support
+
+support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
-sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))
+support.stub_boto3()
 import handler as h  # noqa: E402
 import tasks  # noqa: E402
 import telegram_bridge as tb  # noqa: E402

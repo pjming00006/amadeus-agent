@@ -5,7 +5,7 @@ calls per /bill (GetCostAndUsage + GetCostForecast), $0.01 each. Cost Explorer
 works in UTC dates with an exclusive End, and its data lags about a day.
 """
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 import boto3
 

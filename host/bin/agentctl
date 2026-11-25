@@ -345,9 +345,13 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ensure_bwrap
-  ln -sf "$RA_ROOT/bin/agent-tasks" /usr/local/bin/agent-tasks
-  ln -sf "$RA_ROOT/bin/deploy-logs" /usr/local/bin/deploy-logs
-  ln -sf "$RA_ROOT/bin/agent-dev" /usr/local/bin/agent-dev
+  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ra-sleep (a
+  # root-owned copy, see ensure_sudoers).
+  local tool
+  for tool in "$RA_ROOT"/bin/*; do
+    case "${tool##*/}" in agentctl | ra-sleep) continue ;; esac
+    ln -sf "$tool" "/usr/local/bin/${tool##*/}"
+  done
   ensure_swap
   ensure_user
   ensure_shared_memory
