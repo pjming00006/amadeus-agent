@@ -175,7 +175,8 @@ def next_run(expr, now=None):
 
 
 def relative(when, now):
-    mins = int((when - now).total_seconds() // 60)
+    # In UTC: same-zone aware datetimes subtract in wall-clock time, off by an hour across DST.
+    mins = int((when.astimezone(timezone.utc) - now.astimezone(timezone.utc)).total_seconds() // 60)
     if mins < 1:
         return "in under a minute" if mins >= 0 else "in the past"
     d, rest = divmod(mins, 1440)
@@ -184,15 +185,19 @@ def relative(when, now):
     return "in " + " ".join(parts)
 
 
-def next_run_text(expr, now=None):
-    """'Tue Nov 24 20:30 PST (in 1h 2m)', or a plain explanation for rate()."""
+def next_run_text(expr, now=None, end=None):
+    """'Tue Nov 24 20:30 PST (in 1h 2m)', or a plain explanation for rate(). end: the
+    schedule's EndDate (--until), after which it never runs."""
     now = now or now_local()
     when = next_run(expr, now)
     if when is None:
         if expr.startswith("rate("):
             return f"{expr[5:-1]} after it's switched on, then every {expr[5:-1]}"
         return None
-    return f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
+    shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()}"
+    if end is not None and when > end:
+        return f"none: the next time ({shown}) is after the until date {end.astimezone(tz()):%Y-%m-%d}"
+    return f"{shown} ({relative(when, now)})"
 
 
 def mismatch_warning(summary, expr, now=None):
@@ -291,7 +296,7 @@ def as_dict(s, t):
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT, "prompt": t.get("prompt"),
-        "next_run": next_run_text(s["ScheduleExpression"]),
+        "next_run": next_run_text(s["ScheduleExpression"], end=s.get("EndDate")),
     }
 
 
@@ -457,7 +462,7 @@ def handle_command(cmd, text, chat_id, user_id):
         else:
             expr, summary, until = parse_every(spec)
         task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True)
-        nxt = next_run_text(expr)
+        nxt = next_run_text(expr, end=end_of_day_utc(until) if until else None)
         return (f"⏰ Scheduled {task_id}: {summary} ({TZ_NAME}).\n"
                 + (f"Next run: {nxt}\n" if nxt else "") + f"/cancel {task_id} to stop it.")
     except ValueError as e:

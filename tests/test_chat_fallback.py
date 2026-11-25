@@ -310,6 +310,21 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertIn("claude hit its usage limit (resets 9pm (UTC)).", text)
         self.assertIn("isn't available", text)
 
+    def test_new_during_fallback_check_suppresses_the_offer(self):
+        self.limited.add("claude")
+        turn = tb.Turn("1")
+        tb.logged_in = lambda agent: (turn.abort(), True)[1]  # /new lands while logged_in runs
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "hi"}, turn)
+        self.assertEqual(self.tg.sent, [], "no stale 'hit its usage limit' offer after /new")
+        self.assertNotIn("stalled", self.state.get("1", {}))
+
+    def test_switch_keeps_the_new_watermark(self):
+        tb.new_conversation(self.state, "1", "/new", tb.chat_agents(), sent=500)
+        self.limited.add("claude")
+        self.say("hi")
+        self.say("", command="fallback", agent="codex")
+        self.assertEqual((self.state["1"]["agent"], self.state["1"]["new_at"]), ("codex", 500))
+
     def test_fallback_command_from_unknown_user_is_ignored(self):
         tb.handle(self.tg, {USER}, self.state,
                   {"chat_id": 1, "user_id": "999", "text": "", "command": "fallback", "agent": "codex"})

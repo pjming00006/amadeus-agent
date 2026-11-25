@@ -332,7 +332,12 @@ flowchart LR
   sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
   messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
   message) and replies "New conversation with X" ("Stopped the unfinished reply." if one was killed). A
-  message after `/new` becomes the next turn. Scheduled task runs aren't conversation and are left alone,
+  message after `/new` becomes the next turn. The chat queue is a standard SQS queue (no ordering), so
+  `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
+  chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
+  older `/new` delivered late changes nothing; a message sent after the `/new` that the worker had already
+  started is restarted in the new conversation instead of being lost. A killed turn whose output pipes
+  stay open (a detached child) is given up on after 10 s, so the worker can't hang. Scheduled task runs aren't conversation and are left alone,
   and background dev jobs run in their own service.
 - `/agent` reads the chat state under the same lock as `/new` and the worker, so it's right straight
   after a `/new`.

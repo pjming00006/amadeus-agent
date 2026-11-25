@@ -36,12 +36,13 @@ class FakeSQS:
         self.lock = threading.Lock()
         self.seq = 0
 
-    def send(self, text, **extra):
+    def send(self, text, sent=None, **extra):
+        """sent: SentTimestamp override, to simulate SQS delivering out of order."""
         with self.lock:
             self.seq += 1
             mid = f"m{self.seq}"
             body = {"chat_id": 1, "user_id": USER, "text": text, "message_id": self.seq, **extra}
-            self.messages[mid] = {"body": json.dumps(body), "sent": self.seq, "visible_at": 0}
+            self.messages[mid] = {"body": json.dumps(body), "sent": sent or self.seq, "visible_at": 0}
             return mid
 
     def receive_message(self, QueueUrl, MaxNumberOfMessages, WaitTimeSeconds, AttributeNames):
@@ -237,7 +238,8 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("reply to first", self.tg.texts(), "a killed turn sends nothing")
         self.assertIn("⏰ t1 · Daily\n\nreply to do the task", self.tg.texts())
         self.assertIn("reply to third", self.tg.texts())
-        self.assertEqual(self.chat_state(), {"agent": "fake", "session": None}, "nothing saved from the killed turn")
+        self.assertEqual(self.chat_state(), {"agent": "fake", "session": None, "new_at": 9},
+                         "nothing saved from the killed turn")
         self.pump(lambda: not self.sqs.messages)
 
     def test_new_does_not_stop_a_scheduled_task(self):
@@ -275,6 +277,53 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("reply to first", self.tg.texts())
         self.assertIn("New conversation with other. Stopped the unfinished reply.", self.tg.texts())
 
+    # --- /new vs SQS reordering (standard queue: no ordering guarantee) ---
+
+    def test_older_new_received_after_a_newer_message_started_reruns_it(self):
+        self.agent_delay = 5.0
+        self.sqs.send("hello", sent=1000)  # sent after the /new, but received first
+        self.pump(lambda: self.agent_log == ["hello"])
+        self.agent_delay = 0.05
+        self.sqs.send("/new", sent=900)
+        self.pump(lambda: "reply to hello" in self.tg.texts())
+        self.assertEqual(self.tg.texts(), ["New conversation with fake.", "reply to hello"],
+                         "not 'Stopped the unfinished reply': the newer message isn't lost")
+        self.assertEqual((self.aborted, self.agent_log), (["hello"], ["hello", "hello"]))
+        chat = self.chat_state()
+        self.assertEqual((chat["session"], chat["new_at"], len(chat["history"])), ("sess", 900, 2))
+
+    def test_message_sent_before_new_but_received_after_is_dropped(self):
+        self.sqs.send("/new", sent=1000)
+        self.pump(lambda: "New conversation with fake." in self.tg.texts())
+        self.sqs.send("old", sent=900)
+        self.sqs.send("", sent=950, command="fallback", agent="fake")  # an old Continue tap
+        self.sqs.send("fresh", sent=1100)
+        self.pump(lambda: "reply to fresh" in self.tg.texts())
+        self.pump(lambda: not self.sqs.messages)
+        self.assertEqual(self.agent_log, ["fresh"])
+        self.assertEqual(self.tg.texts(), ["New conversation with fake.", "reply to fresh"])
+
+    def test_older_new_after_a_newer_new_is_ignored(self):
+        tb.chat_agents = lambda: ["fake", "other"]
+        self.agent_delay = 0.05
+        self.sqs.send("/new other", sent=1000)
+        self.sqs.send("hi", sent=1100)
+        self.pump(lambda: "[other] reply to hi" in self.tg.texts())
+        self.sqs.send("/new", sent=900)  # e.g. its delete failed and SQS redelivered it
+        self.pump(lambda: not self.sqs.messages)
+        chat = self.chat_state()
+        self.assertEqual((chat["agent"], chat["session"]), ("other", "sess"), "conversation kept")
+        self.assertEqual(self.tg.texts().count("New conversation with other."), 1)
+        self.assertEqual(len(self.tg.texts()), 2)
+
+    def test_repeated_new_with_message_after_restart_queues_it_without_reset(self):
+        self.agent_delay = 0.05
+        self.bridge.state["1"] = {"agent": "fake", "session": None, "new_at": 1000}
+        self.sqs.send("/new fake hello", sent=1000)  # applied before a restart; hello never ran
+        self.pump(lambda: "reply to hello" in self.tg.texts())
+        self.assertEqual(self.tg.texts(), ["reply to hello"])
+        self.assertEqual(self.agent_log, ["hello"])
+
     def test_unknown_command_is_answered_immediately(self):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
@@ -294,6 +343,11 @@ class BridgeTest(unittest.TestCase):
 FAKE_PROVIDER = r"""
 provider_chat() {
   cat >"$OUT/stdin"
+  if [ -n "${DETACHED:-}" ]; then
+    setsid sleep 60 &   # leaves the process group but keeps stdout/stderr open
+    echo $! >"$OUT/child"
+    wait
+  fi
   if [ -n "${SLOW:-}" ]; then
     sleep 60 &
     echo $! >"$OUT/child"
@@ -320,6 +374,44 @@ class RunAgentTest(unittest.TestCase):
         os.environ["OUT"] = str(self.tmp)
         self.addCleanup(os.environ.pop, "OUT", None)
         self.addCleanup(os.environ.pop, "SLOW", None)
+        self.addCleanup(os.environ.pop, "DETACHED", None)
+
+    def wait_for_child(self):
+        child, start = self.tmp / "child", time.monotonic()
+        while not child.exists() or not child.read_text().strip():
+            self.assertLess(time.monotonic() - start, 10)
+            time.sleep(0.02)
+        pid = int(child.read_text())
+        self.addCleanup(lambda: os.kill(pid, 9) if pathlib.Path(f"/proc/{pid}").exists() else None)
+        return pid
+
+    def patch(self, **kw):
+        for k, v in kw.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+
+    def test_abort_does_not_hang_on_a_detached_descendant(self):
+        self.patch(KILL_WAIT=0.3)
+        os.environ["DETACHED"] = "1"
+        turn, result = tb.Turn("1"), {}
+        t = threading.Thread(target=lambda: result.update(r=tb.run_agent("fake", None, "hi", turn=turn)))
+        t.start()
+        self.wait_for_child()
+        start = time.monotonic()
+        turn.abort()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "the worker hung on pipes held by a detached process")
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(result["r"], (None, "", None))
+
+    def test_timeout_kills_and_does_not_hang(self):
+        self.patch(KILL_WAIT=0.3, RUN_TIMEOUT=0.5)
+        os.environ["DETACHED"] = "1"
+        start = time.monotonic()
+        session, reply, limit = tb.run_agent("fake", None, "hi")
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIsNone(session)
+        self.assertIn("took longer than", reply)
 
     def test_message_starts_with_fresh_now_line_and_reply_has_none(self):
         session, reply, limit = tb.run_agent("fake", None, "remind me at 8:30pm")

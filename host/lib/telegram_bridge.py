@@ -61,6 +61,7 @@ RA_NAME = os.environ.get("RA_NAME", "remote-agent")
 HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
 RUN_TIMEOUT = 30 * 60
+KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
 INSTRUCTIONS = RA_ROOT / "lib/agent-tasks.md"
 TIMEZONE = "UTC"  # replaced from the chat config at startup
@@ -226,10 +227,11 @@ class Turn:
 
     lock guards chat state, shared by the main thread (/new, /agent) and the worker.
     kind is "chat" (a turn of the chat's one conversation; /new aborts it) or "task"
-    (a scheduled run: never aborted)."""
+    (a scheduled run: never aborted). sent is the message's SQS SentTimestamp: a /new only
+    aborts or drops what was sent before it (SQS doesn't keep order)."""
 
-    def __init__(self, key=None, kind="chat", lock=None):
-        self.key, self.kind = key, kind
+    def __init__(self, key=None, kind="chat", lock=None, sent=0, body=None):
+        self.key, self.kind, self.sent, self.body = key, kind, sent, body
         self.lock = lock or threading.RLock()
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.committed = False  # its result is already saved: too late to abort
@@ -270,15 +272,46 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None):
         return None, f"{agent} couldn't start: {e}", None
     if turn:
         turn.started(p)
-    try:
-        out, err = p.communicate(with_now(text), timeout=RUN_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        kill_group(p)
-        p.communicate()
-        return None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None
+    out, err, timed_out = collect(p, with_now(text), turn)
     if turn and turn.aborted:
         return None, "", None
+    if timed_out:
+        return None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None
     return parse_reply(agent, p.returncode, out, err)
+
+
+def collect(p, text, turn=None):
+    """p.communicate(text) that also gives up on a killed turn: after RUN_TIMEOUT (kills the
+    group) or turn.abort(), it waits at most KILL_WAIT for the output pipes to close. A
+    descendant that left the process group (setsid) could otherwise hold them open and stall
+    the single worker. -> (stdout, stderr, timed_out)."""
+    deadline = time.monotonic() + RUN_TIMEOUT
+    killed_at, timed_out, data = None, False, text
+    while True:
+        try:
+            out, err = p.communicate(data, timeout=0.5)
+            return out, err, timed_out
+        except subprocess.TimeoutExpired:
+            data = None  # input is sent once; retrying communicate keeps all output
+        now = time.monotonic()
+        if killed_at is None and now > deadline:
+            timed_out = True
+            kill_group(p)
+        if killed_at is None and (timed_out or (turn and turn.aborted)):
+            killed_at = now
+        if killed_at is not None and now - killed_at > KILL_WAIT:
+            for f in (p.stdin, p.stdout, p.stderr):
+                try:
+                    if f:
+                        f.close()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
+            return "", "", timed_out
 
 
 def usage_limit(text):
@@ -392,7 +425,7 @@ def handle(tg, allowed, state, msg, turn=None):
         return
 
     with turn.lock:
-        if turn.aborted:
+        if turn.aborted or older_than_new(state, key, turn):
             return
         chat = state.setdefault(key, new_chat())
         agent, session = chat["agent"], chat["session"]
@@ -401,6 +434,9 @@ def handle(tg, allowed, state, msg, turn=None):
         return
 
     session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn)
+    # Worked out before committing (logged_in can take seconds), so the offer goes out right
+    # after the commit and can't trail a /new that arrives in the meantime.
+    fb = pick_fallback(agent, agents) if limit is not None and not turn.aborted else None
     with turn.lock:
         if turn.aborted:  # /new threw this turn away while it ran
             log(f"chat {key}: turn stopped by /new; nothing sent or saved")
@@ -417,7 +453,7 @@ def handle(tg, allowed, state, msg, turn=None):
             remember(chat, "assistant", reply, agent)
         save_state(state)
     if limit is not None:
-        offer_fallback(tg, msg, agent, limit)
+        offer_fallback(tg, msg, agent, limit, fb)
         return
     tg.send(chat_id, labeled(agent, reply), reply_to=msg.get("message_id"))
 
@@ -443,11 +479,10 @@ def no_fallback_reason(agent):
             "No fallback agent is set up (agent_settings.chat_fallback).")
 
 
-def offer_fallback(tg, msg, agent, limit):
+def offer_fallback(tg, msg, agent, limit, fb):
     """The agent hit its usage limit (the unanswered message is already kept as "stalled"):
-    offer to continue with the fallback."""
+    offer to continue with fb (pick_fallback's choice, or None)."""
     head = limit_note(agent, limit) + "."
-    fb = pick_fallback(agent, chat_agents())
     if fb:
         tg.send(msg["chat_id"], head, reply_to=msg.get("message_id"),
                 buttons=[(f"Continue with {fb}", f"chat:fallback:{fb}"), ("Wait", "chat:wait")])
@@ -465,7 +500,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         tg.send(chat_id, f"Agent '{agent}' can't chat here ({', '.join(agents)}).")
         return
     with turn.lock:
-        if turn.aborted:
+        if turn.aborted or older_than_new(state, key, turn):
             return
         old = state.get(key) or {}
         stalled = old.get("stalled")
@@ -474,6 +509,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             history = list(old.get("history") or [])
             last = stalled.get("text")
             state[key] = {"agent": agent, "session": None, "history": list(history)}
+            if old.get("new_at"):
+                state[key]["new_at"] = old["new_at"]
             save_state(state)
         else:
             current = old.get("agent") or default_agent()
@@ -483,6 +520,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         return
     resets = stalled.get("resets")
     back = f"{prev} resets {resets}; " if resets else ""
+    if turn.aborted:  # a /new came in since: don't announce a switch it already undid
+        return
     tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context. "
                      f"{back}/new {prev} switches back.")
     session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn)
@@ -505,19 +544,38 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     tg.send(chat_id, labeled(agent, reply))
 
 
-def new_conversation(state, key, text, agents):
-    """/new [agent] [message]: resets the chat (new conversation, no history, nothing stalled).
-    The first word picks the agent only if it names one. Returns (agent, message or "").
-    The caller holds the state lock."""
+def older_than_new(state, key, turn):
+    """True for a chat message or "Continue with" tap sent before the chat's latest /new
+    (SQS can deliver it after the /new): it belongs to the thrown-away conversation."""
+    new_at = (state.get(key) or {}).get("new_at") or 0
+    if turn.sent and turn.sent < new_at:
+        log(f"chat {key}: dropped a message sent before the latest /new")
+        return True
+    return False
+
+
+def parse_new(text, agents):
+    """'/new [agent] [message]' -> (agent or None, message or "")."""
     parts = text.split(None, 1)
     rest = parts[1].strip() if len(parts) > 1 else ""
     first = rest.split(None, 1)[0].lower() if rest else ""
     if first in agents:
-        want, rest = first, rest[len(first):].strip()
-    else:
+        return first, rest[len(first):].strip()
+    return None, rest
+
+
+def new_conversation(state, key, text, agents, sent=0):
+    """/new [agent] [message]: resets the chat (new conversation, no history, nothing stalled).
+    The first word picks the agent only if it names one. Returns (agent, message or "").
+    sent (the /new's SentTimestamp) is kept as the chat's "new_at" watermark: anything sent
+    before it is dropped. The caller holds the state lock."""
+    want, rest = parse_new(text, agents)
+    if not want:
         current = (state.get(key) or {}).get("agent")
         want = current if current in agents else default_agent()
     state[key] = new_chat(want)
+    if sent:
+        state[key]["new_at"] = sent
     save_state(state)
     return want, rest
 
@@ -739,24 +797,46 @@ class Bridge:
         chat_id = body["chat_id"]
         key, agents, dropped, stopped = str(chat_id), chat_agents(), [], False
         with self.lock:
+            new_at = (self.state.get(key) or {}).get("new_at") or 0
+            if sent and sent <= new_at:
+                # Older than the chat's latest /new (SQS reordering), or this very /new again
+                # after a bridge restart: never reset a conversation a newer message started.
+                # A repeated "/new <message>" whose message hasn't run yet still queues it.
+                rest = parse_new(text, agents)[1] if sent == new_at else ""
+                if rest:
+                    with self.cond:
+                        self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
+                        self.cond.notify()
+                else:
+                    self.delete(receipt)
+                log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
+                return
             with self.cond:
                 cur = self.current
                 if cur and cur.key == key and cur.kind == "chat" and not cur.committed:
                     cur.abort()
-                    stopped = True
+                    if cur.sent <= sent:
+                        stopped = True
+                    else:
+                        # Sent after this /new but received first (SQS doesn't keep order):
+                        # it belongs to the new conversation, so run it again there. Its SQS
+                        # message is already deleted, so this copy lives in memory only.
+                        self.pending[f"rerun-{mid}"] = {"handle": None, "sent": cur.sent, "body": cur.body}
+                        self.cond.notify()
                 for other, item in list(self.pending.items()):
                     b = item["body"]
                     if str(b.get("chat_id")) == key and not b.get("task") and item["sent"] <= sent:
                         del self.pending[other]
                         self.done.append(other)
                         dropped.append(item["handle"])
-            want, rest = new_conversation(self.state, key, text, agents)
+            want, rest = new_conversation(self.state, key, text, agents, sent)
             if rest:  # the message after /new is the conversation's first turn
                 with self.cond:
                     self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
                     self.cond.notify()
         for h in dropped:
-            self.delete(h)
+            if h:  # None: an in-memory re-run (see above), nothing in SQS
+                self.delete(h)
         if not rest:
             self.delete(receipt)
         reply = f"New conversation with {want}."
@@ -800,7 +880,8 @@ class Bridge:
             item = self.pending.pop(mid)
             self.done.append(mid)
             body = item["body"]
-            self.current = Turn(str(body.get("chat_id")), "task" if body.get("task") else "chat", self.lock)
+            self.current = Turn(str(body.get("chat_id")), "task" if body.get("task") else "chat", self.lock,
+                                item["sent"], body)
             self.busy_since = time.monotonic()
             return item, self.current
 
@@ -808,7 +889,8 @@ class Bridge:
         while True:
             item, turn = self.next_message()
             # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
-            self.delete(item["handle"])
+            if item["handle"]:
+                self.delete(item["handle"])
             try:
                 handle(self.tg, self.allowed, self.state, item["body"], turn)
             except Exception as e:  # noqa: BLE001

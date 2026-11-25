@@ -106,6 +106,21 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(tasks.next_run_text("rate(6 hours)"), "6 hours after it's switched on, then every 6 hours")
         self.assertIsNone(tasks.next_run_text("cron(0 9 L * ? *)"))  # unusual syntax: just not shown
 
+    def test_next_run_respects_until(self):
+        end = tasks.end_of_day_utc("2026-11-24")  # until today, after today's 09:00 has passed
+        self.assertEqual(tasks.next_run_text("cron(0 9 ? * MON-FRI *)", end=end),
+                         "none: the next time (Wed Nov 25 09:00 PST) is after the until date 2026-11-24")
+        end = tasks.end_of_day_utc("2026-11-30")
+        self.assertEqual(tasks.next_run_text("cron(0 9 ? * MON-FRI *)", end=end), "Wed Nov 25 09:00 PST (in 14h 32m)")
+        reply = tasks.handle_command("every", "/every weekday 09:00 until 2026-11-24: x", 7, "42")
+        self.assertIn("Next run: none:", reply)
+        out = self.create(schedule="cron(0 9 1 * ? *)", summary="Monthly", until="2026-11-30")
+        self.assertTrue(out["next_run"].startswith("none: the next time (Tue Dec 1 09:00 PST)"), out)
+
+    def test_relative_time_across_dst(self):
+        now = datetime(2026, 10, 31, 12, 0, tzinfo=LA)  # PDT; DST ends Sun Nov 1 at 02:00
+        self.assertEqual(tasks.next_run_text("at(2026-11-01T12:00:00)", now), "Sun Nov 1 12:00 PST (in 1d 1h)")
+
     def test_mismatch_warning(self):
         warn = tasks.mismatch_warning
         # The 2026-11-24 bug: "8:30pm PT" converted to UTC, so it would have run Thursday morning.
