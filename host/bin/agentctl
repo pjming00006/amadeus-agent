@@ -8,7 +8,16 @@
 #   provider_serve     foreground process that serves sessions   (runs as agent user, inside tmux)
 # and optionally:
 #   provider_last_activity  epoch seconds of the agent's last activity (for idle auto-stop)
-#   provider_chat           one headless chat turn for the Telegram bridge (lib/telegram_bridge.py)
+#   provider_chat           one headless chat turn for the Telegram bridge and dev jobs:
+#                           message on stdin, optional conversation ID as $1; prints ONE JSON line
+#                           {"session_id": "...", "text": "...", "error": null|"..."} and, when the
+#                           provider's usage limit is hit, also "limited": true, "resets": "<text>"
+#                           (the bridge then offers to continue with a chat_fallback provider)
+#
+# Secondary chat providers: agent_settings.chat_fallback = "codex" (comma-separated)
+# lists extra providers that `install` installs too (provider_install as the agent
+# user). They serve Telegram chats only; Remote Control stays on agent_provider.
+# Log them in once from `make shell` (see README, "Chatting from Telegram").
 #
 # Everything provider-specific stays in that file. Switching providers means
 # changing `agent_provider` in Terraform and running `make deploy`.
@@ -63,10 +72,26 @@ provider_name() {
   printf '%s' "$p"
 }
 
+# Extra chat providers from settings.chat_fallback (comma-separated), minus the main one
+# and any without a providers/<name>/provider.sh.
+fallback_providers() {
+  local main p
+  main=$(provider_name)
+  jq -r '.settings.chat_fallback // empty' "$CONFIG" 2>/dev/null | tr ',' '\n' | while read -r p; do
+    p=$(printf '%s' "$p" | tr -d '[:space:]')
+    [ -n "$p" ] && [ "$p" != "$main" ] || continue
+    if [ -f "$RA_ROOT/providers/$p/provider.sh" ]; then echo "$p"; else log "chat_fallback: unknown provider '$p'"; fi
+  done
+}
+
 # Run a provider function as the agent user, with config + helpers loaded.
 as_agent() {
-  local fn=$1; shift
-  local p; p=$(provider_name)
+  as_provider "$(provider_name)" "$@"
+}
+
+# Same, for a given provider.
+as_provider() {
+  local p=$1 fn=$2; shift 2
   [ -f "$RA_ROOT/providers/$p/provider.sh" ] || die "unknown provider '$p' (no providers/$p/provider.sh)"
   local cmd="set -euo pipefail; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
   if [ "$(id -un)" = "$AGENT_USER" ]; then
@@ -213,6 +238,13 @@ cmd_install() {
   ensure_user
   log "installing provider $(provider_name)"
   as_agent provider_install
+  local fb
+  for fb in $(fallback_providers); do
+    log "installing chat fallback provider $fb"
+    as_provider "$fb" provider_install || log "warning: installing $fb failed; Telegram fallback to it won't work"
+    as_provider "$fb" provider_status >/dev/null 2>&1 ||
+      log "$fb not logged in yet: make shell, then: sudo agentctl login $fb"
+  done
   install_unit
   if ! as_agent provider_status >/dev/null 2>&1; then
     log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
@@ -284,6 +316,12 @@ cmd_update() {
 cmd_login() {
   need_root login
   [ -t 0 ] || die "login is interactive; run it from an SSM session (make login)"
+  # agentctl login <provider>: log in a chat_fallback provider; the main service keeps running.
+  if [ -n "${1:-}" ] && [ "$1" != "$(provider_name)" ]; then
+    [ -f "$RA_ROOT/providers/$1/provider.sh" ] || die "unknown provider '$1'"
+    as_provider "$1" provider_login
+    return
+  fi
   systemctl stop "$UNIT" 2>/dev/null || true
   # Restart the service however login ends, including Ctrl-C.
   trap 'restart_service' EXIT
@@ -296,6 +334,10 @@ cmd_status() {
   if [ -f "$RESTART_FLAG" ]; then echo "restart pending since $(cat "$RESTART_FLAG")"; fi
   systemctl --no-pager --lines=0 status "$UNIT" || true
   as_agent provider_status || true
+  local fb
+  for fb in $(fallback_providers); do
+    echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
+  done
 }
 
 # Called by systemd inside tmux. Restarts the provider if it exits (e.g. the
@@ -406,7 +448,7 @@ cmd_clone() {
 case "${1:-}" in
   install) cmd_install "${2:-}" ;;
   update) cmd_update "${@:2}" ;;
-  login) cmd_login ;;
+  login) cmd_login "${2:-}" ;;
   status) cmd_status ;;
   serve) cmd_serve ;;
   idle-check) cmd_idle_check ;;
@@ -417,7 +459,7 @@ case "${1:-}" in
   restart) need_root restart; restart_service ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
     exit 2
     ;;
 esac

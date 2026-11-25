@@ -11,6 +11,9 @@ Two entry points on one Lambda Function URL:
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
+Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
+"chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge).
+
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
   {"task_request": ...}     the host's agent-tasks tool (create/list/cancel)
@@ -24,6 +27,7 @@ Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 import hmac
 import json
 import os
+import re
 import time
 import urllib.request
 from datetime import datetime, timezone
@@ -156,7 +160,10 @@ def handle_telegram(event, headers):
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
         cq = update["callback_query"]
-        if (cq.get("data") or "").startswith("deploy:"):
+        data = cq.get("data") or ""
+        if data.startswith("chat:"):
+            return handle_chat_callback(cq)
+        if data.startswith("deploy:"):
             import deploy
             return deploy.handle_callback(cq)
         import tasks
@@ -200,23 +207,57 @@ def forward_to_chat(chat_id, user_id, msg, text):
     """Queue a chat message for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, HELP)
-    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
+    note = queue_for_bridge({
         "chat_id": chat_id, "user_id": user_id, "text": text,
         "message_id": msg.get("message_id"), "date": msg.get("date"),
-    }))
+    })
+    return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
+
+
+def queue_for_bridge(body):
+    """Sends body to the chat queue and makes sure the host will run. Returns a note for
+    the user when the host isn't running yet, else None."""
+    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps(body))
     state = instance()["State"]["Name"]
     if state == "running":
-        return http(200, "ok")  # the bridge replies
+        return None
     if state == "stopped":
         ec2.start_instances(InstanceIds=[INSTANCE_ID])
-        return telegram_reply(chat_id, f"{HOST_LABEL} was asleep; waking it. I'll answer in a minute or two.")
+        return f"{HOST_LABEL} was asleep; waking it. I'll answer in a minute or two."
     if state == "pending":
-        return telegram_reply(chat_id, f"{HOST_LABEL} is starting; I'll answer shortly.")
+        return f"{HOST_LABEL} is starting; I'll answer shortly."
     if state == "stopping":
         invoke_self({"ensure_running": True})
-        return telegram_reply(chat_id, f"{HOST_LABEL} is shutting down; I'll start it again right after "
-                                       "and answer in a few minutes.")
-    return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; your message is queued.")
+        return f"{HOST_LABEL} is shutting down; I'll start it again right after and answer in a few minutes."
+    return f"{HOST_LABEL} is {state}; your message is queued."
+
+
+def handle_chat_callback(cq):
+    """Buttons under the bridge's "<agent> hit its usage limit" message:
+    chat:fallback:<agent>  queue a command for the bridge to continue with <agent>
+    chat:wait              just acknowledge; the user sends the message again later"""
+    user_id = str((cq.get("from") or {}).get("id", ""))
+    msg = cq.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait))", cq.get("data") or "")
+    if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
+        telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text="Not allowed.")
+        return http(200, "ok")
+    if m[1] and not CHAT_QUEUE_URL:
+        result = "Telegram chat isn't set up."
+    elif m[1]:
+        agent = m[2]
+        note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
+                                 "command": "fallback", "agent": agent,
+                                 "message_id": msg.get("message_id"), "date": msg.get("date")})
+        result = f"→ Continuing with {agent}…" + (f" {note}" if note else "")
+    else:
+        result = "OK, waiting. Send your message again after the reset."
+    telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=result[:190])
+    # Replace the buttons with the choice, so they can't be tapped twice.
+    return http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
+                                 "message_id": msg.get("message_id"),
+                                 "text": f"{msg.get('text', '')}\n\n{result}"}), "application/json")
 
 
 def host_report(chat_id, user_id, msg, text):

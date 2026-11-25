@@ -105,7 +105,7 @@ flowchart TB
   subgraph adapters["host/providers/NAME/provider.sh (one per agent)"]
     direction LR
     claude["claude<br/>install, login, status, serve,<br/>last_activity, chat"]
-    codex["codex<br/>install, login, status, serve,<br/>last_activity"]
+    codex["codex<br/>install, login, status, serve,<br/>last_activity, chat"]
     future["gemini / others<br/>(add an adapter)"]
   end
 
@@ -113,7 +113,7 @@ flowchart TB
 
   svc --> serve --> claude
   chat -->|"provider_chat (per chat: /new AGENT)"| claude
-  chat -.-> codex
+  chat -->|"usage-limit fallback (chat_fallback)"| codex
   chat -.-> future
   timer --> idlechk
   claude -->|agent runs it from chat| tasks
@@ -132,6 +132,26 @@ and Terraform never mention a specific agent.
 | `provider_serve` | Remote Control / tmux | `claude remote-control --name … --spawn … --capacity …` |
 | `provider_last_activity` | idle stop (optional) | newest transcript write in `~/.claude/projects` |
 | `provider_chat` | Telegram chat and scheduled tasks (optional) | `claude -p --output-format json [--resume ID] --permission-mode auto --append-system-prompt "$RA_INSTRUCTIONS"` |
+
+`provider_chat` takes the message on stdin and an optional conversation ID as `$1`, and prints one JSON
+line: `{"session_id", "text", "error"}`. When the provider's usage limit is hit it also adds
+`"limited": true` and `"resets": "<when, as the CLI words it>"` (claude: "You've hit your 5-hour/weekly
+limit · resets …"; codex: "You've hit your usage limit … try again at …"). The bridge uses that to offer
+the fallback agent (section 3).
+
+Codex's `provider_chat` is `codex exec --json --skip-git-repo-check -C DIR --sandbox MODE [-c
+developer_instructions=…] [resume ID] -`. It reads the JSONL events: `thread.started` (session id), the
+last `agent_message` item (reply), `turn.completed` (success) or `turn.failed` / top-level `error`
+(failure). `error` *items* are non-fatal warnings (e.g. "Code Mode is unavailable") and are ignored.
+Chats run in the `workspace-write` sandbox with network access on, so the agent can `git push` with the
+deploy keys but can't write outside its working directory (setting `codex_chat_sandbox`); dev-job
+reviewers get `read-only`. `RA_INSTRUCTIONS` goes in as `developer_instructions` (codex has no
+`--append-system-prompt`).
+
+**Secondary providers.** `agent_settings.chat_fallback = "codex"` (comma-separated) lists providers that
+`agentctl install` installs too (`provider_install` as the agent user) and `agentctl status` reports on.
+They only serve Telegram chats; Remote Control stays on `agent_provider`. Log one in with
+`sudo agentctl login codex` (runs its `provider_login`; the main service keeps running).
 
 Dev jobs reuse `provider_chat` with two extra variables: `RA_WORKDIR` (the job's git worktree) and
 `RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
@@ -185,7 +205,9 @@ flowchart TB
   in["Telegram update<br/>(webhook to /telegram)"] --> auth{"secret header OK<br/>and user on allowlist?"}
   auth -->|no| deny["'Not authorized, your ID is N'"]
   auth -->|yes| kind{"what is it?"}
-  kind -->|button tap| cb["task Confirm / Cancel<br/>enable or delete schedule"]
+  kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
+  kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
+  chatcb --> q
   kind -->|/wake /status /sleep /help| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
   kind -->|/tasks /cancel /at /every| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
   kind -->|/host| hoststate{"host running?"}
@@ -246,7 +268,39 @@ flowchart LR
 - One worker means chat messages run in order and at most one chat turn runs at a time.
 
 The bridge keeps one conversation per chat in `~/.local/state/remote-agent/telegram-chats.json` and
-continues it with `--resume` until you send `/new`.
+continues it with `--resume` until you send `/new`. Next to it, each chat keeps its last 10 messages
+(user and agent, each cut to 1500 characters) for a usage-limit handoff.
+
+### Usage-limit fallback
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as You (Telegram)
+  participant L as Lambda
+  participant Q as SQS
+  participant B as Bridge (host)
+  participant C as claude
+  participant X as codex
+
+  U->>B: message (via Lambda + SQS)
+  B->>C: provider_chat
+  C-->>B: {"error", "limited": true, "resets": "9pm (UTC)"}
+  Note over B: keeps the unanswered message;<br/>chat_fallback codex is logged in?
+  B-->>U: "claude hit its usage limit (resets 9pm (UTC))."<br/>[Continue with codex] [Wait]
+  U->>L: taps "Continue with codex" (callback chat:fallback:codex)
+  L->>Q: {"command": "fallback", "agent": "codex"} (allowlisted user only)
+  L-->>U: edits the message: "Continuing with codex…"
+  Q->>B: command
+  B-->>U: "Switched to codex … claude resets 9pm (UTC); /new claude switches back."
+  B->>X: new conversation: earlier messages (labeled context) + the unanswered message
+  X-->>B: reply
+  B-->>U: "[codex] …"
+```
+
+"Wait" is answered by the Lambda alone (nothing queued). Replies from an agent other than
+`agent_provider` are prefixed with `[agent]`. If no fallback is configured or logged in, the limit message
+says so instead of showing buttons.
 
 ## 4. Scheduled tasks
 

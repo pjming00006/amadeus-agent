@@ -20,7 +20,9 @@ terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags),
                             deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
-                            (optional: provider_last_activity for idle stop, provider_chat for Telegram)
+                            (optional: provider_last_activity for idle stop, provider_chat for Telegram;
+                            provider_chat prints {"session_id","text","error"} and, on a usage limit,
+                            "limited": true + "resets"; see agentctl's header)
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
@@ -39,7 +41,8 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
 - **Tags:** `Project`, `Environment`, `ManagedBy`, `Repository`, `Stack`, set in provider `default_tags`. Where those
   don't reach (inline volumes, launch templates), merge `var.tags`.
 - **Provider isolation:** provider-specific code goes only in `host/providers/<name>/provider.sh`. agentctl, systemd,
-  and Terraform stay provider-neutral.
+  the bridge and Terraform stay provider-neutral. Extra chat-only providers come from `agent_settings.chat_fallback`
+  (installed by `agentctl install`, used for the Telegram usage-limit fallback).
 - **Host changes** ship through `make deploy` (S3 bundle + SSM). cloud-init is first-boot only and kept minimal.
 - **Terraform style:** typed variables with descriptions, `prevent_destroy` on stateful resources,
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.

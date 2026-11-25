@@ -1,29 +1,61 @@
 # shellcheck shell=bash
-# OpenAI Codex CLI provider (example of a second provider; untested).
-# Signs in with a ChatGPT subscription via device auth. Codex has no bridge
-# to the Claude app, so "serving" just keeps an interactive codex session alive
-# in tmux; reach it with `make attach`.
+# OpenAI Codex CLI provider. Signs in with a ChatGPT plan via device auth (no API key).
+# Mostly used as a Telegram chat agent (provider_chat), e.g. as the fallback when
+# Claude hits its usage limit (agent_settings.chat_fallback = "codex").
+# Codex has no bridge to the Claude app, so "serving" just keeps an interactive
+# codex session alive in tmux; reach it with `make attach`.
+#
+# Settings (agent_settings in Terraform):
+#   codex_chat_sandbox  sandbox for Telegram chats: read-only | workspace-write | danger-full-access
+#                       (default workspace-write, with network access turned on so the agent can
+#                       git fetch/push with the repos' deploy keys and install packages; it still
+#                       can't write outside the working directory and /tmp)
+#   codex_model         optional model for chats (codex -m)
+
+CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
+CODEX_RELEASES=https://github.com/openai/codex/releases
 
 provider_install() {
   if ! command -v codex >/dev/null 2>&1; then
-    local tmp; tmp=$(mktemp -d)
-    curl -fsSL -o "$tmp/codex.tar.gz" \
-      https://github.com/openai/codex/releases/latest/download/codex-aarch64-unknown-linux-musl.tar.gz
-    tar -xzf "$tmp/codex.tar.gz" -C "$tmp"
-    mkdir -p ~/.local/bin
-    install -m 755 "$tmp"/codex-aarch64-unknown-linux-musl ~/.local/bin/codex
-    rm -rf "$tmp"
+    codex_download "$CODEX_RELEASES/latest/download" codex
   fi
   codex --version
+  codex_install_helpers || echo "warning: couldn't install codex helper binaries (non-fatal)" >&2
+}
+
+# Downloads release asset <name>-$CODEX_TARGET.tar.gz from BASE into ~/.local/bin/<name>.
+codex_download() {
+  local base=$1 name=$2 tmp rc=0
+  tmp=$(mktemp -d)
+  if ! { curl -fsSL -o "$tmp/a.tar.gz" "$base/$name-$CODEX_TARGET.tar.gz" &&
+    tar -xzf "$tmp/a.tar.gz" -C "$tmp" &&
+    mkdir -p ~/.local/bin &&
+    install -m 755 "$tmp/$name-$CODEX_TARGET" ~/.local/bin/"$name"; }; then
+    rc=1
+  fi
+  rm -rf "$tmp"
+  return $rc
+}
+
+# Codex looks for codex-code-mode-host next to its own binary; without it every run
+# logs a (harmless) "Code Mode is unavailable" error item. Same release as the CLI.
+codex_install_helpers() {
+  local ver stamp=~/.local/bin/.codex-helpers-version
+  ver=$(codex --version | awk '{print $NF}')
+  [ -n "$ver" ] || return 1
+  [ "$(cat "$stamp" 2>/dev/null)" = "$ver" ] && [ -x ~/.local/bin/codex-code-mode-host ] && return 0
+  codex_download "$CODEX_RELEASES/download/rust-v$ver" codex-code-mode-host || return 1
+  echo "$ver" >"$stamp"
 }
 
 provider_login() {
+  echo "Sign in with your ChatGPT account. Tip: open the link in a private browser window"
+  echo "if your normal one is signed in to a different OpenAI account."
   codex login --device-auth
 }
 
 provider_status() {
-  [ -f "$HOME/.codex/auth.json" ] || { echo "codex: not logged in"; return 1; }
-  echo "codex: logged in"
+  codex login status 2>&1
 }
 
 provider_serve() {
@@ -33,4 +65,59 @@ provider_serve() {
 
 provider_last_activity() {
   find "$HOME/.codex/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+}
+
+# One headless turn (Telegram bridge, dev jobs): message on stdin, optional session ID
+# to continue; prints one JSON line {"session_id","text","error"} plus "limited" and
+# "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's.
+provider_chat() {
+  local dir="${RA_WORKDIR:-$(workdir)}"
+  cd "$dir" || return
+  local msg; msg=$(cat)
+  # Exec options go before `resume` (resume itself accepts only a few of them).
+  local args=(exec --json --skip-git-repo-check -C "$dir")
+  if [ "${RA_READONLY:-}" = 1 ]; then
+    args+=(--sandbox read-only)
+  else
+    local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
+    args+=(--sandbox "$sandbox")
+    [ "$sandbox" = workspace-write ] && args+=(-c sandbox_workspace_write.network_access=true)
+  fi
+  local model; model=$(setting codex_model "")
+  [ -n "$model" ] && args+=(-m "$model")
+  # No --append-system-prompt in codex: developer_instructions adds a developer message
+  # to the session. A JSON string is a valid TOML string, which is what -c parses.
+  [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(-c "developer_instructions=$(jq -Rs . <<<"$RA_INSTRUCTIONS")")
+  [ -n "${1:-}" ] && args+=(resume "$1")
+  args+=(-)
+  local err out rc=0
+  err=$(mktemp)
+  out=$(codex "${args[@]}" <<<"$msg" 2>"$err") || rc=$?
+  codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" <<<"$out"
+  rm -f "$err"
+}
+
+# codex exec --json events (JSONL on stdin) -> the provider_chat JSON line.
+#   {"type":"thread.started","thread_id"}            session id
+#   {"type":"item.completed","item":{"type":"agent_message","text"}}   the reply (last one wins)
+#   {"type":"item.completed","item":{"type":"error",...}}  NON-fatal (e.g. "Code Mode is unavailable")
+#   {"type":"turn.completed"}                         success
+#   {"type":"turn.failed","error":{"message"}} / {"type":"error","message"}   failure
+# Args: resumed session id (or ""), codex exit code, stderr tail.
+codex_parse() {
+  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" '
+    [inputs | fromjson? | objects] as $ev
+    | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
+    | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
+    | (if any($ev[]; .type == "turn.completed") then null
+       else ([$ev[] | select(.type == "turn.failed") | .error.message]
+             + [$ev[] | select(.type == "error") | .message] | map(select(. != null)) | last)
+            // (if $stderr != "" then $stderr else null end)
+            // "codex exited \($rc) without a reply"
+       end) as $error
+    | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error}
+    | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
+        . + {limited: true,
+             resets: ([$error | capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first)}
+      else . end'
 }

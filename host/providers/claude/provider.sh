@@ -62,7 +62,8 @@ provider_last_activity() {
 }
 
 # One headless turn for the Telegram bridge and dev jobs (host/lib/): message on
-# stdin, optional conversation ID to continue; prints {"session_id","text","error"}.
+# stdin, optional conversation ID to continue; prints {"session_id","text","error"}
+# (+ "limited"/"resets" on a usage limit, see claude_chat_json).
 # RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
 # away the file-editing tools (the job reviewer).
 provider_chat() {
@@ -83,5 +84,15 @@ provider_chat() {
   [ -n "${1:-}" ] && args+=(--resume "$1")
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
-  claude "${args[@]}" | jq -c '{session_id, text: .result, error: (if .is_error then (.result // .subtype) else null end)}'
+  claude "${args[@]}" | claude_chat_json
+}
+
+# claude -p --output-format json -> the provider_chat JSON line. Adds "limited": true and
+# "resets" when the subscription's usage limit is hit, e.g. "You've hit your 5-hour limit ·
+# resets 9pm (UTC)" or the weekly one ("You've hit your weekly limit · resets Mon 9pm (UTC)").
+claude_chat_json() {
+  jq -c '{session_id, text: .result, error: (if .is_error then (.result // .subtype) else null end)}
+    | if (.error // "" | test("hit your .*limit|usage limit reached"; "i")) then
+        . + {limited: true, resets: ([.error | capture("resets? (?<r>.+?)\\.?$"; "i") | .r] | first)}
+      else . end'
 }
