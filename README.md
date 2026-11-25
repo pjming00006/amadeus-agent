@@ -570,7 +570,8 @@ and locked down:
 - The token and the allowlist live in `/srv/agent/secrets` (root only, 0700), which the agent can't read or edit.
   It sends through `sudo ra-email`, a root-owned script that refuses any recipient not on the allowlist.
 - At most 20 emails per 24 hours, 10 recipients each, subject ≤ 200 characters, body ≤ 200 KB, no Cc/Bcc or
-  attachments. Every send is logged to `/srv/agent/secrets/email.log` and the journal (`journalctl -t ra-email`).
+  attachments. Every attempt is logged to `/srv/agent/secrets/email.log` and the journal (`journalctl -t ra-email`)
+  before it's sent (no log line, no email), then its outcome.
 - The agent is told to email only when you asked (in chat or in the task's prompt).
 
 ### One-time setup (laptop browser + `make shell`)

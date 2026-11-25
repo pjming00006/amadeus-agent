@@ -157,6 +157,43 @@ class SendTest(Base):
             self.assertEqual(code, 3, (argv, err))
         self.assertEqual(self.google.calls, [])
 
+    def test_bad_subject_bytes_and_encoded_words(self):
+        self.setup_files()
+        for subject in ("x\udcff", "=?utf-8?q?hi=0ABcc:_a@evil.test?="):
+            code, _, err = self.main("--subject", subject, "--body", "y")
+            self.assertEqual(code, 3, (subject, err))
+            self.assertNotIn("Traceback", err)
+        self.assertEqual(self.google.calls, [])
+
+    def test_failed_send_still_logged(self):
+        self.setup_files()
+        self.google.send_status = 500
+        self.assertEqual(self.main("--subject", "Report", "--body", "y")[0], 1)
+        events = [json.loads(line) for line in pathlib.Path(ra.path("email.log")).read_text().splitlines()]
+        self.assertEqual([e["event"] for e in events], ["attempt", "failed"])
+        self.assertEqual(events[0]["to"], [OWNER])
+        self.assertIn("boom", events[1]["error"])
+
+    def test_attempt_logged_before_api_call(self):
+        self.setup_files()
+        seen = []
+        real = self.google
+
+        def check(url, data, headers):
+            seen.append(pathlib.Path(ra.path("email.log")).read_text())
+            return real(url, data, headers)
+        with mock.patch.object(ra, "http_post", check):
+            self.assertEqual(self.main("--subject", "x", "--body", "y")[0], 0)
+        self.assertTrue(seen and all('"event": "attempt"' in s for s in seen))
+
+    def test_unwritable_log_means_no_send(self):
+        self.setup_files()
+        os.mkdir(ra.path("email.log"))  # open() fails with an OSError
+        code, _, err = self.main("--subject", "x", "--body", "y")
+        self.assertEqual(code, 1)
+        self.assertIn("audit record", err)
+        self.assertEqual(self.google.calls, [])
+
     def test_size_limits(self):
         self.setup_files()
         self.assertEqual(self.main("--subject", "s" * (ra.MAX_SUBJECT + 1), "--body", "y")[0], 3)
@@ -190,6 +227,7 @@ class SendTest(Base):
         self.setup_files()
         self.main("--to", FRIEND, "--subject", "Report", "--body", "y")
         entry = json.loads(pathlib.Path(ra.path("email.log")).read_text().splitlines()[-1])
+        self.assertEqual(entry["event"], "sent")
         self.assertEqual(entry["to"], [FRIEND])
         self.assertEqual(entry["subject"], "Report")
         self.assertTrue(entry["gmail_id"].startswith("msg"))

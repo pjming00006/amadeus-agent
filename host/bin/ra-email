@@ -17,7 +17,8 @@ which the agent can't read or change:
   gmail.json        OAuth client id/secret + refresh token, scope gmail.send only (send, nothing else)
   email-allowlist   one address per line; every recipient must be in it (case-insensitive)
   email-sent.json   send times, for the rate limit (MAX_PER_DAY per rolling 24 h)
-  email.log         one line per send (time, recipients, subject, Gmail message id); also journald
+  email.log         JSON lines: "attempt" before each API call (no log line, no send), then "sent"
+                    (Gmail message id) or "failed"; also journald
 Limits: no Cc/Bcc/attachments, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
 control characters in the subject or addresses. The body comes only from --body or stdin, so root never
 opens a path the agent chose. --setup and --add/--remove-recipient are refused when the agent user runs
@@ -166,6 +167,12 @@ def clean_address(addr):
 def check_subject(subject):
     if CONTROL.search(subject):
         raise Refused("the subject contains a newline or control character")
+    try:
+        subject.encode("utf-8")  # argv bytes that aren't UTF-8 arrive as surrogates
+    except UnicodeEncodeError:
+        raise Refused("the subject is not UTF-8 text") from None
+    if "=?" in subject:  # RFC 2047 encoded words: the recipient would see decoded text, not this
+        raise Refused("the subject contains '=?' (an encoded word); write the text plainly")
     if not subject.strip():
         raise Refused("the subject is empty")
     if len(subject) > MAX_SUBJECT:
@@ -252,14 +259,19 @@ class RateLimit:
         write_private(path("email-sent.json"), json.dumps(sent))
 
 
-def log_send(rcpts, subject, msg_id):
+def log_event(event, rcpts, subject, **extra):
+    """Append one JSON line to email.log (fsynced) and journald. "attempt" is written before the API
+    call and a failure to write it aborts the send, so every send has a record even if the process
+    is killed or the API response is lost; "sent" / "failed" follow with the outcome."""
     line = json.dumps({"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-                       "to": rcpts, "subject": subject, "gmail_id": msg_id}, ensure_ascii=False)
+                       "event": event, "to": rcpts, "subject": subject, **extra}, ensure_ascii=True)
+    journal(line)
     ensure_dir()
     fd = os.open(path("email.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
+    with os.fdopen(fd, "a", encoding="ascii") as f:
         f.write(line + "\n")
-    journal(f"sent {line}")
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def journal(text):
@@ -332,9 +344,26 @@ def send(to, subject, body_bytes, html=False):
     cfg = load_config()
     with RateLimit() as rl:
         rl.take()
-    msg_id = gmail_send(cfg, msg)
-    log_send(rcpts, subject, msg_id)
+    try:
+        log_event("attempt", rcpts, subject)
+    except OSError as e:
+        raise Failed(f"can't write {path('email.log')} ({e}); not sending without an audit record") from None
+    try:
+        msg_id = gmail_send(cfg, msg)
+    except Failed as e:
+        outcome("failed", rcpts, subject, error=str(e))
+        raise
+    outcome("sent", rcpts, subject, gmail_id=msg_id)
     return rcpts, msg_id
+
+
+def outcome(event, rcpts, subject, **extra):
+    """The line after the API call: the attempt is already on record, so a write error here only warns
+    (the result, sent or not, is what the caller must see)."""
+    try:
+        log_event(event, rcpts, subject, **extra)
+    except OSError as e:
+        print(f"ra-email: warning: couldn't log the outcome ({e}); the attempt is logged", file=sys.stderr)
 
 
 # ---- setup (owner, interactive) ----------------------------------------------------------------

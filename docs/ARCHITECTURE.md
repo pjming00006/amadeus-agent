@@ -283,12 +283,13 @@ flowchart LR
   (root:root 755) and adds it to the agent's sudoers line next to `ra-sleep`. It runs as `python3 -I`, stdlib only.
   Every recipient must be on the allowlist (case-insensitive, exact; default: the first entry, the owner), max 10
   per email, no Cc/Bcc/attachments; subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
-  subject or addresses are refused (header injection). The body comes from `--body` or stdin only, so root never
+  subject or addresses, non-UTF-8 bytes and `=?` encoded words in the subject are refused (header injection). The body comes from `--body` or stdin only, so root never
   opens a path the agent picked. At most 20 sends per rolling 24 h (counted before the API call, under a lock).
   `--setup` and `--add/--remove-recipient` are refused when `SUDO_USER` is `agent` (sudo sets it; the
   agent's rule has no SETENV), so only the owner's SSM shell changes who may be emailed.
-- **Audit.** Each send appends time, recipients, subject and Gmail message ID to `email.log` and syslog
-  (`journalctl -t ra-email`).
+- **Audit.** Before the API call, an `attempt` line (time, recipients, subject) is written and fsynced to `email.log`
+  and syslog (`journalctl -t ra-email`); if the file write fails, nothing is sent. Then `sent` (Gmail message ID)
+  or `failed` (error) follows, so a killed process or lost response still leaves the attempt on record.
 - **Revoke.** myaccount.google.com/permissions on the bot account, or delete `gmail.json`.
 
 A prompt-injected agent can at worst send up to 20 emails a day to people already on the allowlist, from the
