@@ -254,7 +254,7 @@ class BridgeFallbackTest(unittest.TestCase):
             "chat_agents": lambda: ["claude", "codex"],
             "default_agent": lambda: "claude",
             "fallback_agents": lambda: ["codex"],
-            "logged_in": lambda agent: True,
+            "logged_in": lambda agent, account="main": True,
             "run_agent": self.fake_agent,
         }
         for k, v in patches.items():
@@ -366,7 +366,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual((chat["agent"], chat["session"]), ("claude", "claude-s"))
 
     def test_no_fallback_logged_in(self):
-        tb.logged_in = lambda agent: False
+        tb.logged_in = lambda agent, account="main": False
         self.limited.add("claude")
         self.say("hi")
         _, text, buttons = self.tg.sent[-1]
@@ -377,7 +377,7 @@ class BridgeFallbackTest(unittest.TestCase):
     def test_new_during_fallback_check_suppresses_the_offer(self):
         self.limited.add("claude")
         turn = tb.Turn("1")
-        tb.logged_in = lambda agent: (turn.abort(), True)[1]  # /new lands while logged_in runs
+        tb.logged_in = lambda agent, account="main": (turn.abort(), True)[1]  # /new lands while logged_in runs
         tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "hi"}, turn)
         self.assertEqual(self.tg.sent, [], "no stale 'hit its usage limit' offer after /new")
         self.assertNotIn("stalled", self.state.get("1", {}))
@@ -427,7 +427,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual(text, "⏰ t1 · Daily (codex hit its limit, ran on claude)\n\nclaude says: run it")
 
     def test_task_without_fallback_says_why_it_did_not_run(self):
-        tb.logged_in = lambda agent: False
+        tb.logged_in = lambda agent, account="main": False
         self.limited.add("claude")
         text = self.fire("auto")[1]
         self.assertTrue(text.startswith("⏰ t1 · Daily\n\nDidn't run: claude hit its usage limit (resets 9pm (UTC))."),

@@ -260,7 +260,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "account", "jobs", "job", "stopjob"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -378,7 +378,8 @@ def handle_scheduled(task):
     """EventBridge Scheduler fired a task: queue its prompt, then make sure the host runs."""
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
         "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
-        "task": {"id": task["id"], "agent": task.get("agent"), "summary": task.get("summary")},
+        "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
+                 "summary": task.get("summary")},
     }))
     print(f"queued task {task['id']}")
     ensure_running()

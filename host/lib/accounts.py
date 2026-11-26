@@ -17,10 +17,12 @@ Every caller gets its environment from env() (Python) or `accounts.py env` (shel
 RA_ACCOUNT, RA_ACCOUNT_DIR (provider.sh reads it through common.sh account_dir), RA_PERSONAL_DIR
 (where a work dir links its shared, non-secret setup from) and the CLI's own variable.
 
-Selection (STATE_FILE, written by Telegram /account): the active account per provider, default
-personal. Chat turns, scheduled tasks and dev jobs (fixed when queued; agent-dev --account
-overrides) use it. Remote Control (agentctl serve) uses agent_settings.remote_control_account
-(default main) instead, so /account never touches a running Remote Control session.
+Selection: there is no host-wide "active" account. Each Telegram chat picks its own
+(agent, account) with /new (lib/telegram_bridge.py keeps it in the chat state), so two chats can
+use claude-main and claude-alt side by side. A chat turn exports RA_ACCOUNT, and agent-dev /
+agent-tasks run from it default to that account (pick(): falls back to personal when the
+provider doesn't have it). Remote Control (agentctl serve) uses
+agent_settings.remote_control_account (default main).
 
 Stdlib only; never reads or prints credentials (logged_in() asks provider_status).
 """
@@ -38,7 +40,6 @@ import host_config  # noqa: E402  (same directory)
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ACCOUNTS = ("main", "alt")
 DEFAULT = "main"
-STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/accounts.json"
 SPEC_RE = re.compile(r"^(ACCOUNT_ENV|ACCOUNT_DIR|ACCOUNT_CREDENTIALS)=([A-Za-z0-9_.-]+)\s*$", re.M)
 
 
@@ -123,21 +124,16 @@ def secret_paths(home=None, root=RA_ROOT):
 
 # --- Selection -----------------------------------------------------------------
 
-def load_state(path=None):
-    v = host_config.load(path or STATE_FILE)
-    return v if isinstance(v.get("active"), dict) else {"active": {}}
+def pick(provider, wanted=None, root=RA_ROOT):
+    """wanted if the provider has that account, else main. For defaults that come from
+    elsewhere (the chat's account, RA_ACCOUNT): a codex chat on alt hands "alt" to a provider
+    that may have only personal."""
+    return wanted if wanted in accounts_of(provider, root) else DEFAULT
 
 
-def active(provider, path=None):
-    """The provider's active account (Telegram /account), default main."""
-    a = load_state(path)["active"].get(provider)
-    return a if a in ACCOUNTS else DEFAULT
-
-
-def set_active(provider, account, path=None):
-    state = load_state(path)
-    state["active"][provider] = check(account)
-    host_config.write_json(path or STATE_FILE, state, indent=1)
+def from_env(provider, environ=None, root=RA_ROOT):
+    """The account of the chat turn this runs in (RA_ACCOUNT), for the provider; else personal."""
+    return pick(provider, (os.environ if environ is None else environ).get("RA_ACCOUNT"), root)
 
 
 def service_account(cfg=None):
@@ -181,12 +177,10 @@ def require_logged_in(provider, account, root=RA_ROOT):
 
 
 def main(argv):
-    """accounts.py env PROVIDER ACCOUNT | active PROVIDER | service | dir PROVIDER ACCOUNT"""
+    """accounts.py env PROVIDER ACCOUNT | service | dir PROVIDER ACCOUNT"""
     try:
         if len(argv) == 3 and argv[0] == "env":
             print(shell_env(argv[1], argv[2]))
-        elif len(argv) == 2 and argv[0] == "active":
-            print(active(argv[1]))
         elif len(argv) == 1 and argv[0] == "service":
             print(service_account())
         elif len(argv) == 3 and argv[0] == "dir":

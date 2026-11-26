@@ -94,12 +94,12 @@ docs/ARCHITECTURE.md    diagrams, security boundaries, costs
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
-  lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME), active account
+  lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME)
   lib/host_config.py    shared Python helpers (config.json, chat_fallback, /etc/remote-agent/env, boto3 clients,
                         the /<name>/chat config, time zone, atomic JSON writes, log)
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
   lib/chat_turn.py      the bridge's running agent turn (so /new can stop it)
-  lib/telegram_accounts.py  Telegram /account (show and switch accounts)
+  lib/chat_selection.py  each Telegram chat's agent + account: /new [agent] [account], /agent report
   lib/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
   lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
@@ -564,18 +564,22 @@ Codex's device login only worked in a private window last time (a window signed 
 account gets in the way); the same trick helps with Claude. Logging in to a alt account doesn't touch
 Remote Control or your main logins.
 
-**Switch from Telegram:** `/account` shows each agent's accounts, which one is active (▶) and whether each
-is logged in. `/account claude alt` (or `/account codex main`) switches; it's refused, with the login
-command, if that account isn't logged in.
+**Pick per chat from Telegram:** every Telegram chat (your DM with the bot, a group, ...) has its own agent
+*and* account, so one chat can talk to claude/personal while another talks to claude/work.
+`/new codex work`, `/new work`, `/new claude` (words in either order; what you leave out is kept, the
+account falling back to main when the new agent doesn't have it) start a fresh conversation in that chat
+only. It's refused, with the login command, when the alt account isn't set up. `/agent` shows this chat's
+agent and account (▶), whether every agent's accounts are logged in, and what each agent supports.
 
 **What uses which account:**
 
 | Caller | Account |
 |---|---|
-| Telegram chat turns, the usage-limit fallback | the agent's active account (`/account`), read when the turn starts; the chat starts a new conversation after a switch (each account has its own sessions), and replies on work are labeled `[claude (alt)]` |
-| Scheduled tasks | the active account when the task fires |
-| Dev jobs | `agent-dev start --account alt\|personal`, else the active account when queued; stored in the job (shown in `/jobs`, `/job`) |
-| Remote Control (Claude app) | `agent_settings.remote_control_account` (default `main`); `/account` never changes or restarts it |
+| Telegram chat turns | the chat's account, picked with `/new` and kept until the next `/new`; replies on work are labeled `[claude (alt)]` |
+| The usage-limit fallback | the same account on the fallback provider when it has one, else personal (then without the chat history, and the button says so: "Continue with codex (main)"); scheduled tasks never fall back onto another account |
+| Scheduled tasks | the account of the chat that created it (`agent-tasks --account` overrides; `/at` and `/every` typed in Telegram: personal) |
+| Dev jobs | `agent-dev start --account alt\|personal`, else the account of the chat that queued it; stored in the job (shown in `/jobs`, `/job`) |
+| Remote Control (Claude app) | `agent_settings.remote_control_account` (default `main`); `/new` never changes or restarts it |
 | `/agent`, `/usage` | show the account; `/usage` lists each logged-in account |
 
 The work dirs get your non-secret setup as symlinks to the personal one: `CLAUDE.md` / `AGENTS.md`

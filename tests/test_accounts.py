@@ -1,7 +1,8 @@
 """Offline tests for main/alt accounts (host/lib/accounts.py and its callers).
 
 Env resolution per provider/account, provider.sh reading only the account dir, no hard-coded
-~/.claude or ~/.codex left in host/, Telegram /account, agent-dev --account, the dev-job and chat
+~/.claude or ~/.codex left in host/, per-chat selection (/new [agent] [account], two chats on
+two accounts), agent-dev / agent-tasks defaults, the dev-job and chat
 env, the /agent and /usage labels, tg-send's refusal of work dirs. Fake CLIs in a temp HOME; no
 network, no AWS.
 """
@@ -25,7 +26,7 @@ from support import LIB, ROOT
 support.stub_boto3()
 import accounts  # noqa: E402
 import dev_jobs  # noqa: E402
-import telegram_accounts as ta  # noqa: E402
+import chat_selection as cs  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
 
@@ -45,9 +46,6 @@ class TempHome(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = pathlib.Path(self.tmp.name)
-        state = self.home / "state/accounts.json"
-        self.addCleanup(setattr, accounts, "STATE_FILE", accounts.STATE_FILE)
-        accounts.STATE_FILE = state
 
 
 class EnvTest(TempHome):
@@ -109,17 +107,15 @@ class EnvTest(TempHome):
 
 
 class StateTest(TempHome):
-    def test_default_switch_and_garbage(self):
-        self.assertEqual(accounts.active("claude"), "main")
-        accounts.set_active("claude", "alt")
-        self.assertEqual(accounts.active("claude"), "alt")
-        self.assertEqual(accounts.active("codex"), "main")
-        with self.assertRaises(ValueError):
-            accounts.set_active("claude", "boss")
-        accounts.STATE_FILE.write_text(json.dumps({"active": {"claude": "evil"}}))
-        self.assertEqual(accounts.active("claude"), "main")
-        accounts.STATE_FILE.write_text("not json")
-        self.assertEqual(accounts.active("claude"), "main")
+    def test_pick_and_from_env(self):
+        self.assertEqual(accounts.pick("claude", "alt"), "alt")
+        self.assertEqual(accounts.pick("claude", None), "main")
+        self.assertEqual(accounts.pick("claude", "evil"), "main")
+        with mock.patch.object(accounts, "spec", lambda provider, root=None: None):
+            self.assertEqual(accounts.pick("plain", "alt"), "main", "provider without a alt account")
+        self.assertEqual(accounts.from_env("codex", {"RA_ACCOUNT": "alt"}), "alt")
+        self.assertEqual(accounts.from_env("codex", {}), "main")
+        self.assertFalse(hasattr(accounts, "set_active"), "no host-wide active account any more")
 
     def test_service_account_from_config(self):
         self.assertEqual(accounts.service_account({"settings": {}}), "main")
@@ -279,53 +275,41 @@ class AgentctlRootSafetyTest(TempHome):
         self.assertEqual(list(target.iterdir()), [])
 
 
-class AccountCommandTest(TempHome):
+class ChatSelectionTest(TempHome):
     AGENTS = ["claude", "codex"]
 
-    def setUp(self):
-        super().setUp()
-        self.logins = {("claude", "main"), ("codex", "main")}
-        self.checker = lambda agent, account: (agent, account) in self.logins
+    def test_parse_new(self):
+        P = lambda t: cs.parse_new(t, self.AGENTS)  # noqa: E731
+        self.assertEqual(P("/new"), (None, None, ""))
+        self.assertEqual(P("/new codex work"), ("codex", "alt", ""))
+        self.assertEqual(P("/new Work CODEX hello there"), ("codex", "alt", "hello there"))
+        self.assertEqual(P("/new work"), (None, "alt", ""))
+        self.assertEqual(P("/new claude what's up"), ("claude", None, "what's up"))
+        self.assertEqual(P("/new work work stuff"), (None, "alt", "work stuff"), "each word kind once")
+        self.assertEqual(P("/new personal claude codex"), ("claude", "main", "codex"))
 
-    def cmd(self, text):
-        return ta.account_command(text, self.AGENTS, self.checker)
+    def test_choose_keeps_what_is_not_named(self):
+        (self.home / ".claude-alt").mkdir()
+        with mock.patch.object(pathlib.Path, "home", lambda: self.home):
+            chat = {"agent": "claude", "account": "alt"}
+            self.assertEqual(cs.choose(chat, self.AGENTS, None, None, "claude"), ("claude", "alt"))
+            self.assertEqual(cs.choose(chat, self.AGENTS, None, "main", "claude"), ("claude", "main"))
+            self.assertEqual(cs.choose({}, self.AGENTS, None, "alt", "claude"), ("claude", "alt"))
+            with self.assertRaises(ValueError) as cm:  # no ~/.codex-alt
+                cs.choose(chat, self.AGENTS, "codex", None, "claude")
+            self.assertIn("sudo agentctl login codex --account alt", str(cm.exception))
+            self.assertEqual(cs.choose(chat, self.AGENTS, "codex", "main", "claude"), ("codex", "main"))
 
-    def test_parse(self):
-        self.assertEqual(ta.parse_account("/account", self.AGENTS), (None, None))
-        self.assertEqual(ta.parse_account("/account claude alt", self.AGENTS), ("claude", "alt"))
-        self.assertEqual(ta.parse_account("/account@bot Work CODEX", self.AGENTS), ("codex", "alt"))
-        for bad in ("/account claude", "/account claude alt now", "/account gemini alt", "/account claude boss"):
-            with self.assertRaises(ValueError, msg=bad):
-                ta.parse_account(bad, self.AGENTS)
+    def test_agent_report(self):
+        logins = {("claude", "main"), ("codex", "main"), ("claude", "alt")}
+        text = cs.agent_report({"agent": "claude", "account": "alt", "session": "s"}, self.AGENTS, ["codex"],
+                               {"claude": set(), "codex": set()}, lambda a, acct: (a, acct) in logins, "claude")
+        self.assertTrue(text.startswith("This chat: claude (alt) · conversation: ongoing\nFallback: codex"))
+        self.assertIn("claude: personal (logged in) · ▶ work (logged in)", text)
+        self.assertIn("codex: main (logged in) · alt (not logged in)", text)
 
-    def test_report(self):
-        accounts.set_active("codex", "alt")
-        text = self.cmd("/account")
-        self.assertIn("claude: ▶ main (logged in) · alt (not logged in)", text)
-        self.assertIn("codex: main (logged in) · ▶ work (not logged in)", text)
-        self.assertIn("Remote Control", text)
-
-    def test_refuses_an_account_that_is_not_logged_in(self):
-        text = self.cmd("/account claude alt")
-        self.assertIn("Not switched", text)
-        self.assertIn("sudo agentctl login claude --account alt", text)
-        self.assertEqual(accounts.active("claude"), "main")
-
-    def test_switch_and_back(self):
-        self.logins.add(("claude", "alt"))
-        self.assertIn("claude now uses the alt account", self.cmd("/account claude alt"))
-        self.assertEqual(accounts.active("claude"), "alt")
-        self.assertIn("already uses", self.cmd("/account claude alt"))
-        self.assertIn("now uses the main account", self.cmd("/account personal claude"))
-        self.assertEqual(accounts.active("claude"), "main")
-
-    def test_usage_errors(self):
-        self.assertIn("Usage: /account", self.cmd("/account claude"))
-        self.assertIn("No chat agent", self.cmd("/account foo alt"))
-
-    def test_bridge_routes_account(self):
-        self.assertEqual(tb.COMMANDS["account"], "account")
-        self.assertTrue(callable(tb.Bridge.cmd_account))
+    def test_account_command_is_gone(self):
+        self.assertNotIn("account", tb.COMMANDS)
 
 
 class FakeTelegram:
@@ -343,6 +327,11 @@ class BridgeAccountTest(TempHome):
     def setUp(self):
         super().setUp()
         self.calls = []
+        (self.home / ".claude-alt").mkdir()
+        (self.home / ".codex-alt").mkdir()
+        home = mock.patch.object(pathlib.Path, "home", lambda: self.home)
+        home.start()
+        self.addCleanup(home.stop)
         patches = {"STATE_FILE": self.home / "chats.json", "chat_agents": lambda: ["claude", "codex"],
                    "default_agent": lambda: "claude", "fallback_agents": lambda: ["codex"],
                    "logged_in": lambda agent, account=None: True, "run_agent": self.fake_agent}
@@ -355,51 +344,143 @@ class BridgeAccountTest(TempHome):
         self.calls.append((agent, session, account))
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
-    def say(self, text):
-        tb.handle(self.tg, {"42"}, self.state, {"chat_id": 1, "user_id": "42", "text": text})
+    def say(self, text, chat=1):
+        tb.handle(self.tg, {"42"}, self.state, {"chat_id": chat, "user_id": "42", "text": text})
 
-    def test_turns_follow_the_active_account_and_restart_the_conversation(self):
-        self.say("one")
-        self.say("two")
-        self.assertEqual(self.calls, [("claude", None, "main"), ("claude", "claude-main-s", "main")])
-        self.assertEqual(self.tg.sent[-1], "hi from personal")
-        accounts.set_active("claude", "alt")
-        self.say("three")
+    def new(self, text, chat=1):
+        return tb.new_conversation(self.state, str(chat), text, ["claude", "codex"])
+
+    def test_two_chats_use_two_accounts_of_the_same_agent(self):
+        self.assertEqual(self.new("/new claude work", chat=2), ("claude", "alt", ""))
+        self.say("one", chat=1)
+        self.say("two", chat=2)
+        self.say("three", chat=1)
+        self.say("four", chat=2)
+        self.assertEqual(self.calls, [("claude", None, "main"), ("claude", None, "alt"),
+                                      ("claude", "claude-main-s", "main"), ("claude", "claude-alt-s", "alt")])
+        self.assertEqual(self.tg.sent[-1], "[claude (alt)] hi from work")
+        self.assertEqual(self.tg.sent[-2], "hi from personal")
+
+    def test_new_switches_account_and_keeps_it(self):
+        self.say("personal secret")
+        self.assertEqual(self.new("/new work"), ("claude", "alt", ""))
+        self.assertNotIn("history", self.state["1"])
+        self.say("q")
         self.assertEqual(self.calls[-1], ("claude", None, "alt"), "a personal session isn't resumed on work")
-        self.assertTrue(self.tg.sent[-1].startswith("(New conversation: claude now uses the alt account.)\n"
-                                                    "[claude (alt)] hi from work"))
-        self.assertEqual(self.state["1"]["account"], "alt")
-        self.say("four")
-        self.assertEqual(self.calls[-1], ("claude", "claude-alt-s", "alt"))
+        self.assertEqual(self.new("/new codex"), ("codex", "alt", ""), "the account carries over")
+        self.assertEqual(self.new("/new claude personal"), ("claude", "main", ""))
 
-    def test_switch_drops_the_other_accounts_history(self):
-        self.say("personal secret")
-        self.assertTrue(self.state["1"]["history"])
-        accounts.set_active("claude", "alt")
-        self.say("work question")
-        texts = [h.get("text") for h in self.state["1"]["history"]]
-        self.assertNotIn("personal secret", " ".join(map(str, texts)))
-        self.assertEqual(len(texts), 2)
+    def test_new_refuses_an_account_that_is_not_set_up_and_changes_nothing(self):
+        (self.home / ".codex-alt").rmdir()
+        self.say("hi")
+        before = json.loads(json.dumps(self.state))
+        with self.assertRaises(ValueError):
+            self.new("/new codex work")
+        self.assertEqual(self.state, before)
 
-    def test_handoff_skips_history_from_another_account(self):
-        self.say("personal secret")
+    def test_old_chat_state_without_account_is_personal(self):
+        self.state["1"] = {"agent": "claude", "session": "old"}
+        self.say("hi")
+        self.assertEqual(self.calls, [("claude", "old", "main")])
+
+    def test_handoff_keeps_the_account_and_history(self):
+        self.new("/new claude work")
+        self.say("work q")
         self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
-        accounts.set_active("codex", "alt")
         tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
+        self.assertIn("last 2 messages", self.tg.sent[-2])
+        self.assertEqual(self.calls[-1][::2], ("codex", "alt"))
+        self.assertEqual(self.state["1"]["account"], "alt")
+
+    def test_handoff_to_a_provider_without_the_account_drops_history(self):
+        self.new("/new claude work")
+        self.say("work secret")
+        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
+        real = accounts.accounts_of
+        with mock.patch.object(accounts, "accounts_of",
+                               lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root)):
+            tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
         self.assertIn("last 0 messages", self.tg.sent[-2])
+        self.assertEqual(self.calls[-1][::2], ("codex", "main"))
 
-    def test_task_uses_the_active_account(self):
-        accounts.set_active("claude", "alt")
+    def test_fallback_offer_uses_the_chats_account(self):
+        seen = []
+        tb.logged_in = lambda agent, account="main": seen.append((agent, account)) or True
+        self.assertEqual(tb.pick_fallback("claude", ["claude", "codex"], "alt"), ("codex", "alt"))
+        self.assertEqual(seen, [("codex", "alt")])
+
+    def test_task_uses_its_account(self):
         tb.run_task(self.tg, ["claude", "codex"], {"chat_id": 1, "user_id": "42", "text": "go"},
-                    {"id": "t1", "summary": "s", "agent": "auto"})
-        self.assertEqual(self.calls, [("claude", None, "alt")])
-        self.assertIn("[claude (alt)] hi from work", self.tg.sent[-1])
+                    {"id": "t1", "summary": "s", "agent": "auto", "account": "alt"})
+        tb.run_task(self.tg, ["claude", "codex"], {"chat_id": 1, "user_id": "42", "text": "go"},
+                    {"id": "t2", "summary": "s", "agent": "auto"})
+        self.assertEqual(self.calls, [("claude", None, "alt"), ("claude", None, "main")])
+        self.assertIn("[claude (alt)] hi from work", self.tg.sent[0])
 
-    def test_agent_report_shows_the_account(self):
-        accounts.set_active("claude", "alt")
-        text = tb.agent_report({"agent": "claude", "session": "s"}, ["claude", "codex"],
-                               {"claude": set(), "codex": set()})
-        self.assertTrue(text.startswith("Agent: claude (alt) · conversation: ongoing\nFallback: codex (main)"))
+    def codex_personal_only(self):
+        real = accounts.accounts_of
+        return mock.patch.object(accounts, "accounts_of",
+                                 lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
+
+    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+        self.calls.append((agent, session, account))
+        if agent == "claude":
+            return None, "", {"resets": "5pm"}
+        return f"{agent}-s", f"hi from {account}", None
+
+    def test_task_fallback_never_leaves_the_tasks_account(self):
+        tb.run_agent = self.limited_claude
+        task = {"id": "t1", "summary": "s", "agent": "claude", "account": "alt"}
+        msg = {"chat_id": 1, "user_id": "42", "text": "go"}
+        with self.codex_personal_only():
+            tb.run_task(self.tg, ["claude", "codex"], msg, task)
+        self.assertEqual(self.calls, [("claude", None, "alt")], "a work task doesn't run on codex personal")
+        self.assertIn("No fallback is logged in on the alt account", self.tg.sent[-1])
+        tb.run_task(self.tg, ["claude", "codex"], msg, task)  # codex has work too
+        self.assertEqual(self.calls[-1], ("codex", None, "alt"))
+        self.assertIn("ran on codex", self.tg.sent[-1])
+
+    def test_fallback_button_names_another_account(self):
+        tb.run_agent = self.limited_claude
+        offers = []
+        self.tg.send = lambda chat_id, text, reply_to=None, buttons=None: offers.append(buttons)
+        self.new("/new claude work")
+        with self.codex_personal_only():
+            self.say("q")
+        self.assertEqual(offers[-1][0], ("Continue with codex (main)", "chat:fallback:codex"))
+        self.say("q2")
+        self.assertEqual(offers[-1][0], ("Continue with codex", "chat:fallback:codex"))
+
+    def test_handoff_to_another_account_says_so_and_how_to_go_back(self):
+        self.new("/new claude work")
+        self.say("work secret")
+        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
+        with self.codex_personal_only():
+            tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
+        note = self.tg.sent[-2]
+        self.assertIn("codex has no alt account, so this runs on personal", note)
+        self.assertIn("/new claude work switches back", note)
+        self.assertNotIn("work secret", self.calls[-1])
+
+    def test_agent_tasks_account_default(self):
+        agent_tasks = load_script("agent-tasks")
+        work = {"RA_ACCOUNT": "alt"}
+        self.assertEqual(agent_tasks.task_account("auto", None, {}), "main")
+        self.assertEqual(agent_tasks.task_account("auto", None, work), "alt")
+        self.assertEqual(agent_tasks.task_account("auto", None, {"RA_ACCOUNT": "bogus"}), "main")
+        self.assertEqual(agent_tasks.task_account("codex", None, work), "alt")
+        self.assertEqual(agent_tasks.task_account("claude", "main", work), "main")
+        with self.codex_personal_only():
+            self.assertEqual(agent_tasks.task_account("codex", None, work), "main",
+                             "inherited: what the task will really use")
+            with self.assertRaises(SystemExit):
+                agent_tasks.task_account("codex", "alt", {})
+
+    def test_agent_report_shows_the_chats_account(self):
+        self.new("/new claude work")
+        text = tb.agent_report(self.state["1"], ["claude", "codex"], {"claude": set(), "codex": set()},
+                               checker=lambda a, acct: True)
+        self.assertTrue(text.startswith("This chat: claude (alt) · conversation: new\nFallback: codex"))
 
     def test_run_agent_env(self):
         seen = {}
@@ -431,9 +512,9 @@ class UsageLabelTest(TempHome):
     def fetch(self, url, headers):
         return 200, {"five_hour": {"utilization": 10.0, "resets_at": None}}
 
-    def report(self, active=lambda name: "main"):
+    def report(self, account="main"):
         return ul.report(["claude"], current="claude", tz_name="UTC", home=self.home, now=1_800_000_000,
-                         fetcher=self.fetch, active=active)
+                         fetcher=self.fetch, current_account=account)
 
     def creds(self, d):
         self.login(f"{d}/.credentials.json", {"claudeAiOauth": {"accessToken": "SECRET", "subscriptionType": "max"}})
@@ -445,9 +526,9 @@ class UsageLabelTest(TempHome):
     def test_both_accounts_labelled_active_tagged(self):
         self.creds(".claude")
         self.creds(".claude-alt")
-        text = self.report(active=lambda name: "alt")
+        text = self.report("alt")
         self.assertIn("Claude · main (max plan)\n5-hour: 10% used", text)
-        self.assertIn("Claude · alt (max plan, active, current chat agent)\n5-hour: 10% used", text)
+        self.assertIn("Claude · alt (max plan, current chat agent)\n5-hour: 10% used", text)
         self.assertNotIn("SECRET", text)
 
     def test_work_dir_without_login_is_hidden(self):
@@ -487,8 +568,8 @@ class DevJobAccountTest(TempHome):
         self.assertEqual(job["account"], "alt")
         self.assertIn("· claude (alt)", dev_jobs.describe(job))
         self.assertIn("claude (alt)", dev_jobs.jobs_summary())
-        accounts.set_active("claude", "alt")
-        self.assertEqual(self.start()["account"], "alt", "default: the active account")
+        with mock.patch.dict(os.environ, {"RA_ACCOUNT": "alt"}):
+            self.assertEqual(self.start()["account"], "alt", "default: the queuing chat's account")
 
     def test_refused_when_not_logged_in(self):
         with self.assertRaises(SystemExit) as cm:

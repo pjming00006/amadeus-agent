@@ -15,6 +15,8 @@ Telegram.
 Times are the owner's local time (the time zone in the /<name>/chat config), never
 UTC. The create reply includes "next_run" in plain local time to check against.
 --agent defaults to "auto": the default agent at the time the task runs.
+--account defaults to the account of the Telegram chat that creates the task (RA_ACCOUNT),
+else personal; a provider without that account runs it on main.
 
 Prints JSON. Chat and user come from RA_CHAT_ID / RA_USER_ID (set by the bridge),
 falling back to the first allowlisted Telegram user.
@@ -28,7 +30,23 @@ import sys
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import accounts  # noqa: E402
 import host_config  # noqa: E402
+
+
+def task_account(agent, wanted=None, environ=None):
+    """The account a new task runs on: --account, else the creating chat's (RA_ACCOUNT), else
+    personal. A named agent must have it (named: refused; inherited: personal), so the Confirm
+    message shows the account the task will really use. "auto" is resolved when it runs."""
+    environ = os.environ if environ is None else environ
+    if agent == "auto":
+        acct = wanted or environ.get("RA_ACCOUNT")
+        return acct if acct in accounts.ACCOUNTS else accounts.DEFAULT
+    if wanted:
+        if wanted not in accounts.accounts_of(agent):
+            sys.exit(f"error: {agent} has only the main account")
+        return wanted
+    return accounts.from_env(agent, environ)
 
 
 def main():
@@ -46,6 +64,8 @@ def main():
     c.add_argument("--until", help="last day it may run, YYYY-MM-DD (recurring tasks)")
     c.add_argument("--agent", default="auto",
                    help="agent that runs it, only if the owner named one (default: auto = the default agent then)")
+    c.add_argument("--account", choices=accounts.ACCOUNTS,
+                   help="login it runs on, only if the owner named one (default: this chat's account)")
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
@@ -61,7 +81,8 @@ def main():
         if not chat_id:
             sys.exit("no Telegram chat to confirm in (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
-                   summary=a.summary, until=a.until, agent=a.agent)
+                   summary=a.summary, until=a.until, agent=a.agent,
+                   account=task_account(a.agent, a.account))
     elif a.action == "cancel":
         req["id"] = a.id
 

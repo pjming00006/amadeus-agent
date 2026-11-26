@@ -331,7 +331,7 @@ class BridgeFileTest(unittest.TestCase):
 
         tb.run_agent = agent
         self.addCleanup(setattr, tb, "pick_fallback", tb.pick_fallback)
-        tb.pick_fallback = lambda current, agents: "codex"
+        tb.pick_fallback = lambda current, agents, account="main": ("codex", account)
         self.say("what is it?", file={"kind": "photo", "file_id": "p"})
         image = self.calls[0][2]
         self.assertEqual(len(image), 1)
@@ -342,7 +342,7 @@ class BridgeFileTest(unittest.TestCase):
 
     def test_fallback_without_the_feature_refuses_and_keeps_the_chat(self):
         self.addCleanup(setattr, tb, "pick_fallback", tb.pick_fallback)
-        tb.pick_fallback = lambda current, agents: "codex"
+        tb.pick_fallback = lambda current, agents, account="main": ("codex", account)
         tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None})
         self.say("what is it?", file={"kind": "photo", "file_id": "p"})
         self.say("", command="fallback", agent="codex")  # codex lacks images in this test
@@ -392,18 +392,24 @@ class FeatureTest(unittest.TestCase):
         self.addCleanup(lambda: (setattr(tb, "fallback_agents", saved[0]), setattr(tb, "default_agent", saved[1])))
         tb.fallback_agents, tb.default_agent = (lambda: ["codex"]), (lambda: "claude")
         text = tb.agent_report({"agent": "claude", "session": None}, ["claude", "codex"],
-                               {"claude": {"images", "documents", "usage"}, "codex": {"documents"}})
-        self.assertEqual(text, "Agent: claude (main) · conversation: new\n"
-                               "Fallback: codex (main)\n"
+                               {"claude": {"images", "documents", "usage"}, "codex": {"documents"}},
+                               checker=lambda agent, account: account == "main")
+        self.assertEqual(text, "This chat: claude (main) · conversation: new\n"
+                               "Fallback: codex (same account when it has one)\n"
+                               "\n"
+                               "Accounts (▶ = this chat):\n"
+                               "claude: ▶ main (logged in) · alt (not logged in)\n"
+                               "codex: main (logged in) · alt (not logged in)\n"
                                "\n"
                                "claude ← current\n"
                                "  ✓ images  ✓ documents  ✓ usage\n"
                                "codex\n"
                                "  ✗ images  ✓ documents  ✗ usage\n"
                                "\n"
-                               "Switch with /new <agent>, accounts with /account.")
+                               "Switch: /new <agent> <main|alt> (either, or both).")
         self.assertNotIn("memory", text)
-        text = tb.agent_report({"agent": "codex", "session": "abc"}, ["claude", "codex"], {})
+        text = tb.agent_report({"agent": "codex", "session": "abc"}, ["claude", "codex"], {},
+                               checker=lambda agent, account: True)
         self.assertIn("conversation: ongoing", text)
         self.assertIn("codex ← current", text)
 

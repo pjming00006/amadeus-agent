@@ -11,9 +11,9 @@ remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
 opens a PR, and a reviewer agent reviews it (up to 3 rounds). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
 
---account picks the login the job runs on (lib/accounts.py); default: the agent's active
-account (Telegram /account). It's stored in the job, so a later /account switch doesn't change
-it. Refused when that account isn't logged in.
+--account picks the login the job runs on (lib/accounts.py); default: the account of the
+Telegram chat that queues it (RA_ACCOUNT), when the agent has it, else personal. It's stored in
+the job. Refused when that account isn't logged in.
 """
 
 import argparse
@@ -37,7 +37,7 @@ def cmd_start(a):
     provider = dj.RA_ROOT / "providers" / agent / "provider.sh"
     if not provider.exists() or "provider_chat()" not in provider.read_text():
         sys.exit(f"error: agent '{agent}' can't run headless (no provider_chat)")
-    account = a.account or accounts.active(agent)
+    account = a.account or accounts.from_env(agent)
     try:
         accounts.require_logged_in(agent, account)
     except ValueError as e:
@@ -62,7 +62,7 @@ def main():
     s.add_argument("--title", help="short PR title")
     s.add_argument("--agent", help="provider to use (default: the host's provider)")
     s.add_argument("--account", choices=accounts.ACCOUNTS,
-                   help="login to use (default: the agent's active account, Telegram /account)")
+                   help="login to use (default: the queuing chat's account, else main)")
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")

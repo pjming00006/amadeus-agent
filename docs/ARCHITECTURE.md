@@ -238,7 +238,8 @@ through `account_dir` (`lib/common.sh`). A test greps `host/` for hard-coded `~/
 
 ```mermaid
 flowchart LR
-  state["~/.local/state/remote-agent/accounts.json<br/>active account per provider"] --> resolver
+  state["chat state (telegram-chats.json)<br/>agent + account per chat (/new)"] --> resolver
+  env["RA_ACCOUNT of the chat turn<br/>(agent-dev / agent-tasks default)"] --> resolver
   cfg["config.json<br/>remote_control_account"] --> resolver
   override["agent-dev --account"] --> resolver
   resolver["lib/accounts.py env()"] -->|"RA_ACCOUNT, RA_ACCOUNT_DIR,<br/>CLAUDE_CONFIG_DIR / CODEX_HOME"| callers
@@ -257,9 +258,9 @@ Verified on the host (Claude Code 2.1.331, codex-cli 0.172.0):
   personal state, so personal always runs with the variable removed (also when inherited from a work session).
 - `CODEX_HOME` moves `auth.json`, `config.toml`, `AGENTS.md`, `sessions/`, the sqlite state/history and logs.
   Codex refuses to start when the dir doesn't exist, so `agentctl login --account alt` creates it first.
-- Sessions are per account: a conversation can't be resumed on the other account, so the bridge starts a new
-  one after a switch. The chat's rolling history is dropped too, and a usage-limit handoff passes history only
-  to an agent on the same account kind (main vs alt), so messages don't cross accounts.
+- Sessions are per account: a conversation can't be resumed on the other account. The account belongs to the
+  chat and only `/new` changes it (with a fresh conversation and no history), and a usage-limit handoff passes
+  history only to an agent on the same account kind (main vs alt), so messages don't cross accounts.
 
 Isolation and sharing: work dirs are created by `agentctl login <p> --account alt` (agent-owned, 0700; install
 re-tightens them). agentctl runs as root but creates and chmods them as the agent and refuses a symlink there;
@@ -269,12 +270,17 @@ share_into`): Claude `CLAUDE.md`, `settings.json`, `skills`, `agents`, `commands
 Credentials are never linked or copied; `tg-send` refuses every login file and both whole work dirs
 (`accounts.secret_paths`); no backup or upload copies home contents.
 
-Selection: the active account (Telegram `/account`, refused when not logged in) applies to chat turns,
-scheduled tasks and dev jobs queued afterwards (a running turn/job keeps its env). Remote Control uses
-`agent_settings.remote_control_account` (default main), so a switch never restarts it; changing that setting
-does, like any config change. Idle stop and `/host` count activity from every account that has a dir. The
-usage-limit fallback still moves to another provider (on its active account); falling back to the other account
-of the same provider is not implemented.
+Selection is per Telegram chat, not host-wide: `/new [agent] [main|alt]` (lib/chat_selection.py) stores
+the chat's agent and account in its state, so two chats can use claude/personal and claude/work (or any other
+mix) at the same time; `/new` in one chat never touches another. A turn exports `RA_ACCOUNT`, so `agent-dev`
+and `agent-tasks` run from that chat default to its account (`accounts.from_env`; personal when the provider
+lacks it); the task carries `account` through the Lambda to the bridge. Remote Control uses
+`agent_settings.remote_control_account` (default main); changing that setting restarts it, like any config
+change. Idle stop and `/host` count activity from every account that has a dir. The usage-limit fallback moves to
+another provider on the same account when it has one (`accounts.pick`), else main, which the "Continue
+with" button names; unattended task runs only fall back on the same account. Falling back to the other
+account of the same provider is not implemented. Adding a provider needs no bridge change: any
+provider.sh with `provider_chat` is an agent, and `ACCOUNT_*` lines give it a alt account.
 
 Risk: using a second login on this host is the owner's informed choice. Work sessions see the same
 shared memory, instructions and `~/files` as personal ones, so keep personal data out of what work sessions
@@ -1025,7 +1031,7 @@ passes $25 and $50 in a month.
 | Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |
 | Telegram allowlist, time zone, idle limits | `terraform.tfvars` (gitignored; keep a copy) | you |
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
-| Alt-account logins (`~/.claude-alt`, `~/.codex-alt`, 0700) + active account (`~/.local/state/remote-agent/accounts.json`) | `/srv/agent` EBS volume | `sudo agentctl login <p> --account alt`; Telegram `/account` |
+| Alt-account logins (`~/.claude-alt`, `~/.codex-alt`, 0700); each chat's account is in the chat state | `/srv/agent` EBS volume | `sudo agentctl login <p> --account alt`; Telegram `/new <agent> <account>` |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |

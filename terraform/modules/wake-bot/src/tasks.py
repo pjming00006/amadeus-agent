@@ -2,7 +2,8 @@
 
 Each task is one schedule in TASK_GROUP. Its target is this Lambda, and the
 target input carries the task: {"scheduled_task": {id, chat_id, user_id, agent,
-prompt, summary}}. When it fires, handler.handle_scheduled() queues the prompt
+[account,] prompt, summary}}. account (absent = personal) is the login the host runs it on:
+the account of the chat that created it. When it fires, handler.handle_scheduled() queues the prompt
 for the host and wakes the host if needed.
 
 agent is "auto" unless the owner named one: the host's bridge picks the default
@@ -235,7 +236,9 @@ def get(task_id):
     return s, json.loads(s["Target"]["Input"])["scheduled_task"]
 
 
-def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False):
+def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False, account=None):
+    """account: the login the host runs it on (the creating chat's; None = personal). The
+    host checks it against the agent, so here it only has to look like a name."""
     prompt, summary = (prompt or "").strip(), (summary or "").strip() or expression
     if not prompt:
         raise ValueError("The task needs a prompt.")
@@ -243,6 +246,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         raise ValueError(f"Prompt is too long (max {MAX_PROMPT} characters).")
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", agent or ""):
         raise ValueError(f"Bad agent name '{agent}'.")
+    if account is not None and not re.fullmatch(r"[a-z0-9_-]{1,32}", account):
+        raise ValueError(f"Bad account name '{account}'.")
     validate_expression(expression)
     if len(list_all()) >= MAX_TASKS:
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
@@ -250,6 +255,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     task_id = "t" + pysecrets.token_hex(2)
     task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "agent": agent,
             "prompt": prompt, "summary": summary[:200]}
+    if account and account != "main":
+        task["account"] = account
     params = {
         "Name": task_id,
         "GroupName": GROUP,
@@ -296,19 +303,21 @@ def as_dict(s, t):
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT, "prompt": t.get("prompt"),
+        "account": t.get("account") or "main",
         "next_run": next_run_text(s["ScheduleExpression"], end=s.get("EndDate")),
     }
 
 
-def agent_label(agent):
-    return "default agent when it runs" if agent == AUTO_AGENT else agent
+def agent_label(agent, account="main"):
+    name = "default agent when it runs" if agent == AUTO_AGENT else agent
+    return name if account in (None, "main") else f"{name} · {account} account"
 
 
 def describe(d, next_line=True):
     until = f" until {d['until']}" if d["until"] else ""
     nxt = f"\n   Next run: {d['next_run']}" if next_line and d.get("next_run") else ""
     return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
-            f"   {d['schedule']} {d['timezone']}{until} · {agent_label(d['agent'])}\n"
+            f"   {d['schedule']} {d['timezone']}{until} · {agent_label(d['agent'], d.get('account'))}\n"
             f"   {d['prompt'][:100]}")
 
 
@@ -322,7 +331,8 @@ def handle_request(req):
             chat_id = int(req["chat_id"])
             expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
             task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
-                             req.get("summary"), expr, req.get("until"), enabled=False)
+                             req.get("summary"), expr, req.get("until"), enabled=False,
+                             account=req.get("account") or None)
             d = as_dict(*get(task_id))
             warning = mismatch_warning(d["summary"], d["schedule"])
             head = "\n".join(x for x in (d["next_run"] and f"Next run: {d['next_run']}", warning) if x)
@@ -334,7 +344,7 @@ def handle_request(req):
                                {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
             out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
                    "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
-                   "agent": d["agent"]}
+                   "agent": d["agent"], "account": d["account"]}
             if warning:
                 out["warning"] = warning
             return out

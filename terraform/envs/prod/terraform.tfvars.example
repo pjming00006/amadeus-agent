@@ -18,8 +18,8 @@ agent_provider = "claude"
 #                     offered in Telegram when the main agent hits its usage limit. Log in once:
 #                     make shell, then: sudo agentctl login codex (README: "Chatting from Telegram")
 #   remote_control_account = personal (default) | work: which login Remote Control (agent_provider's
-#                     `remote-control` in tmux) uses. Chats, tasks and dev jobs follow Telegram /account
-#                     instead (README: "Main and alt accounts")
+#                     `remote-control` in tmux) uses. Each Telegram chat picks its own with /new
+#                     (tasks and dev jobs: the creating chat's) (README: "Main and alt accounts")
 # For codex (as a chat agent):
 #   codex_chat_sandbox = read-only | workspace-write (default, with network) | danger-full-access
 #   codex_model        = optional model override
