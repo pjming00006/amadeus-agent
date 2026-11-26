@@ -12,6 +12,9 @@
 #                       can't write outside the working directory, /tmp, the shared
 #                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
+#
+# sudo: the bubblewrap sandbox sets no_new_privs, so `sudo ra-email` etc. fail inside it.
+# codex_ensure_rules writes an exec-policy rule that runs exactly those commands outside the sandbox.
 
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
 CODEX_RELEASES=https://github.com/openai/codex/releases
@@ -22,6 +25,30 @@ provider_install() {
   fi
   codex --version
   codex_install_helpers || echo "warning: couldn't install codex helper binaries (non-fatal)" >&2
+  codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
+}
+
+# Exec-policy rule ($CODEX_HOME/rules/remote-agent.rules): a plain `sudo ra-email|ra-mail|ra-sleep ...`
+# runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
+# hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. Safe because sudoers
+# (agentctl ensure_sudoers) already lets the agent run only these root-owned tools as root, so Codex
+# gets the same access as Claude. Keep the list in sync with ROOT_TOOLS in host/bin/agentctl.
+# Idempotent and cheap (rewritten only when it differs): provider_install and every provider_chat.
+CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; changes are overwritten).
+# sudo works only for these root helpers (agentctl ROOT_TOOLS + sudoers); run them outside the
+# sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
+prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-sleep"]], decision="allow")'
+codex_ensure_rules() {
+  local dir="${CODEX_HOME:-$HOME/.codex}/rules" f tmp
+  f="$dir/remote-agent.rules"
+  [ "$(cat "$f" 2>/dev/null)" = "$CODEX_RULES" ] && return 0
+  mkdir -p "$dir" && tmp=$(mktemp "$dir/.remote-agent.XXXXXX") || return 1
+  if printf '%s\n' "$CODEX_RULES" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$f"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 
 # Downloads release asset <name>-$CODEX_TARGET.tar.gz from BASE into ~/.local/bin/<name>.
@@ -91,6 +118,7 @@ provider_last_activity() {
 # to continue; prints one JSON line {"session_id","text","error"} plus "limited" and
 # "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's.
 provider_chat() {
+  codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
   cd "$dir" || return
   local msg; msg=$(cat)

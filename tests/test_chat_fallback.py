@@ -9,6 +9,7 @@ on PATH; nothing talks to a real agent, AWS or Telegram.
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -116,6 +117,60 @@ class CodexParserTest(unittest.TestCase):
         self.assertEqual(r["error"], "codex exited 2 without a reply")
 
 
+RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-sleep"]], decision="allow")'
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class CodexRulesTest(unittest.TestCase):
+    """codex_ensure_rules: the exec-policy rule that lets `sudo ra-*` run outside codex's sandbox."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.rules = self.tmp / ".codex/rules/remote-agent.rules"
+
+    def ensure(self, **env):
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/codex/provider.sh'; "
+                  "codex_ensure_rules; echo ok")
+        p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], capture_output=True, text=True,
+                           env=dict({k: v for k, v in os.environ.items() if k != "CODEX_HOME"},
+                                    HOME=str(self.tmp), **env), timeout=30)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "ok"), p.stderr)
+
+    def test_writes_exactly_the_rule_idempotently(self):
+        self.ensure()
+        text = self.rules.read_text()
+        rules = [line for line in text.splitlines() if line and not line.startswith("#")]
+        self.assertEqual(rules, [RULE])
+        self.assertEqual(oct(self.rules.stat().st_mode & 0o777), "0o644")
+        os.utime(self.rules, (1, 1))
+        self.ensure()  # unchanged: not rewritten
+        self.assertEqual(self.rules.stat().st_mtime, 1)
+        self.rules.write_text("prefix_rule(pattern=[\"sudo\"], decision=\"allow\")\n")  # tampered: restored
+        self.ensure()
+        self.assertEqual(self.rules.read_text(), text)
+        self.assertEqual(sorted(p.name for p in self.rules.parent.iterdir()), ["remote-agent.rules"])
+
+    def test_respects_codex_home(self):
+        self.ensure(CODEX_HOME=str(self.tmp / "ch"))
+        self.assertIn(RULE, (self.tmp / "ch/rules/remote-agent.rules").read_text())
+        self.assertFalse(self.rules.exists())
+
+    def test_tools_match_agentctl_root_tools(self):
+        m = re.search(r"^ROOT_TOOLS=\(([^)]*)\)", (ROOT / "host/bin/agentctl").read_text(), re.M)
+        tools = re.search(r'\["sudo", \[([^\]]*)\]\]', RULE).group(1)
+        self.assertEqual(sorted(m.group(1).split()), sorted(json.loads(f"[{tools}]")))
+
+    @unittest.skipUnless(shutil.which("codex"), "needs the codex CLI")
+    def test_codex_execpolicy_allows_plain_sudo_only(self):
+        self.ensure()
+        for cmd, want in ((["sudo", "ra-mail", "list"], "allow"), (["sudo", "rm", "-rf", "/"], None)):
+            p = subprocess.run(["codex", "execpolicy", "check", "--rules", str(self.rules), *cmd],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(p.stdout or "{}").get("decision"), want, p.stdout)
+
+
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
 class CodexChatFlagsTest(unittest.TestCase):
     """provider_chat with a fake codex that records its arguments and stdin."""
@@ -156,6 +211,10 @@ class CodexChatFlagsTest(unittest.TestCase):
         self.assertNotIn("resume", args)
         self.assertEqual(args[-1], "-")
         self.assertEqual(stdin.rstrip("\n"), "hello\nthere")
+
+    def test_chat_writes_the_rule_file(self):
+        self.chat()
+        self.assertIn(RULE, (self.tmp / ".codex/rules/remote-agent.rules").read_text())
 
     def test_resume_readonly_and_settings(self):
         _, args, _ = self.chat(session="t-old", ro="1")

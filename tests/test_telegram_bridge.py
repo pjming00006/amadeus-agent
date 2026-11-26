@@ -521,6 +521,24 @@ class RunAgentTest(unittest.TestCase):
 
 
 @unittest.skipUnless(pathlib.Path("/proc/meminfo").exists(), "needs Linux /proc (the host is Linux)")
+class InstructionsTest(unittest.TestCase):
+    """instructions(): lib/agent-tasks.md with its placeholders filled in."""
+
+    def test_placeholders_filled(self):
+        files = pathlib.Path("/srv/agent/home/files")
+        for k, v in {"TIMEZONE": "Asia/Shanghai"}.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        orig = tb.telegram_files.FILES_DIR
+        self.addCleanup(setattr, tb.telegram_files, "FILES_DIR", orig)
+        tb.telegram_files.FILES_DIR = files
+        text = tb.instructions()
+        self.assertNotRegex(text, r"\{[A-Z_]+\}")
+        self.assertIn("Asia/Shanghai", text)
+        self.assertIn(f"`{files}/YYYY-MM-DD/`", text)
+        self.assertIn(f"look in `{files}`", text)
+
+
 class HostReportTest(unittest.TestCase):
     def test_report_reads_this_machine(self):
         import host_status

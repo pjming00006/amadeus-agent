@@ -198,6 +198,14 @@ class ProposeTest(EmailBase):
         self.assertEqual(self.bot.calls, [])
         self.assertEqual(ra.display_safe("a\u200bb\U000e0041"), "a\ufffdb\ufffd")  # preview too, in depth
 
+    def test_invisible_characters_in_body_file_refused(self):
+        code, _, err = self.main("--to", HOTEL, "--subject", "x",
+                                 "--body-file", self.file("body.txt", "zero\u200bwidth".encode()))
+        self.assertEqual(code, 3, err)
+        self.assertIn("the body", err)
+        self.assertIn("invisible characters", err)
+        self.assertEqual(self.bot.calls, [])
+
     def test_crlf_body_shows_plain_lines(self):
         _, _, text = self.propose(body="line one\r\nline two\r\n")
         self.assertIn("line one\nline two", text)
