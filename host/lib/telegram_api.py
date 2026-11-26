@@ -1,6 +1,8 @@
-"""Minimal Telegram Bot API client for the chat bridge and dev jobs (host side, outbound only)."""
+"""Minimal Telegram Bot API client for the chat bridge, dev jobs and tg-send (host side, outbound only)."""
 
 import json
+import uuid
+import urllib.error
 import urllib.request
 
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
@@ -13,6 +15,7 @@ def log(msg):
 class Telegram:
     def __init__(self, token):
         self.base = f"https://api.telegram.org/bot{token}"
+        self.file_base = f"https://api.telegram.org/file/bot{token}"
 
     def call(self, method, **params):
         req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
@@ -39,3 +42,52 @@ class Telegram:
         while not stop.wait(0):
             self.call("sendChatAction", chat_id=chat_id, action="typing")
             stop.wait(4.5)
+
+    def download(self, file_id, out, limit):
+        """getFile + download into the binary file object `out`, at most `limit` bytes.
+        -> bytes written. Raises ValueError (too big, no file_path) or OSError (network).
+        The URL holds the bot token: errors are re-raised without it."""
+        r = self.call("getFile", file_id=file_id)
+        info = (r or {}).get("result") or {}
+        if not (r or {}).get("ok") or not info.get("file_path"):
+            raise ValueError(f"getFile failed: {(r or {}).get('description') or 'no answer'}")
+        if (info.get("file_size") or 0) > limit:
+            raise ValueError(f"the file is {info['file_size']} bytes, over the {limit // (1024 * 1024)} MB limit")
+        try:
+            with urllib.request.urlopen(f"{self.file_base}/{info['file_path']}", timeout=60) as resp:
+                total = 0
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        return total
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError(f"the file is over the {limit // (1024 * 1024)} MB limit")
+                    out.write(chunk)
+        except urllib.error.URLError as e:
+            raise OSError(f"download failed: {getattr(e, 'reason', e.__class__.__name__)}") from None
+
+    def upload(self, method, chat_id, field, filename, data, mime="application/octet-stream", caption=None):
+        """sendPhoto / sendDocument as multipart/form-data -> the Bot API's JSON answer (dict).
+        Raises OSError on network trouble (message without the token)."""
+        boundary = uuid.uuid4().hex
+        safe = "".join("_" if c in '"\\\r\n' else c for c in filename)
+        parts = [f"--{boundary}\r\nContent-Disposition: form-data; name=\"chat_id\"\r\n\r\n{chat_id}\r\n".encode()]
+        if caption:
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"caption\"\r\n\r\n".encode()
+                         + caption.encode() + b"\r\n")
+        parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{safe}\"\r\n"
+                     f"Content-Type: {mime}\r\n\r\n".encode() + data + b"\r\n")
+        parts.append(f"--{boundary}--\r\n".encode())
+        req = urllib.request.Request(f"{self.base}/{method}", data=b"".join(parts),
+                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
+            try:
+                return json.loads(e.read())
+            except ValueError:
+                return {"ok": False, "description": f"HTTP {e.code}"}
+        except urllib.error.URLError as e:
+            raise OSError(f"upload failed: {getattr(e, 'reason', e.__class__.__name__)}") from None

@@ -56,6 +56,11 @@ provider_serve() {
   claude "${args[@]}"
 }
 
+# What this provider supports (vocabulary: host/lib/telegram_files.py FEATURES). Images and
+# documents: the bridge names the saved file's path in the message and Claude's Read tool opens
+# images and PDFs (text files too) from a local path. usage: providers/claude/usage.py.
+provider_features() { echo "images documents usage"; }
+
 # Claude Code has its own auto-memory; agentctl install points its autoMemoryDirectory
 # at the shared ~/agent-memory, so the bridge doesn't add lib/agent-memory.md for it.
 provider_native_memory() { :; }
@@ -84,6 +89,9 @@ provider_chat() {
     [ "$model" != default ] && args+=(--model "$model")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
+    # Telegram files (lib/telegram_files.py): read what the owner sent, delete on request.
+    local files; files=$(files_dir)
+    [ -d "$files" ] && args+=(--add-dir "$files")
   fi
   [ -n "${1:-}" ] && args+=(--resume "$1")
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")

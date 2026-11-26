@@ -22,3 +22,9 @@ workdir() {
 memory_dir() {
   printf '%s' "${RA_MEMORY_DIR:-$HOME/agent-memory}"
 }
+
+# Files the owner sends in Telegram (lib/telegram_files.py FILES_DIR: ~/files/YYYY-MM-DD/).
+# Agents may delete them when the owner asks, so sandboxed CLIs need it writable.
+files_dir() {
+  printf '%s' "$HOME/files"
+}

@@ -20,17 +20,20 @@ terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags),
                             deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
-                            (optional: provider_last_activity for idle stop, provider_chat for Telegram;
+                            (optional: provider_last_activity for idle stop, provider_chat for Telegram,
+                            provider_features for images/documents/usage;
                             provider_chat prints {"session_id","text","error"} and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
-host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir)
+host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, atomic JSON state writes. Use it, don't copy
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
+host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
+                            provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
@@ -38,6 +41,7 @@ host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
+host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
                             allowlist; anyone else only via a Lambda-signed Telegram approval; token, allowlist,

@@ -32,6 +32,8 @@ unanswered message, and answers. /new <agent> switches back.
 
 Email approvals, /sendas taps and status requests (signed by the Lambda) go straight to lib/email_relay.py.
 
+Files (photo/document metadata in "file"): saved and described to the agent by lib/telegram_files.py.
+
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
                                     runs in its own process group (/new kills it); prints one JSON line:
@@ -42,7 +44,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in, plus
                       lib/agent-memory.md unless provider.sh defines provider_native_memory);
                       pass them however the CLI supports (system prompt, instructions file)
-    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks tool
+    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools
+    RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
 """
 
 import collections
@@ -55,7 +58,6 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
 
 import boto3
 
@@ -63,6 +65,7 @@ import agent_memory  # same directory
 import email_relay  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
+import telegram_files  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -153,12 +156,11 @@ def save_state(state):
 # --- Agent -------------------------------------------------------------------
 
 def now_text():
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo(TIMEZONE))
-    except Exception:  # noqa: BLE001
-        now = datetime.now()
-    return now.strftime("%A %Y-%m-%d %H:%M")
+    return telegram_files.local_now(TIMEZONE).strftime("%A %Y-%m-%d %H:%M")
+
+
+def agent_features(agent):
+    return telegram_files.provider_features(RA_ROOT, agent)  # optional provider_features, as a set
 
 
 def instructions(agent=None):
@@ -224,17 +226,17 @@ class Turn:
             kill_group(proc)
 
 
-def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None):
+def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=()):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
-    provider_chat runs in its own process group, so turn.abort() can stop all of it."""
+    provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES."""
     script = (
         "set -euo pipefail; "
         f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
         'cd ~; provider_chat "$1"'
     )
     env = dict(os.environ, RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
-               RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""))
+               RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
     try:
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
@@ -392,7 +394,8 @@ def handle(tg, allowed, state, msg, turn=None):
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
         return
-    if not text:
+    file = msg.get("file") if isinstance(msg.get("file"), dict) else None
+    if not text and not file:
         return
 
     with turn.lock:
@@ -400,11 +403,16 @@ def handle(tg, allowed, state, msg, turn=None):
             return
         chat = state.setdefault(key, new_chat())
         agent, session = chat["agent"], chat["session"]
+    images = []
+    if file:
+        text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, telegram_files.local_now(TIMEZONE))
+        if text is None:
+            return
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
 
-    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn)
+    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images)
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, agents) if limit is not None and not turn.aborted else None
@@ -429,12 +437,13 @@ def handle(tg, allowed, state, msg, turn=None):
     tg.send(chat_id, labeled(agent, reply), reply_to=msg.get("message_id"))
 
 
-def run_with_typing(tg, agent, session, text, msg, turn=None):
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=()):
     """run_agent with a typing indicator."""
     stop = threading.Event()
     threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
     try:
-        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn)
+        extra = {"images": images} if images else {}
+        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
     finally:
         stop.set()
 
@@ -551,12 +560,13 @@ def new_conversation(state, key, text, agents, sent=0):
     return want, rest
 
 
-def agent_report(chat, agents):
-    return (f"Agent: {chat.get('agent') or default_agent()}\n"
-            f"Conversation: {chat.get('session') or '(new)'}\n"
-            f"Available: {', '.join(agents) or 'none'}\n"
-            f"Usage-limit fallback: {', '.join(fallback_agents()) or 'none'}\n"
-            "Switch with /new <agent>.")
+def agent_report(chat, agents, features=None):
+    """/agent: the chat's agent, the fallback, each chat agent's features ({agent: set}; default: ask provider.sh)."""
+    current = chat.get("agent") or default_agent()
+    return (f"Agent: {current} · conversation: {'ongoing' if chat.get('session') else 'new'}\n"
+            f"Fallback: {', '.join(fallback_agents()) or 'none'}\n\n"
+            + telegram_files.feature_table(agents, current, features if features is not None else {a: agent_features(a) for a in agents})
+            + "\n\nSwitch with /new <agent>.")
 
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
@@ -739,7 +749,7 @@ class Bridge:
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if not task and text.startswith("/"):
+        if not task and not body.get("file") and text.startswith("/"):  # a file's caption is never a command
             try:
                 self.command(body, text, mid, receipt, sent)
             except Exception as e:  # noqa: BLE001

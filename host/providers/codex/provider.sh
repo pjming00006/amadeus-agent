@@ -9,8 +9,8 @@
 #   codex_chat_sandbox  sandbox for Telegram chats: read-only | workspace-write | danger-full-access
 #                       (default workspace-write, with network access turned on so the agent can
 #                       git fetch/push with the repos' deploy keys and install packages; it still
-#                       can't write outside the working directory, /tmp and the shared
-#                       memory folder ~/agent-memory)
+#                       can't write outside the working directory, /tmp, the shared
+#                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
 
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
@@ -77,6 +77,12 @@ provider_serve() {
   codex
 }
 
+# What this provider supports (vocabulary: host/lib/telegram_files.py FEATURES). Images: the
+# bridge's RA_IMAGES are attached with --image (provider_chat). Documents: the path is in the
+# message and codex reads them with its shell (text-like files directly; PDFs only as far as the
+# host's tools allow, e.g. pdftotext). usage: providers/codex/usage.py.
+provider_features() { echo "images documents usage"; }
+
 provider_last_activity() {
   find "$HOME/.codex/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
 }
@@ -100,6 +106,9 @@ provider_chat() {
       # The shared memory folder (lib/agent-memory.md) must be writable too.
       local mem; mem=$(memory_dir)
       [ -d "$mem" ] && args+=(--add-dir "$mem")
+      # Telegram files (lib/telegram_files.py): the owner may ask to delete them.
+      local files; files=$(files_dir)
+      [ -d "$files" ] && args+=(--add-dir "$files")
     fi
   fi
   local model; model=$(setting codex_model "")
@@ -108,6 +117,12 @@ provider_chat() {
   # to the session. A JSON string is a valid TOML string, which is what -c parses.
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(-c "developer_instructions=$(jq -Rs . <<<"$RA_INSTRUCTIONS")")
   [ -n "${1:-}" ] && args+=(resume "$1")
+  # Images the owner sent with this message (RA_IMAGES, one path per line). After `resume`,
+  # which takes --image too. --image=PATH, so the flag's list can't swallow the "-" below.
+  local img
+  while IFS= read -r img; do
+    [ -n "$img" ] && [ -f "$img" ] && args+=("--image=$img")
+  done <<<"${RA_IMAGES:-}"
   args+=(-)
   local err out rc=0
   err=$(mktemp)
