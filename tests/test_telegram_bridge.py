@@ -520,7 +520,6 @@ class RunAgentTest(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 10)
 
 
-@unittest.skipUnless(pathlib.Path("/proc/meminfo").exists(), "needs Linux /proc (the host is Linux)")
 class InstructionsTest(unittest.TestCase):
     """instructions(): lib/agent-tasks.md with its placeholders filled in."""
 
@@ -539,6 +538,7 @@ class InstructionsTest(unittest.TestCase):
         self.assertIn(f"look in `{files}`", text)
 
 
+@unittest.skipUnless(pathlib.Path("/proc/meminfo").exists(), "needs Linux /proc (the host is Linux)")
 class HostReportTest(unittest.TestCase):
     def test_report_reads_this_machine(self):
         import host_status

@@ -31,9 +31,10 @@ provider_install() {
 # Exec-policy rule ($CODEX_HOME/rules/remote-agent.rules): a plain `sudo ra-email|ra-mail|ra-sleep ...`
 # runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
 # pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
-# hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. Safe because sudoers
-# (agentctl ensure_sudoers) already lets the agent run only these root-owned tools as root, so Codex
-# gets the same access as Claude. Keep the list in sync with ROOT_TOOLS in host/bin/agentctl.
+# hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. It grants nothing beyond
+# sudoers (agentctl ensure_sudoers: only these root-owned tools), so chats and dev sessions get what
+# Claude chats have; read-only runs (dev-job reviewers, RA_READONLY=1) pass --ignore-rules and get no
+# sudo, like Claude reviewers. Keep the list in sync with ROOT_TOOLS in host/bin/agentctl.
 # Idempotent and cheap (rewritten only when it differs): provider_install and every provider_chat.
 CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; changes are overwritten).
 # sudo works only for these root helpers (agentctl ROOT_TOOLS + sudoers); run them outside the
@@ -125,7 +126,9 @@ provider_chat() {
   # Exec options go before `resume` (resume itself accepts only a few of them).
   local args=(exec --json --skip-git-repo-check -C "$dir")
   if [ "${RA_READONLY:-}" = 1 ]; then
-    args+=(--sandbox read-only)
+    # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
+    # (like the Claude reviewer, whose tool allowlist has no sudo).
+    args+=(--sandbox read-only --ignore-rules)
   else
     local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
     args+=(--sandbox "$sandbox")

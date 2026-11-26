@@ -169,7 +169,9 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
   provider writes the exec-policy rule `~/.codex/rules/remote-agent.rules` (`codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
   "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
-  sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked), i.e. the same as Claude. Only a single
+  sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
+  Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
+  reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
   plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`
   and the "one plain command" rule in `lib/agent-tasks.md`.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*

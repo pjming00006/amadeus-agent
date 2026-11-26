@@ -209,6 +209,7 @@ class CodexChatFlagsTest(unittest.TestCase):
         self.assertEqual(len(instr), 1)
         self.assertEqual(json.loads(instr[0].split("=", 1)[1]), 'Use "agent-tasks".\nTZ: UTC\n')
         self.assertNotIn("resume", args)
+        self.assertNotIn("--ignore-rules", args)  # chats load the sudo rule
         self.assertEqual(args[-1], "-")
         self.assertEqual(stdin.rstrip("\n"), "hello\nthere")
 
@@ -221,6 +222,7 @@ class CodexChatFlagsTest(unittest.TestCase):
         self.assertEqual(args[-3:], ["resume", "t-old", "-"])
         self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
         self.assertFalse(any("network_access" in a for a in args))
+        self.assertLess(args.index("--ignore-rules"), args.index("resume"))  # reviewers: no sudo rule
         _, args, _ = self.chat(settings={"codex_chat_sandbox": "danger-full-access", "codex_model": "gpt-x"})
         self.assertEqual(args[args.index("--sandbox") + 1], "danger-full-access")
         self.assertEqual(args[args.index("-m") + 1], "gpt-x")
