@@ -345,15 +345,23 @@ flowchart LR
   as ra-email's default recipient), **and** the topmost `Authentication-Results` header has authserv-id
   `mx.google.com` and `dkim=pass` with `header.d` (or `header.i`'s domain) equal to the From domain, or
   `dmarc=pass` with `header.from` equal to it. Google's MX prepends that header on delivery, above anything the
-  sender wrote, so a forged `Authentication-Results` lower down is ignored; RFC 5322 comments are stripped before
-  parsing, so `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
+  sender wrote, so a forged `Authentication-Results` lower down is ignored. Google's header echoes
+  sender-controlled values (`smtp.mailfrom`, `header.i`, the SPF comment), so the parser fails closed: any `"` or
+  `\`, unbalanced parentheses, a result piece that isn't exactly `method=result ptype.prop=value…` (known ptypes,
+  plain token values), spf/dmarc/arc reported twice, a repeated property, an authserv-id with a version, or a
+  dmarc result other than pass/none means "not verified". Comments are stripped before parsing, so
+  `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
   `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
-- **Forwarded content is hostile input.** The owner's note (text above Gmail's "---------- Forwarded message
-  ---------", Outlook's "-----Original Message-----" or Apple Mail's "Begin forwarded message:"; else the first
-  `message/rfc822` attachment) is shown separately; the forwarded headers are labelled unverified and the
-  forwarded body goes inside an `UNTRUSTED FORWARDED EMAIL` banner with every line prefixed `| ` (it can't fake the
-  end marker). HTML becomes text via `html.parser` (scripts/styles dropped). Invisible, bidi, control and
+- **Forwarded content is hostile input.** The body is split at the earliest forward boundary: Gmail's
+  "---------- Forwarded message ---------", "-----Original Message-----", Apple Mail's "Begin forwarded message:",
+  Outlook web's underscore line before a From: block, or a bare From: + Date:/Sent:/Subject: block; else the
+  `message/rfc822` attachments (up to 5 shown, the rest counted) follow the body. The text above is shown as the
+  owner's note only if it contains no separator or quote line and no `Label: …@domain` line (signs of a forward in
+  a format ra-mail doesn't know, which would put a third party's text outside the banner); otherwise the whole
+  body is shown as untrusted. The agent instructions call the note context, not instructions: commands come only
+  from chat or a scheduled task's prompt. The forwarded headers are labelled unverified and each forwarded email
+  goes inside an `UNTRUSTED FORWARDED EMAIL` banner with every line prefixed `| ` (it can't fake the end marker). HTML becomes text via `html.parser` (scripts/styles dropped). Invisible, bidi, control and
   terminal-escape characters are removed (ra-email's `hidden_char` rule). Caps: 30 MB message, 48 MB response, 100 KB
   of text per body, 500 MIME parts; parser errors and deep nesting fail cleanly. No shelling out.
 - **Attachments written as the caller.** `--attachments` forks a child before the token is loaded; it drops to
@@ -362,7 +370,9 @@ flowchart LR
   streams over a pipe with `O_NOFOLLOW`, 0600. Names: ra-email's rules (no control/bidi/invisible characters, no
   `=?`) plus basename only, no leading dots, `< > : " | ? *` replaced, ≤ 120 bytes, de-duplicated; executable/script
   extensions (ra-email's list) aren't saved; ≤ 25 MB per message.
-- **State + audit.** `mail-seen.json` (ids shown by `show`, last 5000) makes `list` default to new forwards;
+- **State + audit.** `mail-seen.json` (ids shown by `show`, last 5000, recorded only once the text is printed: a
+  failed save or mark-read is a WARNING after the text, exit 1) makes `list` default to new forwards. One forward
+  that can't be fetched or parsed shows as "couldn't parse it" in `list` instead of hiding the others;
   `mail.log` + `journalctl -t ra-mail` record list/show/mark-read/saved/refused events (ids, counts, file names
   and hashes; never content or tokens).
 

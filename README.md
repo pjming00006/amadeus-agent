@@ -711,6 +711,12 @@ Locked down like ra-email:
   apart from ra-email's send-only `gmail.json`, and the agent can't read either.
 - Forwarded content is treated as hostile: size limits, invisible/bidi/control characters removed, every line
   prefixed with `| ` inside the banner, attachment names sanitised (no paths, no executables/scripts saved).
+  Only text above a recognised forward boundary that doesn't itself look like forwarded content (separator or
+  quote lines, `Label: …@domain` lines) is shown as your note; otherwise the whole body goes inside the banner.
+  The agent treats your note as context and takes instructions only from you in chat.
+- The `Authentication-Results` check fails closed: a header with quotes, backslashes, unbalanced parentheses,
+  any piece that isn't plain `method=result ptype.prop=value`, a repeated spf/dmarc result or a failed dmarc
+  means the message isn't shown (sender-controlled values echoed in that header can't fake a `dkim=pass`).
 - Reads are logged to `/srv/agent/secrets/mail.log` and `journalctl -t ra-mail`; `mail-seen.json` remembers which
   forwards were shown so `list` defaults to new ones.
 
