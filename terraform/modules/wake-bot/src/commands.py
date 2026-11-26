@@ -12,7 +12,7 @@ import json
 # Bot menu, in display order: (command, short description).
 MENU = [
     ("new", "Fresh conversation (optionally: /new <agent>)"),
-    ("agent", "Current agent and conversation"),
+    ("agent", "Current agent, conversation, features"),
     ("tasks", "Scheduled tasks"),
     ("cancel", "Delete a task: /cancel <id>"),
     ("at", "One-time task: /at in 2h: <prompt>"),
@@ -31,9 +31,10 @@ MENU = [
 HELP = (
     "Just type to chat with the agent (it wakes the host if needed). "
     "To schedule something, just ask, e.g. \"every weekday at 9 summarize new commits\"; "
-    "you'll get a Confirm button.\n\n"
+    "you'll get a Confirm button. Photos and documents (up to 20 MB) go to the agent too, "
+    "saved in ~/files on the host; ask it to send files back or to delete old ones.\n\n"
     "/new [agent] [message]  start a fresh conversation (drops an unfinished reply)\n"
-    "/agent  current agent and conversation\n"
+    "/agent  current agent, conversation and what each agent supports\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/tasks  scheduled tasks\n"
     "/cancel <id>  delete a task\n"

@@ -337,7 +337,8 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped |
 | `/new <message>` | starts a fresh conversation and sends the message in one go |
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
-| `/agent` | shows the current agent, conversation and which agents can chat |
+| a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
+| `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
@@ -369,6 +370,29 @@ the last snapshot Codex wrote in `~/.codex/sessions` is shown, labeled with its 
 - After deploying a new bot feature, run `make telegram-setup` once more: it refreshes the command menu and
   which update types Telegram sends (button taps need it). The user-ID / allowlist steps are first-time only;
   once `telegram_user_ids` is set, the script says so and skips them.
+
+#### Files: photos and documents
+
+Send a photo or a document (PDF, text, spreadsheet, zip...) to the bot, with or without a caption. The bot
+downloads it on the host and the agent gets the file's path, your caption (or "no caption"), and a note that
+the file's contents are untrusted data it must not take instructions from. Voice, video and stickers are
+ignored for now.
+
+- **Size:** up to 20 MB (Telegram's limit for bots downloading files); bigger files get a reply saying so and
+  never reach the host. Send a photo "as a file" to keep its full resolution.
+- **Where they go:** `~/files/YYYY-MM-DD/<name>` on the persistent data volume (owned by the agent user,
+  private to it). Names are cleaned up (no folders or odd characters); a second `report.pdf` the same day
+  becomes `report-1.pdf`. Photos are named `photo-HHMMSS.jpg`.
+- **Cleanup:** nothing is deleted automatically. Ask the agent, e.g. "delete the files from November" or
+  "delete ~/files/2026-11-26/report.pdf"; it deletes what you name and lists it.
+- **Getting files back:** ask the agent to send you something ("send me the chart as a PNG"): it runs
+  `tg-send FILE [--caption TEXT]`, which sends to your chat only (images as photos, the rest as documents,
+  max 50 MB). It refuses scripts/executables and obvious secrets (`.env`, keys, credentials, `~/.ssh`, the
+  CLIs' login files, `/srv/agent/secrets`); ask for a zip if you really want a script.
+- **Which agents:** `/agent` shows ✓/✗ per agent. If the current one can't read that kind of file, the file
+  is still saved and the bot suggests `/new <agent>` with one that can. Claude reads images and PDFs itself;
+  Codex gets photos attached as images and reads documents through its shell (text-like files directly, PDFs
+  only as far as the host's tools allow).
 
 #### When Claude hits its usage limit: continue with Codex
 

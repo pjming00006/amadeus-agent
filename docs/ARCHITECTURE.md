@@ -532,7 +532,7 @@ flowchart TB
   hoststate -->|no| hostno["Lambda replies 'is stopped; /wake'<br/>nothing queued, no wake"]
   hoststate -->|yes| q
   kind -->|"unknown /command"| unknown["'Unknown command, send /help'"]
-  kind -->|"text, bridge: /new /agent /jobs /job /stopjob"| q["SQS chat queue"]
+  kind -->|"text, photo/document, bridge: /new /agent /jobs /job /stopjob"| q["SQS chat queue"]
   q --> state{"host state?"}
   state -->|running| done["bridge picks it up"]
   state -->|stopped| start["start instance<br/>'waking it'"]
@@ -618,6 +618,39 @@ flowchart LR
 The bridge keeps one conversation per chat in `~/.local/state/remote-agent/telegram-chats.json` and
 continues it with `--resume` until you send `/new`. Next to it, each chat keeps its last 10 messages
 (user and agent, each cut to 1500 characters) for a usage-limit handoff.
+
+### Files (photos and documents)
+
+```mermaid
+flowchart LR
+  you["you: photo / document<br/>(+ caption)"] --> lam["Lambda: owner check,<br/>largest photo size, ≤ 20 MB"]
+  lam -->|"file_id, name, mime, size,<br/>caption (no bytes)"| q["SQS chat queue"]
+  q --> br["bridge worker"]
+  br -->|"getFile + download<br/>(bot token)"| disk["~/files/YYYY-MM-DD/name<br/>0700 dirs, 0600 files"]
+  br --> feat{"agent has the feature?<br/>(provider_features)"}
+  feat -->|no| hint["'saved, but X can't read images:<br/>/new Y'"]
+  feat -->|yes| agent["provider_chat: path + caption +<br/>untrusted note (codex: --image)"]
+  agent -->|"tg-send FILE"| out["sendPhoto / sendDocument<br/>to the owner's chat only"]
+```
+
+- The Lambda never touches file bytes; it queues only Telegram's `file_id` and metadata. Telegram's 20 MB
+  `getFile` limit is checked there (from the update's size) and again by the bridge while downloading.
+- `host/lib/telegram_files.py` sanitises names (last path component only, no control/bidi characters, no
+  leading dot), creates files with `O_EXCL` (collisions get `-1`, `-2`...) and refuses a symlinked folder.
+  Storage is persistent and never cleaned automatically; the agent deletes files when the owner asks.
+- **Untrusted content:** a file (or a photo of text) can carry prompt injection like a web page. The message
+  says so, and `agent-tasks.md` tells the agent to follow only the owner's own messages. The same tool rules
+  apply as for any untrusted input (tasks need a Confirm tap, email goes only to the allowlist, `tg-send`
+  only reaches the owner).
+- **Features:** each `provider.sh` may define `provider_features` (fixed vocabulary in `telegram_files.FEATURES`:
+  `images documents usage`; anything else, or no function, means unsupported). The bridge uses it to refuse
+  files the current agent can't read (the file is still saved) and for `/agent`. Images also go to
+  `provider_chat` in `RA_IMAGES` (codex attaches them with `--image`; Claude opens the path with Read).
+  Both CLIs get `--add-dir ~/files` so they can read and delete there.
+- **Outbound:** `tg-send` runs as the agent user (no sudo): only files it can read, ≤ 50 MB, never
+  executables/scripts (ra-email's blocked list plus shell/Python, `#!` or executable headers) or obvious
+  secrets, and only to an allowlisted user's private chat (`RA_CHAT_ID` if it's on the allowlist, else the
+  first `telegram_user_ids`). It reads the bot token from SSM like the bridge.
 
 ### Usage-limit fallback
 
@@ -870,7 +903,7 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
-| Agent on the host | power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read; these three scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read; these three scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
@@ -932,6 +965,7 @@ passes $25 and $50 in a month.
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |
 | Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
 | Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
+| Files you send in Telegram | `~/files/YYYY-MM-DD/` on the EBS volume (agent only, 0700) | the bridge (`telegram_files.py`); deleted only when you ask the agent |
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |

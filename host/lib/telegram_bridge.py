@@ -32,6 +32,8 @@ unanswered message, and answers. /new <agent> switches back.
 
 Email approvals, /sendas taps and status requests (signed by the Lambda) go straight to lib/email_relay.py.
 
+Files (photo/document metadata in "file"): saved and described to the agent by lib/telegram_files.py.
+
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
                                     runs in its own process group (/new kills it); prints one JSON line:
@@ -42,7 +44,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in, plus
                       lib/agent-memory.md unless provider.sh defines provider_native_memory);
                       pass them however the CLI supports (system prompt, instructions file)
-    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks tool
+    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools
+    RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
 """
 
 import collections
@@ -55,14 +58,15 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
 
 import boto3
 
 import agent_memory  # same directory
+from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
+import telegram_files  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -72,8 +76,6 @@ RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 INSTRUCTIONS = RA_ROOT / "lib/agent-tasks.md"
 TIMEZONE = "UTC"  # replaced from the chat config at startup
-HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
-HISTORY_CHARS = 1500  # each one truncated to this
 
 ssm = boto3.client("ssm")
 sqs = boto3.client("sqs")
@@ -153,12 +155,11 @@ def save_state(state):
 # --- Agent -------------------------------------------------------------------
 
 def now_text():
-    try:
-        from zoneinfo import ZoneInfo
-        now = datetime.now(ZoneInfo(TIMEZONE))
-    except Exception:  # noqa: BLE001
-        now = datetime.now()
-    return now.strftime("%A %Y-%m-%d %H:%M")
+    return telegram_files.local_now(TIMEZONE).strftime("%A %Y-%m-%d %H:%M")
+
+
+def agent_features(agent):
+    return telegram_files.provider_features(RA_ROOT, agent)  # optional provider_features, as a set
 
 
 def instructions(agent=None):
@@ -224,17 +225,17 @@ class Turn:
             kill_group(proc)
 
 
-def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None):
+def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=()):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
-    provider_chat runs in its own process group, so turn.abort() can stop all of it."""
+    provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES."""
     script = (
         "set -euo pipefail; "
         f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
         'cd ~; provider_chat "$1"'
     )
     env = dict(os.environ, RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
-               RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""))
+               RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
     try:
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
@@ -325,40 +326,6 @@ def parse_reply(agent, returncode, stdout, stderr):
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
-# --- History (for a fallback handoff) ------------------------------------------
-
-def remember(chat, role, text, agent=None):
-    """Adds a message to the chat's rolling history (last HISTORY_MAX, each truncated)."""
-    text = (text or "").strip()
-    if len(text) > HISTORY_CHARS:
-        text = text[:HISTORY_CHARS] + " […]"
-    entry = {"role": role, "text": text}
-    if agent:
-        entry["agent"] = agent
-    chat["history"] = (chat.get("history") or [])[-(HISTORY_MAX - 1):] + [entry]
-
-
-def handoff_prompt(prev, history, last):
-    """First message to the fallback agent: earlier messages as labeled context, then the
-    user's message that the previous agent couldn't answer."""
-    lines = [f"[Context handoff] You are taking over a Telegram conversation from {prev}, "
-             "which hit its usage limit. The earlier messages are below for context only; "
-             "don't reply to them."]
-    if history:
-        lines.append("\n=== Earlier conversation (oldest first) ===")
-        for h in history:
-            who = "User" if h.get("role") == "user" else (h.get("agent") or prev)
-            lines.append(f"--- {who}:\n{h.get('text', '')}")
-        lines.append("=== End of earlier conversation ===")
-    else:
-        lines.append("(No earlier messages were kept.)")
-    if last:
-        lines.append(f"\nThe user's latest message, not answered yet. Answer it now:\n\n{last}")
-    else:
-        lines.append("\nThere's no unanswered message. Reply in one short sentence that you're ready to continue.")
-    return "\n".join(lines)
-
-
 def labeled(agent, reply):
     """Show which agent answered when it isn't the default one."""
     return reply if agent == default_agent() else f"[{agent}] {reply}"
@@ -392,7 +359,8 @@ def handle(tg, allowed, state, msg, turn=None):
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
         return
-    if not text:
+    file = msg.get("file") if isinstance(msg.get("file"), dict) else None
+    if not text and not file:
         return
 
     with turn.lock:
@@ -400,11 +368,17 @@ def handle(tg, allowed, state, msg, turn=None):
             return
         chat = state.setdefault(key, new_chat())
         agent, session = chat["agent"], chat["session"]
+    images, need = [], (telegram_files.needed_feature(file) if file else None)
+    if file:
+        now = telegram_files.local_now(TIMEZONE)
+        text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, now)
+        if text is None:
+            return
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
 
-    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn)
+    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images)
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, agents) if limit is not None and not turn.aborted else None
@@ -416,8 +390,9 @@ def handle(tg, allowed, state, msg, turn=None):
         chat = state.setdefault(key, new_chat(agent))
         if session:
             chat["session"] = session
-        if limit is not None:  # keep the unanswered message for "Continue with <fallback>"
-            chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets")}
+        if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
+            chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
+                               "need": need}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             remember(chat, "user", text)
@@ -429,12 +404,13 @@ def handle(tg, allowed, state, msg, turn=None):
     tg.send(chat_id, labeled(agent, reply), reply_to=msg.get("message_id"))
 
 
-def run_with_typing(tg, agent, session, text, msg, turn=None):
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=()):
     """run_agent with a typing indicator."""
     stop = threading.Event()
     threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
     try:
-        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn)
+        extra = {"images": images} if images else {}
+        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
     finally:
         stop.set()
 
@@ -474,8 +450,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         if turn.aborted or older_than_new(state, key, turn):
             return
         old = state.get(key) or {}
-        stalled = old.get("stalled")
-        if stalled:
+        stalled, current = old.get("stalled"), old.get("agent") or default_agent()
+        need = (stalled or {}).get("need")
+        refused = need if need and need not in agent_features(agent) else None  # its file is unreadable there
+        if stalled and not refused:
             prev = stalled.get("agent") or old.get("agent") or default_agent()
             history = list(old.get("history") or [])
             last = stalled.get("text")
@@ -483,8 +461,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             if old.get("new_at"):
                 state[key]["new_at"] = old["new_at"]
             save_state(state)
-        else:
-            current = old.get("agent") or default_agent()
+    if refused:
+        tg.send(chat_id, f"{agent} can't read {refused}, so it can't answer that file. Still chatting with "
+                         f"{current}; the file stays in ~/files.")
+        return
     if not stalled:
         tg.send(chat_id, "Nothing is waiting for an answer, so that button is out of date. "
                          f"Still chatting with {current}; /new <agent> switches.")
@@ -495,7 +475,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         return
     tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context. "
                      f"{back}/new {prev} switches back.")
-    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn)
+    images = stalled.get("images") or []
+    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images)
     with turn.lock:
         if turn.aborted:
             log(f"chat {key}: handoff stopped by /new; nothing sent or saved")
@@ -506,7 +487,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             chat["session"] = session
         if limit is not None:
             if last:
-                chat["stalled"] = {"text": last, "agent": agent, "resets": limit.get("resets")}
+                chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
         else:
             if last:
                 remember(chat, "user", last)
@@ -551,12 +532,13 @@ def new_conversation(state, key, text, agents, sent=0):
     return want, rest
 
 
-def agent_report(chat, agents):
-    return (f"Agent: {chat.get('agent') or default_agent()}\n"
-            f"Conversation: {chat.get('session') or '(new)'}\n"
-            f"Available: {', '.join(agents) or 'none'}\n"
-            f"Usage-limit fallback: {', '.join(fallback_agents()) or 'none'}\n"
-            "Switch with /new <agent>.")
+def agent_report(chat, agents, features=None):
+    """/agent: the chat's agent, the fallback, each chat agent's features ({agent: set}; default: ask provider.sh)."""
+    current = chat.get("agent") or default_agent()
+    return (f"Agent: {current} · conversation: {'ongoing' if chat.get('session') else 'new'}\n"
+            f"Fallback: {', '.join(fallback_agents()) or 'none'}\n\n"
+            + telegram_files.feature_table(agents, current, features if features is not None else {a: agent_features(a) for a in agents})
+            + "\n\nSwitch with /new <agent>.")
 
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
@@ -739,7 +721,7 @@ class Bridge:
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if not task and text.startswith("/"):
+        if not task and not body.get("file") and text.startswith("/"):  # a file's caption is never a command
             try:
                 self.command(body, text, mid, receipt, sent)
             except Exception as e:  # noqa: BLE001

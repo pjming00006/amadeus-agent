@@ -6,7 +6,9 @@ Two entry points on one Lambda Function URL:
                    COMMANDS table (answered here, or queued for the chat bridge on
                    the host, host/lib/telegram_bridge.py); unknown ones are answered
                    here. Plain text is queued for the bridge, waking the host if
-                   it's stopped. /deploy and its 🚀 buttons are handled in deploy.py,
+                   it's stopped. So are photos and documents (file_of): only their
+                   Telegram file_id and metadata, never the bytes; the bridge
+                   downloads them. /deploy and its 🚀 buttons are handled in deploy.py,
                    /bill (Cost Explorer) in bill.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
@@ -120,6 +122,7 @@ def do_sleep():
 # --- Telegram --------------------------------------------------------------
 
 UNKNOWN = "Unknown command, send /help."
+TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile refuses bigger files
 
 
 def telegram_api(method, **params):
@@ -174,13 +177,22 @@ def handle_telegram(event, headers):
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = str((msg.get("from") or {}).get("id", ""))
     text = (msg.get("text") or "").strip()
-    if not chat_id or not text:
-        return http(200, "ok")
+    file = file_of(msg)
+    if file:
+        text = (msg.get("caption") or "").strip()
+    if not chat_id or not (text or file):
+        return http(200, "ok")  # voice, video, stickers, edits...: not handled (yet)
 
     if user_id not in ALLOWED_USER_IDS:
         print(f"rejected telegram user {user_id}")
         return telegram_reply(chat_id, f"Not authorized. Your Telegram user ID is {user_id}.")
 
+    if file:
+        if (file.get("size") or 0) > TG_DOWNLOAD_LIMIT:
+            mb = file["size"] / (1024 * 1024)
+            return telegram_reply(chat_id, f"That file is {mb:.1f} MB; bots can only download files up to "
+                                           f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB. Nothing was sent to the agent.")
+        return forward_to_chat(chat_id, user_id, msg, text, file)  # a caption is never a command
     if not text.startswith("/"):
         return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
     where, run = COMMANDS.get(command_name(text), (None, None))
@@ -253,14 +265,31 @@ COMMANDS = {
 }
 
 
-def forward_to_chat(chat_id, user_id, msg, text):
-    """Queue a chat message for the host's bridge; wake the host if it's down."""
+def file_of(msg):
+    """A photo or document in the message -> {"kind", "file_id", "name", "mime", "size"} (what the
+    bridge needs to download it; never the bytes), else None. A photo comes in several sizes:
+    take the largest. Voice, video, stickers etc. aren't handled yet."""
+    photos = [p for p in msg.get("photo") or [] if isinstance(p, dict) and p.get("file_id")]
+    if photos:
+        p = max(photos, key=lambda p: (p.get("file_size") or 0, (p.get("width") or 0) * (p.get("height") or 0)))
+        return {"kind": "photo", "file_id": p["file_id"], "name": None, "mime": "image/jpeg",
+                "size": p.get("file_size")}
+    doc = msg.get("document")
+    if isinstance(doc, dict) and doc.get("file_id"):
+        return {"kind": "document", "file_id": doc["file_id"], "name": doc.get("file_name"),
+                "mime": doc.get("mime_type"), "size": doc.get("file_size")}
+    return None
+
+
+def forward_to_chat(chat_id, user_id, msg, text, file=None):
+    """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, HELP)
-    note = queue_for_bridge({
-        "chat_id": chat_id, "user_id": user_id, "text": text,
-        "message_id": msg.get("message_id"), "date": msg.get("date"),
-    })
+    body = {"chat_id": chat_id, "user_id": user_id, "text": text,
+            "message_id": msg.get("message_id"), "date": msg.get("date")}
+    if file:
+        body["file"] = file
+    note = queue_for_bridge(body)
     return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
 
 

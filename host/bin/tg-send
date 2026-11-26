@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""tg-send: send a file to the owner's Telegram chat (the agent's way to hand back files).
+
+  tg-send FILE [--caption TEXT]
+
+Images (.jpg/.jpeg/.png/.webp up to 10 MB) go as a photo (sendPhoto), everything else as a
+document (sendDocument); at most 50 MB (the Bot API's upload limit). Runs as the calling user,
+no sudo: only files that user can read. Refused (exit 3, nothing sent): executables and scripts
+(ra-email's blocked extensions plus shell/Python/etc. scripts, files starting with "#!" or an
+executable header), obvious secrets (.env, credentials, private keys, ~/.ssh, ~/.aws,
+~/.claude/.credentials.json, ~/.codex/auth.json, /srv/agent/secrets...), directories, devices.
+
+The chat is never chosen by the caller: it's the owner's private chat, RA_CHAT_ID (set by the
+chat bridge) only if it's one of the allowlisted telegram_user_ids in the /<name>/chat config,
+else the first allowlisted user. Bot token: the SSM parameter that config names.
+Prints one line; exit 0 sent, 1 failure (setup, network, Telegram error), 3 refused.
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import stat
+import sys
+
+# host/lib (this file is linked into /usr/local/bin, so resolve the link first).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import host_config  # noqa: E402
+
+MAX_BYTES = 50 * 1024 * 1024        # Bot API upload limit for bots
+MAX_PHOTO_BYTES = 10 * 1024 * 1024  # sendPhoto limit; bigger images go as documents
+MAX_CAPTION = 1024                  # Telegram's caption limit
+PHOTO_EXTENSIONS = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+# Same list as host/bin/ra-email BLOCKED_EXTENSIONS (tests check they match): executables and
+# scripts Gmail refuses. Copied, not imported: ra-email is a root-owned copy outside the bundle.
+BLOCKED_EXTENSIONS = frozenset(
+    ".ade .adp .apk .appx .appxbundle .bat .cab .chm .cmd .com .cpl .diagcab .diagcfg .diagpack .dll .dmg .ex "
+    ".ex_ .exe .hta .img .ins .isp .iso .jar .jnlp .js .jse .lib .lnk .mde .msc .msi .msix .msixbundle .msp .mst "
+    ".nsh .pif .ps1 .scr .sct .shb .sys .vb .vbe .vbs .vhd .vxd .wsc .wsf .wsh .xll".split())
+# Scripts and binaries on this (Linux) side too.
+SCRIPT_EXTENSIONS = frozenset(
+    ".sh .bash .zsh .ksh .csh .fish .command .run .bin .elf .so .py .pyc .pyw .pl .rb .php .lua .deb .rpm "
+    ".appimage".split())
+# Executable headers: ELF, Windows PE ("MZ"), Mach-O (both byte orders, 32/64-bit, fat).
+EXEC_MAGIC = (b"\x7fELF", b"MZ", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe",
+              b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+# Obvious secrets, by name (lower-cased) and by location.
+SECRET_NAMES = frozenset({
+    ".env", "credentials", "credentials.json", ".credentials.json", "auth.json", ".netrc", ".pgpass",
+    ".git-credentials", ".npmrc", ".pypirc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts",
+    "authorized_keys", "gmail.json", "secrets.json", "token.json", "service-account.json"})
+SECRET_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".gpg", ".asc", ".ovpn")
+HOME = pathlib.Path.home()
+SECRET_PATHS = (HOME / ".ssh", HOME / ".aws", HOME / ".gnupg", HOME / ".claude/.credentials.json",
+                HOME / ".codex/auth.json", HOME / ".config/gh", pathlib.Path("/srv/agent/secrets"),
+                pathlib.Path("/etc/remote-agent"), pathlib.Path("/etc/shadow"), pathlib.Path("/etc/sudoers"),
+                pathlib.Path("/etc/ssh"), pathlib.Path("/proc"), pathlib.Path("/sys"), pathlib.Path("/dev"))
+
+
+class Refused(Exception):
+    """Policy refusal: exit 3, nothing sent."""
+
+
+class Failed(Exception):
+    """Setup, network or Telegram trouble: exit 1."""
+
+
+def under(path, root):
+    return path == root or root in path.parents
+
+
+def check_name(path):
+    """Refuse by name: executables/scripts and secret-looking files. Checks the name as given
+    and the real file (a link named report.pdf to ~/.ssh/id_rsa is refused)."""
+    real = path.resolve()
+    for p in {path, real}:
+        name = p.name.lower().rstrip(". ")
+        ext = "." + name.rsplit(".", 1)[1] if "." in name else ""
+        if ext in BLOCKED_EXTENSIONS or ext in SCRIPT_EXTENSIONS:
+            raise Refused(f"{p.name}: {ext} files (executables, scripts) aren't sent; zip it if the owner asked for it")
+        if (name in SECRET_NAMES or name.startswith(".env.") or name.startswith("id_rsa")
+                or name.startswith("id_ed25519") or name.startswith("id_ecdsa") or name.endswith(SECRET_SUFFIXES)):
+            raise Refused(f"{p.name}: looks like a secret (credentials, keys, .env); not sent")
+    for root in SECRET_PATHS:
+        if under(real, root) or under(pathlib.Path(os.path.abspath(path)), root):
+            raise Refused(f"{path}: files under {root} are never sent")
+    return real
+
+
+def read_file(path):
+    """The file's bytes, read with the caller's own permissions (regular files only, <= MAX_BYTES).
+    Refuses executables (header or "#!" script)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError as e:
+        raise Refused(f"{path}: can't read it ({e.strerror})") from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise Refused(f"{path}: not a regular file (directory, device, FIFO or socket)")
+    with os.fdopen(fd, "rb") as f:
+        if st.st_size > MAX_BYTES:
+            raise Refused(f"{path}: {st.st_size / (1024 * 1024):.1f} MB is over Telegram's "
+                          f"{MAX_BYTES // (1024 * 1024)} MB limit for bots")
+        if st.st_size == 0:
+            raise Refused(f"{path}: the file is empty (Telegram refuses empty files)")
+        data = f.read(MAX_BYTES + 1)
+    if len(data) > MAX_BYTES:
+        raise Refused(f"{path}: over Telegram's {MAX_BYTES // (1024 * 1024)} MB limit for bots")
+    if data.startswith(b"#!") or data.startswith(EXEC_MAGIC):
+        raise Refused(f"{path}: an executable or script; not sent (zip it if the owner asked for it)")
+    return data
+
+
+def method_for(name, size):
+    """-> (Bot API method, form field, MIME type): photos for small common images, else documents."""
+    ext = os.path.splitext(name)[1].lower()
+    if ext in PHOTO_EXTENSIONS and size <= MAX_PHOTO_BYTES:
+        return "sendPhoto", "photo", PHOTO_EXTENSIONS[ext]
+    import mimetypes
+    return "sendDocument", "document", mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+
+def owner_chat(cfg, environ=None):
+    """The owner's chat id: RA_CHAT_ID only if it's an allowlisted user (private chat id == user
+    id), else the first allowlisted user. Never anything else."""
+    environ = os.environ if environ is None else environ
+    users = [str(u) for u in cfg.get("telegram_user_ids") or []]
+    if not users:
+        raise Failed("no Telegram owner configured (telegram_user_ids is empty)")
+    asked = str(environ.get("RA_CHAT_ID") or "")
+    return asked if asked in users else users[0]
+
+
+def load_config():
+    """(chat config, bot token) from SSM, as the chat bridge reads them."""
+    host_config.env_file_defaults()
+    try:
+        import boto3
+        ssm = boto3.client("ssm", region_name=os.environ.get("AWS_REGION"))
+        name = os.environ.get("RA_NAME") or "remote-agent"
+        cfg = json.loads(ssm.get_parameter(Name=f"/{name}/chat")["Parameter"]["Value"])
+        token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"Telegram isn't set up or not reachable ({e.__class__.__name__}); "
+                     "is the wake bot deployed (make telegram-setup)?") from None
+    return cfg, token
+
+
+def telegram(token):
+    from telegram_api import Telegram  # host/lib
+    return Telegram(token)
+
+
+def size_text(n):
+    return f"{n / (1024 * 1024):.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
+
+
+def send(path_arg, caption=None, environ=None):
+    """-> the line to print. Raises Refused / Failed."""
+    if caption and len(caption) > MAX_CAPTION:
+        raise Refused(f"the caption is {len(caption)} characters; Telegram allows {MAX_CAPTION}. "
+                      "Send the text as a message instead")
+    path = pathlib.Path(os.path.expanduser(path_arg))
+    real = check_name(path)
+    data = read_file(real)
+    method, field, mime = method_for(path.name, len(data))
+    cfg, token = load_config()
+    chat = owner_chat(cfg, environ)
+    r = telegram(token).upload(method, chat, field, path.name, data, mime, caption or None)
+    if not (r or {}).get("ok"):
+        raise Failed(f"Telegram refused it: {(r or {}).get('description') or 'no answer'}")
+    kind = "photo" if field == "photo" else "document"
+    return f"sent {path.name} ({size_text(len(data))}) to the owner's Telegram chat as a {kind}"
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="tg-send", description=__doc__.split("\n\n")[0])
+    p.add_argument("file")
+    p.add_argument("--caption", help=f"text under the file (max {MAX_CAPTION} characters)")
+    a = p.parse_args(argv)
+    try:
+        print(send(a.file, a.caption))
+        return 0
+    except Refused as e:
+        print(f"refused: {e}", file=sys.stderr)
+        return 3
+    except (Failed, OSError) as e:
+        print(f"failed: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
