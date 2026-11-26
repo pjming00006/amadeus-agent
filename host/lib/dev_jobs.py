@@ -59,8 +59,7 @@ APP_TOKEN_MAX_AGE = 50 * 60
 ID_RE = re.compile(r"^[a-z0-9]{6}$")
 
 
-def log(msg):
-    print(msg, flush=True)
+log = host_config.log
 
 
 def now_iso():
@@ -205,8 +204,7 @@ def github_request(method, url, token, body=None):
 def ssm_secret(name):
     """SecureString value, or None if it's missing or unreadable (the class name is logged, never the value)."""
     try:
-        import boto3
-        value = boto3.client("ssm").get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip()
+        value = host_config.aws_client("ssm").get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip()
         return value or None
     except Exception as e:  # noqa: BLE001  (ParameterNotFound, no access, no boto3)
         log(f"no {name}: {e.__class__.__name__}")

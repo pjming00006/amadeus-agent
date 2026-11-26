@@ -27,7 +27,8 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
 host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
-                            /etc/remote-agent/env defaults for CLIs, atomic JSON state writes. Use it, don't copy
+                            /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
+                            log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory

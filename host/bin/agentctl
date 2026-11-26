@@ -83,16 +83,13 @@ provider_name() {
   printf '%s' "$p"
 }
 
-# Extra chat providers from settings.chat_fallback (comma-separated), minus the main one
-# and any without a providers/<name>/provider.sh.
+# Extra chat providers from settings.chat_fallback (comma-separated), minus the main one,
+# duplicates and any without a providers/<name>/provider.sh: the same rules as /host's idle line
+# (lib/host_config.py fallback_providers). -I: run as root, nothing agent-writable loaded.
 fallback_providers() {
-  local main p
+  local main
   main=$(provider_name)
-  jq -r '.settings.chat_fallback // empty' "$CONFIG" 2>/dev/null | tr ',' '\n' | while read -r p; do
-    p=$(printf '%s' "$p" | tr -d '[:space:]')
-    [ -n "$p" ] && [ "$p" != "$main" ] || continue
-    if [ -f "$RA_ROOT/providers/$p/provider.sh" ]; then echo "$p"; else log "chat_fallback: unknown provider '$p'"; fi
-  done
+  python3 -I "$RA_ROOT/lib/host_config.py" fallback-providers "$CONFIG" "$RA_ROOT" "$main" || true
 }
 
 # Run a provider function as the agent user, with config + helpers loaded.
@@ -359,11 +356,11 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ensure_bwrap
-  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ra-sleep/ra-email/ra-mail
+  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ROOT_TOOLS
   # (root-owned copies, see ensure_sudoers).
   local tool
   for tool in "$RA_ROOT"/bin/*; do
-    case "${tool##*/}" in agentctl | ra-sleep | ra-email | ra-mail) continue ;; esac
+    case " agentctl ${ROOT_TOOLS[*]} " in *" ${tool##*/} "*) continue ;; esac
     ln -sf "$tool" "/usr/local/bin/${tool##*/}"
   done
   ensure_swap

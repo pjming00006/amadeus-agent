@@ -1,12 +1,18 @@
 """Host config and state helpers shared by the host's Python tools (bridge, /host, dev jobs, CLIs).
 
 - /etc/remote-agent/config.json (agentctl refresh_config, from SSM /<name>/config):
-  load(), default_agent(), settings(), chat_fallback()
+  load(), default_agent(), settings(), chat_fallback(), fallback_providers()
 - /etc/remote-agent/env (AWS_REGION, RA_NAME; cloud-init): env_file_defaults() for tools
-  started outside the bridge (e.g. from a Remote Control session), which don't inherit them
+  started outside the bridge (e.g. from a Remote Control session), which don't inherit them;
+  ra_name() for the /<name>/... SSM paths
+- aws_client(), chat_config(): boto3 clients in AWS_REGION and the /<name>/chat config (SSM)
 - write_json(): atomic JSON state-file write (temp file + rename)
+- zone(): the owner's time zone (chat config "timezone"), UTC when unknown
+- log(): one flushed line on stdout (the journal, for the systemd services)
 
-Stdlib only. Not for ra-email/ra-mail/ra-sleep (root-owned copies in /usr/local/bin that must not
+CLI, for agentctl (bash), run as `python3 -I host_config.py fallback-providers ...`: see main().
+
+Stdlib only (boto3 is imported lazily by aws_client). Not for ra-email/ra-mail/ra-sleep (root-owned copies in /usr/local/bin that must not
 import from the agent-writable bundle) or for lib/idle_stop.py (run with `python3 -I`, which
 leaves its own directory off sys.path).
 """
@@ -14,10 +20,17 @@ leaves its own directory off sys.path).
 import json
 import os
 import pathlib
+import sys
 
 HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 ENV_FILE = pathlib.Path("/etc/remote-agent/env")
 DEFAULT_PROVIDER = "claude"  # only when config.json is missing or has no provider
+DEFAULT_NAME = "remote-agent"  # RA_NAME when the environment has none
+RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def log(msg):
+    print(msg, flush=True)
 
 
 def load(path=None):
@@ -47,6 +60,22 @@ def chat_fallback(cfg=None):
     return [p.strip() for p in str(raw).split(",") if p.strip()]
 
 
+def fallback_providers(cfg=None, root=None, main=None, warn=None):
+    """chat_fallback minus the main provider (default_agent, or `main`), duplicates and names
+    without a <root>/providers/<name>/provider.sh; order kept. warn(name) is called for those."""
+    main = default_agent(cfg) if main is None else main
+    root = pathlib.Path(root or RA_ROOT)
+    out = []
+    for p in dict.fromkeys(chat_fallback(cfg)):
+        if p == main:
+            continue
+        if (root / "providers" / p / "provider.sh").is_file():
+            out.append(p)
+        elif warn:
+            warn(p)
+    return out
+
+
 def env_file_defaults(path=None, environ=None):
     """Fill missing KEY=VALUE pairs from /etc/remote-agent/env into the environment."""
     environ = os.environ if environ is None else environ
@@ -60,6 +89,36 @@ def env_file_defaults(path=None, environ=None):
         pass
 
 
+def ra_name(environ=None):
+    """RA_NAME (the SSM prefix /<name>/...), "remote-agent" when unset or empty."""
+    environ = os.environ if environ is None else environ
+    return environ.get("RA_NAME") or DEFAULT_NAME
+
+
+def aws_client(service):
+    """A boto3 client in AWS_REGION (boto3's own default lookup when that's unset). Tools started
+    outside the systemd services call env_file_defaults() first."""
+    import boto3
+    return boto3.client(service, region_name=os.environ.get("AWS_REGION") or None)
+
+
+def chat_config(ssm=None):
+    """The /<name>/chat config (wake-bot Terraform) as a dict. Raises what boto3 raises (e.g.
+    ParameterNotFound when the wake bot isn't deployed)."""
+    ssm = ssm or aws_client("ssm")
+    return json.loads(ssm.get_parameter(Name=f"/{ra_name()}/chat")["Parameter"]["Value"])
+
+
+def zone(tz_name):
+    """tzinfo for an IANA name (the chat config's "timezone"); UTC when it's empty or unknown."""
+    from datetime import timezone
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(tz_name)
+    except Exception:  # noqa: BLE001  (ValueError, ZoneInfoNotFoundError, TypeError for None)
+        return timezone.utc
+
+
 def write_json(path, obj, indent=None):
     """Write obj as JSON to path atomically (sibling .tmp file, then rename); creates the parent."""
     path = pathlib.Path(path)
@@ -67,3 +126,22 @@ def write_json(path, obj, indent=None):
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, indent=indent))
     os.replace(tmp, path)
+
+
+def main(argv=None):
+    """`host_config.py fallback-providers CONFIG ROOT MAIN`: agentctl's fallback_providers, one
+    name per line; unknown providers are reported on stderr."""
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 4 or argv[0] != "fallback-providers":
+        print("usage: host_config.py fallback-providers CONFIG ROOT MAIN", file=sys.stderr)
+        return 2
+    _, config, root, main_provider = argv
+    for p in fallback_providers(load(config), root, main_provider,
+                                warn=lambda p: print(f"[agentctl] chat_fallback: unknown provider '{p}'",
+                                                     file=sys.stderr)):
+        print(p)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

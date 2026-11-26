@@ -79,10 +79,7 @@ TIMEZONE = "UTC"  # replaced from the chat config at startup
 
 ssm = boto3.client("ssm")
 sqs = boto3.client("sqs")
-
-
-def log(msg):
-    print(msg, flush=True)
+log = host_config.log
 
 
 def load_chat_config():

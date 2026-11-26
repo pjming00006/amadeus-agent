@@ -853,7 +853,7 @@ flowchart LR
   pend --> idle["idle-check (every 5 min):<br/>restart once quiet 10 min"]
   idle --> rs
   inst --> chatrs["restart remote-agent-chat"]
-  inst --> health{"health check:<br/>both services up?"}
+  inst --> health{"health check:<br/>agent, chat and jobs services up?"}
   health -->|no| rb["roll back to /opt/remote-agent.old<br/>and reinstall it"]
 ```
 
@@ -865,7 +865,8 @@ flowchart LR
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker exits by itself after the job if its code changed |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
 
-Every host update ends with a health check (both services up and staying up). If it fails, the host puts the
+Every host update ends with a health check (`remote-agent`, `remote-agent-chat` and `remote-agent-jobs` up and
+staying up). If it fails, the host puts the
 previous `host/` bundle back and reinstalls it, so a broken change can't take the agent offline. Terraform changes
 (including the config in SSM) are not rolled back. The failed bundle stays in `/opt/remote-agent.bad`.
 

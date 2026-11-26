@@ -26,13 +26,9 @@ import os
 import pathlib
 import sys
 
-import boto3
-
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import host_config  # noqa: E402
-
-RA_NAME = os.environ.get("RA_NAME") or "remote-agent"
 
 
 def main():
@@ -55,9 +51,7 @@ def main():
     x.add_argument("id")
     a = p.parse_args()
 
-    region = os.environ.get("AWS_REGION")
-    ssm = boto3.client("ssm", region_name=region)
-    cfg = json.loads(ssm.get_parameter(Name=f"/{os.environ.get('RA_NAME', RA_NAME)}/chat")["Parameter"]["Value"])
+    cfg = host_config.chat_config()
     users = cfg.get("telegram_user_ids") or []
     chat_id = os.environ.get("RA_CHAT_ID") or (users[0] if users else None)
     user_id = os.environ.get("RA_USER_ID") or (users[0] if users else "")
@@ -71,7 +65,7 @@ def main():
     elif a.action == "cancel":
         req["id"] = a.id
 
-    lam = boto3.client("lambda", region_name=region)
+    lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
     print(json.dumps(out, indent=1))

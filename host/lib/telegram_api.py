@@ -6,11 +6,9 @@ import uuid
 import urllib.error
 import urllib.request
 
+from host_config import log  # noqa: F401  (same directory)
+
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
-
-
-def log(msg):
-    print(msg, flush=True)
 
 
 class Telegram:
