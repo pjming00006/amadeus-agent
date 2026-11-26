@@ -235,6 +235,50 @@ class NoDirectAccessTest(unittest.TestCase):
         self.assertEqual(hits, [], "use lib/accounts.py (Python) or account_dir (provider.sh)")
 
 
+class AgentctlRootSafetyTest(TempHome):
+    """agentctl runs as root: Python only isolated (-I) and as the agent; the agent-controlled
+    work dir is created as the agent and refused when it's a symlink."""
+
+    TEXT = (ROOT / "host/bin/agentctl").read_text()
+
+    def test_python_is_always_isolated(self):
+        calls = re.findall(r"python3(?! -I)\b[^\n]*", self.TEXT)
+        self.assertEqual([c for c in calls if not c.startswith(("python3 -I", "python3-"))], [])
+        body = re.search(r"^accounts_py\(\) \{\n(.*?)^\}", self.TEXT, re.S | re.M).group(1)
+        self.assertIn('sudo -u "$AGENT_USER" -H python3 -I', body)
+        self.assertNotIn("HOME=", body)
+
+    def agentctl(self, snippet):
+        """Runs agentctl's functions (not its main) as the current user standing in for the agent."""
+        src = self.TEXT.split('\ncase "${1:-}" in')[0]
+        src = src.replace(". /etc/remote-agent/env", ":")
+        src = re.sub(r"(?m)^RA_ROOT=.*$", f"RA_ROOT='{ROOT}/host'", src)
+        src = re.sub(r"(?m)^AGENT_USER=.*$", 'AGENT_USER=$(id -un)', src)
+        src = re.sub(r"(?m)^AGENT_HOME=.*$", f"AGENT_HOME='{self.home}'", src)
+        return subprocess.run(["bash", "-c", src + "\n" + snippet], capture_output=True, text=True,
+                              env={"HOME": str(self.home), "PATH": os.environ["PATH"]})
+
+    def test_work_dir_created_as_agent_mode_700(self):
+        p = self.agentctl("ensure_work_account codex")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d = self.home / ".codex-alt"
+        self.assertTrue(d.is_dir() and not d.is_symlink())
+        self.assertEqual(d.stat().st_mode & 0o777, 0o700)
+        d.chmod(0o755)
+        self.assertEqual(self.agentctl("ensure_work_account codex").returncode, 0)
+        self.assertEqual(d.stat().st_mode & 0o777, 0o700, "re-tightened")
+
+    def test_symlinked_work_dir_is_refused(self):
+        target = self.home / "elsewhere"
+        target.mkdir(mode=0o755)
+        (self.home / ".claude-alt").symlink_to(target)
+        p = self.agentctl("ensure_work_account claude")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("is a symlink", p.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755, "target untouched")
+        self.assertEqual(list(target.iterdir()), [])
+
+
 class AccountCommandTest(TempHome):
     AGENTS = ["claude", "codex"]
 
@@ -327,6 +371,22 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(self.state["1"]["account"], "alt")
         self.say("four")
         self.assertEqual(self.calls[-1], ("claude", "claude-alt-s", "alt"))
+
+    def test_switch_drops_the_other_accounts_history(self):
+        self.say("personal secret")
+        self.assertTrue(self.state["1"]["history"])
+        accounts.set_active("claude", "alt")
+        self.say("work question")
+        texts = [h.get("text") for h in self.state["1"]["history"]]
+        self.assertNotIn("personal secret", " ".join(map(str, texts)))
+        self.assertEqual(len(texts), 2)
+
+    def test_handoff_skips_history_from_another_account(self):
+        self.say("personal secret")
+        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
+        accounts.set_active("codex", "alt")
+        tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
+        self.assertIn("last 0 messages", self.tg.sent[-2])
 
     def test_task_uses_the_active_account(self):
         accounts.set_active("claude", "alt")

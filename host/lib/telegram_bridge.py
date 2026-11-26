@@ -359,8 +359,9 @@ def handle(tg, allowed, state, msg, turn=None):
         chat = state.setdefault(key, new_chat(agent))
         if session:
             chat["session"], chat["account"] = session, account
-        elif switched:
-            chat["session"] = None
+        if switched:  # the other account's messages stay out of this conversation (and its handoffs)
+            chat["session"] = session or None
+            chat.pop("history", None)
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need}
@@ -429,7 +430,9 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         refused = need if need and need not in agent_features(agent) else None  # its file is unreadable there
         if stalled and not refused:
             prev = stalled.get("agent") or old.get("agent") or default_agent()
-            history = list(old.get("history") or [])
+            # History goes only to the same kind of account it was written on (main vs alt).
+            same = active_account(agent) == (old.get("account") or accounts.DEFAULT)
+            history = list(old.get("history") or []) if same else []
             last = stalled.get("text")
             state[key] = {"agent": agent, "session": None, "history": list(history)}
             if old.get("new_at"):

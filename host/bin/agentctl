@@ -105,8 +105,16 @@ fallback_providers() {
 
 ACCOUNTS=(main alt)
 
-# lib/accounts.py with the agent's HOME (agentctl itself runs as root).
-accounts_py() { HOME=$AGENT_HOME python3 "$RA_ROOT/lib/accounts.py" "$@"; }
+# lib/accounts.py, always AS THE AGENT USER and isolated (-I): agentctl runs as root (install,
+# idle-check), and a root python with the agent's HOME would load the agent-writable user
+# site-packages (.pth files, usercustomize), i.e. run agent code as root.
+accounts_py() {
+  if [ "$(id -un)" = "$AGENT_USER" ]; then
+    python3 -I "$RA_ROOT/lib/accounts.py" "$@"
+  else
+    sudo -u "$AGENT_USER" -H python3 -I "$RA_ROOT/lib/accounts.py" "$@"
+  fi
+}
 
 # Remote Control's account (agent_settings.remote_control_account, default main).
 service_account() {
@@ -131,7 +139,7 @@ as_account() {
   case "$acct" in main | alt) ;; *) die "unknown account '$acct' (main or alt)" ;; esac
   # sudo resets the environment: RA_LOGIN_SERVE (login of the Remote Control account) is passed along.
   local serve=""; [ "${RA_LOGIN_SERVE:-}" = 1 ] && serve="export RA_LOGIN_SERVE=1; "
-  local cmd="set -euo pipefail; ${serve}ra_env=\$(python3 '$RA_ROOT/lib/accounts.py' env '$p' '$acct'); eval \"\$ra_env\"; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
+  local cmd="set -euo pipefail; ${serve}ra_env=\$(python3 -I '$RA_ROOT/lib/accounts.py' env '$p' '$acct'); eval \"\$ra_env\"; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
   if [ "$(id -un)" = "$AGENT_USER" ]; then
     bash -c "$cmd" _ "$@"
   else
@@ -335,12 +343,26 @@ work_dir() {
 
 # Creates (or tightens) a alt account's dir, agent-owned and mode 700, and links the
 # main account's shared, non-secret setup into it (provider_account_setup).
+# Runs a bash snippet as the agent user (directly when agentctl already is the agent).
+as_agent_cmd() {
+  local snippet=$1; shift
+  if [ "$(id -un)" = "$AGENT_USER" ]; then
+    bash -c "$snippet" _ "$@"
+  else
+    sudo -u "$AGENT_USER" -H bash -c "$snippet" _ "$@"
+  fi
+}
+
 ensure_work_account() {
   local p=$1 d
   d=$(accounts_py dir "$p" alt) || die "$p has no alt account"
   [ -n "$d" ] || die "$p has no alt account (provider.sh declares no ACCOUNT_ENV)"
-  install -d -m 700 -o "$AGENT_USER" -g "$AGENT_USER" "$d"
-  chown "$AGENT_USER:$AGENT_USER" "$d" && chmod 700 "$d" # install -d leaves an existing dir as it was
+  # The agent controls this path: never touch it as root (a symlink to /etc would hand it over),
+  # and refuse a symlink outright. mkdir/chmod run as the agent, so they can't reach root's files.
+  [ ! -L "$d" ] || die "$d is a symlink; remove it (a alt account dir must be a real directory)"
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'set -e; [ ! -L "$1" ]; mkdir -p -m 700 -- "$1"; [ ! -L "$1" ] && [ -O "$1" ]; chmod 700 -- "$1"' "$d" ||
+    die "couldn't create $d as $AGENT_USER (must be a real directory owned by $AGENT_USER)"
   as_account "$p" work 'declare -F provider_account_setup >/dev/null || exit 0; provider_account_setup'
 }
 
@@ -439,7 +461,9 @@ cmd_install() {
   ensure_shared_memory
   refresh_work_accounts
   log "installing provider $(provider_name)"
-  as_agent provider_install
+  # Installing is account-independent: personal, so a work Remote Control account without a
+  # login (no dir yet; codex refuses a missing CODEX_HOME) can't fail the deploy.
+  as_provider "$(provider_name)" provider_install
   local fb
   for fb in $(fallback_providers); do
     log "installing chat fallback provider $fb"
@@ -449,7 +473,11 @@ cmd_install() {
   done
   install_unit
   if ! as_agent provider_status >/dev/null 2>&1; then
-    log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
+    if [ "$(service_account)" = personal ]; then
+      log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
+    else
+      log "Remote Control account $(service_account) not logged in yet: make shell, then: sudo agentctl login --account $(service_account)"
+    fi
   elif ! systemctl is-active --quiet "$UNIT"; then
     restart_service "was not running"
   elif [ "$before" != "$(fingerprint)" ] || [ -f "$RESTART_FLAG" ]; then

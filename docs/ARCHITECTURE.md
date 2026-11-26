@@ -249,10 +249,12 @@ Verified on the host (Claude Code 2.1.331, codex-cli 0.172.0):
 - `CODEX_HOME` moves `auth.json`, `config.toml`, `AGENTS.md`, `sessions/`, the sqlite state/history and logs.
   Codex refuses to start when the dir doesn't exist, so `agentctl login --account alt` creates it first.
 - Sessions are per account: a conversation can't be resumed on the other account, so the bridge starts a new
-  one after a switch.
+  one after a switch. The chat's rolling history is dropped too, and a usage-limit handoff passes history only
+  to an agent on the same account kind (main vs alt), so messages don't cross accounts.
 
 Isolation and sharing: work dirs are created by `agentctl login <p> --account alt` (agent-owned, 0700; install
-re-tightens them). `provider_account_setup` symlinks the non-secret setup from the personal dir (`common.sh
+re-tightens them). agentctl runs as root but creates and chmods them as the agent and refuses a symlink there;
+it runs `accounts.py` only as the agent with `python3 -I`, never as root with the agent's HOME. `provider_account_setup` symlinks the non-secret setup from the personal dir (`common.sh
 share_into`): Claude `CLAUDE.md`, `settings.json`, `skills`, `agents`, `commands`; Codex `AGENTS.md`,
 `config.toml`, `skills`. Shared memory reaches both through the same `autoMemoryDirectory` / injected rules.
 Credentials are never linked or copied; `tg-send` refuses every login file and both whole work dirs
