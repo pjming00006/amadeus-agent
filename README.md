@@ -94,9 +94,12 @@ docs/ARCHITECTURE.md    diagrams, security boundaries, costs
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
+  lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME), active account
   lib/host_config.py    shared Python helpers (config.json, chat_fallback, /etc/remote-agent/env, boto3 clients,
                         the /<name>/chat config, time zone, atomic JSON writes, log)
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  lib/chat_turn.py      the bridge's running agent turn (so /new can stop it)
+  lib/telegram_accounts.py  Telegram /account (show and switch accounts)
   lib/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
   lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
