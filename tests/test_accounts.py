@@ -417,6 +417,65 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(self.calls, [("claude", None, "alt"), ("claude", None, "main")])
         self.assertIn("[claude (alt)] hi from work", self.tg.sent[0])
 
+    def codex_personal_only(self):
+        real = accounts.accounts_of
+        return mock.patch.object(accounts, "accounts_of",
+                                 lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
+
+    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+        self.calls.append((agent, session, account))
+        if agent == "claude":
+            return None, "", {"resets": "5pm"}
+        return f"{agent}-s", f"hi from {account}", None
+
+    def test_task_fallback_never_leaves_the_tasks_account(self):
+        tb.run_agent = self.limited_claude
+        task = {"id": "t1", "summary": "s", "agent": "claude", "account": "alt"}
+        msg = {"chat_id": 1, "user_id": "42", "text": "go"}
+        with self.codex_personal_only():
+            tb.run_task(self.tg, ["claude", "codex"], msg, task)
+        self.assertEqual(self.calls, [("claude", None, "alt")], "a work task doesn't run on codex personal")
+        self.assertIn("No fallback is logged in on the alt account", self.tg.sent[-1])
+        tb.run_task(self.tg, ["claude", "codex"], msg, task)  # codex has work too
+        self.assertEqual(self.calls[-1], ("codex", None, "alt"))
+        self.assertIn("ran on codex", self.tg.sent[-1])
+
+    def test_fallback_button_names_another_account(self):
+        tb.run_agent = self.limited_claude
+        offers = []
+        self.tg.send = lambda chat_id, text, reply_to=None, buttons=None: offers.append(buttons)
+        self.new("/new claude work")
+        with self.codex_personal_only():
+            self.say("q")
+        self.assertEqual(offers[-1][0], ("Continue with codex (main)", "chat:fallback:codex"))
+        self.say("q2")
+        self.assertEqual(offers[-1][0], ("Continue with codex", "chat:fallback:codex"))
+
+    def test_handoff_to_another_account_says_so_and_how_to_go_back(self):
+        self.new("/new claude work")
+        self.say("work secret")
+        self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
+        with self.codex_personal_only():
+            tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
+        note = self.tg.sent[-2]
+        self.assertIn("codex has no alt account, so this runs on personal", note)
+        self.assertIn("/new claude work switches back", note)
+        self.assertNotIn("work secret", self.calls[-1])
+
+    def test_agent_tasks_account_default(self):
+        agent_tasks = load_script("agent-tasks")
+        work = {"RA_ACCOUNT": "alt"}
+        self.assertEqual(agent_tasks.task_account("auto", None, {}), "main")
+        self.assertEqual(agent_tasks.task_account("auto", None, work), "alt")
+        self.assertEqual(agent_tasks.task_account("auto", None, {"RA_ACCOUNT": "bogus"}), "main")
+        self.assertEqual(agent_tasks.task_account("codex", None, work), "alt")
+        self.assertEqual(agent_tasks.task_account("claude", "main", work), "main")
+        with self.codex_personal_only():
+            self.assertEqual(agent_tasks.task_account("codex", None, work), "main",
+                             "inherited: what the task will really use")
+            with self.assertRaises(SystemExit):
+                agent_tasks.task_account("codex", "alt", {})
+
     def test_agent_report_shows_the_chats_account(self):
         self.new("/new claude work")
         text = tb.agent_report(self.state["1"], ["claude", "codex"], {"claude": set(), "codex": set()},

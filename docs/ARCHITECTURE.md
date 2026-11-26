@@ -277,8 +277,9 @@ and `agent-tasks` run from that chat default to its account (`accounts.from_env`
 lacks it); the task carries `account` through the Lambda to the bridge. Remote Control uses
 `agent_settings.remote_control_account` (default main); changing that setting restarts it, like any config
 change. Idle stop and `/host` count activity from every account that has a dir. The usage-limit fallback moves to
-another provider on the same account when it has one (`accounts.pick`), else main; falling back to the
-other account of the same provider is not implemented. Adding a provider needs no bridge change: any
+another provider on the same account when it has one (`accounts.pick`), else main, which the "Continue
+with" button names; unattended task runs only fall back on the same account. Falling back to the other
+account of the same provider is not implemented. Adding a provider needs no bridge change: any
 provider.sh with `provider_chat` is an agent, and `ACCOUNT_*` lines give it a alt account.
 
 Risk: using a second login on this host is the owner's informed choice. Work sessions see the same

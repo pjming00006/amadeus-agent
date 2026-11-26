@@ -34,6 +34,21 @@ import accounts  # noqa: E402
 import host_config  # noqa: E402
 
 
+def task_account(agent, wanted=None, environ=None):
+    """The account a new task runs on: --account, else the creating chat's (RA_ACCOUNT), else
+    personal. A named agent must have it (named: refused; inherited: personal), so the Confirm
+    message shows the account the task will really use. "auto" is resolved when it runs."""
+    environ = os.environ if environ is None else environ
+    if agent == "auto":
+        acct = wanted or environ.get("RA_ACCOUNT")
+        return acct if acct in accounts.ACCOUNTS else accounts.DEFAULT
+    if wanted:
+        if wanted not in accounts.accounts_of(agent):
+            sys.exit(f"error: {agent} has only the main account")
+        return wanted
+    return accounts.from_env(agent, environ)
+
+
 def main():
     # Sessions outside the bridge (e.g. Remote Control) don't inherit RA_NAME/AWS_REGION.
     host_config.env_file_defaults()
@@ -67,7 +82,7 @@ def main():
             sys.exit("no Telegram chat to confirm in (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent,
-                   account=a.account or os.environ.get("RA_ACCOUNT") or accounts.DEFAULT)
+                   account=task_account(a.agent, a.account))
     elif a.action == "cancel":
         req["id"] = a.id
 

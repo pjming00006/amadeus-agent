@@ -378,6 +378,26 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.tg.texts(), ["reply to hello"])
         self.assertEqual(self.agent_log, ["hello"])
 
+    def test_refused_new_stops_and_drops_nothing(self):
+        self.sqs.send("first")
+        self.pump(lambda: self.agent_log == ["first"])
+        self.sqs.send("second")
+        self.sqs.send("/new fake work")  # fake has only the main account
+        self.pump(lambda: any(t.startswith("Nothing changed") for t in self.tg.texts()))
+        self.pump(lambda: "reply to second" in self.tg.texts())
+        self.assertEqual((self.aborted, self.agent_log), ([], ["first", "second"]))
+        self.assertIn("fake has only the main account", self.tg.texts()[0])
+
+    def test_replayed_new_is_not_revalidated(self):
+        # Applied before a restart (the account was usable then); its message never ran.
+        self.agent_delay = 0.05
+        self.bridge.state["1"] = {"agent": "fake", "account": "alt", "session": None, "new_at": 1000}
+        self.sqs.send("/new work hello", sent=1000)
+        self.sqs.send("/new work", sent=900)  # older, redelivered
+        self.pump(lambda: "reply to hello" in self.tg.texts())
+        self.pump(lambda: not self.sqs.messages)
+        self.assertEqual(self.tg.texts(), ["reply to hello"], "no 'Nothing changed' for a replay")
+
     def test_unknown_command_is_answered_immediately(self):
         self.sqs.send("first")
         self.pump(lambda: self.agent_log == ["first"])
