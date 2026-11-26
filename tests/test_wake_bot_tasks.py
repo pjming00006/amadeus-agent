@@ -171,6 +171,16 @@ class TasksTest(unittest.TestCase):
         out = self.create(at="2026-11-30 09:00", summary="Mon 09:00", agent="codex")
         self.assertEqual(out["agent"], "codex")
 
+    def test_create_keeps_the_chats_account(self):
+        out = self.create(at="2026-11-30 09:00", summary="Mon 09:00", account="alt")
+        self.assertEqual(out["account"], "alt")
+        task = json.loads(self.sched.schedules[out["id"]]["Target"]["Input"])["scheduled_task"]
+        self.assertEqual(task["account"], "alt")
+        self.assertIn("default agent when it runs · alt account", self.sent[-1][1]["text"])
+        out = self.create(at="2026-11-30 09:00", summary="Mon 09:00", account="main")
+        self.assertNotIn("account", json.loads(self.sched.schedules[out["id"]]["Target"]["Input"])["scheduled_task"])
+        self.assertFalse(self.create(at="2026-11-30 09:00", summary="Mon 09:00", account="Bad One!")["ok"])
+
     def test_create_rejects_utc(self):
         for req in ({"at": "2026-11-25T04:30:00Z"}, {"schedule": "at(2026-11-25T04:30:00Z)"}):
             out = self.create(summary="Today 20:30", **req)

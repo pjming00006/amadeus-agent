@@ -32,8 +32,9 @@
 # Accounts (lib/accounts.py): every provider function runs for one account, "main" (the
 # original login) or "alt"; `accounts.py env` sets RA_ACCOUNT, RA_ACCOUNT_DIR (common.sh
 # account_dir) and the CLI's config-dir variable (provider.sh ACCOUNT_ENV). Remote Control
-# (serve) uses agent_settings.remote_control_account (default main); chats, tasks and dev
-# jobs use the active account picked with Telegram /account.
+# (serve) uses agent_settings.remote_control_account (default main); each Telegram chat picks
+# its own (agent, account) with /new, and tasks and dev jobs default to the account of the chat
+# that created them.
 #
 # Everything provider-specific stays in that file. Switching providers means
 # changing `agent_provider` in Terraform and running `make deploy`.
@@ -584,7 +585,7 @@ cmd_status() {
     echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
     provider_check_status "$fb"
   done
-  echo "accounts (Telegram /account switches the one chats, tasks and dev jobs use):"
+  echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
   for p in $(provider_name) $(fallback_providers); do
     for a in $(provider_accounts "$p"); do
@@ -593,15 +594,14 @@ cmd_status() {
   done
 }
 
-# "  claude alt: logged in, active" / "  claude alt: not logged in (sudo agentctl login claude --account alt)"
+# "  claude alt: logged in" / "  claude alt: not logged in (sudo agentctl login claude --account alt)"
 account_status() {
-  local p=$1 a=$2 hint="sudo agentctl login $1" mark=""
+  local p=$1 a=$2 hint="sudo agentctl login $1"
   [ "$a" = personal ] || hint+=" --account $a"
-  [ "$(accounts_py active "$p" 2>/dev/null)" = "$a" ] && mark=", active"
   if { [ "$a" = personal ] || [ -n "$(work_dir "$p")" ]; } && as_account "$p" "$a" provider_status >/dev/null 2>&1; then
-    echo "  $p $a: logged in$mark"
+    echo "  $p $a: logged in"
   else
-    echo "  $p $a: not logged in$mark ($hint)"
+    echo "  $p $a: not logged in ($hint)"
   fi
 }
 

@@ -29,9 +29,10 @@ host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usag
 host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir,
                             account_dir, share_into)
 host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
-                            CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), active account state, logged_in.
+                            CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), pick/from_env, logged_in.
+                            No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it)
-host/lib/telegram_accounts.py  Telegram /account (report + switch, refused when not logged in)
+host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,

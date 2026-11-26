@@ -22,8 +22,9 @@ and returning
      "error": "..." | None}
 
 Each provider gets one block per account: main always, work only when its dir exists and
-it's logged in. With two blocks (or a non-personal active account) they're labelled
-"Claude · alt" and the active account (Telegram /account) is tagged "active".
+it's logged in. With two blocks (or when this chat is on a non-main account) they're
+labelled "Claude · alt". The block of the asking chat's (agent, account) (picked with /new) is
+tagged "current chat agent".
 
 A provider without usage.py shows "usage: not available". usage.py must never put
 tokens, e-mail addresses or account IDs in what it returns, and must not refresh
@@ -147,15 +148,14 @@ def percent(p):
     return f"{p:.1f}".rstrip("0").rstrip(".") if 0 < p < 1 else f"{p:.0f}"
 
 
-def block(name, display, result, now, tz, current, fallbacks, account=None, is_active=True):
+def block(name, display, result, now, tz, current, fallbacks, account=None, is_current=True):
+    """is_current: this block's account is the one the chat uses (its own, or the fallback's)."""
     tags = []
     if result and result.get("plan"):
         tags.append(f"{result['plan']} plan")
-    if account and is_active:
-        tags.append("active")
-    if name == current and is_active:
+    if name == current and is_current:
         tags.append("current chat agent")
-    if name in fallbacks and is_active:
+    if name in fallbacks and is_current:
         tags.append("usage-limit fallback")
     title = f"{display} · {account}" if account else display
     lines = [f"{title} ({', '.join(tags)})" if tags else title]
@@ -195,12 +195,16 @@ def targets(name, home, root):
 
 
 def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=None,
-           fetcher=fetch, root=RA_ROOT, active=None):
-    """The /usage reply. providers: names (chat agents) in display order. active(name) -> the
-    provider's active account (default: lib/accounts.py state)."""
+           fetcher=fetch, root=RA_ROOT, current_account=None):
+    """The /usage reply. providers: names (chat agents) in display order. current /
+    current_account: the asking chat's agent and account (the fallback would use the same
+    account where it has one)."""
     now = time.time() if now is None else now
     home = pathlib.Path.home() if home is None else home
-    active = active or accounts.active
+    current_account = current_account or accounts.DEFAULT
+
+    def used(name):  # the account this chat (or its fallback) would use on that provider
+        return accounts.pick(name, current_account, root)
     tz = zone(tz_name)
     mods, results = {}, {}
     for name in providers:
@@ -226,14 +230,14 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
     out = []
     for name, acct in shown:
         display = getattr(mods[name], "NAME", None) or name.capitalize()
-        is_active = acct is None or active(name) == acct
-        # Labelled by account once the provider has a second login (or runs on a non-default one).
-        both = sum(1 for n, _ in shown if n == name) > 1 or active(name) != accounts.DEFAULT
+        is_current = acct is None or used(name) == acct
+        # Labelled by account once the provider has a second login (or the chat uses a non-default one).
+        both = sum(1 for n, _ in shown if n == name) > 1 or used(name) != accounts.DEFAULT
         out += block(name, display, results[(name, acct)], now, tz, current, fallbacks,
-                     acct if both else None, is_active)
+                     acct if both else None, is_current)
         out.append("")
     extra = [a for a in fallbacks if a != current]
     if extra:
         out.append(f"Usage-limit fallback (chat_fallback): {', '.join(extra)}")
-    out.append("Switch with /new <agent>, accounts with /account.")
+    out.append("Switch with /new <agent> <main|alt>.")
     return "\n".join(out).strip()

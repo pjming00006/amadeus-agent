@@ -143,9 +143,8 @@ class HostConfigTest(unittest.TestCase):
 
     def test_one_log_helper(self):
         import email_relay
-        import telegram_accounts
         import telegram_api
-        for mod in (tb, dev_jobs, email_relay, telegram_api, telegram_accounts):
+        for mod in (tb, dev_jobs, email_relay, telegram_api):
             self.assertIs(mod.log, host_config.log, mod.__name__)
 
 

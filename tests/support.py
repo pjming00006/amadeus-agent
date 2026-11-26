@@ -4,14 +4,13 @@
 - host/lib on sys.path (and the wake-bot Lambda src with add_wake_bot_src())
 - stub_boto3(): modules that create boto3 clients at import time stay offline
 - write_provider(): a fake host/providers/<name>/provider.sh under a temporary RA_ROOT
-- the active-account state (lib/accounts.py STATE_FILE) points at an empty temp dir, never the
-  host's real one
+- RA_ACCOUNT and the CLIs' config-dir variables (set when the tests run from a alt-account chat
+  turn on the host) are removed, so account defaults are the same everywhere
 """
 
-import atexit
+import os
 import pathlib
 import sys
-import tempfile
 import types
 
 sys.dont_write_bytecode = True
@@ -23,11 +22,8 @@ WAKE_BOT_SRC = ROOT / "terraform/modules/wake-bot/src"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
-import accounts  # noqa: E402
-
-_STATE_DIR = tempfile.TemporaryDirectory()
-atexit.register(_STATE_DIR.cleanup)
-accounts.STATE_FILE = pathlib.Path(_STATE_DIR.name) / "accounts.json"
+for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+    os.environ.pop(_var, None)
 
 
 def add_wake_bot_src():

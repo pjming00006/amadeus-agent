@@ -110,7 +110,7 @@ class UsageTest(unittest.TestCase):
             "30-day: 0% used, resets Dec 24 (in 28d)",
             "",
             "Usage-limit fallback (chat_fallback): codex",
-            "Switch with /new <agent>, accounts with /account.",
+            "Switch with /new <agent> <main|alt>.",
         ]))
         claude_headers = dict(fetch.calls[0][1]) if "anthropic" in fetch.calls[0][0] else dict(fetch.calls[1][1])
         self.assertEqual(claude_headers["Authorization"], f"Bearer {SECRET}")
@@ -226,20 +226,21 @@ class BridgeUsageTest(unittest.TestCase):
     def test_fast_reply_passes_chat_agent_and_fallback(self):
         seen = {}
 
-        def fake_report(providers, current=None, fallbacks=(), tz_name="UTC"):
-            seen.update(providers=providers, current=current, fallbacks=fallbacks, tz=tz_name)
+        def fake_report(providers, current=None, current_account=None, fallbacks=(), tz_name="UTC"):
+            seen.update(providers=providers, current=current, account=current_account, fallbacks=fallbacks,
+                        tz=tz_name)
             return "usage report"
 
         sys.modules["usage_limits"] = types.SimpleNamespace(report=fake_report)
         old = (tb.chat_agents, tb.fallback_agents)
         tb.chat_agents, tb.fallback_agents = (lambda: ["claude", "codex"]), (lambda: ["codex"])
         try:
-            self.assertEqual(tb.fast_reply("/usage", chat_agent="codex"), "usage report")
+            self.assertEqual(tb.fast_reply("/usage", chat={"agent": "codex", "account": "alt"}), "usage report")
         finally:
             tb.chat_agents, tb.fallback_agents = old
             sys.modules["usage_limits"] = ul
         self.assertEqual(seen["providers"], ["claude", "codex"])
-        self.assertEqual((seen["current"], seen["fallbacks"]), ("codex", ["codex"]))
+        self.assertEqual((seen["current"], seen["account"], seen["fallbacks"]), ("codex", "alt", ["codex"]))
 
 
 class LambdaUsageTest(unittest.TestCase):

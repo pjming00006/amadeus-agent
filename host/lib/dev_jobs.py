@@ -22,7 +22,7 @@ It never merges, never pushes the default branch and never deploys: the owner
 merges the PR and runs /deploy.
 
 Account (lib/accounts.py): job["account"] (main | alt) is fixed when the job is queued
-(agent-dev --account, else the provider's active account at that moment); the dev and reviewer
+(agent-dev --account, else the account of the chat that queued it); the dev and reviewer
 sessions both run on it. Jobs from before accounts existed have none: main.
 
 Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
