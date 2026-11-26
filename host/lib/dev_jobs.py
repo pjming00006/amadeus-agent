@@ -41,7 +41,7 @@ from datetime import datetime, timezone
 import host_config  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
-RA_NAME = os.environ.get("RA_NAME", "remote-agent")
+RA_NAME = host_config.ra_name()
 HOME = pathlib.Path.home()
 JOBS_DIR = HOME / ".local/state/remote-agent/jobs"
 # Present while a job runs; agentctl reads it (idle auto-stop, deploy restarts).
