@@ -2,7 +2,7 @@
 """ra-email: send email from the host's dedicated Gmail account: allowlisted people at once, anyone else
 only after the owner taps Send in Telegram.
 
-  sudo ra-email --subject TEXT [--to ADDR ...] [--html] [--attach PATH ...] [--propose] (--body TEXT | stdin)
+  sudo ra-email --subject TEXT [--to ADDR ...] [--html] [--attach PATH ...] [--propose] (--body TEXT | --body-file PATH | stdin)
                                        send (no --to: the first allowlist entry, the owner). A recipient
                                        not on the allowlist (or --propose) makes it a draft for the owner
                                        to approve in Telegram instead: nothing is sent until they tap Send
@@ -21,7 +21,9 @@ only after the owner taps Send in Telegram.
 
 Examples: `echo "done" | sudo ra-email --subject "Backup finished"`,
           `cat ~/report.md | sudo ra-email --to friend@example.com --subject "Report"`,
-          `cat body.md | sudo ra-email --subject "Report" --attach report.pdf`.
+          `sudo ra-email --subject "Report" --body-file body.md --attach report.pdf`.
+Agents in a sandbox (Codex) get sudo only for one plain `sudo ra-email ...` command (no pipe): use
+--body-file there instead of stdin.
 
 `agentctl install` copies this file to /usr/local/bin/ra-email (root:root, 755) and lets the agent user
 run exactly that path as root (sudoers). Everything it needs lives in /srv/agent/secrets (root, 0700),
@@ -44,9 +46,9 @@ which the agent can't read or change:
                     id and hash; also journald
 Limits: no Cc/Bcc from the caller, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
 control characters in the subject, addresses or attachment names; <= MAX_ATTACHMENTS attachments,
-<= MAX_ATTACH_TOTAL bytes in total, no BLOCKED_EXTENSIONS. The body comes only from --body or stdin.
-Attachments are never opened as root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that
-user's groups) and streams the bytes back over a pipe (read_as_caller), so the agent can attach only what
+<= MAX_ATTACH_TOTAL bytes in total, no BLOCKED_EXTENSIONS. The body comes only from --body, --body-file or stdin.
+Attachments and --body-file are never opened as root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that
+user's groups) and streams the bytes back over a pipe (read_as_caller), so the agent can attach (or use as the body) only what
 user `agent` can already read (not /srv/agent/secrets). Run directly by root (no sudo, so no SUDO_UID),
 files are read as root. --setup, --add/--remove-recipient, --set-from, --forget-from, --set-bot-address and
 --new-approval-key are refused when the agent user runs sudo (SUDO_USER, set by sudo): only the owner, from
@@ -322,6 +324,7 @@ def unsafe_name_char(c):
 
 
 def too_big(p):
+    """The attachment-budget refusal (read_as_caller's default `big`)."""
     return Refused(f"attachment {p!r}: attachments add up to more than {MAX_ATTACH_TOTAL // (1024 * 1024)} MB "
                    "(Gmail's limit); nothing sent")
 
@@ -366,20 +369,21 @@ def drop_privileges(uid, gid, groups):
         raise Refused(f"couldn't switch to uid {uid} to read attachments")
 
 
-def open_regular(p, limit):
+def open_regular(p, limit, what="attachment", big=too_big):
     """fd of p if it's a regular file of at most `limit` bytes. Symlinks are followed with the current
-    (already dropped) privileges; O_NONBLOCK so a FIFO can't hang the open, fstat decides the type."""
+    (already dropped) privileges; O_NONBLOCK so a FIFO can't hang the open, fstat decides the type.
+    `what` names the file in refusals, big(p) is the Refused for one over the limit."""
     try:
         fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
     except OSError as e:
-        raise Refused(f"attachment {p!r}: can't read it ({e.strerror})") from None
+        raise Refused(f"{what} {p!r}: can't read it ({e.strerror})") from None
     st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
         os.close(fd)
-        raise Refused(f"attachment {p!r}: not a regular file (directory, device, FIFO or socket)")
+        raise Refused(f"{what} {p!r}: not a regular file (directory, device, FIFO or socket)")
     if st.st_size > limit:
         os.close(fd)
-        raise too_big(p)
+        raise big(p)
     os.set_blocking(fd, True)
     return fd
 
@@ -402,19 +406,20 @@ def write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
-def read_as_caller(p, ident, limit):
-    """Bytes of the regular file p, opened with ident's (uid, gid, groups) privileges, at most `limit`.
+def read_as_caller(p, ident, limit, what="attachment", big=too_big):
+    """Bytes of the regular file p, opened with ident's (uid, gid, groups) privileges, at most `limit`
+    (attachments and --body-file; `what`/`big` as in open_regular).
     Root never opens p: a forked child drops to ident, opens and checks the file, and streams it over a
     pipe ("E" + reason, or "O" + the bytes); the parent only counts and collects. ident None (root
     without sudo): read in-process as root."""
     if ident is None:
-        fd = open_regular(p, limit)
+        fd = open_regular(p, limit, what, big)
         try:
             data = read_fd(fd, limit)
         finally:
             os.close(fd)
         if len(data) > limit:
-            raise too_big(p)
+            raise big(p)
         return data
     r, w = os.pipe()
     pid = os.fork()
@@ -424,7 +429,7 @@ def read_as_caller(p, ident, limit):
             os.close(r)
             try:
                 drop_privileges(*ident)
-                fd = open_regular(p, limit)
+                fd = open_regular(p, limit, what, big)
             except Refused as e:
                 write_all(w, b"E" + str(e).encode("utf-8", "replace"))
             else:
@@ -456,9 +461,9 @@ def read_as_caller(p, ident, limit):
     if error is not None:
         raise Refused(error)
     if over:
-        raise too_big(p)
+        raise big(p)
     if tag != b"O" or status != 0:
-        raise Failed(f"attachment {p!r}: reading it failed (reader exit status {status})")
+        raise Failed(f"{what} {p!r}: reading it failed (reader exit status {status})")
     return b"".join(chunks)
 
 
@@ -477,6 +482,14 @@ def read_attachments(paths):
         total += len(data)
         out.append(Attachment(name, data))
     return out
+
+
+def read_body_file(p):
+    """--body-file: the body's bytes, read like an attachment (as the sudo caller, never as root) and
+    capped at MAX_BODY; send() then checks them exactly like a --body or stdin body."""
+    def big(path):
+        return Refused(f"body file {path!r}: the body is larger than {MAX_BODY // 1024} KB")
+    return read_as_caller(p, caller_identity(), MAX_BODY, "body file", big)
 
 
 COMPRESSED_TYPES = {"gzip": "application/gzip", "bzip2": "application/x-bzip2", "xz": "application/x-xz",
@@ -1530,7 +1543,8 @@ def cmd_remove(addr):
 def parser():
     p = argparse.ArgumentParser(prog="ra-email", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter,
-                                epilog="Body from stdin: echo hi | sudo ra-email --subject Hi")
+                                epilog="Body from a file: sudo ra-email --subject Hi --body-file body.txt (or stdin: "
+                                       "echo hi | sudo ra-email --subject Hi)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--setup", action="store_true", help="one-time OAuth setup (owner, interactive)")
     mode.add_argument("--test", action="store_true", help="send a test email to the owner")
@@ -1556,7 +1570,11 @@ def parser():
     p.add_argument("--propose", action="store_true",
                    help="always ask the owner in Telegram first, even for allowlisted recipients")
     p.add_argument("--subject", help="subject line")
-    p.add_argument("--body", help="body text (otherwise read from stdin)")
+    body = p.add_mutually_exclusive_group()
+    body.add_argument("--body", help="body text (otherwise read from stdin)")
+    body.add_argument("--body-file", metavar="PATH",
+                      help=f"read the body from a file (max {MAX_BODY // 1024} KB; read as the sudo caller, so only "
+                           "files you can read yourself)")
     p.add_argument("--html", action="store_true", help="the body is HTML")
     p.add_argument("--attach", action="append", default=[], metavar="PATH",
                    help=f"attach a file (repeatable; max {MAX_ATTACHMENTS}, {MAX_ATTACH_TOTAL // (1024 * 1024)} MB "
@@ -1570,8 +1588,9 @@ def run(argv, stdin=None):
     modes = (args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
              or args.list_pending or args.discard or args.set_from is not None or args.new_approval_key is not None
              or args.approval or args.forget_from or args.set_bot_address is not None or args.sendas_status)
-    if modes and (args.to or args.subject or args.body or args.html or args.attach or args.propose):
-        parser().error("--to/--subject/--body/--html/--attach/--propose are only for sending")
+    if modes and (args.to or args.subject or args.body is not None
+                  or args.body_file is not None or args.html or args.attach or args.propose):
+        parser().error("--to/--subject/--body/--body-file/--html/--attach/--propose are only for sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
@@ -1601,9 +1620,11 @@ def run(argv, stdin=None):
             parser().error("--subject is required")
         if args.body is not None:
             raw = args.body.encode("utf-8", "surrogateescape")
+        elif args.body_file is not None:
+            raw = read_body_file(args.body_file)
         else:
             if stdin.isatty():
-                parser().error("give the body with --body TEXT or on stdin (cat FILE | sudo ra-email ...)")
+                parser().error("give the body with --body TEXT, --body-file PATH or on stdin")
             raw = stdin.read(MAX_BODY + 1)
         print(send(args.to, args.subject, raw, args.html, args.attach, args.propose))
     return None

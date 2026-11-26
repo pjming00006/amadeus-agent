@@ -12,6 +12,9 @@
 #                       can't write outside the working directory, /tmp, the shared
 #                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
+#
+# sudo: the bubblewrap sandbox sets no_new_privs, so `sudo ra-email` etc. fail inside it.
+# codex_ensure_rules writes an exec-policy rule that runs exactly those commands outside the sandbox.
 
 # Accounts (lib/accounts.py): CODEX_HOME moves auth.json, config.toml, AGENTS.md, sessions/,
 # the sqlite state/history and logs. The dir must exist: codex refuses to start otherwise.
@@ -30,6 +33,32 @@ provider_install() {
   fi
   codex --version
   codex_install_helpers || echo "warning: couldn't install codex helper binaries (non-fatal)" >&2
+  codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
+}
+
+# Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain `sudo ra-email|ra-mail|ra-sleep ...`
+# runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
+# hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. It grants nothing beyond
+# sudoers (agentctl ensure_sudoers: only these root-owned tools), so chats and dev sessions get what
+# Claude chats have; read-only runs (dev-job reviewers, RA_READONLY=1) pass --ignore-rules and get no
+# sudo, like Claude reviewers. Keep the list in sync with ROOT_TOOLS in host/bin/agentctl.
+# Idempotent and cheap (rewritten only when it differs): provider_install and every provider_chat.
+CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; changes are overwritten).
+# sudo works only for these root helpers (agentctl ROOT_TOOLS + sudoers); run them outside the
+# sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
+prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-sleep"]], decision="allow")'
+codex_ensure_rules() {
+  local dir f tmp
+  dir="$(account_dir)/rules" || return 1 # the account's CODEX_HOME (lib/accounts.py)
+  f="$dir/remote-agent.rules"
+  [ "$(cat "$f" 2>/dev/null)" = "$CODEX_RULES" ] && return 0
+  mkdir -p "$dir" && tmp=$(mktemp "$dir/.remote-agent.XXXXXX") || return 1
+  if printf '%s\n' "$CODEX_RULES" >"$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$f"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
 }
 
 # Downloads release asset <name>-$CODEX_TARGET.tar.gz from BASE into ~/.local/bin/<name>.
@@ -110,13 +139,16 @@ provider_last_activity() {
 # to continue; prints one JSON line {"session_id","text","error"} plus "limited" and
 # "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's.
 provider_chat() {
+  codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
   cd "$dir" || return
   local msg; msg=$(cat)
   # Exec options go before `resume` (resume itself accepts only a few of them).
   local args=(exec --json --skip-git-repo-check -C "$dir")
   if [ "${RA_READONLY:-}" = 1 ]; then
-    args+=(--sandbox read-only)
+    # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
+    # (like the Claude reviewer, whose tool allowlist has no sudo).
+    args+=(--sandbox read-only --ignore-rules)
   else
     local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
     args+=(--sandbox "$sandbox")

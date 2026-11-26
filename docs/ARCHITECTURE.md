@@ -165,6 +165,15 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
   and `$TMPDIR`, except that each writable root's *top-level* `.git` (and the gitdir a `.git` file
   points to, for worktrees), `.codex` and `.agents` stay read-only.
 - Network: on (`sandbox_workspace_write.network_access=true`), so `ssh` to GitHub works.
+- **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
+  provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
+  and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
+  "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
+  Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
+  reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
+  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`
+  and the "one plain command" rule in `lib/agent-tasks.md`.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
 - **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
@@ -315,7 +324,7 @@ through the Gmail API. No AWS resources, no SMTP or app password.
 
 ```mermaid
 flowchart LR
-  agent["agent (user agent)"] -->|"sudo ra-email --subject … [--attach F]<br/>body on stdin"| ra["/usr/local/bin/ra-email<br/>(root)"]
+  agent["agent (user agent)"] -->|"sudo ra-email --subject … [--attach F]<br/>body: --body / --body-file / stdin"| ra["/usr/local/bin/ra-email<br/>(root)"]
   ra -->|"fork, drop to SUDO_UID,<br/>open F, stream over a pipe"| rd["reader child<br/>(user agent)"]
   ra -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail.json · email-allowlist<br/>email-sent.json · email.log"]
   ra -->|"refresh token → access token"| tok["oauth2.googleapis.com/token"]
@@ -337,7 +346,8 @@ flowchart LR
   per email, no Cc/Bcc; subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
   subject, addresses or attachment names, non-UTF-8 bytes and `=?` encoded words in the subject are refused (header
   injection). At most 20 sends per rolling 24 h (counted before the API call, under a lock).
-- **Attachments never opened as root.** The body comes from `--body` or stdin. For `--attach PATH` (≤ 10 files,
+- **Attachments never opened as root.** The body comes from `--body`, stdin or `--body-file PATH`, which is read
+  like an attachment (as the sudo caller, ≤ 200 KB) and then checked like any body. For `--attach PATH` (≤ 10 files,
   ≤ 25 MB raw in total, no executable/script extensions such as `.exe .bat .js .msi .ps1 .jar .apk .lnk`), root
   forks a child that sets the sudo caller's groups, gid and uid (`SUDO_UID`/`SUDO_GID`, set by sudo; real, effective
   and saved ids), then opens the path (symlinks resolved as that user, `O_NONBLOCK` so a FIFO can't hang), checks
@@ -444,7 +454,7 @@ sequenceDiagram
   participant T as Telegram (you)
   participant Q as SQS chat queue
   participant B as chat bridge (user agent)
-  A->>R: sudo ra-email --to hotel@… --subject … (body on stdin)
+  A->>R: sudo ra-email --to hotel@… --subject … (--body-file or stdin)
   R->>R: build the exact message (Cc + Reply-To you, explicit From: bot or alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
   R->>L: invoke {"email_proposal": id, hash, preview text}
   L->>T: preview + Send / Send + allow 7 days / Discard
@@ -698,6 +708,9 @@ flowchart LR
   files the current agent can't read (the file is still saved) and for `/agent`. Images also go to
   `provider_chat` in `RA_IMAGES` (codex attaches them with `--image`; Claude opens the path with Read).
   Both CLIs get `--add-dir ~/files` so they can read and delete there.
+  `agent-tasks.md` names the folder by absolute path (`{FILES_DIR}`, filled in from `telegram_files.FILES_DIR`
+  by `telegram_bridge.instructions()`) and tells agents to look there first (newest day first) when the owner
+  mentions an earlier file without a path, not in the working directory.
 - **Outbound:** `tg-send` runs as the agent user (no sudo): only files it can read, ≤ 50 MB, never
   executables/scripts (ra-email's blocked list plus shell/Python, `#!` or executable headers) or obvious
   secrets, and only to an allowlisted user's private chat (`RA_CHAT_ID` if it's on the allowlist, else the

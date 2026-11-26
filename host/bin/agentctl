@@ -193,6 +193,8 @@ EOF
 #   script installed.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
 SUDOERS=/etc/sudoers.d/remote-agent
+# Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
+# host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
 ROOT_TOOLS=(ra-sleep ra-email ra-mail)
 # ra-email's and ra-mail's OAuth tokens (separate files), allowlist, rate-limit and seen state, logs,
 # approval key and drafts: root only, so the agent can't read a token or the approval key, or edit the

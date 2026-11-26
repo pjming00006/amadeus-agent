@@ -552,6 +552,84 @@ class AttachTest(Base):
         self.assertEqual(self.main("--test", "--attach", self.file("a.txt"))[0], 2)
 
 
+class BodyFileTest(Base):
+    """--body-file: read like an attachment (as the sudo caller), checked like a stdin body."""
+
+    def setUp(self):
+        super().setUp()
+        self.setup_files()
+
+    def refused(self, *argv, text=""):
+        code, _, err = self.main("--subject", "x", *argv)
+        self.assertEqual(code, 3, err)
+        self.assertIn(text, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(self.google.calls, [])
+        return err
+
+    def test_body_from_file_ignores_stdin(self):
+        p = self.file("body.md", "Report ✓\nline 2\n".encode())
+        code, _, err = self.main("--subject", "Report", "--body-file", p, "--attach", self.file("a.pdf"),
+                                 stdin=b"not this")
+        self.assertEqual(code, 0, err)
+        (msg, _), = self.google.sent()
+        self.assertEqual(next(msg.iter_parts()).get_content(), "Report ✓\nline 2\n")
+
+    def test_exclusive_with_body_and_not_for_modes(self):
+        p = self.file("body.md", b"hi")
+        self.assertEqual(self.main("--subject", "x", "--body", "y", "--body-file", p)[0], 2)
+        self.assertEqual(self.main("--list-recipients", "--body-file", p)[0], 2)
+        self.assertEqual(self.google.calls, [])
+
+    def test_same_checks_as_a_stdin_body(self):
+        self.refused("--body-file", self.file("big.txt", b"a" * (ra.MAX_BODY + 1)), text="larger than 200 KB")
+        self.refused("--body-file", self.file("bin.txt", b"\xff\xfe"), text="not UTF-8")
+        self.refused("--body-file", self.file("empty.txt", b"  \n"), text="empty")
+        self.assertEqual(self.main("--subject", "x", "--body-file", self.file("max.txt", b"a" * ra.MAX_BODY))[0], 0)
+
+    @unittest.skipUnless(os.path.exists("/proc/self/status"), "needs Linux /proc")
+    def test_size_counted_while_streaming(self):
+        with mock.patch.object(ra, "MAX_BODY", 10):
+            self.refused("--body-file", "/proc/self/status", text="body file")
+
+    def test_non_regular_and_missing_files_refused(self):
+        fifo = os.path.join(self.files, "pipe.txt")
+        os.mkfifo(fifo)
+        for p in (self.files, fifo, "/dev/null"):
+            self.refused("--body-file", p, text="body file")
+        self.refused("--body-file", os.path.join(self.files, "missing.txt"), text="No such file")
+
+    @unittest.skipIf(IS_ROOT, "root reads mode-000 files; see test_root_only_file_refused")
+    def test_unreadable_file_refused(self):
+        p = self.file("private.txt", b"secret", mode=0o000)
+        err = self.refused("--body-file", p, text="Permission denied")
+        self.assertNotIn("secret", err)
+
+    def test_read_as_the_sudo_caller(self):
+        """Through sudo the file is read in a child dropped to SUDO_UID, like attachments."""
+        p = self.file("body.txt", b"hi")
+        with mock.patch.object(ra, "read_as_caller", wraps=ra.read_as_caller) as rac:
+            self.assertEqual(self.main("--subject", "x", "--body-file", p)[0], 0)
+        (args, _), = rac.call_args_list
+        self.assertEqual((args[0], args[1][:2], args[2]), (p, CALLER, ra.MAX_BODY))
+        self.google.calls.clear()
+        with mock.patch.dict(os.environ, {"SUDO_UID": "0", "SUDO_GID": "0"}):
+            self.refused("--body-file", p, text="without sudo")
+
+    @unittest.skipUnless(IS_ROOT, "needs root: proves the reader drops from root to the sudo caller. Run it "
+                                  "only somewhere disposable (a root container)")
+    def test_root_only_file_refused(self):
+        root_only = self.file("root-only.txt", b"top secret", mode=0o600)  # owned by root
+        self.refused("--body-file", root_only, text="Permission denied")
+        self.refused("--body-file", ra.path("gmail.json"), text="Permission denied")  # the secrets dir (0700)
+
+    def test_root_without_sudo_reads_in_process(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(ra.os, "fork", side_effect=AssertionError("forked")):
+            self.assertEqual(self.main("--subject", "x", "--body-file", self.file("b.txt", b"hi"))[0], 0)
+
+
 class AllowlistTest(Base):
     def test_agent_cannot_edit(self):
         self.setup_files()
