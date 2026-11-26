@@ -24,6 +24,10 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             provider_chat prints {"session_id","text","error"} and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
+host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir)
+host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
+                            /etc/remote-agent/env defaults for CLIs, atomic JSON state writes. Use it, don't copy
+                            (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
@@ -40,7 +44,10 @@ host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it
                             approval key, drafts in /srv/agent/secrets, root 0700)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
-scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh)
+scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
+                            email-approval-key.sh); ssm-exec.sh is the one way to run a command on the host
+terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback) and
+                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval
 ```
 
 ## Conventions

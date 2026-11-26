@@ -61,12 +61,12 @@ import boto3
 
 import agent_memory  # same directory
 import email_relay  # same directory
+import host_config  # same directory
 import idle_stop  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RA_NAME = os.environ.get("RA_NAME", "remote-agent")
-HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
 RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
@@ -92,22 +92,12 @@ def load_chat_config():
 
 
 def default_agent():
-    try:
-        return json.loads(HOST_CONFIG.read_text()).get("provider") or "claude"
-    except (OSError, ValueError):
-        return "claude"
-
-
-def host_settings():
-    try:
-        return json.loads(HOST_CONFIG.read_text()).get("settings") or {}
-    except (OSError, ValueError):
-        return {}
+    return host_config.default_agent()
 
 
 def fallback_agents():
     """agent_settings.chat_fallback: providers to offer when an agent hits its usage limit."""
-    return [a.strip() for a in (host_settings().get("chat_fallback") or "").split(",") if a.strip()]
+    return host_config.chat_fallback()
 
 
 def logged_in(agent):
@@ -157,10 +147,7 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=1))
-    tmp.replace(STATE_FILE)
+    host_config.write_json(STATE_FILE, state, indent=1)
 
 
 # --- Agent -------------------------------------------------------------------

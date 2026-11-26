@@ -6,7 +6,6 @@ auto-stop estimate) comes from the optional provider_last_activity of the main a
 chat_fallback providers, plus the bridge's owner-activity marker (lib/idle_stop.py).
 """
 
-import json
 import os
 import pathlib
 import shutil
@@ -14,8 +13,9 @@ import socket
 import subprocess
 import time
 
+import host_config  # same directory
+
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
-HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 RESTART_FLAG = pathlib.Path("/run/remote-agent/restart-pending")  # agentctl's deferred restart
 DISKS = ("/", "/srv/agent")
 GB = 1024 ** 3
@@ -48,10 +48,7 @@ def uptime_seconds():
 
 
 def config():
-    try:
-        return json.loads(HOST_CONFIG.read_text())
-    except (OSError, ValueError):
-        return {}
+    return host_config.load()
 
 
 def ssm_session_open():
@@ -78,10 +75,9 @@ def provider_last_activity(provider):
 
 def activity_providers(cfg):
     """The main provider plus settings.chat_fallback (agentctl all_agents_last_activity)."""
-    main = cfg.get("provider") or "claude"
-    extra = [p.strip() for p in str((cfg.get("settings") or {}).get("chat_fallback") or "").split(",")]
-    return [main] + [p for p in dict.fromkeys(extra)
-                     if p and p != main and (RA_ROOT / "providers" / p / "provider.sh").is_file()]
+    main = host_config.default_agent(cfg)
+    return [main] + [p for p in dict.fromkeys(host_config.chat_fallback(cfg))
+                     if p != main and (RA_ROOT / "providers" / p / "provider.sh").is_file()]
 
 
 def owner_activity():

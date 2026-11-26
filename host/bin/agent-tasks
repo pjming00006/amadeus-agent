@@ -23,26 +23,21 @@ falling back to the first allowlisted Telegram user.
 import argparse
 import json
 import os
+import pathlib
 import sys
 
 import boto3
 
+# host/lib (this file is linked into /usr/local/bin, so resolve the link first).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import host_config  # noqa: E402
+
 RA_NAME = os.environ.get("RA_NAME") or "remote-agent"
 
 
-def env_file_defaults():
-    # Sessions outside the bridge (e.g. Remote Control) don't inherit RA_NAME/AWS_REGION.
-    try:
-        for line in open("/etc/remote-agent/env"):
-            k, _, v = line.strip().partition("=")
-            if k and v:
-                os.environ.setdefault(k, v)
-    except OSError:
-        pass
-
-
 def main():
-    env_file_defaults()
+    # Sessions outside the bridge (e.g. Remote Control) don't inherit RA_NAME/AWS_REGION.
+    host_config.env_file_defaults()
     p = argparse.ArgumentParser(prog="agent-tasks", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="action", required=True)
     c = sub.add_parser("create", help="schedule a task (the user confirms in Telegram)")

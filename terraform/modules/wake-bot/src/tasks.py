@@ -357,7 +357,7 @@ def handle_callback(cq):
     msg = cq.get("message") or {}
     m = re.fullmatch(r"task:(on|del):(t[0-9a-f]{4})", cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m:
-        h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text="Not allowed.")
+        h.answer_callback(cq, "Not allowed.")
         return h.http(200, "ok")
     action, task_id = m[1], m[2]
     try:
@@ -368,7 +368,7 @@ def handle_callback(cq):
             result = "❌ Cancelled." if cancel(task_id) else "Already gone."
     except sched.exceptions.ResourceNotFoundException:
         result = "This task no longer exists."
-    h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=result[:190])
+    h.answer_callback(cq, result)
     chat_id = (msg.get("chat") or {}).get("id")
     if not chat_id:
         return h.http(200, "ok")

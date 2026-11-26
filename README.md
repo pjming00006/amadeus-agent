@@ -94,6 +94,7 @@ docs/ARCHITECTURE.md    diagrams, security boundaries, costs
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
+  lib/host_config.py    shared Python helpers (config.json, /etc/remote-agent/env, atomic JSON writes)
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)

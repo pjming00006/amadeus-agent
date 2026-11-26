@@ -38,6 +38,8 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+import host_config  # same directory
+
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RA_NAME = os.environ.get("RA_NAME", "remote-agent")
 HOME = pathlib.Path.home()
@@ -78,11 +80,7 @@ def load_job(job_id):
 
 
 def save_job(job):
-    JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    p = job_path(job["id"])
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(job, indent=1))
-    tmp.replace(p)
+    host_config.write_json(job_path(job["id"]), job, indent=1)
 
 
 def list_jobs():

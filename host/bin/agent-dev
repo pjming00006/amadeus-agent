@@ -13,7 +13,6 @@ result go to the owner on Telegram. Jobs never merge or deploy.
 """
 
 import argparse
-import json
 import os
 import pathlib
 import secrets
@@ -22,22 +21,14 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import dev_jobs as dj  # noqa: E402
-
-HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
-
-
-def default_agent():
-    try:
-        return json.loads(HOST_CONFIG.read_text()).get("provider") or "claude"
-    except (OSError, ValueError):
-        return "claude"
+import host_config  # noqa: E402
 
 
 def cmd_start(a):
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
         sys.exit(f"error: no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
-    agent = a.agent or default_agent()
+    agent = a.agent or host_config.default_agent()
     provider = dj.RA_ROOT / "providers" / agent / "provider.sh"
     if not provider.exists() or "provider_chat()" not in provider.read_text():
         sys.exit(f"error: agent '{agent}' can't run headless (no provider_chat)")
