@@ -153,16 +153,18 @@ EOF
 
 # /etc/sudoers.d/remote-agent:
 # - the SSM login user (ssm-user / ubuntu) may switch to agent without a password;
-# - the agent may run exactly /usr/local/bin/ra-sleep (power off when the owner asks) and
+# - the agent may run exactly /usr/local/bin/ra-sleep (power off when the owner asks),
 #   /usr/local/bin/ra-email (email allowlisted people; anyone else only after the owner taps Send
-#   in Telegram) as root, and nothing else. Those are
+#   in Telegram) and /usr/local/bin/ra-mail (read the owner's verified forwards, mark them read)
+#   as root, and nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
 SUDOERS=/etc/sudoers.d/remote-agent
-ROOT_TOOLS=(ra-sleep ra-email)
-# ra-email's OAuth token, allowlist, rate-limit state, log, approval key and drafts: root only, so the
-# agent can't read the token or the approval key, or edit the allowlist or a draft (on the data volume, so it survives rebuilds).
+ROOT_TOOLS=(ra-sleep ra-email ra-mail)
+# ra-email's and ra-mail's OAuth tokens (separate files), allowlist, rate-limit and seen state, logs,
+# approval key and drafts: root only, so the agent can't read a token or the approval key, or edit the
+# allowlist or a draft (on the data volume, so it survives rebuilds).
 SECRETS_DIR=/srv/agent/secrets
 ensure_sudoers() {
   local t paths=()
@@ -181,7 +183,7 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail won't work)"
   fi
 }
 
@@ -357,11 +359,11 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ensure_bwrap
-  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ra-sleep/ra-email
+  # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ra-sleep/ra-email/ra-mail
   # (root-owned copies, see ensure_sudoers).
   local tool
   for tool in "$RA_ROOT"/bin/*; do
-    case "${tool##*/}" in agentctl | ra-sleep | ra-email) continue ;; esac
+    case "${tool##*/}" in agentctl | ra-sleep | ra-email | ra-mail) continue ;; esac
     ln -sf "$tool" "/usr/local/bin/${tool##*/}"
   done
   ensure_swap

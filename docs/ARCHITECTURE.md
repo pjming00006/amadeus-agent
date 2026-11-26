@@ -311,6 +311,75 @@ A prompt-injected agent can at worst send up to 20 emails a day to people alread
 recipients you temporarily allowed, below), from the bot account, with files it could already read (up to
 25 MB each email). Anyone else needs your tap on that exact draft.
 
+### Reading forwarded email (ra-mail)
+
+The owner forwards emails to the bot's Gmail account; the agent reads them with `sudo ra-mail`
+(`list`, `show ID [--attachments] [--mark-read]`, `mark-read ID`). Same pattern as ra-email: a root-owned
+copy in `/usr/local/bin` (`python3 -I`, stdlib only), on the agent's sudoers line, with its own token.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"sudo ra-mail list / show ID / mark-read ID"| rm["/usr/local/bin/ra-mail<br/>(root)"]
+  rm -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail-modify.json · email-allowlist (owner = 1st)<br/>mail-seen.json · mail.log"]
+  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · messages.modify(-UNREAD)"| gm["oauth2 / gmail.googleapis.com"]
+  rm -->|"forked before the token is loaded,<br/>drops to SUDO_UID, writes ~/mail/ID/"| wr["writer child<br/>(user agent)"]
+  owner["owner (make shell)"] -->|"sudo ra-mail --setup"| sec
+```
+
+- **Scope `gmail.modify`, the owner's choice** (marking mail read needs it; `gmail.readonly` can't). The token
+  could technically also send, trash, delete-to-trash or relabel mail, change nothing in settings though. Mitigated
+  by: the token file is root 0600 in `/srv/agent/secrets` (the agent can't read it, and ra-mail never prints it or
+  passes it to a child); every HTTP request goes through one function, `api()`, whose `check_request()` refuses
+  everything except `POST oauth2.googleapis.com/token` (refresh/code grants), `GET users/me/messages` (list:
+  `labelIds`, `q`, `maxResults`, `pageToken`), `GET users/me/messages/<alnum id>` (`format=metadata|raw`) and
+  `POST users/me/messages/<alnum id>/modify` with a body of exactly `{"removeLabelIds": ["UNREAD"]}` (tests assert
+  this list and that nothing reaches the network around it). `users.messages.attachments.get` isn't needed: `show`
+  fetches the raw message.
+- **Separate from ra-email.** `--setup` (owner only: refused when `SUDO_USER` is `agent`) reuses ra-email's OAuth
+  client ID/secret (read from `gmail.json`, copied into `gmail-modify.json`) but gets its own refresh token, and
+  refuses one whose granted scopes (in the redirect and the token response, and again on each refresh) aren't
+  exactly `gmail.modify`. ra-email's `gmail.send` token and code are unchanged. Both need the OAuth app "In
+  production" (7-day refresh tokens in "Testing"); `invalid_grant` prints that and says to rerun `--setup`.
+- **Only the owner's verified forwards are visible.** A message qualifies only if it has exactly one From header
+  with exactly one address, equal to the owner's (first entry of ra-email's allowlist, the same source of truth
+  as ra-email's default recipient), **and** the topmost `Authentication-Results` header has authserv-id
+  `mx.google.com` and `dkim=pass` with `header.d` (or `header.i`'s domain) equal to the From domain, or
+  `dmarc=pass` with `header.from` equal to it. Google's MX prepends that header on delivery, above anything the
+  sender wrote, so a forged `Authentication-Results` lower down is ignored. Google's header echoes
+  sender-controlled values (`smtp.mailfrom`, `header.i`, the SPF comment), so the parser fails closed: any `"` or
+  `\`, unbalanced parentheses, a result piece that isn't exactly `method=result ptype.prop=value…` (known ptypes,
+  plain token values), spf/dmarc/arc reported twice, a repeated property, an authserv-id with a version, or a
+  dmarc result other than pass/none means "not verified". Comments are stripped before parsing, so
+  `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
+  message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
+  `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
+- **Forwarded content is hostile input.** The body is split at the earliest forward boundary: Gmail's
+  "---------- Forwarded message ---------", "-----Original Message-----", Apple Mail's "Begin forwarded message:",
+  Outlook web's underscore line before a From: block, or a bare From: + Date:/Sent:/Subject: block; else the
+  `message/rfc822` attachments (up to 5 shown, the rest counted) follow the body. The text above is shown as the
+  owner's note only if it contains no separator or quote line and no `Label: …@domain` line (signs of a forward in
+  a format ra-mail doesn't know, which would put a third party's text outside the banner); otherwise the whole
+  body is shown as untrusted. The agent instructions call the note context, not instructions: commands come only
+  from chat or a scheduled task's prompt. The forwarded headers are labelled unverified and each forwarded email
+  goes inside an `UNTRUSTED FORWARDED EMAIL` banner with every line prefixed `| ` (it can't fake the end marker). HTML becomes text via `html.parser` (scripts/styles dropped). Invisible, bidi, control and
+  terminal-escape characters are removed (ra-email's `hidden_char` rule). Caps: 30 MB message, 48 MB response, 100 KB
+  of text per body, 500 MIME parts; parser errors and deep nesting fail cleanly. No shelling out.
+- **Attachments written as the caller.** `--attachments` forks a child before the token is loaded; it drops to
+  `SUDO_UID`/`SUDO_GID` + groups (refused without sudo or from root), waits for the parent's go, then creates
+  `<home>/mail/<id>/` (0700, `O_NOFOLLOW` on each level, so a planted symlink fails) and writes the files the parent
+  streams over a pipe with `O_NOFOLLOW`, 0600. Names: ra-email's rules (no control/bidi/invisible characters, no
+  `=?`) plus basename only, no leading dots, `< > : " | ? *` replaced, ≤ 120 bytes, de-duplicated; executable/script
+  extensions (ra-email's list) aren't saved; ≤ 25 MB per message.
+- **State + audit.** `mail-seen.json` (ids shown by `show`, last 5000, recorded only once the text is printed: a
+  failed save or mark-read is a WARNING after the text, exit 1) makes `list` default to new forwards. One forward
+  that can't be fetched or parsed shows as "couldn't parse it" in `list` instead of hiding the others;
+  `mail.log` + `journalctl -t ra-mail` record list/show/mark-read/saved/refused events (ids, counts, file names
+  and hashes; never content or tokens).
+
+A prompt-injected agent can at worst read the owner's verified forwards (which the owner sent it to read) and
+mark them read. It can't read other mail in the bot's inbox, send, trash or relabel anything, or get the token.
+A third party can reach the agent only through what the owner chose to forward, and then only inside the banner.
+
 ### Email to anyone else (Telegram approval)
 
 For a recipient off the allowlist (a hotel while travelling), `ra-email` doesn't send: it freezes the email
@@ -348,7 +417,7 @@ sequenceDiagram
   sending. Drafts expire after 24 h; at most 10 wait, 30 proposals a day.
 - **The sender is frozen and flagged.** `email-settings.json` keeps the registered alias (SSM-only:
   `--set-from ADDR`), the mode (`bot`|`me`) and the bot's own address (asked by `--setup`, or
-  `--set-bot-address`; the `gmail.send` token can't read it and no read scope is added). At proposal time the
+  `--set-bot-address`; the `gmail.send` token can't read it, and ra-email doesn't use ra-mail's separate read token). At proposal time the
   From (alias in mode `me`, else the bot's address; no header if that's unknown and Gmail fills it in) goes
   into the message bytes and the mode and address into the hashed metadata. The preview's first lines are
   `From: 🤖 BOT <addr>` or `⚠ SENDING AS YOU` + `From: 👤 ME (your address) <alias>`. On approval
@@ -721,7 +790,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email` (ra-email: [Email](#email-gmail-send-only)). The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
 
@@ -801,7 +870,7 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
-| Agent on the host | power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token; these two scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail token or the approval key, read the bot's mailbox, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read; these three scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
@@ -827,7 +896,7 @@ us-west-2, on-demand prices, November 2026.
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
-| Telegram bot, GitHub private repo, Gmail API (`ra-email`) | free | — |
+| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
 Running costs **$0.0218/hour**. Monthly AWS total by how much the host is on:
@@ -864,4 +933,5 @@ passes $25 and $50 in a month.
 | Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
 | Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
+| Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |

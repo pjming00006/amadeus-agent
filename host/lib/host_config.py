@@ -6,7 +6,7 @@
   started outside the bridge (e.g. from a Remote Control session), which don't inherit them
 - write_json(): atomic JSON state-file write (temp file + rename)
 
-Stdlib only. Not for ra-email/ra-sleep (root-owned copies in /usr/local/bin that must not
+Stdlib only. Not for ra-email/ra-mail/ra-sleep (root-owned copies in /usr/local/bin that must not
 import from the agent-writable bundle) or for lib/idle_stop.py (run with `python3 -I`, which
 leaves its own directory off sys.path).
 """

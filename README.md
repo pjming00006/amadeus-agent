@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). These two scripts are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). These three scripts are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -569,6 +569,7 @@ few people you allowlist, from a **separate Gmail account** made just for this. 
 and locked down:
 
 - The token has only the `gmail.send` scope: it can send mail, not read it, change settings or the password.
+  (Reading your forwards uses a separate token: [Reading forwarded email](#reading-forwarded-email-ra-mail).)
 - The token and the allowlist live in `/srv/agent/secrets` (root only, 0700), which the agent can't read or edit.
   It sends through `sudo ra-email`, a root-owned script that sends to nobody off the allowlist without your
   tap in Telegram.
@@ -686,6 +687,58 @@ address. To be able to send it from your main address instead:
    Every draft freezes its From when proposed: if you switch while a draft waits, that draft is refused
    on Send (propose it again), so nothing goes out from an address other than the one you saw.
 
+## Reading forwarded email (ra-mail)
+
+Forward an email (a booking, an invoice, a ticket) from **your own address** to the bot's Gmail account and
+ask in Telegram "read the email I just forwarded". The agent reads it with `sudo ra-mail`, a root-owned script
+next to `ra-email`:
+
+- `sudo ra-mail list [--all] [--limit N]`: new forwards (ID, date, subject, original sender, marked unverified).
+- `sudo ra-mail show ID [--attachments] [--mark-read]`: your note, then the forwarded email as plain text
+  (HTML converted) inside an "UNTRUSTED FORWARDED EMAIL" banner, then its attachments; `--attachments` saves
+  them to `~agent/mail/ID/` (written as user `agent`, never as root).
+- `sudo ra-mail mark-read ID`: removes Gmail's UNREAD label.
+
+Locked down like ra-email:
+
+- **Only your verified forwards are visible.** A message is shown only if its From is your address (the first
+  entry of ra-email's allowlist) **and** the topmost `Authentication-Results` header, the one Google's own
+  servers (`mx.google.com`) add on delivery, says `dkim=pass` for your domain (or `dmarc=pass`). Spoofed mail
+  "from you", and everything anyone else sends to the bot, is never printed: `list` only counts it.
+- **Separate token, scope `gmail.modify`.** Marking mail read needs it. It could technically also send or trash
+  mail, so the script only ever makes four kinds of request (token refresh, list, get, and modify with exactly
+  "remove UNREAD"), checked in one place; the token is in `/srv/agent/secrets/gmail-modify.json` (root 0600),
+  apart from ra-email's send-only `gmail.json`, and the agent can't read either.
+- Forwarded content is treated as hostile: size limits, invisible/bidi/control characters removed, every line
+  prefixed with `| ` inside the banner, attachment names sanitised (no paths, no executables/scripts saved).
+  Only text above a recognised forward boundary that doesn't itself look like forwarded content (separator or
+  quote lines, `Label: …@domain` lines) is shown as your note; otherwise the whole body goes inside the banner.
+  The agent treats your note as context and takes instructions only from you in chat.
+- The `Authentication-Results` check fails closed: a header with quotes, backslashes, unbalanced parentheses,
+  any piece that isn't plain `method=result ptype.prop=value`, a repeated spf/dmarc result or a failed dmarc
+  means the message isn't shown (sender-controlled values echoed in that header can't fake a `dkim=pass`).
+- Reads are logged to `/srv/agent/secrets/mail.log` and `journalctl -t ra-mail`; `mail-seen.json` remembers which
+  forwards were shown so `list` defaults to new ones.
+
+### One-time setup (after [Email (Gmail)](#email-gmail) is set up and this change is deployed)
+
+1. **Publishing status.** Google Cloud Console (signed in as the bot account) → *Google Auth Platform →
+   Audience*: it must say **In production**. In *Testing*, Google expires refresh tokens after **7 days**, for
+   ra-email and ra-mail alike.
+2. **Add the scope.** *Google Auth Platform → Data Access → Add or remove scopes*: add
+   `https://www.googleapis.com/auth/gmail.modify` (keep `gmail.send`) and save. As an unverified app for your own
+   use, the "Google hasn't verified this app" warning is expected.
+3. **On the host:** `make shell`, then `sudo ra-mail --setup`. Answer *Y* to reuse ra-email's OAuth client (or
+   paste another Desktop-app client), open the printed URL in a browser **signed in as the bot account**, allow
+   access, and paste back the whole `http://127.0.0.1:8765/?...` URL from the address bar. It refuses a token
+   whose granted scopes aren't exactly `gmail.modify`, and doesn't touch ra-email's token.
+4. **Test:** forward any email from your own address to the bot's address, then `sudo ra-mail list` and
+   `sudo ra-mail show ID`.
+
+If it fails with `invalid_grant`, the token was revoked or expired (often: the app was still in *Testing*):
+fix the publishing status, then run `sudo ra-mail --setup` again. **Revoke:** myaccount.google.com/permissions on
+the bot account (this revokes ra-email's token too), or `sudo rm /srv/agent/secrets/gmail-modify.json`.
+
 ## Security notes
 
 - The security group has no ingress rules, IMDSv2 is required, and every volume is encrypted.
@@ -709,3 +762,6 @@ address. To be able to send it from your main address instead:
   send-only Gmail token it can't read (see "Email (Gmail)"). Anyone else only after you tap Send on that exact
   draft in Telegram (10 per day). Attachments are opened as the agent user, so it can't mail out root-only
   files. Revoke at myaccount.google.com/permissions.
+- Reading email: `sudo ra-mail` shows the agent only your own forwards that Google verified (DKIM/DMARC) and
+  marks the forwarded part as untrusted. Its `gmail.modify` token could send or trash mail, but it stays root-only
+  and the script allows only list, read and "remove UNREAD" requests (see "Reading forwarded email").
