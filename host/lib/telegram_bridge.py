@@ -166,9 +166,9 @@ def agent_features(agent):
 
 
 def instructions(agent=None):
-    """lib/agent-tasks.md filled in, plus the shared-memory section (lib/agent-memory.md,
-    with the current ~/agent-memory/MEMORY.md) for agents without native memory."""
-    text = INSTRUCTIONS.read_text().replace("{TIMEZONE}", TIMEZONE).replace("{NOW}", now_text())
+    """lib/agent-tasks.md filled in, plus lib/agent-memory.md (+ MEMORY.md) for agents without native memory."""
+    text = (INSTRUCTIONS.read_text().replace("{TIMEZONE}", TIMEZONE).replace("{NOW}", now_text())
+            .replace("{FILES_DIR}", str(telegram_files.FILES_DIR)))
     return agent_memory.with_memory(agent, text) if agent else text
 
 

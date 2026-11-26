@@ -281,8 +281,10 @@ minute later (so its reply still reaches you), the same stop as `/sleep`. The ag
 that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl install` with a rule in
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
-to use it only when you ask. In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
-blocked, so send `/sleep` instead.
+to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
+exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail ...`
+outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
+so the agents are told to run these as one plain command. If it ever fails, send `/sleep`.
 
 ### AWS bill from Telegram
 
@@ -380,7 +382,8 @@ ignored for now.
 
 - **Size:** up to 20 MB (Telegram's limit for bots downloading files); bigger files get a reply saying so and
   never reach the host. Send a photo "as a file" to keep its full resolution.
-- **Where they go:** `~/files/YYYY-MM-DD/<name>` on the persistent data volume (owned by the agent user,
+- **Where they go:** `~/files/YYYY-MM-DD/<name>` (`/srv/agent/home/files/…`; the agents get the absolute path and
+  look there first when you mention "the photo I sent") on the persistent data volume (owned by the agent user,
   private to it). Names are cleaned up (no folders or odd characters); a second `report.pdf` the same day
   becomes `report-1.pdf`. Photos are named `photo-HHMMSS.jpg`.
 - **Cleanup:** nothing is deleted automatically. Ask the agent, e.g. "delete the files from November" or
@@ -672,10 +675,12 @@ and locked down:
    on the recipient side: *from:* the bot address → *Never send it to Spam*.
 
 Then ask in Telegram: "email me a summary of today's commits". The agent runs something like
-`cat summary.md | sudo ra-email --subject "Today's commits"` (`--to ADDR` for others on the allowlist,
-`--html` for an HTML body). With a file: `cat body.md | sudo ra-email --subject "Report" --attach report.pdf`
-(`--attach` is repeatable; relative paths are from the caller's directory). In a sandboxed Codex chat (`codex_chat_sandbox = "workspace-write"`) sudo is
-blocked, so ask Claude or a scheduled task instead.
+`sudo ra-email --subject "Today's commits" --body-file summary.md` (`--body TEXT` or stdin work too; `--to ADDR`
+for others on the allowlist, `--html` for an HTML body). With a file: `sudo ra-email --subject "Report"
+--body-file body.md --attach report.pdf` (`--attach` is repeatable; relative paths are from the caller's
+directory; `--body-file` and attachments are read as the agent user, never as root). Codex chats can use it too,
+as one plain command (see [Waking from your phone](#waking-from-your-phone) on sudo in Codex: no pipes, so
+`--body-file` rather than `cat … |`).
 
 **Revoke:** on the bot account, myaccount.google.com/permissions → your app → *Delete all connections* (or
 delete the OAuth client in Cloud Console). On the host, `sudo rm /srv/agent/secrets/gmail.json` stops it as well.
