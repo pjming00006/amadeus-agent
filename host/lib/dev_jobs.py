@@ -21,6 +21,10 @@ Deployment, see DEV_RULES); a reply without it is wrapped, never a reason to fai
 It never merges, never pushes the default branch and never deploys: the owner
 merges the PR and runs /deploy.
 
+Account (lib/accounts.py): job["account"] (main | alt) is fixed when the job is queued
+(agent-dev --account, else the provider's active account at that moment); the dev and reviewer
+sessions both run on it. Jobs from before accounts existed have none: main.
+
 Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
 """
 
@@ -38,6 +42,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+import accounts  # same directory
 import host_config  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -110,8 +115,12 @@ def cancelled(job_id):
     return (JOBS_DIR / f"{job_id}.cancel").exists()
 
 
+def job_account(job):
+    return job.get("account") or accounts.DEFAULT
+
+
 def describe(job, verbose=False):
-    line = f"{job['id']} · {job['status']}"
+    line = f"{job['id']} · {job['status']} · {accounts.label(job.get('agent') or '?', job_account(job))}"
     if job.get("round"):
         line += f" · review round {job['round']}/{MAX_ROUNDS}"
     if job.get("verdict"):
@@ -130,6 +139,22 @@ def describe(job, verbose=False):
             tail = logf.read_text(errors="replace").strip().splitlines()[-15:]
             line += "\n\nLog:\n" + "\n".join(tail)
     return line
+
+
+def telegram_command(text):
+    """Telegram /jobs, /job <id>, /stopjob <id> (the chat bridge's job_command)."""
+    parts = text.split()
+    cmd = "/" + parts[0].split("@")[0].lstrip("/").lower()
+    try:
+        if cmd == "/jobs":
+            return jobs_summary()
+        if len(parts) < 2:
+            return f"Usage: {cmd} <job id> (see /jobs)"
+        if cmd == "/job":
+            return describe(load_job(parts[1]), verbose=True)
+        return request_cancel(parts[1])
+    except (ValueError, FileNotFoundError):
+        return f"No job '{parts[1]}'. See /jobs."
 
 
 def jobs_summary():
@@ -420,7 +445,11 @@ class Runner:
             f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
             'cd ~; provider_chat "$1"'
         )
-        env = dict(os.environ, RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir),
+        try:
+            env = accounts.env(agent, job_account(self.job))
+        except ValueError as e:
+            raise JobError(str(e)) from None
+        env.update(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir),
                    RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="")
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,

@@ -8,7 +8,7 @@ document (sendDocument); at most 50 MB (the Bot API's upload limit). Runs as the
 no sudo: only files that user can read. Refused (exit 3, nothing sent): executables and scripts
 (ra-email's blocked extensions plus shell/Python/etc. scripts, files starting with "#!" or an
 executable header), obvious secrets (.env, credentials, private keys, ~/.ssh, ~/.aws,
-~/.claude/.credentials.json, ~/.codex/auth.json, /srv/agent/secrets...), directories, devices.
+every agent CLI login and alt account dir (lib/accounts.py secret_paths), /srv/agent/secrets...), directories, devices.
 
 The chat is never chosen by the caller: it's the owner's private chat, RA_CHAT_ID (set by the
 chat bridge) only if it's one of the allowlisted telegram_user_ids in the /<name>/chat config,
@@ -24,6 +24,7 @@ import sys
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import accounts  # noqa: E402
 import host_config  # noqa: E402
 
 MAX_BYTES = 50 * 1024 * 1024        # Bot API upload limit for bots
@@ -52,8 +53,9 @@ SECRET_NAMES = frozenset({
     "authorized_keys", "gmail.json", "secrets.json", "token.json", "service-account.json"})
 SECRET_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".gpg", ".asc", ".ovpn")
 HOME = pathlib.Path.home()
-SECRET_PATHS = (HOME / ".ssh", HOME / ".aws", HOME / ".gnupg", HOME / ".claude/.credentials.json",
-                HOME / ".codex/auth.json", HOME / ".config/gh", pathlib.Path("/srv/agent/secrets"),
+# Agent CLI logins: each provider's main login file and its whole alt account dir (lib/accounts.py).
+SECRET_PATHS = (*accounts.secret_paths(HOME), HOME / ".ssh", HOME / ".aws", HOME / ".gnupg", HOME / ".config/gh",
+                pathlib.Path("/srv/agent/secrets"),
                 pathlib.Path("/etc/remote-agent"), pathlib.Path("/etc/shadow"), pathlib.Path("/etc/sudoers"),
                 pathlib.Path("/etc/ssh"), pathlib.Path("/proc"), pathlib.Path("/sys"), pathlib.Path("/dev"))
 

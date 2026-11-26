@@ -13,6 +13,7 @@ import socket
 import subprocess
 import time
 
+import accounts  # same directory
 import host_config  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -63,14 +64,22 @@ def ssm_session_open():
 
 
 def provider_last_activity(provider):
-    """Epoch seconds of the agent's last activity via provider.sh, or 0 (unknown/unsupported)."""
+    """Epoch seconds of the agent's last activity via provider.sh over all its accounts that have
+    a dir (lib/accounts.py; agentctl provider_activity), or 0 (unknown/unsupported)."""
     script = (f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{provider}/provider.sh'; "
               "declare -F provider_last_activity >/dev/null && provider_last_activity")
-    try:
-        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=5)
-        return int(p.stdout.strip() or 0)
-    except (subprocess.SubprocessError, ValueError, OSError):
-        return 0
+    best = 0
+    for account in accounts.accounts_of(provider, RA_ROOT):
+        d = accounts.config_dir(provider, account, root=RA_ROOT)
+        if account != accounts.DEFAULT and not (d and d.is_dir()):
+            continue
+        try:
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=5,
+                               env=accounts.env(provider, account, root=RA_ROOT))
+            best = max(best, int(p.stdout.strip() or 0))
+        except (subprocess.SubprocessError, ValueError, OSError):
+            pass
+    return best
 
 
 def activity_providers(cfg):

@@ -542,6 +542,41 @@ Rotate the token with `make wake-shortcut FLAGS=--rotate` and update the header 
 
 `make wake-logs` shows the bot's recent requests if something doesn't respond.
 
+## Main and alt accounts
+
+Each agent CLI can have two logins on the host: **main** (the original `make login`, in `~/.claude` /
+`~/.codex`) and **alt** (a second set of Claude and ChatGPT logins, in `~/.claude-alt` / `~/.codex-alt`,
+agent-only, mode 700). Using a second login here is your call; they're meant for simple dev jobs.
+
+**Log in to the alt accounts once** (after this change is deployed): `make shell`, then
+```
+sudo agentctl login claude --account alt   # URL -> laptop browser, paste the code back
+sudo agentctl login codex --account alt    # device code: open the link in a PRIVATE browser window
+sudo agentctl status                        # "claude alt: logged in" etc.
+```
+Codex's device login only worked in a private window last time (a window signed in to another OpenAI
+account gets in the way); the same trick helps with Claude. Logging in to a alt account doesn't touch
+Remote Control or your main logins.
+
+**Switch from Telegram:** `/account` shows each agent's accounts, which one is active (▶) and whether each
+is logged in. `/account claude alt` (or `/account codex main`) switches; it's refused, with the login
+command, if that account isn't logged in.
+
+**What uses which account:**
+
+| Caller | Account |
+|---|---|
+| Telegram chat turns, the usage-limit fallback | the agent's active account (`/account`), read when the turn starts; the chat starts a new conversation after a switch (each account has its own sessions), and replies on work are labeled `[claude (alt)]` |
+| Scheduled tasks | the active account when the task fires |
+| Dev jobs | `agent-dev start --account alt\|personal`, else the active account when queued; stored in the job (shown in `/jobs`, `/job`) |
+| Remote Control (Claude app) | `agent_settings.remote_control_account` (default `main`); `/account` never changes or restarts it |
+| `/agent`, `/usage` | show the account; `/usage` lists each logged-in account |
+
+The work dirs get your non-secret setup as symlinks to the personal one: `CLAUDE.md` / `AGENTS.md`
+(→ `~/agent-memory/INSTRUCTIONS.md`), Claude's `settings.json` (permissions, shared memory folder), skills.
+Logins are never shared or copied. Shared memory (`~/agent-memory`) is the same for both accounts, so
+avoid putting anything there (or in `INSTRUCTIONS.md`) you don't want in a alt-account session.
+
 ## Switching agent provider
 
 1. Add `host/providers/<name>/provider.sh` with `provider_install`, `provider_login`,
