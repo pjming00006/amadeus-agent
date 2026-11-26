@@ -9,7 +9,7 @@ Each Telegram chat has a current agent (any provider whose provider.sh defines
 provider_chat) and a conversation ID, so follow-up messages continue the same
 conversation until /new.
 
-Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob) are
+Slash commands (COMMANDS: /new, /agent, /account, /host, /usage, /jobs, /job, /stopjob) are
 answered straight away, even while an agent turn runs; /new also throws away the
 chat's unfinished turn. Agent work runs in one worker thread in message order (see
 "Main loop" below). Every message to an agent starts with a fresh "[Now: …]" line.
@@ -29,6 +29,12 @@ names a provider that can chat and is logged in, the bridge offers "Continue wit
 {"command": "fallback", "agent": ...} message; the bridge then starts a new
 conversation with that agent, hands over the history (labeled as context) plus the
 unanswered message, and answers. /new <agent> switches back.
+
+Accounts (lib/accounts.py): every turn runs on its provider's active account (main or alt,
+switched with /account), resolved when the turn starts, so a running turn isn't affected. A
+conversation belongs to the account it started on (each account keeps its own sessions): when
+the active account changed since, the next turn starts a new conversation. Replies on a work
+account are labeled "[claude (alt)]".
 
 Email approvals, /sendas taps and status requests (signed by the Lambda) go straight to lib/email_relay.py.
 
@@ -53,7 +59,6 @@ import json
 import os
 import pathlib
 import re
-import signal
 import subprocess
 import sys
 import threading
@@ -61,12 +66,15 @@ import time
 
 import boto3
 
+import accounts  # same directory
 import agent_memory  # same directory
+from chat_turn import Turn, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 import telegram_files  # same directory
+from telegram_accounts import account_command, active_account  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -102,14 +110,9 @@ def fallback_agents():
     return host_config.chat_fallback()
 
 
-def logged_in(agent):
-    """provider_status exits 0 when the provider is logged in."""
-    script = (f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
-              "cd ~; provider_status")
-    try:
-        return subprocess.run(["bash", "-c", script], capture_output=True, timeout=30).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+def logged_in(agent, account=None):
+    """provider_status exits 0 when the provider's (active) account is logged in."""
+    return accounts.logged_in(agent, account or active_account(agent))
 
 
 def pick_fallback(current, agents):
@@ -180,61 +183,21 @@ def with_now(text):
     return f"[Now: {now_text()} {TIMEZONE}]\n{text}"
 
 
-def kill_group(proc, grace=5):
-    """Stop provider_chat's whole process group (bash, the agent CLI and whatever it
-    started): SIGTERM now, SIGKILL after `grace` seconds for anything still there."""
-    def sig(s):
-        try:
-            os.killpg(proc.pid, s)
-        except (ProcessLookupError, PermissionError):
-            pass
-    sig(signal.SIGTERM)
-    t = threading.Timer(grace, sig, (signal.SIGKILL,))
-    t.daemon = True
-    t.start()
-
-
-class Turn:
-    """The message the worker is running, so /new (main thread) can throw it away.
-
-    lock guards chat state, shared by the main thread (/new, /agent) and the worker.
-    kind is "chat" (a turn of the chat's one conversation; /new aborts it) or "task"
-    (a scheduled run: never aborted). sent is the message's SQS SentTimestamp: a /new only
-    aborts or drops what was sent before it (SQS doesn't keep order)."""
-
-    def __init__(self, key=None, kind="chat", lock=None, sent=0, body=None):
-        self.key, self.kind, self.sent, self.body = key, kind, sent, body
-        self.lock = lock or threading.RLock()
-        self.aborted = False    # /new threw it away: send nothing, save nothing
-        self.committed = False  # its result is already saved: too late to abort
-        self.proc = None
-        self._plock = threading.Lock()
-
-    def started(self, proc):
-        with self._plock:
-            self.proc = proc
-            aborted = self.aborted
-        if aborted:
-            kill_group(proc)
-
-    def abort(self):
-        with self._plock:
-            self.aborted = True
-            proc = self.proc
-        if proc is not None:
-            kill_group(proc)
-
-
-def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=()):
+def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
-    provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES."""
+    provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
+    account: lib/accounts.py account (default: the agent's active one)."""
     script = (
         "set -euo pipefail; "
         f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
         'cd ~; provider_chat "$1"'
     )
-    env = dict(os.environ, RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
+    try:
+        env = accounts.env(agent, account or active_account(agent))
+    except ValueError as e:
+        return None, f"{agent} couldn't start: {e}", None
+    env.update(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
                RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
     try:
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
@@ -326,8 +289,10 @@ def parse_reply(agent, returncode, stdout, stderr):
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
-def labeled(agent, reply):
-    """Show which agent answered when it isn't the default one."""
+def labeled(agent, reply, account=None):
+    """Show which agent answered when it isn't the default one, or not on the main account."""
+    if account and account != accounts.DEFAULT:
+        return f"[{accounts.label(agent, account)}] {reply}"
     return reply if agent == default_agent() else f"[{agent}] {reply}"
 
 
@@ -367,7 +332,11 @@ def handle(tg, allowed, state, msg, turn=None):
         if turn.aborted or older_than_new(state, key, turn):
             return
         chat = state.setdefault(key, new_chat())
-        agent, session = chat["agent"], chat["session"]
+        agent, session, chat_account = chat["agent"], chat["session"], chat.get("account") or accounts.DEFAULT
+    account = active_account(agent)
+    switched = bool(session) and chat_account != account
+    if switched:  # the conversation lives in the other account's sessions
+        session = None
     images, need = [], (telegram_files.needed_feature(file) if file else None)
     if file:
         now = telegram_files.local_now(TIMEZONE)
@@ -378,7 +347,7 @@ def handle(tg, allowed, state, msg, turn=None):
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
 
-    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images)
+    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images, account)
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, agents) if limit is not None and not turn.aborted else None
@@ -389,7 +358,9 @@ def handle(tg, allowed, state, msg, turn=None):
         turn.committed = True
         chat = state.setdefault(key, new_chat(agent))
         if session:
-            chat["session"] = session
+            chat["session"], chat["account"] = session, account
+        elif switched:
+            chat["session"] = None
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need}
@@ -401,15 +372,18 @@ def handle(tg, allowed, state, msg, turn=None):
     if limit is not None:
         offer_fallback(tg, msg, agent, limit, fb)
         return
-    tg.send(chat_id, labeled(agent, reply), reply_to=msg.get("message_id"))
+    note = f"(New conversation: {agent} now uses the {account} account.)\n" if switched else ""
+    tg.send(chat_id, note + labeled(agent, reply, account), reply_to=msg.get("message_id"))
 
 
-def run_with_typing(tg, agent, session, text, msg, turn=None, images=()):
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None):
     """run_agent with a typing indicator."""
     stop = threading.Event()
     threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
     try:
         extra = {"images": images} if images else {}
+        if account:
+            extra["account"] = account
         return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
     finally:
         stop.set()
@@ -476,7 +450,9 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context. "
                      f"{back}/new {prev} switches back.")
     images = stalled.get("images") or []
-    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images)
+    account = active_account(agent)
+    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
+                                            account)
     with turn.lock:
         if turn.aborted:
             log(f"chat {key}: handoff stopped by /new; nothing sent or saved")
@@ -484,7 +460,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         turn.committed = True
         chat = state.setdefault(key, new_chat(agent))
         if session:
-            chat["session"] = session
+            chat["session"], chat["account"] = session, account
         if limit is not None:
             if last:
                 chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
@@ -493,7 +469,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                 remember(chat, "user", last)
             remember(chat, "assistant", reply, agent)
         save_state(state)
-    tg.send(chat_id, labeled(agent, reply))
+    tg.send(chat_id, labeled(agent, reply, account))
 
 
 def older_than_new(state, key, turn):
@@ -535,10 +511,12 @@ def new_conversation(state, key, text, agents, sent=0):
 def agent_report(chat, agents, features=None):
     """/agent: the chat's agent, the fallback, each chat agent's features ({agent: set}; default: ask provider.sh)."""
     current = chat.get("agent") or default_agent()
-    return (f"Agent: {current} · conversation: {'ongoing' if chat.get('session') else 'new'}\n"
-            f"Fallback: {', '.join(fallback_agents()) or 'none'}\n\n"
+    fbs = [accounts.label(a, active_account(a)) for a in fallback_agents()]
+    return (f"Agent: {accounts.label(current, active_account(current))} · "
+            f"conversation: {'ongoing' if chat.get('session') else 'new'}\n"
+            f"Fallback: {', '.join(fbs) or 'none'}\n\n"
             + telegram_files.feature_table(agents, current, features if features is not None else {a: agent_features(a) for a in agents})
-            + "\n\nSwitch with /new <agent>.")
+            + "\n\nSwitch with /new <agent>, accounts with /account.")
 
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all
@@ -548,9 +526,10 @@ def agent_report(chat, agents, features=None):
 # at all is the Lambda's table (COMMANDS in terraform/modules/wake-bot/src/handler.py).
 #   new     resets the chat now: stops its running turn, drops its waiting messages
 #   agent   reads chat state (under the lock, so it's right straight after /new)
+#   account /account [<agent> <main|alt>]: checks logins (seconds): its own short-lived thread
 #   report  local reads, well under a second: answered inline
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
-COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
+COMMANDS = {"new": "new", "agent": "agent", "account": "account", "host": "report", "jobs": "report", "job": "report",
             "stopjob": "report", "usage": "slow"}
 
 
@@ -574,18 +553,7 @@ def fast_reply(text, bridge_note=None, chat_agent=None):
 def job_command(text):
     """/jobs, /job <id>, /stopjob <id>: background dev jobs (lib/dev_jobs.py)."""
     import dev_jobs  # same directory; imported lazily so a job-module bug can't stop chat
-    parts = text.split()
-    cmd = "/" + command_name(text)
-    try:
-        if cmd == "/jobs":
-            return dev_jobs.jobs_summary()
-        if len(parts) < 2:
-            return f"Usage: {cmd} <job id> (see /jobs)"
-        if cmd == "/job":
-            return dev_jobs.describe(dev_jobs.load_job(parts[1]), verbose=True)
-        return dev_jobs.request_cancel(parts[1])
-    except (ValueError, FileNotFoundError):
-        return f"No job '{parts[1]}'. See /jobs."
+    return dev_jobs.telegram_command(text)
 
 
 def run_task(tg, agents, msg, task):
@@ -599,8 +567,9 @@ def run_task(tg, agents, msg, task):
     if agent not in agents:
         tg.send(chat_id, f"{label}\n\nCan't run: agent '{agent}' isn't available here ({', '.join(agents)}).")
         return
-    log(f"running task {task.get('id')} with {agent}")
-    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"))
+    account = active_account(agent)
+    log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
+    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account)
     note = ""
     if limit is not None:
         hit = limit_note(agent, limit)
@@ -609,12 +578,13 @@ def run_task(tg, agents, msg, task):
             tg.send(chat_id, f"{label}\n\nDidn't run: {hit}. {no_fallback_reason(agent)}")
             return
         log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
-        _, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"))
+        account = active_account(fb)
+        _, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account)
         if limit is not None:
             tg.send(chat_id, f"{label}\n\nDidn't run: {hit}, and {limit_note(fb, limit)} too.")
             return
         note, agent = f" ({agent} hit its limit, ran on {fb})", fb
-    tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply)}")
+    tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}")
 
 
 # --- Main loop -----------------------------------------------------------------
@@ -767,6 +737,15 @@ class Bridge:
 
     def cmd_agent(self, chat_id, text):
         self.tg.send(chat_id, agent_report(self.chat_copy(chat_id), chat_agents()))
+
+    def cmd_account(self, chat_id, text):  # login checks take seconds: own thread, like /usage
+        threading.Thread(target=self.answer, args=(chat_id, account_command, text, chat_agents()), daemon=True).start()
+
+    def answer(self, chat_id, fn, *args):
+        try:
+            self.tg.send(chat_id, fn(*args))
+        except Exception as e:  # noqa: BLE001
+            log(f"error answering {args[0].split()[0]}: {e!r}")
 
     def cmd_report(self, chat_id, text):
         self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id).get("agent"))

@@ -13,6 +13,7 @@ import json
 MENU = [
     ("new", "Fresh conversation (optionally: /new <agent>)"),
     ("agent", "Current agent, conversation, features"),
+    ("account", "Personal/alt login per agent (/account <agent> work)"),
     ("tasks", "Scheduled tasks"),
     ("cancel", "Delete a task: /cancel <id>"),
     ("at", "One-time task: /at in 2h: <prompt>"),
@@ -35,6 +36,7 @@ HELP = (
     "saved in ~/files on the host; ask it to send files back or to delete old ones.\n\n"
     "/new [agent] [message]  start a fresh conversation (drops an unfinished reply)\n"
     "/agent  current agent, conversation and what each agent supports\n"
+    "/account [<agent> <main|alt>]  which login each agent uses; switch it (new turns, tasks, jobs)\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/tasks  scheduled tasks\n"
     "/cancel <id>  delete a task\n"

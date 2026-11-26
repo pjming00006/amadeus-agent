@@ -260,7 +260,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "account", "jobs", "job", "stopjob"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 

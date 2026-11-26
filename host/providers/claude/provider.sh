@@ -14,6 +14,16 @@
 #
 # Docs: https://code.claude.com/docs/en/remote-control
 
+# Accounts (lib/accounts.py): CLAUDE_CONFIG_DIR moves everything Claude Code keeps per user:
+# .credentials.json, settings.json, CLAUDE.md, projects/ (session transcripts), history, and
+# also the ~/.claude.json state file (onboarding, trust, oauthAccount), which then lives
+# inside the dir. That's why the main account runs with the variable unset.
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_ENV=CLAUDE_CONFIG_DIR
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_DIR=.claude
+ACCOUNT_CREDENTIALS=.credentials.json
+
 provider_install() {
   if ! command -v claude >/dev/null 2>&1; then
     curl -fsSL https://claude.ai/install.sh | bash
@@ -26,10 +36,17 @@ provider_install() {
 }
 
 provider_login() {
-  echo "== Step 1/2: sign in with your Claude subscription."
+  echo "== Step 1/2: sign in with your Claude subscription (account: ${RA_ACCOUNT:-main})."
   echo "   Copy the URL into your laptop browser, then paste the code back here."
+  echo "   Use a private browser window if your browser is signed in to another Claude account."
+  unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
   claude auth login
   echo
+  # Remote Control only runs on one account (agentctl: agent_settings.remote_control_account).
+  if [ "${RA_LOGIN_SERVE:-}" != 1 ]; then
+    echo "== Done. Remote Control stays on its own account; this one serves chats, tasks and jobs."
+    return 0
+  fi
   echo "== Step 2/2: one-time Remote Control prompts."
   echo "   Answer 'y' to 'Enable Remote Control?' and to trusting $(workdir)."
   echo "   When it shows the session URL / QR code, press Ctrl-C. The service takes over from there."
@@ -38,8 +55,9 @@ provider_login() {
 }
 
 provider_status() {
-  [ -f "$HOME/.claude/.credentials.json" ] || { echo "claude: not logged in"; return 1; }
-  claude auth status --text 2>/dev/null || echo "claude: credentials present"
+  local dir; dir=$(account_dir) || return 1
+  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "claude (${RA_ACCOUNT:-main}): not logged in"; return 1; }
+  claude auth status --text 2>/dev/null || echo "claude (${RA_ACCOUNT:-main}): credentials present"
 }
 
 provider_serve() {
@@ -61,13 +79,22 @@ provider_serve() {
 # images and PDFs (text files too) from a local path. usage: providers/claude/usage.py.
 provider_features() { echo "images documents usage"; }
 
+# A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
+# share_into): global CLAUDE.md (-> ~/agent-memory/INSTRUCTIONS.md), settings.json (permissions,
+# autoMemoryDirectory = the shared ~/agent-memory), skills, agents, commands. Never the login
+# (.credentials.json) or the .claude.json state (it holds the signed-in account).
+provider_account_setup() {
+  share_into CLAUDE.md settings.json skills agents commands
+}
+
 # Claude Code has its own auto-memory; agentctl install points its autoMemoryDirectory
 # at the shared ~/agent-memory, so the bridge doesn't add lib/agent-memory.md for it.
 provider_native_memory() { :; }
 
 # Newest write to any session transcript, i.e. the last time a session did anything.
 provider_last_activity() {
-  find "$HOME/.claude/projects" -name '*.jsonl' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+  local dir; dir=$(account_dir) || return 1
+  find "$dir/projects" -name '*.jsonl' -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
 }
 
 # One headless turn for the Telegram bridge and dev jobs (host/lib/): message on

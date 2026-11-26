@@ -220,6 +220,55 @@ flowchart LR
   `provider_native_memory` in its `provider.sh` (claude does). A sandboxed CLI must make `$(memory_dir)`
   writable: codex adds `--add-dir ~/agent-memory` in `workspace-write`; read-only reviewers can only read it.
 
+### Accounts (main / alt)
+
+Every provider can have two logins, isolated by the CLI's own config-dir variable. `lib/accounts.py` is the
+one resolver from (provider, account) to environment; provider.sh declares only `ACCOUNT_ENV` (the
+variable), `ACCOUNT_DIR` (its default dir) and `ACCOUNT_CREDENTIALS` (the login file), and reads files only
+through `account_dir` (`lib/common.sh`). A test greps `host/` for hard-coded `~/.claude` / `~/.codex`.
+
+```mermaid
+flowchart LR
+  state["~/.local/state/remote-agent/accounts.json<br/>active account per provider"] --> resolver
+  cfg["config.json<br/>remote_control_account"] --> resolver
+  override["agent-dev --account"] --> resolver
+  resolver["lib/accounts.py env()"] -->|"RA_ACCOUNT, RA_ACCOUNT_DIR,<br/>CLAUDE_CONFIG_DIR / CODEX_HOME"| callers
+  callers["provider_chat (bridge, tasks, jobs)<br/>provider_status / last_activity<br/>usage.py (config dir)<br/>agentctl serve / login / status"]
+```
+
+| | main | alt |
+|---|---|---|
+| Claude | `~/.claude` + `~/.claude.json`, `CLAUDE_CONFIG_DIR` **unset** | `~/.claude-alt` (everything, incl. its own `.claude.json`), `CLAUDE_CONFIG_DIR` set |
+| Codex | `~/.codex`, `CODEX_HOME` unset | `~/.codex-alt`, `CODEX_HOME` set |
+
+Verified on the host (Claude Code 2.1.331, codex-cli 0.172.0):
+- `CLAUDE_CONFIG_DIR` moves credentials (`.credentials.json`), `settings.json`, `CLAUDE.md`, `projects/`
+  (transcripts), history **and the `~/.claude.json` state file** (onboarding, trust, `oauthAccount`), which
+  then lives inside the dir. Pointing it at `~/.claude` would therefore not be "the default" and would lose the
+  personal state, so personal always runs with the variable removed (also when inherited from a work session).
+- `CODEX_HOME` moves `auth.json`, `config.toml`, `AGENTS.md`, `sessions/`, the sqlite state/history and logs.
+  Codex refuses to start when the dir doesn't exist, so `agentctl login --account alt` creates it first.
+- Sessions are per account: a conversation can't be resumed on the other account, so the bridge starts a new
+  one after a switch.
+
+Isolation and sharing: work dirs are created by `agentctl login <p> --account alt` (agent-owned, 0700; install
+re-tightens them). `provider_account_setup` symlinks the non-secret setup from the personal dir (`common.sh
+share_into`): Claude `CLAUDE.md`, `settings.json`, `skills`, `agents`, `commands`; Codex `AGENTS.md`,
+`config.toml`, `skills`. Shared memory reaches both through the same `autoMemoryDirectory` / injected rules.
+Credentials are never linked or copied; `tg-send` refuses every login file and both whole work dirs
+(`accounts.secret_paths`); no backup or upload copies home contents.
+
+Selection: the active account (Telegram `/account`, refused when not logged in) applies to chat turns,
+scheduled tasks and dev jobs queued afterwards (a running turn/job keeps its env). Remote Control uses
+`agent_settings.remote_control_account` (default main), so a switch never restarts it; changing that setting
+does, like any config change. Idle stop and `/host` count activity from every account that has a dir. The
+usage-limit fallback still moves to another provider (on its active account); falling back to the other account
+of the same provider is not implemented.
+
+Risk: using a second login on this host is the owner's informed choice. Work sessions see the same
+shared memory, instructions and `~/files` as personal ones, so keep personal data out of what work sessions
+read where practical (e.g. run work dev jobs on work repos, keep private notes out of `INSTRUCTIONS.md`).
+
 ### Background dev jobs
 
 ```mermaid
@@ -960,6 +1009,7 @@ passes $25 and $50 in a month.
 | Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |
 | Telegram allowlist, time zone, idle limits | `terraform.tfvars` (gitignored; keep a copy) | you |
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
+| Alt-account logins (`~/.claude-alt`, `~/.codex-alt`, 0700) + active account (`~/.local/state/remote-agent/accounts.json`) | `/srv/agent` EBS volume | `sudo agentctl login <p> --account alt`; Telegram `/account` |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
 | Host code | `host/` → S3 → `/opt/remote-agent` | `make deploy` |
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |

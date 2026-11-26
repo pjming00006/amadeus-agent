@@ -15,6 +15,8 @@
 #                           make $(memory_dir) writable (see providers/codex).
 #   provider_check          extra health lines for `agentctl status` (e.g. a sandbox self-test);
 #                           must work without root
+#   provider_account_setup  links the main account's non-secret setup into a new alt account
+#                           dir (lib/common.sh share_into); run at `login --account alt` and install
 #   provider_chat           one headless chat turn for the Telegram bridge and dev jobs:
 #                           message on stdin (the bridge starts it with a "[Now: <local time>]"
 #                           line), optional conversation ID as $1; prints ONE JSON line
@@ -26,6 +28,12 @@
 # lists extra providers that `install` installs too (provider_install as the agent
 # user). They serve Telegram chats only; Remote Control stays on agent_provider.
 # Log them in once from `make shell` (see README, "Chatting from Telegram").
+#
+# Accounts (lib/accounts.py): every provider function runs for one account, "main" (the
+# original login) or "alt"; `accounts.py env` sets RA_ACCOUNT, RA_ACCOUNT_DIR (common.sh
+# account_dir) and the CLI's config-dir variable (provider.sh ACCOUNT_ENV). Remote Control
+# (serve) uses agent_settings.remote_control_account (default main); chats, tasks and dev
+# jobs use the active account picked with Telegram /account.
 #
 # Everything provider-specific stays in that file. Switching providers means
 # changing `agent_provider` in Terraform and running `make deploy`.
@@ -95,16 +103,35 @@ fallback_providers() {
   done
 }
 
-# Run a provider function as the agent user, with config + helpers loaded.
-as_agent() {
-  as_provider "$(provider_name)" "$@"
+ACCOUNTS=(main alt)
+
+# lib/accounts.py with the agent's HOME (agentctl itself runs as root).
+accounts_py() { HOME=$AGENT_HOME python3 "$RA_ROOT/lib/accounts.py" "$@"; }
+
+# Remote Control's account (agent_settings.remote_control_account, default main).
+service_account() {
+  accounts_py service 2>/dev/null || echo personal
 }
 
-# Same, for a given provider.
+# Run a provider function as the agent user, with config + helpers loaded, for the main
+# provider's Remote Control account.
+as_agent() {
+  as_account "$(provider_name)" "$(service_account)" "$@"
+}
+
+# Same, for a given provider's main account.
 as_provider() {
-  local p=$1 fn=$2; shift 2
+  as_account "$1" personal "${@:2}"
+}
+
+# Same, for a given provider and account (lib/accounts.py env sets the account's variables).
+as_account() {
+  local p=$1 acct=$2 fn=$3; shift 3
   [ -f "$RA_ROOT/providers/$p/provider.sh" ] || die "unknown provider '$p' (no providers/$p/provider.sh)"
-  local cmd="set -euo pipefail; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
+  case "$acct" in main | alt) ;; *) die "unknown account '$acct' (main or alt)" ;; esac
+  # sudo resets the environment: RA_LOGIN_SERVE (login of the Remote Control account) is passed along.
+  local serve=""; [ "${RA_LOGIN_SERVE:-}" = 1 ] && serve="export RA_LOGIN_SERVE=1; "
+  local cmd="set -euo pipefail; ${serve}ra_env=\$(python3 '$RA_ROOT/lib/accounts.py' env '$p' '$acct'); eval \"\$ra_env\"; . '$RA_ROOT/lib/common.sh'; . '$RA_ROOT/providers/$p/provider.sh'; cd ~; $fn \"\$@\""
   if [ "$(id -un)" = "$AGENT_USER" ]; then
     bash -c "$cmd" _ "$@"
   else
@@ -293,14 +320,56 @@ ensure_bwrap() {
   fi
 }
 
+# The accounts a provider has (both when provider.sh declares ACCOUNT_ENV, else personal).
+provider_accounts() {
+  if grep -q '^ACCOUNT_ENV=' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
+}
+
+# The alt account's dir if it exists (created by `login --account alt`), else nothing.
+work_dir() {
+  local d
+  d=$(accounts_py dir "$1" work 2>/dev/null) || return 0
+  [ -n "$d" ] && [ -d "$d" ] && printf '%s' "$d"
+  return 0
+}
+
+# Creates (or tightens) a alt account's dir, agent-owned and mode 700, and links the
+# main account's shared, non-secret setup into it (provider_account_setup).
+ensure_work_account() {
+  local p=$1 d
+  d=$(accounts_py dir "$p" alt) || die "$p has no alt account"
+  [ -n "$d" ] || die "$p has no alt account (provider.sh declares no ACCOUNT_ENV)"
+  install -d -m 700 -o "$AGENT_USER" -g "$AGENT_USER" "$d"
+  chown "$AGENT_USER:$AGENT_USER" "$d" && chmod 700 "$d" # install -d leaves an existing dir as it was
+  as_account "$p" work 'declare -F provider_account_setup >/dev/null || exit 0; provider_account_setup'
+}
+
+# Existing alt accounts of the main and chat_fallback providers: refresh their shared setup.
+refresh_work_accounts() {
+  local p
+  for p in $(provider_name) $(fallback_providers); do
+    [ -n "$(work_dir "$p")" ] || continue
+    ensure_work_account "$p" || log "warning: refreshing $p's alt account setup failed"
+  done
+}
+
 fingerprint() { { hostname; cat "$CONFIG" "/etc/systemd/system/$UNIT" "$RA_ROOT/providers/$(provider_name)/provider.sh" 2>/dev/null; } | sha256sum; }
+
+# Epoch seconds of a provider's last activity over all its accounts with a dir (0 if unknown).
+provider_activity() {
+  local p=$1 best=0 t a
+  for a in $(provider_accounts "$p"); do
+    [ "$a" = personal ] || [ -n "$(work_dir "$p")" ] || continue
+    t=$(as_account "$p" "$a" provider_last_activity 2>/dev/null) || t=0
+    [[ "$t" =~ ^[0-9]+$ ]] || t=0
+    if [ "$t" -gt "$best" ]; then best=$t; fi
+  done
+  printf '%s' "$best"
+}
 
 # Epoch seconds of the agent's last activity (0 if unknown).
 agent_last_activity() {
-  local t
-  t=$(as_agent provider_last_activity 2>/dev/null) || t=0
-  [[ "$t" =~ ^[0-9]+$ ]] || t=0
-  printf '%s' "$t"
+  provider_activity "$(provider_name)"
 }
 
 # Newest last activity of the main provider and every chat_fallback provider (0 if unknown):
@@ -311,8 +380,7 @@ all_agents_last_activity() {
   local best t fb
   best=$(agent_last_activity)
   for fb in $(fallback_providers); do
-    t=$(as_provider "$fb" provider_last_activity 2>/dev/null) || t=0
-    [[ "$t" =~ ^[0-9]+$ ]] || t=0
+    t=$(provider_activity "$fb")
     if [ "$t" -gt "$best" ]; then best=$t; fi
   done
   printf '%s' "$best"
@@ -369,6 +437,7 @@ cmd_install() {
   ensure_swap
   ensure_user
   ensure_shared_memory
+  refresh_work_accounts
   log "installing provider $(provider_name)"
   as_agent provider_install
   local fb
@@ -446,19 +515,33 @@ cmd_update() {
   exit 1
 }
 
+# agentctl login [provider] [--account main|alt]
 cmd_login() {
   need_root login
+  local p="" acct=main
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --account) acct=${2:-}; shift 2 || die "usage: agentctl login [provider] [--account main|alt]" ;;
+      --account=*) acct=${1#--account=}; shift ;;
+      -*) die "usage: agentctl login [provider] [--account main|alt]" ;;
+      *) p=$1; shift ;;
+    esac
+  done
+  case "$acct" in main | alt) ;; *) die "unknown account '$acct' (main or alt)" ;; esac
+  [ -n "$p" ] || p=$(provider_name)
+  [ -f "$RA_ROOT/providers/$p/provider.sh" ] || die "unknown provider '$p'"
   [ -t 0 ] || die "login is interactive; run it from an SSM session (make login)"
-  # agentctl login <provider>: log in a chat_fallback provider; the main service keeps running.
-  if [ -n "${1:-}" ] && [ "$1" != "$(provider_name)" ]; then
-    [ -f "$RA_ROOT/providers/$1/provider.sh" ] || die "unknown provider '$1'"
-    as_provider "$1" provider_login
+  if [ "$acct" = work ]; then ensure_work_account "$p"; fi
+  # Any account Remote Control doesn't use (a chat_fallback provider, or the other account):
+  # the main service keeps running.
+  if [ "$p" != "$(provider_name)" ] || [ "$acct" != "$(service_account)" ]; then
+    as_account "$p" "$acct" provider_login
     return
   fi
   systemctl stop "$UNIT" 2>/dev/null || true
   # Restart the service however login ends, including Ctrl-C.
   trap 'restart_service' EXIT
-  as_agent provider_login
+  RA_LOGIN_SERVE=1 as_account "$p" "$acct" provider_login
 }
 
 cmd_status() {
@@ -466,6 +549,7 @@ cmd_status() {
   echo "idle auto-stop: $(idle_minutes) min, $(task_idle_minutes) min after a scheduled task (0 = off)"
   if [ -f "$RESTART_FLAG" ]; then echo "restart pending since $(cat "$RESTART_FLAG")"; fi
   systemctl --no-pager --lines=0 status "$UNIT" || true
+  echo "Remote Control account: $(service_account)"
   as_agent provider_status || true
   provider_check_status "$(provider_name)"
   local fb
@@ -473,6 +557,25 @@ cmd_status() {
     echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
     provider_check_status "$fb"
   done
+  echo "accounts (Telegram /account switches the one chats, tasks and dev jobs use):"
+  local p a
+  for p in $(provider_name) $(fallback_providers); do
+    for a in $(provider_accounts "$p"); do
+      account_status "$p" "$a"
+    done
+  done
+}
+
+# "  claude alt: logged in, active" / "  claude alt: not logged in (sudo agentctl login claude --account alt)"
+account_status() {
+  local p=$1 a=$2 hint="sudo agentctl login $1" mark=""
+  [ "$a" = personal ] || hint+=" --account $a"
+  [ "$(accounts_py active "$p" 2>/dev/null)" = "$a" ] && mark=", active"
+  if { [ "$a" = personal ] || [ -n "$(work_dir "$p")" ]; } && as_account "$p" "$a" provider_status >/dev/null 2>&1; then
+    echo "  $p $a: logged in$mark"
+  else
+    echo "  $p $a: not logged in$mark ($hint)"
+  fi
 }
 
 # Prints provider_check's lines, prefixed with the provider (no-op if it has none).
@@ -487,7 +590,7 @@ cmd_serve() {
     if as_agent provider_status >/dev/null 2>&1; then
       as_agent provider_serve || log "provider_serve exited with $?"
     else
-      log "not logged in; waiting (run: make login)"
+      log "$(provider_name) ($(service_account)) not logged in; waiting (run: make login, or sudo agentctl login --account $(service_account))"
     fi
     sleep 15
   done
@@ -618,7 +721,7 @@ cmd_clone() {
 case "${1:-}" in
   install) cmd_install "${2:-}" ;;
   update) cmd_update "${@:2}" ;;
-  login) cmd_login "${2:-}" ;;
+  login) cmd_login "${@:2}" ;;
   status) cmd_status ;;
   serve) cmd_serve ;;
   idle-check) cmd_idle_check ;;
@@ -629,7 +732,7 @@ case "${1:-}" in
   restart) need_root restart; restart_service ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
     exit 2
     ;;
 esac

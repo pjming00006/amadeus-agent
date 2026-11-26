@@ -23,9 +23,16 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
                             provider_features for images/documents/usage;
                             provider_chat prints {"session_id","text","error"} and, on a usage limit,
-                            "limited": true + "resets"; see agentctl's header)
+                            "limited": true + "resets"; see agentctl's header;
+                            ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
-host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir)
+host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir,
+                            account_dir, share_into)
+host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
+                            CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), active account state, logged_in.
+                            Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it)
+host/lib/telegram_accounts.py  Telegram /account (report + switch, refused when not logged in)
+host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, atomic JSON state writes. Use it, don't copy
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)

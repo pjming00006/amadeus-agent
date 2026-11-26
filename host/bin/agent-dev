@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-dev: hand a code change to a background dev job (lib/dev_jobs.py).
 
-  agent-dev start --repo NAME --task TEXT [--title TEXT] [--agent NAME]
+  agent-dev start --repo NAME --task TEXT [--title TEXT] [--agent NAME] [--account main|alt]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
@@ -10,6 +10,10 @@ NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
 opens a PR, and a reviewer agent reviews it (up to 3 rounds). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
+
+--account picks the login the job runs on (lib/accounts.py); default: the agent's active
+account (Telegram /account). It's stored in the job, so a later /account switch doesn't change
+it. Refused when that account isn't logged in.
 """
 
 import argparse
@@ -20,6 +24,7 @@ import string
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import accounts  # noqa: E402
 import dev_jobs as dj  # noqa: E402
 import host_config  # noqa: E402
 
@@ -32,15 +37,20 @@ def cmd_start(a):
     provider = dj.RA_ROOT / "providers" / agent / "provider.sh"
     if not provider.exists() or "provider_chat()" not in provider.read_text():
         sys.exit(f"error: agent '{agent}' can't run headless (no provider_chat)")
+    account = a.account or accounts.active(agent)
+    try:
+        accounts.require_logged_in(agent, account)
+    except ValueError as e:
+        sys.exit(f"error: {e}")
     alphabet = string.ascii_lowercase + string.digits
     job_id = "".join(secrets.choice(alphabet) for _ in range(6))
     job = {"id": job_id, "repo": a.repo, "task": a.task.strip(), "title": (a.title or "").strip()[:70],
-           "agent": agent, "chat_id": os.environ.get("RA_CHAT_ID") or None,
+           "agent": agent, "account": account, "chat_id": os.environ.get("RA_CHAT_ID") or None,
            "status": "queued", "created": dj.now_iso()}
     dj.save_job(job)
     ahead = [j for j in dj.list_jobs() if j["status"] in ("queued", "running") and j["id"] != job_id]
     where = f"{len(ahead)} job(s) ahead" if ahead else "starts within seconds"
-    print(f"queued job {job_id} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
+    print(f"queued job {job_id} on {accounts.label(agent, account)} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
 
 
 def main():
@@ -51,6 +61,8 @@ def main():
     s.add_argument("--task", required=True, help="self-contained description of the change")
     s.add_argument("--title", help="short PR title")
     s.add_argument("--agent", help="provider to use (default: the host's provider)")
+    s.add_argument("--account", choices=accounts.ACCOUNTS,
+                   help="login to use (default: the agent's active account, Telegram /account)")
     sub.add_parser("list", help="recent jobs")
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")

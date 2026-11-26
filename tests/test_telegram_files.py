@@ -280,7 +280,7 @@ class BridgeFileTest(unittest.TestCase):
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg", "d": b"%PDF-1.4"})
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=()):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
         self.calls.append((agent, text, list(images)))
         return "s1", "ok", None
 
@@ -323,7 +323,7 @@ class BridgeFileTest(unittest.TestCase):
         self.features["codex"] = {"images", "documents"}
         limited = [True]
 
-        def agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=()):
+        def agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
             self.calls.append((agent, text, list(images)))
             if agent == "claude" and limited[0]:
                 return "s1", "", {"resets": "9pm"}
@@ -393,15 +393,15 @@ class FeatureTest(unittest.TestCase):
         tb.fallback_agents, tb.default_agent = (lambda: ["codex"]), (lambda: "claude")
         text = tb.agent_report({"agent": "claude", "session": None}, ["claude", "codex"],
                                {"claude": {"images", "documents", "usage"}, "codex": {"documents"}})
-        self.assertEqual(text, "Agent: claude · conversation: new\n"
-                               "Fallback: codex\n"
+        self.assertEqual(text, "Agent: claude (main) · conversation: new\n"
+                               "Fallback: codex (main)\n"
                                "\n"
                                "claude ← current\n"
                                "  ✓ images  ✓ documents  ✓ usage\n"
                                "codex\n"
                                "  ✗ images  ✓ documents  ✗ usage\n"
                                "\n"
-                               "Switch with /new <agent>.")
+                               "Switch with /new <agent>, accounts with /account.")
         self.assertNotIn("memory", text)
         text = tb.agent_report({"agent": "codex", "session": "abc"}, ["claude", "codex"], {})
         self.assertIn("conversation: ongoing", text)

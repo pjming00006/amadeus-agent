@@ -13,6 +13,14 @@
 #                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
 
+# Accounts (lib/accounts.py): CODEX_HOME moves auth.json, config.toml, AGENTS.md, sessions/,
+# the sqlite state/history and logs. The dir must exist: codex refuses to start otherwise.
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_ENV=CODEX_HOME
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_DIR=.codex
+ACCOUNT_CREDENTIALS=auth.json
+
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
 CODEX_RELEASES=https://github.com/openai/codex/releases
 
@@ -50,13 +58,23 @@ codex_install_helpers() {
 }
 
 provider_login() {
-  echo "Sign in with your ChatGPT account. Tip: open the link in a private browser window"
-  echo "if your normal one is signed in to a different OpenAI account."
+  echo "Sign in with your ChatGPT account (account: ${RA_ACCOUNT:-main}). Open the link in a"
+  echo "PRIVATE browser window: device login tends to fail in a window signed in to another"
+  echo "OpenAI account."
   codex login --device-auth
 }
 
 provider_status() {
+  local dir; dir=$(account_dir) || return 1
+  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "codex (${RA_ACCOUNT:-main}): not logged in"; return 1; }
   codex login status 2>&1
+}
+
+# A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
+# share_into): AGENTS.md (-> ~/agent-memory/INSTRUCTIONS.md), config.toml if there is one, skills.
+# Never auth.json.
+provider_account_setup() {
+  share_into AGENTS.md config.toml skills
 }
 
 # Sandbox self-test for `agentctl status`: codex runs every shell command inside
@@ -84,7 +102,8 @@ provider_serve() {
 provider_features() { echo "images documents usage"; }
 
 provider_last_activity() {
-  find "$HOME/.codex/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+  local dir; dir=$(account_dir) || return 1
+  find "$dir/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
 }
 
 # One headless turn (Telegram bridge, dev jobs): message on stdin, optional session ID
