@@ -62,6 +62,14 @@ class TasksTest(unittest.TestCase):
             self.addCleanup(setattr, mod, k, getattr(mod, k))
             setattr(mod, k, v)
 
+    def test_answer_callback_is_the_one_toast_helper(self):
+        # handler.answer_callback: every module's button acks go through it (Telegram caps toasts at 200).
+        h.answer_callback({"id": "cq1"}, "x" * 300)
+        self.assertEqual(self.sent, [("answerCallbackQuery", {"callback_query_id": "cq1", "text": "x" * 190})])
+        for name in ("tasks.py", "deploy.py", "email_approval.py", "handler.py"):
+            src = (support.WAKE_BOT_SRC / name).read_text()
+            self.assertEqual(src.count('"answerCallbackQuery"'), 1 if name == "handler.py" else 0, name)
+
     # --- local times, no UTC ---
 
     def test_at_value_is_local_time(self):

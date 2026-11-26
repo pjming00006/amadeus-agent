@@ -146,6 +146,8 @@ def read_marker(path):
 
 
 def write_marker(path, marker):
+    # Same as host_config.write_json; kept here because agentctl runs this file with `python3 -I`
+    # (no host/lib on sys.path), so it imports nothing from host/lib.
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")

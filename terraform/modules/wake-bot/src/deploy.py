@@ -198,16 +198,16 @@ def handle_callback(cq):
     m = CALLBACK_RE.fullmatch(cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id:
         print(f"rejected deploy callback from {user_id}")
-        h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text="Not allowed.")
+        h.answer_callback(cq, "Not allowed.")
         return h.http(200, "ok")
     if not DEPLOY_PROJECT:
-        h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text="Telegram deploys are off.")
+        h.answer_callback(cq, "Telegram deploys are off.")
         return h.http(200, "ok")
     sha, now = m[1], bool(m[2])
     started, result = start_build(sha, now, chat_id)
     if started and not is_main_head(sha):
         result = f"{result}\n⚠️ {sha[:7]} is older than main's head: this rolls back to it."
-    h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=result.split("\n")[0][:190])
+    h.answer_callback(cq, result.split("\n")[0])
     if not started:
         return h.http(200, "ok")  # keep the buttons for a retry
     # Editing without reply_markup removes the buttons, so the message can't be tapped twice.

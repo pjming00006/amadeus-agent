@@ -122,7 +122,7 @@ def handle_notice(req):
 
 
 def answer(cq, text):
-    h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
+    h.answer_callback(cq, text)
     return h.http(200, "ok")
 
 
@@ -158,7 +158,7 @@ def handle_callback(cq, headers):
     print(f"email draft {m[2]}: {action} approved by {user_id}")
     result = {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
               "discard": "Discarding…"}[action]
-    h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=result)
+    h.answer_callback(cq, result)
     if note:
         h.telegram_send(chat_id, note)
     # No more buttons on this message: one tap per draft (the host also uses each draft up once).

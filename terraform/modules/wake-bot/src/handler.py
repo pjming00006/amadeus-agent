@@ -131,6 +131,11 @@ def telegram_api(method, **params):
     return json.loads(urllib.request.urlopen(req, timeout=10).read())
 
 
+def answer_callback(cq, text):
+    """Acknowledge a button tap (Telegram shows `text` as a toast; it allows 200 characters)."""
+    telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
+
+
 def telegram_send(chat_id, text):
     telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
 
@@ -276,7 +281,7 @@ def handle_chat_callback(cq):
     chat_id = (msg.get("chat") or {}).get("id")
     m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait))", cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
-        telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text="Not allowed.")
+        answer_callback(cq, "Not allowed.")
         return http(200, "ok")
     if m[1] and not CHAT_QUEUE_URL:
         result = "Telegram chat isn't set up."
@@ -288,7 +293,7 @@ def handle_chat_callback(cq):
         result = f"→ Continuing with {agent}…" + (f" {note}" if note else "")
     else:
         result = "OK, waiting. Send your message again after the reset."
-    telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=result[:190])
+    answer_callback(cq, result)
     # Replace the buttons with the choice, so they can't be tapped twice.
     return http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
                                  "message_id": msg.get("message_id"),
