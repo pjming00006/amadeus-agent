@@ -11,9 +11,13 @@ only after the owner taps Send in Telegram.
   sudo ra-email --test                 send a test email to the owner
   sudo ra-email --setup                one-time OAuth setup (owner, in an SSM shell)
   sudo ra-email --add-recipient ADDR   / --remove-recipient ADDR   edit the allowlist (owner)
-  sudo ra-email --set-from ADDR|none   From for external mail, a Gmail "Send mail as" alias (owner)
+  sudo ra-email --set-from ADDR|none   register + use a Gmail "Send mail as" alias as From for external mail,
+                                       or (none) go back to the bot's address, keeping the alias (owner)
+  sudo ra-email --forget-from          unregister the alias (owner);  --set-bot-address ADDR  the bot's own
+                                       Gmail address, shown in previews (owner; --setup asks for it)
+  sudo ra-email --sendas-status        who external mail is From now (Telegram /sendas switches Bot/Me)
   ra-email --new-approval-key PUB      new Telegram approval key by DH with the laptop (owner: make email-approval-key)
-  ra-email --approval < TOKEN          apply a signed Telegram approval (the chat bridge runs this)
+  ra-email --approval < TOKEN          apply a signed Telegram approval or /sendas tap (the chat bridge runs this)
 
 Examples: `echo "done" | sudo ra-email --subject "Backup finished"`,
           `cat ~/report.md | sudo ra-email --to friend@example.com --subject "Report"`,
@@ -25,7 +29,10 @@ which the agent can't read or change:
   gmail.json        OAuth client id/secret + refresh token, scope gmail.send only (send, nothing else)
   email-allowlist   one address per line; every recipient must be in it (case-insensitive)
   email-allowlist-temp.json   {address: expiry}: "Send + allow 7 days" entries, pruned once expired
-  email-settings.json         {"from": alias} for external mail (--set-from)
+  email-settings.json         {"alias", "mode": bot|me, "bot_address", "changed_at", "sendas_used"}: the
+                    registered alias (--set-from), whether external mail uses it (--set-from, /sendas), the
+                    bot's own address (--setup, --set-bot-address), when the mode last changed and the
+                    /sendas tap nonces already applied (single use)
   email-sent.json   send times, for the rate limit (MAX_PER_DAY per rolling 24 h); email-external-sent.json
                     (MAX_EXTERNAL_PER_DAY) and email-proposed.json (MAX_PROPOSALS_PER_DAY) likewise
   approval.key      HMAC key shared with the wake-bot Lambda only (hex); signs the owner's Telegram taps
@@ -41,13 +48,15 @@ control characters in the subject, addresses or attachment names; <= MAX_ATTACHM
 Attachments are never opened as root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that
 user's groups) and streams the bytes back over a pipe (read_as_caller), so the agent can attach only what
 user `agent` can already read (not /srv/agent/secrets). Run directly by root (no sudo, so no SUDO_UID),
-files are read as root. --setup, --add/--remove-recipient, --set-from and --new-approval-key are refused
-when the agent user runs sudo (SUDO_USER, set by sudo): only the owner, from an SSM shell, changes who may
-be emailed.
+files are read as root. --setup, --add/--remove-recipient, --set-from, --forget-from, --set-bot-address and
+--new-approval-key are refused when the agent user runs sudo (SUDO_USER, set by sudo): only the owner, from
+an SSM shell, changes who may be emailed and from which address.
 
 External mail (any recipient not on the permanent allowlist): Cc the owner (first allowlist entry) unless
-they're a recipient, Reply-To the owner, From the --set-from alias if set; at most MAX_EXTERNAL_PER_DAY a
-day on top of MAX_PER_DAY. A draft is frozen when proposed (message bytes and metadata hashed) and shown to
+they're a recipient, Reply-To the owner, From the registered alias in mode "me", else the bot's address; at
+most MAX_EXTERNAL_PER_DAY a day on top of MAX_PER_DAY. The mode changes only from the owner's SSM shell
+(--set-from) or with a Lambda-signed /sendas tap ({mode, nonce, iat, exp, user}, its own signing domain,
+single use, never older than the last change); the alias address itself only from SSM. A draft is frozen when proposed (message bytes and metadata hashed) and shown to
 the owner in full (a body that doesn't fit one Telegram message, or invisible characters, are refused) through
 the wake-bot Lambda. The owner's tap
 reaches the Lambda (webhook secret + Telegram user ID), which signs {draft id, draft hash, action, expiry,
@@ -56,7 +65,9 @@ checks the signature, expiry, that the draft is still pending and unchanged, and
 is exactly this draft's preview; then it uses the draft up (single use) and sends, discards or sends and
 allows the recipients for TEMP_ALLOW_DAYS. The agent can't read approval.key (root here, Lambda-only in
 SSM), so nothing it writes (files, SQS messages via the Lambda, Telegram messages via the bot token) can
-approve an email. Threat model: docs/ARCHITECTURE.md, "Email to anyone else".
+approve an email or switch the sender. Every draft freezes its From (an explicit header: the alias,
+or the bot's address when known) and shows it at the top of the preview; a draft whose From no longer
+matches the current setting is refused on approval. Threat model: docs/ARCHITECTURE.md, "Email to anyone else".
 
 Runs as root: stdlib only, isolated mode (-I), nothing from the bundle or the agent's home is imported.
 """
@@ -120,6 +131,8 @@ ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl i
 DRAFT_ID = re.compile(r"[0-9a-f]{12}")
 DRAFT_HASH = re.compile(r"[0-9a-f]{32}")
 ACTIONS = ("send", "allow", "discard")
+SENDAS_MODES = ("bot", "me")
+NONCE = re.compile(r"[0-9a-f]{32}")
 
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
 CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085  ]")
@@ -482,7 +495,7 @@ def content_type(name):
 
 def build_message(rcpts, subject, body, html=False, attachments=(), cc=(), reply_to=None, sender=None):
     msg = email.message.EmailMessage()
-    if sender:  # a "Send mail as" alias; otherwise Gmail fills in the account's own address
+    if sender:  # the bot's address or a "Send mail as" alias; None: Gmail fills in the account's own address
         msg["From"] = sender
     msg["To"] = ", ".join(rcpts)
     if cc:
@@ -670,12 +683,14 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False):
         return propose_draft(rcpts, allowlist, subject, body, html, attach)
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
     headers = external_headers(rcpts, allowlist) if external else {}
-    raw = serialize(build_message(rcpts, subject, body, html, attachments, **headers), attachments)
+    mode, addr = sender(external)
+    raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     extra = {"attachments": [a.record() for a in attachments]} if attachments else {}
     if external:
-        extra.update(external=True, cc=list(headers["cc"]), temporary=[a for a in rcpts if a in temp])
+        extra.update(external=True, cc=list(headers["cc"]), temporary=[a for a in rcpts if a in temp],
+                     sender=mode, **({"from": addr} if addr else {}))
     msg_id = deliver(raw, rcpts, subject, external, **extra)
-    return f"Sent to {', '.join(rcpts)}{cc_note(headers.get('cc'))} (Gmail id {msg_id})."
+    return f"Sent to {', '.join(rcpts)}{cc_note(headers.get('cc'))} from {sender_label(mode, addr)} (Gmail id {msg_id})."
 
 
 def deliver(raw, rcpts, subject, counts_external, **extra):
@@ -715,23 +730,69 @@ def utc(t):
 
 
 def load_settings():
+    """email-settings.json, normalised: {"mode": bot|me, "changed_at": int, "sendas_used": {nonce: exp}} plus
+    "alias" and "bot_address" when set. mode is "me" only with an alias. The file of earlier versions,
+    {"from": alias}, means: alias registered and in use."""
     p = path("email-settings.json")
-    if not os.path.lexists(p):
-        return {}
-    try:
-        data = json.loads(read_private(p))
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+    raw = {}
+    if os.path.lexists(p):
+        try:
+            raw = json.loads(read_private(p))
+        except ValueError:
+            raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    s = {}
+    for key, value in (("alias", raw.get("alias", raw.get("from"))), ("bot_address", raw.get("bot_address"))):
+        if isinstance(value, str) and ADDRESS.fullmatch(value):
+            s[key] = value
+    mode = raw.get("mode", "me" if "from" in raw else "bot")
+    s["mode"] = "me" if mode == "me" and "alias" in s else "bot"
+    s["changed_at"] = raw.get("changed_at") if type(raw.get("changed_at")) is int else 0
+    used = raw.get("sendas_used")
+    s["sendas_used"] = {n: e for n, e in used.items() if isinstance(n, str) and type(e) is int} \
+        if isinstance(used, dict) else {}
+    return s
+
+
+def save_settings(s):
+    write_private(path("email-settings.json"), json.dumps(s, indent=1, sort_keys=True) + "\n")
+
+
+def sender(external, settings=None):
+    """Who mail goes out From: ("me", alias) for external mail in mode "me", otherwise ("bot", the bot's
+    address, None if the owner never recorded it: then no From header and Gmail fills it in)."""
+    s = load_settings() if settings is None else settings
+    if external and s["mode"] == "me" and s.get("alias"):
+        return "me", s["alias"]
+    return "bot", s.get("bot_address")
+
+
+def sender_label(mode, addr):
+    """How a From is shown in previews, notices and CLI output: never ambiguous about who."""
+    if mode == "me":
+        return f"👤 ME (your address) <{addr}>"
+    return f"🤖 BOT <{addr}>" if addr else "🤖 BOT (address unknown: sudo ra-email --set-bot-address ADDR)"
+
+
+def draft_sender(meta):
+    """(mode, From address) a draft was frozen with. Drafts from before /sendas (v1) only had "from"."""
+    if meta.get("v", 1) == 1:
+        return ("me" if meta.get("from") else "bot"), meta.get("from")
+    return meta["sender"], meta.get("from")
+
+
+def current_sender_for(meta, settings=None):
+    """What draft_sender(meta) would be if the draft were proposed now."""
+    mode, addr = sender(meta["external"], settings)
+    if meta.get("v", 1) == 1 and mode == "bot":
+        addr = None  # v1 drafts never had the bot's address in From
+    return mode, addr
 
 
 def external_headers(rcpts, allowlist):
-    """Cc and Reply-To the owner (first allowlist entry), so replies land in their own inbox; From the
-    owner's "Send mail as" alias if they set one."""
+    """Cc and Reply-To the owner (first allowlist entry), so replies land in their own inbox."""
     owner = allowlist[0]
-    sender = load_settings().get("from")
-    return {"cc": [] if owner in rcpts else [owner], "reply_to": owner,
-            "sender": sender if isinstance(sender, str) and ADDRESS.fullmatch(sender) else None}
+    return {"cc": [] if owner in rcpts else [owner], "reply_to": owner}
 
 
 def load_temp_allowlist(now=None):
@@ -871,9 +932,15 @@ def size_text(n):
 def render_preview(meta, h):
     """The Telegram message for a draft: everything that is sent, the whole body. Deterministic:
     --approval renders it again and compares with the text the owner tapped under."""
-    lines = [f"📧 Approve this email? (draft {meta['id']})",
-             f"From: {meta.get('from') or 'the bot Gmail account'}",
-             f"To: {', '.join(meta['to'])}"]
+    lines = [f"📧 Approve this email? (draft {meta['id']})"]
+    if meta.get("v", 1) == 1:  # proposed before /sendas: its preview, as the owner saw it then
+        lines.append(f"From: {meta.get('from') or 'the bot Gmail account'}")
+    else:
+        mode, addr = draft_sender(meta)
+        if mode == "me":
+            lines.append("⚠ SENDING AS YOU: this goes out under your own address, not the bot's")
+        lines.append(f"From: {sender_label(mode, addr)}")
+    lines.append(f"To: {', '.join(meta['to'])}")
     if meta.get("cc"):
         lines.append(f"Cc: {', '.join(meta['cc'])}")
     if meta.get("reply_to"):
@@ -963,7 +1030,8 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
         refuse_hidden(f"attachment name {a.name!r}", a.name)
     external = any(a not in allowlist for a in rcpts)
     headers = external_headers(rcpts, allowlist) if external else {}
-    raw = serialize(build_message(rcpts, subject, body, html, attachments, **headers), attachments)
+    mode, addr = sender(external)  # frozen: an explicit From (when known) in the bytes, the mode in the hash
+    raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     now = int(time.time())
     with Lock("email-pending"):
         housekeeping(now)
@@ -977,9 +1045,9 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
             did = secrets.token_hex(6)
             if not any(n.startswith(did + ".") for n in os.listdir(d)):
                 break
-        meta = {"v": 1, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
+        meta = {"v": 2, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
                 "cc": list(headers.get("cc") or []), "reply_to": headers.get("reply_to"),
-                "from": headers.get("sender"), "subject": subject, "html": bool(html), "body": body,
+                "sender": mode, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
         h = draft_hash(meta)
@@ -988,6 +1056,7 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
         write_private(draft_file(did), json.dumps(meta, ensure_ascii=False))
     try:
         log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
+                  sender=mode, **({"from": addr} if addr else {}),
                   **({"attachments": meta["attachments"]} if attachments else {}))
         invoke_bot({"email_proposal": {"id": did, "hash": h, "text": preview}})
     except (OSError, Failed) as e:
@@ -997,8 +1066,8 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
                     os.unlink(draft_file(did, kind))
         outcome("proposal-undelivered", rcpts, subject, draft=did, error=str(e))
         raise Failed(f"couldn't show the draft to the owner ({e}); nothing proposed or sent") from None
-    return (f"NOT sent yet: draft {did} to {', '.join(rcpts)}{cc_note(meta['cc'])} is waiting for the owner's "
-            f"approval in Telegram (Send / Send + allow {TEMP_ALLOW_DAYS} days / Discard; expires "
+    return (f"NOT sent yet: draft {did} from {sender_label(mode, addr)} to {', '.join(rcpts)}{cc_note(meta['cc'])} "
+            f"is waiting for the owner's approval in Telegram (Send / Send + allow {TEMP_ALLOW_DAYS} days / Discard; expires "
             f"{utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it yourself.")
 
 
@@ -1020,23 +1089,87 @@ def signing_input(t):
     return "\n".join(["ra-email-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
 
 
-def check_token(token, key, now):
-    """The Lambda's signed approval: well-formed, authentic, not expired. Returns it."""
-    shape = {"v": lambda v: v == 1, "id": DRAFT_ID.fullmatch, "h": DRAFT_HASH.fullmatch,
-             "a": ACTIONS.__contains__, "exp": lambda v: type(v) is int,
-             "p": re.compile(r"[0-9a-f]{64}").fullmatch, "u": re.compile(r"[0-9]{1,20}").fullmatch,
-             "sig": re.compile(r"[0-9a-f]{64}").fullmatch}
-    if not isinstance(token, dict) or set(token) != set(shape) or not all(
-            (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in shape.items()):
-        raise Refused("not a well-formed approval")
-    want = hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
+def sendas_signing_input(t):
+    """Same as sendas_signing_input() in the wake bot's email_approval.py. Its own first line, so a
+    signature for a draft approval can never pass for a /sendas tap or the other way round."""
+    return "\n".join(["ra-email-sendas/v1", t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]),
+                      t["u"]]).encode()
+
+
+INT = (lambda v: type(v) is int)
+HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
+USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
+APPROVAL_SHAPE = {"v": lambda v: v == 1, "id": DRAFT_ID.fullmatch, "h": DRAFT_HASH.fullmatch,
+                  "a": ACTIONS.__contains__, "exp": INT, "p": HEX64, "u": USER_ID, "sig": HEX64}
+SENDAS_SHAPE = {"v": lambda v: v == 1, "act": "set_from".__eq__, "mode": SENDAS_MODES.__contains__,
+                "n": NONCE.fullmatch, "iat": INT, "exp": INT, "u": USER_ID, "sig": HEX64}
+
+
+def well_formed(token, shape):
+    return isinstance(token, dict) and set(token) == set(shape) and all(
+        (isinstance(token[k], str) or k in ("v", "exp", "iat")) and ok(token[k]) for k, ok in shape.items())
+
+
+def check_signed(token, key, now, shape, signing, what):
+    """A token the Lambda signed: well-formed for its kind, authentic, not expired. Returns it."""
+    if not well_formed(token, shape):
+        raise Refused(f"not a well-formed {what}")
+    want = hmac.new(key, signing(token), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(want, token["sig"]):
-        raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
+        raise Refused(f"the {what}'s signature is wrong (not from the owner's Telegram tap)")
     if token["exp"] <= now:
-        raise Refused("the approval expired; ask the agent to propose the email again")
+        raise Refused(f"the {what} expired" + ("; ask the agent to propose the email again" if what == "approval"
+                                                else "; send /sendas again"))
     if token["exp"] > now + APPROVAL_TTL + 300:
-        raise Refused("the approval's expiry is too far ahead")
+        raise Refused(f"the {what}'s expiry is too far ahead")
     return token
+
+
+def check_token(token, key, now):
+    """The Lambda's signed approval of a draft."""
+    return check_signed(token, key, now, APPROVAL_SHAPE, signing_input, "approval")
+
+
+def check_sendas_token(token, key, now):
+    """The Lambda's signed /sendas tap: also issued no later than now (iat orders taps)."""
+    token = check_signed(token, key, now, SENDAS_SHAPE, sendas_signing_input, "/sendas tap")
+    if token["iat"] > now + 300 or token["exp"] - token["iat"] != APPROVAL_TTL:
+        raise Refused("the /sendas tap's times don't add up")
+    return token
+
+
+NO_ALIAS = ("no alias is registered, so there's no 'Me' address to send from. Set up Gmail 'Send mail as' "
+            "on the bot account (README: Email (Gmail)), then from an SSM shell: sudo ra-email --set-from "
+            "you@example.com")
+
+
+def apply_sendas(token, now=None):
+    """Verify a signed /sendas tap and switch the mode. Single use (nonce), and never older than the last
+    change (the owner's SSM shell or a later tap): the agent can delay or reorder taps, not undo one.
+    Returns the line for the owner."""
+    now = int(time.time()) if now is None else now
+    token = check_sendas_token(token, load_approval_key(), now)
+    with Lock("email-settings"):
+        s = load_settings()
+        used = {n: e for n, e in s["sendas_used"].items() if e > now}  # older ones fail on expiry
+        if token["n"] in used:
+            raise Refused("this /sendas tap was already applied (each tap works once)")
+        if token["iat"] < s["changed_at"]:
+            raise Refused(f"the setting changed after this tap (now {sender_label(*sender(True, s))}); "
+                          "not applying an older choice. Send /sendas again")
+        if token["mode"] == "me" and not s.get("alias"):
+            raise Refused(NO_ALIAS)
+        used[token["n"]] = token["exp"]
+        s.update(mode=token["mode"], changed_at=token["iat"], sendas_used=used)
+        save_settings(s)
+    current = sender(True, s)
+    outcome("sendas", [], "", mode=token["mode"], by=token["u"], **({"from": current[1]} if current[1] else {}))
+    text = f"✅ Now sending external mail as: {sender_label(*current)}"
+    stale = [m["id"] for m in pending_drafts() if m.get("external") and draft_sender(m) != current_sender_for(m, s)]
+    if stale:
+        text += (f"\n{len(stale)} waiting draft(s) show the other From ({', '.join(stale)}) and can't be sent "
+                 "now; ask the agent to propose them again.")
+    return text
 
 
 def take_draft(token, now):
@@ -1057,6 +1190,11 @@ def take_draft(token, now):
             raise Refused(f"draft {did} expired")
         if not hmac.compare_digest(preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
+        shown, current = draft_sender(meta), current_sender_for(meta)
+        if token["a"] != "discard" and shown != current:
+            raise Refused(f"draft {did} shows From {sender_label(*shown)}, but mail now goes out From "
+                          f"{sender_label(*current)} (changed with /sendas or --set-from since it was proposed); "
+                          "ask the agent to propose it again")
         raw = b""
         if token["a"] != "discard":
             check_private(draft_file(did, "eml"), "file")
@@ -1109,23 +1247,27 @@ def apply_approval(token, now=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code = 0
+    code, failed = 0, "✉️ Email not sent"
     try:
         try:
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
-        text = apply_approval(token)
+        if isinstance(token, dict) and "act" in token:  # a /sendas tap (its own shape and signing domain)
+            failed = "✉️ Sender not changed"
+            text = apply_sendas(token)
+        else:
+            text = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:  # e.g. a damaged draft file
-        code, text = 1, f"✉️ Email not sent: internal error ({e.__class__.__name__}: {e})"
+        code, text = 1, f"{failed}: internal error ({e.__class__.__name__}: {e})"
     except Refused as e:
-        code, text = 3, f"✉️ Email not sent: {e}"
+        code, text = 3, f"{failed}: {e}"
         try:
             log_event("approval-refused", [], "", reason=str(e))
         except OSError:
             pass
     except Failed as e:
-        code, text = 1, f"✉️ Email not sent: {e}"
+        code, text = 1, f"{failed}: {e}"
     notified = True
     try:
         invoke_bot({"email_notice": {"text": text}})
@@ -1164,18 +1306,48 @@ def cmd_list_pending():
                      for m in drafts)
 
 
+def change_settings(what, change):
+    """Owner only: change(settings) under the lock, the mode-change clock reset (older /sendas taps in
+    flight are refused after this). Returns the status line."""
+    need_owner(what)
+    with Lock("email-settings"):
+        s = load_settings()
+        change(s)
+        s["changed_at"] = max(int(time.time()), s["changed_at"])
+        save_settings(s)
+    return sendas_status(s)
+
+
 def cmd_set_from(addr):
-    need_owner("--set-from")
-    settings = load_settings()
+    """ADDR: register the alias and use it. none: back to the bot's address, the alias stays registered
+    (Telegram /sendas can switch to it again)."""
     if addr.strip().lower() in ("", "none", "-"):
-        settings.pop("from", None)
-        msg = "External mail goes out from the bot account's own address."
-    else:
-        settings["from"] = clean_address(addr)
-        msg = (f"External mail goes out From {settings['from']} (needs Gmail 'Send mail as' on the bot account, "
-               "README: Email (Gmail); otherwise Gmail uses the bot's own address).")
-    write_private(path("email-settings.json"), json.dumps(settings, indent=1) + "\n")
-    return msg
+        return change_settings("--set-from", lambda s: s.update(mode="bot"))
+    a = clean_address(addr)
+    return change_settings("--set-from", lambda s: s.update(alias=a, mode="me")) + (
+        "\n(Needs Gmail 'Send mail as' for it on the bot account, README: Email (Gmail); otherwise Gmail "
+        "silently uses the bot's own address.)")
+
+
+def cmd_forget_from():
+    def forget(s):
+        s.pop("alias", None)
+        s["mode"] = "bot"
+    return change_settings("--forget-from", forget)
+
+
+def cmd_set_bot_address(addr):
+    a = clean_address(addr)
+    return change_settings("--set-bot-address", lambda s: s.update(bot_address=a))
+
+
+def sendas_status(s=None):
+    s = load_settings() if s is None else s
+    alias = s.get("alias")
+    return (f"External mail goes out as: {sender_label(*sender(True, s))}\n"
+            f"Registered alias (Me): {alias or 'none (owner: sudo ra-email --set-from ADDR)'}\n"
+            f"Bot address: {s.get('bot_address') or 'unknown (owner: sudo ra-email --set-bot-address ADDR)'}\n"
+            "Mail to the allowlist always comes from the bot. Switch Bot/Me: /sendas in Telegram.")
 
 
 # Key agreement for --new-approval-key: finite-field Diffie-Hellman, RFC 3526 group 14 (2048-bit MODP,
@@ -1299,6 +1471,11 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
             allow = [clean_address(owner)]
             save_allowlist(allow)
     say(f"Allowlist: {', '.join(allow) or '(empty)'}. Add more: sudo ra-email --add-recipient ADDR")
+    known = load_settings().get("bot_address")
+    bot = ask("The bot account's own address, the one you just signed in with (shown as From in approval "
+              f"previews){f' [{known}]' if known else ''}: ").strip()
+    if bot:
+        say(cmd_set_bot_address(bot).splitlines()[0])
     say("Try it: sudo ra-email --test")
 
 
@@ -1330,9 +1507,8 @@ def list_recipients():
         temp = housekeeping()
     lines = list(allow) or ["(allowlist is empty)"]
     lines += [f"{a}  (temporary, until {utc(t)})" for a, t in sorted(temp.items()) if a not in allow]
-    sender = load_settings().get("from")
-    if sender:
-        lines.append(f"(external mail goes out From {sender})")
+    if load_settings().get("alias"):
+        lines.append(f"(external mail goes out as {sender_label(*sender(True))})")
     return "\n".join(lines)
 
 
@@ -1363,7 +1539,12 @@ def parser():
     mode.add_argument("--remove-recipient", metavar="ADDR", help="disallow an address (owner, interactive)")
     mode.add_argument("--list-pending", action="store_true", help="drafts waiting for the owner's approval")
     mode.add_argument("--discard", metavar="ID", help="drop a pending draft")
-    mode.add_argument("--set-from", metavar="ADDR", help="From for external mail, or 'none' (owner)")
+    mode.add_argument("--set-from", metavar="ADDR",
+                      help="register and use a 'Send mail as' alias for external mail; 'none': back to the bot's "
+                           "address, alias kept (owner)")
+    mode.add_argument("--forget-from", action="store_true", help="unregister the alias (owner)")
+    mode.add_argument("--set-bot-address", metavar="ADDR", help="the bot account's own address (owner)")
+    mode.add_argument("--sendas-status", action="store_true", help="who external mail is From now")
     mode.add_argument("--new-approval-key", metavar="PUBLIC_HEX",
                       help="agree on a new Telegram approval key with the laptop's DH public value; prints ours "
                            "(owner: make email-approval-key)")
@@ -1388,19 +1569,21 @@ def run(argv, stdin=None):
     args = parser().parse_args(argv)
     modes = (args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
              or args.list_pending or args.discard or args.set_from is not None or args.new_approval_key is not None
-             or args.approval)
+             or args.approval or args.forget_from or args.set_bot_address is not None or args.sendas_status)
     if modes and (args.to or args.subject or args.body or args.html or args.attach or args.propose):
         parser().error("--to/--subject/--body/--html/--attach/--propose are only for sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
-    simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending}
+    simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending, "forget_from": cmd_forget_from,
+              "sendas_status": sendas_status}
     for name, fn in simple.items():
         if getattr(args, name):
             print(fn())
             return None
     for name, fn in {"add_recipient": cmd_add, "remove_recipient": cmd_remove, "discard": cmd_discard,
-                     "set_from": cmd_set_from, "new_approval_key": cmd_new_approval_key}.items():
+                     "set_from": cmd_set_from, "set_bot_address": cmd_set_bot_address,
+                     "new_approval_key": cmd_new_approval_key}.items():
         if getattr(args, name) is not None:
             print(fn(getattr(args, name)))
             return None

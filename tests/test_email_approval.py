@@ -7,6 +7,7 @@ directly, the fake Telegram records the proposal text, a tap on it is signed by 
 queued approval goes back into `ra-email --approval`.
 """
 
+import hmac
 import io
 import json
 import os
@@ -27,6 +28,7 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
+import commands  # noqa: E402
 import email_relay  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
 
@@ -370,20 +372,319 @@ class TemporaryAllowTest(EmailBase):
         self.assertEqual(ra.load_temp_allowlist(), {})
 
 
+def as_owner():
+    """The owner's SSM shell: sudo from ssm-user."""
+    return mock.patch.dict(os.environ, {"SUDO_USER": "ssm-user"})
+
+
+BOT = "bot.agent@gmail.example"
+
+
 class SendAsTest(EmailBase):
     def test_owner_sets_from_for_external_mail_only(self):
-        self.assertEqual(self.main("--set-from", OWNER)[0], 3)  # the agent can't
-        with mock.patch.dict(os.environ, {"SUDO_USER": "ssm-user"}):
+        for argv in (["--set-from", OWNER], ["--forget-from"], ["--set-bot-address", BOT]):
+            code, _, err = self.main(*argv)
+            self.assertEqual(code, 3, argv)  # the agent can't
+            self.assertIn("only for the owner", err)
+        with as_owner():
             self.assertEqual(self.main("--set-from", "Owner@Example.com")[0], 0)
+        code, out, _ = self.main("--to", HOTEL, "--subject", "x", "--body", "y")
+        self.assertIn(f"from 👤 ME (your address) <{OWNER}>", out)  # the agent can tell the owner
         did, dh, text = self.propose()
-        self.assertIn(f"From: {OWNER}", text)
+        self.assertIn(f"\nFrom: 👤 ME (your address) <{OWNER}>\n", text)
+        self.assertIn("⚠ SENDING AS YOU", text)
+        self.assertLess(text.index("SENDING AS YOU"), text.index("To:"))  # at the top
         self.approve(self.token(did, dh, text))
         self.assertEqual(self.google.sent()[-1][0]["From"], OWNER)
         self.main("--subject", "internal", "--body", "y")
-        self.assertIsNone(self.google.sent()[-1][0]["From"])
-        with mock.patch.dict(os.environ, {"SUDO_USER": "ssm-user"}):
+        self.assertIsNone(self.google.sent()[-1][0]["From"])  # allowlist: the bot (address unknown here)
+        with as_owner():
             self.main("--set-from", "none")
-        self.assertEqual(ra.load_settings(), {})
+        s = ra.load_settings()
+        self.assertEqual((s["mode"], s["alias"]), ("bot", OWNER))  # alias kept for /sendas
+        with as_owner():
+            self.main("--forget-from")
+        self.assertNotIn("alias", ra.load_settings())
+
+    def test_bot_address_frozen_in_the_draft(self):
+        with as_owner():
+            self.assertEqual(self.main("--set-bot-address", BOT)[0], 0)
+        did, dh, text = self.propose()
+        self.assertIn(f"\nFrom: 🤖 BOT <{BOT}>\n", text)
+        self.assertNotIn("SENDING AS YOU", text)
+        raw = pathlib.Path(ra.draft_file(did, "eml")).read_bytes()
+        self.assertIn(f"From: {BOT}".encode(), raw)  # in the hashed bytes
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], BOT)
+
+    def test_unknown_bot_address_is_labelled(self):
+        _, _, text = self.propose()
+        self.assertIn("From: 🤖 BOT (address unknown", text)
+        self.assertIn("--set-bot-address", text)
+
+    def test_settings_of_earlier_versions(self):
+        ra.write_private(ra.path("email-settings.json"), json.dumps({"from": OWNER}))
+        s = ra.load_settings()
+        self.assertEqual((s["mode"], s["alias"]), ("me", OWNER))
+        self.assertEqual(ra.sender(True), ("me", OWNER))
+        self.assertEqual(ra.sender(False), ("bot", None))
+
+    def test_v1_draft_still_approvable(self):
+        """A draft proposed before this version keeps its preview (and its approval) working."""
+        did, dh, text = self.propose()
+        meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
+        for k in ("sender",):
+            meta.pop(k)
+        meta.update(v=1, **{"from": None})
+        ra.write_private(ra.draft_file(did), json.dumps(meta))
+        h1 = ra.draft_hash(meta)
+        text1 = ra.render_preview(meta, h1)
+        self.assertIn("From: the bot Gmail account", text1)
+        self.assertEqual(self.approve(self.token(did, h1, text1))[0], 0)
+
+
+class SendAsTapTest(EmailBase):
+    """/sendas: the Lambda signs the owner's Bot/Me tap, root ra-email applies it."""
+
+    def setUp(self):
+        super().setUp()
+        with as_owner():
+            self.main("--set-bot-address", BOT)
+
+    def sendas_token(self, mode, iat=None, key=KEY, user=OWNER_TG, n=None):
+        iat = int(time.time()) if iat is None else iat
+        t = {"v": 1, "act": "set_from", "mode": mode, "n": n or os.urandom(16).hex(), "iat": iat,
+             "exp": iat + ra.APPROVAL_TTL, "u": user}
+        t["sig"] = ea.sign_sendas(bytes.fromhex(key), t)
+        return t
+
+    def register_alias(self, mode="bot"):
+        with as_owner():
+            self.main("--set-from", OWNER)
+            if mode == "bot":
+                self.main("--set-from", "none")
+        # Taps issued in the same second as the owner's change still count: back-date the change.
+        s = ra.load_settings()
+        s["changed_at"] -= 5
+        ra.save_settings(s)
+
+    def refused(self, token, want):
+        code, result, _ = self.approve(token)
+        self.assertEqual(code, 3, result)
+        self.assertIn("Sender not changed", result["text"])
+        self.assertIn(want, result["text"])
+
+    def test_tap_switches_and_confirms(self):
+        self.register_alias()
+        code, result, _ = self.approve(self.sendas_token("me"))
+        self.assertEqual(code, 0, result)
+        self.assertIn(f"Now sending external mail as: 👤 ME (your address) <{OWNER}>", result["text"])
+        self.assertEqual(ra.sender(True), ("me", OWNER))
+        self.assertIn("Now sending external mail as", self.bot.notices()[-1])
+        self.assertEqual(self.approve(self.sendas_token("bot"))[0], 0)
+        self.assertEqual(ra.sender(True), ("bot", BOT))
+        self.assertIn("sendas", self.log_events())
+
+    def test_me_without_alias_refused(self):
+        self.refused(self.sendas_token("me"), "no alias is registered")
+        self.assertEqual(ra.sender(True), ("bot", BOT))
+
+    def test_replay_refused(self):
+        self.register_alias()
+        tok = self.sendas_token("me")
+        self.assertEqual(self.approve(tok)[0], 0)
+        self.approve(self.sendas_token("bot"))
+        self.refused(tok, "already applied")
+        self.assertEqual(ra.sender(True), ("bot", BOT))
+
+    def test_expired_refused(self):
+        self.register_alias()
+        self.refused(self.sendas_token("me", iat=int(time.time()) - ra.APPROVAL_TTL - 1), "expired")
+        t = self.sendas_token("me")
+        t["exp"] += 60
+        self.refused(t, "signature is wrong")
+
+    def test_older_tap_cant_undo_a_newer_one(self):
+        """The agent relays taps: it may hold one back and deliver it after a later one. Refused."""
+        self.register_alias()
+        older, newer = self.sendas_token("me", iat=int(time.time()) - 10), self.sendas_token("bot")
+        self.assertEqual(self.approve(newer)[0], 0)
+        self.refused(older, "older choice")
+        self.assertEqual(ra.sender(True), ("bot", BOT))
+
+    def test_owner_ssm_change_beats_taps_in_flight(self):
+        self.register_alias()
+        tok = self.sendas_token("me", iat=int(time.time()) - 1)
+        with as_owner():
+            self.main("--set-from", "none")
+        self.refused(tok, "older choice")
+
+    def test_signature_domains_are_separate(self):
+        self.register_alias()
+        did, dh, text = self.propose()
+        approval = self.token(did, dh, text)
+        sendas = self.sendas_token("me")
+        swapped = dict(sendas, sig=approval["sig"])
+        self.refused(swapped, "signature is wrong")
+        code, result, _ = self.approve(dict(approval, sig=sendas["sig"]))
+        self.assertEqual(code, 3)
+        self.assertIn("signature is wrong", result["text"])
+        # A sendas signature computed over the draft-approval input doesn't verify either.
+        forged = dict(sendas, sig=hmac.new(bytes.fromhex(KEY), ea.signing_input(
+            {"id": did, "h": dh, "a": "send", "exp": sendas["exp"], "p": "0" * 64, "u": OWNER_TG}),
+            "sha256").hexdigest())
+        self.refused(forged, "signature is wrong")
+        self.assertFalse(ea.sendas_signing_input(sendas).startswith(b"ra-email-approval/"))
+        # A sendas token with an extra or missing field is no approval either.
+        code, result, _ = self.approve({k: v for k, v in sendas.items() if k != "act"})
+        self.assertIn("not a well-formed", result["text"])
+        self.assertEqual(self.google.calls, [])
+        self.assertEqual(ra.sender(True)[0], "bot")
+
+    def test_wrong_key_or_shape(self):
+        self.register_alias()
+        self.refused(self.sendas_token("me", key="cd" * 32), "signature is wrong")
+        t = self.sendas_token("me")
+        t["mode"] = "alias"
+        self.refused(t, "not a well-formed")
+
+    def test_mode_change_between_propose_and_approve_refused(self):
+        self.register_alias()
+        did, dh, text = self.propose()
+        self.assertIn(f"From: 🤖 BOT <{BOT}>", text)
+        code, result, _ = self.approve(self.sendas_token("me"))
+        self.assertEqual(code, 0)
+        self.assertIn(did, result["text"])  # the confirmation names the draft that can't go now
+        code, result, _ = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 3, result)
+        self.assertIn("propose it again", result["text"])
+        self.assertEqual(self.google.calls, [])
+        self.assertTrue(os.path.exists(ra.draft_file(did)))
+        # Switching back makes it match what the owner saw again; discarding always works.
+        self.assertEqual(self.approve(self.sendas_token("bot"))[0], 0)
+        self.assertEqual(self.approve(self.token(did, dh, text, action="discard"))[0], 0)
+
+    def test_alias_change_after_propose_refused(self):
+        self.register_alias(mode="me")
+        did, dh, text = self.propose()
+        with as_owner():
+            self.main("--set-from", "other@example.net")
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 3)
+        self.assertEqual(self.google.calls, [])
+
+    def test_status_for_anyone(self):
+        self.register_alias()
+        code, out, _ = self.main("--sendas-status")
+        self.assertEqual(code, 0)
+        self.assertIn(f"External mail goes out as: 🤖 BOT <{BOT}>", out)
+        self.assertIn(f"Registered alias (Me): {OWNER}", out)
+
+
+class SendAsLambdaTest(EmailBase):
+    def setUp(self):
+        super().setUp()
+        self.state = {"Name": "running"}
+        self.sqs_sent = []
+        for k, v in (("instance", lambda: {"State": self.state}),
+                     ("sqs", types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.sqs_sent.append(
+                         json.loads(MessageBody))))):
+            p = mock.patch.object(h, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def menu(self):
+        h._secrets["telegram-webhook-secret"] = "s"
+        r = h.handle_telegram({"body": json.dumps({"message": {"message_id": 1, "chat": {"id": 42},
+                                                              "from": {"id": 42}, "text": "/sendas"}})},
+                              {"x-telegram-bot-api-secret-token": "s"})
+        return json.loads(r["body"])
+
+    def tap_menu(self, menu, mode, user=42, label=None):
+        markup = json.loads(json.dumps(menu["reply_markup"]))
+        if label:
+            for row in markup["inline_keyboard"]:
+                for b in row:
+                    if b["callback_data"] == f"sendas:{mode}":
+                        b["text"] = label
+        cq = {"id": "q1", "from": {"id": user}, "data": f"sendas:{mode}",
+              "message": {"message_id": 9, "chat": {"id": 42}, "text": menu["text"], "reply_markup": markup}}
+        return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
+                                 {"x-telegram-bot-api-secret-token": "s"})
+
+    def test_menu_has_both_buttons_and_asks_the_host(self):
+        menu = self.menu()
+        self.assertTrue(menu["text"].startswith(ea.SENDAS_TITLE))
+        data = [b["callback_data"] for row in menu["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(data, ["sendas:bot", "sendas:me"])
+        self.assertEqual(self.sqs_sent, [{"sendas_status": True, "chat_id": 42, "user_id": "42", "text": ""}])
+        self.state["Name"] = "stopped"
+        self.assertIn("unknown", self.menu()["text"])
+        self.assertEqual(len(self.sqs_sent), 1)  # nothing queued, no wake just to show the menu
+
+    def test_owner_tap_signed_and_host_accepts(self):
+        r = self.tap_menu(self.menu(), "me")
+        body, = self.queued
+        tok = body["email_approval"]
+        self.assertEqual((tok["act"], tok["mode"], tok["u"]), ("set_from", "me", OWNER_TG))
+        ra.check_sendas_token(tok, bytes.fromhex(KEY), int(time.time()))
+        self.assertEqual(json.loads(r["body"])["reply_markup"], {"inline_keyboard": []})
+
+    def test_wrong_user_mislabelled_button_or_other_message_rejected(self):
+        menu = self.menu()
+        self.tap_menu(menu, "me", user=99)
+        self.tap_menu(menu, "me", label=ea.SENDAS_LABELS["bot"])  # agent-made: "Bot" on a "me" button
+        self.tap_menu(dict(menu, text="Pick one"), "me")
+        self.assertEqual(self.queued, [])
+        self.assertEqual([p["text"] for m, p in self.tg if m == "answerCallbackQuery"][0], "Not allowed.")
+
+    def test_end_to_end_switch(self):
+        self.wire_lambda()
+        with as_owner():
+            self.main("--set-from", OWNER)
+            self.main("--set-from", "none")
+        s = ra.load_settings()
+        s["changed_at"] -= 5
+        ra.save_settings(s)
+        self.tap_menu(self.menu(), "me")
+        code, result, err = self.approve(self.queued[-1]["email_approval"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("Now sending external mail as: 👤 ME", self.tg[-1][1]["text"])
+        _, _, text = self.propose()
+        self.assertIn("⚠ SENDING AS YOU", text)
+
+    def test_same_signing_input_as_the_host(self):
+        t = {"act": "set_from", "mode": "me", "n": "a" * 32, "iat": 5, "exp": 3605, "u": "42"}
+        self.assertEqual(ea.sendas_signing_input(t), ra.sendas_signing_input(t))
+        self.assertIn(("sendas", "External email From: Bot or Me"), commands.MENU)
+
+
+class SendAsBridgeTest(unittest.TestCase):
+    def test_status_runs_ra_email_and_reports(self):
+        sent, calls = [], []
+        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append((chat_id, text)))
+
+        def runner(argv, input, capture_output, timeout):
+            calls.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout="External mail goes out as: 🤖 BOT".encode(),
+                                         stderr=b"")
+        email_relay.run_sendas_status(tg, {"chat_id": 7, "sendas_status": True}, runner)
+        self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-email", "--sendas-status"]])
+        self.assertIn("reported by the host", sent[-1][1])
+
+    def test_dispatch(self):
+        seen = []
+        bridge = tb.Bridge(types.SimpleNamespace(send=lambda *a, **k: None),
+                           types.SimpleNamespace(delete_message=lambda **k: seen.append("deleted")),
+                           "q", {"42"}, {})
+        with mock.patch.object(email_relay, "run_sendas_status", lambda tg, body: seen.append("status")):
+            bridge.dispatch({"MessageId": "m1", "ReceiptHandle": "r1", "Body": json.dumps(
+                {"sendas_status": True, "chat_id": 1, "user_id": "42", "text": ""})})
+            for _ in range(100):
+                if len(seen) == 2:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(sorted(seen), ["deleted", "status"])
+        self.assertEqual(bridge.pending, {})
 
 
 class KeyTest(EmailBase):

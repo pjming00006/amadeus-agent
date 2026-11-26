@@ -298,8 +298,9 @@ flowchart LR
   without sudo, i.e. the owner) files are read as root. The message (multipart/mixed, RFC 2231 file names) goes
   out through Gmail's media upload endpoint as raw `message/rfc822` bytes, which avoids JSON base64 overhead and
   allows up to 35 MB after encoding.
-  `--setup` and `--add/--remove-recipient` are refused when `SUDO_USER` is `agent` (sudo sets it; the
-  agent's rule has no SETENV), so only the owner's SSM shell changes who may be emailed.
+  `--setup`, `--add/--remove-recipient`, `--set-from`, `--forget-from` and `--set-bot-address` are refused when
+  `SUDO_USER` is `agent` (sudo sets it; the agent's rule has no SETENV), so only the owner's SSM shell changes
+  who may be emailed and from which address.
 - **Audit.** Before the API call, an `attempt` line (time, recipients, subject, each attachment's name, size and
   SHA-256) is written and fsynced to `email.log`
   and syslog (`journalctl -t ra-email`); if the file write fails, nothing is sent. Then `sent` (Gmail message ID)
@@ -324,7 +325,7 @@ sequenceDiagram
   participant Q as SQS chat queue
   participant B as chat bridge (user agent)
   A->>R: sudo ra-email --to hotel@… --subject … (body on stdin)
-  R->>R: build the exact message (Cc + Reply-To you, From alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
+  R->>R: build the exact message (Cc + Reply-To you, explicit From: bot or alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
   R->>L: invoke {"email_proposal": id, hash, preview text}
   L->>T: preview + Send / Send + allow 7 days / Discard
   R-->>A: "NOT sent yet: draft ID waiting for approval"
@@ -345,6 +346,29 @@ sequenceDiagram
   `/srv/agent/secrets/pending/` (root 0700). The draft hash (128 bits of SHA-256 over the canonical metadata,
   which includes the SHA-256 of the bytes) is in the preview and the buttons; the bytes are re-hashed before
   sending. Drafts expire after 24 h; at most 10 wait, 30 proposals a day.
+- **The sender is frozen and flagged.** `email-settings.json` keeps the registered alias (SSM-only:
+  `--set-from ADDR`), the mode (`bot`|`me`) and the bot's own address (asked by `--setup`, or
+  `--set-bot-address`; the `gmail.send` token can't read it and no read scope is added). At proposal time the
+  From (alias in mode `me`, else the bot's address; no header if that's unknown and Gmail fills it in) goes
+  into the message bytes and the mode and address into the hashed metadata. The preview's first lines are
+  `From: 🤖 BOT <addr>` or `⚠ SENDING AS YOU` + `From: 👤 ME (your address) <alias>`. On approval
+  ra-email refuses (Send/allow; Discard still works) if the current setting would give a different
+  mode or address than the draft shows: a switch between proposal and tap never sends from an address you
+  didn't see. Drafts from before this change (`v: 1`) keep their old preview.
+- **`/sendas` (Bot/Me).** The Lambda answers `/sendas` with two buttons; if the host runs it also queues
+  `{"sendas_status": true}`, and the bridge posts `sudo ra-email --sendas-status` below ("reported by the
+  host": display only, the agent controls the bridge). On a tap the Lambda checks the webhook secret (from
+  SSM), your user ID, that the message starts with the `/sendas` title without hidden formatting, and that
+  **the tapped button's own label is that mode's label** (the agent can send messages with any buttons
+  through the bot token, e.g. "Bot" on a `sendas:me` button). It signs
+  `{v, act: set_from, mode, n (random nonce), iat, exp = iat + 1 h, u}` with the approval key over
+  `ra-email-sendas/v1\nact\nmode\nn\niat\nexp\nu` (a different first line than draft approvals, and a
+  different token shape, so neither signature passes for the other) and queues it as an `email_approval`.
+  Root ra-email checks shape, signature, expiry, that the nonce wasn't used (kept until expiry), and that
+  `iat` isn't older than the last change (the previous tap's `iat`, or the time of the owner's last SSM
+  change), so a tap the agent held back can't undo a later choice. "Me" with no registered alias is
+  refused. Then it switches, logs `sendas`, and confirms through `email_notice`, naming waiting drafts that
+  now show the other From. Telegram only toggles; the alias address itself changes only from SSM.
 - **What you see is what's approved.** The preview (headers, the whole body, attachment names/sizes, hash)
   is rendered by root from the stored draft, deterministically. A draft whose body doesn't fit one Telegram
   message, or whose subject, body or attachment names contain invisible characters (controls, format
@@ -399,13 +423,18 @@ instance role's AWS credentials and the Telegram bot token. What it can do, and 
 | edit or replace the genuine preview message (bot token) | the edited text no longer matches; hidden-formatting entities are refused |
 | forge a Telegram webhook call to the Lambda | needs the webhook secret: denied to the host role, and rotated by `make email-approval-key` before the key exists (it could read the old one); email taps are checked against SSM, not a cache |
 | hide content in a harmless-looking email | invisible characters and bodies longer than the preview are refused |
-| change the allowlist, the From alias, or make a new key | `--add/--remove-recipient`, `--set-from` and `--new-approval-key` are refused when `SUDO_USER` is `agent` |
+| change the allowlist, the From alias, the bot address, or make a new key | `--add/--remove-recipient`, `--set-from`, `--forget-from`, `--set-bot-address` and `--new-approval-key` are refused when `SUDO_USER` is `agent` |
+| switch Bot/Me, or show you a fake `/sendas` menu | a switch needs a Lambda-signed tap; the Lambda signs only a tap on a button labelled for that mode; the alias must already be registered from SSM |
+| replay or reorder `/sendas` taps it relays | each nonce works once, 1 h expiry, and a tap older than the last change is refused |
+| switch while a draft waits, so it goes out from another address | the draft's From is frozen in its bytes and hash; approval is refused if the setting no longer matches |
 | write files anywhere it can | `pending/`, the key and the allowlists are in `/srv/agent/secrets` (root 0700); ra-email refuses non-root or writable files |
 
 Left open: what you approve is only as good as what you read. Attachments are listed by name/size only, and
 an HTML body is shown as source (hidden styling is visible there but easy to miss). The
 agent can also delay or drop an approval (it controls the bridge), so an approval can arrive up to 1 h
-late or never; you get a Telegram message either way only when ra-email runs. Rotating the key
+late or never; you get a Telegram message either way only when ra-email runs. The same goes for
+`/sendas` taps, and the "current setting" line under `/sendas` comes from the bridge, so a compromised
+agent could misreport it; the signed confirmation and each draft's From line come from root. Rotating the key
 (`make email-approval-key` again) invalidates approvals in flight.
 
 ## 3. Telegram message routing
@@ -423,7 +452,8 @@ flowchart TB
   auth -->|yes| kind{"what is it?"}
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
-  kind -->|"button tap email:…"| emailcb["sign the email approval (HMAC)<br/>→ queue for the host's ra-email"]
+  kind -->|"button tap email:… / sendas:…"| emailcb["sign the email approval or Bot/Me choice (HMAC)<br/>→ queue for the host's ra-email"]
+  kind -->|"lambda: /sendas"| sendas["Bot / Me buttons<br/>(+ status request to the bridge if running)"]
   chatcb --> q
   emailcb --> q
   kind -->|"lambda: /wake /status /sleep /help /deploy"| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]

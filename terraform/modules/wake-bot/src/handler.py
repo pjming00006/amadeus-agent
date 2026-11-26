@@ -13,7 +13,8 @@ Two entry points on one Lambda Function URL:
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
 "chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
-"email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist).
+"email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
+"sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me).
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
@@ -164,6 +165,9 @@ def handle_telegram(event, headers):
         if data.startswith("email:"):
             import email_approval
             return email_approval.handle_callback(cq, headers)
+        if data.startswith("sendas:"):
+            import email_approval
+            return email_approval.handle_sendas_callback(cq, headers)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
@@ -216,6 +220,11 @@ def cmd_bill(text, chat_id, user_id):
     return telegram_reply(chat_id, bill.report())
 
 
+def cmd_sendas(text, chat_id, user_id):
+    import email_approval
+    return email_approval.cmd_sendas(text, chat_id, user_id)
+
+
 def cmd_reply(fn):
     return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
 
@@ -237,6 +246,7 @@ COMMANDS = {
     **dict.fromkeys(("help", "start"), (LAMBDA, cmd_reply(lambda: HELP))),
     "deploy": (LAMBDA, cmd_deploy),
     "bill": (LAMBDA, cmd_bill),
+    "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),

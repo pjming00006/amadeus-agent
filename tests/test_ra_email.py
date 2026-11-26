@@ -598,7 +598,8 @@ class SetupTest(Base):
             ra.cmd_setup(ask=ask, ask_secret=lambda p: "csecret", say=lambda s: printed.append(s))
 
     def test_setup_writes_private_files(self):
-        self.run_setup(["cid", "REDIRECT", "Owner@Example.com"])
+        self.run_setup(["cid", "REDIRECT", "Owner@Example.com", "Bot.Agent@Gmail.com"])
+        self.assertEqual(ra.load_settings()["bot_address"], "bot.agent@gmail.com")
         q = self.consent
         self.assertEqual(q["scope"], [ra.SCOPE])
         self.assertEqual(q["access_type"], ["offline"])

@@ -30,7 +30,7 @@ names a provider that can chat and is logged in, the bridge offers "Continue wit
 conversation with that agent, hands over the history (labeled as context) plus the
 unanswered message, and answers. /new <agent> switches back.
 
-Email approvals ({"email_approval": ...}, signed by the Lambda) go straight to lib/email_relay.py.
+Email approvals, /sendas taps and status requests (signed by the Lambda) go straight to lib/email_relay.py.
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
@@ -727,9 +727,9 @@ class Bridge:
             log(f"dropping unreadable message {mid}")
             self.delete(receipt)
             return
-        if isinstance(body, dict) and "email_approval" in body:
+        if isinstance(body, dict) and ("email_approval" in body or body.get("sendas_status")):
             self.delete(receipt)
-            threading.Thread(target=email_relay.run_email_approval, args=(self.tg, body), daemon=True).start()
+            threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()

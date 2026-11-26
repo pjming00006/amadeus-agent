@@ -25,6 +25,7 @@ MENU = [
     ("bill", "AWS cost this month + forecast"),
     ("deploy", "Show main + one-tap deploy (or /deploy <sha> [now])"),
     ("jobs", "Background dev/review jobs (/job <id>, /stopjob <id>)"),
+    ("sendas", "External email From: Bot or Me"),
 ]
 
 HELP = (
@@ -44,7 +45,8 @@ HELP = (
     "/usage  usage limits of each chat agent (host must be running)\n"
     "/sleep  stop the host\n"
     "/bill  AWS account cost this month, top services, forecast\n"
-    "/deploy  show main and ship it with one tap (if enabled)"
+    "/deploy  show main and ship it with one tap (if enabled)\n"
+    "/sendas  send external email as the bot or as you (your registered alias)"
 )
 
 

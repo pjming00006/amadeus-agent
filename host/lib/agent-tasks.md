@@ -103,6 +103,11 @@ buttons. It prints `NOT sent yet: draft <id> ... waiting for the owner's approva
   them after sending. You cannot approve it yourself, and nothing you write or run can.
 - Such mail goes out with the owner in Cc and Reply-To (so replies reach them), and counts toward 10
   external emails a day. Write it in the owner's name, as their assistant would, unless they say otherwise.
+- The output (and the owner's Telegram preview) says who it's From: `🤖 BOT <address>` (the bot's Gmail) or
+  `👤 ME (your address) <address>` (the owner's own address, an alias they registered). Tell the owner which
+  one, e.g. "draft waiting, From: ME <their address>". The owner picks Bot or Me with `/sendas` in Telegram;
+  you can't change it (`sudo ra-email --sendas-status` shows it). If they switch while a draft waits, that
+  draft can't be sent any more: propose it again.
 - To change a draft, propose a new one with the changes and discard the old one:
   `sudo ra-email --discard <id>`. `sudo ra-email --list-pending` shows what's waiting. Drafts expire after
   24 hours; at most 10 wait at once.
