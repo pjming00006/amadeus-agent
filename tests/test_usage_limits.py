@@ -131,6 +131,24 @@ class UsageTest(unittest.TestCase):
         headers = fetch.calls[0][1]
         self.assertEqual((headers["ChatGPT-Account-Id"], headers["User-Agent"]), ("acct-PRIVATE", "codex-cli"))
 
+    def test_codex_enterprise_spend_limit(self):
+        self.codex_login()
+        data = {"plan_type": "ent26", "rate_limit": None, "email": "someone@example.com",
+                "credits": {"has_credits": True, "overage_limit_reached": False, "balance": "313.64"},
+                "spend_control": {"reached": False, "individual_limit": {
+                    "unit": "usd", "limit": "400.00", "used": "86.3577", "used_percent": 22,
+                    "reset_at": NOW + 4 * 86400}}}
+        text = self.report(FakeFetch({"chatgpt.com": (200, data)}), current="codex", fallbacks=(),
+                           providers=("codex",))
+        self.assertIn("Codex (ent26 plan, current chat agent)\n"
+                      "spend limit ($86.36 of $400.00): 22% used, resets", text)
+        self.assertNotIn("live check failed", text)
+        self.assertNotIn("no usage windows", text)
+        data["spend_control"]["reached"] = True
+        text = self.report(FakeFetch({"chatgpt.com": (200, data)}), current="codex", fallbacks=(),
+                           providers=("codex",))
+        self.assertIn("limit reached", text)
+
     def test_claude_expired_token_is_not_sent(self):
         self.claude_login(expires=NOW - 60)
         fetch = FakeFetch({})

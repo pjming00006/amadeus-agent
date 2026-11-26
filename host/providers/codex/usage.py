@@ -3,8 +3,10 @@
 Live: GET https://chatgpt.com/backend-api/wham/usage with the Codex login's token and
 account ID (auth.json in the account's config dir, see lib/accounts.py). The response has "plan_type" and "rate_limit":
 {"allowed", "limit_reached", "primary_window": {"used_percent", "limit_window_seconds",
-"reset_at"}, "secondary_window": ... | null}. It also holds the e-mail and user/account
-IDs: only the fields above are used.
+"reset_at"}, "secondary_window": ... | null}. Enterprise/workspace plans (e.g. "ent26") have
+"rate_limit": null and a USD budget instead: "spend_control": {"reached", "individual_limit":
+{"limit", "used", "used_percent", "reset_at"}}, plus "credits": {"overage_limit_reached"}.
+It also holds the e-mail and user/account IDs: only the fields above are used.
 
 Fallback when that fails: the newest "rate_limits" snapshot Codex itself wrote to
 <config dir>/sessions/**/*.jsonl ({"primary"/"secondary": {"used_percent", "window_minutes",
@@ -34,7 +36,8 @@ def usage(fetch, config_dir, now):
         status, data, why = None, None, "timed out" if "timed out" in str(e) else type(e).__name__
     else:
         why = EXPIRED if status in (401, 403) else f"HTTP {status}"
-    if status == 200 and isinstance(data, dict) and isinstance(data.get("rate_limit"), dict):
+    if status == 200 and isinstance(data, dict) and (
+            isinstance(data.get("rate_limit"), dict) or isinstance(data.get("spend_control"), dict)):
         return from_api(data)
     snap = from_sessions(config_dir)
     if snap:
@@ -46,7 +49,7 @@ def usage(fetch, config_dir, now):
 
 
 def from_api(data):
-    rl = data["rate_limit"]
+    rl = data.get("rate_limit") if isinstance(data.get("rate_limit"), dict) else {}
     windows = []
     for key in ("primary_window", "secondary_window"):
         w = rl.get(key)
@@ -56,7 +59,25 @@ def from_api(data):
     out = {"plan": plan(data.get("plan_type")), "windows": windows, "error": None}
     if rl.get("limit_reached") or rl.get("allowed") is False:
         out["limited"] = True
+    sc = data.get("spend_control") if isinstance(data.get("spend_control"), dict) else {}
+    il = sc.get("individual_limit")
+    if isinstance(il, dict) and isinstance(il.get("used_percent"), (int, float)):
+        line = {"label": "spend limit", "used_percent": il["used_percent"], "resets_at": il.get("reset_at")}
+        used, limit = money(il.get("used")), money(il.get("limit"))
+        if used is not None and limit is not None and il.get("unit", "usd") == "usd":
+            line["label"] = f"spend limit (${used:.2f} of ${limit:.2f})"
+        windows.append(line)
+    credits = data.get("credits") if isinstance(data.get("credits"), dict) else {}
+    if sc.get("reached") or credits.get("overage_limit_reached"):
+        out["limited"] = True
     return out
+
+
+def money(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def plan(p):
