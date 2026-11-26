@@ -19,6 +19,8 @@ import subprocess
 import unicodedata
 from datetime import datetime
 
+import host_config  # same directory
+
 FILES_DIR = pathlib.Path.home() / "files"
 DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile limit
 MAX_NAME_BYTES = 120
@@ -39,12 +41,8 @@ class FileError(Exception):
 
 
 def local_now(tz_name):
-    """Now in the owner's time zone (the chat config's), or the host's local time."""
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo(tz_name))
-    except Exception:  # noqa: BLE001
-        return datetime.now()
+    """Now in the owner's time zone (the chat config's), UTC when that's unknown."""
+    return datetime.now(host_config.zone(tz_name))
 
 
 # --- Names -------------------------------------------------------------------

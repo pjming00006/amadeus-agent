@@ -84,9 +84,7 @@ def provider_last_activity(provider):
 
 def activity_providers(cfg):
     """The main provider plus settings.chat_fallback (agentctl all_agents_last_activity)."""
-    main = host_config.default_agent(cfg)
-    return [main] + [p for p in dict.fromkeys(host_config.chat_fallback(cfg))
-                     if p != main and (RA_ROOT / "providers" / p / "provider.sh").is_file()]
+    return [host_config.default_agent(cfg)] + host_config.fallback_providers(cfg, RA_ROOT)
 
 
 def owner_activity():

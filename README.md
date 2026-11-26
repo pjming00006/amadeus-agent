@@ -94,8 +94,15 @@ docs/ARCHITECTURE.md    diagrams, security boundaries, costs
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
-  lib/host_config.py    shared Python helpers (config.json, /etc/remote-agent/env, atomic JSON writes)
+  lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME), active account
+  lib/host_config.py    shared Python helpers (config.json, chat_fallback, /etc/remote-agent/env, boto3 clients,
+                        the /<name>/chat config, time zone, atomic JSON writes, log)
   lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  lib/chat_turn.py      the bridge's running agent turn (so /new can stop it)
+  lib/telegram_accounts.py  Telegram /account (show and switch accounts)
+  lib/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
+  lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
+  lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
@@ -107,8 +114,11 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
   bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only);
                         anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
-  providers/<name>/     one provider.sh per agent (claude, codex)
+  bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule)
+  bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
+  providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
+scripts/                laptop-side helpers (dev-setup, wake-setup, deploy-setup, repo-add, email-approval-key, ssm-exec)
 tests/                  offline Python tests (`make test`, also run by `make validate`)
 ```
 

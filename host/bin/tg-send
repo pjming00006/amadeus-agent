@@ -17,7 +17,6 @@ Prints one line; exit 0 sent, 1 failure (setup, network, Telegram error), 3 refu
 """
 
 import argparse
-import json
 import os
 import pathlib
 import stat
@@ -140,10 +139,8 @@ def load_config():
     """(chat config, bot token) from SSM, as the chat bridge reads them."""
     host_config.env_file_defaults()
     try:
-        import boto3
-        ssm = boto3.client("ssm", region_name=os.environ.get("AWS_REGION"))
-        name = os.environ.get("RA_NAME") or "remote-agent"
-        cfg = json.loads(ssm.get_parameter(Name=f"/{name}/chat")["Parameter"]["Value"])
+        ssm = host_config.aws_client("ssm")
+        cfg = host_config.chat_config(ssm)
         token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
     except Exception as e:  # noqa: BLE001
         raise Failed(f"Telegram isn't set up or not reachable ({e.__class__.__name__}); "

@@ -95,12 +95,8 @@ def describe_error(e):
 # --- Formatting ------------------------------------------------------------------
 
 def zone(tz_name):
-    try:
-        from zoneinfo import ZoneInfo
-        return ZoneInfo(tz_name)
-    except Exception:  # noqa: BLE001
-        from datetime import timezone
-        return timezone.utc
+    import host_config  # same directory (one time-zone rule for the bridge, files and /usage)
+    return host_config.zone(tz_name)
 
 
 def window_label(seconds):

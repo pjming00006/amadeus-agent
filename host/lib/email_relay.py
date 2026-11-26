@@ -12,10 +12,7 @@ couldn't. The bridge is just a courier: the signature is the authority (host/bin
 import json
 import subprocess
 
-
-def log(msg):
-    print(msg, flush=True)
-
+from host_config import log  # noqa: F401  (same directory)
 
 RA_EMAIL = "/usr/local/bin/ra-email"
 

@@ -34,7 +34,8 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
 host/lib/telegram_accounts.py  Telegram /account (report + switch, refused when not logged in)
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
-                            /etc/remote-agent/env defaults for CLIs, atomic JSON state writes. Use it, don't copy
+                            /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
+                            log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory

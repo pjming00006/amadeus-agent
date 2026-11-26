@@ -11,13 +11,10 @@ The copies of the deploy script that CodeBuild echoes are left out.
 """
 
 import argparse
-import os
 import pathlib
 import re
 import sys
 from datetime import datetime, timezone
-
-import boto3
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
@@ -69,8 +66,8 @@ def main():
     p.add_argument("--all", action="store_true", help="print the whole log")
     a = p.parse_args()
 
-    group = f"/aws/codebuild/{os.environ.get('RA_NAME') or 'remote-agent'}-deploy"
-    logs = boto3.client("logs", region_name=os.environ.get("AWS_REGION"))
+    group = f"/aws/codebuild/{host_config.ra_name()}-deploy"
+    logs = host_config.aws_client("logs")
 
     if a.build:
         m = UUID.search(a.build)

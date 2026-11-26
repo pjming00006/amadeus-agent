@@ -14,9 +14,7 @@ import concurrent.futures
 import accounts  # same directory
 import host_config  # same directory
 
-
-def log(msg):
-    print(msg, flush=True)
+log = host_config.log
 
 
 def active_account(agent):

@@ -6,7 +6,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, no __pycache__)
 
@@ -101,6 +103,80 @@ class HostConfigTest(unittest.TestCase):
                 dev_jobs.save_job({"id": "../x"})
         finally:
             tb.STATE_FILE, dev_jobs.JOBS_DIR = orig
+
+
+    def test_fallback_providers(self):
+        root = self.dir / "root"
+        for name in ("claude", "codex", "gemini"):
+            support.write_provider(root, name)
+        warned = []
+        cfg = {"provider": "claude", "settings": {"chat_fallback": " codex, claude,nope,codex , gemini,"}}
+        self.assertEqual(host_config.fallback_providers(cfg, root, warn=warned.append), ["codex", "gemini"])
+        self.assertEqual(warned, ["nope"])
+        # agentctl passes its own main provider (it dies earlier when config.json has none).
+        self.assertEqual(host_config.fallback_providers(cfg, root, main="codex"), ["claude", "gemini"])
+        self.assertEqual(host_config.fallback_providers({}, root), [])
+
+    def test_ra_name_zone_and_aws_client(self):
+        self.assertEqual(host_config.ra_name({}), "remote-agent")
+        self.assertEqual(host_config.ra_name({"RA_NAME": ""}), "remote-agent")
+        self.assertEqual(host_config.ra_name({"RA_NAME": "box"}), "box")
+        self.assertEqual(host_config.zone("Europe/Berlin").key, "Europe/Berlin")
+        for bad in ("", None, "Not/AZone", "../etc"):
+            self.assertEqual(host_config.zone(bad).utcoffset(None).total_seconds(), 0, bad)
+        seen = []
+
+        class FakeSSM:
+            def get_parameter(self, Name):
+                seen.append(Name)
+                return {"Parameter": {"Value": '{"telegram_user_ids": [1]}'}}
+
+        fake = types.SimpleNamespace(client=lambda service, region_name=None: seen.append((service, region_name))
+                                     or FakeSSM())
+        with mock.patch.dict(sys.modules, {"boto3": fake}), \
+                mock.patch.dict(os.environ, {"AWS_REGION": "eu-west-1", "RA_NAME": "box"}):
+            self.assertEqual(host_config.chat_config(), {"telegram_user_ids": [1]})
+        self.assertEqual(seen, [("ssm", "eu-west-1"), "/box/chat"])
+        with mock.patch.dict(sys.modules, {"boto3": fake}), mock.patch.dict(os.environ, {"AWS_REGION": ""}):
+            host_config.aws_client("logs")
+        self.assertEqual(seen[-1], ("logs", None))  # boto3's own region lookup
+
+    def test_one_log_helper(self):
+        import email_relay
+        import telegram_accounts
+        import telegram_api
+        for mod in (tb, dev_jobs, email_relay, telegram_api, telegram_accounts):
+            self.assertIs(mod.log, host_config.log, mod.__name__)
+
+
+class AgentctlFallbackTest(unittest.TestCase):
+    """agentctl's fallback_providers (bash) is host_config.fallback_providers, run with python3 -I."""
+
+    def run_fallback(self, cfg, main="claude"):
+        agentctl = (support.ROOT / "host/bin/agentctl").read_text()
+        body = agentctl[agentctl.index("fallback_providers() {"):]
+        body = body[:body.index("\n}\n") + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = pathlib.Path(tmp) / "config.json"
+            config.write_text(json.dumps(cfg))
+            script = (f"set -euo pipefail; provider_name() {{ printf %s {main}; }}\n{body}\n"
+                      f"RA_ROOT='{support.ROOT / 'host'}' CONFIG='{config}'; fallback_providers")
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                  env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+
+    def test_trims_dedups_and_drops_main_and_unknown(self):
+        r = self.run_fallback({"provider": "claude", "settings": {"chat_fallback": " codex ,claude, nope,codex,"}})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["codex"])
+        self.assertIn("[agentctl] chat_fallback: unknown provider 'nope'", r.stderr)
+        r = self.run_fallback({"provider": "codex", "settings": {"chat_fallback": "codex, claude"}}, main="codex")
+        self.assertEqual(r.stdout.split(), ["claude"])
+        self.assertEqual(self.run_fallback({"provider": "claude"}).stdout, "")
+
+    def test_root_tools_list_is_the_one_install_skips(self):
+        agentctl = (support.ROOT / "host/bin/agentctl").read_text()
+        self.assertIn('case " agentctl ${ROOT_TOOLS[*]} " in', agentctl)
+        self.assertEqual(agentctl.count("ra-sleep ra-email ra-mail"), 1)
 
 
 class CliImportTest(unittest.TestCase):

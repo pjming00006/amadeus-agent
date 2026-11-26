@@ -56,7 +56,6 @@ provider_chat contract (in host/providers/<name>/provider.sh):
 
 import collections
 import json
-import os
 import pathlib
 import re
 import subprocess
@@ -78,7 +77,7 @@ from telegram_accounts import account_command, active_account  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
-RA_NAME = os.environ.get("RA_NAME", "remote-agent")
+RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
 RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
@@ -87,10 +86,7 @@ TIMEZONE = "UTC"  # replaced from the chat config at startup
 
 ssm = boto3.client("ssm")
 sqs = boto3.client("sqs")
-
-
-def log(msg):
-    print(msg, flush=True)
+log = host_config.log
 
 
 def load_chat_config():
