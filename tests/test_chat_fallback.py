@@ -199,7 +199,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.tg = FakeTelegram()
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None):
         self.calls.append((agent, session, text))
         if agent in self.limited:
             return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \

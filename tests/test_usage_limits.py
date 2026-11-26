@@ -110,7 +110,7 @@ class UsageTest(unittest.TestCase):
             "30-day: 0% used, resets Dec 24 (in 28d)",
             "",
             "Usage-limit fallback (chat_fallback): codex",
-            "Switch with /new <agent>.",
+            "Switch with /new <agent>, accounts with /account.",
         ]))
         claude_headers = dict(fetch.calls[0][1]) if "anthropic" in fetch.calls[0][0] else dict(fetch.calls[1][1])
         self.assertEqual(claude_headers["Authorization"], f"Bearer {SECRET}")
