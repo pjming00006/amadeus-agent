@@ -30,6 +30,8 @@ names a provider that can chat and is logged in, the bridge offers "Continue wit
 conversation with that agent, hands over the history (labeled as context) plus the
 unanswered message, and answers. /new <agent> switches back.
 
+Email approvals ({"email_approval": ...}, signed by the Lambda) go straight to lib/email_relay.py.
+
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
                                     runs in its own process group (/new kills it); prints one JSON line:
@@ -53,13 +55,14 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
 from datetime import datetime
 
 import boto3
 
 import agent_memory  # same directory
+import email_relay  # same directory
 import idle_stop  # same directory
+from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RA_NAME = os.environ.get("RA_NAME", "remote-agent")
@@ -67,7 +70,6 @@ HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
 RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
-TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
 INSTRUCTIONS = RA_ROOT / "lib/agent-tasks.md"
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
@@ -159,39 +161,6 @@ def save_state(state):
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, indent=1))
     tmp.replace(STATE_FILE)
-
-
-# --- Telegram ----------------------------------------------------------------
-
-class Telegram:
-    def __init__(self, token):
-        self.base = f"https://api.telegram.org/bot{token}"
-
-    def call(self, method, **params):
-        req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
-                                     headers={"Content-Type": "application/json"})
-        try:
-            return json.loads(urllib.request.urlopen(req, timeout=20).read())
-        except Exception as e:  # noqa: BLE001
-            log(f"telegram {method} failed: {e}")
-            return None
-
-    def send(self, chat_id, text, reply_to=None, buttons=None):
-        """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part."""
-        text = text.strip() or "(empty reply)"
-        for i in range(0, len(text), TG_LIMIT):
-            params = {"chat_id": chat_id, "text": text[i:i + TG_LIMIT], "disable_web_page_preview": True}
-            if reply_to and i == 0:
-                params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
-            if buttons and i + TG_LIMIT >= len(text):
-                params["reply_markup"] = {"inline_keyboard": [
-                    [{"text": label, "callback_data": data} for label, data in buttons]]}
-            self.call("sendMessage", **params)
-
-    def typing_while(self, chat_id, stop):
-        while not stop.wait(0):
-            self.call("sendChatAction", chat_id=chat_id, action="typing")
-            stop.wait(4.5)
 
 
 # --- Agent -------------------------------------------------------------------
@@ -770,6 +739,10 @@ class Bridge:
         except ValueError:
             log(f"dropping unreadable message {mid}")
             self.delete(receipt)
+            return
+        if isinstance(body, dict) and "email_approval" in body:
+            self.delete(receipt)
+            threading.Thread(target=email_relay.run_email_approval, args=(self.tg, body), daemon=True).start()
             return
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()

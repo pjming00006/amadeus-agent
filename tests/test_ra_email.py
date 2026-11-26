@@ -71,6 +71,26 @@ class FakeGoogle:
                 for url, data, headers in self.calls if url == ra.SEND_URL]
 
 
+class FakeBot:
+    """Stands in for invoke_bot (the wake-bot Lambda): records payloads."""
+
+    def __init__(self):
+        self.calls = []
+        self.error = None
+
+    def __call__(self, payload):
+        self.calls.append(payload)
+        if self.error:
+            raise self.error
+        return {"ok": True}
+
+    def proposals(self):
+        return [c["email_proposal"] for c in self.calls if "email_proposal" in c]
+
+    def notices(self):
+        return [c["email_notice"]["text"] for c in self.calls if "email_notice" in c]
+
+
 IS_ROOT = os.geteuid() == 0
 NOBODY = 65534
 # The user attachments are read as: ourselves, or (as root, which can't be the sudo caller) nobody.
@@ -86,8 +106,9 @@ class Base(unittest.TestCase):
         self.files = os.path.join(tmp.name, "files")
         os.mkdir(self.files, 0o755)
         self.google = FakeGoogle()
+        self.bot = FakeBot()
         for target, value in (("SECRETS_DIR", self.dir), ("is_root", lambda: True), ("http_post", self.google),
-                              ("journal", lambda text: None)):
+                              ("journal", lambda text: None), ("invoke_bot", self.bot)):
             p = mock.patch.object(ra, target, value)
             p.start()
             self.addCleanup(p.stop)
@@ -149,12 +170,14 @@ class SendTest(Base):
         self.assertEqual(msg.get_content_type(), "text/html")
 
     def test_not_allowlisted_sends_nothing(self):
+        """Anyone off the allowlist: only a draft for the owner (tests/test_email_approval.py)."""
         self.setup_files()
-        code, _, err = self.main("--to", FRIEND, "--to", "attacker@evil.test", "--subject", "x", "--body", "y")
-        self.assertEqual(code, 3)
-        self.assertIn("attacker@evil.test", err)
+        code, out, err = self.main("--to", FRIEND, "--to", "stranger@elsewhere.test", "--subject", "x", "--body", "y")
+        self.assertEqual(code, 0, err)
+        self.assertIn("NOT sent", out)
         self.assertEqual(self.google.calls, [])
         self.assertFalse(os.path.exists(ra.path("email-sent.json")))
+        self.assertEqual(len(self.bot.proposals()), 1)
 
     def test_empty_allowlist_refuses(self):
         self.setup_files(allow=())

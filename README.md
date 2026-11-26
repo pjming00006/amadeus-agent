@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients only, see [Email](#email-gmail)). These two scripts are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). These two scripts are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -104,7 +104,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
   bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
-  bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only)
+  bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only);
+                        anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
   providers/<name>/     one provider.sh per agent (claude, codex)
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
 tests/                  offline Python tests (`make test`, also run by `make validate`)
@@ -568,7 +569,8 @@ and locked down:
 
 - The token has only the `gmail.send` scope: it can send mail, not read it, change settings or the password.
 - The token and the allowlist live in `/srv/agent/secrets` (root only, 0700), which the agent can't read or edit.
-  It sends through `sudo ra-email`, a root-owned script that refuses any recipient not on the allowlist.
+  It sends through `sudo ra-email`, a root-owned script that sends to nobody off the allowlist without your
+  tap in Telegram.
 - At most 20 emails per 24 hours, 10 recipients each, subject ≤ 200 characters, body ≤ 200 KB, no Cc/Bcc.
   Up to 10 attachments, 25 MB in total (Gmail's limit); executables and scripts (`.exe`, `.bat`, `.js`, `.msi`,
   `.ps1`, `.jar`, `.apk`, …) are refused, archives are fine. Every attempt is logged to
@@ -580,6 +582,8 @@ and locked down:
   they're read as `ssm-user`; only a root process without sudo's `SUDO_UID` (e.g. after `sudo su -`) reads them
   as root.
 - The agent is told to email only when you asked (in chat or in the task's prompt).
+- Anyone **not** on the allowlist (a hotel, a shop) gets an email only after you tap **Send** under the draft
+  in Telegram: see [Email to anyone else](#email-to-anyone-else-you-approve-in-telegram).
 
 ### One-time setup (laptop browser + `make shell`)
 
@@ -616,10 +620,63 @@ blocked, so ask Claude or a scheduled task instead.
 delete the OAuth client in Cloud Console). On the host, `sudo rm /srv/agent/secrets/gmail.json` stops it as well.
 After a revoke (or an `invalid_grant` error), run `sudo ra-email --setup` again.
 
+### Email to anyone else (you approve in Telegram)
+
+Say in Telegram "email the hotel at reservations@… and ask for a quiet room and a late check-in". The agent
+writes it and runs the usual `sudo ra-email --to … --subject …`. Since the hotel isn't on the allowlist,
+nothing is sent: ra-email stores the exact message as a root-only draft and the bot shows it to you, with
+recipients, Cc/Reply-To, subject, the **whole** body and each attachment's name and size, under three buttons.
+A body too long for one Telegram message (about 3,500 characters) or with invisible characters (zero-width,
+tag or bidi characters …) is refused, so what you see is what is sent; attachments you only see by name.
+
+
+
+- **Send**: sends exactly this draft, once.
+- **Send + allow 7 days**: sends it and lets the agent email these recipients directly for 7 days (for the
+  back-and-forth; `--list-recipients` shows the expiry, then they're dropped automatically).
+- **Discard**: drops it.
+
+The bot confirms in Telegram when it's sent (or why not). To change something, tell the agent: it proposes a
+new draft and discards the old one. Drafts expire after 24 hours; the agent may have at most 10 waiting,
+30 proposals and 10 approved external emails a day (on top of the 20/day total). Such mail goes out with
+**you in Cc and as Reply-To**, so the hotel's answer lands in your own inbox and you see what was sent.
+
+Your tap can't be faked by the agent: the wake-bot Lambda signs it with a key only the Lambda (SSM) and root
+on the host (`/srv/agent/secrets/approval.key`) can read, binding it to the draft's ID and hash and to the text
+you saw; root-run ra-email checks all of that, plus expiry and single use, before sending. Details:
+[ARCHITECTURE.md, "Email to anyone else"](docs/ARCHITECTURE.md#email-to-anyone-else-telegram-approval).
+
+**One-time setup** (laptop, after the change is deployed with `/deploy` or `make deploy`, host running):
+
+```bash
+make email-approval-key   # 1. new webhook secret (re-registers the webhook), 2. new approval key; re-run to rotate
+```
+
+The webhook secret is rotated **first, every time**: before this version the host (and so the agent) could
+read it, and with it a fake "tap" would get signed. Approvals stay off until this has run (no key, no
+signature). The key itself is agreed by Diffie-Hellman between your laptop and root on the host, so only
+public values pass through SSM Run Command (whose history keeps parameters and output); it ends up only in
+the Lambda-only SSM parameter and `/srv/agent/secrets/approval.key`.
+
+**Optional: send as your own address.** By default external mail comes from the bot's Gmail address. To
+have it come from your main address instead:
+
+1. In the **bot** Gmail account: *Settings (gear) → See all settings → Accounts and Import → Send mail as →
+   Add another email address*. Enter your name and main address, keep "Treat as an alias" ticked, *Next*.
+2. Gmail sends a confirmation code/link to your main address: confirm it there. (For a non-Gmail main address,
+   Gmail asks for that provider's SMTP server; follow its prompts.)
+3. On the host (`make shell`): `sudo ra-email --set-from you@example.com` (`--set-from none` to undo).
+   Only approved external mail (and temporarily allowed recipients) uses it; mail to the allowlist is unchanged.
+   If the alias isn't verified, Gmail silently uses the bot's own address.
+
 ## Security notes
 
 - The security group has no ingress rules, IMDSv2 is required, and every volume is encrypted.
-- The instance role can only read its own S3 bundle and its own `/remote-agent/*` SSM parameters.
+- The instance role can read its own S3 bundle and its own `/remote-agent/*` SSM parameters. Note that
+  `AmazonSSMManagedInstanceCore` (needed for SSM) allows `ssm:GetParameter` on every parameter in the
+  account, so the wake bot's Lambda-only secrets (webhook secret, Shortcut token, email approval key) are
+  kept from the host by an explicit IAM Deny (`terraform/modules/wake-bot/chat.tf`). Put nothing else
+  secret in SSM that the host shouldn't see without adding it there.
 - Your Claude login sits in `/srv/agent/home/.claude/.credentials.json` (mode 600) on the
   encrypted volume. Anyone with SSM access to the account can reach it, so protect your AWS
   account with MFA.
@@ -627,8 +684,11 @@ After a revoke (or an `invalid_grant` error), run `sudo ra-email --setup` again.
 - Telegram `/deploy` only runs commits you pick, with steps and permissions the repo can't change
   (see "Deploying from Telegram").
 - The host can read the Telegram bot token (the chat bridge needs it to reply), so a compromised agent could too.
-  It can't read the webhook or Shortcut secrets. If you suspect a leak: BotFather `/revoke`, then
-  `make telegram-setup FLAGS=--new-token`.
+  It can't read the webhook or Shortcut secrets (explicit Deny, see above). Before that Deny existed it could:
+  `make email-approval-key` rotates the webhook secret (or `make telegram-setup FLAGS=--new-webhook-secret`);
+  rotate the Shortcut token once with `make wake-shortcut FLAGS=--rotate` if you use it.
+  If you suspect a leak: BotFather `/revoke`, then `make telegram-setup FLAGS=--new-token`.
 - Email: the agent can send only through `sudo ra-email`, to the root-owned allowlist, 20 per day, with a
-  send-only Gmail token it can't read (see "Email (Gmail)"). Attachments are opened as the agent user, so it
-  can't mail out root-only files. Revoke at myaccount.google.com/permissions.
+  send-only Gmail token it can't read (see "Email (Gmail)"). Anyone else only after you tap Send on that exact
+  draft in Telegram (10 per day). Attachments are opened as the agent user, so it can't mail out root-only
+  files. Revoke at myaccount.google.com/permissions.

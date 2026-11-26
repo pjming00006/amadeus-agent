@@ -26,7 +26,8 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
-host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out)
+host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
+host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
@@ -35,7 +36,8 @@ host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
-                            allowlist; token + allowlist in /srv/agent/secrets, root 0700)
+                            allowlist; anyone else only via a Lambda-signed Telegram approval; token, allowlist,
+                            approval key, drafts in /srv/agent/secrets, root 0700)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh)

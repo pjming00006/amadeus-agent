@@ -306,8 +306,107 @@ flowchart LR
   or `failed` (error) follows, so a killed process or lost response still leaves the attempt on record.
 - **Revoke.** myaccount.google.com/permissions on the bot account, or delete `gmail.json`.
 
-A prompt-injected agent can at worst send up to 20 emails a day to people already on the allowlist, from the
-bot account, with files it could already read (up to 25 MB each email).
+A prompt-injected agent can at worst send up to 20 emails a day to people already on the allowlist (plus
+recipients you temporarily allowed, below), from the bot account, with files it could already read (up to
+25 MB each email). Anyone else needs your tap on that exact draft.
+
+### Email to anyone else (Telegram approval)
+
+For a recipient off the allowlist (a hotel while travelling), `ra-email` doesn't send: it freezes the email
+as a draft and asks you in Telegram. Only your tap, signed by the Lambda, makes root send it.
+
+```mermaid
+sequenceDiagram
+  participant A as agent (user agent)
+  participant R as ra-email (root)
+  participant L as wake-bot Lambda
+  participant T as Telegram (you)
+  participant Q as SQS chat queue
+  participant B as chat bridge (user agent)
+  A->>R: sudo ra-email --to hotel@… --subject … (body on stdin)
+  R->>R: build the exact message (Cc + Reply-To you, From alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
+  R->>L: invoke {"email_proposal": id, hash, preview text}
+  L->>T: preview + Send / Send + allow 7 days / Discard
+  R-->>A: "NOT sent yet: draft ID waiting for approval"
+  T->>L: tap (webhook secret, your user ID)
+  L->>L: HMAC(approval key, id, hash, action, exp, sha256(text you saw), user)
+  L->>Q: {"email_approval": signed token} (wakes the host)
+  L->>T: remove the buttons
+  Q->>B: token
+  B->>R: sudo -n ra-email --approval (token on stdin)
+  R->>R: check signature, expiry, draft pending + unchanged,<br/>preview == text you saw; use the draft up; limits
+  R->>R: send through Gmail (log attempt/sent)
+  R->>L: invoke {"email_notice": "✅ Sent …"}
+  L->>T: the outcome
+```
+
+- **The draft is immutable.** At proposal time root builds the final MIME bytes (recipients, Cc/Reply-To the
+  owner, the `--set-from` alias, attachments read as the caller) and stores them with the metadata in
+  `/srv/agent/secrets/pending/` (root 0700). The draft hash (128 bits of SHA-256 over the canonical metadata,
+  which includes the SHA-256 of the bytes) is in the preview and the buttons; the bytes are re-hashed before
+  sending. Drafts expire after 24 h; at most 10 wait, 30 proposals a day.
+- **What you see is what's approved.** The preview (headers, the whole body, attachment names/sizes, hash)
+  is rendered by root from the stored draft, deterministically. A draft whose body doesn't fit one Telegram
+  message, or whose subject, body or attachment names contain invisible characters (controls, format
+  characters such as zero-width space/joiners, U+FEFF, soft hyphen, bidi controls and the tag block,
+  variation selectors and other default-ignorables), is refused; the preview also replaces any such
+  character by `U+FFFD`. CRLF bodies are normalised to LF. The Lambda sends it as plain text. On the tap, Telegram hands the
+  Lambda the message's text; the Lambda signs its SHA-256 (after NFC and whitespace collapsing, which Telegram
+  may change), and refuses messages with hidden formatting entities (spoilers, text links …). The host
+  re-renders the preview and requires the same hash.
+- **The key.** `make email-approval-key` first rotates the webhook secret (`wake-setup.sh telegram
+  --new-webhook-secret`), then runs a Diffie-Hellman exchange (RFC 3526 group 14, stdlib; code in ra-email,
+  loaded by `scripts/email-approval-key.sh` on the laptop) with root on the host over SSM Run Command
+  (`ra-email --new-approval-key <laptop public value>`, refused for the agent user). Root writes
+  SHA-256(shared secret) to `/srv/agent/secrets/approval.key` and prints only its public value; the laptop
+  stores the same key as the SecureString `/remote-agent-wake/secrets/email-approval-key`. SSM's command
+  history and the SSM agent's files on the host only ever see public values. Never in Terraform state or the
+  repo. The Lambda reads it on each tap, and for `email:` taps also re-reads the webhook secret from SSM
+  (not the per-environment cache) before signing, so a rotated-out secret can't get a tap signed by a warm
+  Lambda. The host role is denied it explicitly
+  (`DenyLambdaOnlySecrets` in `wake-bot/chat.tf`): `AmazonSSMManagedInstanceCore`, which the host needs for SSM,
+  allows `ssm:GetParameter` on every parameter in the account, and the same Deny now also covers the webhook
+  secret and the Shortcut token, which it could read before.
+- **Signed token.** `{v, id, h, a: send|allow|discard, exp (1 h), p, u, sig}`, `sig` = HMAC-SHA256 over
+  `ra-email-approval/v1\nid\nh\na\nexp\np\nu`. ra-email checks the shape, the signature (constant time),
+  `exp` (not past, not more than 1 h ahead), that the draft is still pending with the same hash, unexpired, and
+  that `p` matches its own preview. Then, under a lock, it renames the draft to `<id>.used.json` and deletes the
+  bytes **before** sending: each draft is used once (a replay, or Send after Discard, is refused).
+- **Limits.** External mail (any recipient off the permanent allowlist) takes a slot of 10 a day as well as
+  one of the 20 a day overall. "Send + allow 7 days" puts the recipients in `email-allowlist-temp.json` with an
+  expiry; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
+  expired entries are pruned on every run; `--remove-recipient` drops one early.
+- **Root and boto3.** To reach the Lambda, root-run ra-email uses the system `python3-boto3` with the
+  instance role. Before importing it, it drops every `AWS_*`/`BOTO*` variable, sets `HOME` to root's and points
+  `AWS_CONFIG_FILE`/`AWS_SHARED_CREDENTIALS_FILE` at `/dev/null`, so the agent's `~/.aws/config`
+  (`credential_process`, `endpoint_url`) can't run code as root or redirect the calls.
+- **Outcome.** Root tells you through the Lambda (`email_notice`) after sending, a failure or a refused
+  approval (so a forged one shows up too); the bridge reports only if ra-email couldn't.
+- **Audit.** `email.log` gets `proposed` (draft id, hash, message SHA-256, attachments), `approved` /
+  `discarded` / `approval-refused` / `expired`, `attempt` + `sent`/`failed` (with the draft id and hash) and
+  `temp-allow`.
+
+**Threat model.** The agent user (and anything that prompt-injects it) runs code as `agent` with the
+instance role's AWS credentials and the Telegram bot token. What it can do, and why it isn't enough:
+
+| It can | Why that doesn't send an email off the allowlist |
+|---|---|
+| propose any draft, any number of times | only you can approve; 10 pending, 30/day, 24 h expiry |
+| run `sudo ra-email --approval` with anything | needs an HMAC from the key it can't read (root-only file; SSM read denied to the host role) |
+| read approvals from the SQS queue (the bridge runs as `agent`) | each is bound to one draft, action and preview, expires in 1 h, and is single use: using it does only what you approved |
+| inject messages into the queue (direct-invoking the Lambda, e.g. as a "scheduled task") | same: unsigned or altered tokens are refused |
+| invoke the Lambda's `email_proposal`, or use the bot token, to show you any text with Send buttons for one of its drafts | the Lambda signs the hash of the text you saw; the host refuses unless it is exactly that draft's own preview, so a misleading message can't approve a different email |
+| edit or replace the genuine preview message (bot token) | the edited text no longer matches; hidden-formatting entities are refused |
+| forge a Telegram webhook call to the Lambda | needs the webhook secret: denied to the host role, and rotated by `make email-approval-key` before the key exists (it could read the old one); email taps are checked against SSM, not a cache |
+| hide content in a harmless-looking email | invisible characters and bodies longer than the preview are refused |
+| change the allowlist, the From alias, or make a new key | `--add/--remove-recipient`, `--set-from` and `--new-approval-key` are refused when `SUDO_USER` is `agent` |
+| write files anywhere it can | `pending/`, the key and the allowlists are in `/srv/agent/secrets` (root 0700); ra-email refuses non-root or writable files |
+
+Left open: what you approve is only as good as what you read. Attachments are listed by name/size only, and
+an HTML body is shown as source (hidden styling is visible there but easy to miss). The
+agent can also delay or drop an approval (it controls the bridge), so an approval can arrive up to 1 h
+late or never; you get a Telegram message either way only when ra-email runs. Rotating the key
+(`make email-approval-key` again) invalidates approvals in flight.
 
 ## 3. Telegram message routing
 
@@ -324,7 +423,9 @@ flowchart TB
   auth -->|yes| kind{"what is it?"}
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
+  kind -->|"button tap email:…"| emailcb["sign the email approval (HMAC)<br/>→ queue for the host's ra-email"]
   chatcb --> q
+  emailcb --> q
   kind -->|"lambda: /wake /status /sleep /help /deploy"| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
   kind -->|"lambda: /bill"| billcmd["Lambda handles it<br/>Cost Explorer: month to date<br/>by service + forecast"]
   kind -->|"lambda: /tasks /cancel /at /every"| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
@@ -669,8 +770,8 @@ Everything after that goes through `make deploy`.
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read `/remote-agent/*`, read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, read `/deploy` build logs | read the webhook or Shortcut secrets, enable a task, start/stop instances, start or change deploys |
-| Agent on the host | power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token; these two scripts are its only sudo rights); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail token, read the bot's mailbox, change the email allowlist, email anyone else; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
+| Agent on the host | power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token; these two scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail token or the approval key, read the bot's mailbox, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
@@ -724,6 +825,7 @@ passes $25 and $50 in a month.
 | Instance, VPC, IAM, EBS, S3 bundle, SSM config | `terraform/modules/agent-host` | `make apply` |
 | Lambda, Function URL, SQS, Scheduler group + role | `terraform/modules/wake-bot` | `make apply` |
 | Bot token, webhook secret, Shortcut token | SSM `/remote-agent-wake/secrets/*` (SecureString) | `make telegram-setup`, `make wake-shortcut` |
+| Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |
 | Telegram allowlist, time zone, idle limits | `terraform.tfvars` (gitignored; keep a copy) | you |
 | Claude login, SSH deploy keys, repos, chat state | `/srv/agent` EBS volume | `make login`, `make repo-add`, the bridge |
 | Scheduled tasks | EventBridge Scheduler group `remote-agent-wake-tasks` | the bot (`/at`, `/every`, `agent-tasks` + Confirm) |
@@ -731,5 +833,5 @@ passes $25 and $50 in a month.
 | Dev job GitHub App (ID + private key; PRs, reviews and job commits as `<app-slug>[bot]`) | SSM `/remote-agent/secrets/github-app-{id,private-key}` (SecureString); the App itself on GitHub | you (GitHub settings), `make github-app` |
 | Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
 | Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
-| Email: Gmail OAuth token, recipient allowlist, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
+| Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
