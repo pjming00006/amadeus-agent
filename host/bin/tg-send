@@ -51,7 +51,7 @@ SECRET_NAMES = frozenset({
     ".env", "credentials", "credentials.json", ".credentials.json", "auth.json", ".netrc", ".pgpass",
     ".git-credentials", ".npmrc", ".pypirc", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts",
     "authorized_keys", "gmail.json", "secrets.json", "token.json", "service-account.json"})
-SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".gpg", ".asc", ".ovpn")
+SECRET_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".gpg", ".asc", ".ovpn")
 HOME = pathlib.Path.home()
 SECRET_PATHS = (HOME / ".ssh", HOME / ".aws", HOME / ".gnupg", HOME / ".claude/.credentials.json",
                 HOME / ".codex/auth.json", HOME / ".config/gh", pathlib.Path("/srv/agent/secrets"),

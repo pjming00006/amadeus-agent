@@ -62,6 +62,7 @@ import time
 import boto3
 
 import agent_memory  # same directory
+from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
@@ -75,8 +76,6 @@ RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 INSTRUCTIONS = RA_ROOT / "lib/agent-tasks.md"
 TIMEZONE = "UTC"  # replaced from the chat config at startup
-HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
-HISTORY_CHARS = 1500  # each one truncated to this
 
 ssm = boto3.client("ssm")
 sqs = boto3.client("sqs")
@@ -327,40 +326,6 @@ def parse_reply(agent, returncode, stdout, stderr):
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
-# --- History (for a fallback handoff) ------------------------------------------
-
-def remember(chat, role, text, agent=None):
-    """Adds a message to the chat's rolling history (last HISTORY_MAX, each truncated)."""
-    text = (text or "").strip()
-    if len(text) > HISTORY_CHARS:
-        text = text[:HISTORY_CHARS] + " […]"
-    entry = {"role": role, "text": text}
-    if agent:
-        entry["agent"] = agent
-    chat["history"] = (chat.get("history") or [])[-(HISTORY_MAX - 1):] + [entry]
-
-
-def handoff_prompt(prev, history, last):
-    """First message to the fallback agent: earlier messages as labeled context, then the
-    user's message that the previous agent couldn't answer."""
-    lines = [f"[Context handoff] You are taking over a Telegram conversation from {prev}, "
-             "which hit its usage limit. The earlier messages are below for context only; "
-             "don't reply to them."]
-    if history:
-        lines.append("\n=== Earlier conversation (oldest first) ===")
-        for h in history:
-            who = "User" if h.get("role") == "user" else (h.get("agent") or prev)
-            lines.append(f"--- {who}:\n{h.get('text', '')}")
-        lines.append("=== End of earlier conversation ===")
-    else:
-        lines.append("(No earlier messages were kept.)")
-    if last:
-        lines.append(f"\nThe user's latest message, not answered yet. Answer it now:\n\n{last}")
-    else:
-        lines.append("\nThere's no unanswered message. Reply in one short sentence that you're ready to continue.")
-    return "\n".join(lines)
-
-
 def labeled(agent, reply):
     """Show which agent answered when it isn't the default one."""
     return reply if agent == default_agent() else f"[{agent}] {reply}"
@@ -403,9 +368,10 @@ def handle(tg, allowed, state, msg, turn=None):
             return
         chat = state.setdefault(key, new_chat())
         agent, session = chat["agent"], chat["session"]
-    images = []
+    images, need = [], (telegram_files.needed_feature(file) if file else None)
     if file:
-        text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, telegram_files.local_now(TIMEZONE))
+        now = telegram_files.local_now(TIMEZONE)
+        text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, now)
         if text is None:
             return
     if agent not in agents:
@@ -424,8 +390,9 @@ def handle(tg, allowed, state, msg, turn=None):
         chat = state.setdefault(key, new_chat(agent))
         if session:
             chat["session"] = session
-        if limit is not None:  # keep the unanswered message for "Continue with <fallback>"
-            chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets")}
+        if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
+            chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
+                               "need": need}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             remember(chat, "user", text)
@@ -483,8 +450,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         if turn.aborted or older_than_new(state, key, turn):
             return
         old = state.get(key) or {}
-        stalled = old.get("stalled")
-        if stalled:
+        stalled, current = old.get("stalled"), old.get("agent") or default_agent()
+        need = (stalled or {}).get("need")
+        refused = need if need and need not in agent_features(agent) else None  # its file is unreadable there
+        if stalled and not refused:
             prev = stalled.get("agent") or old.get("agent") or default_agent()
             history = list(old.get("history") or [])
             last = stalled.get("text")
@@ -492,8 +461,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             if old.get("new_at"):
                 state[key]["new_at"] = old["new_at"]
             save_state(state)
-        else:
-            current = old.get("agent") or default_agent()
+    if refused:
+        tg.send(chat_id, f"{agent} can't read {refused}, so it can't answer that file. Still chatting with "
+                         f"{current}; the file stays in ~/files.")
+        return
     if not stalled:
         tg.send(chat_id, "Nothing is waiting for an answer, so that button is out of date. "
                          f"Still chatting with {current}; /new <agent> switches.")
@@ -504,7 +475,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
         return
     tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context. "
                      f"{back}/new {prev} switches back.")
-    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn)
+    images = stalled.get("images") or []
+    session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images)
     with turn.lock:
         if turn.aborted:
             log(f"chat {key}: handoff stopped by /new; nothing sent or saved")
@@ -515,7 +487,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             chat["session"] = session
         if limit is not None:
             if last:
-                chat["stalled"] = {"text": last, "agent": agent, "resets": limit.get("resets")}
+                chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
         else:
             if last:
                 remember(chat, "user", last)

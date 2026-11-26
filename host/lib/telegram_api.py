@@ -1,5 +1,6 @@
 """Minimal Telegram Bot API client for the chat bridge, dev jobs and tg-send (host side, outbound only)."""
 
+import http.client
 import json
 import uuid
 import urllib.error
@@ -56,9 +57,12 @@ class Telegram:
         try:
             with urllib.request.urlopen(f"{self.file_base}/{info['file_path']}", timeout=60) as resp:
                 total = 0
+                want = info.get("file_size") or int(resp.headers.get("Content-Length") or 0)
                 while True:
                     chunk = resp.read(64 * 1024)
                     if not chunk:
+                        if want and total != want:  # cut short: read() just returns b""
+                            raise OSError(f"download incomplete ({total} of {want} bytes)")
                         return total
                     total += len(chunk)
                     if total > limit:
@@ -66,6 +70,8 @@ class Telegram:
                     out.write(chunk)
         except urllib.error.URLError as e:
             raise OSError(f"download failed: {getattr(e, 'reason', e.__class__.__name__)}") from None
+        except http.client.HTTPException as e:  # e.g. IncompleteRead; never echo the URL (token)
+            raise OSError(f"download failed: {e.__class__.__name__}") from None
 
     def upload(self, method, chat_id, field, filename, data, mime="application/octet-stream", caption=None):
         """sendPhoto / sendDocument as multipart/form-data -> the Bot API's JSON answer (dict).
