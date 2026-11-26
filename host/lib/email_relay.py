@@ -5,6 +5,8 @@ A tap on Send / Discard under an ra-email draft reaches the wake-bot Lambda, whi
 (token on stdin) in a thread, at once (never queued behind an agent turn). ra-email checks the signature,
 the draft and single use, sends, and tells the owner the outcome itself; this only reports when ra-email
 couldn't. The bridge is just a courier: the signature is the authority (host/bin/ra-email).
+/sendas taps travel the same way (same key, own signing domain). {"sendas_status": true} (the Lambda's
+/sendas, host running) asks for the current setting: `sudo -n ra-email --sendas-status`, display only.
 """
 
 import json
@@ -41,3 +43,26 @@ def run_email_approval(tg, body, runner=subprocess.run):
         text = f"✉️ Email approval failed on the host: {e}"
     if chat_id:
         tg.send(chat_id, text)
+
+
+def run_sendas_status(tg, body, runner=subprocess.run):
+    """/sendas: report who external mail is From now (read-only; the buttons are on the Lambda's message)."""
+    chat_id = body.get("chat_id")
+    try:
+        p = runner(["sudo", "-n", RA_EMAIL, "--sendas-status"], input=b"", capture_output=True, timeout=60)
+        out = p.stdout.decode("utf-8", "replace").strip()
+        text = (f"Current setting (reported by the host):\n{out}" if p.returncode == 0 and out else
+                "Couldn't read the current setting: "
+                + (p.stderr.decode("utf-8", "replace").strip()[-300:] or f"exit {p.returncode}"))
+    except Exception as e:  # noqa: BLE001
+        text = f"Couldn't read the current setting: {e}"
+    if chat_id:
+        tg.send(chat_id, text)
+
+
+def relay(tg, body):
+    """The bridge's entry point (in a thread): a signed approval / tap, or a /sendas status request."""
+    if "email_approval" in body:
+        run_email_approval(tg, body)
+    else:
+        run_sendas_status(tg, body)

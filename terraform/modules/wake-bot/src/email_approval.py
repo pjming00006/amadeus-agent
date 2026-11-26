@@ -14,6 +14,15 @@ role is denied it explicitly, see chat.tf), and queued for the host like a chat 
 can check the owner saw exactly this draft's preview. The agent can invoke this function and use the bot
 token, so it could show the owner any text with any buttons; it can't make the signature, and a text that
 isn't the draft's own preview fails on the host. Threat model: docs/ARCHITECTURE.md, "Email to anyone else".
+
+/sendas (cmd_sendas, handle_sendas_callback): who external mail is From, the bot's address or the owner's
+alias (registered from an SSM shell only). The command answers with Bot / Me buttons ("sendas:<bot|me>");
+the current setting is reported by the host's bridge below it if the host runs (labelled as such: the
+agent controls the bridge, so it's display only). A tap is accepted only if the tapped button's own label
+is that mode's label (the agent, with the bot token, could otherwise put "Bot" on a "me" button), then
+signed in its own domain and queued like an approval:
+  {"email_approval": {"v": 1, "act": "set_from", "mode", "n", "iat", "exp", "u", "sig"}}
+Root ra-email checks it, uses the nonce once, refuses taps older than the last change, and confirms.
 """
 
 import hashlib
@@ -21,6 +30,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import unicodedata
 
@@ -55,6 +65,16 @@ def signing_input(t):
 
 def sign(key, token):
     return hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
+
+
+def sendas_signing_input(t):
+    """Same as sendas_signing_input() in host/bin/ra-email: its own first line (domain separation)."""
+    return "\n".join(["ra-email-sendas/v1", t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]),
+                      t["u"]]).encode()
+
+
+def sign_sendas(key, token):
+    return hmac.new(key, sendas_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def approval_key():
@@ -162,6 +182,85 @@ def handle_callback(cq, headers):
     if note:
         h.telegram_send(chat_id, note)
     # No more buttons on this message: one tap per draft (the host also uses each draft up once).
+    return h.http(200, json.dumps({"method": "editMessageReplyMarkup", "chat_id": chat_id,
+                                   "message_id": msg.get("message_id"),
+                                   "reply_markup": {"inline_keyboard": []}}), "application/json")
+
+
+# --- /sendas -----------------------------------------------------------------------------------------
+
+SENDAS_RE = re.compile(r"sendas:(bot|me)")
+SENDAS_TITLE = "✉️ Send external email as…"
+SENDAS_LABELS = {"bot": "🤖 Bot", "me": "👤 Me (my address)"}
+
+
+def sendas_text(status):
+    return (f"{SENDAS_TITLE}\n"
+            "🤖 Bot: the bot Gmail account's own address.\n"
+            "👤 Me: your own address (the Gmail \"Send mail as\" alias you registered from an SSM shell: "
+            "sudo ra-email --set-from ADDR).\n"
+            "Only mail to people off the allowlist; every draft still shows its From before you approve it. "
+            "Drafts waiting with the other From can't be sent after a switch.\n\n"
+            f"Current setting: {status}")
+
+
+def cmd_sendas(text, chat_id, user_id):
+    """/sendas: the two buttons; the host's bridge reports the current setting below if the host runs."""
+    if not h.CHAT_QUEUE_URL:
+        return h.telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't get the choice.")
+    state = h.instance()["State"]["Name"]
+    if state == "running":
+        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, MessageBody=json.dumps(
+            {"sendas_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""}))
+        status = "the host reports it in a moment, below."
+    else:
+        status = f"unknown ({h.HOST_LABEL} is {state}). A tap wakes it, applies your choice and confirms."
+    buttons = [[{"text": SENDAS_LABELS[m], "callback_data": f"sendas:{m}"} for m in ("bot", "me")]]
+    return h.telegram_reply(chat_id, sendas_text(status), reply_markup={"inline_keyboard": buttons})
+
+
+def tapped_labels(msg, data):
+    """Labels of the buttons carrying `data` in the message the owner tapped (as Telegram reports it)."""
+    rows = ((msg.get("reply_markup") or {}).get("inline_keyboard") or []) if isinstance(msg, dict) else []
+    return [b.get("text") for row in rows if isinstance(row, list) for b in row
+            if isinstance(b, dict) and b.get("callback_data") == data]
+
+
+def handle_sendas_callback(cq, headers):
+    """Bot / Me under /sendas: sign the mode the owner tapped and queue it for the host."""
+    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+        print("sendas callback with a stale or wrong webhook secret")
+        return h.http(401, "unauthorized")
+    user_id = str((cq.get("from") or {}).get("id", ""))
+    msg = cq.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    data = cq.get("data") or ""
+    m = SENDAS_RE.fullmatch(data)
+    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
+        print(f"rejected sendas callback from {user_id}")
+        return answer(cq, "Not allowed.")
+    mode = m[1]
+    text = msg.get("text")
+    labels = tapped_labels(msg, data)
+    if (not isinstance(text, str) or not text.startswith(SENDAS_TITLE) or not labels
+            or any(label != SENDAS_LABELS[mode] for label in labels)
+            or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
+        print("sendas callback on a message that isn't the /sendas menu")
+        return answer(cq, "This message can't change the sender. Send /sendas.")
+    key = approval_key()
+    if not key:
+        return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
+    now = int(time.time())
+    token = {"v": 1, "act": "set_from", "mode": mode, "n": secrets.token_hex(16), "iat": now,
+             "exp": now + APPROVAL_TTL, "u": user_id}
+    token["sig"] = sign_sendas(key, token)
+    note = h.queue_for_bridge({"email_approval": token, "chat_id": chat_id, "user_id": user_id, "text": "",
+                               "message_id": msg.get("message_id"), "date": msg.get("date")})
+    print(f"sendas {mode} approved by {user_id}")
+    h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"),
+                   text=f"Switching to {SENDAS_LABELS[mode]}…")
+    if note:
+        h.telegram_send(chat_id, note)
     return h.http(200, json.dumps({"method": "editMessageReplyMarkup", "chat_id": chat_id,
                                    "message_id": msg.get("message_id"),
                                    "reply_markup": {"inline_keyboard": []}}), "application/json")
