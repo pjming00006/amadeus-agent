@@ -42,6 +42,9 @@ host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
                             allowlist; anyone else only via a Lambda-signed Telegram approval; token, allowlist,
                             approval key, drafts in /srv/agent/secrets, root 0700)
+host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it (read the owner's DKIM-verified
+                            forwards from the bot Gmail, mark them read; own gmail.modify token, one allowlisted
+                            request function; attachments written as the caller to ~/mail/<id>/)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,

@@ -257,8 +257,7 @@ def handle_sendas_callback(cq, headers):
     note = h.queue_for_bridge({"email_approval": token, "chat_id": chat_id, "user_id": user_id, "text": "",
                                "message_id": msg.get("message_id"), "date": msg.get("date")})
     print(f"sendas {mode} approved by {user_id}")
-    h.telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"),
-                   text=f"Switching to {SENDAS_LABELS[mode]}…")
+    h.answer_callback(cq, f"Switching to {SENDAS_LABELS[mode]}…")
     if note:
         h.telegram_send(chat_id, note)
     return h.http(200, json.dumps({"method": "editMessageReplyMarkup", "chat_id": chat_id,
