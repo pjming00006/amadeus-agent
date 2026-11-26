@@ -16,6 +16,14 @@
 # sudo: the bubblewrap sandbox sets no_new_privs, so `sudo ra-email` etc. fail inside it.
 # codex_ensure_rules writes an exec-policy rule that runs exactly those commands outside the sandbox.
 
+# Accounts (lib/accounts.py): CODEX_HOME moves auth.json, config.toml, AGENTS.md, sessions/,
+# the sqlite state/history and logs. The dir must exist: codex refuses to start otherwise.
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_ENV=CODEX_HOME
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_DIR=.codex
+ACCOUNT_CREDENTIALS=auth.json
+
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
 CODEX_RELEASES=https://github.com/openai/codex/releases
 
@@ -28,7 +36,7 @@ provider_install() {
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
 }
 
-# Exec-policy rule ($CODEX_HOME/rules/remote-agent.rules): a plain `sudo ra-email|ra-mail|ra-sleep ...`
+# Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain `sudo ra-email|ra-mail|ra-sleep ...`
 # runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
 # pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
 # hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. It grants nothing beyond
@@ -41,7 +49,8 @@ CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; change
 # sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
 prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-sleep"]], decision="allow")'
 codex_ensure_rules() {
-  local dir="${CODEX_HOME:-$HOME/.codex}/rules" f tmp
+  local dir f tmp
+  dir="$(account_dir)/rules" || return 1 # the account's CODEX_HOME (lib/accounts.py)
   f="$dir/remote-agent.rules"
   [ "$(cat "$f" 2>/dev/null)" = "$CODEX_RULES" ] && return 0
   mkdir -p "$dir" && tmp=$(mktemp "$dir/.remote-agent.XXXXXX") || return 1
@@ -78,13 +87,23 @@ codex_install_helpers() {
 }
 
 provider_login() {
-  echo "Sign in with your ChatGPT account. Tip: open the link in a private browser window"
-  echo "if your normal one is signed in to a different OpenAI account."
+  echo "Sign in with your ChatGPT account (account: ${RA_ACCOUNT:-main}). Open the link in a"
+  echo "PRIVATE browser window: device login tends to fail in a window signed in to another"
+  echo "OpenAI account."
   codex login --device-auth
 }
 
 provider_status() {
+  local dir; dir=$(account_dir) || return 1
+  [ -f "$dir/$ACCOUNT_CREDENTIALS" ] || { echo "codex (${RA_ACCOUNT:-main}): not logged in"; return 1; }
   codex login status 2>&1
+}
+
+# A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
+# share_into): AGENTS.md (-> ~/agent-memory/INSTRUCTIONS.md), config.toml if there is one, skills.
+# Never auth.json.
+provider_account_setup() {
+  share_into AGENTS.md config.toml skills
 }
 
 # Sandbox self-test for `agentctl status`: codex runs every shell command inside
@@ -112,7 +131,8 @@ provider_serve() {
 provider_features() { echo "images documents usage"; }
 
 provider_last_activity() {
-  find "$HOME/.codex/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
+  local dir; dir=$(account_dir) || return 1
+  find "$dir/sessions" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1
 }
 
 # One headless turn (Telegram bridge, dev jobs): message on stdin, optional session ID

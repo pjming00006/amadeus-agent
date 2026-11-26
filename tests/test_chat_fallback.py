@@ -133,8 +133,9 @@ class CodexRulesTest(unittest.TestCase):
         script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/codex/provider.sh'; "
                   "codex_ensure_rules; echo ok")
         p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], capture_output=True, text=True,
-                           env=dict({k: v for k, v in os.environ.items() if k != "CODEX_HOME"},
-                                    HOME=str(self.tmp), **env), timeout=30)
+                           env=dict({k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "RA_ACCOUNT_DIR")},
+                                    HOME=str(self.tmp), **{"RA_ACCOUNT_DIR": str(self.tmp / ".codex"), **env}),
+                           timeout=30)
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "ok"), p.stderr)
 
     def test_writes_exactly_the_rule_idempotently(self):
@@ -151,8 +152,9 @@ class CodexRulesTest(unittest.TestCase):
         self.assertEqual(self.rules.read_text(), text)
         self.assertEqual(sorted(p.name for p in self.rules.parent.iterdir()), ["remote-agent.rules"])
 
-    def test_respects_codex_home(self):
-        self.ensure(CODEX_HOME=str(self.tmp / "ch"))
+    def test_uses_the_account_dir(self):
+        # lib/accounts.py env: RA_ACCOUNT_DIR is the account's CODEX_HOME (alt: ~/.codex-alt).
+        self.ensure(RA_ACCOUNT_DIR=str(self.tmp / "ch"), CODEX_HOME=str(self.tmp / "ch"))
         self.assertIn(RULE, (self.tmp / "ch/rules/remote-agent.rules").read_text())
         self.assertFalse(self.rules.exists())
 
@@ -195,6 +197,7 @@ class CodexChatFlagsTest(unittest.TestCase):
         cfg.write_text(json.dumps({"provider": "claude", "settings": settings or {}}))
         out = provider_call("codex", f"provider_chat '{session}'", "hello\nthere",
                             env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.work),
+                                 "RA_ACCOUNT_DIR": str(self.tmp / ".codex"),
                                  "RA_INSTRUCTIONS": env.get("instr", ""), "RA_READONLY": env.get("ro", "")})
         return out, (self.tmp / "args").read_text().splitlines(), (self.tmp / "stdin").read_text()
 
@@ -260,7 +263,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.tg = FakeTelegram()
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None):
         self.calls.append((agent, session, text))
         if agent in self.limited:
             return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \

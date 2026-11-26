@@ -1,13 +1,13 @@
 """ChatGPT-plan (Codex) usage for Telegram /usage (see host/lib/usage_limits.py for the contract).
 
 Live: GET https://chatgpt.com/backend-api/wham/usage with the Codex login's token and
-account ID (~/.codex/auth.json). The response has "plan_type" and "rate_limit":
+account ID (auth.json in the account's config dir, see lib/accounts.py). The response has "plan_type" and "rate_limit":
 {"allowed", "limit_reached", "primary_window": {"used_percent", "limit_window_seconds",
 "reset_at"}, "secondary_window": ... | null}. It also holds the e-mail and user/account
 IDs: only the fields above are used.
 
 Fallback when that fails: the newest "rate_limits" snapshot Codex itself wrote to
-~/.codex/sessions/**/*.jsonl ({"primary"/"secondary": {"used_percent", "window_minutes",
+<config dir>/sessions/**/*.jsonl ({"primary"/"secondary": {"used_percent", "window_minutes",
 "resets_at"}, "plan_type"}), labeled with the time of that Codex run.
 The token is only read, never refreshed: the next Codex run refreshes it.
 """
@@ -21,12 +21,12 @@ EXPIRED = "login token expired; it refreshes on the next Codex run"
 SESSION_FILES = 20  # newest session files searched for a snapshot
 
 
-def usage(fetch, home, now):
+def usage(fetch, config_dir, now):
     try:
-        tokens = json.loads((home / ".codex/auth.json").read_text())["tokens"]
+        tokens = json.loads((config_dir / "auth.json").read_text())["tokens"]
         token, account = tokens["access_token"], tokens["account_id"]
     except (OSError, ValueError, KeyError, TypeError):
-        return {"error": "not logged in (no ChatGPT login in ~/.codex/auth.json)"}
+        return {"error": "not logged in (no ChatGPT login in auth.json)", "logged_out": True}
     try:
         status, data = fetch(URL, {"Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account,
                                    "User-Agent": "codex-cli"})
@@ -36,7 +36,7 @@ def usage(fetch, home, now):
         why = EXPIRED if status in (401, 403) else f"HTTP {status}"
     if status == 200 and isinstance(data, dict) and isinstance(data.get("rate_limit"), dict):
         return from_api(data)
-    snap = from_sessions(home)
+    snap = from_sessions(config_dir)
     if snap:
         snap["note"] = f"(live check failed: {why})"
         return snap
@@ -63,10 +63,10 @@ def plan(p):
     return p if isinstance(p, str) and p else None
 
 
-def from_sessions(home):
+def from_sessions(config_dir):
     """The newest rate_limits snapshot in the session logs, or None."""
     try:
-        files = sorted((home / ".codex/sessions").rglob("*.jsonl"), key=lambda p: p.stat().st_mtime,
+        files = sorted((config_dir / "sessions").rglob("*.jsonl"), key=lambda p: p.stat().st_mtime,
                        reverse=True)[:SESSION_FILES]
     except OSError:
         return None

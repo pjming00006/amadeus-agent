@@ -1,7 +1,7 @@
 """Claude subscription usage for Telegram /usage (see host/lib/usage_limits.py for the contract).
 
-GET https://api.anthropic.com/api/oauth/usage with the Claude Code login's OAuth token
-(~/.claude/.credentials.json). The response has windows like "five_hour" and "seven_day"
+GET https://api.anthropic.com/api/oauth/usage with the account's Claude Code OAuth token
+(.credentials.json in its config dir, see lib/accounts.py). The response has windows like "five_hour" and "seven_day"
 (plus optional per-model ones, often null), each {"utilization": percent, "resets_at": ISO}.
 The token is only read, never refreshed: the next Claude run refreshes it.
 """
@@ -35,12 +35,12 @@ def epoch(iso):
         return None
 
 
-def usage(fetch, home, now):
+def usage(fetch, config_dir, now):
     try:
-        oauth = json.loads((home / ".claude/.credentials.json").read_text())["claudeAiOauth"]
+        oauth = json.loads((config_dir / ".credentials.json").read_text())["claudeAiOauth"]
         token = oauth["accessToken"]
     except (OSError, ValueError, KeyError, TypeError):
-        return {"error": "not logged in (no Claude credentials)"}
+        return {"error": "not logged in (no Claude credentials)", "logged_out": True}
     plan = oauth.get("subscriptionType") if isinstance(oauth.get("subscriptionType"), str) else None
     expires = oauth.get("expiresAt")
     if isinstance(expires, (int, float)) and expires / 1000 <= now:

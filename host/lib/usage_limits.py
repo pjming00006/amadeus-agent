@@ -3,11 +3,12 @@
 Provider-neutral. Each provider can ship host/providers/<name>/usage.py defining
 
     NAME = "Claude"                      # display name (optional; default: provider name)
-    def usage(fetch, home, now) -> dict
+    def usage(fetch, config_dir, now) -> dict
 
   fetch(url, headers)  GET with a short timeout -> (HTTP status, parsed JSON or None);
                        raises OSError (URLError, timeout) when there's no answer at all
-  home                 the agent user's home (pathlib.Path)
+  config_dir           the account's CLI config dir (pathlib.Path, lib/accounts.py config_dir;
+                       the agent user's home for a provider without accounts)
   now                  epoch seconds
 
 and returning
@@ -17,7 +18,12 @@ and returning
      "limited": True | absent,                       # the provider says the limit is reached
      "as_of": epoch, "as_of_label": "last Codex run" # data isn't live (a cached snapshot)
      "note": "..." | absent,                         # one extra line
+     "logged_out": True | absent,                    # no login in that dir (work blocks are hidden)
      "error": "..." | None}
+
+Each provider gets one block per account: main always, work only when its dir exists and
+it's logged in. With two blocks (or a non-personal active account) they're labelled
+"Claude · alt" and the active account (Telegram /account) is tagged "active".
 
 A provider without usage.py shows "usage: not available". usage.py must never put
 tokens, e-mail addresses or account IDs in what it returns, and must not refresh
@@ -33,6 +39,8 @@ import types
 import urllib.error
 import urllib.request
 from datetime import datetime
+
+import accounts  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TIMEOUT = 10          # seconds per HTTP request
@@ -63,11 +71,11 @@ def load_provider(name, root=RA_ROOT):
     return mod
 
 
-def query(name, mod, home, now, fetcher):
+def query(name, mod, config_dir, now, fetcher):
     if mod is None or not hasattr(mod, "usage"):
         return None
     try:
-        result = mod.usage(fetcher, home, now)
+        result = mod.usage(fetcher, config_dir, now)
         return result if isinstance(result, dict) else {"error": "usage: unexpected result"}
     except OSError as e:  # URLError, socket timeout: no answer at all
         return {"error": f"usage request failed ({describe_error(getattr(e, 'reason', None) or e)})"}
@@ -143,15 +151,18 @@ def percent(p):
     return f"{p:.1f}".rstrip("0").rstrip(".") if 0 < p < 1 else f"{p:.0f}"
 
 
-def block(name, display, result, now, tz, current, fallbacks):
+def block(name, display, result, now, tz, current, fallbacks, account=None, is_active=True):
     tags = []
     if result and result.get("plan"):
         tags.append(f"{result['plan']} plan")
-    if name == current:
+    if account and is_active:
+        tags.append("active")
+    if name == current and is_active:
         tags.append("current chat agent")
-    if name in fallbacks:
+    if name in fallbacks and is_active:
         tags.append("usage-limit fallback")
-    lines = [f"{display} ({', '.join(tags)})" if tags else display]
+    title = f"{display} · {account}" if account else display
+    lines = [f"{title} ({', '.join(tags)})" if tags else title]
     if result is None:
         lines.append("usage: not available")
         return lines
@@ -175,11 +186,25 @@ def block(name, display, result, now, tz, current, fallbacks):
     return lines
 
 
+def targets(name, home, root):
+    """[(account or None, config dir)] to query for one provider: personal always, work if its dir exists."""
+    if not accounts.spec(name, root):
+        return [(None, home)]
+    out = []
+    for acct in accounts.ACCOUNTS:
+        d = accounts.config_dir(name, acct, home, root)
+        if acct == accounts.DEFAULT or d.is_dir():
+            out.append((acct, d))
+    return out
+
+
 def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=None,
-           fetcher=fetch, root=RA_ROOT):
-    """The /usage reply. providers: names (chat agents) in display order."""
+           fetcher=fetch, root=RA_ROOT, active=None):
+    """The /usage reply. providers: names (chat agents) in display order. active(name) -> the
+    provider's active account (default: lib/accounts.py state)."""
     now = time.time() if now is None else now
     home = pathlib.Path.home() if home is None else home
+    active = active or accounts.active
     tz = zone(tz_name)
     mods, results = {}, {}
     for name in providers:
@@ -187,25 +212,32 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
             mods[name] = load_provider(name, root)
         except Exception as e:  # noqa: BLE001
             mods[name] = types.SimpleNamespace(usage=lambda *a, _e=e: {"error": f"usage.py failed ({describe_error(_e)})"})
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(len(providers), 1))
+    jobs = [(name, acct, d) for name in providers for acct, d in targets(name, home, root)]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(len(jobs), 1))
     try:
-        futures = {name: pool.submit(query, name, mods[name], home, now, fetcher) for name in providers}
+        futures = {(name, acct): pool.submit(query, name, mods[name], d, now, fetcher) for name, acct, d in jobs}
         deadline = time.monotonic() + OVERALL_TIMEOUT
-        for name, fut in futures.items():
+        for key, fut in futures.items():
             try:
-                results[name] = fut.result(timeout=max(deadline - time.monotonic(), 0.1))
+                results[key] = fut.result(timeout=max(deadline - time.monotonic(), 0.1))
             except concurrent.futures.TimeoutError:
-                results[name] = {"error": "usage check timed out"}
+                results[key] = {"error": "usage check timed out"}
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
+    shown = [(name, acct) for name, acct, _ in jobs
+             if acct in (None, accounts.DEFAULT) or not (results[(name, acct)] or {}).get("logged_out")]
     out = []
-    for name in providers:
+    for name, acct in shown:
         display = getattr(mods[name], "NAME", None) or name.capitalize()
-        out += block(name, display, results[name], now, tz, current, fallbacks)
+        is_active = acct is None or active(name) == acct
+        # Labelled by account once the provider has a second login (or runs on a non-default one).
+        both = sum(1 for n, _ in shown if n == name) > 1 or active(name) != accounts.DEFAULT
+        out += block(name, display, results[(name, acct)], now, tz, current, fallbacks,
+                     acct if both else None, is_active)
         out.append("")
     extra = [a for a in fallbacks if a != current]
     if extra:
         out.append(f"Usage-limit fallback (chat_fallback): {', '.join(extra)}")
-    out.append("Switch with /new <agent>.")
+    out.append("Switch with /new <agent>, accounts with /account.")
     return "\n".join(out).strip()
