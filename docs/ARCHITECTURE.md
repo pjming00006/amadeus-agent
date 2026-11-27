@@ -229,6 +229,35 @@ flowchart LR
   `provider_native_memory` in its `provider.sh` (claude does). A sandboxed CLI must make `$(memory_dir)`
   writable: codex adds `--add-dir ~/agent-memory` in `workspace-write`; read-only reviewers can only read it.
 
+### Shared MCP servers (extra tools for every agent)
+
+MCP servers give agents extra tools (the first one: read-only search of the uscardforum.com forum). They
+are declared once in `host/mcp/servers/<name>/server.json` and shared by every provider, account and
+context. Full guide, including how to add one: [MCP.md](MCP.md).
+
+```mermaid
+flowchart LR
+  reg["host/mcp/servers/&lt;name&gt;/<br/>server.json + lock"] --> rt["lib/mcp_runtime.py install<br/>(root, agentctl install)"]
+  rt --> unit["ra-mcp@&lt;name&gt;.service<br/>user ra-mcp · 127.0.0.1:&lt;port&gt;/mcp<br/>(stdio servers behind mcp-proxy)"]
+  reg --> sync["lib/mcp_sync.py<br/>(agent user) + providers/*/mcp.py"]
+  sync --> acc["claude main/alt: user-scope mcpServers + permissions<br/>codex main/alt: [mcp_servers.*] block in config.toml"]
+  acc -->|"chats, tasks, dev jobs,<br/>Remote Control"| unit
+```
+
+- One long-lived process per server (systemd template `ra-mcp@.service`), as the unprivileged `ra-mcp` user,
+  hardened (no writable disk, no access to `/srv/agent`, no capabilities, `MemoryMax`), on 127.0.0.1 only.
+  Stdio-only servers run behind the pinned stdio-to-HTTP bridge [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy):
+  one child process, many clients. Hosted (`remote`) servers are only registered.
+- Pinned: Node (sha256, `host/mcp/runtimes.json`), each package (exact version + integrity +
+  `package-lock.json`, `npm ci --ignore-scripts` as `ra-mcp`), the bridge (`pip --require-hashes`). Builds go to
+  `/opt/ra-mcp/`, root-owned.
+- Registration is idempotent and removes only what it added; hand-added servers and rules stay. Tool
+  approvals (Claude `permissions.allow`/`deny`, Codex `default_tools_approval_mode = "approve"` +
+  `enabled_tools`/`disabled_tools`) are only for the managed servers' allowed tools, so headless runs don't block.
+- `agentctl mcp status` shows unit, listener, an MCP initialize + `tools/list` health check, and the accounts
+  each server is registered in; `agentctl status` and Telegram `/host` show one `MCP:` line. Idle servers don't
+  count as activity for the idle auto-stop.
+
 ### Accounts (main / alt)
 
 Every provider can have two logins, isolated by the CLI's own config-dir variable. `lib/accounts.py` is the
@@ -956,6 +985,7 @@ flowchart LR
 |---|---|
 | `remote-agent-chat` (Telegram bridge) | every deploy; it only interrupts a Telegram reply in progress |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker exits by itself after the job if its code changed |
+| `ra-mcp@<name>` (shared MCP servers, [MCP.md](MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
 
 Every host update ends with a health check (`remote-agent`, `remote-agent-chat` and `remote-agent-jobs` up and
@@ -998,6 +1028,7 @@ Everything after that goes through `make deploy`.
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
 | Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read; these three scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
@@ -1026,7 +1057,7 @@ us-west-2, on-demand prices, November 2026.
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
-Running costs **$0.0218/hour**. Monthly AWS total by how much the host is on:
+Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (about 140 MB of RAM for the first one). Monthly AWS total by how much the host is on:
 
 | Usage pattern | Hours on / month | AWS / month | With Claude Pro |
 |---|---|---|---|
@@ -1063,4 +1094,8 @@ passes $25 and $50 in a month.
 | Files you send in Telegram | `~/files/YYYY-MM-DD/` on the EBS volume (agent only, 0700) | the bridge (`telegram_files.py`); deleted only when you ask the agent |
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
+| MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](MCP.md)) |
+| MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_runtime.py`) |
+| MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
+| MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |

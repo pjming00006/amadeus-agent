@@ -344,23 +344,27 @@ def managed_units():
     return names
 
 
-def gc(servers, root=RA_ROOT, home=MCP_HOME):
-    """Delete builds nothing uses any more (old pins, removed servers, old runtimes)."""
+def gc(servers, failed=(), root=RA_ROOT, home=MCP_HOME):
+    """Delete builds nothing uses any more (old pins, removed servers, old runtimes). servers: every
+    enabled local server; a failed one keeps all its builds (its unit may still run an old one)."""
     keep = {server_dir(s, root, home) for s in servers}
     for d in (home / "servers").glob("*/*"):
-        if d not in keep:
+        if d not in keep and d.parent.name not in failed:
             shutil.rmtree(d, ignore_errors=True)
     for d in (home / "servers").glob("*"):
         if d.is_dir() and not any(d.iterdir()):
             d.rmdir()
     rt = reg.runtimes(root)
     need_node = any(s["runtime"] == "node" for s in servers)
+    # An old runtime goes only once its replacement is complete (a failed download keeps it).
+    current = node_dir(rt, home)
     for d in (home / "node").glob("*"):
-        if not (need_node and d == node_dir(rt, home)):
+        if d != current and (complete(current) or not need_node) or (d == current and not need_node):
             shutil.rmtree(d, ignore_errors=True)
     need_bridge = any(s["transport"] == "stdio" for s in servers)
+    current = bridge_dir(root, home)
     for d in (home / "bridge").glob("*"):
-        if not (need_bridge and d == bridge_dir(root, home)):
+        if d != current and (complete(current) or not need_bridge) or (d == current and not need_bridge):
             shutil.rmtree(d, ignore_errors=True)
 
 
@@ -411,7 +415,7 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
             log(f"{'re' if active else ''}started {u}" + (f": {r.stderr.strip()}" if r.returncode else ""))
             if r.returncode:
                 failed.append(s["name"])
-    gc([s for s, _ in ready], root, home)
+    gc(servers, set(failed), root, home)
     return 1 if failed else 0
 
 

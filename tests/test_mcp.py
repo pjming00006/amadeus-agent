@@ -417,6 +417,27 @@ class RuntimeTest(TempRoot):
         with self.assertRaisesRegex(SystemExit, "DEMO_TOKEN"):
             rt.command(self.server, {}, self.root, self.mcp_home)
 
+    def test_gc_keeps_what_may_still_run(self):
+        home, r = self.mcp_home, reg.runtimes(self.root)
+        cur = rt.server_dir(self.server, self.root, home)
+        old, gone, other_failed = home / "servers/demo/old", home / "servers/gone/x", home / "servers/broken/y"
+        node_old = home / "node/v0.0.1"
+        for d in (cur, old, gone, other_failed, node_old, rt.node_dir(r, home)):
+            d.mkdir(parents=True)
+        (node_old / rt.COMPLETE).write_text("x")  # the new Node isn't complete: keep the old one
+        rt.gc([self.server], {"broken"}, self.root, home)
+        self.assertTrue(cur.is_dir())
+        self.assertFalse(old.exists())
+        self.assertFalse(gone.parent.exists())
+        self.assertTrue(other_failed.is_dir())
+        self.assertTrue(node_old.is_dir())
+        (rt.node_dir(r, home) / rt.COMPLETE).write_text("x")
+        rt.gc([self.server], set(), self.root, home)
+        self.assertFalse(node_old.exists())
+        self.assertTrue(rt.node_dir(r, home).is_dir())
+        rt.gc([], set(), self.root, home)  # nothing needs Node or the bridge any more
+        self.assertEqual(list((home / "node").glob("*")), [])
+
     def test_dropin(self):
         text = rt.dropin_text(self.server, self.root)
         self.assertIn("MemoryMax=300M", text)

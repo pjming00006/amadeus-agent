@@ -26,6 +26,7 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             "limited": true + "resets"; see agentctl's header;
                             ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
+host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_sync.py)
 host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir,
                             account_dir, share_into)
 host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
@@ -49,6 +50,11 @@ host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambd
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
+host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ package-lock.json / requirements.txt
+                            from scripts/mcp-lock.sh); runtimes.json pins Node + the stdio bridge. docs/MCP.md
+host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
+                            ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
+                            in every account via providers/<name>/mcp.py (sync/registered), only its own entries
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
@@ -76,7 +82,7 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
 - **Tags:** `Project`, `Environment`, `ManagedBy`, `Repository`, `Stack`, set in provider `default_tags`. Where those
   don't reach (inline volumes, launch templates), merge `var.tags`.
 - **Provider isolation:** provider-specific code goes only in `host/providers/<name>/` (`provider.sh`, plus the optional
-  `usage.py` for `/usage`). agentctl, systemd,
+  `usage.py` for `/usage` and `mcp.py` for MCP registration). agentctl, systemd,
   the bridge and Terraform stay provider-neutral. Extra chat-only providers come from `agent_settings.chat_fallback`
   (installed by `agentctl install`, used for the Telegram usage-limit fallback).
 - **Host changes** ship through `make deploy` (S3 bundle + SSM). cloud-init is first-boot only and kept minimal.
