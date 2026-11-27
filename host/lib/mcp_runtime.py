@@ -500,7 +500,8 @@ def server_status(s, timeout=10):
     tools = s["tools"]
     out = [f"{s['name']}: {s['description']}"]
     if s["runtime"] == "remote":
-        out.append(f"  remote {reg.url(s)}")
+        out.append(f"  remote {reg.url(s)} (hosted: no unit; the health check is anonymous, so tools that"
+                   " only an account's OAuth login unlocks aren't listed: see them in claude /mcp)")
     else:
         via = " via the mcp-proxy bridge" if s["transport"] == "stdio" else ""
         out.append(f"  {s['runtime']} {s['package']} {s['version']}, {s['transport']}{via}, {reg.url(s)}")

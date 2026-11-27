@@ -43,6 +43,17 @@ def node_server(name="demo", port=39150, **extra):
     return s
 
 
+SEATS_TOOLS = ["get_capabilities", "get_flight_details", "get_flights", "list_routes", "list_transfer_partners",
+               "list_transfer_program_mileage_programs", "search_airports", "search_help_docs"]
+
+
+def remote_server(name="seats-aero", **extra):
+    s = {"name": name, "description": "hosted demo", "enabled": True, "runtime": "remote",
+         "url": "https://hosted.example.com/mcp", "tools": {"allow": ["get_flights", "search_airports"]}}
+    s.update(extra)
+    return s
+
+
 def node_lock(server):
     return {"name": f"ra-mcp-{server['name']}", "lockfileVersion": 3, "packages": {
         "": {"dependencies": {server["package"]: server["version"]}},
@@ -122,6 +133,16 @@ class RealRegistryTest(unittest.TestCase):
         self.assertNotIn("cloudscraper", req.read_text())
         self.assertFalse((HOST / "mcp/servers/nitan/no-bypass").exists())
 
+    def test_seats_aero_is_hosted_and_read_only(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "seats-aero")
+        self.assertEqual((s["runtime"], s["url"], reg.url(s)), ("remote", "https://seats.aero/mcp", "https://seats.aero/mcp"))
+        self.assertNotIn("headers", s)  # OAuth tokens live in each CLI account, never in the repo
+        # exactly the 8 anonymous tools (all readOnlyHint): Pro and alert-writing tools aren't auto-approved
+        self.assertEqual(sorted(s["tools"]["allow"]), SEATS_TOOLS)
+        self.assertFalse([t for t in s["tools"]["allow"] if "alert" in t])
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex"], ["main", "alt"]))
+        self.assertNotIn(s, reg.local(reg.load(HOST)))  # nothing to install or run here
+
     def test_bridge_requirements_are_hashed_and_pinned(self):
         b = reg.runtimes(HOST)["bridge"]
         self.assertEqual(reg.requirements_errors(HOST / "mcp" / b["requirements"], b["package"], b["version"]), [])
@@ -172,6 +193,26 @@ class ValidationTest(TempRoot):
         self.assertTrue(any("accounts" in e for e in self.errors(node_server(accounts=["team"]))))
         self.assertTrue(any("http" in e for e in self.errors({"name": "hosted", "description": "x", "enabled": True,
                                                               "runtime": "remote", "url": "http://x/mcp"})))
+
+    def test_names(self):
+        for name in ("seats-aero", "nitan", "a_b", "x1-y2_z3", "a" * 31):
+            self.assertEqual(self.errors(remote_server(name=name)), [], name)
+        for name in ("-a", "a-", "a__b", "a--b", "a_-b", "Seats", "1a", "a.b", "a" * 32):
+            errs = reg.validate(remote_server(name=name), self.root / "mcp/servers" / name, self.root)
+            self.assertTrue(any("name" in e for e in errs), name)
+
+    def test_remote_server(self):
+        self.assertEqual(self.errors(remote_server()), [])
+        s = self.load()[0]
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex"], ["main", "alt"]))
+        self.assertEqual(reg.local(self.load()), [])
+        for bad in ({"port": 39150}, {"package": "x"}, {"secrets": ["X_TOKEN"]}):
+            self.assertTrue(any("unknown keys" in e for e in self.errors(remote_server(**bad))), bad)
+        for url in ("http://seats.aero/mcp", "https://", "seats.aero/mcp", 5, None):
+            self.assertTrue(any("url" in e for e in self.errors(remote_server(url=url))), url)
+        for h in ({"X-Api-Key": "k"}, {"authorization": "Bearer x"}, {"Cookie": "a"}):
+            self.assertTrue(any("headers" in e for e in self.errors(remote_server(headers=h))), h)
+        self.assertEqual(self.errors(remote_server(headers={"X-Client": "remote-agent"})), [])
 
     def test_lock_must_match(self):
         s = node_server()
@@ -357,6 +398,31 @@ class SyncTest(SyncBase):
         self.assertEqual(self.codex_cfg("alt")["model"], "o3")
         self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["demo"],
                          ["claude personal", "claude work", "codex personal", "codex work"])
+
+    def test_remote_server_with_a_dash_in_its_name(self):
+        self.add(remote_server())
+        self.assertEqual(self.sync()[0], 0)
+        for account in ("main", "alt"):
+            self.assertEqual(self.claude_cfg(account)["mcpServers"]["seats-aero"],
+                             {"type": "http", "url": "https://hosted.example.com/mcp"})
+            c = self.codex_cfg(account)["mcp_servers"]["seats-aero"]
+            self.assertEqual(c, {"url": "https://hosted.example.com/mcp", "default_tools_approval_mode": "approve",
+                                 "enabled_tools": ["get_flights", "search_airports"]})
+        self.assertIn("[mcp_servers.seats-aero]", (self.codex / "config.toml").read_text())
+        allow = self.settings()["permissions"]["allow"]
+        self.assertIn("mcp__seats-aero__get_flights", allow)
+        self.assertNotIn("mcp__seats-aero", allow)  # never the whole server: Pro tools aren't approved
+        self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["seats-aero"],
+                         ["claude personal", "claude work", "codex personal", "codex work"])
+        before = self.snapshot()
+        self.assertEqual(self.sync(), (0, ""))  # idempotent
+        self.assertEqual(self.snapshot(), before)
+        self.add(remote_server(enabled=False))
+        self.assertEqual(self.sync()[0], 0)
+        for account in ("main", "alt"):
+            self.assertNotIn("seats-aero", self.claude_cfg(account)["mcpServers"])
+            self.assertNotIn("seats-aero", self.codex_cfg(account)["mcp_servers"])
+        self.assertFalse([r for r in self.settings()["permissions"]["allow"] if "seats-aero" in r])
 
     def test_idempotent(self):
         self.sync()
@@ -660,6 +726,44 @@ class RuntimeTest(TempRoot):
         self.assertNotIn("User=agent", text)
 
 
+class RemoteStatusTest(TempRoot):
+    """`agentctl mcp status` / brief for a hosted server: no unit, no port, an (anonymous) probe."""
+
+    def setUp(self):
+        super().setUp()
+        self.add(remote_server(tools={"allow": ["get_flights"], "deny": ["create_alert"]}))
+        self.server = self.load()[0]
+
+    def test_status_probes_the_url_and_runs_no_systemctl(self):
+        with mock.patch.object(rt, "probe", return_value=(["get_flights", "create_alert", "live_search"], None)) as p, \
+                mock.patch.object(rt, "systemctl") as sc, mock.patch.object(rt, "listeners") as ls:
+            out = "\n".join(rt.server_status(self.server))
+        p.assert_called_once_with("https://hosted.example.com/mcp", 10)
+        sc.assert_not_called()
+        ls.assert_not_called()
+        self.assertIn("remote https://hosted.example.com/mcp", out)
+        self.assertIn("health: ok, 3 tools, 1 usable by agents: get_flights", out)
+        self.assertIn("not auto-approved): live_search", out)
+        self.assertNotIn("unit ", out)
+
+    def test_status_failure_and_disabled(self):
+        with mock.patch.object(rt, "probe", return_value=(None, "HTTP 503")), mock.patch.object(rt, "systemctl") as sc:
+            self.assertIn("  health: FAILED (HTTP 503)", rt.server_status(self.server))
+        sc.assert_not_called()
+        with mock.patch.object(rt, "probe") as p:
+            out = rt.server_status(dict(self.server, enabled=False))
+        p.assert_not_called()
+        self.assertIn("disabled", out[-1])
+
+    def test_brief_and_install_skip_it(self):
+        with mock.patch.object(rt, "systemctl") as sc:
+            self.assertEqual(rt.brief(self.root), "MCP: seats-aero remote")
+        sc.assert_not_called()
+        self.assertEqual(reg.local(reg.enabled(self.load())), [])
+        with self.assertRaises(SystemExit):
+            rt.command(self.server, root=self.root)
+
+
 class WiringTest(unittest.TestCase):
     def test_agentctl_installs_and_reports(self):
         text = (HOST / "bin/agentctl").read_text()
@@ -682,11 +786,11 @@ class WiringTest(unittest.TestCase):
     def test_codex_mcp_names_lists_every_server(self):
         with tempfile.TemporaryDirectory() as d:
             pathlib.Path(d, "config.toml").write_text(
-                '[mcp_servers.nitan]\nurl = "x"\n[mcp_servers.mine]\ncommand = "y"\n[mcp_servers."bad name"]\ncommand = "z"\n')
+                '[mcp_servers.nitan]\nurl = "x"\n[mcp_servers.seats-aero]\nurl = "https://seats.aero/mcp"\n[mcp_servers.mine]\ncommand = "y"\n[mcp_servers."bad name"]\ncommand = "z"\n')
             script = f". '{HOST}/lib/common.sh'; . '{HOST}/providers/codex/provider.sh'; codex_mcp_names"
             out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
                                  env={"PATH": os.environ["PATH"], "HOME": d, "RA_ACCOUNT_DIR": d}).stdout
-        self.assertEqual(out.split(), ["nitan", "mine"])
+        self.assertEqual(out.split(), ["nitan", "seats-aero", "mine"])
 
     def test_dev_jobs_are_told_mcp_output_is_data(self):
         support.stub_boto3()
@@ -697,6 +801,7 @@ class WiringTest(unittest.TestCase):
         text = (HOST / "lib/agent-tasks.md").read_text()
         self.assertIn("MCP", text)
         self.assertIn("mcp__nitan__", text)
+        self.assertIn("mcp__seats-aero__", text)
 
     def test_every_provider_has_registration(self):
         for p in reg.known_providers(HOST):
