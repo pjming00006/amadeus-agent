@@ -281,6 +281,47 @@ def file_of(msg):
     return None
 
 
+REPLY_TEXT_MAX = 4000  # Telegram caps a message at 4096 chars; the bridge shortens it further for the agent
+MEDIA_KINDS = ("photo", "video", "animation", "audio", "voice", "video_note", "sticker", "location", "poll",
+               "contact")
+
+
+def reply_of(msg):
+    """The message the owner replied to (quoted), as context for the agent, or None:
+    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None}.
+    "text" is the owner's selected quote when there is one (partial=True), else the replied-to
+    message's text or caption. "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
+    external_reply (a message from another chat) carries no text: only a selected quote and its media.
+    Only ever context: commands are parsed from the owner's own text, never from this."""
+    inner = msg.get("reply_to_message")
+    external = msg.get("external_reply")
+    quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else {}
+    if isinstance(inner, dict) and not inner.get("forum_topic_created"):
+        source = inner
+        sender = inner.get("from") or {}
+        who = ("bot" if sender.get("is_bot") else
+               "owner" if str(sender.get("id", "")) == str((msg.get("from") or {}).get("id", "")) else "other")
+        name = None if who != "other" else sender.get("first_name") or sender.get("username")
+    elif isinstance(external, dict):
+        source, who = external, "other"
+        origin = external.get("origin") or {}
+        user = origin.get("sender_user") or {}
+        name = (user.get("first_name") or origin.get("sender_user_name")
+                or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
+    else:
+        return None
+    text = (quote.get("text") or "").strip()
+    partial = bool(text)
+    if not text:
+        text = (source.get("text") or source.get("caption") or "").strip()
+    doc = source.get("document")
+    media = (f"[file: {doc.get('file_name') or 'unnamed'}]" if isinstance(doc, dict) else
+             next((f"[{k.replace('_', ' ')}]" for k in MEDIA_KINDS if source.get(k)), None))
+    if not text and not media:
+        return None
+    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media}
+
+
 def forward_to_chat(chat_id, user_id, msg, text, file=None):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
@@ -289,6 +330,9 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
             "message_id": msg.get("message_id"), "date": msg.get("date")}
     if file:
         body["file"] = file
+    reply = reply_of(msg)
+    if reply:
+        body["reply_to"] = reply
     note = queue_for_bridge(body)
     return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
 

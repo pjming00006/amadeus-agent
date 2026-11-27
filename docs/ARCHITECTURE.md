@@ -722,6 +722,26 @@ flowchart LR
   secrets, and only to an allowlisted user's private chat (`RA_CHAT_ID` if it's on the allowlist, else the
   first `telegram_user_ids`). It reads the bot token from SSM like the bridge.
 
+### Replies and quotes
+
+When the owner replies to a message (or selects part of it to quote), the Lambda's `reply_of()` adds
+`reply_to` to the SQS body: who wrote it (`bot`, `owner`, or another chat's name for `external_reply`), the
+selected quote if any (else the message's text or caption, capped at 4000 characters) and a media note
+(`[photo]`, `[file: name]`, ...) when it had a photo/file. On the host, `host/lib/telegram_reply.py` puts it in
+front of the turn's text (after a file's description, so captions get it too), cut to 2000 characters, with
+the bot's `[agent] ` label removed:
+
+```
+[Replying to the bot's message:]
+> quoted line 1
+> quoted line 2
+
+<owner's new text>
+```
+
+It's context only: the Lambda and the bridge route slash commands from the owner's own `text`, never from
+the quote.
+
 ### Usage-limit fallback
 
 ```mermaid
