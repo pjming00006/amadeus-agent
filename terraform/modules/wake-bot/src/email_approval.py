@@ -27,8 +27,6 @@ Root ra-email checks it, uses the nonce once, refuses taps older than the last c
 
 import hashlib
 import hmac
-import json
-import os
 import re
 import secrets
 import time
@@ -79,9 +77,8 @@ def sign_sendas(key, token):
 
 def approval_key():
     """The shared key, read on every tap (taps are rare; a rotated key works at once). None: not set up."""
-    try:
-        v = h.ssm.get_parameter(Name=f"{h.SECRETS_PREFIX}/{KEY_NAME}", WithDecryption=True)["Parameter"]["Value"]
-    except h.ssm.exceptions.ParameterNotFound:
+    v = h.ssm_value(f"{h.SECRETS_PREFIX}/{KEY_NAME}")
+    if v is None:
         return None
     try:
         key = bytes.fromhex(v.strip())
@@ -93,16 +90,12 @@ def approval_key():
 def webhook_secret_now():
     """The webhook secret straight from SSM, not the per-environment cache: after a rotation a warm
     environment could otherwise still accept the old one, which the host could read before the IAM Deny."""
-    try:
-        return h.ssm.get_parameter(Name=f"{h.SECRETS_PREFIX}/telegram-webhook-secret",
-                                   WithDecryption=True)["Parameter"]["Value"]
-    except h.ssm.exceptions.ParameterNotFound:
-        return None
+    return h.ssm_value(f"{h.SECRETS_PREFIX}/telegram-webhook-secret")
 
 
 def owner_chat():
     """The first allowlisted Telegram user (a private chat's ID is the user's ID)."""
-    ids = [s.strip() for s in os.environ.get("ALLOWED_USER_IDS", "").split(",") if s.strip()]
+    ids = h.allowed_user_ids()
     return int(ids[0]) if ids else None
 
 
@@ -123,8 +116,7 @@ def handle_proposal(req):
     buttons = [[{"text": "✅ Send", "callback_data": f"email:s:{did}:{dh}"},
                 {"text": "🗑 Discard", "callback_data": f"email:d:{did}:{dh}"}],
                [{"text": "✅ Send + allow these recipients 7 days", "callback_data": f"email:a:{did}:{dh}"}]]
-    r = h.telegram_api("sendMessage", chat_id=chat, text=text, disable_web_page_preview=True,
-                       reply_markup={"inline_keyboard": buttons})
+    r = h.telegram_send(chat, text, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
         return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
     print(f"email draft {did} shown to the owner")
@@ -137,13 +129,23 @@ def handle_notice(req):
     chat = owner_chat()
     if not isinstance(text, str) or not text.strip() or not chat:
         return {"ok": False, "error": "bad email_notice"}
-    r = h.telegram_api("sendMessage", chat_id=chat, text=text[:TG_MAX], disable_web_page_preview=True)
+    r = h.telegram_send(chat, text[:TG_MAX])
     return {"ok": bool((r or {}).get("ok"))}
 
 
 def answer(cq, text):
-    h.answer_callback(cq, text)
-    return h.http(200, "ok")
+    return h.answer_ok(cq, text)
+
+
+def queue_signed(cq, chat_id, user_id, msg, token, toast):
+    """Queue a signed token for the host like a chat message (waking it), acknowledge the tap and
+    remove the message's buttons: one tap per draft / menu."""
+    note = h.queue_for_bridge(h.chat_body(chat_id, user_id, msg, "", email_approval=token))
+    h.answer_callback(cq, toast)
+    if note:
+        h.telegram_send(chat_id, note)
+    return h.webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
+                          reply_markup={"inline_keyboard": []})
 
 
 def handle_callback(cq, headers):
@@ -152,9 +154,7 @@ def handle_callback(cq, headers):
     if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
         print("email callback with a stale or wrong webhook secret")
         return h.http(401, "unauthorized")
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
+    user_id, msg, chat_id = h.callback_parts(cq)
     m = CALLBACK_RE.fullmatch(cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
         print(f"rejected email callback from {user_id}")
@@ -173,18 +173,11 @@ def handle_callback(cq, headers):
     token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
     token["sig"] = sign(key, token)
-    note = h.queue_for_bridge({"email_approval": token, "chat_id": chat_id, "user_id": user_id, "text": "",
-                               "message_id": msg.get("message_id"), "date": msg.get("date")})
     print(f"email draft {m[2]}: {action} approved by {user_id}")
     result = {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
               "discard": "Discarding…"}[action]
-    h.answer_callback(cq, result)
-    if note:
-        h.telegram_send(chat_id, note)
-    # No more buttons on this message: one tap per draft (the host also uses each draft up once).
-    return h.http(200, json.dumps({"method": "editMessageReplyMarkup", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"),
-                                   "reply_markup": {"inline_keyboard": []}}), "application/json")
+    # The host also uses each draft up once.
+    return queue_signed(cq, chat_id, user_id, msg, token, result)
 
 
 # --- /sendas -----------------------------------------------------------------------------------------
@@ -210,8 +203,7 @@ def cmd_sendas(text, chat_id, user_id):
         return h.telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't get the choice.")
     state = h.instance()["State"]["Name"]
     if state == "running":
-        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, MessageBody=json.dumps(
-            {"sendas_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""}))
+        h.send_to_bridge({"sendas_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""})
         status = "the host reports it in a moment, below."
     else:
         status = f"unknown ({h.HOST_LABEL} is {state}). A tap wakes it, applies your choice and confirms."
@@ -231,9 +223,7 @@ def handle_sendas_callback(cq, headers):
     if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
         print("sendas callback with a stale or wrong webhook secret")
         return h.http(401, "unauthorized")
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
+    user_id, msg, chat_id = h.callback_parts(cq)
     data = cq.get("data") or ""
     m = SENDAS_RE.fullmatch(data)
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
@@ -254,12 +244,5 @@ def handle_sendas_callback(cq, headers):
     token = {"v": 1, "act": "set_from", "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": user_id}
     token["sig"] = sign_sendas(key, token)
-    note = h.queue_for_bridge({"email_approval": token, "chat_id": chat_id, "user_id": user_id, "text": "",
-                               "message_id": msg.get("message_id"), "date": msg.get("date")})
     print(f"sendas {mode} approved by {user_id}")
-    h.answer_callback(cq, f"Switching to {SENDAS_LABELS[mode]}…")
-    if note:
-        h.telegram_send(chat_id, note)
-    return h.http(200, json.dumps({"method": "editMessageReplyMarkup", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"),
-                                   "reply_markup": {"inline_keyboard": []}}), "application/json")
+    return queue_signed(cq, chat_id, user_id, msg, token, f"Switching to {SENDAS_LABELS[mode]}…")

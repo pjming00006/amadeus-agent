@@ -337,11 +337,10 @@ def handle_request(req):
             warning = mismatch_warning(d["summary"], d["schedule"])
             head = "\n".join(x for x in (d["next_run"] and f"Next run: {d['next_run']}", warning) if x)
             parts = ["⏰ New task (needs your OK)", head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
-            h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True,
-                           text="\n\n".join(x for x in parts if x),
-                           reply_markup={"inline_keyboard": [[
-                               {"text": "✅ Confirm", "callback_data": f"task:on:{task_id}"},
-                               {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
+            h.telegram_send(chat_id, "\n\n".join(x for x in parts if x),
+                            reply_markup={"inline_keyboard": [[
+                                {"text": "✅ Confirm", "callback_data": f"task:on:{task_id}"},
+                                {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
             out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
                    "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
                    "agent": d["agent"], "account": d["account"]}
@@ -363,12 +362,10 @@ def handle_request(req):
 
 def handle_callback(cq):
     """Confirm/Cancel buttons on a pending task."""
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
+    user_id, msg, chat_id = h.callback_parts(cq)
     m = re.fullmatch(r"task:(on|del):(t[0-9a-f]{4})", cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m:
-        h.answer_callback(cq, "Not allowed.")
-        return h.http(200, "ok")
+        return h.answer_ok(cq, "Not allowed.")
     action, task_id = m[1], m[2]
     try:
         if action == "on":
@@ -379,12 +376,9 @@ def handle_callback(cq):
     except sched.exceptions.ResourceNotFoundException:
         result = "This task no longer exists."
     h.answer_callback(cq, result)
-    chat_id = (msg.get("chat") or {}).get("id")
     if not chat_id:
         return h.http(200, "ok")
-    return h.http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"),
-                                   "text": f"{msg.get('text', '')}\n\n{result}"}), "application/json")
+    return h.append_result(chat_id, msg, result)
 
 
 UNITS = {"m": "minute", "h": "hour", "d": "day"}

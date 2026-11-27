@@ -45,7 +45,15 @@ from commands import HELP
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
-ALLOWED_USER_IDS = {s.strip() for s in os.environ.get("ALLOWED_USER_IDS", "").split(",") if s.strip()}
+
+
+def allowed_user_ids(environ=None):
+    """ALLOWED_USER_IDS as a list of strings, in the configured order (the first is the owner)."""
+    return [s.strip() for s in (os.environ if environ is None else environ).get("ALLOWED_USER_IDS", "").split(",")
+            if s.strip()]
+
+
+ALLOWED_USER_IDS = set(allowed_user_ids())
 OPEN_URL = os.environ.get("OPEN_URL", "https://claude.ai/code")
 HOST_LABEL = os.environ.get("HOST_LABEL", "agent host")
 IDLE_STOP_MINUTES = int(os.environ.get("IDLE_STOP_MINUTES", "0") or 0)
@@ -60,19 +68,34 @@ _secrets = {}
 FUNCTION_ARN = ""  # set per invocation; scheduled tasks target this function
 
 
+def ssm_value(name, decrypt=True):
+    """An SSM parameter's value (SecureString decrypted), or None when it doesn't exist. Shared by
+    secret() and deploy.py / email_approval.py (GitHub token, last deployed SHA, approval key)."""
+    kw = {"WithDecryption": True} if decrypt else {}
+    try:
+        return ssm.get_parameter(Name=name, **kw)["Parameter"]["Value"]
+    except ssm.exceptions.ParameterNotFound:
+        return None
+
+
 def secret(name):
-    """SSM SecureString value, cached for the life of the execution environment."""
+    """SSM SecureString value under SECRETS_PREFIX, cached for the life of the execution environment."""
     if name not in _secrets:
-        try:
-            r = ssm.get_parameter(Name=f"{SECRETS_PREFIX}/{name}", WithDecryption=True)
-            _secrets[name] = r["Parameter"]["Value"]
-        except ssm.exceptions.ParameterNotFound:
-            _secrets[name] = None
+        _secrets[name] = ssm_value(f"{SECRETS_PREFIX}/{name}")
     return _secrets[name]
 
 
 def same(a, b):
     return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
+
+
+def matches_secret(value, name):
+    """value equals secret(name). On a mismatch the cached secret is dropped and read once more,
+    so a rotated secret (make telegram-setup, make wake-shortcut FLAGS=--rotate) works at once."""
+    if same(value, secret(name)):
+        return True
+    _secrets.pop(name, None)
+    return same(value, secret(name))
 
 
 # --- Host actions ----------------------------------------------------------
@@ -140,22 +163,55 @@ def answer_callback(cq, text):
     telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
 
 
-def telegram_send(chat_id, text):
-    telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
+def telegram_send(chat_id, text, **extra):
+    """sendMessage (no link previews) -> the Bot API's answer. extra: reply_markup, ..."""
+    return telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **extra)
 
 
 def telegram_reply(chat_id, text, **extra):
     # Telegram accepts a Bot API call as the webhook's response body, so a
     # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup.
-    return http(200, json.dumps({"method": "sendMessage", "chat_id": chat_id, "text": text,
-                                 "disable_web_page_preview": True, **extra}), "application/json")
+    return webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **extra)
+
+
+def webhook_call(method, **params):
+    """A Bot API call as the webhook's response body (no extra request, no bot token)."""
+    return http(200, json.dumps({"method": method, **params}), "application/json")
+
+
+def callback_parts(cq):
+    """A button tap -> (user_id as str, the message it was under (dict), that message's chat id or None)."""
+    msg = cq.get("message") or {}
+    return str((cq.get("from") or {}).get("id", "")), msg, (msg.get("chat") or {}).get("id")
+
+
+def answer_ok(cq, text):
+    """Acknowledge a tap with a toast and nothing else (the message and its buttons stay)."""
+    answer_callback(cq, text)
+    return http(200, "ok")
+
+
+def append_result(chat_id, msg, result, **extra):
+    """Edit the tapped message to its text plus "\n\n<result>"; without reply_markup in extra that
+    also removes its buttons, so they can't be tapped twice."""
+    return webhook_call("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
+                        text=f"{msg.get('text', '')}\n\n{result}", **extra)
+
+
+def chat_body(chat_id, user_id, msg, text, **extra):
+    """An SQS body for the bridge about a Telegram message (or the message a button was under)."""
+    return {"chat_id": chat_id, "user_id": user_id, "text": text,
+            "message_id": msg.get("message_id"), "date": msg.get("date"), **extra}
+
+
+def send_to_bridge(body):
+    """Put body on the chat queue (nothing else: queue_for_bridge also wakes the host)."""
+    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps(body))
 
 
 def handle_telegram(event, headers):
-    if not same(headers.get("x-telegram-bot-api-secret-token"), secret("telegram-webhook-secret")):
-        _secrets.pop("telegram-webhook-secret", None)  # rotated (make telegram-setup)? read it once more
-        if not same(headers.get("x-telegram-bot-api-secret-token"), secret("telegram-webhook-secret")):
-            return http(401, "unauthorized")
+    if not matches_secret(headers.get("x-telegram-bot-api-secret-token"), "telegram-webhook-secret"):
+        return http(401, "unauthorized")
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
         cq = update["callback_query"]
@@ -285,18 +341,14 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, HELP)
-    body = {"chat_id": chat_id, "user_id": user_id, "text": text,
-            "message_id": msg.get("message_id"), "date": msg.get("date")}
-    if file:
-        body["file"] = file
-    note = queue_for_bridge(body)
+    note = queue_for_bridge(chat_body(chat_id, user_id, msg, text, **({"file": file} if file else {})))
     return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
 
 
 def queue_for_bridge(body):
     """Sends body to the chat queue and makes sure the host will run. Returns a note for
     the user when the host isn't running yet, else None."""
-    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps(body))
+    send_to_bridge(body)
     state = instance()["State"]["Name"]
     if state == "running":
         return None
@@ -315,28 +367,20 @@ def handle_chat_callback(cq):
     """Buttons under the bridge's "<agent> hit its usage limit" message:
     chat:fallback:<agent>  queue a command for the bridge to continue with <agent>
     chat:wait              just acknowledge; the user sends the message again later"""
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
+    user_id, msg, chat_id = callback_parts(cq)
     m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait))", cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
-        answer_callback(cq, "Not allowed.")
-        return http(200, "ok")
+        return answer_ok(cq, "Not allowed.")
     if m[1] and not CHAT_QUEUE_URL:
         result = "Telegram chat isn't set up."
     elif m[1]:
         agent = m[2]
-        note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
-                                 "command": "fallback", "agent": agent,
-                                 "message_id": msg.get("message_id"), "date": msg.get("date")})
+        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="fallback", agent=agent))
         result = f"→ Continuing with {agent}…" + (f" {note}" if note else "")
     else:
         result = "OK, waiting. Send your message again after the reset."
     answer_callback(cq, result)
-    # Replace the buttons with the choice, so they can't be tapped twice.
-    return http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                 "message_id": msg.get("message_id"),
-                                 "text": f"{msg.get('text', '')}\n\n{result}"}), "application/json")
+    return append_result(chat_id, msg, result)  # the choice replaces the buttons
 
 
 def host_report(chat_id, user_id, msg, text):
@@ -347,13 +391,10 @@ def host_report(chat_id, user_id, msg, text):
         return telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't report. Try /status.")
     state = instance()["State"]["Name"]
     if state != "running":
-        cmd = text.split()[0].split("@")[0]
+        cmd = text.split()[0].split("@")[0]  # as typed (not command_name: keeps its case)
         hint = f"it's starting; try {cmd} in a minute" if state == "pending" else "/wake to start it"
         return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; {hint}.")
-    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
-        "chat_id": chat_id, "user_id": user_id, "text": text,
-        "message_id": msg.get("message_id"), "date": msg.get("date"),
-    }))
+    send_to_bridge(chat_body(chat_id, user_id, msg, text))
     return http(200, "ok")  # the bridge replies within seconds, even mid agent turn
 
 
@@ -376,11 +417,11 @@ def ensure_running():
 
 def handle_scheduled(task):
     """EventBridge Scheduler fired a task: queue its prompt, then make sure the host runs."""
-    sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
+    send_to_bridge({
         "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
         "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
                  "summary": task.get("summary")},
-    }))
+    })
     print(f"queued task {task['id']}")
     ensure_running()
 
@@ -401,10 +442,8 @@ def follow_up(chat_id):
 # --- Shortcut --------------------------------------------------------------
 
 def handle_shortcut(event, headers):
-    if not same(headers.get("x-wake-token"), secret("wake-token")):
-        _secrets.pop("wake-token", None)  # rotated (make wake-shortcut FLAGS=--rotate)? read it once more
-        if not same(headers.get("x-wake-token"), secret("wake-token")):
-            return http(401, "unauthorized")
+    if not matches_secret(headers.get("x-wake-token"), "wake-token"):
+        return http(401, "unauthorized")
     action = ((event.get("queryStringParameters") or {}).get("action") or "status").lower()
     if action == "wake":
         reply, _ = do_wake()
