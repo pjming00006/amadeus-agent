@@ -46,6 +46,9 @@ host/lib/chat_history.py    rolling chat history + handoff prompt for the usage-
 host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
+                            (and a Drive share approval to `sudo ra-drive --approval`)
+host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
+                            tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
@@ -67,6 +70,9 @@ host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it (read the owner's DKIM-verified
                             forwards from the bot Gmail, mark them read; own gmail.modify token, one allowlisted
                             request function; attachments written as the caller to ~/mail/<id>/)
+host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
+                            ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
+                            share/link only via a Lambda-signed Telegram approval; append-only drive.log)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,

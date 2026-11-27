@@ -16,7 +16,8 @@ Two entry points on one Lambda Function URL:
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
 "chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
-"sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me).
+"sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
+"drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive).
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
@@ -25,6 +26,8 @@ Direct invocations (no URL):
   {"ensure_running": true}  async: start the host once it has finished stopping
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
+  {"drive_proposal": ...}   host's ra-drive: show a share request for approval (email_approval.py)
+  {"drive_notice": ...}     host's ra-drive: the outcome of an approved share
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
@@ -171,6 +174,9 @@ def handle_telegram(event, headers):
         if data.startswith("sendas:"):
             import email_approval
             return email_approval.handle_sendas_callback(cq, headers)
+        if data.startswith("drive:"):
+            import email_approval
+            return email_approval.handle_drive_callback(cq, headers)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
@@ -503,6 +509,12 @@ def handler(event, context):
     if "email_notice" in event:
         import email_approval
         return email_approval.handle_notice(event["email_notice"])
+    if "drive_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["drive_proposal"], "drive")
+    if "drive_notice" in event:
+        import email_approval
+        return email_approval.handle_notice(event["drive_notice"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:

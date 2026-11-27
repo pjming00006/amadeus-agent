@@ -38,7 +38,7 @@ leave their account).
 Scheduled tasks run on the account they were created with (task "account", default main).
 Replies on a alt account are labeled "[claude (alt)]".
 
-Email approvals, /sendas taps and status requests (signed by the Lambda) go straight to lib/email_relay.py.
+Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) go to lib/email_relay.py.
 
 Files ("file": photo/document metadata): lib/telegram_files.py. Replies/quotes ("reply_to"): lib/telegram_reply.py.
 
@@ -691,7 +691,7 @@ class Bridge:
             log(f"dropping unreadable message {mid}")
             self.delete(receipt)
             return
-        if isinstance(body, dict) and ("email_approval" in body or body.get("sendas_status")):
+        if email_relay.wanted(body):
             self.delete(receipt)
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return

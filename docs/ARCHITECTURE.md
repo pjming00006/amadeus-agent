@@ -168,7 +168,7 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
@@ -604,6 +604,67 @@ late or never; you get a Telegram message either way only when ra-email runs. Th
 agent could misreport it; the signed confirmation and each draft's From line come from root. Rotating the key
 (`make email-approval-key` again) invalidates approvals in flight.
 
+### Google Drive (ra-drive)
+
+The agent uses the bot account's Drive with `sudo ra-drive` (root-owned copy in `/usr/local/bin`, sudo rule
+next to ra-email and ra-mail). Reads and housekeeping run at once; every share is a request you approve in
+Telegram, through the same Lambda signing as an email draft.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"sudo ra-drive ls / find / info / get / put /<br/>mkdir / mv / copy / trash"| rd["/usr/local/bin/ra-drive<br/>(root)"]
+  rd -->|"check_request(): only these calls"| drive["Drive API v3<br/>(drive token, root 0600)"]
+  rd -->|"fork, drop to the caller"| child["child as agent:<br/>put: file_policy.py check + read<br/>get: write into -o DIR (0600, no overwrite)"]
+  agent -->|"sudo ra-drive share / link"| rd
+  rd -->|"drive-pending/ID.json + {drive_proposal}"| lam["wake-bot Lambda"]
+  lam -->|"Share / Discard"| tg["Telegram (you)"]
+  tg -->|tap| lam
+  lam -->|"{drive_approval}: HMAC(approval key, ra-drive-share/v1, …)"| q["SQS → chat bridge"]
+  q -->|"sudo -n ra-drive --approval"| rd
+  rd -->|"permissions.create (exactly the request)"| drive
+  rd --> log["drive.log (append-only) + journald"]
+```
+
+- **Token.** `drive.json` in `/srv/agent/secrets` (root 0600): ra-email's OAuth client, its own refresh token,
+  scope exactly `https://www.googleapis.com/auth/drive` (full Drive, so files shared with the bot and Drive links
+  in forwarded mail are reachable; `drive.file` would only see files the app created). `--setup` refuses other
+  scopes and only the owner's SSM shell may run it. The Drive API must be enabled and the OAuth app "In production".
+- **One gate.** Every HTTP request goes through `api()` → `check_request()`, which allows only: the token
+  endpoint; `about`; `files.list/get` (+ `alt=media`) and `export`; creating a folder; `files.update` with only
+  `name`, parents and `trashed: true`; `files.copy`; resumable uploads (new file, new version of a file) and
+  their session PUT; and `permissions.create` **only** with the exact body of the request being approved, while
+  `--approval` runs. No `DELETE`, no `emptyTrash`, no untrash, no permission updates or deletes, no Docs/Sheets API.
+  Redirects aren't followed (urllib would resend the bearer token).
+- **Caller's files.** `put` and `get` fork a child before the token is loaded; it drops to `SUDO_UID`/`SUDO_GID`
+  (+ groups) for good. For `put` the child imports `lib/file_policy.py` from the bundle (tg-send's refusal list:
+  executables/scripts by extension and header, secrets by name and location such as `~/.ssh`, `~/.aws`, agent
+  logins, `/srv/agent/secrets`) **after** dropping, so bundle code never runs as root in ra-drive, and streams
+  the bytes back (≤ 100 MB). For `get` the child creates a temp file in `-o DIR` (default: cwd) with
+  `O_EXCL|O_NOFOLLOW`, writes the framed stream (≤ 1 GB) and hard-links it to a free name (`name (2).ext`), so
+  nothing is overwritten and a half download is removed. Windows executables aren't saved. Names from Drive are
+  untrusted: hidden/bidi/control characters become `U+FFFD` in output and are stripped from saved names.
+- **Shares.** `share ID --to ADDR --role reader|commenter|writer [--no-notify]` and `link ID` (anyone with the
+  link, reader, not discoverable) freeze `{file id, name, type, size, owner, recipient, role, notify}` in
+  `drive-pending/<id>.json` (12 hex id, 128-bit hash of the canonical JSON) and invoke the Lambda with
+  `{"drive_proposal": {id, hash, text}}`; the Lambda posts it with **Share / Discard** (`drive:<s|d>:<id>:<hash>`).
+  There is no allowlist: every share, including to the owner, waits. A tap is checked like an email tap
+  (webhook secret re-read from SSM, your user ID, no hidden formatting), signed with the email approval key over
+  `ra-drive-share/v1\nid\nh\na\nexp\np\nu` (a different first line than `ra-email-approval/v1`, so neither
+  signature passes for the other) and queued as `{"drive_approval": …}`; the bridge (`email_relay.py`) runs
+  `sudo -n ra-drive --approval`. Root checks shape, signature, expiry (≤ 1 h), that the request is pending,
+  unchanged and unexpired (24 h), and that the text you saw is its own preview; renames it to `<id>.used.json`
+  (single use), creates the permission and reports through `{"drive_notice"}`. At most 10 requests wait, 30 a day.
+- **Audit.** `drive.log` (opened `O_APPEND`, fsynced): a `request` line (command, arguments, caller) before any
+  work (no line, nothing done), then `ok` (file IDs, names, sizes, SHA-256 of uploads/downloads, folder, request
+  id) / `refused` / `failed`, plus `proposed`, `approved`, `shared`, `discarded`, `approval-refused`, `expired`.
+
+Threat model: as for email, the agent can propose any number of requests, read the queue, invoke the Lambda and
+use the bot token, but can't make the signature, so it can't share anything you didn't see and tap. With the
+token out of reach and the gate above, its worst case is to download what the account can see, upload clutter
+or move files to the trash (restorable for 30 days, logged). It could upload a secret under an innocent name
+(the refusal list is a guardrail against mistakes and injected instructions, not a sandbox), but only into the
+bot's own Drive, which no one else sees without an approved share.
+
 ## 3. Telegram message routing
 
 One bot does everything. Every slash command is in one table per component: the Lambda's `COMMANDS`
@@ -619,7 +680,7 @@ flowchart TB
   auth -->|yes| kind{"what is it?"}
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
-  kind -->|"button tap email:… / sendas:…"| emailcb["sign the email approval or Bot/Me choice (HMAC)<br/>→ queue for the host's ra-email"]
+  kind -->|"button tap email:… / sendas:… / drive:…"| emailcb["sign the email approval, Bot/Me choice or Drive share (HMAC)<br/>→ queue for the host's ra-email / ra-drive"]
   kind -->|"lambda: /sendas"| sendas["Bot / Me buttons<br/>(+ status request to the bridge if running)"]
   chatcb --> q
   emailcb --> q
@@ -947,7 +1008,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail)). The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
 
@@ -1029,7 +1090,7 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read; these three scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash; these four scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
@@ -1056,7 +1117,7 @@ us-west-2, on-demand prices, November 2026.
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
-| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`) | free | — |
+| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
 Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (about 140 MB of RAM for the first one). Monthly AWS total by how much the host is on:
@@ -1096,6 +1157,7 @@ passes $25 and $50 in a month.
 | Files you send in Telegram | `~/files/YYYY-MM-DD/` on the EBS volume (agent only, 0700) | the bridge (`telegram_files.py`); deleted only when you ask the agent |
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
+| Google Drive: ra-drive's `drive` token (`drive.json`), share requests (`drive-pending/`), audit log (`drive.log`) | `/srv/agent/secrets` (root 0700) on the EBS volume; the files themselves in the bot account's Drive | `sudo ra-drive --setup` (owner, `make shell`); requests by the agent, approvals by your Telegram tap |
 | MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](MCP.md)) |
 | MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_runtime.py`) |
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
