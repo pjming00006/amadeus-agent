@@ -102,6 +102,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/chat_selection.py  each Telegram chat's agent + account: /new [agent] [account], /agent report
   lib/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
   lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
+  lib/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
@@ -349,6 +350,7 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped |
 | `/new <message>` | starts a fresh conversation and sends the message in one go |
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
+| a reply to a message (or a selected quote) | your text, with the quoted message in front of it (`[Replying to the bot's message:]` + `> ` lines, up to 2000 characters); commands are read only from your own text |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
 | `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |

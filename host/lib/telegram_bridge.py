@@ -40,7 +40,7 @@ Replies on a alt account are labeled "[claude (alt)]".
 
 Email approvals, /sendas taps and status requests (signed by the Lambda) go straight to lib/email_relay.py.
 
-Files (photo/document metadata in "file"): saved and described to the agent by lib/telegram_files.py.
+Files ("file": photo/document metadata): lib/telegram_files.py. Replies/quotes ("reply_to"): lib/telegram_reply.py.
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
@@ -75,7 +75,7 @@ from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  #
 import email_relay  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
-import telegram_files  # same directory
+import telegram_files, telegram_reply  # noqa: E401  (same directory)
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -348,6 +348,7 @@ def handle(tg, allowed, state, msg, turn=None):
         text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, now)
         if text is None:
             return
+    text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
@@ -366,10 +367,10 @@ def handle(tg, allowed, state, msg, turn=None):
             chat["session"], chat["account"] = session, account
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
-                               "need": need}
+                               "need": need, "brief": brief}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
-            remember(chat, "user", text)
+            remember(chat, "user", brief)
             remember(chat, "assistant", reply, agent)
         save_state(state)
     if limit is not None:
@@ -479,7 +480,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                 chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
         else:
             if last:
-                remember(chat, "user", last)
+                remember(chat, "user", stalled.get("brief") or last)
             remember(chat, "assistant", reply, agent)
         save_state(state)
     tg.send(chat_id, labeled(agent, reply, account))
