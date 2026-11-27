@@ -229,8 +229,7 @@ def github_request(method, url, token, body=None):
 def ssm_secret(name):
     """SecureString value, or None if it's missing or unreadable (the class name is logged, never the value)."""
     try:
-        value = host_config.aws_client("ssm").get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"].strip()
-        return value or None
+        return host_config.secure_parameter(name).strip() or None
     except Exception as e:  # noqa: BLE001  (ParameterNotFound, no access, no boto3)
         log(f"no {name}: {e.__class__.__name__}")
         return None
@@ -440,20 +439,12 @@ class Runner:
         """One provider_chat turn in workdir; returns (session_id, text). Killable by cancel/timeout."""
         self.check_cancel()
         agent = self.job["agent"]
-        script = (
-            "set -euo pipefail; "
-            f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
-            'cd ~; provider_chat "$1"'
-        )
+        extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir),
+                     RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="")
         try:
-            env = accounts.env(agent, job_account(self.job))
+            p = accounts.start_chat(agent, job_account(self.job), session, extra, RA_ROOT)
         except ValueError as e:
             raise JobError(str(e)) from None
-        env.update(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir),
-                   RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="")
-        p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
-                             start_new_session=True)
         # communicate() in short slices: keeps draining the pipes (a full pipe would hang the
         # agent) while checking for cancel and the job deadline in between.
         pending_input = text
@@ -699,10 +690,9 @@ def telegram():
         cfg = tb.load_chat_config()
         if not cfg:
             return None, None
-        token = tb.ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
-        users = cfg.get("telegram_user_ids") or []
+        users = host_config.chat_users(cfg)
         # In a private chat the chat id is the user's id.
-        return tb.Telegram(token), (str(users[0]) if users else None)
+        return tb.Telegram(host_config.bot_token(cfg, tb.ssm)), (users[0] if users else None)
     except Exception as e:  # noqa: BLE001
         log(f"telegram unavailable: {e!r}")
         return None, None

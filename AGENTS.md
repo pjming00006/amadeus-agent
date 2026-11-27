@@ -31,11 +31,13 @@ host/lib/common.sh          shell helpers every provider.sh gets (setting, workd
 host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
                             CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), pick/from_env, logged_in.
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
-                            Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it)
+                            Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
+                            provider_script/start_chat: the one way Python calls provider.sh functions
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
-                            /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
+                            /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config (bot_token,
+                            chat_users), time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
@@ -63,8 +65,9 @@ tests/                      offline Python tests (fake SQS/Telegram), run by `ma
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh); ssm-exec.sh is the one way to run a command on the host
-terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback) and
-                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval
+terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
+                            callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
+                            secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval
 ```
 
 ## Conventions

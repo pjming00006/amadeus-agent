@@ -10,7 +10,7 @@ from support import LIB, ROOT
 MAX_LIB_LINES = 800
 # Already over the limit when the check was added: capped at that size, so they can only shrink.
 # Drop the entry once the file is split below MAX_LIB_LINES.
-GRANDFATHERED = {"telegram_bridge.py": 915}
+GRANDFATHERED = {"telegram_bridge.py": 909}
 
 
 class RepoTidyTest(unittest.TestCase):

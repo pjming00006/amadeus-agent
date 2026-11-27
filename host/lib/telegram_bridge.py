@@ -92,11 +92,11 @@ log = host_config.log
 
 
 def load_chat_config():
+    """The /<name>/chat config, or None when the wake bot isn't deployed."""
     try:
-        v = ssm.get_parameter(Name=f"/{RA_NAME}/chat")["Parameter"]["Value"]
+        return host_config.chat_config(ssm)
     except ssm.exceptions.ParameterNotFound:
         return None
-    return json.loads(v)
 
 
 def default_agent():
@@ -192,22 +192,11 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
     account: lib/accounts.py account (default main)."""
-    script = (
-        "set -euo pipefail; "
-        f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
-        'cd ~; provider_chat "$1"'
-    )
+    extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_CHAT_ID=str(chat_id or ""),
+                 RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
     try:
-        env = accounts.env(agent, account or accounts.DEFAULT)
-    except ValueError as e:
-        return None, f"{agent} couldn't start: {e}", None
-    env.update(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
-               RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
-    try:
-        p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                             env=env, start_new_session=True)
-    except OSError as e:
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
+    except (ValueError, OSError) as e:
         return None, f"{agent} couldn't start: {e}", None
     if turn:
         turn.started(p)
@@ -356,14 +345,8 @@ def handle(tg, allowed, state, msg, turn=None):
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, agents, account) if limit is not None and not turn.aborted else (None, None)
-    with turn.lock:
-        if turn.aborted:  # /new threw this turn away while it ran
-            log(f"chat {key}: turn stopped by /new; nothing sent or saved")
-            return
-        turn.committed = True
-        chat = state.setdefault(key, new_chat(agent, account))
-        if session:
-            chat["session"], chat["account"] = session, account
+
+    def update(chat):
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need}
@@ -371,11 +354,30 @@ def handle(tg, allowed, state, msg, turn=None):
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             remember(chat, "user", text)
             remember(chat, "assistant", reply, agent)
-        save_state(state)
+    if not commit_turn(state, key, turn, agent, account, session, "turn", update):
+        return
     if limit is not None:
         offer_fallback(tg, msg, agent, limit, fb, account)
         return
     tg.send(chat_id, labeled(agent, reply, account), reply_to=msg.get("message_id"))
+
+
+def commit_turn(state, key, turn, agent, account, session, what, update):
+    """Save a finished chat turn (handle) or handoff (switch_agent), unless /new threw it away
+    while it ran (then log and return False: send nothing). Under turn.lock: marks the turn
+    committed (too late to abort), keeps the new conversation ID with the account it runs on,
+    lets update(chat) record the outcome, then saves the state."""
+    with turn.lock:
+        if turn.aborted:
+            log(f"chat {key}: {what} stopped by /new; nothing sent or saved")
+            return False
+        turn.committed = True
+        chat = state.setdefault(key, new_chat(agent, account))
+        if session:
+            chat["session"], chat["account"] = session, account
+        update(chat)
+        save_state(state)
+    return True
 
 
 def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None):
@@ -466,14 +468,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     images = stalled.get("images") or []
     session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
                                             account)
-    with turn.lock:
-        if turn.aborted:
-            log(f"chat {key}: handoff stopped by /new; nothing sent or saved")
-            return
-        turn.committed = True
-        chat = state.setdefault(key, new_chat(agent, account))
-        if session:
-            chat["session"], chat["account"] = session, account
+
+    def update(chat):
         if limit is not None:
             if last:
                 chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
@@ -481,7 +477,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             if last:
                 remember(chat, "user", last)
             remember(chat, "assistant", reply, agent)
-        save_state(state)
+    if not commit_turn(state, key, turn, agent, account, session, "handoff", update):
+        return
     tg.send(chat_id, labeled(agent, reply, account))
 
 
@@ -782,9 +779,7 @@ class Bridge:
                 # Checked before the account: a replay was valid when it was applied.
                 rest = rest if sent == new_at else ""
                 if rest:
-                    with self.cond:
-                        self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
-                        self.cond.notify()
+                    self.add_pending(mid, receipt, sent, dict(body, text=rest))
                 else:
                     self.delete(receipt)
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
@@ -815,9 +810,7 @@ class Bridge:
                         dropped.append(item["handle"])
             want, account, rest = new_conversation(self.state, key, text, agents, sent, picked)
             if rest:  # the message after /new is the conversation's first turn
-                with self.cond:
-                    self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
-                    self.cond.notify()
+                self.add_pending(mid, receipt, sent, dict(body, text=rest))
         for h in dropped:
             if h:  # None: an in-memory re-run (see above), nothing in SQS
                 self.delete(h)
@@ -832,11 +825,14 @@ class Bridge:
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
 
+    def add_pending(self, mid, receipt, sent, body):
+        """Hand a message to the worker (it runs pending messages oldest first)."""
+        with self.cond:
+            self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
+            self.cond.notify()
+
     def answer_fast(self, chat_id, text, note, chat):
-        try:
-            self.tg.send(chat_id, fast_reply(text, note, chat))
-        except Exception as e:  # noqa: BLE001
-            log(f"error answering {text.split()[0]}: {e!r}")
+        self.answer(chat_id, text.split()[0], fast_reply, text, note, chat)
 
     def bridge_note(self):
         """One line for /host about the chat queue (read without the lock: display only)."""
@@ -896,16 +892,15 @@ def main():
         time.sleep(600)
         return 0
     TIMEZONE = cfg.get("timezone") or "UTC"
-    token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
-    bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
-                    {str(u) for u in cfg.get("telegram_user_ids", [])}, load_state(),
+    bridge = Bridge(Telegram(host_config.bot_token(cfg, ssm)), sqs, cfg["queue_url"],
+                    set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=agent_activity)
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
 
     def refresh_allowed():
         # Picks up allowlist changes from `make apply` without a restart.
-        bridge.allowed = {str(u) for u in (load_chat_config() or cfg).get("telegram_user_ids", [])}
+        bridge.allowed = set(host_config.chat_users(load_chat_config() or cfg))
 
     bridge.run(refresh_allowed)
 

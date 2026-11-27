@@ -66,8 +66,7 @@ def ssm_session_open():
 def provider_last_activity(provider):
     """Epoch seconds of the agent's last activity via provider.sh over all its accounts that have
     a dir (lib/accounts.py; agentctl provider_activity), or 0 (unknown/unsupported)."""
-    script = (f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{provider}/provider.sh'; "
-              "declare -F provider_last_activity >/dev/null && provider_last_activity")
+    script = accounts.provider_script(provider, "provider_last_activity", RA_ROOT, cd_home=False, optional=True)
     best = 0
     for account in accounts.accounts_of(provider, RA_ROOT):
         d = accounts.config_dir(provider, account, root=RA_ROOT)

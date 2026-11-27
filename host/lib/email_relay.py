@@ -17,6 +17,11 @@ from host_config import log  # noqa: F401  (same directory)
 RA_EMAIL = "/usr/local/bin/ra-email"
 
 
+def stderr_tail(p, chars):
+    """The end of a finished ra-email run's stderr for the owner, else its exit status."""
+    return p.stderr.decode("utf-8", "replace").strip()[-chars:] or f"exit {p.returncode}"
+
+
 def run_email_approval(tg, body, runner=subprocess.run):
     """Pass a signed approval to root-run ra-email; tell the owner if ra-email couldn't."""
     chat_id = body.get("chat_id")
@@ -33,8 +38,7 @@ def run_email_approval(tg, body, runner=subprocess.run):
         log(f"email approval: exit {p.returncode}, notified {result.get('notified')}")
         if result.get("notified"):
             return
-        text = result.get("text") or ("✉️ Email approval failed: "
-                                      + (p.stderr.decode("utf-8", "replace").strip()[-500:] or f"exit {p.returncode}"))
+        text = result.get("text") or f"✉️ Email approval failed: {stderr_tail(p, 500)}"
     except Exception as e:  # noqa: BLE001
         log(f"email approval error: {e!r}")
         text = f"✉️ Email approval failed on the host: {e}"
@@ -49,8 +53,7 @@ def run_sendas_status(tg, body, runner=subprocess.run):
         p = runner(["sudo", "-n", RA_EMAIL, "--sendas-status"], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
         text = (f"Current setting (reported by the host):\n{out}" if p.returncode == 0 and out else
-                "Couldn't read the current setting: "
-                + (p.stderr.decode("utf-8", "replace").strip()[-300:] or f"exit {p.returncode}"))
+                f"Couldn't read the current setting: {stderr_tail(p, 300)}")
     except Exception as e:  # noqa: BLE001
         text = f"Couldn't read the current setting: {e}"
     if chat_id:

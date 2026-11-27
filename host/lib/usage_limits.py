@@ -42,6 +42,7 @@ import urllib.request
 from datetime import datetime
 
 import accounts  # same directory
+from host_config import zone  # noqa: F401  (same directory; one time-zone rule for the bridge, files and /usage)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 TIMEOUT = 10          # seconds per HTTP request
@@ -94,11 +95,6 @@ def describe_error(e):
 
 
 # --- Formatting ------------------------------------------------------------------
-
-def zone(tz_name):
-    import host_config  # same directory (one time-zone rule for the bridge, files and /usage)
-    return host_config.zone(tz_name)
-
 
 def window_label(seconds):
     s = int(seconds)

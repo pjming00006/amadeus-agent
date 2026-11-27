@@ -19,6 +19,7 @@ import subprocess
 import unicodedata
 from datetime import datetime
 
+import accounts  # same directory
 import host_config  # same directory
 
 FILES_DIR = pathlib.Path.home() / "files"
@@ -177,8 +178,7 @@ def parse_features(text):
 
 def provider_features(ra_root, agent):
     """Runs provider_features from providers/<agent>/provider.sh -> set (empty if missing/failing)."""
-    script = (f". '{ra_root}/lib/common.sh'; . '{ra_root}/providers/{agent}/provider.sh'; "
-              "declare -F provider_features >/dev/null && provider_features")
+    script = accounts.provider_script(agent, "provider_features", ra_root, cd_home=False, optional=True)
     try:
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=pathlib.Path.home())
     except (OSError, subprocess.TimeoutExpired):

@@ -72,7 +72,7 @@ def main():
     a = p.parse_args()
 
     cfg = host_config.chat_config()
-    users = cfg.get("telegram_user_ids") or []
+    users = host_config.chat_users(cfg)
     chat_id = os.environ.get("RA_CHAT_ID") or (users[0] if users else None)
     user_id = os.environ.get("RA_USER_ID") or (users[0] if users else "")
 
