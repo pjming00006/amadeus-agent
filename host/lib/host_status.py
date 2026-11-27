@@ -135,6 +135,15 @@ def jobs_line():
     return text, active or bool(running)
 
 
+def mcp_line():
+    """"MCP: nitan active" (lib/mcp_runtime.py brief; details: agentctl mcp status)."""
+    try:
+        import mcp_runtime  # same directory; lazy so an MCP bug can't break /host
+        return mcp_runtime.brief()
+    except Exception as e:  # noqa: BLE001
+        return f"MCP: unavailable ({type(e).__name__})"
+
+
 def report(bridge_note=None):
     """The /host reply. bridge_note: optional line about the chat bridge's own queue."""
     lines = [f"🖥 {socket.gethostname()} · up {duration(uptime_seconds())}"]
@@ -163,6 +172,7 @@ def report(bridge_note=None):
     lines.append(jobs)
     if bridge_note:
         lines.append(bridge_note)
+    lines.append(mcp_line())
     if RESTART_FLAG.exists():
         lines.append("Agent restart pending (runs once the agent is quiet)")
     try:

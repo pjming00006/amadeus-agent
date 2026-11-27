@@ -149,6 +149,11 @@ provider_chat() {
     # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
     # (like the Claude reviewer, whose tool allowlist has no sudo).
     args+=(--sandbox read-only --ignore-rules)
+    # ...and no MCP servers (the shared ones are auto-approved in config.toml, providers/codex/mcp.py).
+    local mcp
+    while IFS= read -r mcp; do
+      [ -n "$mcp" ] && args+=(-c "mcp_servers.$mcp.enabled=false")
+    done < <(codex_mcp_names)
   else
     local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
     args+=(--sandbox "$sandbox")
@@ -180,6 +185,16 @@ provider_chat() {
   out=$(codex "${args[@]}" <<<"$msg" 2>"$err") || rc=$?
   codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" <<<"$out"
   rm -f "$err"
+}
+
+# Names of the MCP servers in the account's config.toml, one per line (only plain names, which
+# are safe in a -c key). Used to switch them all off for read-only reviewer runs.
+codex_mcp_names() {
+  local f; f="$(account_dir)/config.toml" || return 0
+  [ -f "$f" ] || return 0
+  python3 -I -c 'import re, sys, tomllib
+s = tomllib.load(open(sys.argv[1], "rb")).get("mcp_servers", {})
+print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"[A-Za-z0-9_-]+", n)))' "$f" 2>/dev/null || true
 }
 
 # codex exec --json events (JSONL on stdin) -> the provider_chat JSON line.

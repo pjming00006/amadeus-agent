@@ -91,6 +91,7 @@ terraform/
   envs/account/         account-wide guardrails: monthly budget emails at $25 / $50 (all spend)
   envs/deployer/        Telegram /deploy (apply from the laptop only)
 docs/ARCHITECTURE.md    diagrams, security boundaries, costs
+docs/MCP.md             shared MCP servers (extra agent tools): how they work, how to add one, security model
 host/                   everything that runs on the box (zipped to S3 by Terraform)
   bin/agentctl          provider-agnostic control script
   lib/common.sh         helpers for providers
@@ -117,9 +118,15 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
                         anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
   bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule)
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
-  providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage
-  systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer
-scripts/                laptop-side helpers (dev-setup, wake-setup, deploy-setup, repo-add, email-approval-key, ssm-exec)
+  lib/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
+  lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
+  lib/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
+  mcp/                  MCP registry: servers/<name>/ (server.json + lock), runtimes.json (Node, bridge pins)
+  providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage, mcp.py for MCP
+  systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer,
+                        ra-mcp@.service (one shared MCP server)
+scripts/                laptop-side helpers (dev-setup, wake-setup, deploy-setup, repo-add, email-approval-key, ssm-exec,
+                        mcp-lock)
 tests/                  offline Python tests (`make test`, also run by `make validate`)
 ```
 
@@ -624,6 +631,17 @@ shared `INSTRUCTIONS.md` through `~/.codex/AGENTS.md`, but does not receive the 
 `agentctl install` sets this up and migrates old per-project Claude memories without losing any (name clashes
 are kept under a new name; conflicting index notes are archived under `.migration/` and logged in the deploy output).
 Details in docs/ARCHITECTURE.md.
+
+## MCP servers (extra tools for the agents)
+
+The host runs shared [MCP](https://modelcontextprotocol.io) servers that every agent (claude, codex), account
+(personal, work) and context (Telegram chats, scheduled tasks, dev jobs, Remote Control) can use. The first one,
+`nitan`, searches and reads the 美卡论坛 forum (uscardforum.com), read-only and without a login (from the AWS
+host, Cloudflare currently blocks it: see [docs/MCP.md](docs/MCP.md#nitan-uscardforumcom)).
+
+- Status: `make shell`, then `sudo agentctl mcp status` (unit, health check, tools, which accounts have it).
+- Add one: a `host/mcp/servers/<name>/server.json`, `scripts/mcp-lock.sh <name>`, `make validate`, deploy.
+  Step by step, plus the security model: [docs/MCP.md](docs/MCP.md).
 
 ## Giving the agent repos
 

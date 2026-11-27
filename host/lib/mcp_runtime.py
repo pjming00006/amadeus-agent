@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Local MCP servers: install (root), run (the ra-mcp user, via systemd), probe. docs/MCP.md.
+
+  mcp_runtime.py install        root, from `agentctl install`: the ra-mcp user, the pinned Node and
+                                bridge, every enabled local server's package, the ra-mcp@ unit +
+                                per-server drop-ins; (re)starts changed servers, stops removed ones
+  mcp_runtime.py exec NAME      ra-mcp@NAME.service's ExecStart: a clean environment, then exec the
+                                server (stdio servers behind the bridge) on 127.0.0.1:<port>
+  mcp_runtime.py status         any user: unit state, listener, MCP initialize + tools/list;
+                                agentctl adds which accounts have it (lib/mcp_sync.py)
+  mcp_runtime.py brief          one line for `agentctl status` and Telegram /host
+  mcp_runtime.py package-json NAME   the package.json a node server's lock is made from (mcp-lock.sh)
+
+Layout (MCP_HOME, root-owned, read-only to ra-mcp):
+  /opt/ra-mcp/node/<version>/          Node from nodejs.org, sha256-checked (host/mcp/runtimes.json)
+  /opt/ra-mcp/bridge/<hash>/venv/      mcp-proxy and its deps, pip --require-hashes, wheels only
+  /opt/ra-mcp/servers/<name>/<hash>/   one server: node_modules/ (npm ci --ignore-scripts from the
+                                       committed package-lock.json) or venv/, files/ (its registry dir)
+<hash> is mcp_registry.install_hash(): a changed pin builds a new dir; old ones are deleted.
+Package managers run as ra-mcp (never root), with install scripts off; the result is then chowned
+to root, so the running server can't modify its own code.
+
+Secrets: /srv/agent/secrets/mcp/<name>.env (root 600, KEY=value lines). systemd reads it as root
+(EnvironmentFile); `exec` passes on only the names the server.json lists.
+
+Stdlib only; no network except the downloads in `install`.
+"""
+
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle (root runs install)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import mcp_registry as reg  # noqa: E402  (same directory)
+
+RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+MCP_HOME = pathlib.Path(os.environ.get("RA_MCP_HOME", "/opt/ra-mcp"))
+SECRETS = pathlib.Path("/srv/agent/secrets/mcp")
+USER = "ra-mcp"
+UNIT_TEMPLATE = "ra-mcp@.service"
+SYSTEMD = pathlib.Path("/etc/systemd/system")
+NODE_URL = "https://nodejs.org/dist/{v}/node-{v}-linux-{arch}.tar.xz"
+PROTOCOL = "2025-06-18"
+COMPLETE = ".complete"
+
+
+def log(msg):
+    print(f"[mcp] {msg}", file=sys.stderr, flush=True)
+
+
+def unit(name):
+    return f"ra-mcp@{name}.service"
+
+
+def arch():
+    return {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64"}.get(platform.machine(), platform.machine())
+
+
+# --- paths (shared by install and exec) -----------------------------------------------------
+
+def node_dir(rt, home=MCP_HOME):
+    return home / "node" / rt["node"]["version"]
+
+
+def bridge_dir(root=RA_ROOT, home=MCP_HOME):
+    rt = reg.runtimes(root)
+    req = (root / reg.MCP_DIR / rt["bridge"]["requirements"]).read_bytes()
+    return home / "bridge" / hashlib.sha256(req).hexdigest()[:16]
+
+
+def server_dir(server, root=RA_ROOT, home=MCP_HOME):
+    return home / "servers" / server["name"] / reg.install_hash(server, root)
+
+
+def complete(d):
+    return (d / COMPLETE).is_file()
+
+
+# --- exec: what ra-mcp@NAME runs ------------------------------------------------------------
+
+def node_entry(inst, package, bin_name):
+    """Absolute path of the package's bin script (package.json "bin": a string or {name: path})."""
+    pkg_dir = inst / "node_modules" / package
+    meta = json.loads((pkg_dir / "package.json").read_text())
+    b = meta.get("bin")
+    rel = b if isinstance(b, str) else (b or {}).get(bin_name)
+    if not rel:
+        raise SystemExit(f"{package} has no bin {bin_name!r}")
+    return pkg_dir / rel
+
+
+def command(server, environ=None, root=RA_ROOT, home=MCP_HOME):
+    """(argv, env) for the server process. Raises SystemExit with a message when it can't run."""
+    environ = os.environ if environ is None else environ
+    if server["runtime"] == "remote":
+        raise SystemExit(f"{server['name']} is a remote server: nothing runs on this host")
+    inst = server_dir(server, root, home)
+    if not complete(inst):
+        raise SystemExit(f"{server['name']} is not installed at {inst} (run: sudo agentctl install)")
+    rt = reg.runtimes(root)
+    state = environ.get("STATE_DIRECTORY", "") if server["state"] else ""
+    subst = {"port": str(server["port"]), "files": str(inst / "files"), "state": state}
+    args = [a.format(**subst) for a in server["args"]]
+    path = ["/usr/bin", "/bin"]
+    if server["runtime"] == "node":
+        nbin = node_dir(rt, home) / "bin"
+        path.insert(0, str(nbin))
+        cmd = [str(nbin / "node"), f"--import=file://{inst / 'localhost.mjs'}",
+               str(node_entry(inst, server["package"], server["bin"]))] + args
+    else:
+        vbin = inst / "venv" / "bin"
+        path.insert(0, str(vbin))
+        cmd = [str(vbin / server["bin"])] + args
+    env = {"PATH": ":".join(path), "LANG": "C.UTF-8", "NODE_ENV": "production",
+           # No state: a HOME that doesn't exist on a read-only root, so nothing can be saved
+           # (e.g. a login token through a server's own web page).
+           "HOME": state or "/nonexistent", "PORT": str(server["port"])}
+    if state:
+        env["XDG_CONFIG_HOME"] = env["XDG_CACHE_HOME"] = state
+    env.update(server["env"])
+    missing = [k for k in server["secrets"] if not environ.get(k)]
+    if missing:
+        raise SystemExit(f"{server['name']}: secrets {missing} not set; add them to "
+                         f"{SECRETS}/{server['name']}.env (docs/MCP.md, Secrets)")
+    env.update({k: environ[k] for k in server["secrets"]})
+    if server["transport"] == "stdio":
+        bridge = bridge_dir(root, home) / "venv" / "bin" / "mcp-proxy"
+        cmd = [str(bridge), "--host", "127.0.0.1", "--port", str(server["port"]),
+               "--pass-environment", "--"] + cmd
+    return cmd, env
+
+
+def find(name, root=RA_ROOT):
+    for s in reg.load(root):
+        if s["name"] == name:
+            return s
+    raise SystemExit(f"no MCP server {name!r} in {reg.servers_dir(root)}")
+
+
+def cmd_exec(name):
+    server = find(name)
+    if not server["enabled"]:
+        raise SystemExit(f"{name} is disabled in its server.json")
+    argv, env = command(server)
+    os.execve(argv[0], argv, env)
+
+
+# --- install (root) -------------------------------------------------------------------------
+
+def run(argv, **kw):
+    subprocess.run(argv, check=True, **kw)
+
+
+def as_user(argv, cwd, extra_env=None):
+    """argv as the ra-mcp user with a minimal environment (package managers: never as root)."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd / ".home"), "LANG": "C.UTF-8"}
+    env.update(extra_env or {})
+    if os.geteuid() == 0:
+        argv = ["runuser", "-u", USER, "--", "env", "-i"] + [f"{k}={v}" for k, v in env.items()] + argv
+        env = None
+    run(argv, cwd=cwd, env=env)
+
+
+def ensure_user():
+    try:
+        pwd.getpwnam(USER)
+    except KeyError:
+        run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
+             "--shell", "/usr/sbin/nologin", "--comment", "remote-agent MCP servers", USER])
+        log(f"created system user {USER}")
+
+
+def ensure_packages():
+    """libatomic1: Node's arm64 build links it; Ubuntu's minimal images don't ship it."""
+    if subprocess.run(["dpkg", "-s", "libatomic1"], capture_output=True).returncode != 0:
+        run(["apt-get", "install", "-y", "-q", "libatomic1"], stdout=subprocess.DEVNULL)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_node(rt, home=MCP_HOME):
+    d = node_dir(rt, home)
+    if complete(d):
+        return d
+    a = arch()
+    want = rt["node"]["sha256"].get(a)
+    if not want:
+        raise RuntimeError(f"no pinned Node sha256 for {a} in runtimes.json")
+    url = NODE_URL.format(v=rt["node"]["version"], arch=a)
+    log(f"installing Node {rt['node']['version']} ({a})")
+    with tempfile.TemporaryDirectory() as tmp:
+        tarball = pathlib.Path(tmp) / "node.tar.xz"
+        with urllib.request.urlopen(url, timeout=120) as r, open(tarball, "wb") as f:
+            shutil.copyfileobj(r, f)
+        got = sha256_file(tarball)
+        if got != want:
+            raise RuntimeError(f"Node tarball sha256 {got} != pinned {want}")
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        run(["tar", "-xJf", str(tarball), "-C", str(d), "--strip-components=1", "--no-same-owner"])
+    (d / COMPLETE).write_text(want + "\n")
+    return d
+
+
+def fresh_build_dir(d):
+    """An empty dir owned by ra-mcp (where the package manager writes), at its final path: venv
+    scripts hard-code their path, so builds are never moved."""
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    (d / ".home").mkdir()
+    if os.geteuid() == 0:
+        run(["chown", "-R", f"{USER}:{USER}", str(d)])
+
+
+def seal(d):
+    """Hand a finished build to root (read-only to ra-mcp) and mark it complete."""
+    shutil.rmtree(d / ".home", ignore_errors=True)
+    if os.geteuid() == 0:
+        run(["chown", "-R", "root:root", str(d)])
+    run(["chmod", "-R", "u+rwX,go+rX,go-w", str(d)])
+    (d / COMPLETE).write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
+
+
+def pip_install(d, requirements):
+    as_user(["python3", "-m", "venv", str(d / "venv")], d)
+    as_user([str(d / "venv/bin/pip"), "install", "--quiet", "--disable-pip-version-check", "--no-cache-dir",
+             "--require-hashes", "--no-deps", "--only-binary=:all:", "-r", str(requirements)], d)
+
+
+def ensure_bridge(root=RA_ROOT, home=MCP_HOME):
+    d = bridge_dir(root, home)
+    if complete(d):
+        return d
+    rt = reg.runtimes(root)
+    log(f"installing the stdio bridge {rt['bridge']['package']} {rt['bridge']['version']}")
+    fresh_build_dir(d)
+    pip_install(d, root / reg.MCP_DIR / rt["bridge"]["requirements"])
+    seal(d)
+    return d
+
+
+def package_json(server):
+    """The package.json the committed package-lock.json was made from (scripts/mcp-lock.sh)."""
+    return {"name": f"ra-mcp-{server['name']}", "private": True,
+            "dependencies": {server["package"]: server["version"]}}
+
+
+def lock_package_json(name, root=RA_ROOT):
+    """package_json() for mcp-lock.sh, from the server's own server.json only (its lock may be
+    missing or stale: that's why it is being locked)."""
+    runtime, package, version = reg.lock_input(name, root)
+    if runtime != "node":
+        raise reg.RegistryError(f"{name} is a {runtime} server: no package.json")
+    return package_json({"name": name, "package": package, "version": version})
+
+
+def ensure_server(server, rt, root=RA_ROOT, home=MCP_HOME):
+    d = server_dir(server, root, home)
+    if complete(d):
+        return d, False
+    log(f"installing {server['name']}: {server['package']} {server['version']}")
+    fresh_build_dir(d)
+    src = pathlib.Path(server["dir"])
+    shutil.copytree(src, d / "files")
+    if server["runtime"] == "node":
+        (d / "package.json").write_text(json.dumps(package_json(server), indent=2) + "\n")
+        shutil.copy(src / "package-lock.json", d / "package-lock.json")
+        shutil.copy(root / reg.MCP_DIR / "localhost.mjs", d / "localhost.mjs")
+        if os.geteuid() == 0:
+            run(["chown", "-R", f"{USER}:{USER}", str(d)])
+        nbin = node_dir(rt, home) / "bin"
+        # npm ci: exactly the lock file, every tarball checked against its integrity hash;
+        # --ignore-scripts: no package code runs at install time.
+        as_user([str(nbin / "npm"), "ci", "--ignore-scripts", "--omit=dev", "--no-audit", "--no-fund",
+                 "--no-update-notifier"], d,
+                {"PATH": f"{nbin}:/usr/bin:/bin", "npm_config_cache": str(d / ".home/npm-cache")})
+        lock = json.loads((d / "node_modules/.package-lock.json").read_text())
+        got = lock["packages"].get(f"node_modules/{server['package']}", {})
+        if got.get("version") != server["version"] or got.get("integrity") != server["integrity"]:
+            raise RuntimeError(f"{server['name']}: installed {got.get('version')} {got.get('integrity')} "
+                               "doesn't match server.json")
+    else:
+        if os.geteuid() == 0:
+            run(["chown", "-R", f"{USER}:{USER}", str(d)])
+        pip_install(d, d / "files/requirements.txt")
+    for f in server["executables"]:
+        os.chmod(d / "files" / f, 0o755)  # the bundle zip doesn't keep file modes
+    seal(d)
+    return d, True
+
+
+def unit_text(root=RA_ROOT):
+    return (root / "systemd" / UNIT_TEMPLATE).read_text().replace("@RA_ROOT@", str(root))
+
+
+def dropin_text(server, root=RA_ROOT):
+    lines = ["# Written by host/lib/mcp_runtime.py install from host/mcp/servers/"
+             f"{server['name']}/server.json; changes are overwritten.",
+             "[Service]",
+             f"Environment=RA_MCP_HASH={reg.install_hash(server, root)}",
+             f"MemoryMax={server['memory_max']}"]
+    if server["state"]:
+        lines.append(f"StateDirectory=ra-mcp/{server['name']}")
+    if server["secrets"]:
+        lines.append(f"EnvironmentFile=-{SECRETS}/{server['name']}.env")
+    return "\n".join(lines) + "\n"
+
+
+def write_if_changed(path, text):
+    try:
+        if path.read_text() == text:
+            return False
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+    return True
+
+
+def systemctl(*args, check=False):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True, check=check)
+
+
+def managed_units():
+    """Names of ra-mcp@NAME units systemd knows (loaded or enabled)."""
+    out = systemctl("list-units", "--all", "--plain", "--no-legend", "ra-mcp@*.service").stdout
+    out += systemctl("list-unit-files", "--plain", "--no-legend", "ra-mcp@*.service").stdout
+    names = set()
+    for line in out.splitlines():
+        u = line.split()[0] if line.split() else ""
+        if u.startswith("ra-mcp@") and u.endswith(".service") and u != UNIT_TEMPLATE:
+            names.add(u[len("ra-mcp@"):-len(".service")])
+    names |= {p.name[len("ra-mcp@"):-len(".service.d")] for p in SYSTEMD.glob("ra-mcp@?*.service.d")}
+    return names
+
+
+def gc(servers, failed=(), root=RA_ROOT, home=MCP_HOME):
+    """Delete builds nothing uses any more (old pins, removed servers, old runtimes). servers: every
+    enabled local server; a failed one keeps all its builds (its unit may still run an old one)."""
+    keep = {server_dir(s, root, home) for s in servers}
+    for d in (home / "servers").glob("*/*"):
+        if d not in keep and d.parent.name not in failed:
+            shutil.rmtree(d, ignore_errors=True)
+    for d in (home / "servers").glob("*"):
+        if d.is_dir() and not any(d.iterdir()):
+            d.rmdir()
+    rt = reg.runtimes(root)
+    need_node = any(s["runtime"] == "node" for s in servers)
+    # An old runtime goes only once its replacement is complete (a failed download keeps it).
+    current = node_dir(rt, home)
+    for d in (home / "node").glob("*"):
+        if d != current and (complete(current) or not need_node) or (d == current and not need_node):
+            shutil.rmtree(d, ignore_errors=True)
+    need_bridge = any(s["transport"] == "stdio" for s in servers)
+    current = bridge_dir(root, home)
+    for d in (home / "bridge").glob("*"):
+        if d != current and (complete(current) or not need_bridge) or (d == current and not need_bridge):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def cmd_install(root=RA_ROOT, home=MCP_HOME):
+    if os.geteuid() != 0:
+        raise SystemExit("run as root (sudo agentctl install)")
+    try:
+        servers = reg.local(reg.enabled(reg.load(root)))
+    except reg.RegistryError as e:
+        log(f"error: registry invalid, nothing changed: {e}")
+        return 1
+    rt = reg.runtimes(root)
+    home.mkdir(parents=True, exist_ok=True)
+    os.chmod(home, 0o755)
+    ensure_user()
+    if servers:
+        ensure_packages()
+    failed = []
+    changed_unit = write_if_changed(SYSTEMD / UNIT_TEMPLATE, unit_text(root))
+    ready = []
+    for s in servers:
+        try:
+            if s["runtime"] == "node":
+                ensure_node(rt, home)
+            if s["transport"] == "stdio":
+                ensure_bridge(root, home)
+            _, built = ensure_server(s, rt, root, home)
+            changed = write_if_changed(SYSTEMD / f"{unit(s['name'])}.d" / "50-registry.conf", dropin_text(s, root))
+            ready.append((s, built or changed))
+        except (OSError, RuntimeError, subprocess.CalledProcessError, urllib.error.URLError, ValueError) as e:
+            log(f"error: installing {s['name']} failed: {e}")
+            failed.append(s["name"])
+    if any(s["secrets"] for s in servers):
+        SECRETS.mkdir(mode=0o700, exist_ok=True)  # under agentctl's root-only /srv/agent/secrets
+    wanted = {s["name"] for s in servers}
+    stale = sorted(managed_units() - wanted - set(failed))
+    for name in stale:
+        systemctl("disable", "--now", unit(name))
+        shutil.rmtree(SYSTEMD / f"{unit(name)}.d", ignore_errors=True)
+        log(f"stopped and disabled {unit(name)} (no longer in the registry or disabled)")
+    systemctl("daemon-reload", check=True)
+    for s, changed in ready:
+        u = unit(s["name"])
+        systemctl("enable", u)
+        active = systemctl("is-active", "--quiet", u).returncode == 0
+        if changed or changed_unit or not active:
+            r = systemctl("restart", u)
+            log(f"{'re' if active else ''}started {u}" + (f": {r.stderr.strip()}" if r.returncode else ""))
+            if r.returncode:
+                failed.append(s["name"])
+    gc(servers, set(failed), root, home)
+    return 1 if failed else 0
+
+
+# --- status ---------------------------------------------------------------------------------
+
+def _post(url, msg, session=None, timeout=10):
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+               "MCP-Protocol-Version": PROTOCOL}
+    if session:
+        headers["Mcp-Session-Id"] = session
+    req = urllib.request.Request(url, json.dumps(msg).encode(), headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (fixed http(s) URLs)
+        body = r.read().decode("utf-8", "replace")
+        sid = r.headers.get("Mcp-Session-Id") or session
+        if "text/event-stream" in r.headers.get("Content-Type", ""):
+            data = [ln[5:].strip() for ln in body.splitlines() if ln.startswith("data:")]
+            body = data[-1] if data else ""
+    return sid, (json.loads(body) if body.strip() else None)
+
+
+def probe(url, timeout=10):
+    """MCP initialize + tools/list over streamable HTTP: (tool names, None) or (None, error)."""
+    try:
+        sid, init = _post(url, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": PROTOCOL, "capabilities": {},
+            "clientInfo": {"name": "agentctl-mcp-status", "version": "1"}}}, timeout=timeout)
+        if not init or "result" not in init:
+            return None, f"initialize failed: {(init or {}).get('error')}"
+        _post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid, timeout)
+        _, listed = _post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, sid, timeout)
+        tools = [t["name"] for t in (listed or {}).get("result", {}).get("tools", [])]
+        if sid:  # end the session (stateful servers keep one per client otherwise)
+            try:
+                urllib.request.urlopen(urllib.request.Request(url, method="DELETE", headers={
+                    "Mcp-Session-Id": sid, "MCP-Protocol-Version": PROTOCOL}), timeout=timeout)
+            except (urllib.error.URLError, OSError):
+                pass
+        return tools, None
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code}"
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, str(getattr(e, "reason", e))
+
+
+def listeners(port):
+    """Local addresses something listens on for this TCP port (from `ss`)."""
+    try:
+        out = subprocess.run(["ss", "-Hltn", f"sport = :{port}"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return sorted({ln.split()[3].rsplit(":", 1)[0] for ln in out.splitlines() if len(ln.split()) >= 4})
+
+
+def server_status(s, timeout=10):
+    """Lines about one server (unit, listener, health)."""
+    tools = s["tools"]
+    out = [f"{s['name']}: {s['description']}"]
+    if s["runtime"] == "remote":
+        out.append(f"  remote {reg.url(s)}")
+    else:
+        via = " via the mcp-proxy bridge" if s["transport"] == "stdio" else ""
+        out.append(f"  {s['runtime']} {s['package']} {s['version']}, {s['transport']}{via}, {reg.url(s)}")
+    if not s["enabled"]:
+        out.append("  disabled in server.json (not installed, not registered)")
+        return out
+    if s["runtime"] != "remote":
+        state = systemctl("is-active", unit(s["name"])).stdout.strip() or "unknown"
+        out.append(f"  unit {unit(s['name'])}: {state}")
+        addrs = listeners(s["port"])
+        if addrs is not None:
+            bad = [a for a in addrs if a not in ("127.0.0.1", "[::ffff:127.0.0.1]")]
+            out.append(f"  listening on {', '.join(addrs) or 'nothing'}"
+                       + (f"  WARNING: not localhost-only ({', '.join(bad)})" if bad else ""))
+    names, err = probe(reg.url(s), timeout)
+    if err:
+        out.append(f"  health: FAILED ({err})")
+    else:
+        allowed = [n for n in names if (not tools["allow"] or n in tools["allow"]) and n not in tools["deny"]]
+        out.append(f"  health: ok, {len(names)} tools, {len(allowed)} usable by agents: {', '.join(allowed)}")
+        new = [n for n in names if tools["allow"] and n not in tools["allow"] and n not in tools["deny"]]
+        if new:
+            out.append(f"  note: tools neither allowed nor denied (not auto-approved): {', '.join(new)}")
+    return out
+
+
+def cmd_status(root=RA_ROOT):
+    try:
+        servers = reg.load(root)
+    except reg.RegistryError as e:
+        print(f"registry invalid: {e}")
+        return 1
+    if not servers:
+        print("no MCP servers in the registry (host/mcp/servers/)")
+    for s in servers:
+        print("\n".join(server_status(s)))
+    return 0
+
+
+def brief(root=RA_ROOT):
+    """One line for `agentctl status` and Telegram /host: unit state of every enabled server
+    (no HTTP probe: /host must stay fast)."""
+    try:
+        servers = reg.enabled(reg.load(root))
+    except reg.RegistryError:
+        return "MCP: registry invalid (agentctl mcp status)"
+    parts = []
+    for s in servers:
+        if s["runtime"] == "remote":
+            parts.append(f"{s['name']} remote")
+        else:
+            parts.append(f"{s['name']} {systemctl('is-active', unit(s['name'])).stdout.strip() or 'unknown'}")
+    return "MCP: " + (", ".join(parts) if parts else "none")
+
+
+def main(argv):
+    if argv[:1] == ["install"] and len(argv) == 1:
+        return cmd_install()
+    if argv[:1] == ["exec"] and len(argv) == 2:
+        cmd_exec(argv[1])
+    if argv == ["status"]:
+        return cmd_status()
+    if argv[:1] == ["package-json"] and len(argv) == 2:  # for scripts/mcp-lock.sh
+        try:
+            print(json.dumps(lock_package_json(argv[1]), indent=2))
+        except reg.RegistryError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if argv == ["brief"]:
+        print(brief())
+        return 0
+    print("usage: mcp_runtime.py install | exec NAME | status | brief | package-json NAME", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

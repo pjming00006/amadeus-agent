@@ -1,0 +1,16 @@
+{
+  "_comment": "Pinned runtimes for host/mcp servers (docs/MCP.md). Upgrade: change version + every sha256 (from https://nodejs.org/dist/<version>/SHASUMS256.txt), or bridge.version + `scripts/mcp-lock.sh bridge`.",
+  "node": {
+    "version": "v26.13.1",
+    "sha256": {
+      "arm64": "89e1853138db51e8b82d3e98ba9c0d3f2956a28e5e55ea1b7e12d25aae92d5dd",
+      "x64": "5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864"
+    }
+  },
+  "bridge": {
+    "package": "mcp-proxy",
+    "version": "0.15.0",
+    "requirements": "bridge-requirements.txt",
+    "source": "https://github.com/sparfenyuk/mcp-proxy"
+  }
+}

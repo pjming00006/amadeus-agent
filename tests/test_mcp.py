@@ -1,0 +1,602 @@
+"""Offline tests for the shared MCP servers (docs/MCP.md): the registry (host/mcp/servers,
+lib/mcp_registry.py), account registration (lib/mcp_sync.py + providers/*/mcp.py) for both
+providers and both accounts in a temporary HOME, and the runtime's command/unit/drop-in
+(lib/mcp_runtime.py). No network, no systemd, no root.
+
+Run: make test   (or: python -m unittest discover -s tests)
+"""
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import tomllib
+import unittest
+
+import support
+from support import ROOT
+import mcp_registry as reg  # noqa: E402
+import mcp_runtime as rt  # noqa: E402
+import mcp_sync  # noqa: E402
+
+HOST = ROOT / "host"
+LOCK_INTEGRITY = "sha512-AAAA"
+
+
+def node_server(name="demo", port=39150, **extra):
+    s = {"name": name, "description": "demo server", "enabled": True, "runtime": "node",
+         "package": "@demo/mcp", "version": "1.2.3", "integrity": LOCK_INTEGRITY, "bin": "demo-mcp",
+         "transport": "stdio", "port": port, "args": ["--port", "{port}", "--x", "{files}/tool"],
+         "tools": {"allow": ["read"], "deny": ["write"]}}
+    s.update(extra)
+    return s
+
+
+def node_lock(server):
+    return {"name": f"ra-mcp-{server['name']}", "lockfileVersion": 3, "packages": {
+        "": {"dependencies": {server["package"]: server["version"]}},
+        f"node_modules/{server['package']}": {"version": server["version"], "integrity": server["integrity"]},
+        "node_modules/zod": {"version": "3.0.0", "integrity": "sha512-BBBB"}}}
+
+
+class TempRoot(unittest.TestCase):
+    """A temporary RA_ROOT with the real providers, runtimes.json and bridge pins, and our own
+    servers; plus a temporary HOME."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self.tmp.name)
+        self.root = base / "root"
+        self.home = base / "home"
+        self.home.mkdir()
+        shutil.copytree(HOST / "providers", self.root / "providers")
+        (self.root / "mcp/servers").mkdir(parents=True)
+        for f in ("runtimes.json", "bridge-requirements.txt", "localhost.mjs"):
+            shutil.copy(HOST / "mcp" / f, self.root / "mcp" / f)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add(self, server, lock=True, files=("tool",)):
+        d = self.root / "mcp/servers" / server["name"]
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "server.json").write_text(json.dumps(server))
+        if lock and server.get("runtime") == "node":
+            (d / "package-lock.json").write_text(json.dumps(node_lock(server)))
+        for f in files:
+            (d / f).write_text("#!/bin/sh\n")
+        return d
+
+    def load(self):
+        return reg.load(self.root)
+
+
+class RealRegistryTest(unittest.TestCase):
+    """The committed registry: valid, pinned, and Nitan read-only without a login."""
+
+    def test_registry_is_valid(self):
+        servers = reg.load(HOST)
+        self.assertIn("nitan", [s["name"] for s in servers])
+        self.assertEqual(len({s.get("port") for s in servers if s.get("port")}),
+                         len([s for s in servers if s.get("port")]))
+
+    def test_nitan_is_pinned_and_matches_its_lock(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "nitan")
+        self.assertEqual((s["package"], s["version"]), ("@nitansde/mcp", "2.1.1"))
+        lock = json.loads((HOST / "mcp/servers/nitan/package-lock.json").read_text())["packages"]
+        self.assertEqual(lock["node_modules/@nitansde/mcp"]["integrity"], s["integrity"])
+        self.assertTrue(all(v.get("integrity") for k, v in lock.items() if k))
+        self.assertTrue(all(v.get("resolved", "").startswith("https://registry.npmjs.org/") for k, v in lock.items() if k))
+
+    def test_nitan_has_no_login_and_denies_account_tools(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "nitan")
+        text = json.dumps({k: s[k] for k in ("env", "secrets", "args")})
+        for word in ("NITAN_USERNAME", "NITAN_PASSWORD", "--username", "--password", "user_api_key"):
+            self.assertNotIn(word, text)
+        self.assertEqual(s["secrets"], [])
+        self.assertFalse(s["state"])  # read-only HOME: its /auth page can't save a login
+        self.assertIn("discourse_list_notifications", s["tools"]["deny"])
+        self.assertTrue(s["tools"]["allow"])  # allowlist: a tool added by an upgrade isn't auto-approved
+        self.assertFalse(set(s["tools"]["allow"]) & set(s["tools"]["deny"]))
+
+    def test_bridge_requirements_are_hashed_and_pinned(self):
+        b = reg.runtimes(HOST)["bridge"]
+        self.assertEqual(reg.requirements_errors(HOST / "mcp" / b["requirements"], b["package"], b["version"]), [])
+
+    def test_node_is_pinned_for_arm64(self):
+        node = reg.runtimes(HOST)["node"]
+        self.assertRegex(node["version"], r"^v\d+\.\d+\.\d+$")
+        self.assertRegex(node["sha256"]["arm64"], r"^[0-9a-f]{64}$")
+
+    def test_executables_are_shell_scripts(self):
+        # host/mcp/servers/*/* is shellchecked by make validate; executables must be scripts.
+        for s in reg.load(HOST):
+            for f in s.get("executables", []):
+                self.assertTrue((pathlib.Path(s["dir"]) / f).read_text().startswith("#!/bin/sh"), f)
+
+
+class ValidationTest(TempRoot):
+    def errors(self, server, **kw):
+        d = self.add(server, **kw)
+        return reg.validate(json.loads((d / "server.json").read_text()), d, self.root)
+
+    def test_valid_server(self):
+        self.assertEqual(self.errors(node_server()), [])
+        self.assertEqual(self.load()[0]["accounts"], ["main", "alt"])
+        self.assertEqual(self.load()[0]["providers"], ["claude", "codex"])
+
+    def test_unpinned_versions_are_rejected(self):
+        for v in ("^1.2.3", "latest", "~1.2", "1.x", ">=1", ""):
+            s = node_server(version=v)
+            self.assertTrue(any("version" in e for e in self.errors(s, lock=False)), v)
+
+    def test_secrets_never_inline(self):
+        errs = self.errors(node_server(env={"FORUM_PASSWORD": "x"}))
+        self.assertTrue(any("secrets" in e for e in errs), errs)
+        self.assertEqual(self.errors(node_server(secrets=["FORUM_PASSWORD"])), [])
+        errs = self.errors({"name": "hosted", "description": "x", "enabled": True, "runtime": "remote",
+                            "url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer x"}})
+        self.assertTrue(any("headers" in e for e in errs), errs)
+
+    def test_typos_and_bad_values(self):
+        self.assertTrue(any("unknown keys" in e for e in self.errors(node_server(enabeld=True))))
+        self.assertTrue(any("port" in e for e in self.errors(node_server(port=8080))))
+        self.assertTrue(any("placeholders" in e for e in self.errors(node_server(args=["{prot}"]))))
+        d = self.add(node_server())
+        self.assertTrue(any("directory" in e for e in reg.validate(dict(node_server(), name="other"), d, self.root)))
+        self.assertTrue(any("both" in e for e in self.errors(node_server(tools={"allow": ["a"], "deny": ["a"]}))))
+        self.assertTrue(any("providers" in e for e in self.errors(node_server(providers=["gemini"]))))
+        self.assertTrue(any("accounts" in e for e in self.errors(node_server(accounts=["team"]))))
+        self.assertTrue(any("http" in e for e in self.errors({"name": "hosted", "description": "x", "enabled": True,
+                                                              "runtime": "remote", "url": "http://x/mcp"})))
+
+    def test_lock_must_match(self):
+        s = node_server()
+        d = self.add(s)
+        lock = node_lock(s)
+        lock["packages"]["node_modules/@demo/mcp"]["integrity"] = "sha512-OTHER"
+        (d / "package-lock.json").write_text(json.dumps(lock))
+        self.assertTrue(any("integrity" in e for e in reg.validate(s, d, self.root)))
+        (d / "package-lock.json").unlink()
+        self.assertTrue(any("mcp-lock.sh" in e for e in reg.validate(s, d, self.root)))
+
+    def test_python_requirements_need_hashes(self):
+        s = {"name": "py", "description": "x", "enabled": True, "runtime": "python", "package": "demo-mcp",
+             "version": "0.1.0", "bin": "demo-mcp", "transport": "http", "port": 39160}
+        d = self.add(s, files=())
+        (d / "requirements.txt").write_text("demo-mcp==0.1.0\n")
+        self.assertTrue(any("--hash" in e for e in reg.validate(s, d, self.root)))
+        (d / "requirements.txt").write_text("demo-mcp==0.1.0 \\\n    --hash=sha256:" + "a" * 64 + "\n")
+        self.assertEqual(reg.validate(s, d, self.root), [])
+
+    def test_duplicate_ports_fail_the_whole_load(self):
+        self.add(node_server("one", 39150))
+        self.add(node_server("two", 39150))
+        with self.assertRaisesRegex(reg.RegistryError, "already used"):
+            self.load()
+
+    def test_install_hash_follows_the_pins(self):
+        d = self.add(node_server())
+        h = reg.install_hash(self.load()[0], self.root)
+        self.assertEqual(h, reg.install_hash(self.load()[0], self.root))
+        lock = json.loads((d / "package-lock.json").read_text())
+        lock["packages"]["node_modules/zod"]["version"] = "3.0.1"
+        (d / "package-lock.json").write_text(json.dumps(lock))
+        self.assertNotEqual(h, reg.install_hash(self.load()[0], self.root))
+
+    def test_lock_input_works_without_a_valid_lock(self):
+        # A new server (no lock yet) and an upgraded one (stale lock) can't load(), but can be locked.
+        s = node_server(integrity="sha512-TODO")
+        self.add(s, lock=False)
+        with self.assertRaises(reg.RegistryError):
+            self.load()
+        self.assertEqual(rt.lock_package_json("demo", self.root),
+                         {"name": "ra-mcp-demo", "private": True, "dependencies": {"@demo/mcp": "1.2.3"}})
+        d = self.add(node_server(version="1.2.4"), lock=False)
+        (d / "package-lock.json").write_text(json.dumps(node_lock(node_server())))  # still 1.2.3
+        with self.assertRaises(reg.RegistryError):
+            self.load()
+        self.assertEqual(rt.lock_package_json("demo", self.root)["dependencies"], {"@demo/mcp": "1.2.4"})
+        self.add(node_server(version="^1.2.4"), lock=False)
+        with self.assertRaisesRegex(reg.RegistryError, "exact version"):
+            rt.lock_package_json("demo", self.root)
+        with self.assertRaises(reg.RegistryError):
+            rt.lock_package_json("missing", self.root)
+
+    def test_install_hash_includes_the_localhost_preload(self):
+        self.add(node_server())
+        h = reg.install_hash(self.load()[0], self.root)
+        (self.root / "mcp/localhost.mjs").write_text("// changed\n")
+        self.assertNotEqual(h, reg.install_hash(self.load()[0], self.root))
+
+    def test_urls(self):
+        self.add(node_server())
+        self.add({"name": "hosted", "description": "x", "enabled": True, "runtime": "remote",
+                  "url": "https://mcp.example.com/mcp"}, files=())
+        urls = {s["name"]: reg.url(s) for s in self.load()}
+        self.assertEqual(urls, {"demo": "http://127.0.0.1:39150/mcp", "hosted": "https://mcp.example.com/mcp"})
+
+
+class SyncBase(TempRoot):
+    """Both providers' main + alt accounts in a temporary HOME, with hand-made content."""
+
+    def setUp(self):
+        super().setUp()
+        self.claude, self.claude_work = self.home / ".claude", self.home / ".claude-alt"
+        self.codex, self.codex_work = self.home / ".codex", self.home / ".codex-alt"
+        for d in (self.claude, self.claude_work, self.codex, self.codex_work):
+            d.mkdir()
+        self.write(self.home / ".claude.json", {"numStartups": 5, "mcpServers": {"mine": {"type": "stdio", "command": "x"}}})
+        self.write(self.claude_work / ".claude.json", {"oauthAccount": {"email": "w"}})
+        self.write(self.claude / "settings.json", {"autoMemoryDirectory": "/m", "permissions": {"allow": ["Bash(ls:*)"]}})
+        (self.claude_work / "settings.json").symlink_to(self.claude / "settings.json")
+        (self.codex / "config.toml").write_text('model = "gpt-5"\n\n[mcp_servers.mine]\ncommand = "x"\n')
+        (self.codex_work / "config.toml").write_text('model = "o3"\n')
+        self.server = node_server()
+        self.add(self.server)
+
+    @staticmethod
+    def write(path, obj):
+        path.write_text(json.dumps(obj))
+
+    def sync(self, providers=("claude", "codex")):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            failures = mcp_sync.sync(list(providers), home=self.home, root=self.root)
+        return failures, err.getvalue()
+
+    def claude_cfg(self, account="main"):
+        p = self.home / ".claude.json" if account == "main" else self.claude_work / ".claude.json"
+        return json.loads(p.read_text())
+
+    def settings(self):
+        return json.loads((self.claude / "settings.json").read_text())
+
+    def codex_cfg(self, account="main"):
+        return tomllib.loads(((self.codex if account == "main" else self.codex_work) / "config.toml").read_text())
+
+    def snapshot(self):
+        files = [self.home / ".claude.json", self.claude_work / ".claude.json", self.claude / "settings.json",
+                 self.codex / "config.toml", self.codex_work / "config.toml"]
+        return {str(f): f.read_text() for f in files}
+
+
+class SyncTest(SyncBase):
+    """Registration into claude + codex, main + alt."""
+
+    def test_registers_everywhere_and_keeps_other_keys(self):
+        self.assertEqual(self.sync()[0], 0)
+        want = {"type": "http", "url": "http://127.0.0.1:39150/mcp"}
+        for account in ("main", "alt"):
+            self.assertEqual(self.claude_cfg(account)["mcpServers"]["demo"], want)
+            c = self.codex_cfg(account)["mcp_servers"]["demo"]
+            self.assertEqual(c["url"], want["url"])
+            self.assertEqual(c["default_tools_approval_mode"], "approve")
+            self.assertEqual((c["enabled_tools"], c["disabled_tools"]), (["read"], ["write"]))
+        self.assertEqual(self.claude_cfg()["numStartups"], 5)
+        self.assertEqual(self.claude_cfg()["mcpServers"]["mine"], {"type": "stdio", "command": "x"})
+        self.assertEqual(self.claude_cfg("alt")["oauthAccount"], {"email": "w"})
+        s = self.settings()
+        self.assertEqual(s["autoMemoryDirectory"], "/m")
+        self.assertEqual(s["permissions"]["allow"], ["Bash(ls:*)", "mcp__demo__read"])
+        self.assertEqual(s["permissions"]["deny"], ["mcp__demo__write"])
+        self.assertTrue((self.claude_work / "settings.json").is_symlink())  # written through, link kept
+        self.assertEqual(self.codex_cfg()["model"], "gpt-5")
+        self.assertEqual(self.codex_cfg()["mcp_servers"]["mine"], {"command": "x"})
+        self.assertEqual(self.codex_cfg("alt")["model"], "o3")
+        self.assertEqual(mcp_sync.registrations(["claude", "codex"], home=self.home, root=self.root)["demo"],
+                         ["claude personal", "claude work", "codex personal", "codex work"])
+
+    def test_idempotent(self):
+        self.sync()
+        before = self.snapshot()
+        failures, log = self.sync()
+        self.assertEqual((failures, log), (0, ""))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_no_allowlist_allows_the_whole_server(self):
+        self.add(node_server(tools={}))
+        self.sync()
+        self.assertIn("mcp__demo", self.settings()["permissions"]["allow"])
+        self.assertNotIn("enabled_tools", self.codex_cfg()["mcp_servers"]["demo"])
+
+    def test_disabled_server_is_removed_and_only_ours(self):
+        self.sync()
+        self.add(node_server(enabled=False))
+        self.assertEqual(self.sync()[0], 0)
+        for account in ("main", "alt"):
+            self.assertNotIn("demo", self.claude_cfg(account).get("mcpServers", {}))
+            self.assertNotIn("demo", self.codex_cfg(account).get("mcp_servers", {}))
+        self.assertEqual(self.claude_cfg()["mcpServers"], {"mine": {"type": "stdio", "command": "x"}})
+        self.assertEqual(self.settings()["permissions"]["allow"], ["Bash(ls:*)"])
+        self.assertEqual(self.settings()["permissions"]["deny"], [])
+        self.assertEqual(self.codex_cfg()["mcp_servers"], {"mine": {"command": "x"}})
+        self.assertNotIn("remote-agent MCP", (self.codex_work / "config.toml").read_text())
+        self.assertEqual(self.codex_cfg("alt"), {"model": "o3"})
+
+    def test_deleted_server_is_removed(self):
+        self.sync()
+        shutil.rmtree(self.root / "mcp/servers/demo")
+        self.sync()
+        self.assertNotIn("demo", self.claude_cfg()["mcpServers"])
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+    def test_hand_added_entries_are_never_touched(self):
+        # The owner defined "demo" themselves (claude personal, codex personal) and keeps a rule.
+        cfg = self.claude_cfg()
+        cfg["mcpServers"]["demo"] = {"type": "http", "url": "http://elsewhere/mcp"}
+        self.write(self.home / ".claude.json", cfg)
+        s = self.settings()
+        s["permissions"]["deny"] = ["mcp__demo__write"]
+        self.write(self.claude / "settings.json", s)
+        (self.codex / "config.toml").write_text('[mcp_servers.demo]\nurl = "http://elsewhere/mcp"\n')
+        self.sync()
+        self.assertEqual(self.claude_cfg()["mcpServers"]["demo"]["url"], "http://elsewhere/mcp")
+        self.assertEqual(self.codex_cfg()["mcp_servers"]["demo"]["url"], "http://elsewhere/mcp")
+        self.assertEqual(self.codex_cfg("alt")["mcp_servers"]["demo"]["url"], "http://127.0.0.1:39150/mcp")
+        # Disabling it removes nothing of theirs, including the deny rule they had.
+        self.add(node_server(enabled=False))
+        self.sync()
+        self.assertEqual(self.claude_cfg()["mcpServers"]["demo"]["url"], "http://elsewhere/mcp")
+        self.assertEqual(self.codex_cfg()["mcp_servers"]["demo"]["url"], "http://elsewhere/mcp")
+        self.assertEqual(self.settings()["permissions"]["deny"], ["mcp__demo__write"])
+
+    def test_entry_changed_by_hand_is_kept_on_removal(self):
+        self.sync()
+        cfg = self.claude_cfg()
+        cfg["mcpServers"]["demo"]["url"] = "http://127.0.0.1:1/mcp"
+        self.write(self.home / ".claude.json", cfg)
+        self.add(node_server(enabled=False))
+        self.sync()
+        self.assertEqual(self.claude_cfg()["mcpServers"]["demo"]["url"], "http://127.0.0.1:1/mcp")
+
+    def test_accounts_and_providers_filters(self):
+        (self.claude_work / "settings.json").unlink()  # a alt account with its own settings
+        self.add(node_server(accounts=["main"], providers=["claude"]))
+        self.sync()
+        self.assertIn("demo", self.claude_cfg()["mcpServers"])
+        self.assertNotIn("demo", self.claude_cfg("alt").get("mcpServers", {}))
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+    def test_work_account_without_dir_is_skipped_then_added(self):
+        shutil.rmtree(self.codex_work)
+        self.sync()
+        self.assertFalse(self.codex_work.exists())
+        self.codex_work.mkdir()
+        self.sync()
+        self.assertIn("demo", self.codex_cfg("alt")["mcp_servers"])
+
+    def test_work_account_gets_shared_settings_linked(self):
+        (self.claude_work / "settings.json").unlink()
+        (self.codex_work / "config.toml").unlink()
+        self.sync()
+        self.assertTrue((self.claude_work / "settings.json").is_symlink())
+        self.assertTrue((self.codex_work / "config.toml").is_symlink())
+        self.assertIn("demo", self.codex_cfg("alt")["mcp_servers"])
+
+    def test_missing_files_are_created(self):
+        (self.home / ".claude.json").unlink()
+        (self.codex / "config.toml").unlink()
+        self.sync()
+        self.assertIn("demo", self.claude_cfg()["mcpServers"])
+        self.assertIn("demo", self.codex_cfg()["mcp_servers"])
+
+    def test_only_given_providers(self):
+        self.sync(["claude"])
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+    def test_broken_config_is_left_alone(self):
+        (self.codex / "config.toml").write_text("not = [valid\n")
+        failures, log = self.sync()
+        self.assertEqual(failures, 1)
+        self.assertIn("codex/personal", log)
+        self.assertEqual((self.codex / "config.toml").read_text(), "not = [valid\n")
+        self.assertIn("demo", self.codex_cfg("alt")["mcp_servers"])  # other accounts still done
+
+    def test_invalid_registry_changes_nothing(self):
+        before = self.snapshot()
+        self.add(node_server("other", 39150))  # duplicate port
+        with self.assertRaises(reg.RegistryError):
+            self.sync()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_inline_owner_mcp_table_is_not_broken(self):
+        (self.codex / "config.toml").write_text('mcp_servers = { mine = { command = "x" } }\n')
+        failures, _ = self.sync()
+        self.assertEqual(failures, 1)  # merging would produce invalid TOML: left alone
+        self.assertEqual(self.codex_cfg()["mcp_servers"], {"mine": {"command": "x"}})
+
+
+class CodexOwnershipTest(SyncBase):
+    """Codex: only our tables change, wherever Codex or the owner put other content."""
+
+    def codex_text(self):
+        return (self.codex / "config.toml").read_text()
+
+    def test_tables_added_around_ours_are_kept(self):
+        self.sync()
+        # What `codex mcp add` / project trust would do: tables right after ours, no blank line.
+        (self.codex / "config.toml").write_text(self.codex_text().rstrip("\n") + '\n[mcp_servers.added]\nurl = "http://x/mcp"\n'
+                                                '[projects."/w"]\ntrust_level = "trusted"\n')
+        failures, _ = self.sync()
+        self.assertEqual(failures, 0)
+        cfg = self.codex_cfg()
+        self.assertEqual(cfg["mcp_servers"]["added"], {"url": "http://x/mcp"})
+        self.assertEqual(cfg["projects"], {"/w": {"trust_level": "trusted"}})
+        self.assertIn("demo", cfg["mcp_servers"])
+        self.add(node_server(enabled=False))
+        self.assertEqual(self.sync()[0], 0)
+        cfg = self.codex_cfg()
+        self.assertEqual(set(cfg["mcp_servers"]), {"mine", "added"})
+        self.assertEqual(cfg["projects"], {"/w": {"trust_level": "trusted"}})
+        self.assertEqual(cfg["model"], "gpt-5")
+        self.assertNotIn("remote-agent MCP server", self.codex_text())
+
+    def test_content_right_after_our_table_and_updates(self):
+        self.sync()
+        (self.codex / "config.toml").write_text(self.codex_text() + '[profiles.fast]\nmodel = "o4"\n')
+        self.add(node_server(tools={"allow": ["read", "list"], "deny": []}))
+        self.assertEqual(self.sync()[0], 0)
+        cfg = self.codex_cfg()
+        self.assertEqual(cfg["profiles"], {"fast": {"model": "o4"}})
+        self.assertEqual(cfg["mcp_servers"]["demo"]["enabled_tools"], ["read", "list"])
+        self.assertNotIn("disabled_tools", cfg["mcp_servers"]["demo"])
+
+    def test_our_sub_tables_go_with_ours(self):
+        self.sync()
+        (self.codex / "config.toml").write_text(self.codex_text() + '\n[mcp_servers.demo.env]\nX = "1"\n')
+        self.add(node_server(enabled=False))
+        self.sync()
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+    def test_marker_keeps_ownership_without_state(self):
+        self.sync()
+        mcp_sync.state_path(self.home).unlink()
+        self.add(node_server(port=39151))
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.codex_cfg()["mcp_servers"]["demo"]["url"], "http://127.0.0.1:39151/mcp")
+
+    def test_shared_work_config_gets_the_union_once(self):
+        (self.codex_work / "config.toml").unlink()
+        (self.codex_work / "config.toml").symlink_to(self.codex / "config.toml")
+        for accts in (["main"], ["alt"]):
+            self.add(node_server(accounts=accts))
+            _, log = self.sync(["codex"])
+            self.assertIn("demo", self.codex_cfg()["mcp_servers"], accts)
+            self.assertLessEqual(log.count("MCP servers in"), 1, log)  # one write for both accounts
+            self.assertEqual(self.sync(["codex"]), (0, ""), accts)  # stable
+            self.assertTrue((self.codex_work / "config.toml").is_symlink())
+        self.add(node_server(enabled=False))
+        self.sync(["codex"])
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+
+class RuntimeTest(TempRoot):
+    def setUp(self):
+        super().setUp()
+        self.mcp_home = pathlib.Path(self.tmp.name) / "opt"
+        self.add(node_server(secrets=["DEMO_TOKEN"], env={"DEMO_MODE": "ro"}))
+        self.server = self.load()[0]
+
+    def install_fake(self):
+        inst = rt.server_dir(self.server, self.root, self.mcp_home)
+        pkg = inst / "node_modules/@demo/mcp"
+        pkg.mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"bin": {"demo-mcp": "dist/index.js"}}))
+        (inst / rt.COMPLETE).write_text("x")
+        return inst
+
+    def test_not_installed(self):
+        with self.assertRaisesRegex(SystemExit, "not installed"):
+            rt.command(self.server, {"DEMO_TOKEN": "t"}, self.root, self.mcp_home)
+
+    def test_command_is_bridged_localhost_and_clean(self):
+        inst = self.install_fake()
+        argv, env = rt.command(self.server, {"DEMO_TOKEN": "t", "AWS_SECRET": "no", "OTHER": "no"},
+                               self.root, self.mcp_home)
+        bridge = rt.bridge_dir(self.root, self.mcp_home) / "venv/bin/mcp-proxy"
+        self.assertEqual(argv[:7], [str(bridge), "--host", "127.0.0.1", "--port", "39150", "--pass-environment", "--"])
+        self.assertEqual(argv[8], f"--import=file://{inst}/localhost.mjs")
+        self.assertEqual(argv[9], str(inst / "node_modules/@demo/mcp/dist/index.js"))
+        self.assertEqual(argv[10:], ["--port", "39150", "--x", f"{inst}/files/tool"])
+        self.assertEqual(env["HOME"], "/nonexistent")
+        self.assertEqual((env["DEMO_TOKEN"], env["DEMO_MODE"]), ("t", "ro"))
+        self.assertNotIn("AWS_SECRET", env)
+        self.assertNotIn("OTHER", env)
+
+    def test_missing_secret_is_a_clear_error(self):
+        self.install_fake()
+        with self.assertRaisesRegex(SystemExit, "DEMO_TOKEN"):
+            rt.command(self.server, {}, self.root, self.mcp_home)
+
+    def test_gc_keeps_what_may_still_run(self):
+        home, r = self.mcp_home, reg.runtimes(self.root)
+        cur = rt.server_dir(self.server, self.root, home)
+        old, gone, other_failed = home / "servers/demo/old", home / "servers/gone/x", home / "servers/broken/y"
+        node_old = home / "node/v0.0.1"
+        for d in (cur, old, gone, other_failed, node_old, rt.node_dir(r, home)):
+            d.mkdir(parents=True)
+        (node_old / rt.COMPLETE).write_text("x")  # the new Node isn't complete: keep the old one
+        rt.gc([self.server], {"broken"}, self.root, home)
+        self.assertTrue(cur.is_dir())
+        self.assertFalse(old.exists())
+        self.assertFalse(gone.parent.exists())
+        self.assertTrue(other_failed.is_dir())
+        self.assertTrue(node_old.is_dir())
+        (rt.node_dir(r, home) / rt.COMPLETE).write_text("x")
+        rt.gc([self.server], set(), self.root, home)
+        self.assertFalse(node_old.exists())
+        self.assertTrue(rt.node_dir(r, home).is_dir())
+        rt.gc([], set(), self.root, home)  # nothing needs Node or the bridge any more
+        self.assertEqual(list((home / "node").glob("*")), [])
+
+    def test_dropin(self):
+        text = rt.dropin_text(self.server, self.root)
+        self.assertIn("MemoryMax=300M", text)
+        self.assertIn("EnvironmentFile=-/srv/agent/secrets/mcp/demo.env", text)
+        self.assertNotIn("StateDirectory", text)
+        self.add(node_server(state=True))
+        self.assertIn("StateDirectory=ra-mcp/demo", rt.dropin_text(self.load()[0], self.root))
+        self.add(node_server())
+        self.assertNotIn("EnvironmentFile", rt.dropin_text(self.load()[0], self.root))
+
+    def test_unit_is_hardened(self):
+        text = (HOST / "systemd/ra-mcp@.service").read_text()
+        for line in ("User=ra-mcp", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
+                     "PrivateTmp=yes", "MemoryMax=", "Restart=on-failure", "CapabilityBoundingSet=",
+                     "ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i"):
+            self.assertIn(line, text)
+        self.assertRegex(text, r"InaccessiblePaths=.*/srv/agent")
+        self.assertNotIn("User=agent", text)
+
+
+class WiringTest(unittest.TestCase):
+    def test_agentctl_installs_and_reports(self):
+        text = (HOST / "bin/agentctl").read_text()
+        self.assertIn("ensure_mcp\n", text.split("cmd_install()", 1)[1].split("\n}\n", 1)[0])
+        self.assertIn("mcp) cmd_mcp", text)
+        self.assertIn('python3 -I "$1/lib/mcp_sync.py" sync', text)
+
+    def test_login_registers_the_new_account(self):
+        login = (HOST / "bin/agentctl").read_text().split("cmd_login()", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(login.count("login_mcp_sync"), 2)  # both the plain and the Remote Control path
+
+    def test_reviewers_load_no_mcp_servers(self):
+        claude = (HOST / "providers/claude/provider.sh").read_text()
+        ro = claude.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("else", 1)[0]
+        self.assertIn("--strict-mcp-config", ro)
+        codex = (HOST / "providers/codex/provider.sh").read_text()
+        ro = codex.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("else", 1)[0]
+        self.assertIn('mcp_servers.$mcp.enabled=false', ro)
+
+    def test_codex_mcp_names_lists_every_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, "config.toml").write_text(
+                '[mcp_servers.nitan]\nurl = "x"\n[mcp_servers.mine]\ncommand = "y"\n[mcp_servers."bad name"]\ncommand = "z"\n')
+            script = f". '{HOST}/lib/common.sh'; . '{HOST}/providers/codex/provider.sh'; codex_mcp_names"
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                 env={"PATH": os.environ["PATH"], "HOME": d, "RA_ACCOUNT_DIR": d}).stdout
+        self.assertEqual(out.split(), ["nitan", "mine"])
+
+    def test_dev_jobs_are_told_mcp_output_is_data(self):
+        support.stub_boto3()
+        import dev_jobs  # noqa: PLC0415
+        self.assertIn("MCP tools included", dev_jobs.DEV_RULES)
+
+    def test_agents_are_told_mcp_output_is_data(self):
+        text = (HOST / "lib/agent-tasks.md").read_text()
+        self.assertIn("MCP", text)
+        self.assertIn("mcp__nitan__", text)
+
+    def test_every_provider_has_registration(self):
+        for p in reg.known_providers(HOST):
+            mod = mcp_sync.load_provider(p, HOST)
+            self.assertTrue(mod and callable(mod.sync) and callable(mod.registered), p)
+
+
+if __name__ == "__main__":
+    unittest.main()
