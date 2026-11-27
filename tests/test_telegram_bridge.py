@@ -103,6 +103,12 @@ class BridgeTest(unittest.TestCase):
         self.bridge.start()
 
     def tearDown(self):
+        # The worker writes the idle marker into tmp *after* sending a turn's reply, so a
+        # test that stops at "reply sent" can race cleanup ("Directory not empty" in CI).
+        # Let the worker finish its turn first.
+        end = time.monotonic() + 10
+        while not self.idle() and time.monotonic() < end:
+            time.sleep(0.01)
         for k, v in self.saved.items():
             setattr(tb, k, v)
         self.tmp.cleanup()
