@@ -262,6 +262,15 @@ def package_json(server):
             "dependencies": {server["package"]: server["version"]}}
 
 
+def lock_package_json(name, root=RA_ROOT):
+    """package_json() for mcp-lock.sh, from the server's own server.json only (its lock may be
+    missing or stale: that's why it is being locked)."""
+    runtime, package, version = reg.lock_input(name, root)
+    if runtime != "node":
+        raise reg.RegistryError(f"{name} is a {runtime} server: no package.json")
+    return package_json({"name": name, "package": package, "version": version})
+
+
 def ensure_server(server, rt, root=RA_ROOT, home=MCP_HOME):
     d = server_dir(server, root, home)
     if complete(d):
@@ -538,7 +547,11 @@ def main(argv):
     if argv == ["status"]:
         return cmd_status()
     if argv[:1] == ["package-json"] and len(argv) == 2:  # for scripts/mcp-lock.sh
-        print(json.dumps(package_json(find(argv[1])), indent=2))
+        try:
+            print(json.dumps(lock_package_json(argv[1]), indent=2))
+        except reg.RegistryError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         return 0
     if argv == ["brief"]:
         print(brief())

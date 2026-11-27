@@ -240,7 +240,7 @@ flowchart LR
   reg["host/mcp/servers/&lt;name&gt;/<br/>server.json + lock"] --> rt["lib/mcp_runtime.py install<br/>(root, agentctl install)"]
   rt --> unit["ra-mcp@&lt;name&gt;.service<br/>user ra-mcp · 127.0.0.1:&lt;port&gt;/mcp<br/>(stdio servers behind mcp-proxy)"]
   reg --> sync["lib/mcp_sync.py<br/>(agent user) + providers/*/mcp.py"]
-  sync --> acc["claude main/alt: user-scope mcpServers + permissions<br/>codex main/alt: [mcp_servers.*] block in config.toml"]
+  sync --> acc["claude main/alt: user-scope mcpServers + permissions<br/>codex main/alt: marked [mcp_servers.*] tables in config.toml"]
   acc -->|"chats, tasks, dev jobs,<br/>Remote Control"| unit
 ```
 
@@ -251,7 +251,9 @@ flowchart LR
 - Pinned: Node (sha256, `host/mcp/runtimes.json`), each package (exact version + integrity +
   `package-lock.json`, `npm ci --ignore-scripts` as `ra-mcp`), the bridge (`pip --require-hashes`). Builds go to
   `/opt/ra-mcp/`, root-owned.
-- Registration is idempotent and removes only what it added; hand-added servers and rules stay. Tool
+- Registration is idempotent and removes only what it added; hand-added servers, tables and rules stay
+  (a alt account sharing the main `config.toml` gets the union of both accounts' servers). It runs at
+  every install and after `agentctl login`. Dev-job reviewers load no MCP servers. Tool
   approvals (Claude `permissions.allow`/`deny`, Codex `default_tools_approval_mode = "approve"` +
   `enabled_tools`/`disabled_tools`) are only for the managed servers' allowed tools, so headless runs don't block.
 - `agentctl mcp status` shows unit, listener, an MCP initialize + `tools/list` health check, and the accounts
@@ -1029,7 +1031,7 @@ Everything after that goes through `make deploy`.
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
 | Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read; these three scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
-| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist) |
+| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates

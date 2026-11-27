@@ -14,9 +14,14 @@ those user-level configs, so nothing else needs to pass MCP flags.
 providers/<name>/mcp.py contract (provider-specific file formats stay in the provider's dir):
   sync(ctx, servers, state) -> state   write the config; return the new state to keep
   registered(ctx) -> set of names      MCP server names the account's config has (any origin)
+  SHARED (optional)                    files the alt account links from the main one; linked
+                                       first when missing (lib/common.sh share_into does the same)
+  config_file(ctx) (optional)          the one file sync writes: accounts where it is the same real
+                                       file (the default alt-account symlink) are synced ONCE, with
+                                       the union of their servers (per-account filters can't apply
+                                       to a shared file); the state is kept for each of them
 ctx: account, account_dir, personal_dir, home (pathlib.Path), log(msg), write_text(path, text)
-     (atomic, keeps the mode and follows a symlink to its target), read_text(path) -> str or None,
-     share(name): call before writing a file the main and alt accounts share (settings).
+     (atomic, keeps the mode and follows a symlink to its target), read_text(path) -> str or None.
 servers: [{"name", "url", "allow", "deny", "startup_timeout_sec", "headers"}], the wanted ones.
 state: what this provider's sync returned last time for this account (JSON; {} at first), kept
 in ~/.local/state/remote-agent/mcp-sync.json, so it can tell its own entries from the owner's.
@@ -103,8 +108,27 @@ def contexts(provider, home=None, root=RA_ROOT):
             continue
         ctx = types.SimpleNamespace(account=account, account_dir=d, personal_dir=personal, home=home,
                                     log=log, write_text=write_text, read_text=read_text)
-        ctx.share = lambda name, ctx=ctx: share(ctx, name)
         yield account, ctx
+
+
+def groups(mod, provider, home=None, root=RA_ROOT):
+    """The provider's accounts as [[(account, ctx), ...]]: one group per config file. With
+    mod.config_file(ctx) (codex), accounts whose file is the same real file (a alt account links
+    the personal one, lib/common.sh share_into) form one group and are synced once. mod.SHARED
+    names are linked into a alt account that has none first, as share_into would."""
+    out, by_file = [], {}
+    for account, ctx in contexts(provider, home, root):
+        for name in getattr(mod, "SHARED", ()):
+            share(ctx, name)
+        key = os.path.realpath(mod.config_file(ctx)) if hasattr(mod, "config_file") else None
+        if key is not None and key in by_file:
+            by_file[key].append((account, ctx))
+            continue
+        group = [(account, ctx)]
+        out.append(group)
+        if key is not None:
+            by_file[key] = group
+    return out
 
 
 def desired(servers, provider, account):
@@ -128,13 +152,23 @@ def sync(providers, home=None, root=RA_ROOT):
         if mod is None:
             log(f"{p}: no providers/{p}/mcp.py; its agents get no MCP servers")
             continue
-        for account, ctx in contexts(p, home, root):
-            key = f"{p}/{account}"
+        for group in groups(mod, p, home, root):
+            keys = [f"{p}/{a}" for a, _ in group]
+            ctx = group[0][1]
+            wanted = {}
+            for a, _ in group:  # accounts sharing one config file get the union of their servers
+                wanted.update({s["name"]: s for s in desired(servers, p, a)})
+            prev = {}
+            for k in keys:
+                for field, v in all_state.get(k, {}).items():
+                    prev[field] = sorted(set(prev.get(field, [])) | set(v)) if isinstance(v, list) else v
             try:
-                all_state[key] = mod.sync(ctx, desired(servers, p, account), all_state.get(key, {}))
+                new = mod.sync(ctx, list(wanted.values()), prev if len(keys) > 1 else all_state.get(keys[0], {}))
+                for k in keys:
+                    all_state[k] = new
             except Exception as e:  # noqa: BLE001 (one broken account mustn't stop the others)
                 failures += 1
-                log(f"warning: {key}: {type(e).__name__}: {e}; left as it was")
+                log(f"warning: {'+'.join(keys)}: {type(e).__name__}: {e}; left as it was")
     sp.parent.mkdir(parents=True, exist_ok=True)
     write_text(sp, json.dumps(all_state, indent=2, sort_keys=True) + "\n")
     return failures

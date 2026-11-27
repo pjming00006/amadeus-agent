@@ -59,4 +59,5 @@ EOF
   remote) echo "$name is a remote server: nothing to pin" ;;
   *) echo "unknown runtime $runtime" >&2; exit 1 ;;
 esac
+echo "next: put the version/integrity above into $dir/server.json (if it changed); registry check:"
 python3 -I host/lib/mcp_registry.py check

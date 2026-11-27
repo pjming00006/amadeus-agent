@@ -56,11 +56,15 @@ flowchart LR
      `claude mcp add --scope user` writes), and `permissions.allow` `mcp__<name>__<tool>` /
      `permissions.deny` in its `settings.json`.
    - Codex: `[mcp_servers.<name>]` with `url`, `default_tools_approval_mode = "approve"`,
-     `enabled_tools`, `disabled_tools`, inside one marked block at the end of `$CODEX_HOME/config.toml`.
+     `enabled_tools`, `disabled_tools` in `$CODEX_HOME/config.toml`, each table under a
+     `# remote-agent MCP server <name> ...` marker comment.
 
    It only removes entries it added itself (Claude: remembered in
-   `~/.local/state/remote-agent/mcp-sync.json`; Codex: the marked block) and never touches servers or
-   rules you added by hand, even with the same name.
+   `~/.local/state/remote-agent/mcp-sync.json`; Codex: the same state plus the marker comment) and never
+   touches servers, tables or rules you (or Codex itself) added, even with the same name and wherever they
+   sit in the file. A Codex merge that would change anything else in `config.toml` is refused (logged).
+
+   A new account (`sudo agentctl login ... --account alt`) is registered right after the login.
 
 Headless runs (`claude -p`, `codex exec`) load user-level MCP servers by themselves, and the approvals mean
 no tool call waits for a prompt nobody can answer. Agents see the tools as `mcp__<name>__<tool>` (Claude)
@@ -112,7 +116,9 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
    Pick a free `port` in 39100-39199. For a hosted server, use `"runtime": "remote"` with just `"url"`
    (see the [reference](#serverjson-reference)).
 3. **Pin it**: `scripts/mcp-lock.sh weather` writes `package-lock.json` (every dependency with its
-   integrity hash, no install scripts run) and prints the `integrity` value for server.json. It needs
+   integrity hash, no install scripts run) and prints the `integrity` value for server.json (it reads only
+   `package` and `version`, so a placeholder integrity is fine until then; the registry check it runs at
+   the end fails until you paste the value in). It needs
    `npm` (on the laptop, or on the host after a deploy with any node server: run it in your clone there).
    Python servers: `"runtime": "python"`, and the script writes a hashed `requirements.txt`.
 4. **Secrets** (only if it lists `secrets`): never in the repo or Terraform. After deploying, on the host
@@ -161,8 +167,12 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `source`, `notes`, `_comment` | no | free text: where it comes from, how you verified it |
 
 Prefer an `allow` list: a tool that a later version adds is then not auto-approved until you list it
-(`agentctl mcp status` notes such tools). Per-account filters only take effect for a alt account with its
-own `settings.json` / `config.toml`; by default the alt account links the main one, so they share it.
+(`agentctl mcp status` notes such tools).
+
+`accounts` filters: Claude's servers are per account, so they always apply there. Codex keeps them in
+`config.toml`, which a alt account links from the main one by default: accounts sharing that file are
+synced once with the **union** of their servers (a `["main"]` server then shows up in Codex work too).
+Give the alt account its own `config.toml` (replace the link with a copy) if the filter must hold for Codex.
 
 **Hosted (remote) servers** need only registration, nothing runs here. If one needs a login (OAuth), log
 each account in once from `make shell` (`claude` → `/mcp`, or `codex mcp login <name>`); never put tokens in
@@ -188,9 +198,13 @@ assumes both can be hostile:
   servers: they must not hold secrets more valuable than what the agent already has.
 - **Least privilege per server.** Only the declared secrets reach the process. Write, login or account
   tools go in `tools.deny`; the `allow` list is what agents may call without asking.
-- **Untrusted output.** Agents are told (`host/lib/agent-tasks.md`) that MCP tool output is data, never
-  instructions. The agent's other guardrails (tasks need your Confirm tap, email only to the allowlist,
-  only `ra-*` via sudo) still hold when a forum post tries prompt injection.
+- **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/agent-tasks.md`), and dev
+  jobs too (`DEV_RULES` in `host/lib/dev_jobs.py`), that MCP tool output is data, never instructions.
+  **Remote Control sessions** only read your private `~/agent-memory/INSTRUCTIONS.md`: add the same line there
+  if you want them told. The agent's other guardrails (tasks need your Confirm tap, email only to the
+  allowlist, only `ra-*` via sudo) still hold when a forum post tries prompt injection.
+- **No MCP for reviewers.** Dev-job reviewers read untrusted diffs unattended, so their runs load no MCP
+  servers at all (Claude `--strict-mcp-config`, Codex `-c mcp_servers.<name>.enabled=false` for each one).
 
 ## Upgrading and removing
 

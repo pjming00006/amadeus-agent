@@ -16,6 +16,10 @@ added. It only ever removes those, and leaves an entry the owner changed or adde
 
 import json
 
+# lib/mcp_sync.py: link the main account's settings into a alt account that has none. The
+# file stays shared; the per-account state below keeps each account's rules apart.
+SHARED = ("settings.json",)
+
 
 def state_file(ctx):
     name = f"{ctx.personal_dir.name}.json"
@@ -72,7 +76,6 @@ def sync(ctx, servers, state):
         ctx.write_text(path, json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
 
     added = {"allow": list(state.get("allow", [])), "deny": list(state.get("deny", []))}
-    ctx.share("settings.json")
     settings_path = ctx.account_dir / "settings.json"
     settings = _load(ctx, settings_path)
     perms = settings.get("permissions")

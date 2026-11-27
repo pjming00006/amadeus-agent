@@ -109,7 +109,9 @@ provider_chat() {
   if [ "${RA_READONLY:-}" = 1 ]; then
     # Read-only reviewer: only these tools exist, and dontAsk refuses every Bash command
     # that isn't on the allowlist (no editing via the shell, no commit, no push).
-    args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk
+    # --strict-mcp-config without --mcp-config: no MCP servers at all (the shared ones are
+    # auto-approved in settings.json; an unattended reviewer of untrusted diffs gets none).
+    args+=(--tools "Read,Grep,Glob,Bash" --permission-mode dontAsk --strict-mcp-config
       --allowedTools Read Grep Glob "Bash(git diff:*)" "Bash(git log:*)" "Bash(git show:*)"
       "Bash(git status:*)" "Bash(make validate)")
     local model; model=$(setting review_model claude-sonnet-5-5)

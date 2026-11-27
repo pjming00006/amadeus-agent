@@ -234,6 +234,27 @@ def requirements_errors(path, package=None, version=None):
     return []
 
 
+def lock_input(name, root=RA_ROOT):
+    """(package, version) of one node/python server, from its server.json alone: what
+    scripts/mcp-lock.sh pins. Unlike load(), a missing or stale lock file is fine here (a new or
+    upgraded server has none yet); raises RegistryError for what would make the lock wrong."""
+    path = servers_dir(root) / name / "server.json"
+    try:
+        entry = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise RegistryError(f"{path}: {e}") from e
+    if not isinstance(entry, dict) or entry.get("name") != name:
+        raise RegistryError(f"{path}: \"name\" must be {name!r}")
+    if entry.get("runtime") not in ("node", "python"):
+        raise RegistryError(f"{name}: runtime {entry.get('runtime')!r} has nothing to lock")
+    package, version = entry.get("package"), entry.get("version")
+    if not isinstance(package, str) or not package:
+        raise RegistryError(f"{name}: package: required")
+    if not isinstance(version, str) or not EXACT_VERSION_RE.match(version):
+        raise RegistryError(f"{name}: version {version!r}: an exact version (no ranges, no latest)")
+    return entry["runtime"], package, version
+
+
 def load(root=RA_ROOT):
     """Every server.json, validated, sorted by name. Raises RegistryError listing all problems."""
     root = pathlib.Path(root)
@@ -303,6 +324,8 @@ def install_hash(server, root=RA_ROOT):
     d = pathlib.Path(server["dir"])
     for f in sorted(p for p in d.rglob("*") if p.is_file()):
         h.update(str(f.relative_to(d)).encode() + b"\0" + f.read_bytes() + b"\0")
+    if server.get("runtime") == "node":  # copied into every node build
+        h.update((pathlib.Path(root) / MCP_DIR / "localhost.mjs").read_bytes())
     if server.get("transport") == "stdio":
         h.update((pathlib.Path(root) / MCP_DIR / rt["bridge"]["requirements"]).read_bytes())
     return h.hexdigest()[:16]

@@ -9,12 +9,15 @@ Run: make test   (or: python -m unittest discover -s tests)
 import contextlib
 import io
 import json
+import os
 import pathlib
 import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
 
+import support
 from support import ROOT
 import mcp_registry as reg  # noqa: E402
 import mcp_runtime as rt  # noqa: E402
@@ -185,6 +188,31 @@ class ValidationTest(TempRoot):
         (d / "package-lock.json").write_text(json.dumps(lock))
         self.assertNotEqual(h, reg.install_hash(self.load()[0], self.root))
 
+    def test_lock_input_works_without_a_valid_lock(self):
+        # A new server (no lock yet) and an upgraded one (stale lock) can't load(), but can be locked.
+        s = node_server(integrity="sha512-TODO")
+        self.add(s, lock=False)
+        with self.assertRaises(reg.RegistryError):
+            self.load()
+        self.assertEqual(rt.lock_package_json("demo", self.root),
+                         {"name": "ra-mcp-demo", "private": True, "dependencies": {"@demo/mcp": "1.2.3"}})
+        d = self.add(node_server(version="1.2.4"), lock=False)
+        (d / "package-lock.json").write_text(json.dumps(node_lock(node_server())))  # still 1.2.3
+        with self.assertRaises(reg.RegistryError):
+            self.load()
+        self.assertEqual(rt.lock_package_json("demo", self.root)["dependencies"], {"@demo/mcp": "1.2.4"})
+        self.add(node_server(version="^1.2.4"), lock=False)
+        with self.assertRaisesRegex(reg.RegistryError, "exact version"):
+            rt.lock_package_json("demo", self.root)
+        with self.assertRaises(reg.RegistryError):
+            rt.lock_package_json("missing", self.root)
+
+    def test_install_hash_includes_the_localhost_preload(self):
+        self.add(node_server())
+        h = reg.install_hash(self.load()[0], self.root)
+        (self.root / "mcp/localhost.mjs").write_text("// changed\n")
+        self.assertNotEqual(h, reg.install_hash(self.load()[0], self.root))
+
     def test_urls(self):
         self.add(node_server())
         self.add({"name": "hosted", "description": "x", "enabled": True, "runtime": "remote",
@@ -193,8 +221,8 @@ class ValidationTest(TempRoot):
         self.assertEqual(urls, {"demo": "http://127.0.0.1:39150/mcp", "hosted": "https://mcp.example.com/mcp"})
 
 
-class SyncTest(TempRoot):
-    """Registration into claude + codex, main + alt."""
+class SyncBase(TempRoot):
+    """Both providers' main + alt accounts in a temporary HOME, with hand-made content."""
 
     def setUp(self):
         super().setUp()
@@ -235,6 +263,10 @@ class SyncTest(TempRoot):
         files = [self.home / ".claude.json", self.claude_work / ".claude.json", self.claude / "settings.json",
                  self.codex / "config.toml", self.codex_work / "config.toml"]
         return {str(f): f.read_text() for f in files}
+
+
+class SyncTest(SyncBase):
+    """Registration into claude + codex, main + alt."""
 
     def test_registers_everywhere_and_keeps_other_keys(self):
         self.assertEqual(self.sync()[0], 0)
@@ -379,6 +411,70 @@ class SyncTest(TempRoot):
         self.assertEqual(self.codex_cfg()["mcp_servers"], {"mine": {"command": "x"}})
 
 
+class CodexOwnershipTest(SyncBase):
+    """Codex: only our tables change, wherever Codex or the owner put other content."""
+
+    def codex_text(self):
+        return (self.codex / "config.toml").read_text()
+
+    def test_tables_added_around_ours_are_kept(self):
+        self.sync()
+        # What `codex mcp add` / project trust would do: tables right after ours, no blank line.
+        (self.codex / "config.toml").write_text(self.codex_text().rstrip("\n") + '\n[mcp_servers.added]\nurl = "http://x/mcp"\n'
+                                                '[projects."/w"]\ntrust_level = "trusted"\n')
+        failures, _ = self.sync()
+        self.assertEqual(failures, 0)
+        cfg = self.codex_cfg()
+        self.assertEqual(cfg["mcp_servers"]["added"], {"url": "http://x/mcp"})
+        self.assertEqual(cfg["projects"], {"/w": {"trust_level": "trusted"}})
+        self.assertIn("demo", cfg["mcp_servers"])
+        self.add(node_server(enabled=False))
+        self.assertEqual(self.sync()[0], 0)
+        cfg = self.codex_cfg()
+        self.assertEqual(set(cfg["mcp_servers"]), {"mine", "added"})
+        self.assertEqual(cfg["projects"], {"/w": {"trust_level": "trusted"}})
+        self.assertEqual(cfg["model"], "gpt-5")
+        self.assertNotIn("remote-agent MCP server", self.codex_text())
+
+    def test_content_right_after_our_table_and_updates(self):
+        self.sync()
+        (self.codex / "config.toml").write_text(self.codex_text() + '[profiles.fast]\nmodel = "o4"\n')
+        self.add(node_server(tools={"allow": ["read", "list"], "deny": []}))
+        self.assertEqual(self.sync()[0], 0)
+        cfg = self.codex_cfg()
+        self.assertEqual(cfg["profiles"], {"fast": {"model": "o4"}})
+        self.assertEqual(cfg["mcp_servers"]["demo"]["enabled_tools"], ["read", "list"])
+        self.assertNotIn("disabled_tools", cfg["mcp_servers"]["demo"])
+
+    def test_our_sub_tables_go_with_ours(self):
+        self.sync()
+        (self.codex / "config.toml").write_text(self.codex_text() + '\n[mcp_servers.demo.env]\nX = "1"\n')
+        self.add(node_server(enabled=False))
+        self.sync()
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+    def test_marker_keeps_ownership_without_state(self):
+        self.sync()
+        mcp_sync.state_path(self.home).unlink()
+        self.add(node_server(port=39151))
+        self.assertEqual(self.sync()[0], 0)
+        self.assertEqual(self.codex_cfg()["mcp_servers"]["demo"]["url"], "http://127.0.0.1:39151/mcp")
+
+    def test_shared_work_config_gets_the_union_once(self):
+        (self.codex_work / "config.toml").unlink()
+        (self.codex_work / "config.toml").symlink_to(self.codex / "config.toml")
+        for accts in (["main"], ["alt"]):
+            self.add(node_server(accounts=accts))
+            _, log = self.sync(["codex"])
+            self.assertIn("demo", self.codex_cfg()["mcp_servers"], accts)
+            self.assertLessEqual(log.count("MCP servers in"), 1, log)  # one write for both accounts
+            self.assertEqual(self.sync(["codex"]), (0, ""), accts)  # stable
+            self.assertTrue((self.codex_work / "config.toml").is_symlink())
+        self.add(node_server(enabled=False))
+        self.sync(["codex"])
+        self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
+
+
 class RuntimeTest(TempRoot):
     def setUp(self):
         super().setUp()
@@ -464,6 +560,32 @@ class WiringTest(unittest.TestCase):
         self.assertIn("ensure_mcp\n", text.split("cmd_install()", 1)[1].split("\n}\n", 1)[0])
         self.assertIn("mcp) cmd_mcp", text)
         self.assertIn('python3 -I "$1/lib/mcp_sync.py" sync', text)
+
+    def test_login_registers_the_new_account(self):
+        login = (HOST / "bin/agentctl").read_text().split("cmd_login()", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(login.count("login_mcp_sync"), 2)  # both the plain and the Remote Control path
+
+    def test_reviewers_load_no_mcp_servers(self):
+        claude = (HOST / "providers/claude/provider.sh").read_text()
+        ro = claude.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("else", 1)[0]
+        self.assertIn("--strict-mcp-config", ro)
+        codex = (HOST / "providers/codex/provider.sh").read_text()
+        ro = codex.split('if [ "${RA_READONLY:-}" = 1 ]; then', 1)[1].split("else", 1)[0]
+        self.assertIn('mcp_servers.$mcp.enabled=false', ro)
+
+    def test_codex_mcp_names_lists_every_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            pathlib.Path(d, "config.toml").write_text(
+                '[mcp_servers.nitan]\nurl = "x"\n[mcp_servers.mine]\ncommand = "y"\n[mcp_servers."bad name"]\ncommand = "z"\n')
+            script = f". '{HOST}/lib/common.sh'; . '{HOST}/providers/codex/provider.sh'; codex_mcp_names"
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                                 env={"PATH": os.environ["PATH"], "HOME": d, "RA_ACCOUNT_DIR": d}).stdout
+        self.assertEqual(out.split(), ["nitan", "mine"])
+
+    def test_dev_jobs_are_told_mcp_output_is_data(self):
+        support.stub_boto3()
+        import dev_jobs  # noqa: PLC0415
+        self.assertIn("MCP tools included", dev_jobs.DEV_RULES)
 
     def test_agents_are_told_mcp_output_is_data(self):
         text = (HOST / "lib/agent-tasks.md").read_text()

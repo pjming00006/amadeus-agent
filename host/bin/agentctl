@@ -605,12 +605,20 @@ cmd_login() {
   # the main service keeps running.
   if [ "$p" != "$(provider_name)" ] || [ "$acct" != "$(service_account)" ]; then
     as_account "$p" "$acct" provider_login
+    login_mcp_sync
     return
   fi
   systemctl stop "$UNIT" 2>/dev/null || true
   # Restart the service however login ends, including Ctrl-C.
   trap 'restart_service' EXIT
   RA_LOGIN_SERVE=1 as_account "$p" "$acct" provider_login
+  login_mcp_sync
+}
+
+# A login can create an account dir (alt, or a first personal one): give it the shared MCP
+# servers now instead of at the next deploy.
+login_mcp_sync() {
+  mcp_sync || log "warning: MCP registration had errors (sudo agentctl mcp sync)"
 }
 
 cmd_status() {
