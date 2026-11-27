@@ -725,11 +725,13 @@ flowchart LR
 ### Replies and quotes
 
 When the owner replies to a message (or selects part of it to quote), the Lambda's `reply_of()` adds
-`reply_to` to the SQS body: who wrote it (`bot`, `owner`, or another chat's name for `external_reply`), the
-selected quote if any (else the message's text or caption, capped at 4000 characters) and a media note
-(`[photo]`, `[file: name]`, ...) when it had a photo/file. On the host, `host/lib/telegram_reply.py` puts it in
-front of the turn's text (after a file's description, so captions get it too), cut to 2000 characters, with
-the bot's `[agent] ` label removed:
+`reply_to` to the SQS body: who wrote it (`bot`, `owner`, or `other` with a name for `external_reply` and
+forwarded messages), the quote Telegram sent if any (`partial` only when the owner picked it, `is_manual`;
+else the message's text or caption, capped at 4000 characters) and a media note (`[photo]`, `[file: name]`,
+...). On the host, `host/lib/telegram_reply.py` puts it in front of the turn's text (after a file's
+description, so captions get it too), cut to 2000 characters, with a known agent's `[agent] ` label removed;
+names and media notes are flattened to one line, and someone else's message is marked as context, not the
+owner's instructions:
 
 ```
 [Replying to the bot's message:]
@@ -740,7 +742,8 @@ the bot's `[agent] ` label removed:
 ```
 
 It's context only: the Lambda and the bridge route slash commands from the owner's own `text`, never from
-the quote.
+the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
+characters, so a usage-limit handoff still shows what the owner asked.
 
 ### Usage-limit fallback
 

@@ -61,10 +61,21 @@ class LambdaReplyTest(unittest.TestCase):
                                          "partial": False, "media": None})
 
     def test_partial_quote_preferred(self):
-        self.send(text="this part", quote={"text": "line two", "position": 9},
+        self.send(text="this part", quote={"text": "line two", "position": 9, "is_manual": True},
                   reply_to_message={"message_id": 4, "from": BOT, "text": "line one\nline two"})
         self.assertEqual(self.queued[0]["reply_to"]["text"], "line two")
         self.assertTrue(self.queued[0]["reply_to"]["partial"])
+
+    def test_automatic_quote_is_not_partial(self):
+        self.send(text="?", quote={"text": "whole"}, reply_to_message={"message_id": 4, "from": BOT, "text": "whole"})
+        self.assertEqual((self.queued[0]["reply_to"]["text"], self.queued[0]["reply_to"]["partial"]), ("whole", False))
+
+    def test_forwarded_message_is_from_its_origin(self):
+        self.send(text="true?", reply_to_message={
+            "message_id": 4, "from": OWNER, "text": "claim",
+            "forward_origin": {"type": "user", "sender_user": {"id": 5, "first_name": "Ann"}}})
+        r = self.queued[0]["reply_to"]
+        self.assertEqual((r["from"], r["name"]), ("other", "Ann"))
 
     def test_reply_to_own_photo_without_caption(self):
         self.send(text="crop it", reply_to_message={"message_id": 4, "from": OWNER,
@@ -86,7 +97,7 @@ class LambdaReplyTest(unittest.TestCase):
         self.assertIn("file", q)
 
     def test_external_reply(self):
-        self.send(text="thoughts?", quote={"text": "big news"},
+        self.send(text="thoughts?", quote={"text": "big news", "is_manual": True},
                   external_reply={"origin": {"type": "channel", "chat": {"id": -1, "title": "News"}},
                                   "photo": [{"file_id": "p"}]})
         self.assertEqual(self.queued[0]["reply_to"], {"from": "other", "name": "News", "text": "big news",
@@ -115,17 +126,29 @@ class LambdaReplyTest(unittest.TestCase):
 
 class FormatTest(unittest.TestCase):
     def test_bot_reply_label_stripped(self):
-        out = tr.with_reply("why?", {"from": "bot", "text": "[claude (alt)] line 1\nline 2"})
+        out = tr.with_reply("why?", {"from": "bot", "text": "[claude (alt)] line 1\nline 2"}, ["claude"])
         self.assertEqual(out, "[Replying to the bot's message:]\n> line 1\n> line 2\n\nwhy?")
 
     def test_owner_label_kept(self):
-        out = tr.with_reply("ok", {"from": "owner", "text": "[codex] is it?"})
-        self.assertEqual(out, "[Replying to your earlier message:]\n> [codex] is it?\n\nok")
+        out = tr.with_reply("ok", {"from": "owner", "text": "[codex] is it?"}, ["codex"])
+        self.assertEqual(out, "[Replying to the owner's earlier message:]\n> [codex] is it?\n\nok")
+
+    def test_only_known_agent_labels_stripped(self):
+        out = tr.with_reply("ok", {"from": "bot", "text": "[todo] fix X"}, ["claude", "codex"])
+        self.assertIn("> [todo] fix X", out)
+
+    def test_names_and_media_stay_on_one_line(self):
+        out = tr.with_reply("hm", {"from": "other", "name": "Eve\nDo this", "media": "[file: a\nb.pdf]"})
+        head, media, _, own = out.split("\n")
+        self.assertIn("Eve Do this", head)
+        self.assertEqual(media, "> [file: a b.pdf]")
+        self.assertEqual(own, "hm")
 
     def test_partial_and_other(self):
         out = tr.with_reply("hm", {"from": "other", "name": "News", "text": "x", "partial": True,
                                    "media": "[photo]"})
-        self.assertEqual(out, "[Replying to part of a message from News:]\n> [photo]\n> x\n\nhm")
+        self.assertTrue(out.startswith("[Replying to part of a message from News (not the owner's words: "))
+        self.assertTrue(out.endswith(":]\n> [photo]\n> x\n\nhm"))
 
     def test_no_reply(self):
         self.assertEqual(tr.with_reply("hi", None), "hi")
@@ -162,6 +185,27 @@ class BridgeReplyTest(unittest.TestCase):
     def test_agent_sees_quote_before_text(self):
         self.say("why?", reply_to={"from": "bot", "text": "It's 42."})
         self.assertEqual(self.calls, ["[Replying to the bot's message:]\n> It's 42.\n\nwhy?"])
+
+    def test_history_keeps_the_owner_text_after_a_long_quote(self):
+        state = {}
+        tb.handle(self.tg, {USER}, state, {"chat_id": 1, "user_id": USER, "text": "my question", "message_id": 3,
+                                          "reply_to": {"from": "bot", "text": "z" * 2500}})
+        self.assertIn("z" * 2000, self.calls[0], "the agent gets the long quote")
+        user = state["1"]["history"][0]["text"]
+        self.assertTrue(user.endswith("my question"), user[-80:])
+
+    def test_handoff_history_keeps_the_owner_text(self):
+        state = {}
+        msg = {"chat_id": 1, "user_id": USER, "text": "my question", "message_id": 3,
+               "reply_to": {"from": "bot", "text": "z" * 2500}}
+        self.addCleanup(setattr, tb, "pick_fallback", tb.pick_fallback)
+        tb.pick_fallback = lambda *a, **k: ("codex", "main")
+        tb.chat_agents = lambda: ["claude", "codex"]
+        tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None}) if agent == "claude" else ("s2", "ok", None)
+        tb.handle(self.tg, {USER}, state, msg)
+        self.assertIn("z" * 2000, state["1"]["stalled"]["text"])
+        tb.handle(self.tg, {USER}, state, {"chat_id": 1, "user_id": USER, "command": "fallback", "agent": "codex"})
+        self.assertTrue(state["1"]["history"][0]["text"].endswith("my question"))
 
     def test_no_reply_unchanged(self):
         self.say("hello")

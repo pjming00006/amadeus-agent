@@ -348,7 +348,7 @@ def handle(tg, allowed, state, msg, turn=None):
         text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, now)
         if text is None:
             return
-    text = telegram_reply.with_reply(text, msg.get("reply_to"))  # context only, never a command
+    text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
@@ -367,10 +367,10 @@ def handle(tg, allowed, state, msg, turn=None):
             chat["session"], chat["account"] = session, account
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
-                               "need": need}
+                               "need": need, "brief": brief}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
-            remember(chat, "user", text)
+            remember(chat, "user", brief)
             remember(chat, "assistant", reply, agent)
         save_state(state)
     if limit is not None:
@@ -480,7 +480,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                 chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
         else:
             if last:
-                remember(chat, "user", last)
+                remember(chat, "user", stalled.get("brief") or last)
             remember(chat, "assistant", reply, agent)
         save_state(state)
     tg.send(chat_id, labeled(agent, reply, account))

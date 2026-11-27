@@ -289,8 +289,8 @@ MEDIA_KINDS = ("photo", "video", "animation", "audio", "voice", "video_note", "s
 def reply_of(msg):
     """The message the owner replied to (quoted), as context for the agent, or None:
     {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None}.
-    "text" is the owner's selected quote when there is one (partial=True), else the replied-to
-    message's text or caption. "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
+    "text" is the quote when Telegram sends one (partial=True only if the owner picked it: is_manual),
+    else the replied-to message's text or caption. A forwarded message counts as its origin's ("other"). "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
     external_reply (a message from another chat) carries no text: only a selected quote and its media.
     Only ever context: commands are parsed from the owner's own text, never from this."""
     inner = msg.get("reply_to_message")
@@ -299,19 +299,16 @@ def reply_of(msg):
     if isinstance(inner, dict) and not inner.get("forum_topic_created"):
         source = inner
         sender = inner.get("from") or {}
-        who = ("bot" if sender.get("is_bot") else
+        who = ("other" if inner.get("forward_origin") else "bot" if sender.get("is_bot") else
                "owner" if str(sender.get("id", "")) == str((msg.get("from") or {}).get("id", "")) else "other")
-        name = None if who != "other" else sender.get("first_name") or sender.get("username")
+        name = None if who != "other" else (origin_name(inner.get("forward_origin"))
+                                            or sender.get("first_name") or sender.get("username"))
     elif isinstance(external, dict):
-        source, who = external, "other"
-        origin = external.get("origin") or {}
-        user = origin.get("sender_user") or {}
-        name = (user.get("first_name") or origin.get("sender_user_name")
-                or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
+        source, who, name = external, "other", origin_name(external.get("origin"))
     else:
         return None
     text = (quote.get("text") or "").strip()
-    partial = bool(text)
+    partial = bool(text and quote.get("is_manual"))
     if not text:
         text = (source.get("text") or source.get("caption") or "").strip()
     doc = source.get("document")
@@ -320,6 +317,15 @@ def reply_of(msg):
     if not text and not media:
         return None
     return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media}
+
+
+def origin_name(origin):
+    """A MessageOrigin (forward_origin / external_reply.origin) -> who wrote it, or None."""
+    if not isinstance(origin, dict):
+        return None
+    user = origin.get("sender_user") or {}
+    return (user.get("first_name") or user.get("username") or origin.get("sender_user_name")
+            or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
 
 
 def forward_to_chat(chat_id, user_id, msg, text, file=None):
