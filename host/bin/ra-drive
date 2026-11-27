@@ -625,6 +625,13 @@ def http_open(method, url, data, headers):
 FILE_ID_PATH = re.compile(r"/files/([A-Za-z0-9_-]{1,200})")
 TOKEN_GRANTS = {"refresh_token", "authorization_code"}
 _share_approved = None  # the exact permission body apply_approval() may create, while it runs
+_upload_sessions = set()  # resumable session URLs Google returned to this process (Drive.upload), PUT-able once
+
+
+def query_names(query):
+    """The parameter names of a query string, for refusal messages (values may hold IDs or tokens)."""
+    names = sorted({k for k, _ in urllib.parse.parse_qsl(query, keep_blank_values=True)})
+    return ", ".join(repr(n) if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", n) else n for n in names)
 
 
 def json_body(data):
@@ -639,12 +646,18 @@ def check_request(method, url, data):
     """Refuse (Refused) every request but these. The only gate to http_open.
       POST token endpoint (refresh / code exchange)        GET  about, files (list), files/ID (+alt=media), export
       POST files (a folder), files/ID/copy                  PATCH files/ID: name, parents, trashed=true only
-      POST upload (new file), PATCH upload/ID (new version), PUT the resumable session they return
+      POST upload (new file), PATCH upload/ID (new version), PUT the exact session URL Google returned
+                                                            to one of those (recorded by Drive.upload)
       POST files/ID/permissions: only the body an owner-approved share request names, during --approval
     Never: DELETE, emptyTrash, untrash, permission updates/deletes, Docs/Sheets APIs, anything else."""
     parts = urllib.parse.urlsplit(url)
     base = f"{parts.scheme}://{parts.netloc}{parts.path}"
-    refused = Refused(f"API request refused: {method} {base} (ra-drive can't do that)")
+    params = f" [query params: {query_names(parts.query)}]" if parts.query else ""
+    refused = Refused(f"API request refused: {method} {base}{params} (ra-drive can't do that)")
+    if method == "PUT":  # only the bytes of an upload, to the exact session URL Google just returned
+        if url in _upload_sessions and data is not None:
+            return "upload-data"
+        raise refused
     if parts.fragment or parts.username or parts.password or parts.port:
         raise refused
     try:
@@ -676,8 +689,6 @@ def check_request(method, url, data):
         rest = base[len(UPLOAD):].lstrip("/")
         if q.get("uploadType") != "resumable" or (rest and not DRIVE_ID.fullmatch(rest)):
             raise refused
-        if method == "PUT" and "upload_id" in q and keys <= common | {"uploadType", "upload_id"}:
-            return "upload-data"
         body = json_body(data)
         if "upload_id" in q or body is None or not keys <= common | {"uploadType"}:
             raise refused
@@ -707,6 +718,19 @@ def check_request(method, url, data):
             and _share_approved is not None and _share_approved == (m[1], body, q.get("sendNotificationEmail")):
         return "share"
     raise refused
+
+
+def upload_session_ok(start, session):
+    """Google's Location for a resumable upload: the start URL's scheme/host/path (under UPLOAD), with an
+    upload_id. Its other query parameters are Google's business: check_request PUTs only this exact URL."""
+    try:
+        s, u = urllib.parse.urlsplit(session), urllib.parse.urlsplit(start)
+        odd = s.fragment or s.username or s.password or s.port
+    except ValueError:
+        return False
+    names = {k for k, _ in urllib.parse.parse_qsl(s.query, keep_blank_values=True)}
+    return (session.startswith(UPLOAD) and s.scheme == u.scheme == "https" and s.netloc == u.netloc
+            and s.path == u.path and not odd and "upload_id" in names)
 
 
 def api(method, url, data=None, token=None, headers=None, form=False):
@@ -839,11 +863,19 @@ class Drive:
             "X-Upload-Content-Length": str(len(data))})
         body = read_json(resp)
         session = headers.get("location", "")
-        if status != 200 or not session.startswith(UPLOAD):
+        if status != 200:
             if status in (403, 404):
                 raise Refused(f"Google refused the upload ({status}): {google_error(body)}")
             raise Failed(f"starting the upload failed ({status}): {google_error(body)}")
-        status, _, resp = api("PUT", session, data, self.token, {"Content-Type": mime})
+        if not upload_session_ok(url, session):
+            loc = urllib.parse.urlsplit(session)
+            raise Failed(f"starting the upload failed: unexpected session URL {loc.scheme}://{loc.netloc}{loc.path}"
+                         f" [query params: {query_names(loc.query)}]")
+        _upload_sessions.add(session)
+        try:
+            status, _, resp = api("PUT", session, data, self.token, {"Content-Type": mime})
+        finally:
+            _upload_sessions.discard(session)
         out = read_json(resp)
         if status not in (200, 201) or not isinstance(out.get("id"), str):
             raise Failed(f"upload failed ({status}): {google_error(out)}")
