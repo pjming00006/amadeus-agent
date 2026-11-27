@@ -1,0 +1,46 @@
+{
+  "name": "nitan",
+  "description": "Read-only search and reading of the 美卡论坛 (uscardforum.com) Discourse forum: US credit cards, points, miles, banking.",
+  "enabled": true,
+  "runtime": "node",
+  "package": "@nitansde/mcp",
+  "version": "2.1.1",
+  "integrity": "sha512-1v2k1Juk0W9LtnYs/QHdebGyIjHYtSXyxGrKrCENamyOV32rWNR0nXmzzS/jgQanKoyAaVjyrqpaaA2Ih9KEsA==",
+  "source": {
+    "repo": "https://github.com/nitansde/nitan-mcp",
+    "commit": "d5580cc3a02094d7bb3d69619103f603e0b089f3",
+    "license": "MIT",
+    "verified": "2026-11-27: npm tarball 2.1.1 (gitHead = commit, tag v2.1.1) rebuilt from source with tsc: dist/ identical except a stale, unimported dist/tools/remote/ left over from older builds"
+  },
+  "bin": "nitan-mcp",
+  "transport": "stdio",
+  "args": [
+    "--site", "https://www.uscardforum.com/",
+    "--python_path", "{files}/no-bypass",
+    "--max_read_length", "20000",
+    "--log_level", "info"
+  ],
+  "port": 39101,
+  "env": {},
+  "secrets": [],
+  "executables": ["no-bypass"],
+  "memory_max": "300M",
+  "tools": {
+    "allow": [
+      "discourse_search",
+      "discourse_read_topic",
+      "discourse_get_user_activity",
+      "discourse_list_hot_topics",
+      "discourse_list_top_topics",
+      "discourse_list_excellent_topics",
+      "discourse_list_funny_topics"
+    ],
+    "deny": [
+      "discourse_list_notifications",
+      "discourse_get_trust_level_progress"
+    ]
+  },
+  "providers": ["claude", "codex"],
+  "accounts": ["main", "alt"],
+  "notes": "No forum login: never set NITAN_USERNAME/NITAN_PASSWORD or a user API key (the server's HOME is read-only, so its /auth page can't save one). The upstream Cloudflare bypass (Python cloudscraper/curl_cffi) is deliberately not installed: {files}/no-bypass stands in for its Python, so requests go out as plain Node fetch. From the AWS host's IP, Cloudflare currently answers those with HTTP 403 (see docs/MCP.md, Nitan)."
+}

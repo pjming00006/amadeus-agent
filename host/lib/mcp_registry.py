@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""MCP server registry: host/mcp/servers/<name>/server.json, one directory per server.
+
+The one place that says which MCP servers this host offers its agents (docs/MCP.md is the guide).
+Everything else reads it through this module:
+  lib/mcp_runtime.py  installs and runs the local servers (root / the ra-mcp user)
+  lib/mcp_sync.py     registers them in every provider account (the agent user)
+
+server.json keys (unknown keys are an error, so typos fail `make validate`):
+  name          [a-z][a-z0-9_]*, = the directory name. Agents see the tools as mcp__<name>__<tool>
+  description   one line, for people (docs, `agentctl mcp status`)
+  enabled       false: not installed, not registered, removed where it was registered
+  runtime       node | python | remote
+  -- local servers (node, python) --
+  package       npm package / PyPI project;  version  exact version (no ranges, no "latest")
+  integrity     node: the npm tarball's sha512 (== its entry in package-lock.json)
+  bin           the package's executable (node: a key of its package.json "bin"; python: a console script)
+  args          list of strings; placeholders {port} {files} {state}
+  transport     stdio (wrapped by the pinned bridge in runtimes.json) | http (the server itself listens
+                on {port} at /mcp, which must work for many clients at once)
+  port          127.0.0.1 port, 39100-39199, unique
+  env           non-secret variables, inline
+  secrets       NAMES of secret variables; values live in /srv/agent/secrets/mcp/<name>.env (root, 600)
+  executables   files of this directory to mark executable in the install ({files}/<file>)
+  memory_max    systemd MemoryMax (default 300M);  state  true: a writable {state} dir + HOME
+  -- remote servers (hosted MCPs: nothing runs here) --
+  url           https://... streamable-HTTP endpoint;  headers  non-secret HTTP headers
+  -- all --
+  tools         {"allow": [...], "deny": [...]}: allow = only these are auto-approved (and the only
+                ones codex loads); deny = never callable. Without allow, every tool is auto-approved.
+  providers     default every provider; accounts  default ["main", "alt"]
+  startup_timeout_sec  optional, for the CLIs' MCP client
+  source, notes, _comment   free-form, for people
+
+Node servers also have package-lock.json (scripts/mcp-lock.sh writes it), python servers a
+requirements.txt with --hash on every requirement.
+
+Stdlib only.
+"""
+
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+MCP_DIR = "mcp"
+ACCOUNTS = ("main", "alt")
+PORTS = range(39100, 39200)
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,30}$")
+ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+EXACT_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}([-+][0-9A-Za-z.-]+)?$")
+SECRETISH_RE = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL|COOKIE", re.I)
+MEMORY_RE = re.compile(r"^\d+[KMG]$")
+PLACEHOLDER_RE = re.compile(r"\{([a-z]+)\}")
+PLACEHOLDERS = {"port", "files", "state"}
+DEFAULT_MEMORY = "300M"
+
+COMMON_KEYS = {"name", "description", "enabled", "runtime", "tools", "providers", "accounts",
+               "startup_timeout_sec", "source", "notes", "_comment"}
+LOCAL_KEYS = {"package", "version", "integrity", "bin", "args", "transport", "port", "env",
+              "secrets", "executables", "memory_max", "state"}
+REMOTE_KEYS = {"url", "headers"}
+
+
+class RegistryError(ValueError):
+    pass
+
+
+def servers_dir(root=RA_ROOT):
+    return pathlib.Path(root) / MCP_DIR / "servers"
+
+
+def runtimes(root=RA_ROOT):
+    return json.loads((pathlib.Path(root) / MCP_DIR / "runtimes.json").read_text())
+
+
+def known_providers(root=RA_ROOT):
+    return sorted(p.parent.name for p in (pathlib.Path(root) / "providers").glob("*/provider.sh"))
+
+
+def _strings(v):
+    return isinstance(v, list) and all(isinstance(x, str) for x in v)
+
+
+def validate(entry, directory, root=RA_ROOT):
+    """Problems with one server.json (list of strings; empty = fine)."""
+    errs = []
+    if not isinstance(entry, dict):
+        return ["server.json must be a JSON object"]
+    name = entry.get("name")
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        errs.append(f"name {name!r}: use [a-z][a-z0-9_]* (it becomes mcp__<name>__<tool>)")
+    elif name != directory.name:
+        errs.append(f"name {name!r} must match its directory ({directory.name})")
+    if not isinstance(entry.get("description"), str) or not entry["description"].strip():
+        errs.append("description: required")
+    if not isinstance(entry.get("enabled"), bool):
+        errs.append("enabled: true or false")
+    runtime = entry.get("runtime")
+    if runtime not in ("node", "python", "remote"):
+        return errs + [f"runtime {runtime!r}: node, python or remote"]
+    allowed = COMMON_KEYS | (REMOTE_KEYS if runtime == "remote" else LOCAL_KEYS)
+    extra = sorted(set(entry) - allowed)
+    if extra:
+        errs.append(f"unknown keys for runtime {runtime}: {', '.join(extra)}")
+
+    if runtime == "remote":
+        url = entry.get("url")
+        if not isinstance(url, str) or not re.match(r"^https://[^\s/]+(/\S*)?$", url):
+            errs.append("url: an https:// streamable-HTTP endpoint")
+        headers = entry.get("headers", {})
+        if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
+            errs.append("headers: an object of strings")
+        elif any(SECRETISH_RE.search(k) or k.lower() == "authorization" for k in headers):
+            errs.append("headers: no secrets in the repo (log the CLI in to the server instead, docs/MCP.md)")
+    else:
+        for key in ("package", "bin"):
+            if not isinstance(entry.get(key), str) or not entry[key]:
+                errs.append(f"{key}: required")
+        version = entry.get("version")
+        if not isinstance(version, str) or not EXACT_VERSION_RE.match(version):
+            errs.append(f"version {version!r}: an exact version (no ranges, no latest)")
+        if entry.get("transport") not in ("stdio", "http"):
+            errs.append("transport: stdio or http")
+        port = entry.get("port")
+        if not isinstance(port, int) or isinstance(port, bool) or port not in PORTS:
+            errs.append(f"port {port!r}: {PORTS.start}-{PORTS.stop - 1}")
+        args = entry.get("args", [])
+        if not _strings(args):
+            errs.append("args: a list of strings")
+        else:
+            bad = {m for a in args for m in PLACEHOLDER_RE.findall(a)} - PLACEHOLDERS
+            if bad:
+                errs.append(f"args: unknown placeholders {sorted(bad)} (known: {sorted(PLACEHOLDERS)})")
+            if any("{state}" in a for a in args) and not entry.get("state"):
+                errs.append("args use {state}: set \"state\": true")
+        env = entry.get("env", {})
+        if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_RE.match(k) and isinstance(v, str)
+                                                for k, v in env.items()):
+            errs.append("env: an object of UPPER_CASE names to strings")
+        else:
+            secretish = sorted(k for k in env if SECRETISH_RE.search(k))
+            if secretish:
+                errs.append(f"env {secretish}: looks secret; list the name in \"secrets\" instead")
+        secrets = entry.get("secrets", [])
+        if not _strings(secrets) or not all(ENV_RE.match(s) for s in secrets):
+            errs.append("secrets: a list of UPPER_CASE variable names (values never go in the repo)")
+        elif isinstance(env, dict) and set(secrets) & set(env):
+            errs.append("a variable can't be both in env and secrets")
+        execs = entry.get("executables", [])
+        if not _strings(execs):
+            errs.append("executables: a list of file names")
+        else:
+            for f in execs:
+                if "/" in f or f.startswith(".") or not (directory / f).is_file():
+                    errs.append(f"executables: {f!r} is not a file in {directory.name}/")
+        if not MEMORY_RE.match(str(entry.get("memory_max", DEFAULT_MEMORY))):
+            errs.append("memory_max: like 300M or 1G")
+        if not isinstance(entry.get("state", False), bool):
+            errs.append("state: true or false")
+        errs += _check_pins(entry, directory)
+
+    tools = entry.get("tools", {})
+    if not isinstance(tools, dict) or set(tools) - {"allow", "deny"}:
+        errs.append("tools: {\"allow\": [...], \"deny\": [...]}")
+    else:
+        for k in ("allow", "deny"):
+            if k in tools and (not _strings(tools[k]) or not all(TOOL_RE.match(t) for t in tools[k])):
+                errs.append(f"tools.{k}: a list of tool names")
+        if _strings(tools.get("allow", [])) and _strings(tools.get("deny", [])) and \
+                set(tools.get("allow", [])) & set(tools.get("deny", [])):
+            errs.append("tools: a tool can't be both allowed and denied")
+    providers = entry.get("providers", known_providers(root))
+    if not _strings(providers) or set(providers) - set(known_providers(root)):
+        errs.append(f"providers: some of {known_providers(root)}")
+    accounts = entry.get("accounts", list(ACCOUNTS))
+    if not _strings(accounts) or set(accounts) - set(ACCOUNTS):
+        errs.append(f"accounts: some of {list(ACCOUNTS)}")
+    t = entry.get("startup_timeout_sec")
+    if t is not None and (not isinstance(t, int) or isinstance(t, bool) or not 1 <= t <= 300):
+        errs.append("startup_timeout_sec: 1-300")
+    return errs
+
+
+def _check_pins(entry, directory):
+    """The lock file pins exactly what server.json says."""
+    errs = []
+    if entry["runtime"] == "node":
+        integrity = entry.get("integrity")
+        if not isinstance(integrity, str) or not integrity.startswith("sha512-"):
+            errs.append("integrity: the npm tarball's sha512-... (npm view <pkg>@<version> dist.integrity)")
+        lock_path = directory / "package-lock.json"
+        try:
+            lock = json.loads(lock_path.read_text())
+        except (OSError, ValueError):
+            return errs + ["package-lock.json missing or invalid: run scripts/mcp-lock.sh " + directory.name]
+        pkgs = lock.get("packages", {})
+        root_deps = pkgs.get("", {}).get("dependencies", {})
+        if root_deps != {entry.get("package"): entry.get("version")}:
+            errs.append("package-lock.json is for other dependencies: run scripts/mcp-lock.sh " + directory.name)
+        main = pkgs.get(f"node_modules/{entry.get('package')}", {})
+        if main.get("version") != entry.get("version") or main.get("integrity") != integrity:
+            errs.append("package-lock.json's version/integrity differ from server.json")
+        unpinned = [k for k, v in pkgs.items() if k and not v.get("link") and not v.get("integrity")]
+        if unpinned:
+            errs.append(f"package-lock.json entries without integrity: {unpinned[:3]}")
+    else:
+        errs += requirements_errors(directory / "requirements.txt", entry.get("package"), entry.get("version"))
+    return errs
+
+
+def requirements_errors(path, package=None, version=None):
+    """A pip requirements file where every requirement is pinned (==) and hashed."""
+    try:
+        text = path.read_text()
+    except OSError:
+        return [f"{path.name} missing: run scripts/mcp-lock.sh"]
+    reqs = []
+    for chunk in re.sub(r"\\\n", " ", text).splitlines():
+        line = chunk.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if "==" not in line or "--hash=sha256:" not in line:
+            return [f"{path.name}: every requirement needs == and --hash ({line.split()[0]})"]
+        reqs.append(line.split("==", 1)[0].strip().lower())
+        if package and line.lower().startswith(f"{package.lower()}=="):
+            if line.split("==", 1)[1].split()[0] != version:
+                return [f"{path.name}: {package} is not pinned to {version}"]
+    if package and package.lower() not in reqs:
+        return [f"{path.name}: {package} missing"]
+    return []
+
+
+def load(root=RA_ROOT):
+    """Every server.json, validated, sorted by name. Raises RegistryError listing all problems."""
+    root = pathlib.Path(root)
+    out, errs = [], []
+    for d in sorted(p for p in servers_dir(root).glob("*") if p.is_dir()):
+        try:
+            entry = json.loads((d / "server.json").read_text())
+        except (OSError, ValueError) as e:
+            errs.append(f"{d.name}/server.json: {e}")
+            continue
+        problems = validate(entry, d, root)
+        errs += [f"{d.name}: {p}" for p in problems]
+        if not problems:
+            out.append(normalize(entry, d, root))
+    ports = {}
+    for s in out:
+        if s.get("port") is not None:
+            if s["port"] in ports:
+                errs.append(f"{s['name']}: port {s['port']} already used by {ports[s['port']]}")
+            ports[s["port"]] = s["name"]
+    if errs:
+        raise RegistryError("; ".join(errs))
+    return out
+
+
+def normalize(entry, directory, root=RA_ROOT):
+    """server.json with defaults filled in, plus "dir"."""
+    s = dict(entry)
+    s["dir"] = str(directory)
+    s.setdefault("tools", {})
+    s["tools"] = {"allow": list(s["tools"].get("allow", [])), "deny": list(s["tools"].get("deny", []))}
+    s.setdefault("providers", known_providers(root))
+    s.setdefault("accounts", list(ACCOUNTS))
+    if s["runtime"] != "remote":
+        for k, v in (("args", []), ("env", {}), ("secrets", []), ("executables", []),
+                     ("memory_max", DEFAULT_MEMORY), ("state", False)):
+            s.setdefault(k, v)
+    return s
+
+
+def enabled(servers):
+    return [s for s in servers if s["enabled"]]
+
+
+def local(servers):
+    return [s for s in servers if s["runtime"] != "remote"]
+
+
+def url(server):
+    """The streamable-HTTP URL agents connect to."""
+    if server["runtime"] == "remote":
+        return server["url"]
+    return f"http://127.0.0.1:{server['port']}/mcp"
+
+
+def wanted(server, provider, account):
+    """Should (provider, account) have this server registered?"""
+    return server["enabled"] and provider in server["providers"] and account in server["accounts"]
+
+
+def install_hash(server, root=RA_ROOT):
+    """Content hash of what an install of this server is built from (its directory + the pinned
+    runtimes): the install dir's name, so a changed pin builds a fresh dir instead of patching one."""
+    h = hashlib.sha256()
+    rt = runtimes(root)
+    h.update(json.dumps({"node": rt.get("node"), "bridge": rt.get("bridge")}, sort_keys=True).encode())
+    d = pathlib.Path(server["dir"])
+    for f in sorted(p for p in d.rglob("*") if p.is_file()):
+        h.update(str(f.relative_to(d)).encode() + b"\0" + f.read_bytes() + b"\0")
+    if server.get("transport") == "stdio":
+        h.update((pathlib.Path(root) / MCP_DIR / rt["bridge"]["requirements"]).read_bytes())
+    return h.hexdigest()[:16]
+
+
+def main(argv):
+    """mcp_registry.py check [ROOT]: validate the registry (exit 1 with the problems)."""
+    if not argv or argv[0] != "check" or len(argv) > 2:
+        print(main.__doc__, file=sys.stderr)
+        return 2
+    try:
+        servers = load(pathlib.Path(argv[1]) if len(argv) == 2 else RA_ROOT)
+    except RegistryError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    for s in servers:
+        print(f"{s['name']}: {'enabled' if s['enabled'] else 'disabled'}, {s['runtime']}, {url(s)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

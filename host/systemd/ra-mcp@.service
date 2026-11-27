@@ -1,0 +1,55 @@
+# One local MCP server (host/mcp/servers/%i/server.json), shared by every agent and account.
+# Installed by host/lib/mcp_runtime.py install (from agentctl install), which also writes the
+# per-server drop-in ra-mcp@%i.service.d/50-registry.conf (MemoryMax, state dir, secrets file).
+# docs/MCP.md explains the model.
+[Unit]
+Description=remote-agent MCP server %i (127.0.0.1 only)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ra-mcp
+Group=ra-mcp
+ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+
+# Small and polite: it's a sidecar to the agents on a 2 GB box. MemoryMax is per server (drop-in).
+MemoryMax=300M
+TasksMax=64
+CPUWeight=20
+Nice=5
+
+# Third-party code: nothing of the agent's or the host's, no privileges, no writable disk.
+# (The secrets file, if any, is read by systemd as root before these apply.)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/srv/agent -/etc/remote-agent -/opt/remote-agent.old -/opt/remote-agent.bad
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

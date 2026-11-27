@@ -230,6 +230,46 @@ ensure_shared_memory() {
     log "warning: shared memory setup failed; agents keep their old memory until the next install"
 }
 
+# Shared MCP servers (docs/MCP.md): one registry (host/mcp/servers/<name>/server.json) for every
+# agent and account. lib/mcp_runtime.py install (root) installs the pinned runtimes and packages
+# and runs each local server as ra-mcp@<name>.service (user ra-mcp, 127.0.0.1 only); then
+# lib/mcp_sync.py (as the agent, like shared-memory.sh) registers them in every account of the
+# main and chat_fallback providers. Never fatal: a broken MCP server must not fail a deploy.
+# Not activity for idle-check: idle servers write no transcripts and use no CPU.
+ensure_mcp() {
+  python3 -I "$RA_ROOT/lib/mcp_runtime.py" install ||
+    log "warning: MCP server install had errors (sudo agentctl mcp status)"
+  mcp_sync || log "warning: MCP registration had errors (sudo agentctl mcp sync)"
+}
+
+# The providers whose accounts get the MCP servers: the main one and every chat_fallback one.
+mcp_providers() {
+  local p
+  MCP_PROVIDERS=("$(provider_name)")
+  while IFS= read -r p; do [ -n "$p" ] && MCP_PROVIDERS+=("$p"); done < <(fallback_providers)
+}
+
+mcp_sync() {
+  mcp_providers
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+}
+
+# agentctl mcp status|sync|install
+cmd_mcp() {
+  case "${1:-status}" in
+    status)
+      mcp_providers
+      # shellcheck disable=SC2016 # expanded by the agent-user shell
+      as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_runtime.py" status; python3 -I "$1/lib/mcp_sync.py" status "${@:2}"' \
+        "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+      ;;
+    sync) mcp_sync ;;
+    install) need_root "mcp install"; ensure_mcp ;;
+    *) die "usage: agentctl mcp [status|sync|install]" ;;
+  esac
+}
+
 install_unit() {
   local u
   for u in "$UNIT" "${IDLE_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT"; do
@@ -472,6 +512,7 @@ cmd_install() {
       log "$fb not logged in yet: make shell, then: sudo agentctl login $fb"
   done
   install_unit
+  ensure_mcp
   if ! as_agent provider_status >/dev/null 2>&1; then
     if [ "$(service_account)" = personal ]; then
       log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
@@ -585,6 +626,7 @@ cmd_status() {
     echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
     provider_check_status "$fb"
   done
+  python3 -I "$RA_ROOT/lib/mcp_runtime.py" brief 2>/dev/null || true
   echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
   for p in $(provider_name) $(fallback_providers); do
@@ -757,9 +799,10 @@ case "${1:-}" in
   repo-key) need_root repo-key; cmd_repo_key "${2:-}" ;;
   clone) need_root clone; cmd_clone "${2:-}" ;;
   restart) need_root restart; restart_service ;;
-  logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -n 100 --no-pager ;;
+  mcp) cmd_mcp "${@:2}" ;;
+  logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|restart|logs}" >&2
     exit 2
     ;;
 esac
