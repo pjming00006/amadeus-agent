@@ -121,6 +121,17 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
    the end fails until you paste the value in). It needs
    `npm` (on the laptop, or on the host after a deploy with any node server: run it in your clone there).
    Python servers: `"runtime": "python"`, and the script writes a hashed `requirements.txt`.
+
+   **A node server that needs Python packages** (e.g. a helper script it spawns, like Nitan's Cloudflare
+   bypass) gets its **own Python env**: add `"python": {"packages": ["curl_cffi==0.17.0"]}` (top-level
+   packages, exact versions) and pass `{python}` where the server wants an interpreter
+   (`"args": ["--python_path", "{python}"]`). `scripts/mcp-lock.sh <name>` then also writes
+   `python-requirements.txt`: every dependency pinned with the `--hash` of every wheel (all platforms).
+   `agentctl install` builds it with the stdlib `python3 -m venv` into
+   `/opt/ra-mcp/servers/<name>/<hash>/pyenv/`, one env per server, never shared, never system pip, with the
+   same rules as the bridge: `pip --require-hashes --no-deps --only-binary=:all:`. So every package needs a
+   wheel for **linux aarch64** (the host is arm64) and the host's Python (3.12): check the PyPI "Download
+   files" list before pinning; the install fails rather than building from source.
 4. **Secrets** (only if it lists `secrets`): never in the repo or Terraform. After deploying, on the host
    (`make shell`):
 
@@ -153,11 +164,12 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `bin` | local | the executable: a key of the package's `"bin"` (node) or a console script (python) |
 | `transport` | local | `stdio` (behind the bridge) or `http` (the server listens on `{port}` at `/mcp` itself) |
 | `port` | local | 39100-39199, unique; always bound to 127.0.0.1 |
-| `args` | no | command-line arguments; placeholders `{port}`, `{files}` (this directory, installed), `{state}` |
+| `args` | no | command-line arguments; placeholders `{port}`, `{files}` (this directory, installed), `{state}`, `{python}` (the server's Python env's interpreter) |
 | `env` | no | non-secret environment variables (names that look secret are refused) |
 | `secrets` | no | names of secret variables, read from `/srv/agent/secrets/mcp/<name>.env` |
 | `executables` | no | files of this directory to mark executable in the install (the bundle zip drops modes) |
-| `memory_max` | no | systemd `MemoryMax`, default `300M` |
+| `memory_max` | no | systemd `MemoryMax`, default `300M` (it covers the bridge, the server and anything it spawns) |
+| `python` | no | node only: `{"packages": ["name==1.2.3", ...]}`, the server's own Python env (`{python}`), locked in `python-requirements.txt` |
 | `state` | no | `true`: a writable `/var/lib/ra-mcp/<name>` as `HOME` and `{state}`. Default: read-only, nothing saved |
 | `url`, `headers` | remote | the hosted server's `https://` endpoint, non-secret headers |
 | `tools.allow` | no | only these tools are auto-approved (Codex loads only these). Without it, all are |
@@ -211,6 +223,12 @@ assumes both can be hostile:
 - **Upgrade a server**: change `version`, run `scripts/mcp-lock.sh <name>`, update `integrity`, check the
   changelog/diff for new tools (add them to `allow` or `deny`), `make validate`, deploy. The new version is
   built in a new directory; the old one is deleted once the new one runs.
+- **Upgrade a server's Python env**: change the versions in `python.packages`, run
+  `scripts/mcp-lock.sh <name>` (re-pins the whole tree, transitive dependencies included, to the newest
+  versions that fit), check arm64 wheels exist, `make validate`, deploy. Re-running the script without
+  changing anything also picks up newer transitive dependencies (e.g. `certifi`'s CA bundle). A changed
+  lock is a new `<hash>` directory, so the switch is atomic and the old env is deleted. An Ubuntu upgrade
+  that changes the system Python's minor version also gets a new directory (the version is in the hash).
 - **Upgrade Node**: set `node.version` and both `sha256` values in `host/mcp/runtimes.json` (from
   `https://nodejs.org/dist/<version>/SHASUMS256.txt`); use an LTS line.
 - **Upgrade the bridge**: set `bridge.version`, run `scripts/mcp-lock.sh bridge`.
@@ -225,6 +243,7 @@ assumes both can be hostile:
 | unit `failed` after 5 restarts | fix, then `sudo systemctl reset-failed ra-mcp@<name>; sudo agentctl mcp install` |
 | not `registered` in an account | `sudo agentctl mcp sync` (a running Claude can rewrite its state file; re-sync is safe) |
 | agent says it has no such tool | start a new chat (`/new`): MCP servers load when a session starts |
+| a tool returns `HTTP 403` | the server's Cloudflare bypass (if any) stopped working: see the server's section below |
 | alt account missing | it gets the servers once it exists: `sudo agentctl login <p> --account alt`, then `sudo agentctl mcp sync` |
 
 `agentctl status` and Telegram `/host` show one `MCP: <name> active` line; `agentctl logs` includes the units.
@@ -248,12 +267,46 @@ tool (its [forum post](https://www.uscardforum.com/t/topic/450599)); the forum h
   `discourse_get_trust_level_progress`); the 7 read tools are allowed: `discourse_search`,
   `discourse_read_topic`, `discourse_get_user_activity`, `discourse_list_hot_topics`,
   `discourse_list_top_topics`, `discourse_list_excellent_topics`, `discourse_list_funny_topics`.
-- **Cloudflare limitation**: the forum sits behind Cloudflare. Tested 2026-11-27 from this host's AWS IP:
-  plain `curl` got the JSON for one topic but a Cloudflare challenge (HTTP 403) for `/latest.json` and
-  `/search.json`; Nitan's plain Node `fetch` got **HTTP 403 for every tool**. Upstream works around this with
-  an optional Python browser-impersonation bypass (cloudscraper / curl_cffi, unpinned, installed by an npm
-  postinstall script). **That bypass is not installed here**: a script, `no-bypass`, stands in for its Python,
-  so the server starts and falls back to plain fetch. Until Cloudflare lets the host through, the tools
-  return `HTTP 403` and the agents are told to say so and fall back to web search. Whether to circumvent the
-  forum's bot protection is your call (check the forum's rules); it's not done in this setup.
-- **Cost**: ~140 MB RAM (bridge ~50 MB + Node ~90 MB) while the host runs; no AWS cost.
+- **Cloudflare bypass** (owner's decision, **approved 2026-11-27**, for this read-only, no-login,
+  low-volume use): the forum sits behind Cloudflare, which answers plain requests from this host's AWS IP
+  with a challenge (HTTP 403; plain `curl` and Nitan's Node `fetch` got 403 for `/latest.json`,
+  `/search.json` and every tool). Upstream ships an optional Python bypass; here it runs on Nitan's own
+  locked env (`"python"` in its server.json, `python-requirements.txt`):
+  - **curl_cffi 0.17.0** (+ `cffi`, `pycparser`, `certifi`; arm64 wheels, bundles `libcurl-impersonate`).
+    Per request, Nitan spawns `{python} dist/http/curl_cffi_wrapper.py`, sends
+    `{"url", "method", "headers", "body", "cookies", "timeout"}` as JSON on stdin and reads
+    `{"success", "status", "headers", "body", "cookies"}` from stdout. The wrapper impersonates Chrome's TLS
+    and HTTP/2 fingerprint (`chrome110`) and first GETs the forum's home page (so each tool call is about two
+    requests to the forum). `--python_path {python} --bypass_method curl_cffi`.
+  - **cloudscraper is not installed**: from this IP it got 403 on every page, and upstream's default
+    `both` mode tries cloudscraper first and gives up on its 403 without trying curl_cffi. The startup
+    import check (`import cloudscraper, curl_cffi`) therefore logs a harmless *"Python dependencies are not
+    fully installed"* warning in `journalctl -u ra-mcp@nitan`; ignore it.
+  - **If the bypass breaks** (Python missing or crashing), upstream falls back to plain `fetch`, so the tool
+    returns `HTTP 403` as a normal tool error and the server keeps running; agents are told to say so and
+    fall back to web search. Verified by pointing `--python_path` at a missing file.
+  - **Limits**: no login or cookies of ours (only Cloudflare's own session cookies, in memory), the same 7
+    read tools, no extra traffic beyond what agents ask for. Upstream has no rate limiter of its own (its
+    `concurrency` option is unused); volume stays low because tools are called only inside agent turns.
+  - **Risk**: Cloudflare changes its checks; impersonation may stop working at any time (or the forum may
+    tighten its rules). Then the tools go back to `HTTP 403`. Try a newer curl_cffi first (upgrade the
+    pin, above); if that doesn't help, the remaining upstream option is its browser fallback
+    (`--browser_fallback_enabled`, Playwright/Chromium: hundreds of MB, not set up here).
+  - **Hardening**: the helper runs inside `ra-mcp@nitan` with the same unit. Checked with `strace`: it
+    opens no file for writing (no `HOME`, cache or temp files), uses only `AF_INET`/`AF_INET6` sockets and
+    syscalls within `@system-service`; peak RSS ~32 MB per request, so `MemoryMax=300M` stays.
+- **Live check, 2026-11-27, from this host** (built with `mcp_runtime.ensure_server` into a scratch
+  `MCP_HOME`, the server run over stdio with `mcp_runtime.command`'s argv and environment):
+
+  | Tool | Result |
+  |---|---|
+  | `discourse_search` ("chase sapphire") | **pass**, 5 results |
+  | `discourse_list_hot_topics` | **pass** |
+  | `discourse_list_top_topics` (weekly) | **pass** |
+  | `discourse_read_topic` (topic 548367) | **pass** |
+  | `discourse_get_user_activity` | **pass** |
+  | any tool, bypass disabled (plain `fetch`) | HTTP 403 (clean tool error) |
+
+  Debug logs confirmed the requests went through curl_cffi (`curl_cffi GET .../hot.json -> 200`).
+- **Cost**: ~140 MB RAM (bridge ~50 MB + Node ~90 MB) while the host runs, plus ~32 MB per request
+  while the Python helper runs (well under a second); ~70 MB of disk for its env; no AWS cost.

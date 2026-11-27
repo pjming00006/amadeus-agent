@@ -51,7 +51,8 @@ host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-c
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
 host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ package-lock.json / requirements.txt
-                            from scripts/mcp-lock.sh); runtimes.json pins Node + the stdio bridge. docs/MCP.md
+                            from scripts/mcp-lock.sh; a node server's own Python env: "python" +
+                            python-requirements.txt -> {python}); runtimes.json pins Node + the stdio bridge. docs/MCP.md
 host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
                             ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries

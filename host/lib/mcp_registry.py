@@ -15,7 +15,7 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   package       npm package / PyPI project;  version  exact version (no ranges, no "latest")
   integrity     node: the npm tarball's sha512 (== its entry in package-lock.json)
   bin           the package's executable (node: a key of its package.json "bin"; python: a console script)
-  args          list of strings; placeholders {port} {files} {state}
+  args          list of strings; placeholders {port} {files} {state} {python}
   transport     stdio (wrapped by the pinned bridge in runtimes.json) | http (the server itself listens
                 on {port} at /mcp, which must work for many clients at once)
   port          127.0.0.1 port, 39100-39199, unique
@@ -23,6 +23,10 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   secrets       NAMES of secret variables; values live in /srv/agent/secrets/mcp/<name>.env (root, 600)
   executables   files of this directory to mark executable in the install ({files}/<file>)
   memory_max    systemd MemoryMax (default 300M);  state  true: a writable {state} dir + HOME
+  python        node servers only: {"packages": ["name==1.2.3", ...]}, a Python sidecar env of its
+                own (e.g. a helper the server spawns), built from python-requirements.txt (every
+                requirement == and --hash, from scripts/mcp-lock.sh); {python} in args is its
+                interpreter. (A python server's {python} is its own venv's.)
   -- remote servers (hosted MCPs: nothing runs here) --
   url           https://... streamable-HTTP endpoint;  headers  non-secret HTTP headers
   -- all --
@@ -33,13 +37,14 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   source, notes, _comment   free-form, for people
 
 Node servers also have package-lock.json (scripts/mcp-lock.sh writes it), python servers a
-requirements.txt with --hash on every requirement.
+requirements.txt with --hash on every requirement (node servers with "python": python-requirements.txt).
 
 Stdlib only.
 """
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import sys
@@ -55,13 +60,16 @@ EXACT_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}([-+][0-9A-Za-z.-]+)?$")
 SECRETISH_RE = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|CREDENTIAL|COOKIE", re.I)
 MEMORY_RE = re.compile(r"^\d+[KMG]$")
 PLACEHOLDER_RE = re.compile(r"\{([a-z]+)\}")
-PLACEHOLDERS = {"port", "files", "state"}
+PLACEHOLDERS = {"port", "files", "state", "python"}
 DEFAULT_MEMORY = "300M"
+PYTHON_REQUIREMENTS = "python-requirements.txt"
+SYSTEM_PYTHON = "/usr/bin/python3"  # what every venv here is made with (mcp_runtime.pip_install)
+PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)$")
 
 COMMON_KEYS = {"name", "description", "enabled", "runtime", "tools", "providers", "accounts",
                "startup_timeout_sec", "source", "notes", "_comment"}
 LOCAL_KEYS = {"package", "version", "integrity", "bin", "args", "transport", "port", "env",
-              "secrets", "executables", "memory_max", "state"}
+              "secrets", "executables", "memory_max", "state", "python"}
 REMOTE_KEYS = {"url", "headers"}
 
 
@@ -137,6 +145,8 @@ def validate(entry, directory, root=RA_ROOT):
                 errs.append(f"args: unknown placeholders {sorted(bad)} (known: {sorted(PLACEHOLDERS)})")
             if any("{state}" in a for a in args) and not entry.get("state"):
                 errs.append("args use {state}: set \"state\": true")
+            if any("{python}" in a for a in args) and runtime == "node" and "python" not in entry:
+                errs.append("args use {python}: add \"python\": {\"packages\": [...]} (a node server has no Python)")
         env = entry.get("env", {})
         if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_RE.match(k) and isinstance(v, str)
                                                 for k, v in env.items()):
@@ -161,6 +171,8 @@ def validate(entry, directory, root=RA_ROOT):
             errs.append("memory_max: like 300M or 1G")
         if not isinstance(entry.get("state", False), bool):
             errs.append("state: true or false")
+        if "python" in entry:
+            errs += python_errors(entry, directory)
         errs += _check_pins(entry, directory)
 
     tools = entry.get("tools", {})
@@ -212,6 +224,40 @@ def _check_pins(entry, directory):
     return errs
 
 
+def python_packages(entry):
+    """[(name, version)] of a "python" sidecar's top-level packages; raises RegistryError."""
+    py = entry.get("python")
+    if not isinstance(py, dict) or set(py) != {"packages"}:
+        raise RegistryError("python: {\"packages\": [\"name==1.2.3\", ...]}")
+    pkgs = py["packages"]
+    if not _strings(pkgs) or not pkgs:
+        raise RegistryError("python.packages: a non-empty list of \"name==version\"")
+    out = []
+    for p in pkgs:
+        m = PIN_RE.match(p)
+        if not m or not EXACT_VERSION_RE.match(m.group(2)):
+            raise RegistryError(f"python.packages: {p!r} is not name==exact-version")
+        out.append((m.group(1), m.group(2)))
+    return out
+
+
+def python_errors(entry, directory):
+    """A node server's Python sidecar: well-formed, and its lock pins exactly those packages."""
+    if entry.get("runtime") != "node":
+        return ["python: only for node servers (a python server's {python} is its own venv)"]
+    try:
+        pkgs = python_packages(entry)
+    except RegistryError as e:
+        return [str(e)]
+    path = directory / PYTHON_REQUIREMENTS
+    errs = []
+    for name, version in pkgs:
+        errs += requirements_errors(path, name, version)
+    if errs and not path.is_file():
+        return [f"{PYTHON_REQUIREMENTS} missing: run scripts/mcp-lock.sh {directory.name}"]
+    return errs
+
+
 def requirements_errors(path, package=None, version=None):
     """A pip requirements file where every requirement is pinned (==) and hashed."""
     try:
@@ -225,13 +271,19 @@ def requirements_errors(path, package=None, version=None):
             continue
         if "==" not in line or "--hash=sha256:" not in line:
             return [f"{path.name}: every requirement needs == and --hash ({line.split()[0]})"]
-        reqs.append(line.split("==", 1)[0].strip().lower())
-        if package and line.lower().startswith(f"{package.lower()}=="):
+        req = canonical(line.split("==", 1)[0])
+        reqs.append(req)
+        if package and req == canonical(package):
             if line.split("==", 1)[1].split()[0] != version:
                 return [f"{path.name}: {package} is not pinned to {version}"]
-    if package and package.lower() not in reqs:
+    if package and canonical(package) not in reqs:
         return [f"{path.name}: {package} missing"]
     return []
+
+
+def canonical(project):
+    """PyPI name normalization (PEP 503): curl_cffi == curl-cffi == Curl.CFFI."""
+    return re.sub(r"[-_.]+", "-", project.strip()).lower()
 
 
 def lock_input(name, root=RA_ROOT):
@@ -253,6 +305,18 @@ def lock_input(name, root=RA_ROOT):
     if not isinstance(version, str) or not EXACT_VERSION_RE.match(version):
         raise RegistryError(f"{name}: version {version!r}: an exact version (no ranges, no latest)")
     return entry["runtime"], package, version
+
+
+def lock_python_input(name, root=RA_ROOT):
+    """The "python" sidecar packages of one server, from its server.json alone (for
+    scripts/mcp-lock.sh, like lock_input()): ["name==version", ...], [] without a sidecar."""
+    lock_input(name, root)
+    entry = json.loads((servers_dir(root) / name / "server.json").read_text())
+    if "python" not in entry:
+        return []
+    if entry["runtime"] != "node":
+        raise RegistryError(f"{name}: python: only for node servers")
+    return [f"{n}=={v}" for n, v in python_packages(entry)]
 
 
 def load(root=RA_ROOT):
@@ -289,6 +353,7 @@ def normalize(entry, directory, root=RA_ROOT):
     s.setdefault("providers", known_providers(root))
     s.setdefault("accounts", list(ACCOUNTS))
     if s["runtime"] != "remote":
+        s.setdefault("python", None)
         for k, v in (("args", []), ("env", {}), ("secrets", []), ("executables", []),
                      ("memory_max", DEFAULT_MEMORY), ("state", False)):
             s.setdefault(k, v)
@@ -328,11 +393,31 @@ def install_hash(server, root=RA_ROOT):
         h.update((pathlib.Path(root) / MCP_DIR / "localhost.mjs").read_bytes())
     if server.get("transport") == "stdio":
         h.update((pathlib.Path(root) / MCP_DIR / rt["bridge"]["requirements"]).read_bytes())
+    if has_venv(server):  # a venv only runs on the Python it was made with: an OS upgrade rebuilds
+        h.update(b"python\0" + system_python().encode())
     return h.hexdigest()[:16]
 
 
+def system_python():
+    """Which Python SYSTEM_PYTHON is (e.g. /usr/bin/python3.12), whoever asks."""
+    return os.path.realpath(SYSTEM_PYTHON)
+
+
+def has_venv(server):
+    """Does this server's install have a Python venv ({python})?"""
+    return server.get("runtime") == "python" or bool(server.get("python"))
+
+
 def main(argv):
-    """mcp_registry.py check [ROOT]: validate the registry (exit 1 with the problems)."""
+    """mcp_registry.py check [ROOT]: validate the registry (exit 1 with the problems).
+    mcp_registry.py python-packages NAME: a server's "python" packages, one per line (mcp-lock.sh)."""
+    if argv[:1] == ["python-packages"] and len(argv) == 2:
+        try:
+            print("\n".join(lock_python_input(argv[1])))
+        except RegistryError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        return 0
     if not argv or argv[0] != "check" or len(argv) > 2:
         print(main.__doc__, file=sys.stderr)
         return 2

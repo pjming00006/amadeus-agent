@@ -636,8 +636,8 @@ Details in docs/ARCHITECTURE.md.
 
 The host runs shared [MCP](https://modelcontextprotocol.io) servers that every agent (claude, codex), account
 (personal, work) and context (Telegram chats, scheduled tasks, dev jobs, Remote Control) can use. The first one,
-`nitan`, searches and reads the 美卡论坛 forum (uscardforum.com), read-only and without a login (from the AWS
-host, Cloudflare currently blocks it: see [docs/MCP.md](docs/MCP.md#nitan-uscardforumcom)).
+`nitan`, searches and reads the 美卡论坛 forum (uscardforum.com), read-only and without a login (through
+upstream's curl_cffi Cloudflare bypass, in its own locked Python env: see [docs/MCP.md](docs/MCP.md#nitan-uscardforumcom)).
 
 - Status: `make shell`, then `sudo agentctl mcp status` (unit, health check, tools, which accounts have it).
 - Add one: a `host/mcp/servers/<name>/server.json`, `scripts/mcp-lock.sh <name>`, `make validate`, deploy.
