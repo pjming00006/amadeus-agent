@@ -231,7 +231,8 @@ flowchart LR
 
 ### Shared MCP servers (extra tools for every agent)
 
-MCP servers give agents extra tools (the first one: read-only search of the uscardforum.com forum). They
+MCP servers give agents extra tools (read-only search of the uscardforum.com forum; seats.aero's hosted
+award search). They
 are declared once in `host/mcp/servers/<name>/server.json` and shared by every provider, account and
 context. Full guide, including how to add one: [MCP.md](MCP.md).
 
@@ -1161,5 +1162,6 @@ passes $25 and $50 in a month.
 | MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](MCP.md)) |
 | MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_runtime.py`) |
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
+| Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |

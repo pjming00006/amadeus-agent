@@ -1,0 +1,34 @@
+{
+  "name": "seats-aero",
+  "description": "seats.aero's official hosted MCP: cached award-flight availability and points prices, award routes, airports, and bank/card points transfer partners.",
+  "enabled": true,
+  "runtime": "remote",
+  "url": "https://seats.aero/mcp",
+  "source": {
+    "vendor": "seats.aero (official)",
+    "docs": "https://seats.aero/mcp",
+    "verified": "2026-11-27: initialize + tools/list from the agent host, anonymous: serverInfo seats.aero 1.0.0, protocol 2025-06-18, 8 tools, every one annotated readOnlyHint=true, destructiveHint=false; get_capabilities: scope 'seats.reference.read seats.awards.read', 60 days ahead, 1000 requests/IP/day, no live search, no alerts. OAuth metadata (/.well-known/oauth-authorization-server) lists write scopes too: seats.alerts.create, seats.alerts.expire, seats.pricing.write, seats.settings.write, seats.routes.request."
+  },
+  "tools": {
+    "allow": [
+      "get_capabilities",
+      "get_flight_details",
+      "get_flights",
+      "list_routes",
+      "list_transfer_partners",
+      "list_transfer_program_mileage_programs",
+      "search_airports",
+      "search_help_docs"
+    ],
+    "deny": []
+  },
+  "providers": [
+    "claude",
+    "codex"
+  ],
+  "accounts": [
+    "main",
+    "alt"
+  ],
+  "notes": "Data: seats.aero's cached award availability (mileage programs' award space as seats.aero last checked it, so results carry an age; not live unless a Pro live search is used) plus reference data (airports, routes, transfer partners). Anonymous (no login): departures within 60 days, 1000 requests per IP per day, shared by every agent on this host. Pro (the owner's subscription) needs an OAuth login per CLI account (docs/MCP.md, seats.aero): a year out, live search, deals, United upgrade space, alerts; live searches use the Pro account's own allowance, so agents should prefer cached get_flights and live-search only when asked. Only the 8 anonymous read-only tools are auto-approved. Pro-only tools are NOT in allow: Codex doesn't load them, Claude asks (or its auto mode decides). Alert tools (create/update/expire alerts) WRITE to the owner's seats.aero account: once their names are known after the first Pro login, list them in tools.deny (follow-up PR) and add the read-only Pro tools (live search, deals, upgrade space) to allow. No headers, never a token in the repo: the CLIs keep their own OAuth tokens per account."
+}

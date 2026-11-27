@@ -16,6 +16,7 @@ work) and every context (Telegram chats, scheduled tasks, dev jobs, Remote Contr
 - [Upgrading and removing](#upgrading-and-removing)
 - [Troubleshooting](#troubleshooting)
 - [Nitan (uscardforum.com)](#nitan-uscardforumcom), the first server
+- [seats.aero (hosted)](#seatsaero-hosted), the first hosted server, with its OAuth login runbook
 
 ## How it works
 
@@ -155,7 +156,7 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | yes | `[a-z][a-z0-9_]*`, same as the directory. Tools appear as `mcp__<name>__<tool>` |
+| `name` | yes | lowercase letters and digits, parts joined by one `_` or `-` (`seats-aero`), max 31; same as the directory. Tools appear as `mcp__<name>__<tool>` |
 | `description` | yes | one line for people |
 | `enabled` | yes | `false`: not installed or registered; removed from every account where we registered it |
 | `runtime` | yes | `node`, `python` or `remote` |
@@ -186,9 +187,12 @@ Prefer an `allow` list: a tool that a later version adds is then not auto-approv
 synced once with the **union** of their servers (a `["main"]` server then shows up in Codex work too).
 Give the alt account its own `config.toml` (replace the link with a copy) if the filter must hold for Codex.
 
-**Hosted (remote) servers** need only registration, nothing runs here. If one needs a login (OAuth), log
-each account in once from `make shell` (`claude` → `/mcp`, or `codex mcp login <name>`); never put tokens in
-`headers`.
+**Hosted (remote) servers** need only registration, nothing runs here: no unit, no port, no lock file.
+`agentctl mcp status` probes the URL anonymously (so it lists only the tools an anonymous client gets) and
+`/host` shows `<name> remote`. If one needs a login (OAuth), log each CLI account in once (the
+[seats.aero runbook](#log-in-to-seatsaero-pro-once-per-account) works for any OAuth server); never put
+tokens in `headers` (names that look secret, and `Authorization`, are refused). Keep `tools.allow` to the
+tools you checked: a login often adds tools, and those must not be auto-approved by accident.
 
 ## Security model
 
@@ -310,3 +314,140 @@ tool (its [forum post](https://www.uscardforum.com/t/topic/450599)); the forum h
   Debug logs confirmed the requests went through curl_cffi (`curl_cffi GET .../hot.json -> 200`).
 - **Cost**: ~140 MB RAM (bridge ~50 MB + Node ~90 MB) while the host runs, plus ~32 MB per request
   while the Python helper runs (well under a second); ~70 MB of disk for its env; no AWS cost.
+
+## seats.aero (hosted)
+
+[seats.aero](https://seats.aero/mcp)'s **official** MCP server: award-flight availability and points
+prices (seats.aero's cache of what the mileage programs show), award routes, airports and bank/card points
+transfer partners. It's hosted by seats.aero, so nothing runs on this host: `"runtime": "remote"`,
+`"url": "https://seats.aero/mcp"` (streamable HTTP), no headers.
+
+- **Checked 2026-11-27 from this host** (anonymous `initialize` + `tools/list`, as `agentctl mcp status`
+  does): `serverInfo` seats.aero 1.0.0, protocol `2025-06-18`, **8 tools, each annotated
+  `readOnlyHint: true`, `destructiveHint: false`**: `get_capabilities`, `get_flight_details`, `get_flights`,
+  `list_routes`, `list_transfer_partners`, `list_transfer_program_mileage_programs`, `search_airports`,
+  `search_help_docs`. Those 8 are `tools.allow`, nothing else. Registered with both CLIs from a scratch
+  `HOME`: `claude mcp get seats-aero` → *Connected*, `codex mcp list` → `seats-aero ... enabled, Not logged in`
+  (Codex sees it supports OAuth). A `get_flights` call (SFO→NRT) returned flights with `minutes_old` and a
+  "View on seats.aero" link.
+- **Anonymous** (what agents get until you log in): departures within the next **60 days**, cached
+  results only, at most 50 per page, **1,000 requests per IP per day**, shared by every agent and account on
+  this host (they all use the host's IP). `get_capabilities` reports the current limits and OAuth scope
+  (anonymous: `seats.reference.read seats.awards.read`).
+- **Pro** (your subscription) needs an OAuth login **per CLI account**: a year ahead, live search, deals,
+  United upgrade space, alerts. Live searches spend your Pro account's own allowance; agents are told to
+  prefer cached searches and live-search only when you ask.
+- **Write tools.** seats.aero's OAuth metadata (`/.well-known/oauth-authorization-server`) lists write
+  scopes: `seats.alerts.create`, `seats.alerts.expire`, `seats.pricing.write`, `seats.settings.write`,
+  `seats.routes.request`. The Pro tools behind them aren't visible anonymously, so their names aren't known
+  yet. They are **not** auto-approved: Codex loads only `enabled_tools` (= `tools.allow`), so it doesn't
+  even see them; Claude asks first in an interactive session, but **Telegram chats run Claude in
+  `chat_permission_mode` (default `auto`)**, where an unlisted tool may still run if Claude's auto-mode
+  check lets it. `tools.deny` is the only hard block and needs exact names, so do the
+  [follow-up](#after-the-first-login-follow-up-pr) right after the first Claude login. Agents are also told
+  never to create, change or expire alerts unless you ask for exactly that.
+
+### Log in to seats.aero Pro (once per account)
+
+The OAuth redirect goes to `http://localhost:<random port>/callback` **on the host**, which your browser
+can't reach (no inbound ports). Both CLIs handle that with `--no-browser`: they print the authorization
+URL, you sign in on your laptop or phone, the browser then fails to load the `localhost` page, and you copy
+that failed page's full URL (it carries `code=` and `state=`) from the address bar and paste it back into
+the CLI. No port forwarding needed. (Checked 2026-11-27 with Claude Code 2.1.331 and codex-cli 0.172.0:
+both print the URL and wait for the pasted callback; the sign-in itself wasn't done, it needs your account.)
+
+Run it from the laptop, in a real terminal (Claude refuses without a TTY; `make shell` is one):
+
+```sh
+make shell
+sudo -iu agent
+cd ~
+```
+
+**Claude, personal** (`~/.claude.json` + `~/.claude/`):
+
+```sh
+claude mcp login --no-browser seats-aero
+```
+
+**Claude, work** (the same, with the alt account's config dir; that's how `agentctl` selects it,
+`lib/accounts.py`):
+
+```sh
+CLAUDE_CONFIG_DIR=~/.claude-alt claude mcp login --no-browser seats-aero
+```
+
+Each prints `Visit this URL to authorize:` and the URL, then `Or paste the redirect URL here:`. Open the
+URL (on a phone: copy it into the browser), sign in to seats.aero with your Pro account and approve. The
+browser lands on `http://localhost:NNNNN/callback?code=...&state=...` and shows an error page: copy that
+whole URL, paste it at the prompt, Enter. Claude asks for every scope the server offers (it has no scope
+option), so the consent screen will list alert creation too; that's what the follow-up `tools.deny` is for.
+The token goes into that account's `.credentials.json` (`~/.claude/` or `~/.claude-alt/`); `tg-send`
+already refuses those files.
+
+**Codex, main and alt** (`CODEX_HOME` per account; the alt account's `config.toml` is a link to the
+personal one, but its tokens are its own). Codex can **request read scopes only**, so alert/settings
+writes are refused by seats.aero itself, whatever tool is called (if seats.aero's consent screen still
+lists write access, it ignored the request: say so in the follow-up PR):
+
+```sh
+SCOPES=seats.profile.read,seats.reference.read,seats.awards.read,seats.awards.live,seats.pricing.read,seats.alerts.read,seats.settings.read
+codex mcp login --no-browser --scopes "$SCOPES" seats-aero
+CODEX_HOME=~/.codex-alt codex mcp login --no-browser --scopes "$SCOPES" seats-aero
+```
+
+It prints `Authorize the MCP server by opening this URL in your browser:`, the URL, then
+`Callback URL (input hidden):`: paste the same way (the input is hidden, just paste and press Enter).
+Drop `--scopes` if you ever want Codex to manage alerts. Codex keeps the token per `CODEX_HOME` (the OS
+keyring if there is one, else `$CODEX_HOME/.credentials.json`; `mcp_oauth_credentials_store` in
+`config.toml` picks).
+
+**Confirm**, still as `agent`:
+
+```sh
+codex mcp list                                   # seats-aero: Auth no longer "Not logged in"
+CODEX_HOME=~/.codex-alt codex mcp list
+claude mcp get seats-aero                        # Status: Connected
+CLAUDE_CONFIG_DIR=~/.claude-alt claude mcp get seats-aero
+```
+
+Then in `claude` (and `CLAUDE_CONFIG_DIR=~/.claude-alt claude`) type `/mcp`, pick `seats-aero`: it shows
+*authenticated* and **View tools** lists every tool the login unlocked. Finally ask an agent in Telegram
+(`/new claude`, `/new codex`, and the alt accounts) to "call seats-aero get_capabilities": with Pro its
+`scope` lists more than `seats.reference.read seats.awards.read` and `live_search` is `true`.
+`sudo agentctl mcp status` still shows the anonymous 8 tools: its probe never uses your login.
+
+Nothing else is needed: new chats, tasks and dev jobs pick the token up; an open Remote Control session
+after you start a new one. Tokens refresh themselves (`refresh_token`). Re-deploys and `agentctl mcp sync`
+don't touch them (they rewrite only the server entry, which stays the same).
+
+**Log out / revoke**:
+
+```sh
+claude mcp logout seats-aero
+CLAUDE_CONFIG_DIR=~/.claude-alt claude mcp logout seats-aero
+codex mcp logout seats-aero
+CODEX_HOME=~/.codex-alt codex mcp logout seats-aero
+```
+
+That deletes the local tokens; the server then works anonymously again. To also cut access on seats.aero's
+side (e.g. the host may be compromised), remove the authorized/connected app in your seats.aero account
+settings (look for connected apps or API/MCP access; this page wasn't checked here, so ask seats.aero support
+if you can't find it), or change your password. seats.aero has an OAuth revocation endpoint
+(`https://seats.aero/mcp/oauth/revoke`), which the CLIs may call on logout.
+
+### After the first login: follow-up PR
+
+1. In `claude` → `/mcp` → `seats-aero` → **View tools**, note every tool name and whether it reads or
+   writes (its description / annotations).
+2. Open a PR changing `host/mcp/servers/seats-aero/server.json`:
+   - add the **read-only** Pro tools (live search, deals, United upgrade space, price history...) to
+     `tools.allow`;
+   - put **every alert-writing tool** (create / update / expire / delete alerts) and any settings,
+     pricing-write or route-request tool in `tools.deny` (Claude deny rule, Codex `disabled_tools`);
+   - update the tool list and date in this section and in `source.verified`.
+3. `make validate`, merge, `/deploy <sha>`; then `sudo agentctl mcp status` and check
+   `permissions.deny` in `~/.claude/settings.json` lists the alert tools.
+
+Until then, prefer Codex chats (read-only scopes, Pro tools not loaded) for Pro searches, or log in only
+Codex first.
