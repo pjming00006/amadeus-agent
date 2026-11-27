@@ -71,6 +71,7 @@ class FakeDrive:
         self.content = {}
         self.permissions = []
         self.sessions = {}
+        self.location_extra = ""  # appended to the resumable session URL (Google may add its own params)
         self.n = 0
         self.add("Reports", rd.FOLDER, "rootid0000Xx0123456789abcd", fid="folderReports01Xx0123456789abcd")
         self.add("q3.pdf", "application/pdf", "folderReports01Xx0123456789abcd", b"%PDF-1.4 q3", fid="fileQ3pdf0001Xx0123456789abcd")
@@ -138,8 +139,9 @@ class FakeDrive:
             if method in ("POST", "PATCH"):
                 sid = f"s{len(self.sessions)}"
                 self.sessions[sid] = (rest, json.loads(data), headers)
-                loc = f"{rd.UPLOAD}{'/' + rest if rest else ''}?uploadType=resumable&upload_id={sid}"
+                loc = f"{rd.UPLOAD}{'/' + rest if rest else ''}?uploadType=resumable&upload_id={sid}{self.location_extra}"
                 return self.reply(200, {}, {"location": loc})
+            assert method == "PUT", method
             rest, meta, _ = self.sessions[q["upload_id"]]
             if rest:
                 self.content[rest] = data
@@ -286,6 +288,35 @@ class GateTest(unittest.TestCase):
         self.assertEqual(rd.check_request("PATCH", f, json.dumps({"trashed": True}).encode()), "update")
         self.assertEqual(rd.check_request("GET", f"{f}?alt=media&supportsAllDrives=true", None), "get")
 
+    def test_put_only_to_a_recorded_session_url(self):
+        session = f"{rd.UPLOAD}?uploadType=resumable&upload_id=ABC123&upload_protocol=resumable&alt=json&x=1&x=2"
+        self.refused("PUT", f"{rd.UPLOAD}?uploadType=resumable&upload_id=ABC123")  # nothing recorded
+        self.refused("PUT", session, {})
+        with mock.patch.object(rd, "_upload_sessions", {session}):
+            self.assertEqual(rd.check_request("PUT", session, b"bytes"), "upload-data")
+            self.refused("PUT", session.replace("ABC123", "OTHER99"), {})
+            self.refused("PUT", session + "&more=1", {})
+            self.refused("PUT", f"{rd.UPLOAD}/abcdefghij12?uploadType=resumable&upload_id=ABC123", {})
+            self.refused("PATCH", session, {})
+            self.refused("DELETE", session)
+        self.assertFalse(rd.upload_session_ok(f"{rd.UPLOAD}?uploadType=resumable", "https://evil.example/x?upload_id=1"))
+        self.assertFalse(rd.upload_session_ok(f"{rd.UPLOAD}?uploadType=resumable",
+                                              f"{rd.UPLOAD}/abcdefghij12?uploadType=resumable&upload_id=1"))
+        self.assertFalse(rd.upload_session_ok(f"{rd.UPLOAD}?uploadType=resumable", f"{rd.UPLOAD}?uploadType=resumable"))
+        self.assertTrue(rd.upload_session_ok(f"{rd.UPLOAD}?uploadType=resumable", session))
+
+    def test_refusal_lists_param_names_not_values(self):
+        with self.assertRaises(rd.Refused) as cm:
+            rd.check_request("PUT", f"{rd.UPLOAD}?uploadType=resumable&upload_id=SECRETID42&alt=json", b"x")
+        msg = str(cm.exception)
+        for name in ("uploadType", "upload_id", "alt"):
+            self.assertIn(name, msg)
+        for value in ("SECRETID42", "resumable", "json"):
+            self.assertNotIn(value, msg)
+        with self.assertRaises(rd.Refused) as cm:
+            rd.check_request("DELETE", f"{rd.API}/files/abcdefghij12", None)
+        self.assertNotIn("query params", str(cm.exception))
+
     def test_share_only_with_the_approved_body(self):
         body = {"type": "user", "role": "reader", "emailAddress": FRIEND}
         url = f"{rd.API}/files/abcdefghij12/permissions?sendNotificationEmail=true"
@@ -422,6 +453,32 @@ class PutTest(Base):
         self.assertEqual(self.drive.content[new["id"]], b"%PDF-1.7 data")
         out = self.ok("put", p, "--to", "Reports")
         self.assertIn("--replace", out)  # a same-named file is pointed out
+
+    def test_session_url_with_extra_params(self):
+        """Google's Location may carry params of its own (or repeat one): PUT exactly what it returned."""
+        self.drive.location_extra = "&upload_protocol=resumable&alt=json&opaque=a&opaque=b"
+        p = self.file("extra.pdf", b"%PDF-1.7 extra")
+        self.assertIn("Uploaded", self.ok("put", p))
+        new = [f for f in self.drive.files.values() if f["name"] == "extra.pdf"][0]
+        self.assertEqual(self.drive.content[new["id"]], b"%PDF-1.7 extra")
+        put = [c for c in self.drive.calls if c[0] == "PUT"][-1]
+        self.assertTrue(put[1].endswith(self.drive.location_extra), put[1])
+        self.ok("put", p, "--replace", new["id"])
+        self.assertEqual(rd._upload_sessions, set())  # each session URL is PUT-able only during its upload
+
+    def test_odd_session_url_not_followed(self):
+        for loc in ("https://evil.example/upload?upload_id=1", f"{rd.UPLOAD}/otherfile123?uploadType=resumable&upload_id=1"):
+            orig = self.drive.__call__
+
+            def fake(method, url, data, headers, loc=loc):
+                if method == "POST" and url.startswith(rd.UPLOAD):
+                    return 200, {"location": loc}, Resp(b"{}")
+                return orig(method, url, data, headers)
+            with mock.patch.object(rd, "http_open", fake):
+                code, _, err = self.main("put", self.file("odd.pdf", b"%PDF"))
+            self.assertNotEqual(code, 0)
+            self.assertIn("unexpected session URL", err)
+            self.assertFalse([c for c in self.drive.calls if c[0] == "PUT" and c[1] == loc])
 
     def test_replace_keeps_the_id(self):
         p = self.file("q3.pdf", b"%PDF-1.4 v2")
