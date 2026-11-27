@@ -15,7 +15,8 @@ Layout (MCP_HOME, root-owned, read-only to ra-mcp):
   /opt/ra-mcp/node/<version>/          Node from nodejs.org, sha256-checked (host/mcp/runtimes.json)
   /opt/ra-mcp/bridge/<hash>/venv/      mcp-proxy and its deps, pip --require-hashes, wheels only
   /opt/ra-mcp/servers/<name>/<hash>/   one server: node_modules/ (npm ci --ignore-scripts from the
-                                       committed package-lock.json) or venv/, files/ (its registry dir)
+                                       committed package-lock.json) or venv/, files/ (its registry dir),
+                                       pyenv/ (a node server's "python" sidecar, its own venv: {python})
 <hash> is mcp_registry.install_hash(): a changed pin builds a new dir; old ones are deleted.
 Package managers run as ra-mcp (never root), with install scripts off; the result is then chowned
 to root, so the running server can't modify its own code.
@@ -83,6 +84,15 @@ def server_dir(server, root=RA_ROOT, home=MCP_HOME):
     return home / "servers" / server["name"] / reg.install_hash(server, root)
 
 
+def python_bin(server, inst):
+    """The interpreter {python} stands for: a python server's venv, a node server's pyenv."""
+    if server["runtime"] == "python":
+        return inst / "venv/bin/python"
+    if server.get("python"):
+        return inst / "pyenv/bin/python"
+    return None
+
+
 def complete(d):
     return (d / COMPLETE).is_file()
 
@@ -110,7 +120,9 @@ def command(server, environ=None, root=RA_ROOT, home=MCP_HOME):
         raise SystemExit(f"{server['name']} is not installed at {inst} (run: sudo agentctl install)")
     rt = reg.runtimes(root)
     state = environ.get("STATE_DIRECTORY", "") if server["state"] else ""
-    subst = {"port": str(server["port"]), "files": str(inst / "files"), "state": state}
+    py = python_bin(server, inst)
+    subst = {"port": str(server["port"]), "files": str(inst / "files"), "state": state,
+             "python": str(py) if py else ""}
     args = [a.format(**subst) for a in server["args"]]
     path = ["/usr/bin", "/bin"]
     if server["runtime"] == "node":
@@ -238,9 +250,11 @@ def seal(d):
     (d / COMPLETE).write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ\n", time.gmtime()))
 
 
-def pip_install(d, requirements):
-    as_user(["python3", "-m", "venv", str(d / "venv")], d)
-    as_user([str(d / "venv/bin/pip"), "install", "--quiet", "--disable-pip-version-check", "--no-cache-dir",
+def pip_install(d, requirements, venv="venv"):
+    """A new stdlib venv at d/<venv> (one per purpose, never shared, never system pip) with
+    exactly the hash-locked wheels of requirements."""
+    as_user([reg.SYSTEM_PYTHON, "-m", "venv", str(d / venv)], d)
+    as_user([str(d / venv / "bin/pip"), "install", "--quiet", "--disable-pip-version-check", "--no-cache-dir",
              "--require-hashes", "--no-deps", "--only-binary=:all:", "-r", str(requirements)], d)
 
 
@@ -296,6 +310,9 @@ def ensure_server(server, rt, root=RA_ROOT, home=MCP_HOME):
         if got.get("version") != server["version"] or got.get("integrity") != server["integrity"]:
             raise RuntimeError(f"{server['name']}: installed {got.get('version')} {got.get('integrity')} "
                                "doesn't match server.json")
+        if server.get("python"):
+            log(f"installing {server['name']}'s Python env ({', '.join(server['python']['packages'])})")
+            pip_install(d, d / "files" / reg.PYTHON_REQUIREMENTS, "pyenv")
     else:
         if os.geteuid() == 0:
             run(["chown", "-R", f"{USER}:{USER}", str(d)])

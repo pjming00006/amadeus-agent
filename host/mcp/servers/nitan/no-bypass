@@ -1,9 +1,0 @@
-#!/bin/sh
-# Stand-in for nitan-mcp's --python_path (host/mcp/servers/nitan/server.json): this host does NOT
-# install the upstream Cloudflare bypass (Python cloudscraper/curl_cffi, see docs/MCP.md).
-#   no-bypass -c '<import check>'  -> exit 1: "Python deps missing", the server starts without them
-#   no-bypass <wrapper.py>         -> read the request, answer {"success": false}: nitan falls back
-#                                     to plain fetch (a missing interpreter would crash it on EPIPE)
-[ "${1:-}" = -c ] && exit 1
-cat >/dev/null
-echo '{"success": false, "error": "Cloudflare bypass is not installed on this host", "error_type": "disabled"}'

@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 
 import support
 from support import ROOT
@@ -25,6 +26,12 @@ import mcp_sync  # noqa: E402
 
 HOST = ROOT / "host"
 LOCK_INTEGRITY = "sha512-AAAA"
+HASH = " \\\n    --hash=sha256:" + "a" * 64
+
+
+def py_lock(*pins):
+    """A python-requirements.txt pinning (and hashing) pins, plus one transitive dependency."""
+    return "# lock\n" + "".join(f"{p}{HASH}\n" for p in pins + ("cffi==2.1.1",))
 
 
 def node_server(name="demo", port=39150, **extra):
@@ -103,6 +110,18 @@ class RealRegistryTest(unittest.TestCase):
         self.assertTrue(s["tools"]["allow"])  # allowlist: a tool added by an upgrade isn't auto-approved
         self.assertFalse(set(s["tools"]["allow"]) & set(s["tools"]["deny"]))
 
+    def test_nitan_bypass_runs_on_its_own_locked_python(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "nitan")
+        args = s["args"]
+        self.assertEqual(args[args.index("--python_path") + 1], "{python}")
+        # cloudscraper isn't installed (403 from AWS, and "both" doesn't fall through on a 403)
+        self.assertEqual(args[args.index("--bypass_method") + 1], "curl_cffi")
+        self.assertEqual(reg.python_packages(s), [("curl_cffi", "0.17.0")])
+        req = HOST / "mcp/servers/nitan" / reg.PYTHON_REQUIREMENTS
+        self.assertEqual(reg.requirements_errors(req, "curl_cffi", "0.17.0"), [])
+        self.assertNotIn("cloudscraper", req.read_text())
+        self.assertFalse((HOST / "mcp/servers/nitan/no-bypass").exists())
+
     def test_bridge_requirements_are_hashed_and_pinned(self):
         b = reg.runtimes(HOST)["bridge"]
         self.assertEqual(reg.requirements_errors(HOST / "mcp" / b["requirements"], b["package"], b["version"]), [])
@@ -172,6 +191,54 @@ class ValidationTest(TempRoot):
         self.assertTrue(any("--hash" in e for e in reg.validate(s, d, self.root)))
         (d / "requirements.txt").write_text("demo-mcp==0.1.0 \\\n    --hash=sha256:" + "a" * 64 + "\n")
         self.assertEqual(reg.validate(s, d, self.root), [])
+
+    def test_python_sidecar(self):
+        s = node_server(python={"packages": ["curl_cffi==0.17.0"]},
+                        args=["--python_path", "{python}"])
+        d = self.add(s)
+        self.assertTrue(any("mcp-lock.sh demo" in e for e in reg.validate(s, d, self.root)))
+        (d / reg.PYTHON_REQUIREMENTS).write_text(py_lock("curl-cffi==0.17.0"))  # PEP 503 names match
+        self.assertEqual(reg.validate(s, d, self.root), [])
+        self.assertEqual(self.load()[0]["python"], {"packages": ["curl_cffi==0.17.0"]})
+        (d / reg.PYTHON_REQUIREMENTS).write_text(py_lock("curl-cffi==0.16.0"))
+        self.assertTrue(any("not pinned to 0.17.0" in e for e in reg.validate(s, d, self.root)))
+        (d / reg.PYTHON_REQUIREMENTS).write_text(py_lock("curl-cffi==0.17.0") + "certifi==2026.1.1\n")
+        self.assertTrue(any("--hash" in e for e in reg.validate(s, d, self.root)))
+
+    def test_python_sidecar_must_be_well_formed(self):
+        for py in ({"packages": ["curl_cffi>=0.5"]}, {"packages": ["curl_cffi"]}, {"packages": []},
+                   {"packages": "curl_cffi==0.17.0"}, {"requirements": "x.txt"}, ["curl_cffi==0.17.0"], None,
+                   {"packages": ["curl_cffi==latest"]}):
+            errs = self.errors(node_server(python=py))
+            self.assertTrue(any(e.startswith("python") for e in errs), (py, errs))
+        errs = self.errors(node_server(args=["{python}"]))
+        self.assertTrue(any("args use {python}" in e for e in errs), errs)
+        py = {"name": "py", "description": "x", "enabled": True, "runtime": "python", "package": "demo-mcp",
+              "version": "0.1.0", "bin": "demo-mcp", "transport": "http", "port": 39160, "args": ["{python}"]}
+        d = self.add(py, files=())
+        (d / "requirements.txt").write_text(f"demo-mcp==0.1.0{HASH}\n")
+        self.assertEqual(reg.validate(py, d, self.root), [])  # a python server's {python}: its venv
+        py["python"] = {"packages": ["x==1"]}
+        self.assertTrue(any("only for node" in e for e in reg.validate(py, d, self.root)))
+
+    def test_lock_python_input(self):
+        self.add(node_server(), lock=False)
+        self.assertEqual(reg.lock_python_input("demo", self.root), [])
+        self.add(node_server(python={"packages": ["curl_cffi==0.17.0", "brotli==1.2.0"]}), lock=False)
+        self.assertEqual(reg.lock_python_input("demo", self.root), ["curl_cffi==0.17.0", "brotli==1.2.0"])
+        self.add(node_server(python={"packages": ["curl_cffi>=0.17"]}), lock=False)
+        with self.assertRaises(reg.RegistryError):
+            reg.lock_python_input("demo", self.root)
+
+    def test_install_hash_follows_the_python_pins(self):
+        d = self.add(node_server(python={"packages": ["curl_cffi==0.17.0"]}))
+        (d / reg.PYTHON_REQUIREMENTS).write_text(py_lock("curl_cffi==0.17.0"))
+        h = reg.install_hash(self.load()[0], self.root)
+        (d / reg.PYTHON_REQUIREMENTS).write_text(py_lock("curl_cffi==0.17.0").replace("cffi==2.1.1", "cffi==2.1.2"))
+        h2 = reg.install_hash(self.load()[0], self.root)
+        self.assertNotEqual(h, h2)
+        with mock.patch.object(reg, "system_python", lambda: "/usr/bin/python3.99"):  # an OS upgrade
+            self.assertNotEqual(h2, reg.install_hash(self.load()[0], self.root))
 
     def test_duplicate_ports_fail_the_whole_load(self):
         self.add(node_server("one", 39150))
@@ -507,6 +574,45 @@ class RuntimeTest(TempRoot):
         self.assertEqual((env["DEMO_TOKEN"], env["DEMO_MODE"]), ("t", "ro"))
         self.assertNotIn("AWS_SECRET", env)
         self.assertNotIn("OTHER", env)
+
+    def test_python_placeholder_is_the_servers_own_env(self):
+        d = self.add(node_server(python={"packages": ["curl_cffi==0.17.0"]},
+                                 args=["--python_path", "{python}", "--x", "{files}/tool"]))
+        (d / reg.PYTHON_REQUIREMENTS).write_text(py_lock("curl_cffi==0.17.0"))
+        self.server = self.load()[0]
+        inst = self.install_fake()
+        self.assertEqual(inst.parent, self.mcp_home / "servers/demo")  # keyed by the content hash
+        self.assertEqual(inst.name, reg.install_hash(self.server, self.root))
+        argv, _ = rt.command(self.server, {}, self.root, self.mcp_home)
+        self.assertEqual(argv[-4:], ["--python_path", f"{inst}/pyenv/bin/python", "--x", f"{inst}/files/tool"])
+        py = {"name": "py", "description": "x", "enabled": True, "runtime": "python", "package": "demo-mcp",
+              "version": "0.1.0", "bin": "demo-mcp", "transport": "http", "port": 39160, "args": ["{python}"]}
+        (self.add(py, files=()) / "requirements.txt").write_text(f"demo-mcp==0.1.0{HASH}\n")
+        s = next(x for x in self.load() if x["name"] == "py")
+        inst = rt.server_dir(s, self.root, self.mcp_home)
+        inst.mkdir(parents=True)
+        (inst / rt.COMPLETE).write_text("x")
+        argv, _ = rt.command(s, {}, self.root, self.mcp_home)
+        self.assertEqual(argv, [f"{inst}/venv/bin/demo-mcp", f"{inst}/venv/bin/python"])
+
+    def test_python_env_is_its_own_hash_locked_venv(self):
+        calls = []
+        with mock.patch.object(rt, "as_user", lambda argv, cwd, extra_env=None: calls.append(argv)):
+            rt.pip_install(pathlib.Path("/opt/x/h"), pathlib.Path("/opt/x/h/files/python-requirements.txt"), "pyenv")
+        self.assertEqual(calls[0], ["/usr/bin/python3", "-m", "venv", "/opt/x/h/pyenv"])
+        self.assertEqual(calls[1][0], "/opt/x/h/pyenv/bin/pip")
+        for flag in ("--require-hashes", "--no-deps", "--only-binary=:all:", "--no-cache-dir"):
+            self.assertIn(flag, calls[1])
+        self.assertEqual(calls[1][-2:], ["-r", "/opt/x/h/files/python-requirements.txt"])
+
+    def test_gc_removes_old_python_envs_with_their_build(self):
+        cur = self.install_fake()
+        old = self.mcp_home / "servers/demo/0123456789abcdef"
+        for d in (cur / "pyenv/bin", old / "pyenv/bin"):
+            d.mkdir(parents=True)
+        rt.gc([self.server], set(), self.root, self.mcp_home)
+        self.assertTrue((cur / "pyenv/bin").is_dir())
+        self.assertFalse(old.exists())
 
     def test_missing_secret_is_a_clear_error(self):
         self.install_fake()
