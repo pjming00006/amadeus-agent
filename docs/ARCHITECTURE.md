@@ -838,6 +838,20 @@ It's context only: the Lambda and the bridge route slash commands from the owner
 the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
 characters, so a usage-limit handoff still shows what the owner asked.
 
+### How agent replies look (Markdown → Telegram HTML)
+
+Agent replies (chat turns, the "Continue with" handoff and scheduled-task results: everything that goes
+through `labeled()`) are sent with `tg.send(..., markdown=True)`. `host/lib/telegram_format.py` (stdlib only,
+the same for every provider) turns the reply's Markdown into Telegram HTML (`parse_mode: "HTML"`):
+bold/italic/strike/`code`/links become tags, headings a bold line, `>` quotes a `<blockquote>`, bullets `•`,
+fences a `<pre>` (with the language), and GitHub pipe tables an aligned `<pre>` (CJK/emoji count as two
+columns, a `─` rule under the header; wide tables scroll sideways instead of wrapping). Everything else is
+escaped, so the HTML is always balanced. Long replies are split between blocks (a block over the limit is
+split by lines with its tags closed and reopened), under 4000 UTF-16 units per message. If Telegram still
+refuses a part (`ok: false`, e.g. "can't parse entities"), that part goes again as its original Markdown in
+plain text. Status messages, dev-job progress, approvals and buttons stay plain text; buttons go on the last
+message either way.
+
 ### Usage-limit fallback
 
 ```mermaid

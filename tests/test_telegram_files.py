@@ -158,7 +158,7 @@ class FakeTelegram:
         out.write(self.files[file_id])
         return len(self.files[file_id])
 
-    def send(self, chat_id, text, reply_to=None, buttons=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
         self.sent.append(text)
 
     def typing_while(self, chat_id, stop):

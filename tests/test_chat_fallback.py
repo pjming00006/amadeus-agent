@@ -235,9 +235,11 @@ class CodexChatFlagsTest(unittest.TestCase):
 class FakeTelegram:
     def __init__(self):
         self.sent = []  # (chat_id, text, buttons)
+        self.markdown = []  # the markdown flag of each send
 
-    def send(self, chat_id, text, reply_to=None, buttons=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
         self.sent.append((chat_id, text, buttons))
+        self.markdown.append(markdown)
 
     def typing_while(self, chat_id, stop):
         stop.wait()
@@ -323,6 +325,17 @@ class BridgeFallbackTest(unittest.TestCase):
         self.say("/new claude")
         self.assertEqual(self.state["1"]["agent"], "claude")
         self.assertEqual(json.loads(tb.STATE_FILE.read_text())["1"]["agent"], "claude")
+
+    def test_only_agent_replies_are_sent_as_markdown(self):
+        self.say("hi")                                   # agent reply
+        self.limited.add("claude")
+        self.say("more")                                 # limit notice + buttons (system)
+        self.say("", command="fallback", agent="codex")  # "Switched to" (system), codex reply
+        self.assertEqual(self.tg.markdown, [True, False, False, True])
+        self.assertTrue(self.tg.sent[-1][1].startswith("[codex] "))
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
+                                                "task": {"id": "t1", "summary": "Daily", "agent": "codex"}})
+        self.assertEqual(self.tg.markdown[-1], True, "scheduled-task result")
 
     def test_successful_turn_clears_stalled(self):
         self.limited.add("claude")

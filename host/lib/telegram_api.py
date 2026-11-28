@@ -6,6 +6,7 @@ import uuid
 import urllib.error
 import urllib.request
 
+import telegram_format  # same directory
 from host_config import log  # noqa: F401  (same directory)
 
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
@@ -17,25 +18,54 @@ class Telegram:
         self.file_base = f"https://api.telegram.org/file/bot{token}"
 
     def call(self, method, **params):
+        """-> the Bot API's JSON answer ({"ok": false, "description": ...} on a refusal such as
+        HTTP 400 "can't parse entities"), or None when Telegram couldn't be reached."""
         req = urllib.request.Request(f"{self.base}/{method}", data=json.dumps(params).encode(),
                                      headers={"Content-Type": "application/json"})
         try:
             return json.loads(urllib.request.urlopen(req, timeout=20).read())
+        except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
+            try:
+                answer = json.loads(e.read())
+            except ValueError:
+                answer = {"ok": False, "description": f"HTTP {e.code}"}
+            log(f"telegram {method} failed: {answer.get('description') or e.code}")
+            return answer
         except Exception as e:  # noqa: BLE001
             log(f"telegram {method} failed: {e}")
             return None
 
-    def send(self, chat_id, text, reply_to=None, buttons=None):
-        """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part."""
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
+        """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part.
+        markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
+        blocks (lib/telegram_format.py); a part Telegram refuses goes again as its plain Markdown."""
         text = text.strip() or "(empty reply)"
-        for i in range(0, len(text), TG_LIMIT):
-            params = {"chat_id": chat_id, "text": text[i:i + TG_LIMIT], "disable_web_page_preview": True}
-            if reply_to and i == 0:
-                params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
-            if buttons and i + TG_LIMIT >= len(text):
-                params["reply_markup"] = {"inline_keyboard": [
-                    [{"text": label, "callback_data": data} for label, data in buttons]]}
-            self.call("sendMessage", **params)
+        if markdown:
+            parts = telegram_format.chunks(text, TG_LIMIT)
+        else:
+            parts = [(None, text[i:i + TG_LIMIT]) for i in range(0, len(text), TG_LIMIT)]
+        for n, (html, plain) in enumerate(parts):
+            first, last = n == 0, n == len(parts) - 1
+            if html is not None:
+                answer = self.call("sendMessage", **self._message(chat_id, html, reply_to if first else None,
+                                                                  buttons if last else None), parse_mode="HTML")
+                if answer is None or answer.get("ok"):  # None: unreachable, plain text wouldn't get through either
+                    continue
+                log(f"telegram refused the HTML ({answer.get('description')}); sending that part as plain text")
+            pieces = [plain[i:i + TG_LIMIT] for i in range(0, len(plain), TG_LIMIT)] or ["(empty reply)"]
+            for k, piece in enumerate(pieces):
+                self.call("sendMessage", **self._message(chat_id, piece, reply_to if first and k == 0 else None,
+                                                         buttons if last and k == len(pieces) - 1 else None))
+
+    @staticmethod
+    def _message(chat_id, text, reply_to=None, buttons=None):
+        params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
+        if reply_to:
+            params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        if buttons:
+            params["reply_markup"] = {"inline_keyboard": [
+                [{"text": label, "callback_data": data} for label, data in buttons]]}
+        return params
 
     def typing_while(self, chat_id, stop):
         while not stop.wait(0):
