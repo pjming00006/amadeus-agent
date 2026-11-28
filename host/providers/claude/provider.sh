@@ -23,6 +23,9 @@ ACCOUNT_ENV=CLAUDE_CONFIG_DIR
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_DIR=.claude
 ACCOUNT_CREDENTIALS=.credentials.json
+# Repo skills (host/skills/<name>/) go into <account dir>/skills/<name> (lib/skills.py, agentctl install).
+# shellcheck disable=SC2034 # read by lib/skills.py
+SKILLS_DIR=skills
 
 provider_install() {
   if ! command -v claude >/dev/null 2>&1; then

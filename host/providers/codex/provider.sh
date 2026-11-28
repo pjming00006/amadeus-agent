@@ -23,6 +23,9 @@ ACCOUNT_ENV=CODEX_HOME
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_DIR=.codex
 ACCOUNT_CREDENTIALS=auth.json
+# Repo skills (host/skills/<name>/) go into <account dir>/skills/<name> (lib/skills.py, agentctl install).
+# shellcheck disable=SC2034 # read by lib/skills.py
+SKILLS_DIR=skills
 
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
 CODEX_RELEASES=https://github.com/openai/codex/releases

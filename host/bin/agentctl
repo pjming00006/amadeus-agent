@@ -397,6 +397,30 @@ ensure_bwrap() {
 }
 
 # The accounts a provider has (both when provider.sh declares ACCOUNT_ENV, else personal).
+# Repo skills (host/skills/<name>/, docs/ARCHITECTURE.md "Skills"): lib/skills.py (as the agent,
+# like mcp_sync) copies each into the skills dir of the main and chat_fallback providers (those whose
+# provider.sh sets SKILLS_DIR). Runs before refresh_work_accounts, which links a alt account's
+# skills dir to the personal one. Never fatal: a broken skill must not fail a deploy.
+ensure_skills() {
+  mcp_providers
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/skills.py" install "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}" ||
+    log "warning: installing skills had errors (agentctl skills status)"
+}
+
+# agentctl skills status|install
+cmd_skills() {
+  case "${1:-status}" in
+    status)
+      mcp_providers
+      # shellcheck disable=SC2016 # expanded by the agent-user shell
+      as_agent_cmd 'cd ~ && python3 -I "$1/lib/skills.py" status "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+      ;;
+    install) ensure_skills ;;
+    *) die "usage: agentctl skills [status|install]" ;;
+  esac
+}
+
 provider_accounts() {
   if grep -q '^ACCOUNT_ENV=' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
 }
@@ -528,6 +552,7 @@ cmd_install() {
   ensure_user
   prune_traces
   ensure_shared_memory
+  ensure_skills
   refresh_work_accounts
   log "installing provider $(provider_name)"
   # Installing is account-independent: personal, so a work Remote Control account without a
@@ -838,9 +863,10 @@ case "${1:-}" in
   clone) need_root clone; cmd_clone "${2:-}" ;;
   restart) need_root restart; restart_service ;;
   mcp) cmd_mcp "${@:2}" ;;
+  skills) cmd_skills "${@:2}" ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|restart|logs}" >&2
     exit 2
     ;;
 esac

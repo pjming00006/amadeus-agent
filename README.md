@@ -124,6 +124,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
   lib/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
   mcp/                  MCP registry: servers/<name>/ (server.json + lock), runtimes.json (Node, bridge pins)
+  skills/<name>/        agent skills (SKILL.md + scripts/), copied into every agent's skills dir (lib/skills.py)
   providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage, mcp.py for MCP
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer,
                         ra-mcp@.service (one shared MCP server)
@@ -647,6 +648,23 @@ nothing runs on the host, anonymous by default (60 days ahead); for your Pro fea
 - Status: `make shell`, then `sudo agentctl mcp status` (unit, health check, tools, which accounts have it).
 - Add one: a `host/mcp/servers/<name>/server.json`, `scripts/mcp-lock.sh <name>`, `make validate`, deploy.
   Step by step, plus the security model: [docs/MCP.md](docs/MCP.md).
+
+## Skills (reusable agent instructions)
+
+Skills are folders with a `SKILL.md` (front matter `name` + `description`, then instructions) and optional
+`scripts/`. Claude Code and Codex load them on demand when a request matches the description. Ours live in
+the repo under `host/skills/<name>/` (the first: `award-trip-search`, award round trips with the seats-aero MCP).
+
+- **The repo is the source of truth.** Every `agentctl install` (`make deploy`, Telegram `/deploy`) copies each
+  skill into `~/.claude/skills/<name>` and `~/.codex/skills/<name>` (the main and `chat_fallback` providers;
+  alt accounts share the main skills dir). A copy edited on the host is overwritten on the next deploy
+  (the edited one is first moved to `~/.claude/skills-backup/<name>-<time>`), so **copy host edits back into
+  `host/skills/<name>/` and commit them** (or ask the agent to open a dev job for it).
+- Add one: create `host/skills/<name>/SKILL.md` (lowercase name, `-`/`_`, not `synced`), scripts executable
+  and stdlib-only, `make validate`, deploy.
+- Other skills on the host (Claude's `synced/` from claude.ai, Codex's `.system/`, any you made by hand under
+  another name) are never touched. Check: `make shell`, then `sudo agentctl skills status`.
+- Details: docs/ARCHITECTURE.md "Skills".
 
 ## Giving the agent repos
 
