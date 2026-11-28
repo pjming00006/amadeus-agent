@@ -123,6 +123,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
   lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
   lib/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
+  lib/trace_analytics.py  `agentctl traces build|report|sql`: DuckDB + dbt over the trace files
+  analytics/            dbt project: stg_* → fct_traces → mart_daily_agent_metrics (pinned requirements.txt)
   mcp/                  MCP registry: servers/<name>/ (server.json + lock), runtimes.json (Node, bridge pins)
   providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage, mcp.py for MCP
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer,
@@ -942,19 +944,42 @@ jq -s -c 'map(select(.kind == "shell")) | group_by(.meta.program) | map({program
   | sort_by(-.max_ms)' /srv/agent/traces/tools/$(TZ=America/Los_Angeles date +%F).jsonl
 ```
 
-With [DuckDB](https://duckdb.org) (not installed on the host; copy the files or install it yourself):
+### Metrics with DuckDB + dbt
+
+Every deploy installs DuckDB and dbt-duckdb for the agent user (pinned, ~190 MB) and the dbt project in
+`host/analytics/` turns the files into tables in `/srv/agent/traces/warehouse/warehouse.duckdb`:
+`staging.stg_turns`, `staging.stg_actions`, `staging.stg_tool_calls`, `marts.fct_traces` (one row per
+request: entry, provider, cost, tokens, duration, tool and action counts, outcome, fallback) and
+`marts.mart_daily_agent_metrics` (one row per day: cost, tokens, p50/p95 latency, tool failure, fallback and
+usage-limit rates, actions by type, share of emails needing approval). Details: [docs/ARCHITECTURE.md,
+"Analytics"](docs/ARCHITECTURE.md#analytics-duckdb--dbt).
 
 ```bash
-duckdb -c "select entry, provider, count(*) turns, round(sum(total_cost_usd), 2) usd,
-           sum(usage.output_tokens) out_tokens
-           from read_json('/srv/agent/traces/turns/*.jsonl', union_by_name = true)
-           where type = 'turn' group by all order by usd desc"
-# tool calls per turn
-duckdb -c "select t.ts, t.entry, t.provider, count(x.tool_name) tools, sum(x.duration_ms) tool_ms
-           from read_json('/srv/agent/traces/turns/*.jsonl', union_by_name = true) t
-           left join read_json('/srv/agent/traces/tools/*.jsonl', union_by_name = true) x
-             on x.trace_id = t.trace_id and x.session_id = t.session_id
-           where t.type = 'turn' group by all order by t.ts desc limit 20"
+agentctl traces report             # dbt build, then last 7 days as short **label:** value lines
+agentctl traces report --days 30   # any window; --no-build reuses the last build, --json the raw numbers
+agentctl traces build              # just dbt build (models + tests); prints dbt's summary
+agentctl traces status             # venv installed? warehouse size
+# read-only SQL on the warehouse (or straight on the files with read_json)
+agentctl traces sql "select metric_date, cost_usd, turns, latency_p95_ms, tool_failure_rate
+                     from marts.mart_daily_agent_metrics order by metric_date desc limit 7"
+agentctl traces sql "select trace_id, entry, provider, total_cost_usd, tool_calls, outcome
+                     from marts.fct_traces order by total_cost_usd desc nulls last limit 10"
+agentctl traces sql "select entry, provider, count(*) turns, round(sum(total_cost_usd), 2) usd
+                     from read_json('/srv/agent/traces/turns/*.jsonl', union_by_name = true)
+                     where type = 'turn' group by all order by usd desc"
+```
+
+The agent can run all of these too ("how much did the agent cost this week?"). From `make shell` (root),
+`sudo agentctl traces …` runs them as the agent. If `traces` says it isn't installed, run
+`sudo agentctl traces install` (needs PyPI access; a deploy does it too).
+
+**Weekly report in Telegram.** Nothing is scheduled by default. To get it every Monday morning, ask in
+Telegram, e.g. "every Monday at 9:00, run `agentctl traces report` and send me its output as is", or have the
+agent run (you still tap Confirm):
+
+```bash
+agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: agent metrics' \
+  --prompt 'Run `agentctl traces report --days 7` and reply with its output exactly as printed.'
 ```
 
 ## Security notes

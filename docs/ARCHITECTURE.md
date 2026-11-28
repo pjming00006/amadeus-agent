@@ -697,13 +697,14 @@ the tools accept only `t_` + 8–32 hex and record anything else, or nothing (yo
 SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
 
 **Files.** One file per day, named by the America/Los_Angeles date; `ts` is local time in that zone with its
-offset, to the millisecond. Both directories are on the persistent EBS volume, created by `agentctl install`:
+offset, to the millisecond. All of them are on the persistent EBS volume, created by `agentctl install`:
 
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
 | `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
+| `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
 (`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Prune
@@ -805,7 +806,65 @@ any other word. Grep/Glob patterns, WebFetch URLs and search queries are content
 turns share one trace id, and `session_id` tells its dev and review sessions apart). Remote Control sessions
 have no trace id or turn event: group their tool events by `session_id`.
 
-Out of scope for now: analysis tables (DuckDB/dbt). Reading them: README, "Reading traces".
+#### Analytics (DuckDB + dbt)
+
+A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
+(as the agent user, `host/lib/trace_analytics.py`) runs the dbt project in `host/analytics/`.
+
+```mermaid
+flowchart LR
+  turns["turns/*.jsonl"] --> st["stg_turns"]
+  turns --> sa["stg_actions<br/>(tg-send's, writer agent)"]
+  actions["actions/*.jsonl"] --> sa
+  tools["tools/*.jsonl"] --> sc["stg_tool_calls"]
+  st --> f["fct_traces<br/>one row per trace_id"]
+  sa --> f
+  sc --> f
+  st --> m["mart_daily_agent_metrics<br/>one row per local day"]
+  sa --> m
+  sc --> m
+  f --> m
+  m --> r["agentctl traces report<br/>(Telegram text)"]
+```
+
+- **Staging** (`staging.*`): `read_json(…, union_by_name = true)` with an explicit column list per directory
+  (`macros/read_traces.sql`), so a key no event has yet is NULL and a new one is ignored; malformed lines
+  are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
+  `event_date` is the local (America/Los_Angeles) date from `ts`, the same as the file name. Codex's
+  `input_tokens` lose the cache reads they include, so `input_tokens` means the same for both CLIs (the
+  "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
+  tg-send events in `turns/` (`writer` tells them apart).
+- **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none): entry,
+  first provider, turns, summed cost and tokens, `duration_ms` (summed turn wall time), tool calls and
+  failures, action counts (`action_counts` map, emails sent / waiting for approval, refused, failed),
+  `outcome` = the last turn's (`no_turn` if only actions or tools were seen, e.g. a job still running),
+  `hit_usage_limit`, `used_fallback`.
+- **`marts.mart_daily_agent_metrics`**: per day: requests by entry, turns, cost, tokens, p50/p95 latency
+  (turn `wall_ms`, all and Telegram only), error / usage-limit / fallback rates (per turn), tool calls and
+  failure rate (Remote Control's included), action counts by type (map), refused/failed actions, and the share
+  of emails needing approval (drafts proposed for a tap / those + direct sends; an approved draft's own
+  `email.send` isn't counted twice). Rates are NULL on a day with nothing to divide by; the report re-divides
+  the sums for its window and takes percentiles from `stg_turns` (they don't add up across days).
+- **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and `metric_date`, not_null on
+  the keys and outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report
+  shows "Data checks: N warnings"): a newer event schema must not stop the marts from building.
+- **Install**: `agentctl install` (every deploy) runs `trace_analytics.py install` as the agent: a venv at
+  `~/.local/share/remote-agent/analytics/venv` built with `pip --require-hashes --no-deps --only-binary=:all:`
+  from `host/analytics/requirements.txt` (dbt-duckdb 1.11.1, dbt-core 1.11.17, duckdb 2.0.1; dbt-core 1.12
+  needs a parser wheel with no linux arm64 build). The file's sha256 is stamped in the venv, so it is only
+  rebuilt when the lock changes (~20 s); a failure is a warning, never a failed deploy. Re-lock with
+  `.venv/bin/pip-compile --generate-hashes --strip-extras --no-header --allow-unsafe --output-file
+  host/analytics/requirements.txt host/analytics/requirements.in`.
+- **Small box**: one dbt thread, DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
+  `warehouse.duckdb.tmp`, `nice 10`; no extension downloads (json/icu/parquet are built in), no dbt
+  telemetry or version check. A build of a day of real traces: ~5 s, ~170 MB peak RSS.
+- **Disk**: the venv ~190 MB in the agent's home; `/srv/agent/traces/warehouse/` (agent 0755, made by
+  `agentctl install`, not pruned) holds `warehouse.duckdb` (a few MB for 90 days), dbt's `target/` (~2 MB)
+  and `logs/` (capped at 1 MB per file). The dbt project in `/opt/remote-agent/analytics` is never written to.
+- **Concurrency**: builds take an exclusive `flock` on `warehouse/.lock`, `report`/`sql` a shared one; `sql`
+  opens the database read-only.
+
+Nothing is scheduled by default; README, "Reading traces", shows how to have a weekly report sent.
 
 ## 3. Telegram message routing
 
@@ -1321,3 +1380,4 @@ passes $25 and $50 in a month.
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
 | Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
+| Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

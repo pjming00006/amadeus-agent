@@ -1,0 +1,28 @@
+version: 2
+
+models:
+  - name: fct_traces
+    description: One row per request (trace_id) with its cost, tokens, duration, tools, actions and outcome.
+    columns:
+      - name: trace_id
+        data_tests: [not_null, unique]
+      - name: trace_date
+        data_tests: [not_null]
+      - name: outcome
+        description: The last turn's outcome; no_turn when the trace has actions or tool calls but no turn event.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [ok, error, limited, aborted, no_turn]
+              config: {severity: warn}
+
+  - name: mart_daily_agent_metrics
+    description: One row per local day - cost, tokens, latency, failure, fallback and usage-limit rates, actions.
+    columns:
+      - name: metric_date
+        data_tests: [not_null, unique]
+      - name: turns
+        data_tests: [not_null]
+      - name: cost_usd
+        data_tests: [not_null]

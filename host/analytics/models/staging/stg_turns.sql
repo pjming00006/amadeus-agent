@@ -1,0 +1,47 @@
+-- One row per provider_chat call (turn event, turns/). Tokens use one meaning for every provider:
+-- input_tokens excludes cache reads (Codex reports them inside its input count, Claude doesn't).
+{% set cols = trace_base_columns() -%}
+{%- do cols.update({
+  'entry': 'VARCHAR', 'role': 'VARCHAR', 'round': 'INTEGER', 'task_id': 'VARCHAR', 'job_id': 'VARCHAR',
+  'provider': 'VARCHAR', 'account': 'VARCHAR', 'model': 'VARCHAR', 'session_id': 'VARCHAR',
+  'duration_ms': 'BIGINT', 'wall_ms': 'BIGINT', 'num_turns': 'INTEGER', 'total_cost_usd': 'DOUBLE',
+  'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT, cache_read_input_tokens BIGINT, cache_creation_input_tokens BIGINT)',
+  'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'fallback': 'BOOLEAN', 'message_chars': 'BIGINT', 'attachments': 'INTEGER'
+}) %}
+
+with raw as (
+  select * from {{ read_traces('turns', cols) }}
+)
+
+select
+  trace_id,
+  {{ event_at() }} as event_at,
+  {{ event_date() }} as event_date,
+  v as schema_version,
+  entry,
+  role,
+  round,
+  task_id,
+  job_id,
+  provider,
+  account,
+  model,
+  session_id,
+  duration_ms,
+  wall_ms,
+  num_turns,
+  total_cost_usd as cost_usd,
+  case
+    when provider = 'codex' then greatest(usage.input_tokens - coalesce(usage.cache_read_input_tokens, 0), 0)
+    else usage.input_tokens
+  end as input_tokens,
+  usage.output_tokens as output_tokens,
+  usage.cache_read_input_tokens as cache_read_tokens,
+  usage.cache_creation_input_tokens as cache_creation_tokens,
+  outcome,
+  reason,
+  coalesce(fallback, false) as is_fallback,
+  message_chars,
+  coalesce(attachments, 0) as attachments
+from raw
+where type = 'turn' and {{ event_date() }} is not null

@@ -57,6 +57,11 @@ host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*),
                             inline copy of the writer; tool events -> tools/ (tool_event, shell_programs), built by
                             providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json);
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
+host/lib/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
+                            dbt build of host/analytics, weekly summary (bold label -> value, no tables)
+host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls) ->
+                            fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
+                            warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
