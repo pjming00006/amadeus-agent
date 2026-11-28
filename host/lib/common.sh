@@ -29,6 +29,12 @@ files_dir() {
   printf '%s' "$HOME/files"
 }
 
+# Agent-written trace events (lib/tracing.py: turn events, tg-send's action events). Sandboxed CLIs
+# need it writable or tg-send's event is lost (it only warns).
+turns_dir() {
+  printf '%s' "${RA_TRACES:-/srv/agent/traces}/turns"
+}
+
 # The account's config dir (lib/accounts.py env sets RA_ACCOUNT_DIR, plus RA_ACCOUNT and the CLI's
 # own config-dir variable). provider.sh reads the CLI's files only through this, never via a
 # hard-coded ~/.<cli> path, so the same code serves the personal and the alt account.

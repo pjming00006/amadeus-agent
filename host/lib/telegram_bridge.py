@@ -54,6 +54,10 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       pass them however the CLI supports (system prompt, instructions file)
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
+    RA_TRACE_ID       the request's trace id (lib/tracing.py): inherited by the agent's commands, kept by
+                      sudo for the ra-* tools (their action events carry it)
+  The JSON line may also carry "metrics" ({model, duration_ms, num_turns, total_cost_usd, usage}): the
+  bridge writes one turn trace event per call (lib/tracing.py, docs/ARCHITECTURE.md "Tracing").
 """
 
 import collections
@@ -70,12 +74,13 @@ import boto3
 import accounts  # same directory
 import agent_memory  # same directory
 import chat_selection  # same directory
-from chat_turn import Turn, kill_group  # noqa: F401  (same directory)
+from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
+import tracing  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -187,11 +192,25 @@ def with_now(text):
     return f"[Now: {now_text()} {TIMEZONE}]\n{text}"
 
 
-def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
-    account: lib/accounts.py account (default main)."""
+    account: lib/accounts.py account (default main).
+    trace: {"trace_id", "entry" (telegram | scheduled), "fallback", "attachments", "task_id"}; the
+    trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written."""
+    trace = dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
+    trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
+    trace.setdefault("attachments", len(images or ()))
+    started = time.monotonic()
+    result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
+                                              trace["trace_id"])
+    tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
+    return result
+
+
+def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id):
+    """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     script = (
         "set -euo pipefail; "
         f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
@@ -200,57 +219,25 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     try:
         env = accounts.env(agent, account or accounts.DEFAULT)
     except ValueError as e:
-        return None, f"{agent} couldn't start: {e}", None
-    env.update(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent,
+        return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
+    env.update(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
     try:
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
                              env=env, start_new_session=True)
     except OSError as e:
-        return None, f"{agent} couldn't start: {e}", None
+        return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
         turn.started(p)
-    out, err, timed_out = collect(p, with_now(text), turn)
+    out, err, timed_out = collect(p, with_now(text), turn, RUN_TIMEOUT, KILL_WAIT)
     if turn and turn.aborted:
-        return None, "", None
+        return (None, "", None), "aborted", "new", out
     if timed_out:
-        return None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None
-    return parse_reply(agent, p.returncode, out, err)
-
-
-def collect(p, text, turn=None):
-    """p.communicate(text) that also gives up on a killed turn: after RUN_TIMEOUT (kills the
-    group) or turn.abort(), it waits at most KILL_WAIT for the output pipes to close. A
-    descendant that left the process group (setsid) could otherwise hold them open and stall
-    the single worker. -> (stdout, stderr, timed_out)."""
-    deadline = time.monotonic() + RUN_TIMEOUT
-    killed_at, timed_out, data = None, False, text
-    while True:
-        try:
-            out, err = p.communicate(data, timeout=0.5)
-            return out, err, timed_out
-        except subprocess.TimeoutExpired:
-            data = None  # input is sent once; retrying communicate keeps all output
-        now = time.monotonic()
-        if killed_at is None and now > deadline:
-            timed_out = True
-            kill_group(p)
-        if killed_at is None and (timed_out or (turn and turn.aborted)):
-            killed_at = now
-        if killed_at is not None and now - killed_at > KILL_WAIT:
-            for f in (p.stdin, p.stdout, p.stderr):
-                try:
-                    if f:
-                        f.close()
-                except OSError:
-                    pass
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
-            return "", "", timed_out
+        return (None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None), "error", \
+            "timeout", out
+    result = parse_reply(agent, p.returncode, out, err)
+    return (result, *tracing.reply_outcome(out, result[2] is not None), out)
 
 
 def usage_limit(text):
@@ -353,7 +340,8 @@ def handle(tg, allowed, state, msg, turn=None):
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
 
-    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images, account)
+    trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": 1 if file else 0}
+    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images, account, trace)
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, agents, account) if limit is not None and not turn.aborted else (None, None)
@@ -379,7 +367,7 @@ def handle(tg, allowed, state, msg, turn=None):
     tg.send(chat_id, labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
 
 
-def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None):
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None):
     """run_agent with a typing indicator."""
     stop = threading.Event()
     threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
@@ -387,6 +375,8 @@ def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account
         extra = {"images": images} if images else {}
         if account:
             extra["account"] = account
+        if trace:
+            extra["trace"] = trace
         return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
     finally:
         stop.set()
@@ -465,8 +455,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context.{moved} "
                      f"{back}{back_cmd} switches back.")
     images = stalled.get("images") or []
+    trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "fallback": True,
+             "attachments": 1 if stalled.get("need") or images else 0}
     session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
-                                            account)
+                                            account, trace)
     with turn.lock:
         if turn.aborted:
             log(f"chat {key}: handoff stopped by /new; nothing sent or saved")
@@ -578,7 +570,9 @@ def run_task(tg, agents, msg, task):
         return
     account = accounts.pick(agent, task.get("account"))
     log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
-    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account)
+    trace = {"trace_id": tracing.new_trace_id(), "entry": "scheduled", "task_id": str(task.get("id") or ""),
+             "attachments": 0}
+    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account, trace=trace)
     note = ""
     if limit is not None:
         hit = limit_note(agent, limit)
@@ -591,7 +585,8 @@ def run_task(tg, agents, msg, task):
             return
         log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
         account = fb_account
-        _, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account)
+        _, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
+                                    trace=dict(trace, fallback=True))
         if limit is not None:
             tg.send(chat_id, f"{label}\n\nDidn't run: {hit}, and {limit_note(fb, limit)} too.")
             return

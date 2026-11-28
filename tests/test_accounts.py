@@ -16,7 +16,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
 from unittest import mock
 
@@ -38,7 +37,7 @@ def load_script(name):
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod
+    return support.point_traces(mod)
 
 
 class TempHome(unittest.TestCase):
@@ -340,7 +339,7 @@ class BridgeAccountTest(TempHome):
             setattr(tb, k, v)
         self.tg, self.state = FakeTelegram(), {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
         self.calls.append((agent, session, account))
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
@@ -422,7 +421,7 @@ class BridgeAccountTest(TempHome):
         return mock.patch.object(accounts, "accounts_of",
                                  lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
 
-    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
         self.calls.append((agent, session, account))
         if agent == "claude":
             return None, "", {"resets": "5pm"}
@@ -593,8 +592,9 @@ class DevJobAccountTest(TempHome):
             def communicate(self, input=None, timeout=None):
                 return '{"session_id": "s", "text": "ok", "error": null}\n', ""
 
-        runner = types.SimpleNamespace(job={"id": "abcdef", "agent": "codex", "account": "alt"},
-                                       deadline=float("inf"), check_cancel=lambda: None)
+        runner = object.__new__(dev_jobs.Runner)
+        runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "codex", "account": "alt"},
+                                                            float("inf"), lambda: None)
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": "/leak"}):
             out = dev_jobs.Runner.agent_turn(runner, None, "task", self.home, "rules")

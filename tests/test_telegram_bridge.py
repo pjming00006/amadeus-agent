@@ -113,7 +113,7 @@ class BridgeTest(unittest.TestCase):
             setattr(tb, k, v)
         self.tmp.cleanup()
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None):
         """Sleeps agent_delay like a slow turn; stops early when /new aborts the turn (as
         killing provider_chat's process group would)."""
         self.agent_log.append(text)

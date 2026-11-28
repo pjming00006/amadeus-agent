@@ -27,6 +27,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import file_policy  # noqa: E402
 import host_config  # noqa: E402
+import tracing  # noqa: E402
 
 MAX_BYTES = 50 * 1024 * 1024        # Bot API upload limit for bots
 MAX_PHOTO_BYTES = 10 * 1024 * 1024  # sendPhoto limit; bigger images go as documents
@@ -116,8 +117,11 @@ def size_text(n):
     return f"{n / (1024 * 1024):.1f} MB" if n >= 1024 * 1024 else f"{max(1, round(n / 1024))} KB"
 
 
-def send(path_arg, caption=None, environ=None):
-    """-> the line to print. Raises Refused / Failed."""
+def send(path_arg, caption=None, environ=None, meta=None):
+    """-> the line to print. Raises Refused / Failed. meta: filled with the trace event's metadata."""
+    meta = {} if meta is None else meta
+    ext = os.path.splitext(str(path_arg))[1].lower()
+    meta.update(ext=ext if ext.isascii() and len(ext) <= 9 else None, caption_chars=len(caption or ""))
     if caption and len(caption) > MAX_CAPTION:
         raise Refused(f"the caption is {len(caption)} characters; Telegram allows {MAX_CAPTION}. "
                       "Send the text as a message instead")
@@ -125,6 +129,7 @@ def send(path_arg, caption=None, environ=None):
     real = check_name(path)
     data = read_file(real)
     method, field, mime = method_for(path.name, len(data))
+    meta.update(bytes=len(data), kind="photo" if field == "photo" else "document")
     cfg, token = load_config()
     chat = owner_chat(cfg, environ)
     r = telegram(token).upload(method, chat, field, path.name, data, mime, caption or None)
@@ -139,15 +144,19 @@ def main(argv=None):
     p.add_argument("file")
     p.add_argument("--caption", help=f"text under the file (max {MAX_CAPTION} characters)")
     a = p.parse_args(argv)
+    meta = {}
     try:
-        print(send(a.file, a.caption))
-        return 0
+        print(send(a.file, a.caption, meta=meta))
+        code, outcome, reason = 0, "ok", None
     except Refused as e:
         print(f"refused: {e}", file=sys.stderr)
-        return 3
+        code, outcome, reason = 3, "refused", "policy"
     except (Failed, OSError) as e:
         print(f"failed: {e}", file=sys.stderr)
-        return 1
+        code, outcome, reason = 1, "error", "failed"
+    # Agent-written (tg-send runs as the agent, no sudo): goes to traces/turns/, "writer": "agent".
+    tracing.write_action("tg-send", "tg.send_file", outcome, reason, **meta)
+    return code
 
 
 if __name__ == "__main__":

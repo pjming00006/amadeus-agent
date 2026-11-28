@@ -22,7 +22,8 @@ host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
                             provider_features for images/documents/usage;
-                            provider_chat prints {"session_id","text","error"} and, on a usage limit,
+                            provider_chat prints {"session_id","text","error"} (+ optional "metrics" for
+                            the turn trace event, lib/tracing.py) and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header;
                             ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
@@ -34,7 +35,7 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it)
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
-host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it)
+host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
@@ -51,6 +52,9 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
+                            events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with their own
+                            inline copy of the writer; schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)

@@ -42,6 +42,11 @@ CODE_MODE_ERROR = {"type": "item.completed", "item": {
                "/srv/agent/home/.local/bin/codex-code-mode-host: host executable was not found."}}
 
 
+def without_metrics(reply):
+    """The provider_chat line minus "metrics" (tests/test_tracing.py checks those)."""
+    return {k: v for k, v in reply.items() if k != "metrics"}
+
+
 def jsonl(*events):
     return "".join(json.dumps(e) + "\n" for e in events)
 
@@ -99,7 +104,7 @@ class CodexParserTest(unittest.TestCase):
                              {"type": "item.completed", "item": {"type": "agent_message", "text": "first"}},
                              {"type": "item.completed", "item": {"type": "agent_message", "text": "ok!"}},
                              {"type": "turn.completed", "usage": {"input_tokens": 1}}))
-        self.assertEqual(r, {"session_id": "t-1", "text": "ok!", "error": None})
+        self.assertEqual(without_metrics(r), {"session_id": "t-1", "text": "ok!", "error": None})
 
     def test_turn_failed_usage_limit(self):
         msg = "You've hit your usage limit. Upgrade to Plus to continue, or try again at 9:05 PM."
@@ -112,7 +117,7 @@ class CodexParserTest(unittest.TestCase):
 
     def test_no_events_uses_stderr_and_keeps_resumed_session(self):
         r = self.parse("", resume="t-9", rc=1, stderr="Error: no rollout found")
-        self.assertEqual(r, {"session_id": "t-9", "text": "", "error": "Error: no rollout found"})
+        self.assertEqual(without_metrics(r), {"session_id": "t-9", "text": "", "error": "Error: no rollout found"})
         r = self.parse("not json\n", rc=2)
         self.assertEqual(r["error"], "codex exited 2 without a reply")
 
@@ -203,7 +208,7 @@ class CodexChatFlagsTest(unittest.TestCase):
 
     def test_new_chat_default_sandbox_and_instructions(self):
         out, args, stdin = self.chat(instr='Use "agent-tasks".\nTZ: UTC')
-        self.assertEqual(out, {"session_id": "t-new", "text": "hi", "error": None})
+        self.assertEqual(without_metrics(out), {"session_id": "t-new", "text": "hi", "error": None})
         self.assertEqual(args[:2], ["exec", "--json"])
         self.assertEqual(args[args.index("-C") + 1], str(self.work))
         self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
@@ -265,7 +270,7 @@ class BridgeFallbackTest(unittest.TestCase):
         self.tg = FakeTelegram()
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None):
         self.calls.append((agent, session, text))
         if agent in self.limited:
             return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \
