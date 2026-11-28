@@ -211,6 +211,24 @@ class PropagationTest(unittest.TestCase):
         self.assertEqual((review["role"], review["trace_id"]), ("review", tid))
 
 
+    def test_dev_job_usage_limit_is_limited(self):
+        class FakePopen:
+            def __init__(self, *a, env=None, **k):
+                self.pid, self.returncode = 0, 1
+
+            def communicate(self, input=None, timeout=None):
+                return json.dumps({"session_id": "s", "text": "", "error": "You've hit your limit",
+                                   "limited": True, "resets": "9pm"}) + "\n", ""
+
+        runner = object.__new__(dev_jobs.Runner)
+        runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "claude"}, float("inf"),
+                                                            lambda: None)
+        with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), self.assertRaises(dev_jobs.JobError):
+            runner.agent_turn(None, "task", self.tmp, "rules")
+        (e,) = events("turns")
+        self.assertEqual((e["outcome"], e["reason"], e["session_id"]), ("limited", None, "s"))
+
+
 class ActionBlockTest(unittest.TestCase):
     def block(self, tool):
         text = (ROOT / "host/bin" / tool).read_text()
@@ -282,6 +300,38 @@ class EmailActionTest(tre.Base):
         self.assertEqual(self.main("--list-recipients")[0], 0)
         self.assertEqual(self.last()["action"], "email.list_recipients")
 
+    def test_reason_codes_ignore_paths_quotes_and_addresses(self):
+        cases = {
+            "the allowlist /srv/agent/secrets/email-allowlist is empty: the owner adds addresses": "not_setup",
+            "no owner address: /srv/agent/secrets/email-allowlist is empty; the owner runs `sudo ra-email --setup`":
+                "not_setup",
+            "--add-recipient is only for the owner, from an SSM shell": "not_owner",
+            "attachment 'tap-secret-script.txt': can't read it (No such file)": "attachment",
+            "address 'tap@script.example' contains a newline": "recipient",
+            "run.sh: .sh files (executables, scripts) aren't sent": "blocked_file",
+            "the /sendas tap's times don't add up": "approval",
+            "message m3 isn't a verified forward from the owner; it's not shown": "not_verified",
+        }
+        for tool in (tre.ra, trm.rm, trd.rd):
+            for msg, want in cases.items():
+                self.assertEqual(tool.trace_reason(tool.Refused(msg)), want, (tool.__name__, msg))
+
+    def test_domains_only_when_they_look_like_hostnames(self):
+        self.assertEqual(tre.ra.trace_domains(["a@Example.COM", "x@evil text here", "b@" + "a" * 120 + ".com",
+                                               "nodomain", "c@sub.example.org"]), ["example.com", "sub.example.org"])
+        self.assertEqual(self.main("--add-recipient", "x@<script>!!")[0], 3)
+        self.assertEqual(self.last()["meta"]["recipient_domains"], [])
+
+    def test_file_is_0644_whatever_the_umask(self):
+        old = os.umask(0o077)
+        try:
+            self.assertEqual(self.main("--list-recipients")[0], 0)
+        finally:
+            os.umask(old)
+        (f,) = (pathlib.Path(support.TRACES) / "actions").glob("*.jsonl")
+        self.assertEqual(oct(f.stat().st_mode & 0o777), "0o644")
+        self.assertEqual(oct(f.parent.stat().st_mode & 0o777), "0o755")
+
     def test_failing_trace_write_keeps_the_exit_code(self):
         blocker = pathlib.Path(self.files) / "not-a-dir"
         blocker.write_text("")
@@ -319,6 +369,13 @@ class DriveActionTest(trd.Base):
         text = json.dumps([put, share]).lower()
         for secret in ("quarterly", "secret", "reports", "q3", "partner@", "folderreports"):
             self.assertNotIn(secret, text)
+
+    def test_export_only_when_it_looks_like_a_format(self):
+        self.main("get", "Plan", "--export", "x" * 300, "-o", self.files)
+        self.main("get", "Plan", "--export", "md", "-o", self.files)
+        bad, good = events("actions")
+        self.assertNotIn("export", bad["meta"])
+        self.assertEqual(good["meta"]["export"], "md")
 
     def test_refused_upload(self):
         self.assertEqual(self.main("put", self.file("run.sh", b"#!/bin/sh\necho hi\n"))[0], 3)

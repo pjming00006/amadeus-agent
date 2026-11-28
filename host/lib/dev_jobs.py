@@ -447,7 +447,7 @@ class Runner:
         started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None}
         try:
             sid, reply = self._agent_turn(session, text, workdir, rules, readonly, state)
-            state.update(outcome="ok", session=sid)
+            state["outcome"] = "ok"  # _agent_turn already noted the session id
             return sid, reply
         except Cancelled:
             state.update(outcome="aborted", reason="cancelled")
@@ -501,8 +501,8 @@ class Runner:
             raise JobError(f"{agent} failed (exit {p.returncode}): {(err_s or out_s).strip()[-400:]}")
         out = json.loads(lines[-1])
         state["session"] = out.get("session_id")
-        if out.get("error"):
-            state["reason"] = "provider_error"
+        if out.get("error"):  # provider_chat's "limited" flag: the usage limit (as the bridge's reply_outcome)
+            state.update({"outcome": "limited"} if out.get("limited") else {"reason": "provider_error"})
             raise JobError(f"{agent} error: {out['error']}")
         return out.get("session_id"), out.get("text") or ""
 

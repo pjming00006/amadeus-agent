@@ -726,13 +726,13 @@ root-only, as before.
 | `session_id` | the CLI's conversation id |
 | `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
 | `wall_ms` | wall time of the call measured by the caller (every provider) |
-| `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation |
+| `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation. Not yet checked live: on a resumed Codex thread this may be the thread's running total rather than the turn's, so check before summing Codex turns |
 | `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel); reason e.g. `timeout`, `provider_error`, `start_failed` |
 | `fallback` | true when this call is the chat-fallback agent after a usage limit (handoff or task fallback) |
 | `message_chars`, `attachments` | length of the prompt the caller sent, files attached (Telegram: 0 or 1) |
 
 The provider.sh maps its CLI's output to these keys in an optional `"metrics"` object on the `provider_chat` line
-(`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral.
+(`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
 
 **Action event** (`type: "action"`), one per root-tool run (and per tg-send):
 `{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
@@ -744,7 +744,10 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`.
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
-  `too_large`, `network`, `api`, …) matched on the error, whose text is never stored.
+  `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
+  first (so a file name or address can't pick the code); the text itself is never stored. Recipient domains are
+  kept only when they look like hostnames, `--export` only when it looks like a format. The writer sets 0644 on the
+  day's file whatever the caller's umask.
 - `meta` examples: email: `recipients`, `recipient_domains`, `external`, `temp_allowlisted`, `body_bytes`,
   `html`, `attachments`, `attachment_bytes`, `attachment_exts`, `sendas`, `draft_id`, `via`
   (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
