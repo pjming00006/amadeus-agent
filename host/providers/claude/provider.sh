@@ -11,6 +11,7 @@
 #                         is there to approve tool use, so Claude's classifier decides)
 #   review_model     model for the dev-job reviewer (default claude-sonnet-5-5, cheaper
 #                    than the dev agent; "default" = Claude's default model)
+#   tool_trace       on | off (default on): the tool trace hooks (tool_hook.py) in settings.json
 #
 # Docs: https://code.claude.com/docs/en/remote-control
 
@@ -33,6 +34,19 @@ provider_install() {
   if grep -qE 'ANTHROPIC_(API_KEY|AUTH_TOKEN)' ~/.bashrc ~/.profile 2>/dev/null; then
     echo "warning: ANTHROPIC_API_KEY/AUTH_TOKEN set in shell profile; Remote Control needs subscription login" >&2
   fi
+  claude_tool_hooks || echo "warning: couldn't set up the tool trace hooks (non-fatal)" >&2
+}
+
+# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): PreToolUse/PostToolUse/
+# PostToolUseFailure hooks running tool_hook.py, added to the account's settings.json with every
+# other key kept (idempotent). install runs on the main account; a alt account's settings.json
+# is a symlink to it (provider_account_setup), so both accounts and Remote Control get them.
+# agent_settings.tool_trace = "off" takes them out again.
+claude_tool_hooks() {
+  local dir action=install
+  dir=$(account_dir) || return 1
+  [ "$(setting tool_trace on)" = off ] && action=uninstall
+  python3 -I "$(dirname "${BASH_SOURCE[0]}")/tool_hook.py" "$action" "$dir/settings.json"
 }
 
 provider_login() {
@@ -81,7 +95,7 @@ provider_features() { echo "images documents usage"; }
 
 # A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
 # share_into): global CLAUDE.md (-> ~/agent-memory/INSTRUCTIONS.md), settings.json (permissions,
-# autoMemoryDirectory = the shared ~/agent-memory), skills, agents, commands. Never the login
+# autoMemoryDirectory = the shared ~/agent-memory, the tool trace hooks), skills, agents, commands. Never the login
 # (.credentials.json) or the .claude.json state (it holds the signed-in account).
 provider_account_setup() {
   share_into CLAUDE.md settings.json skills agents commands

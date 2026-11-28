@@ -679,6 +679,7 @@ flowchart LR
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
   pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive (root)"]
   pc --> tg["tg-send (agent)"]
+  pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
   tg --> turns
   root --> actions["/srv/agent/traces/actions/DATE.jsonl<br/>root:root 0755, files 0644"]
@@ -702,9 +703,12 @@ offset, to the millisecond. Both directories are on the persistent EBS volume, c
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
 | `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
-(`tracing.py prune`). A failed write never breaks anything: the bridge, job or tool goes on and prints one
+(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Prune
+runs as root on agent-owned dirs, so it opens each directory with `O_NOFOLLOW` and works only fd-relative
+(regular files with the expected names): swapping a dir for a symlink can't point it anywhere else. A failed write never breaks anything: the bridge, job or tool goes on and prints one
 warning to stderr (the tool's exit code is unchanged).
 
 **Privacy rule: metadata only, never content.** No message or reply text, email bodies or subjects, file
@@ -754,8 +758,54 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`.
 
-Out of scope for now: tool-level events (Claude PreToolUse/PostToolUse hooks, Codex `exec --json` item events)
-and analysis tables (DuckDB/dbt). Reading them: README, "Reading traces".
+**Tool event** (`type: "tool"`), one per finished tool call, in `tools/`:
+
+| Field | Meaning |
+|---|---|
+| `v`, `ts`, `trace_id`, `type` | 1, when the call finished, the request's id (null in Remote Control sessions and SSM shells), `"tool"` |
+| `provider`, `session_id` | `claude` \| `codex`; the CLI's conversation id, the same as the turn event's `session_id` |
+| `tool_use_id` | Claude's `toolu_…` id; Codex's item id (`item_3`, unique within a session only) |
+| `tool_name`, `kind` | the CLI's tool name (`Bash`, `Edit`, `mcp__nitan__discourse_search`; Codex: `command_execution`, `file_change`, `web_search`, `mcp__<server>__<tool>`); `shell` \| `file` \| `mcp` \| `web` \| `agent` \| `other`, so both CLIs can be counted together |
+| `duration_ms` | Claude: its own `duration_ms` if the hook input has one, else PostToolUse minus PreToolUse; Codex: `item.started` to `item.completed` (null if there was no start item) |
+| `outcome`, `reason` | `ok` \| `error` (Claude: PostToolUseFailure or an interrupted Bash; Codex: failed status, non-zero exit code or an MCP error); reason `interrupted`, `declined` (Codex's approval policy) or null |
+| `input_chars`, `response_chars` | size of the tool input (JSON) and of the response / error / command output in characters; never the text |
+| `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call |
+
+Program names, never arguments: `sudo ra-email --to …` is `ra-email`, `X=1 timeout 5 git push` is `git`,
+Codex's `bash -lc '…'` wrapper is unwrapped. `tracing.shell_programs` is a small quote-aware scanner, not a
+shell: operators, `#` comments and heredoc markers count only outside quotes, heredoc bodies are dropped (any
+delimiter form: `<<EOF`, `<<\EOF`, `<<'END-OF-FILE'`, `<<-`), redirection targets and array assignments are
+skipped, and wrapper options (`sudo -u x`, `xargs -a f`) are matched against a known list. It fails closed,
+and the name check below backs that up:
+- text it can't parse (an unbalanced quote, a `<<` without a delimiter) is `["(other)"]`;
+- an unknown wrapper option makes that command `(other)`;
+- a name is written down only if it is a shell builtin, one of this repo's tools or on `PATH`, else `(other)`;
+- a path outside the system bin dirs (`/usr/bin`, `~/.local/bin`, `.venv/bin`, …) is `(path)`, because a
+  script's name can be a file name.
+
+Known limits: commands inside `$(…)`/backticks aren't listed; a real program name used where the scanner
+expects a command (e.g. a `case` pattern that happens to be `ls`) would be recorded as that program, never as
+any other word. Grep/Glob patterns, WebFetch URLs and search queries are content and are not stored.
+
+- **Claude:** `providers/claude/tool_hook.py`, a PreToolUse + PostToolUse + PostToolUseFailure hook (matcher
+  `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
+  own handler is added or updated, everything else stays; `agent_settings.tool_trace = "off"` takes it out). A
+  alt account's `settings.json` is a symlink to it, so every account and Remote Control session gets it. Pre
+  writes the start time to `tools/.pending/<tool_use_id>`, Post writes the event and removes the marker; a call
+  that never finishes (permission denied, session killed) leaves only a marker. It prints nothing, exits 0 on any
+  error and the settings command ends in `|| true`, so a trace can never block or fail a tool call (Python's
+  exit 2 would block one, e.g. while a deploy swaps `/opt/remote-agent`). About 55 ms per hook run, mostly Python
+  startup.
+- **Codex** has no hooks: `provider_chat` pipes `codex exec --json` through `providers/codex/tool_trace.py`, which
+  copies every line out first and then records `command_execution`, `file_change`, `mcp_tool_call` and
+  `web_search` items (codex's exit code is kept; plain `cat` if the tracer is off or can't start). Interactive
+  `codex` in tmux (`make attach`) isn't traced.
+
+**Joining.** A tool event belongs to the turn event with the same `trace_id` and `session_id` (a dev job's
+turns share one trace id, and `session_id` tells its dev and review sessions apart). Remote Control sessions
+have no trace id or turn event: group their tool events by `session_id`.
+
+Out of scope for now: analysis tables (DuckDB/dbt). Reading them: README, "Reading traces".
 
 ## 3. Telegram message routing
 
@@ -1270,4 +1320,4 @@ passes $25 and $50 in a month.
 | Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
-| Trace events (turns: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive (actions), tg-send; dirs and pruning by `agentctl` |
+| Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |

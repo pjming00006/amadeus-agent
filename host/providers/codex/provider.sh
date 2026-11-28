@@ -12,6 +12,7 @@
 #                       can't write outside the working directory, /tmp, the shared
 #                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
+#   tool_trace          on | off (default on): tool events from the exec --json stream (tool_trace.py)
 #
 # sudo: the bubblewrap sandbox sets no_new_privs, so `sudo ra-email` etc. fail inside it.
 # codex_ensure_rules writes an exec-policy rule that runs exactly those commands outside the sandbox.
@@ -187,9 +188,24 @@ provider_chat() {
   args+=(-)
   local err out rc=0
   err=$(mktemp)
-  out=$(codex "${args[@]}" <<<"$msg" 2>"$err") || rc=$?
+  # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
+  out=$(codex "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "${1:-}"; exit "${PIPESTATUS[0]}") || rc=$?
   codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
   rm -f "$err"
+}
+
+# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): Codex has no hooks, so the
+# exec --json stream passes through tool_trace.py, which writes one tool event per finished command,
+# file change or MCP call and copies every line through unchanged. Plain cat when it's switched off
+# (agent_settings.tool_trace = "off") or can't start (it reads nothing before its imports succeed).
+# Arg: the resumed session id (or "").
+codex_tool_trace() {
+  local tracer; tracer="$(dirname "${BASH_SOURCE[0]}")/tool_trace.py"
+  if [ "$(setting tool_trace on)" != off ] && [ -f "$tracer" ]; then
+    python3 -I "$tracer" "$1" || cat
+  else
+    cat
+  fi
 }
 
 # Names of the MCP servers in the account's config.toml, one per line (only plain names, which
