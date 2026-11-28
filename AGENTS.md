@@ -54,7 +54,9 @@ host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markd
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
 host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with their own
-                            inline copy of the writer; schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
+                            inline copy of the writer; tool events -> tools/ (tool_event, shell_programs), built by
+                            providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json);
+                            schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)

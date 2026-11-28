@@ -916,8 +916,11 @@ myaccount.google.com/permissions on the bot account (revokes the Gmail tokens to
 
 Every Telegram turn, scheduled task run and dev job gets a trace id; the host writes one JSON line per agent call
 to `/srv/agent/traces/turns/YYYY-MM-DD.jsonl` (tokens, cost, duration, outcome) and one per ra-email / ra-mail /
-ra-drive action to `/srv/agent/traces/actions/YYYY-MM-DD.jsonl` (root-written, so the agent can't change it).
-Metadata only: no message text, subjects, bodies, file names or full addresses. Kept 90 days. Schema and privacy
+ra-drive action to `/srv/agent/traces/actions/YYYY-MM-DD.jsonl` (root-written, so the agent can't change it),
+and one per tool call (Claude hooks, Codex's event stream) to `/srv/agent/traces/tools/YYYY-MM-DD.jsonl`: tool
+name, program name for shell commands, duration, outcome, sizes. Metadata only: no message text, subjects,
+bodies, command arguments, file names or full addresses. Kept 90 days. `agent_settings.tool_trace = "off"`
+turns the tool events off. Schema and privacy
 rule: [docs/ARCHITECTURE.md, "Tracing"](docs/ARCHITECTURE.md#tracing).
 
 From `make shell` (or ask the agent, which can read both directories):
@@ -930,6 +933,13 @@ jq -c '{ts, entry, provider, outcome, total_cost_usd, out: .usage.output_tokens}
 grep -h '"trace_id":"t_0123456789abcdef"' /srv/agent/traces/*/*.jsonl | jq -c '{ts, type, action, outcome}'
 # refused or failed root actions this week
 cat /srv/agent/traces/actions/*.jsonl | jq -c 'select(.outcome == "refused" or .outcome == "error")'
+# which tools one request used, in order, with durations (join turns and tools on trace_id + session_id)
+jq -c 'select(.trace_id == "t_0123456789abcdef") | {ts, session_id, tool_name, program: .meta.program,
+  duration_ms, outcome}' /srv/agent/traces/tools/*.jsonl
+# today's slowest and failing shell programs
+jq -s -c 'map(select(.kind == "shell")) | group_by(.meta.program) | map({program: .[0].meta.program,
+  calls: length, errors: map(select(.outcome == "error")) | length, max_ms: (map(.duration_ms // 0) | max)})
+  | sort_by(-.max_ms)' /srv/agent/traces/tools/$(TZ=America/Los_Angeles date +%F).jsonl
 ```
 
 With [DuckDB](https://duckdb.org) (not installed on the host; copy the files or install it yourself):
@@ -939,6 +949,12 @@ duckdb -c "select entry, provider, count(*) turns, round(sum(total_cost_usd), 2)
            sum(usage.output_tokens) out_tokens
            from read_json('/srv/agent/traces/turns/*.jsonl', union_by_name = true)
            where type = 'turn' group by all order by usd desc"
+# tool calls per turn
+duckdb -c "select t.ts, t.entry, t.provider, count(x.tool_name) tools, sum(x.duration_ms) tool_ms
+           from read_json('/srv/agent/traces/turns/*.jsonl', union_by_name = true) t
+           left join read_json('/srv/agent/traces/tools/*.jsonl', union_by_name = true) x
+             on x.trace_id = t.trace_id and x.session_id = t.session_id
+           where t.type = 'turn' group by all order by t.ts desc limit 20"
 ```
 
 ## Security notes

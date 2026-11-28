@@ -20,6 +20,8 @@ agent_provider = "claude"
 #   remote_control_account = personal (default) | work: which login Remote Control (agent_provider's
 #                     `remote-control` in tmux) uses. Each Telegram chat picks its own with /new
 #                     (tasks and dev jobs: the creating chat's) (README: "Main and alt accounts")
+#   tool_trace      = on (default) | off: one trace event per tool call (Claude hooks, Codex's event
+#                     stream) in /srv/agent/traces/tools/ (README: "Reading traces")
 # For codex (as a chat agent):
 #   codex_chat_sandbox = read-only | workspace-write (default, with network) | danger-full-access
 #   codex_model        = optional model override

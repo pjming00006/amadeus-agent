@@ -236,13 +236,14 @@ ensure_sudoers() {
 # Trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"), on the data volume:
 #   actions/  root:root 0755: the root ra-* tools' action events (the agent reads, can't forge or delete)
 #   turns/    agent 0755: the bridge's, task runner's and dev jobs' turn events, tg-send's action events
+#   tools/    agent 0755: one event per tool call (providers/claude/tool_hook.py, providers/codex/tool_trace.py)
 # Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install.
 TRACES_DIR=/srv/agent/traces
 TRACE_KEEP_DAYS=90
 ensure_traces() {
   install -d -m 755 -o root -g root "$TRACES_DIR" "$TRACES_DIR/actions"
   chown root:root "$TRACES_DIR" "$TRACES_DIR/actions" && chmod 755 "$TRACES_DIR" "$TRACES_DIR/actions"
-  install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns"
+  install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns" "$TRACES_DIR/tools"
 }
 prune_traces() {
   [ -d "$TRACES_DIR" ] || return 0
