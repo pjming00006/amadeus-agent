@@ -706,7 +706,9 @@ offset, to the millisecond. Both directories are on the persistent EBS volume, c
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
-(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. A failed write never breaks anything: the bridge, job or tool goes on and prints one
+(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Prune
+runs as root on agent-owned dirs, so it opens each directory with `O_NOFOLLOW` and works only fd-relative
+(regular files with the expected names): swapping a dir for a symlink can't point it anywhere else. A failed write never breaks anything: the bridge, job or tool goes on and prints one
 warning to stderr (the tool's exit code is unchanged).
 
 **Privacy rule: metadata only, never content.** No message or reply text, email bodies or subjects, file
@@ -770,10 +772,20 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
 | `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call |
 
 Program names, never arguments: `sudo ra-email --to …` is `ra-email`, `X=1 timeout 5 git push` is `git`,
-Codex's `bash -lc '…'` wrapper is unwrapped, heredoc bodies and comments are skipped. A program run by a path
-outside the system bin dirs (`/usr/bin`, `~/.local/bin`, `.venv/bin`, …) is `(path)` (a script's name can be a
-file name), anything that isn't a plain word (`$CMD`) is `(other)`. Grep/Glob patterns, WebFetch URLs and
-search queries are content and are not stored.
+Codex's `bash -lc '…'` wrapper is unwrapped. `tracing.shell_programs` is a small quote-aware scanner, not a
+shell: operators, `#` comments and heredoc markers count only outside quotes, heredoc bodies are dropped (any
+delimiter form: `<<EOF`, `<<\EOF`, `<<'END-OF-FILE'`, `<<-`), redirection targets and array assignments are
+skipped, and wrapper options (`sudo -u x`, `xargs -a f`) are matched against a known list. It fails closed,
+and the name check below backs that up:
+- text it can't parse (an unbalanced quote, a `<<` without a delimiter) is `["(other)"]`;
+- an unknown wrapper option makes that command `(other)`;
+- a name is written down only if it is a shell builtin, one of this repo's tools or on `PATH`, else `(other)`;
+- a path outside the system bin dirs (`/usr/bin`, `~/.local/bin`, `.venv/bin`, …) is `(path)`, because a
+  script's name can be a file name.
+
+Known limits: commands inside `$(…)`/backticks aren't listed; a real program name used where the scanner
+expects a command (e.g. a `case` pattern that happens to be `ls`) would be recorded as that program, never as
+any other word. Grep/Glob patterns, WebFetch URLs and search queries are content and are not stored.
 
 - **Claude:** `providers/claude/tool_hook.py`, a PreToolUse + PostToolUse + PostToolUseFailure hook (matcher
   `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its

@@ -28,7 +28,7 @@ import os
 import pathlib
 import re
 import secrets
-import shlex
+import stat
 import sys
 import time
 
@@ -197,109 +197,339 @@ EXT = re.compile(r"[a-z0-9]{1,10}")
 # Programs run by path from these dirs are named (python3, git); any other path is "(path)": a script's
 # name could be a file name, which the privacy rule keeps out.
 SYSTEM_BIN = re.compile(r"(/usr(/local)?)?/s?bin|/opt/remote-agent/bin|/srv/agent/home/\.local/bin|(.*/)?\.venv/bin")
-SEPARATORS = {"|", "||", "&&", ";", "&", "|&", ";;", "(", ")", "{", "}", "!"}
-REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "<&", "&>", "&>>", ">|", "<>"}
-ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+# Shell operators, longest first (so `);` is `)` then `;`). Only ever matched outside quotes.
+OPERATORS = ("<<<", "<<-", "&>>", "||", "&&", ";;", "|&", ">>", ">|", ">&", "<<", "<&", "<>", "&>",
+             "|", "&", ";", "(", ")", "\n", ">", "<")
+SEPARATORS = {"||", "&&", ";;", "|&", "|", "&", ";", "(", ")"}
+OP_CHARS = set("|&;()<>\n")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[[^\]]*\])?\+?=", re.S)
 SHELLS = {"bash", "sh", "zsh", "dash"}
-# Prefixes that run the next word: skipped (with their options) to find the program itself.
-WRAPPERS = {"sudo", "env", "command", "exec", "nohup", "time", "nice", "timeout", "stdbuf", "xargs", "ionice"}
-WRAPPER_ARG_OPTS = {"sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"}, "nice": {"-n"},
-                    "timeout": {"-s", "-k", "--signal", "--kill-after"}, "env": {"-u", "-C", "-S"},
-                    "xargs": {"-I", "-n", "-P", "-L", "-d", "-E", "-s"}, "ionice": {"-c", "-n"}}
+# Words that start or end a compound command: skipped at the start of a command, never a program.
+KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac", "!", "{", "}", "in"}
+# Shell builtins (not on PATH) and this repo's own tools (on PATH on the host, maybe not in CI).
+BUILTINS = {"cd", "echo", "printf", "export", "set", "unset", "local", "source", ".", ":", "true", "false",
+            "test", "read", "eval", "exit", "return", "pwd", "type", "alias", "unalias", "wait", "kill", "trap",
+            "shift", "ulimit", "umask", "jobs", "fg", "bg", "history", "declare", "typeset", "readonly", "let",
+            "for", "case", "select", "function", "mapfile", "readarray", "getopts", "hash", "builtin", "pushd",
+            "popd", "dirs", "shopt", "disown", "command", "exec", "time"}
+OWN_TOOLS = {"agentctl", "agent-tasks", "agent-dev", "deploy-logs", "tg-send", "ra-email", "ra-mail", "ra-drive",
+             "ra-sleep"}
+ALIASES = {"[": "test", "[[": "test"}
+# Prefixes that run the next word: (options without a value, options with one). Any other option
+# makes the command "(other)": guessing could record its value as the program.
+WRAPPERS = {
+    "sudo": ({"-E", "-H", "-n", "-S", "-i", "-s", "-k", "-K", "-b", "-P", "-A", "-l", "-v", "--preserve-env",
+              "--set-home", "--non-interactive", "--stdin", "--login", "--shell", "--background", "--askpass"},
+             {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group", "--chdir", "--host",
+              "--prompt", "--role", "--type", "--other-user", "--close-from", "--command-timeout"}),
+    "env": ({"-i", "-0", "-v", "--ignore-environment", "--null", "--debug"}, {"-u", "-C", "--unset", "--chdir"}),
+    "command": ({"-p"}, set()),
+    "exec": ({"-c", "-l"}, {"-a"}),
+    "nohup": (set(), set()),
+    "time": ({"-p", "-v", "-a", "--portability", "--verbose", "--append"}, {"-o", "-f", "--output", "--format"}),
+    "nice": (set(), {"-n", "--adjustment"}),
+    "timeout": ({"--preserve-status", "--foreground", "-v", "--verbose"}, {"-s", "-k", "--signal", "--kill-after"}),
+    "stdbuf": (set(), {"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "xargs": ({"-0", "-r", "-t", "-p", "-x", "-o", "--null", "--no-run-if-empty", "--verbose", "--interactive",
+               "--exit", "--open-tty"},
+              {"-a", "-E", "-I", "-L", "-n", "-P", "-s", "-d", "--arg-file", "--delimiter", "--max-args",
+               "--max-procs", "--max-lines", "--replace", "--eof", "--max-chars", "--process-slot-var"}),
+    "ionice": ({"-t", "--ignore"}, {"-c", "-n", "-p", "-P", "-u", "--class", "--classdata"}),
+}
 # Leading words that say little about what a command does: `cd x && make test` is "make".
 SETUP = {"cd", "pushd", "popd", "export", "set", "source", ".", "true", ":", "unset", "local"}
+OTHER = "(other)"
+
+
+class _Unparsable(ValueError):
+    pass
 
 
 def _program_name(word):
-    """The program a command word runs, if it is safe to name: "git", "python3"; "(path)" for a path
-    outside the system bin dirs, "(other)" for anything else ($VAR, quotes, odd characters)."""
+    """The program a command word runs, if it is safe to name: a builtin, one of our tools or a program
+    on PATH ("git", "python3"); "(path)" for a path outside the system bin dirs; "(other)" for anything
+    else ($VAR, a function, an argument the parser mistook for a command)."""
+    import shutil
+    word = ALIASES.get(word, word)
     if "/" in word:
         head, _, base = word.rpartition("/")
         if not SYSTEM_BIN.fullmatch(head):
             return "(path)"
-        word = base
-    return word if NAME.fullmatch(word) else "(other)"
+        return base if NAME.fullmatch(base) else OTHER
+    if word in BUILTINS or word in OWN_TOOLS:
+        return word
+    return word if NAME.fullmatch(word) and shutil.which(word) else OTHER
 
 
-HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
-KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until"}  # prefixes: the next word is the program
-
-
-def _lines(command):
-    """The command with heredoc bodies and comment lines dropped and line breaks as `;`."""
-    lines, out, ends = command.replace("\\\n", " ").split("\n"), [], []
-    for line in lines:
-        if ends:
-            if line.strip() == ends[0]:
-                ends.pop(0)
+def _closing(s, i, opener, closer):
+    """Index after the `closer` matching s[i] == opener, skipping quoted text."""
+    depth, n = 0, len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\":
+            i += 2
             continue
-        if line.lstrip().startswith("#"):
+        if c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise _Unparsable("quote")
+            i = j + 1
             continue
-        out.append(line)
-        ends = [m.group(2) for m in HEREDOC.finditer(line)]
-    return " ;\n".join(out)
+        if c == '"':
+            i = _dquote(s, i + 1)[1]
+            continue
+        if c == "`":
+            i = _backtick(s, i + 1)
+            continue
+        if c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise _Unparsable("unbalanced")
 
 
-def _tokens(command):
-    command = _lines(command)
+def _backtick(s, i):
+    while i < len(s):
+        if s[i] == "\\":
+            i += 2
+        elif s[i] == "`":
+            return i + 1
+        else:
+            i += 1
+    raise _Unparsable("backtick")
+
+
+def _dquote(s, i):
+    """(value, index after the closing quote) of a double-quoted string starting after its quote."""
+    out, n = [], len(s)
+    while i < n:
+        c = s[i]
+        if c == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt != "\n":
+                out.append(nxt if nxt in '"\\$`' else c + nxt)
+            i += 2
+        elif c == '"':
+            return "".join(out), i + 1
+        elif c == "$" and s[i + 1:i + 2] in ("(", "{"):
+            j = _closing(s, i + 1, s[i + 1], ")" if s[i + 1] == "(" else "}")
+            out.append(s[i:j])
+            i = j
+        elif c == "`":
+            j = _backtick(s, i + 1)
+            out.append(s[i:j])
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    raise _Unparsable("quote")
+
+
+def _word(s, i):
+    """(value with quotes removed, index after the word, quoted?) of the word starting at s[i]."""
+    out, n, quoted = [], len(s), False
+    while i < n:
+        c = s[i]
+        if c in " \t" or c in OP_CHARS:
+            if c == "(" and ASSIGNMENT.fullmatch("".join(out)):  # array: names=(a b)
+                j = _closing(s, i, "(", ")")
+                out.append(s[i:j])
+                i = j
+                continue
+            break
+        if c == "\\":
+            if s[i + 1:i + 2] not in ("", "\n"):
+                out.append(s[i + 1])
+            quoted = True
+            i += 2
+        elif c == "'":
+            j = s.find("'", i + 1)
+            if j < 0:
+                raise _Unparsable("quote")
+            out.append(s[i + 1:j])
+            quoted, i = True, j + 1
+        elif c == "$" and s[i + 1:i + 2] == "'":  # $'ANSI-C'
+            j = i + 2
+            while j < n and s[j] != "'":
+                j += 2 if s[j] == "\\" else 1
+            if j >= n:
+                raise _Unparsable("quote")
+            out.append(s[i + 2:j])
+            quoted, i = True, j + 1
+        elif c == '"' or (c == "$" and s[i + 1:i + 2] == '"'):
+            value, i = _dquote(s, i + (1 if c == '"' else 2))
+            out.append(value)
+            quoted = True
+        elif c == "$" and s[i + 1:i + 2] in ("(", "{"):
+            j = _closing(s, i + 1, s[i + 1], ")" if s[i + 1] == "(" else "}")
+            out.append(s[i:j])
+            i = j
+        elif c == "`":
+            j = _backtick(s, i + 1)
+            out.append(s[i:j])
+            i = j
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), i, quoted
+
+
+def _skip_heredoc(s, i, delim, strip_tabs):
+    """Index after the heredoc body starting at s[i] (the line after the command), i.e. after the
+    line that is exactly the delimiter; the end of the text if there is none."""
+    n = len(s)
+    while i < n:
+        j = s.find("\n", i)
+        line = s[i:] if j < 0 else s[i:j]
+        if (line.lstrip("\t") if strip_tabs else line) == delim:
+            return n if j < 0 else j + 1
+        if j < 0:
+            return n
+        i = j + 1
+    return n
+
+
+def _scan(s):
+    """Shell tokens: ("op", operator) or ("word", value, quoted). Quote-aware: operators, comments and
+    heredoc markers count only outside quotes; heredoc bodies are dropped. Raises _Unparsable."""
+    toks, i, n, heredocs, want_delim = [], 0, len(s), [], None
+    while i < n:
+        c = s[i]
+        if c in " \t":
+            i += 1
+            continue
+        if c == "\\" and s[i + 1:i + 2] == "\n":
+            i += 2
+            continue
+        if c == "#":  # a comment starts only where a word could
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        op = next((o for o in OPERATORS if s.startswith(o, i)), None) if c in OP_CHARS else None
+        if op:
+            if want_delim:
+                raise _Unparsable("heredoc delimiter")
+            i += len(op)
+            if op == "\n":
+                toks.append(("op", ";"))
+                for delim, strip_tabs in heredocs:
+                    i = _skip_heredoc(s, i, delim, strip_tabs)
+                heredocs = []
+            else:
+                toks.append(("op", op))
+                if op in ("<<", "<<-"):
+                    want_delim = op
+            continue
+        value, j, quoted = _word(s, i)
+        if want_delim:
+            if not value:
+                raise _Unparsable("heredoc delimiter")
+            heredocs.append((value, want_delim == "<<-"))
+            want_delim = None
+        elif not quoted and value.isdigit() and s[j:j + 1] in ("<", ">"):
+            i = j  # an fd number: 2>/dev/null
+            continue
+        toks.append(("word", value, quoted))
+        i = j
+    if want_delim:
+        raise _Unparsable("heredoc delimiter")
+    return toks
+
+
+def _unwrap(base, words):
+    """The words after a wrapper's options, or None if an option isn't one we know."""
+    noarg, witharg = WRAPPERS[base]
+    while words:
+        w = words[0]
+        if w == "--":
+            words.pop(0)
+            break
+        if base == "env" and ASSIGNMENT.match(w):
+            words.pop(0)
+            continue
+        if not w.startswith("-") or w == "-":
+            break
+        words.pop(0)
+        if w in noarg:
+            continue
+        if w in witharg:
+            if not words:
+                return None
+            words.pop(0)
+            continue
+        if w.startswith("--") and "=" in w and w.split("=", 1)[0] in noarg | witharg:
+            continue
+        if not w.startswith("--") and len(w) > 2 and w[:2] in witharg:  # -uagent, -oL
+            continue
+        return None
+    if base == "timeout":
+        if not words:
+            return None
+        words.pop(0)  # the duration
+    return words
+
+
+def _segment_programs(words, depth):
+    """The program(s) of one simple command (a list of (value, quoted) words)."""
+    i = 0
+    while i < len(words):
+        w, quoted = words[i]
+        if (not quoted and w in KEYWORDS) or ASSIGNMENT.match(w):
+            i += 1
+            continue
+        base = w.rpartition("/")[2]
+        if base in WRAPPERS and (base not in BUILTINS or not quoted):
+            rest = _unwrap(base, [v for v, _ in words[i + 1:]])
+            if rest is None:
+                return [OTHER]
+            if not rest:
+                return [_program_name(w)]
+            words, i = [(v, True) for v in rest], 0  # treated as quoted: no keywords after a wrapper
+            continue
+        if base in SHELLS and depth < 2:
+            rest = [v for v, _ in words[i + 1:]]
+            for j, a in enumerate(rest):
+                if not a.startswith("-") or a.startswith("--") or a == "-":
+                    break
+                if "c" in a[1:]:
+                    return _programs(rest[j + 1], depth + 1) if j + 1 < len(rest) else [_program_name(w)]
+        return [_program_name(w)]
+    return []
+
+
+def _programs(command, depth=0):
     try:
-        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lex.whitespace_split = True
-        lex.commenters = ""
-        return list(lex)
-    except ValueError:  # unbalanced quotes
-        return command.split()
+        toks = _scan(command)
+    except _Unparsable:
+        return [OTHER]  # fail closed: never guess where commands start in text we can't parse
+    progs, words, skip_target = [], [], False
+    for t in toks + [("op", ";")]:
+        if t[0] == "op":
+            if t[1] in SEPARATORS or t[1] == ";":
+                progs.extend(_segment_programs(words, depth))
+                words, skip_target = [], False
+            else:
+                skip_target = True  # a redirection: its target word is not part of the command
+            continue
+        if skip_target:
+            skip_target = False
+            continue
+        words.append((t[1], t[2]))
+    return progs
 
 
-def shell_programs(command, limit=10, _depth=0):
+def shell_programs(command, limit=10):
     """Program names of each simple command in a shell command line, in order (at most limit).
     Only names, never arguments: `sudo ra-email --to a@b.c` -> ["ra-email"]; `bash -lc '...'` (Codex's
-    wrapper) is unwrapped; `X=1 timeout 5 git push` -> ["git"]. Heuristic, not a shell parser."""
+    wrapper) is unwrapped; `X=1 timeout 5 git push` -> ["git"]. A small quote-aware scanner, not a full
+    shell parser: text it can't parse is ["(other)"], and a name that isn't a builtin, one of our tools or
+    on PATH is "(other)", so a mistaken argument is never written down."""
     if not isinstance(command, str) or not command.strip():
         return []
-    progs, segment, skip_next = [], [], False
-
-    def finish():
-        words = list(segment)
-        segment.clear()
-        while words:
-            w = words.pop(0)
-            if ASSIGNMENT.fullmatch(w) or w in KEYWORDS:
-                continue
-            base = w.rpartition("/")[2]
-            if base in WRAPPERS:
-                opts = WRAPPER_ARG_OPTS.get(base, set())
-                while words and (words[0].startswith("-") or (base == "env" and ASSIGNMENT.fullmatch(words[0]))):
-                    o = words.pop(0)
-                    if o in opts and words:
-                        words.pop(0)
-                if base == "timeout" and words:
-                    words.pop(0)  # the duration
-                continue
-            if base in SHELLS and _depth < 2:
-                for i, a in enumerate(words):
-                    if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
-                        if i + 1 < len(words):
-                            progs.extend(shell_programs(words[i + 1], limit, _depth + 1))
-                            return
-                        break
-            progs.append(_program_name(w))
-            return
-
-    for tok in _tokens(command):
-        if skip_next:
-            skip_next = False
-            continue
-        if tok in SEPARATORS:
-            finish()
-        elif tok in REDIRECTS:
-            skip_next = True
-            if segment and segment[-1].isdigit():
-                segment.pop()  # 2>/dev/null
-        else:
-            segment.append(tok)
-    finish()
-    return progs[:limit]
+    return _programs(command)[:limit]
 
 
 def main_program(programs):
@@ -378,42 +608,68 @@ PENDING = "tools/.pending"  # Claude's PreToolUse start times, one file per tool
 PENDING_MAX_AGE = 24 * 3600
 
 
+def _open_dir(name, dir_fd=None):
+    """fd of directory `name` (relative to dir_fd), never through a symlink; None if it isn't one."""
+    try:
+        return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return None
+
+
+def _prune_dir(fd, label, old, removed):
+    """Unlink the regular files in the open directory fd for which old(name, stat) is true. Only
+    fd-relative calls: prune runs as root on agent-owned dirs, and the agent could swap a dir for a
+    symlink between a check and an unlink by path."""
+    for name in os.listdir(fd):
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(st.st_mode) and old(name, st):
+                os.unlink(name, dir_fd=fd)
+                removed.append(pathlib.Path(label) / name)
+        except OSError as e:
+            print(f"tracing: warning: couldn't remove {label}/{name} ({e})", file=sys.stderr)
+
+
 def prune(base=None, keep_days=KEEP_DAYS, today=None):
     """Delete <base>/{turns,actions,tools}/YYYY-MM-DD.jsonl older than keep_days (by the name's date),
     and start markers in tools/.pending older than a day (calls that never finished, e.g. denied).
-    Returns the removed paths. Other files are left alone."""
+    Returns the removed paths. Other files, symlinks and anything reached through a symlink are left alone."""
     base = pathlib.Path(base or base_dir())
     today = today or now().date()
     cutoff = today - datetime.timedelta(days=keep_days)
     removed = []
-    pending = base / PENDING
-    if pending.is_dir() and not pending.is_symlink():
-        for p in pending.iterdir():
+
+    def old_day(name, _st):
+        m = DAY_FILE.fullmatch(name)
+        try:
+            return bool(m) and datetime.date.fromisoformat(m.group(1)) < cutoff
+        except ValueError:
+            return False
+
+    def stale_marker(name, st):
+        return bool(TOOL_USE_ID.fullmatch(name)) and time.time() - st.st_mtime > PENDING_MAX_AGE
+
+    base_fd = _open_dir(str(base))
+    if base_fd is None:
+        return removed
+    try:
+        for kind in ("turns", "actions", "tools"):
+            fd = _open_dir(kind, base_fd)
+            if fd is None:
+                continue
             try:
-                st = p.lstat()
-                if time.time() - st.st_mtime > PENDING_MAX_AGE:
-                    p.unlink()
-                    removed.append(p)
-            except OSError:
-                continue
-    for kind in ("turns", "actions", "tools"):
-        d = base / kind
-        if not d.is_dir():
-            continue
-        for p in d.iterdir():
-            m = DAY_FILE.fullmatch(p.name)
-            if not m or not p.is_file() or p.is_symlink():
-                continue
-            try:
-                day = datetime.date.fromisoformat(m.group(1))
-            except ValueError:
-                continue
-            if day < cutoff:
-                try:
-                    p.unlink()
-                    removed.append(p)
-                except OSError as e:
-                    print(f"tracing: warning: couldn't remove {p} ({e})", file=sys.stderr)
+                _prune_dir(fd, base / kind, old_day, removed)
+                if kind == "tools":
+                    pfd = _open_dir(PENDING.split("/", 1)[1], fd)
+                    if pfd is not None:
+                        try:
+                            _prune_dir(pfd, base / PENDING, stale_marker, removed)
+                        finally:
+                            os.close(pfd)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(base_fd)
     return removed
 
 

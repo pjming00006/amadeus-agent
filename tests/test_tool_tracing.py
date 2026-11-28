@@ -20,6 +20,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 import support  # noqa: F401  (host/lib on sys.path, RA_TRACES -> a temp dir)
 from support import ROOT
@@ -439,11 +440,16 @@ class ShellProgramsTest(unittest.TestCase):
             "./scripts/secret.sh arg": ["(path)"],
             "/srv/agent/home/files/secret-tool": ["(path)"],
             "cat a 2>/dev/null | grep -v x > out.txt": ["cat", "grep"],
-            "echo \"unterminated": ["echo"],
+            "echo \"unterminated": ["(other)"],
             "$CMD x": ["(other)"],
             "python3 - <<'EOF'\nimport os; print(secret)\nEOF\ngit status": ["python3", "git"],
             "# a comment with secret\nls \\\n  -la": ["ls"],
-            "if true; then echo x; fi": ["true", "echo", "fi"],
+            "if true; then echo x; fi": ["true", "echo"],
+            "for f in *; do rm $f; done": ["for", "rm"],
+            "(cd x); ls": ["cd", "ls"],  # `);` is two operators
+            "diff <(sort a) <(sort b)": ["diff", "sort", "sort"],
+            "sudo --user=alice cat x": ["cat"],
+            "stdbuf -oL cat": ["cat"],
             "": [],
         }
         for cmd, want in cases.items():
@@ -452,6 +458,48 @@ class ShellProgramsTest(unittest.TestCase):
         self.assertEqual(tracing.main_program(["cd"]), "cd")
         self.assertIsNone(tracing.main_program([]))
         self.assertEqual(len(tracing.shell_programs("; ".join(["ls"] * 50))), 10)
+
+    def test_arguments_never_become_programs(self):
+        # each case: (command, programs); none may contain the secret words
+        cases = [
+            # a trailing comment with an apostrophe, then a multi-line quoted message
+            ("git status  # what's changed\ngit commit -m \"Fix login\nhunter2 was the old password\"",
+             ["git", "git"]),
+            ("echo $'don\\'t' hunter2", ["echo"]),
+            # heredoc forms: \EOF, quoted delimiters with non-word characters, <<- with tabs
+            ("cat <<\\EOF >x\nhunter2 line\nEOF\nls", ["cat", "ls"]),
+            ("cat <<'END-OF-FILE'\nhunter2\nEND-OF-FILE\ngit push", ["cat", "git"]),
+            ('cat <<"x.y" | wc -l\nhunter2\nx.y\nls', ["cat", "wc", "ls"]),
+            ("cat <<-EOF\n\thunter2\n\tEOF\nls", ["cat", "ls"]),
+            ("cat <<EOF\nhunter2\nnever ends", ["cat"]),
+            ("cat << | hunter2", ["(other)"]),  # no delimiter: give up
+            # quoted operators, ! and arrays
+            ("grep '|' quarterly-salaries.csv", ["grep"]),
+            ("grep ';' quarterly-salaries.csv && grep '(' hunter2", ["grep", "grep"]),
+            ("echo '&&' hunter2 '{' bob", ["echo"]),
+            ("test ! hunter2", ["test"]),
+            ("names=(hunter2 bob); ls", ["ls"]),
+            ("! grep -q x hunter2", ["grep"]),
+            ("{ hunter2; }", ["(other)"]),
+            # wrapper options with values, unknown options
+            ("xargs -a quarterly-salaries.txt rm", ["rm"]),
+            ("stdbuf -o L cat", ["cat"]),
+            ("sudo --user hunter2 cat", ["cat"]),
+            ("sudo --weird hunter2 cat", ["(other)"]),
+            ("nice -5 hunter2", ["(other)"]),
+            # unparsable: fail closed, nothing after the error is split into commands
+            ('echo "unterminated\nhunter2 x', ["(other)"]),
+            ("git commit -m 'oops\nhunter2", ["(other)"]),
+            # a word that isn't a builtin, one of our tools or on PATH
+            ("hunter2 --flag", ["(other)"]),
+            ("python3 - <<EOF\nimport os\nEOF\nhunter2", ["python3", "(other)"]),
+            ("echo $(cat hunter2) | wc -l", ["echo", "wc"]),
+        ]
+        for cmd, want in cases:
+            got = tracing.shell_programs(cmd)
+            self.assertEqual(got, want, cmd)
+            for word in SECRETS + ("bob", "alice"):
+                self.assertNotIn(word, json.dumps(got), cmd)
 
     def test_path_meta(self):
         self.assertEqual(tracing.path_meta("/srv/agent/home/files/Report.PDF"), {"ext": "pdf", "depth": 5})
@@ -477,6 +525,65 @@ class PruneToolsTest(unittest.TestCase):
             removed = tracing.prune(base, 90, today)
             self.assertEqual(sorted(p.name for p in removed), ["2026-08-29.jsonl", "toolu_old"])
             self.assertEqual(os.listdir(base / "tools/.pending"), ["toolu_new"])
+
+    def test_symlinked_dirs_are_never_followed(self):
+        """prune runs as root on agent-owned dirs: a symlinked .pending, tools/ or turns/ must not let the
+        agent point it at files elsewhere (root-only secrets, actions/)."""
+        import datetime
+        with tempfile.TemporaryDirectory() as tmp:
+            base, victim = pathlib.Path(tmp) / "traces", pathlib.Path(tmp) / "secrets"
+            victim.mkdir()
+            (base / "tools").mkdir(parents=True)
+            for name in ("toolu_x", "allowlist", "2020-01-01.jsonl"):
+                (victim / name).write_text("keep")
+                os.utime(victim / name, (time.time() - 5 * 86400,) * 2)
+            (base / "tools/.pending").symlink_to(victim)
+            (base / "turns").symlink_to(victim)
+            self.assertEqual(tracing.prune(base, 90, datetime.date(2026, 11, 28)), [])
+            self.assertEqual(sorted(os.listdir(victim)), ["2020-01-01.jsonl", "allowlist", "toolu_x"])
+
+    def test_dir_swapped_after_opening_is_not_followed(self):
+        """Swapping .pending for a symlink while prune runs: prune keeps working on the dir it opened."""
+        import datetime
+        with tempfile.TemporaryDirectory() as tmp:
+            base, victim = pathlib.Path(tmp) / "traces", pathlib.Path(tmp) / "secrets"
+            victim.mkdir()
+            pending = base / "tools/.pending"
+            pending.mkdir(parents=True)
+            for d in (pending, victim):
+                for name in ("toolu_a", "toolu_b"):
+                    (d / name).write_text("1")
+                    os.utime(d / name, (time.time() - 5 * 86400,) * 2)
+            real_listdir = os.listdir
+
+            def swap_then_list(fd):
+                names = real_listdir(fd)
+                if "toolu_a" in names and not pending.is_symlink():  # .pending is open: swap it now
+                    pending.rename(base / "tools/moved")
+                    pending.symlink_to(victim)
+                return names
+
+            with unittest.mock.patch("os.listdir", swap_then_list):
+                removed = tracing.prune(base, 90, datetime.date(2026, 11, 28))
+            self.assertEqual(sorted(p.name for p in removed), ["toolu_a", "toolu_b"])
+            self.assertEqual(sorted(os.listdir(victim)), ["toolu_a", "toolu_b"])  # untouched
+            self.assertEqual(os.listdir(base / "tools/moved"), [])  # the dir it opened was pruned
+
+    def test_only_regular_marker_files(self):
+        import datetime
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            pending = base / "tools/.pending"
+            pending.mkdir(parents=True)
+            (pending / "sub").mkdir()
+            (pending / "not a marker").write_text("1")
+            target = base / "target"
+            target.write_text("1")
+            (pending / "toolu_link").symlink_to(target)
+            for p in (pending / "not a marker", target):
+                os.utime(p, (time.time() - 5 * 86400,) * 2)
+            self.assertEqual(tracing.prune(base, 90, datetime.date(2026, 11, 28)), [])
+            self.assertTrue(target.exists())
 
     def test_agentctl_makes_the_tools_dir_for_the_agent(self):
         agentctl = (ROOT / "host/bin/agentctl").read_text()
