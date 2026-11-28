@@ -20,12 +20,17 @@ PLACEHOLDER = re.compile(r"\x00(\d+)\x00")
 CODE_SPAN = re.compile(r"(`+)(.+?)\1")
 BACKSLASH = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|~>])")
 LINK = re.compile(r"\[([^\[\]\n]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)")
-URL = re.compile(r"(?:https?|mailto|tg):[^\s<>\"]+")
+# Ends before placeholders (\x00), CJK/fullwidth punctuation and trailing *_~ (so **https://…** is still bold).
+_NOT_URL = "\\s<>\"\\x00\u3000-\u303f\uff00-\uffef"
+URL = re.compile(f"(?:https?|mailto|tg):[^{_NOT_URL}]*[^{_NOT_URL}*_~]")
 LINK_SCHEMES = ("http://", "https://", "mailto:", "tg:")
 # Applied in this order to escaped text. Single-char markers need a non-word, non-path neighbour
 # outside (so snake_case, a/_b_/c and 2*3*4 stay literal) and a non-space one inside (lone * bullets).
 EMPHASIS = [
-    ("b", re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)")),
+    # ** never touches a path separator, nor sits between two ASCII alphanumerics (src/**/*.ts, x**2);
+    # CJK neighbours are fine (这是**重点**内容).
+    ("b", re.compile(r"(?<![*/\\])(?:(?<![A-Za-z0-9])\*\*|\*\*(?![A-Za-z0-9]))(?=[^\s/\\])(.+?)"
+                     r"(?<=[^\s/\\])(?:\*\*(?![A-Za-z0-9])|(?<![A-Za-z0-9])\*\*)(?![*/\\])")),
     ("b", re.compile(r"(?<![\w/\\])__(?=\S)(.+?)(?<=\S)__(?![\w/\\]|\.\w)")),
     ("s", re.compile(r"~~(?=\S)(.+?)(?<=\S)~~")),
     ("i", re.compile(r"(?<![\w*/\\])\*(?=[^\s*])(.+?)(?<=[^\s*])\*(?![\w*/\\])")),
@@ -35,7 +40,7 @@ TAG = re.compile(r"<(/?)(\w+)[^>]*>")
 ALLOWED_TAGS = {"b", "i", "s", "code", "pre", "a", "blockquote"}
 
 FENCE = re.compile(r"^(\s*)(`{3,}|~{3,})\s*([\w+#.-]*)[^`]*$")
-HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$")
+HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$")
 QUOTE = re.compile(r"^\s*> ?")
 BULLET = re.compile(r"^(\s*)[-*+]\s+(.*)$")
 TASK = re.compile(r"^\[([ xX])\]\s+")
@@ -43,8 +48,9 @@ RULE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 SEP_CELL = re.compile(r"\s*:?-+:?\s*")
 CELL_SPLIT = re.compile(r"(?<!\\)\|")
 # "[codex] ```..." / "[codex] | a |": labeled() puts the agent label in front of the reply's first
-# line, which would hide a block that starts there. Such a label gets its own line.
-LABEL = re.compile(r"^(\[[^\[\]\n]{1,80}\]) +(?=`{3}|~{3}|#{1,6}\s|\||>)", re.M)
+# line, which would hide a block that starts there. Such a label gets its own line (only at the start
+# of a block outside code, so "[server]  # comment" inside a fence stays as it is).
+LABEL = re.compile(r"^(\[[^\[\]\n]{1,80}\]) +(?=`{3}|~{3}|#{1,6}\s|\||>)")
 
 
 def size(text):
@@ -216,7 +222,7 @@ class Block:
 
 
 def parse(text):
-    lines = LABEL.sub(r"\1\n", text.replace("\r\n", "\n").replace("\x00", "")).split("\n")
+    lines = text.replace("\r\n", "\n").replace("\x00", "").split("\n")
     blocks, para, i = [], [], 0
 
     def flush():
@@ -226,6 +232,11 @@ def parse(text):
 
     while i < len(lines):
         line = lines[i]
+        label = LABEL.match(line) if i == 0 or not lines[i - 1].strip() else None
+        if label:
+            flush()
+            blocks.append(Block("para", [label.group(1)], label.group(1)))
+            line = lines[i] = line[label.end():]
         fence = FENCE.match(line)
         if fence:
             flush()

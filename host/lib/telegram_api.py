@@ -27,7 +27,9 @@ class Telegram:
         except urllib.error.HTTPError as e:  # Telegram explains refusals in the JSON body
             try:
                 answer = json.loads(e.read())
-            except ValueError:
+            except Exception:  # noqa: BLE001  (unreadable body: IncompleteRead, OSError, not JSON)
+                answer = None
+            if not isinstance(answer, dict):
                 answer = {"ok": False, "description": f"HTTP {e.code}"}
             log(f"telegram {method} failed: {answer.get('description') or e.code}")
             return answer

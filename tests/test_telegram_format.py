@@ -51,6 +51,25 @@ class InlineTest(unittest.TestCase):
         self.assertEqual(self.html("`**not bold** <x>`"), "<code>**not bold** &lt;x&gt;</code>")
         self.assertEqual(self.html("see https://x.com/a_b_c_d"), "see https://x.com/a_b_c_d")
 
+    def test_url_next_to_code_or_escape_keeps_both(self):
+        self.assertEqual(self.html("见https://x.com/，运行`make`"), "见https://x.com/，运行<code>make</code>")
+        self.assertEqual(self.html(r"https://en.wikipedia.org/wiki/Foo\_bar ok"),
+                         "https://en.wikipedia.org/wiki/Foo_bar ok")
+        self.assertEqual(self.html("**https://a.com/x**"), "<b>https://a.com/x</b>")
+        cell = tf.to_html("| https://a.b/`x` |\n|---|\n| 1 |")
+        self.assertNotIn("\x00", cell)
+        self.assertIn("https://a.b/x", cell)
+
+    def test_double_stars_in_globs_and_powers_stay_literal(self):
+        for md in ("src/**/*.ts and docs/**/*.md", "x**2 + y**2", "a/**/b"):
+            self.assertEqual(self.html(md), md, md)
+        self.assertEqual(self.html("这是**重点**内容"), "这是<b>重点</b>内容")
+        self.assertEqual(self.html("***both***"), "<b><i>both</i></b>")
+
+    def test_heading_keeps_a_hash_in_its_text(self):
+        self.assertEqual(self.html("## Notes on C#"), "<b>Notes on C#</b>")
+        self.assertEqual(self.html("## Title ##"), "<b>Title</b>")
+
     def test_escaping(self):
         self.assertEqual(self.html("a < b && c > d"), "a &lt; b &amp;&amp; c &gt; d")
         self.assertEqual(self.html("<b>not a tag</b>"), "&lt;b&gt;not a tag&lt;/b&gt;")
@@ -113,6 +132,14 @@ class CodeAndTableTest(unittest.TestCase):
         out = tf.to_html("[codex] | a | b |\n|---|---|\n| 1 | 2 |")
         self.assertTrue(out.startswith("[codex]\n\n<pre>a │ b"), out)
         self.assertEqual(tf.to_html("[codex · alt] **hi** <3"), "[codex · alt] <b>hi</b> &lt;3")
+        self.assertEqual(tf.to_html("⏰ t1 · Daily\n\n[codex] # Done"), "⏰ t1 · Daily\n\n[codex]\n\n<b>Done</b>")
+
+    def test_label_lookalikes_inside_code_and_mid_paragraph_are_untouched(self):
+        md = "```toml\n[server]  # main config\n[web] | started\n```"
+        self.assertEqual(tf.to_html(md), '<pre><code class="language-toml">[server]  # main config\n'
+                                         '[web] | started</code></pre>')
+        self.assertEqual(tf.chunks(md)[0][1], md, "the plain fallback is unchanged too")
+        self.assertEqual(tf.to_html("intro\n[web] > ok"), "intro\n[web] &gt; ok")
 
 
 class ChunkTest(unittest.TestCase):
@@ -209,6 +236,34 @@ class SendTest(unittest.TestCase):
         finally:
             telegram_api.urllib.request.urlopen = real
         self.assertEqual(answer, {"ok": False, "description": "Bad Request: can't parse entities"})
+
+    def test_call_survives_an_unreadable_error_body(self):
+        import http.client
+        import urllib.error
+
+        class Body:
+            def read(self, *a):
+                raise http.client.IncompleteRead(b"")
+
+            def close(self):
+                pass
+
+        for body in (Body(), io_bytes(b"[1, 2]"), io_bytes(b"<html>")):
+            def urlopen(req, timeout, body=body):
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, body)
+
+            real = telegram_api.urllib.request.urlopen
+            telegram_api.urllib.request.urlopen = urlopen
+            try:
+                answer = telegram_api.Telegram("TOKEN").call("sendMessage", chat_id=1, text="x")
+            finally:
+                telegram_api.urllib.request.urlopen = real
+            self.assertEqual(answer, {"ok": False, "description": "HTTP 502"})
+
+
+def io_bytes(data):
+    import io
+    return io.BytesIO(data)
 
 
 if __name__ == "__main__":
