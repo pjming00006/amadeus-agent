@@ -49,6 +49,7 @@ host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `s
                             (and a Drive share approval to `sudo ra-drive --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
+host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)

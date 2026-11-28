@@ -376,7 +376,7 @@ def handle(tg, allowed, state, msg, turn=None):
     if limit is not None:
         offer_fallback(tg, msg, agent, limit, fb, account)
         return
-    tg.send(chat_id, labeled(agent, reply, account), reply_to=msg.get("message_id"))
+    tg.send(chat_id, labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
 
 
 def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None):
@@ -483,7 +483,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                 remember(chat, "user", stalled.get("brief") or last)
             remember(chat, "assistant", reply, agent)
         save_state(state)
-    tg.send(chat_id, labeled(agent, reply, account))
+    tg.send(chat_id, labeled(agent, reply, account), markdown=True)
 
 
 def older_than_new(state, key, turn):
@@ -596,7 +596,7 @@ def run_task(tg, agents, msg, task):
             tg.send(chat_id, f"{label}\n\nDidn't run: {hit}, and {limit_note(fb, limit)} too.")
             return
         note, agent = f" ({agent} hit its limit, ran on {fb})", fb
-    tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}")
+    tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}", markdown=True)
 
 
 # --- Main loop -----------------------------------------------------------------

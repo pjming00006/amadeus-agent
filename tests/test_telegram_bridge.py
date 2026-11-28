@@ -68,7 +68,7 @@ class FakeTelegram:
     def __init__(self):
         self.sent = []  # (monotonic time, chat_id, text)
 
-    def send(self, chat_id, text, reply_to=None, buttons=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
         self.sent.append((time.monotonic(), chat_id, text))
         self.buttons = buttons
 

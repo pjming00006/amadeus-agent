@@ -102,6 +102,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/chat_turn.py      the bridge's running agent turn (so /new can stop it)
   lib/chat_selection.py  each Telegram chat's agent + account: /new [agent] [account], /agent report
   lib/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
+  lib/telegram_format.py agent replies' Markdown → Telegram HTML (aligned tables, bold, code, links)
   lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
   lib/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback

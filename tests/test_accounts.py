@@ -316,7 +316,7 @@ class FakeTelegram:
     def __init__(self):
         self.sent = []
 
-    def send(self, chat_id, text, reply_to=None, buttons=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
         self.sent.append(text)
 
     def typing_while(self, chat_id, stop):
