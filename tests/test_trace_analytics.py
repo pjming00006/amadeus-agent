@@ -92,11 +92,16 @@ class InstallTest(unittest.TestCase):
     def test_install_is_idempotent_and_clean_on_failure(self):
         with tempfile.TemporaryDirectory() as d:
             venv = pathlib.Path(d) / "venv"
+            ver = "3.12"
+            py = pathlib.Path(d) / f"python{ver}"  # the system interpreter the venv links to
+            py.write_text("")
 
             def fake_run(argv, check):
                 if argv[1:3] == ["-m", "venv"]:
                     (venv / "bin").mkdir(parents=True)
                     (venv / "bin/dbt").write_text("")
+                    (venv / "bin/python").symlink_to(py)
+                    (venv / f"lib/python{ver}/site-packages").mkdir(parents=True)
                 return subprocess.CompletedProcess(argv, 0)
 
             run = mock.Mock(side_effect=fake_run)
@@ -109,6 +114,16 @@ class InstallTest(unittest.TestCase):
             self.assertTrue(ta.installed(venv))
             self.assertTrue(ta.install(venv, python="python3", run=run))
             self.assertEqual(run.call_count, 2, "a current venv isn't rebuilt")
+
+            # The instance was rebuilt with another python3: the venv's link now runs 3.13.
+            newer = pathlib.Path(d) / "python3.13"
+            newer.write_text("")
+            (venv / "bin/python").unlink()
+            (venv / "bin/python").symlink_to(newer)
+            self.assertFalse(ta.installed(venv), "a venv for another python minor version is rebuilt")
+            (venv / "bin/python").unlink()
+            (venv / "bin/python").symlink_to(py)
+            self.assertTrue(ta.installed(venv))
 
             (venv / ta.STAMP).write_text("stale\n")
             failing = mock.Mock(side_effect=[subprocess.CompletedProcess([], 0),
@@ -149,8 +164,10 @@ def turn(ts, tid, entry, provider, outcome="ok", cost=None, wall=None, usage=Non
 
 
 def action(ts, tid, act, outcome="ok", writer="root", **meta):
-    return {"v": 1, "ts": ts, "trace_id": tid, "type": "action", "writer": writer, "tool": act.split(".")[0],
-            "action": act, "outcome": outcome, "reason": None, "meta": meta}
+    family = act.split(".")[0]
+    return {"v": 1, "ts": ts, "trace_id": tid, "type": "action", "writer": writer,
+            "tool": "tg-send" if family == "tg" else f"ra-{family}", "action": act, "outcome": outcome,
+            "reason": None, "meta": meta}
 
 
 def tool(ts, tid, name, outcome="ok", kind="shell"):
@@ -204,13 +221,30 @@ FIXTURE = {
 }
 
 
+# Lines none of the numbers may count: turns/ and tools/ are agent-writable, so the agent could forge
+# root actions there (stg_actions takes only tg-send's tg.* actions from turns/, and the writer from
+# the directory), and a valid-JSON line missing key fields or with an unparsable time must be dropped
+# rather than fail the build.
+FORGED_AND_BAD = {
+    "turns/2026-11-21.jsonl": [
+        action(d2(3), "t_00000000000000a4", "email.send", writer="root", recipients=1),
+        dict(action(d2(3), "t_00000000000000a4", "email.propose", outcome="pending_approval"), writer=None),
+        dict(action(d2(3), "t_00000000000000a4", "email.send"), tool="tg-send"),
+        {k: v for k, v in turn(d2(4), "t_00000000000000a4", "scheduled", "claude", cost=9.0).items()
+         if k != "outcome"},
+        turn("2026-11-21Tnot-a-time", "t_00000000000000a4", "scheduled", "claude", cost=9.0),
+    ],
+    "tools/2026-11-21.jsonl": [dict(tool(d2(13), "t_00000000000000a5", "Bash"), outcome=None)],
+}
+
+
 def write_fixture(base, skip=()):
     for rel, events in FIXTURE.items():
         if rel.split("/")[0] in skip:
             continue
         p = pathlib.Path(base) / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps(e) for e in events]
+        lines = [json.dumps(e) for e in events + FORGED_AND_BAD.get(rel, [])]
         if rel == "tools/2026-11-21.jsonl":
             lines.insert(1, '{"v":1,"ts":"2026-11-21T09:1')  # a line cut short: skipped
         p.write_text("\n".join(lines) + "\n")
@@ -284,6 +318,12 @@ class DbtModelsTest(unittest.TestCase):
         self.assertEqual(rows["t_00000000000000a4"]["files_sent"], 1)
         self.assertEqual((rows["t_00000000000000a6"]["outcome"], rows["t_00000000000000a6"]["entry"]),
                          ("no_turn", "unknown"))
+
+    def test_forged_root_actions_in_turns_are_dropped(self):
+        rows = query(self.base, "select writer, tool, action from staging.stg_actions order by event_at")
+        self.assertEqual(sorted((r["writer"], r["action"]) for r in rows),
+                         [("agent", "tg.send_file"), ("root", "drive.put"), ("root", "email.propose"),
+                          ("root", "email.send"), ("root", "email.send")])
 
     def test_daily_mart(self):
         rows = query(self.base, "select metric_date, turns, cost_usd, tool_calls, email_approval_share "

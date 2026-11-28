@@ -833,7 +833,11 @@ flowchart LR
   `event_date` is the local (America/Los_Angeles) date from `ts`, the same as the file name. Codex's
   `input_tokens` lose the cache reads they include, so `input_tokens` means the same for both CLIs (the
   "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
-  tg-send events in `turns/` (`writer` tells them apart).
+  tg-send events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
+  contributes only tg-send's own `tg.*` actions, so a line the agent writes there (an `email.send` claiming
+  `writer: "root"`) counts nowhere: root action numbers come only from the root-owned `actions/`. Rows
+  without a parsable `ts` or their key fields (provider/outcome, action/outcome) are dropped in staging, so one
+  bad line in an agent-writable file can't stop the marts from building.
 - **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none): entry,
   first provider, turns, summed cost and tokens, `duration_ms` (summed turn wall time), tool calls and
   failures, action counts (`action_counts` map, emails sent / waiting for approval, refused, failed),
@@ -852,7 +856,9 @@ flowchart LR
   `~/.local/share/remote-agent/analytics/venv` built with `pip --require-hashes --no-deps --only-binary=:all:`
   from `host/analytics/requirements.txt` (dbt-duckdb 1.11.1, dbt-core 1.11.17, duckdb 2.0.1; dbt-core 1.12
   needs a parser wheel with no linux arm64 build). The file's sha256 is stamped in the venv, so it is only
-  rebuilt when the lock changes (~20 s); a failure is a warning, never a failed deploy. Re-lock with
+  rebuilt when the lock changes (~20 s) or when `venv/bin/python` now runs another Python minor version
+  than it was built for (the venv is on the data volume, the system python on the rebuilt root volume; the
+  stamp records both); a failure is a warning, never a failed deploy. Re-lock with
   `.venv/bin/pip-compile --generate-hashes --strip-extras --no-header --allow-unsafe --output-file
   host/analytics/requirements.txt host/analytics/requirements.in`.
 - **Small box**: one dbt thread, DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
@@ -863,6 +869,9 @@ flowchart LR
   and `logs/` (capped at 1 MB per file). The dbt project in `/opt/remote-agent/analytics` is never written to.
 - **Concurrency**: builds take an exclusive `flock` on `warehouse/.lock`, `report`/`sql` a shared one; `sql`
   opens the database read-only.
+- **Sandboxes**: everything `agentctl traces` writes is under `warehouse/` (lock, database, spill, dbt
+  target/logs; nothing in `$HOME`). Codex's workspace-write sandbox gets it with `--add-dir`
+  (`lib/common.sh warehouse_dir`), so a Codex chat or scheduled task can run the report.
 
 Nothing is scheduled by default; README, "Reading traces", shows how to have a weekly report sent.
 

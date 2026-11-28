@@ -69,11 +69,28 @@ def requirements_hash(path=REQUIREMENTS):
     return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
 
 
+def venv_python_version(venv):
+    """"3.12" for the interpreter venv/bin/python really runs now (it links to the system python3),
+    else None. The venv lives on the data volume: a rebuilt instance with another python3 minor
+    version leaves it pointing at an interpreter its site-packages don't fit."""
+    real = pathlib.Path(os.path.realpath(pathlib.Path(venv) / "bin/python"))
+    m = re.fullmatch(r"python(\d+\.\d+)", real.name)
+    return m.group(1) if m and real.is_file() else None
+
+
+def stamp_text(venv):
+    return f"{requirements_hash()} python{venv_python_version(venv)}"
+
+
 def installed(venv=None):
-    """True when the venv was built from the current requirements.txt (and finished)."""
+    """True when the venv was built from the current requirements.txt (and finished) for the python
+    it runs on today."""
     venv = pathlib.Path(venv or venv_dir())
     try:
-        return (venv / STAMP).read_text().strip() == requirements_hash() and (venv / "bin/dbt").exists()
+        ver = venv_python_version(venv)
+        return bool(ver) and ((venv / STAMP).read_text().strip() == stamp_text(venv)
+                              and (venv / "bin/dbt").exists()
+                              and (venv / f"lib/python{ver}/site-packages").is_dir())
     except OSError:
         return False
 
@@ -114,7 +131,7 @@ def install(venv=None, python=None, run=subprocess.run):
             shutil.rmtree(venv, ignore_errors=True)
             log(f"install failed: {e}")
             return False
-        (venv / STAMP).write_text(requirements_hash() + "\n")
+        (venv / STAMP).write_text(stamp_text(venv) + "\n")
     return True
 
 

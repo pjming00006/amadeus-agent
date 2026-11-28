@@ -35,6 +35,12 @@ turns_dir() {
   printf '%s' "${RA_TRACES:-/srv/agent/traces}/turns"
 }
 
+# The trace warehouse (lib/trace_analytics.py: warehouse.duckdb, dbt target/ and logs/, .lock).
+# Sandboxed CLIs need it writable for `agentctl traces build|report|sql`.
+warehouse_dir() {
+  printf '%s' "${RA_TRACES:-/srv/agent/traces}/warehouse"
+}
+
 # The account's config dir (lib/accounts.py env sets RA_ACCOUNT_DIR, plus RA_ACCOUNT and the CLI's
 # own config-dir variable). provider.sh reads the CLI's files only through this, never via a
 # hard-coded ~/.<cli> path, so the same code serves the personal and the alt account.

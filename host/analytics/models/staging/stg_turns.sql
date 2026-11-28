@@ -44,4 +44,7 @@ select
   message_chars,
   coalesce(attachments, 0) as attachments
 from raw
-where type = 'turn' and {{ event_date() }} is not null
+-- Rows without a parsable time, provider or outcome are dropped: turns/ is agent-writable, and one bad
+-- line must not stop the marts from building.
+where type = 'turn' and provider is not null and outcome is not null
+  and {{ event_date() }} is not null and {{ event_at() }} is not null

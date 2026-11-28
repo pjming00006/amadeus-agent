@@ -28,4 +28,6 @@ select
   meta ->> 'program' as program,
   meta ->> 'mcp_server' as mcp_server
 from raw
-where type = 'tool' and {{ event_date() }} is not null
+-- Rows without a parsable time or outcome are dropped (tools/ is agent-writable).
+where type = 'tool' and outcome is not null
+  and {{ event_date() }} is not null and {{ event_at() }} is not null
