@@ -25,7 +25,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import support
-from support import ROOT
+from support import ROOT, point_traces
 
 SCRIPT = ROOT / "host/bin/ra-drive"
 
@@ -35,6 +35,7 @@ def load():
     spec = importlib.util.spec_from_loader("ra_drive", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    point_traces(mod)
     return mod
 
 

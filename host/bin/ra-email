@@ -44,6 +44,9 @@ which the agent can't read or change:
                     attachment's name, size and sha256), then "sent" (Gmail message id) or "failed";
                     "proposed", "approved", "discarded", "approval-refused", "temp-allow" with the draft
                     id and hash; also journald
+Each run also appends one metadata-only action event (no bodies, subjects, names or full addresses) to
+/srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
+
 Limits: no Cc/Bcc from the caller, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
 control characters in the subject, addresses or attachment names; <= MAX_ATTACHMENTS attachments,
 <= MAX_ATTACH_TOTAL bytes in total, no BLOCKED_EXTENSIONS. The body comes only from --body, --body-file or stdin.
@@ -146,6 +149,95 @@ class Refused(Exception):
 
 class Failed(Exception):
     """Setup or Google API trouble: exit 1."""
+
+
+# ---- trace events (docs/ARCHITECTURE.md "Tracing"): one action event per run, metadata only ------------
+# The same block is in ra-email, ra-mail and ra-drive (tests/test_tracing.py checks): they run as root with
+# `python3 -I`, so they can't import host/lib/tracing.py. Written by root to TRACE_DIR (root:root 0755, files
+# 0644: the agent can read them, not forge or delete them). RA_TRACE_ID comes through sudo (env_keep in
+# agentctl's sudoers) and only correlates (the agent could set any id); missing or malformed -> null.
+# Never content: no bodies, subjects, file names or full addresses. A write failure only warns.
+TRACE_DIR = "/srv/agent/traces/actions"
+TRACE_TZ = "America/Los_Angeles"
+TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
+TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
+# Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
+# and addresses are blanked (so a file or address can't steer the code); first match wins.
+TRACE_REASONS = (("not_root", r"needs root"),
+                 ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner"),
+                 ("not_owner", r"only for the owner"),
+                 ("blocked_file", r"\(executables, scripts\)|an executable or script|looks like a secret|"
+                                  r"files under .* are never|blocked"),
+                 ("rate_limit", r"rate limit|already waiting"),
+                 ("approval", r"signature|expired|already (applied|approved)|isn't pending|doesn't match|\btaps?\b"),
+                 ("attachment", r"\battach"), ("recipient", r"\baddress|recipient|allowlist"),
+                 ("subject", r"\bsubject\b"), ("body", r"\bbody\b"), ("not_verified", r"\bverified\b"),
+                 ("too_large", r"larger than|too long|too large|at most"),
+                 ("not_found", r"not found|no such|isn't a|no file|doesn't exist"),
+                 ("network", r"can't reach|couldn't reach|timed out"), ("api", r"failed \(|refused it|didn't take"))
+TRACE_BLANK = re.compile(r"(?<!\w)'[^'\n]*'(?!\w)|\"[^\"\n]*\"|(?<![\w-])/[^\s:;,)]+|\S+@\S+")
+TRACE_DOMAIN = re.compile(r"(?=.{1,100}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+
+
+def trace(action=None, outcome=None, reason=None, **meta):
+    """Note this run's action (later calls refine it); meta: counts, sizes, domains, ids only."""
+    if action:
+        TRACE["action"] = action
+    if outcome:
+        TRACE["outcome"] = outcome
+    if reason:
+        TRACE["reason"] = reason
+    TRACE.setdefault("meta", {}).update(meta)
+
+
+def trace_domains(addrs):
+    """Recipient domains that look like hostnames (anything else, e.g. unvalidated input, is dropped)."""
+    out = {a.rsplit("@", 1)[-1].lower() for a in addrs if isinstance(a, str) and "@" in a}
+    return sorted(d for d in out if TRACE_DOMAIN.fullmatch(d))
+
+
+def trace_ext(name):
+    ext = os.path.splitext(name or "")[1].lower()
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else None
+
+
+def trace_reason(error):
+    text = TRACE_BLANK.sub(" ", str(error)).lower()
+    return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
+
+
+def trace_write(tool, code, error=None):
+    """Append this run's action event (if one was noted). code: the exit code. Never raises."""
+    try:
+        if not TRACE.get("action"):
+            return
+        outcome = TRACE.get("outcome") or "ok"
+        if code:
+            outcome = "refused" if code == 3 else "error"
+        reason = trace_reason(error) if error is not None else TRACE.get("reason")
+        try:
+            import zoneinfo
+            now = datetime.datetime.now(zoneinfo.ZoneInfo(TRACE_TZ))
+        except Exception:  # noqa: BLE001
+            now = datetime.datetime.now().astimezone()
+        tid = os.environ.get("RA_TRACE_ID") or ""
+        event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
+                 "trace_id": tid if TRACE_ID.fullmatch(tid) else None, "type": "action", "writer": "root",
+                 "tool": tool, "action": TRACE["action"], "outcome": outcome, "reason": reason,
+                 "meta": TRACE.get("meta") or {}}
+        line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()
+        if not os.path.isdir(TRACE_DIR):
+            os.makedirs(TRACE_DIR, 0o755, exist_ok=True)
+            os.chmod(TRACE_DIR, 0o755)
+        fd = os.open(os.path.join(TRACE_DIR, f"{now:%Y-%m-%d}.jsonl"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            os.fchmod(fd, 0o644)  # whatever the caller's umask (sudo merges it in): the agent must read it
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception as e:  # noqa: BLE001 (tracing must never change what the tool did or its exit code)
+        print(f"{tool}: warning: couldn't write the trace event ({e.__class__.__name__}: {e})", file=sys.stderr)
 
 
 def path(name):
@@ -685,6 +777,7 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False):
     """Validate everything, then either send now (every recipient allowlisted, permanently or for now)
     or store a draft for the owner to approve in Telegram (anyone else, or propose=True).
     Returns the line to print."""
+    trace(body_bytes=len(body_bytes or b""), html=bool(html), attachments=len(attach), propose=bool(propose))
     subject = check_subject(subject)
     body = check_body(body_bytes)
     allowlist = load_allowlist()
@@ -692,11 +785,15 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False):
     with Lock("email-pending"):
         temp = housekeeping()
     external = any(a not in allowlist for a in rcpts)
+    trace(recipients=len(rcpts), recipient_domains=trace_domains(rcpts),
+          external=sum(a not in allowlist for a in rcpts), temp_allowlisted=sum(a in temp for a in rcpts))
     if propose or any(a not in allowlist and a not in temp for a in rcpts):
         return propose_draft(rcpts, allowlist, subject, body, html, attach)
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
+    trace_attachments(attachments)
     headers = external_headers(rcpts, allowlist) if external else {}
     mode, addr = sender(external)
+    trace(sendas=mode)
     raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     extra = {"attachments": [a.record() for a in attachments]} if attachments else {}
     if external:
@@ -704,6 +801,11 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False):
                      sender=mode, **({"from": addr} if addr else {}))
     msg_id = deliver(raw, rcpts, subject, external, **extra)
     return f"Sent to {', '.join(rcpts)}{cc_note(headers.get('cc'))} from {sender_label(mode, addr)} (Gmail id {msg_id})."
+
+
+def trace_attachments(attachments):
+    trace(attachments=len(attachments), attachment_bytes=sum(len(a.data) for a in attachments),
+          attachment_exts=sorted({e for e in (trace_ext(a.name) for a in attachments) if e}))
 
 
 def deliver(raw, rcpts, subject, counts_external, **extra):
@@ -1036,14 +1138,17 @@ def invoke_bot(payload):
 
 def propose_draft(rcpts, allowlist, subject, body, html, attach):
     """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram."""
+    trace("email.propose")
     refuse_hidden("subject", subject)
     refuse_hidden("body", body)
     attachments = read_attachments(list(attach))
+    trace_attachments(attachments)
     for a in attachments:
         refuse_hidden(f"attachment name {a.name!r}", a.name)
     external = any(a not in allowlist for a in rcpts)
     headers = external_headers(rcpts, allowlist) if external else {}
     mode, addr = sender(external)  # frozen: an explicit From (when known) in the bytes, the mode in the hash
+    trace(sendas=mode)
     raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     now = int(time.time())
     with Lock("email-pending"):
@@ -1079,6 +1184,7 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
                     os.unlink(draft_file(did, kind))
         outcome("proposal-undelivered", rcpts, subject, draft=did, error=str(e))
         raise Failed(f"couldn't show the draft to the owner ({e}); nothing proposed or sent") from None
+    trace(outcome="pending_approval", draft_id=did)
     return (f"NOT sent yet: draft {did} from {sender_label(mode, addr)} to {', '.join(rcpts)}{cc_note(meta['cc'])} "
             f"is waiting for the owner's approval in Telegram (Send / Send + allow {TEMP_ALLOW_DAYS} days / Discard; expires "
             f"{utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it yourself.")
@@ -1176,6 +1282,7 @@ def apply_sendas(token, now=None):
         s.update(mode=token["mode"], changed_at=token["iat"], sendas_used=used)
         save_settings(s)
     current = sender(True, s)
+    trace("email.sendas", mode=token["mode"], via="telegram")
     outcome("sendas", [], "", mode=token["mode"], by=token["u"], **({"from": current[1]} if current[1] else {}))
     text = f"✅ Now sending external mail as: {sender_label(*current)}"
     stale = [m["id"] for m in pending_drafts() if m.get("external") and draft_sender(m) != current_sender_for(m, s)]
@@ -1228,8 +1335,13 @@ def apply_approval(token, now=None):
     """Verify a signed approval and carry it out. Returns the line for the owner."""
     now = int(time.time()) if now is None else now
     token = check_token(token, load_approval_key(), now)
+    trace(draft_id=token.get("id"))
     meta, h, raw = take_draft(token, now)
     rcpts, subject, did = meta["to"], meta["subject"], meta["id"]
+    trace("email.discard" if token["a"] == "discard" else "email.send", via="telegram_approval",
+          recipients=len(rcpts), recipient_domains=trace_domains(rcpts), external=int(bool(meta.get("external"))),
+          attachments=len(meta.get("attachments") or []), sendas=meta.get("sender"),
+          temp_allow=token["a"] == "allow")
     if token["a"] == "discard":
         log_event("discarded", rcpts, subject, draft=did, hash=h, by="telegram")
         return f"🗑 Discarded draft {did} to {', '.join(rcpts)} ({subject})."
@@ -1261,6 +1373,7 @@ def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
     code, failed = 0, "✉️ Email not sent"
+    trace("email.approval")
     try:
         try:
             token = json.loads(stdin.read(4096))
@@ -1273,14 +1386,17 @@ def cmd_approval(stdin):
             text = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:  # e.g. a damaged draft file
         code, text = 1, f"{failed}: internal error ({e.__class__.__name__}: {e})"
+        trace(reason="internal")
     except Refused as e:
         code, text = 3, f"{failed}: {e}"
+        trace(reason=trace_reason(e))
         try:
             log_event("approval-refused", [], "", reason=str(e))
         except OSError:
             pass
     except Failed as e:
         code, text = 1, f"{failed}: {e}"
+        trace(reason=trace_reason(e))
     notified = True
     try:
         invoke_bot({"email_notice": {"text": text}})
@@ -1291,6 +1407,7 @@ def cmd_approval(stdin):
 
 
 def cmd_discard(did):
+    trace("email.discard", via="cli", draft_id=did if DRAFT_ID.fullmatch(did or "") else None)
     if not DRAFT_ID.fullmatch(did or ""):
         raise Refused(f"{did!r} isn't a draft id (12 hex digits; see --list-pending)")
     with Lock("email-pending"):
@@ -1594,6 +1711,12 @@ def run(argv, stdin=None):
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
+    mode = next((k for k in ("setup", "test", "list_recipients", "add_recipient", "remove_recipient", "list_pending",
+                             "discard", "set_from", "forget_from", "set_bot_address", "sendas_status",
+                             "new_approval_key", "approval") if getattr(args, k) not in (None, False)), "send")
+    trace(f"email.{mode}")
+    if mode in ("add_recipient", "remove_recipient"):
+        trace(recipient_domains=trace_domains([getattr(args, mode)]))
     simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending, "forget_from": cmd_forget_from,
               "sendas_status": sendas_status}
     for name, fn in simple.items():
@@ -1631,18 +1754,24 @@ def run(argv, stdin=None):
 
 
 def main(argv=None):
+    TRACE.clear()
+    code, error = 1, None
     try:
-        code = run(sys.argv[1:] if argv is None else argv)
+        code = run(sys.argv[1:] if argv is None else argv) or 0
     except Refused as e:
         print(f"ra-email: refused: {e}", file=sys.stderr)
-        return 3
+        code, error = 3, e
     except Failed as e:
         print(f"ra-email: {e}", file=sys.stderr)
-        return 1
-    except (KeyboardInterrupt, EOFError):
+        code, error = 1, e
+    except (KeyboardInterrupt, EOFError) as e:
         print("\nra-email: cancelled", file=sys.stderr)
-        return 1
-    return code or 0
+        code, error = 1, e
+    except BaseException as e:  # a crash (or argparse's exit) still gets its event, then goes on as before
+        trace_write("ra-email", e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else 1, e)
+        raise
+    trace_write("ra-email", code, error)
+    return code
 
 
 if __name__ == "__main__":

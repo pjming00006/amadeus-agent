@@ -45,7 +45,7 @@ def load_script(name, path):
     spec = importlib.util.spec_from_loader(name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod
+    return support.point_traces(mod)
 
 
 tg_send = load_script("tg_send", ROOT / "host/bin/tg-send")
@@ -280,7 +280,7 @@ class BridgeFileTest(unittest.TestCase):
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg", "d": b"%PDF-1.4"})
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
         self.calls.append((agent, text, list(images)))
         return "s1", "ok", None
 
@@ -323,7 +323,7 @@ class BridgeFileTest(unittest.TestCase):
         self.features["codex"] = {"images", "documents"}
         limited = [True]
 
-        def agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+        def agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
             self.calls.append((agent, text, list(images)))
             if agent == "claude" and limited[0]:
                 return "s1", "", {"resets": "9pm"}

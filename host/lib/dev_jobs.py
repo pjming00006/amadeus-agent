@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 
 import accounts  # same directory
 import host_config  # same directory
+import tracing  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RA_NAME = host_config.ra_name()
@@ -437,8 +438,28 @@ class Runner:
             raise Cancelled()
 
     def agent_turn(self, session, text, workdir, rules, readonly=False):
-        """One provider_chat turn in workdir; returns (session_id, text). Killable by cancel/timeout."""
+        """One provider_chat turn in workdir; returns (session_id, text). Killable by cancel/timeout.
+        Every turn of a job shares the job's trace id (RA_TRACE_ID) and writes one turn trace event."""
         self.check_cancel()
+        job = self.job
+        if not tracing.valid_trace_id(job.get("trace_id")):
+            job["trace_id"] = tracing.new_trace_id()
+        started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None}
+        try:
+            sid, reply = self._agent_turn(session, text, workdir, rules, readonly, state)
+            state["outcome"] = "ok"  # _agent_turn already noted the session id
+            return sid, reply
+        except Cancelled:
+            state.update(outcome="aborted", reason="cancelled")
+            raise
+        finally:
+            tracing.write_turn(job["trace_id"], "dev_job", job.get("agent"), state["outcome"],
+                               tracing.metrics_from_reply(state["out"]), session_id=state["session"],
+                               account=job_account(job), role="review" if readonly else "dev",
+                               round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
+                               reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000))
+
+    def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.job["agent"]
         script = (
             "set -euo pipefail; "
@@ -449,7 +470,7 @@ class Runner:
             env = accounts.env(agent, job_account(self.job))
         except ValueError as e:
             raise JobError(str(e)) from None
-        env.update(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir),
+        env.update(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
                    RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="")
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
@@ -471,12 +492,17 @@ class Runner:
                     os.killpg(p.pid, signal.SIGKILL)
                     p.communicate()
                 self.check_cancel()
+                state["reason"] = "timeout"
                 raise JobError(f"job took longer than {JOB_TIMEOUT // 60} min")
+        state["out"] = out_s
         lines = [ln for ln in out_s.strip().splitlines() if ln.startswith("{")]
         if not lines:
+            state["reason"] = "provider_error"
             raise JobError(f"{agent} failed (exit {p.returncode}): {(err_s or out_s).strip()[-400:]}")
         out = json.loads(lines[-1])
-        if out.get("error"):
+        state["session"] = out.get("session_id")
+        if out.get("error"):  # provider_chat's "limited" flag: the usage limit (as the bridge's reply_outcome)
+            state.update({"outcome": "limited"} if out.get("limited") else {"reason": "provider_error"})
             raise JobError(f"{agent} error: {out['error']}")
         return out.get("session_id"), out.get("text") or ""
 

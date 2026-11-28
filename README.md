@@ -912,6 +912,35 @@ myaccount.google.com/permissions on the bot account (revokes the Gmail tokens to
 `sudo rm /srv/agent/secrets/drive.json`. Shares you approved stay until you remove them in Drive
 (*Share → remove access*); `sudo ra-drive info ID` shows who has access.
 
+## Reading traces
+
+Every Telegram turn, scheduled task run and dev job gets a trace id; the host writes one JSON line per agent call
+to `/srv/agent/traces/turns/YYYY-MM-DD.jsonl` (tokens, cost, duration, outcome) and one per ra-email / ra-mail /
+ra-drive action to `/srv/agent/traces/actions/YYYY-MM-DD.jsonl` (root-written, so the agent can't change it).
+Metadata only: no message text, subjects, bodies, file names or full addresses. Kept 90 days. Schema and privacy
+rule: [docs/ARCHITECTURE.md, "Tracing"](docs/ARCHITECTURE.md#tracing).
+
+From `make shell` (or ask the agent, which can read both directories):
+
+```bash
+# today's turns: entry, agent, outcome, cost
+jq -c '{ts, entry, provider, outcome, total_cost_usd, out: .usage.output_tokens}' \
+  /srv/agent/traces/turns/$(TZ=America/Los_Angeles date +%F).jsonl
+# everything one request did (turns + root actions), by trace id
+grep -h '"trace_id":"t_0123456789abcdef"' /srv/agent/traces/*/*.jsonl | jq -c '{ts, type, action, outcome}'
+# refused or failed root actions this week
+cat /srv/agent/traces/actions/*.jsonl | jq -c 'select(.outcome == "refused" or .outcome == "error")'
+```
+
+With [DuckDB](https://duckdb.org) (not installed on the host; copy the files or install it yourself):
+
+```bash
+duckdb -c "select entry, provider, count(*) turns, round(sum(total_cost_usd), 2) usd,
+           sum(usage.output_tokens) out_tokens
+           from read_json('/srv/agent/traces/turns/*.jsonl', union_by_name = true)
+           where type = 'turn' group by all order by usd desc"
+```
+
 ## Security notes
 
 - The security group has no ingress rules, IMDSv2 is required, and every volume is encrypted.

@@ -25,7 +25,7 @@ import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from support import ROOT
+from support import ROOT, point_traces
 
 SCRIPT = ROOT / "host/bin/ra-email"
 
@@ -35,6 +35,7 @@ def load():
     spec = importlib.util.spec_from_loader("ra_email", loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    point_traces(mod)
     return mod
 
 

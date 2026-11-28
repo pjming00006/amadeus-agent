@@ -666,6 +666,97 @@ or move files to the trash (restorable for 30 days, logged). It could upload a s
 (the refusal list is a guardrail against mistakes and injected instructions, not a sandbox), but only into the
 bot's own Drive, which no one else sees without an approved share.
 
+### Tracing
+
+Who asked for what, what it cost and what the agent did with the root tools, as JSON lines on the data volume.
+This is the one place the schema is written down (`v: 1` on every event); `host/lib/tracing.py` writes the
+agent-side events, the root tools carry their own small copy of the writer (they run as `python3 -I`, stdlib
+only, nothing imported from the bundle; `tests/test_tracing.py` checks the three copies match).
+
+```mermaid
+flowchart LR
+  req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
+  tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
+  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive (root)"]
+  pc --> tg["tg-send (agent)"]
+  tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
+  tg --> turns
+  root --> actions["/srv/agent/traces/actions/DATE.jsonl<br/>root:root 0755, files 0644"]
+```
+
+**trace_id.** `t_` + 16 hex, new for every Telegram chat turn (a "Continue with" handoff gets its own, with
+`fallback: true`), every scheduled task run (its fallback run shares the id) and every dev job (all dev and
+review turns of the job share one, kept in the job file). The bridge and the dev-job runner pass it to
+`provider_chat` as `RA_TRACE_ID`; the CLI and its shell tools inherit it (Codex's default environment policy only
+drops `*KEY*`/`*SECRET*`/`*TOKEN*` names, and its exec-policy `sudo ra-*` rule runs the command with that
+environment). sudo resets the environment, so agentctl's sudoers file has
+`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID"`, scoped to the four root tools (checked with
+`visudo -c` before it replaces the old file, as before). The id only correlates: the agent can set any value, so
+the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an
+SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
+
+**Files.** One file per day, named by the America/Los_Angeles date; `ts` is local time in that zone with its
+offset, to the millisecond. Both directories are on the persistent EBS volume, created by `agentctl install`:
+
+| Directory | Owner | Written by | Holds |
+|---|---|---|---|
+| `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+
+Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
+(`tracing.py prune`). A failed write never breaks anything: the bridge, job or tool goes on and prints one
+warning to stderr (the tool's exit code is unchanged).
+
+**Privacy rule: metadata only, never content.** No message or reply text, email bodies or subjects, file
+contents, file names (from forwarded mail or anywhere else) or full addresses. Allowed: counts, sizes, file
+extensions, recipient domains, external vs allowlisted counts, attachment count/bytes, body length, sendas
+bot/me, draft/request ids, Gmail message ids, Drive path depth, provider/model/session ids, token counts and
+cost. The root tools' own logs in `/srv/agent/secrets` (`email.log`, `mail.log`, `drive.log`) keep the details,
+root-only, as before.
+
+**Turn event** (`type: "turn"`), one per `provider_chat` call:
+
+| Field | Meaning |
+|---|---|
+| `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
+| `entry` | `telegram` \| `scheduled` \| `dev_job` |
+| `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
+| `task_id`, `job_id` | the scheduled task's or dev job's id; null otherwise |
+| `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
+| `session_id` | the CLI's conversation id |
+| `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
+| `wall_ms` | wall time of the call measured by the caller (every provider) |
+| `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation. Not yet checked live: on a resumed Codex thread this may be the thread's running total rather than the turn's, so check before summing Codex turns |
+| `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel); reason e.g. `timeout`, `provider_error`, `start_failed` |
+| `fallback` | true when this call is the chat-fallback agent after a usage limit (handoff or task fallback) |
+| `message_chars`, `attachments` | length of the prompt the caller sent, files attached (Telegram: 0 or 1) |
+
+The provider.sh maps its CLI's output to these keys in an optional `"metrics"` object on the `provider_chat` line
+(`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
+
+**Action event** (`type: "action"`), one per root-tool run (and per tg-send):
+`{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
+
+- `action`: `email.send`, `email.propose`, `email.discard`, `email.sendas`, `email.approval` (a refused tap),
+  `email.test`, `email.<owner command>`; `mail.list`, `mail.show`, `mail.mark_read`, `mail.setup`;
+  `drive.ls`, `drive.find`, `drive.info`, `drive.get`, `drive.put`, `drive.mkdir`, `drive.mv`, `drive.copy`,
+  `drive.trash`, `drive.share_request`, `drive.link_request`, `drive.share` / `drive.link` (an approved request
+  carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`.
+- `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
+  `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
+  `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
+  first (so a file name or address can't pick the code); the text itself is never stored. Recipient domains are
+  kept only when they look like hostnames, `--export` only when it looks like a format. The writer sets 0644 on the
+  day's file whatever the caller's umask.
+- `meta` examples: email: `recipients`, `recipient_domains`, `external`, `temp_allowlisted`, `body_bytes`,
+  `html`, `attachments`, `attachment_bytes`, `attachment_exts`, `sendas`, `draft_id`, `via`
+  (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
+  drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
+  tg-send: `ext`, `bytes`, `kind`, `caption_chars`.
+
+Out of scope for now: tool-level events (Claude PreToolUse/PostToolUse hooks, Codex `exec --json` item events)
+and analysis tables (DuckDB/dbt). Reading them: README, "Reading traces".
+
 ## 3. Telegram message routing
 
 One bot does everything. Every slash command is in one table per component: the Lambda's `COMMANDS`
@@ -1179,3 +1270,4 @@ passes $25 and $50 in a month.
 | Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
+| Trace events (turns: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive (actions), tg-send; dirs and pruning by `agentctl` |

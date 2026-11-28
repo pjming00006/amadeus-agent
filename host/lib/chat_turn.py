@@ -1,9 +1,14 @@
 """The chat bridge's running turn (lib/telegram_bridge.py): lets /new on the main thread stop
-the worker's provider_chat (its whole process group) and throw its result away."""
+the worker's provider_chat (its whole process group) and throw its result away; collect() waits
+for its output and gives up on a killed one."""
 
 import os
 import signal
+import subprocess
 import threading
+import time
+
+from host_config import log  # same directory
 
 
 def kill_group(proc, grace=5):
@@ -49,3 +54,37 @@ class Turn:
             proc = self.proc
         if proc is not None:
             kill_group(proc)
+
+
+def collect(p, text, turn=None, timeout=30 * 60, kill_wait=10):
+    """p.communicate(text) that also gives up on a killed turn: after `timeout` s (kills the
+    group) or turn.abort(), it waits at most `kill_wait` s for the output pipes to close. A
+    descendant that left the process group (setsid) could otherwise hold them open and stall
+    the single worker. -> (stdout, stderr, timed_out)."""
+    deadline = time.monotonic() + timeout
+    killed_at, timed_out, data = None, False, text
+    while True:
+        try:
+            out, err = p.communicate(data, timeout=0.5)
+            return out, err, timed_out
+        except subprocess.TimeoutExpired:
+            data = None  # input is sent once; retrying communicate keeps all output
+        now = time.monotonic()
+        if killed_at is None and now > deadline:
+            timed_out = True
+            kill_group(p)
+        if killed_at is None and (timed_out or (turn and turn.aborted)):
+            killed_at = now
+        if killed_at is not None and now - killed_at > kill_wait:
+            for f in (p.stdin, p.stdout, p.stderr):
+                try:
+                    if f:
+                        f.close()
+                except OSError:
+                    pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
+            return "", "", timed_out

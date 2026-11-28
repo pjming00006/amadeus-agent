@@ -136,8 +136,10 @@ provider_last_activity() {
 }
 
 # One headless turn (Telegram bridge, dev jobs): message on stdin, optional session ID
-# to continue; prints one JSON line {"session_id","text","error"} plus "limited" and
-# "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's.
+# to continue; prints one JSON line {"session_id","text","error","metrics"} plus "limited" and
+# "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's. RA_TRACE_ID is
+# inherited by codex's shell commands (its default env policy only drops *KEY*/*SECRET*/*TOKEN*),
+# including the exec-policy `sudo ra-*` ones that run outside the sandbox.
 provider_chat() {
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
@@ -165,6 +167,9 @@ provider_chat() {
       # Telegram files (lib/telegram_files.py): the owner may ask to delete them.
       local files; files=$(files_dir)
       [ -d "$files" ] && args+=(--add-dir "$files")
+      # tg-send's trace event (lib/tracing.py) goes there.
+      local turns; turns=$(turns_dir)
+      [ -d "$turns" ] && args+=(--add-dir "$turns")
     fi
   fi
   local model; model=$(setting codex_model "")
@@ -183,7 +188,7 @@ provider_chat() {
   local err out rc=0
   err=$(mktemp)
   out=$(codex "${args[@]}" <<<"$msg" 2>"$err") || rc=$?
-  codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" <<<"$out"
+  codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
   rm -f "$err"
 }
 
@@ -203,9 +208,11 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 #   {"type":"item.completed","item":{"type":"error",...}}  NON-fatal (e.g. "Code Mode is unavailable")
 #   {"type":"turn.completed"}                         success
 #   {"type":"turn.failed","error":{"message"}} / {"type":"error","message"}   failure
-# Args: resumed session id (or ""), codex exit code, stderr tail.
+#   {"type":"turn.completed","usage":{input_tokens,cached_input_tokens,output_tokens}}  -> "metrics"
+#                                                     (turn trace event, lib/tracing.py; the rest stays null)
+# Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
-  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" '
+  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '
     [inputs | fromjson? | objects] as $ev
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
     | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
@@ -215,7 +222,12 @@ codex_parse() {
             // (if $stderr != "" then $stderr else null end)
             // "codex exited \($rc) without a reply"
        end) as $error
-    | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error}
+    | ([$ev[] | select(.type == "turn.completed") | .usage | objects] | last) as $u
+    | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error,
+       metrics: {model: (if $model == "" then null else $model end), duration_ms: null, num_turns: null,
+                 total_cost_usd: null,
+                 usage: {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
+                         cache_read_input_tokens: $u.cached_input_tokens, cache_creation_input_tokens: null}}}
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true,
              resets: ([$error | capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first)}
