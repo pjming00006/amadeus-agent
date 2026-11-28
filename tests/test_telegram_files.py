@@ -434,14 +434,26 @@ class CodexImageFlagTest(unittest.TestCase):
         self.img = self.tmp / "files/2026-11-26/photo.jpg"
         self.img.write_bytes(b"x")
 
-    def args(self, session=""):
+    def args(self, session="", **env):
         cfg = self.tmp / "config.json"
         cfg.write_text("{}")
         provider_call("codex", f"provider_chat '{session}'", "hi",
                       env={"HOME": str(self.tmp), "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.tmp / "alt"),
                            "RA_IMAGES": f"{self.img}\n{self.tmp}/missing.jpg\n", "RA_READONLY": "",
-                           "RA_INSTRUCTIONS": ""})
+                           "RA_INSTRUCTIONS": "", **env})
         return (self.tmp / "args").read_text().splitlines()
+
+    def test_trace_dirs_writable(self):
+        """tg-send's turns/ events and `agentctl traces` (warehouse/) work inside the sandbox."""
+        traces = self.tmp / "traces"
+        for d in ("turns", "warehouse"):
+            (traces / d).mkdir(parents=True)
+        args = self.args(RA_TRACES=str(traces))
+        for d in ("turns", "warehouse"):
+            with self.subTest(d=d):
+                self.assertEqual(args[args.index(str(traces / d)) - 1], "--add-dir")
+        self.assertNotIn(str(traces / "warehouse"), self.args(RA_TRACES=str(traces), RA_READONLY="1"),
+                         "dev-job reviewers stay read-only")
 
     def test_images_attached_and_files_dir_writable(self):
         args = self.args()

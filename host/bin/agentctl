@@ -237,13 +237,15 @@ ensure_sudoers() {
 #   actions/  root:root 0755: the root ra-* tools' action events (the agent reads, can't forge or delete)
 #   turns/    agent 0755: the bridge's, task runner's and dev jobs' turn events, tg-send's action events
 #   tools/    agent 0755: one event per tool call (providers/claude/tool_hook.py, providers/codex/tool_trace.py)
+#   warehouse/ agent 0755: the DuckDB file + dbt target/logs of `agentctl traces` (lib/trace_analytics.py);
+#             rebuilt from the JSONL on every build, never pruned (a few MB)
 # Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install.
 TRACES_DIR=/srv/agent/traces
 TRACE_KEEP_DAYS=90
 ensure_traces() {
   install -d -m 755 -o root -g root "$TRACES_DIR" "$TRACES_DIR/actions"
   chown root:root "$TRACES_DIR" "$TRACES_DIR/actions" && chmod 755 "$TRACES_DIR" "$TRACES_DIR/actions"
-  install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns" "$TRACES_DIR/tools"
+  install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns" "$TRACES_DIR/tools" "$TRACES_DIR/warehouse"
 }
 prune_traces() {
   [ -d "$TRACES_DIR" ] || return 0
@@ -282,6 +284,19 @@ mcp_sync() {
   mcp_providers
   # shellcheck disable=SC2016 # expanded by the agent-user shell
   as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+}
+
+# Trace analytics (lib/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB +
+# dbt-duckdb in a pinned venv of the agent user (~/.local/share/remote-agent/analytics/venv, ~200 MB,
+# on the data volume so a rebuilt instance keeps it), the warehouse in $TRACES_DIR/warehouse.
+#   agentctl traces install|build|report [--days N]|sql QUERY|status   (always as the agent user)
+cmd_traces() {
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'cd ~ && exec python3 -I "$1/lib/trace_analytics.py" "${@:2}"' "$RA_ROOT" "$@"
+}
+# install: only when requirements.txt changed (its hash is stamped in the venv). Never fatal.
+ensure_analytics() {
+  cmd_traces install || log "warning: trace analytics install failed (sudo agentctl traces install)"
 }
 
 # agentctl mcp status|sync|install
@@ -543,6 +558,7 @@ cmd_install() {
   done
   install_unit
   ensure_mcp
+  ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
     if [ "$(service_account)" = personal ]; then
       log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
@@ -839,9 +855,10 @@ case "${1:-}" in
   clone) need_root clone; cmd_clone "${2:-}" ;;
   restart) need_root restart; restart_service ;;
   mcp) cmd_mcp "${@:2}" ;;
+  traces) cmd_traces "${@:2}" ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|traces [install|build|report [--days N]|sql Q|status]|restart|logs}" >&2
     exit 2
     ;;
 esac

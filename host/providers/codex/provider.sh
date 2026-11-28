@@ -171,6 +171,9 @@ provider_chat() {
       # tg-send's trace event (lib/tracing.py) goes there.
       local turns; turns=$(turns_dir)
       [ -d "$turns" ] && args+=(--add-dir "$turns")
+      # agentctl traces build|report|sql (lib/trace_analytics.py) write the warehouse there.
+      local warehouse; warehouse=$(warehouse_dir)
+      [ -d "$warehouse" ] && args+=(--add-dir "$warehouse")
     fi
   fi
   local model; model=$(setting codex_model "")
