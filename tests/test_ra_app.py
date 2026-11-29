@@ -9,6 +9,7 @@ signatures and single use.
 """
 
 import base64
+import fnmatch
 import importlib.machinery
 import importlib.util
 import io
@@ -305,13 +306,58 @@ class SandboxTest(unittest.TestCase):
             with self.assertRaises(ra.Stopped):
                 ra.execute(spec)
             self.assertEqual(len(stopped), 1)
-            self.assertRegex(stopped[0], r"^ra-app-demo-[0-9a-f]{8}\.service$")
+            self.assertRegex(stopped[0], r"^ra-app-demo\.run-[0-9a-f]{8}\.service$")
             self.assertEqual([n for n in os.listdir(ra.state_dir("demo")) if n.endswith(".env")], [])
             # a SIGKILLed one's leftovers: cleared before the next run
             ra.write_private(os.path.join(ra.state_dir("demo"), "run-0123456789ab.env"), "X=1\n")
-            ra.clear_leftovers({"app": "demo", "user": "ra-app-demo"})
-            self.assertEqual(stopped[-1], "ra-app-demo-*.service")
+            ra.clear_leftovers({"app": "demo", "user": "ra-app-demo"}, "run")
+            self.assertEqual(stopped[-1], "ra-app-demo.run-*.service")
             self.assertEqual(os.listdir(ra.state_dir("demo")), [])
+
+    def test_run_and_build_leftovers_kept_apart(self):
+        """A run started while a venv build is going on (different locks) leaves the build's unit and env file
+        alone, and the other way round; app x's patterns never match app x-y's units."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        stopped = []
+        with mock.patch.object(ra, "SECRETS_DIR", tmp.name), mock.patch.object(ra, "is_root", lambda: True), \
+                mock.patch.object(ra, "stop_units", stopped.append):
+            d = ra.state_dir("demo")
+            ra.ensure_dir(d)
+            ra.write_private(os.path.join(d, "run-0123456789ab.env"), "X=1\n")
+            ra.write_private(os.path.join(d, "build-0123456789ab.env"), "X=1\n")
+            ra.clear_leftovers({"app": "demo", "user": "ra-app-demo"}, "run")
+            self.assertEqual(os.listdir(d), ["build-0123456789ab.env"])
+            ra.write_private(os.path.join(d, "run-ba9876543210.env"), "X=1\n")
+            ra.clear_leftovers({"app": "demo", "user": "ra-app-demo"}, "build")
+            self.assertEqual(os.listdir(d), ["run-ba9876543210.env"])
+            with self.assertRaises(ValueError):
+                ra.clear_leftovers({"app": "demo", "user": "ra-app-demo"}, "*")
+        self.assertEqual(stopped, ["ra-app-demo.run-*.service", "ra-app-demo.build-*.service"])
+        names = {k: ra.unit_name({"user": u, "kind": k}) for k, u in (("run", "ra-app-x-y"), ("build", "ra-app-x-y"))}
+        for kind, name in names.items():
+            self.assertFalse(fnmatch.fnmatch(name + ".service", f"ra-app-x.{kind}-*.service"), name)
+            self.assertTrue(fnmatch.fnmatch(name + ".service", f"ra-app-x-y.{kind}-*.service"), name)
+        self.assertFalse(fnmatch.fnmatch(names["build"] + ".service", "ra-app-x-y.run-*.service"))
+        for app in ("x", "x-y", "a_b"):  # '.' is never in an app name, so the separator is unambiguous
+            self.assertNotIn(".", app)
+        self.assertIsNone(ra.APP_NAME.fullmatch("x.run"))
+
+    def test_build_steps_are_build_kind(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        seen = []
+        with mock.patch.object(ra, "SECRETS_DIR", tmp.name), mock.patch.object(ra, "is_root", lambda: True), \
+                mock.patch.object(ra.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch.object(ra.subprocess, "run",
+                                  lambda argv, **kw: seen.append(argv) or ra.subprocess.CompletedProcess(argv, 0, b"")):
+            spec = {"app": "demo", "user": "ra-app-demo", "kind": "build", "argv": ["/usr/bin/python3"], "cwd": "/",
+                    "writable": [], "timeout": 60, "env": {}}
+            self.assertEqual(ra.execute(spec)[0], 0)
+        unit = next(a for a in seen[0] if a.startswith("--unit="))
+        self.assertRegex(unit, r"^--unit=ra-app-demo\.build-[0-9a-f]{8}$")
+        env = next(a for a in seen[0] if a.startswith("--property=EnvironmentFile="))
+        self.assertRegex(env, r"/build-[0-9a-f]{12}\.env$")
 
     def test_signal_handler_raises_once(self):
         old = ra.signal.getsignal(ra.signal.SIGHUP)
@@ -415,7 +461,9 @@ class Base(unittest.TestCase):
 
     def fake_venv(self, m, ident, sha):
         key = ra.venv_key(m, sha)[0]
-        os.makedirs(os.path.join(ra.app_dir(m["app"]), "venvs"), exist_ok=True)
+        bin_dir = os.path.join(ra.app_dir(m["app"]), "venvs", key, "venv", "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        pathlib.Path(bin_dir, "python").write_text("")
         pathlib.Path(ra.venv_marker(m["app"], key)).write_text(sha + "\n")
         self.venv_builds = getattr(self, "venv_builds", 0) + 1
         return key, sys.executable
@@ -551,6 +599,17 @@ class PinTest(Base):
         self.assertEqual(self.venv_builds, builds + 1)
         self.assertNotIn("Rebuilt", self.ok("demo", "update"))
 
+    def test_venv_rebuilt_when_dir_gone_but_marker_left(self):
+        self.pin_latest()
+        builds = self.venv_builds
+        key = ra.load_state("demo")["venv"]
+        shutil.rmtree(os.path.join(ra.app_dir("demo"), "venvs", key))
+        self.assertTrue(os.path.exists(ra.venv_marker("demo", key)))
+        self.assertFalse(ra.venv_ready("demo", key))
+        self.assertIn("Rebuilt its venv", self.ok("demo", "update"))
+        self.assertEqual(self.venv_builds, builds + 1)
+        self.assertTrue(ra.venv_ready("demo", key))
+
     def test_venv_marker_never_followed(self):
         self.pin_latest()
         sha = ra.load_state("demo")["sha"]
@@ -561,8 +620,12 @@ class PinTest(Base):
         marker.unlink()
         marker.symlink_to(victim)
         self.assertFalse(ra.venv_ready("demo", key))
-        with mock.patch.object(ra, "is_root", lambda: False), \
-                mock.patch.object(ra, "execute", lambda spec: (0, b"")):
+        def made_venv(spec):
+            if spec["argv"][1:3] == ["-m", "venv"]:
+                os.makedirs(os.path.join(spec["argv"][3], "bin"))
+                pathlib.Path(spec["argv"][3], "bin", "python").write_text("")
+            return 0, b""
+        with mock.patch.object(ra, "is_root", lambda: False), mock.patch.object(ra, "execute", made_venv):
             k, py = ORIG_BUILD_VENV(self.m, self.ident, sha)
         self.assertEqual(k, key)
         self.assertEqual(victim.read_text(), "keep me")

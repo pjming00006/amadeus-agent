@@ -1030,6 +1030,10 @@ After an instance rebuild (new root volume, same data volume) the next deploy's 
 data and secret files back to the recreated `ra-app-<app>` user (its uid may differ), and the next
 `sudo ra-app <app> update` rebuilds the pinned commit's venv if the system python changed (no new approval:
 same commit).
+That takeover only touches files whose old uid now belongs to no user. If the rebuild gave the old uid to another
+user (another app's recreated user, a new system user), `--install` refuses with "... is owned by <user>, not the
+app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent/apps/<app>/data
+/srv/agent/secrets/apps/<app>`, then deploy again.
 
 ### personalAccounting
 

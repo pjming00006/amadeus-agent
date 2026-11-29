@@ -774,7 +774,7 @@ cmd_idle_check() {
   # A dev job is running (it can sit in a long build without writing transcripts).
   if [ -f "$JOBS_ACTIVE" ]; then last=$now; busy=1; fi
   # An app with secrets is running (sudo ra-app: a long sync, a venv build or an approved apply the
-  # bridge started); its sandboxed transient units are named ra-app-<app>-<hex>.service.
+  # bridge started); its sandboxed transient units are named ra-app-<app>.run-<hex>.service or ra-app-<app>.build-<hex>.service.
   if systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null | grep -q .; then
     last=$now; busy=1
   fi
