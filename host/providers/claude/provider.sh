@@ -137,10 +137,32 @@ provider_chat() {
     local files; files=$(files_dir)
     [ -d "$files" ] && args+=(--add-dir "$files")
   fi
+  local deny=()
+  mapfile -t deny < <(claude_guard_rules)
+  [ ${#deny[@]} -gt 0 ] && args+=(--disallowedTools "${deny[@]}")
   [ -n "${1:-}" ] && args+=(--resume "$1")
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
-  claude "${args[@]}" | claude_chat_json
+  # Our own CLI resolved before the dev-job guard stubs (RA_CLI_GUARD) go first on PATH.
+  local bin; bin=$(command -v claude || echo claude)
+  PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+}
+
+# Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): Bash deny rules, one per line, that keep the session
+# from running the other agent CLIs (each stub name: codex, claude, agent-dev, agentctl). Deny rules
+# hold in every permission mode (auto, dontAsk), and Claude Code checks each subcommand of
+# `cd x && codex …`, pipes, `;` and $(…), and matches past `VAR=… ` and timeout/nohup/nice/time.
+# Added here: `env … codex`, `bash|sh -c '… codex …'`, absolute and ~/ paths. Not a sandbox (Claude
+# Code's own docs say so): a script that runs it or "$HOME/.local/bin/codex" gets past the rules;
+# the PATH stubs then still catch a bare `codex` inside scripts. The Agent tool (subagents) is untouched.
+claude_guard_rules() {
+  local name
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "Bash($name)" "Bash($name *)" "Bash(/*/$name)" "Bash(/*/$name *)" \
+      "Bash(~/*/$name)" "Bash(~/*/$name *)" "Bash(env *$name)" "Bash(env *$name *)" \
+      "Bash(bash -*c *$name*)" "Bash(sh -*c *$name*)"
+  done < <(cli_guard_names)
 }
 
 # claude -p --output-format json -> the provider_chat JSON line. Adds "limited": true and

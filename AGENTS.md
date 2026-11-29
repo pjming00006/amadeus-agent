@@ -73,7 +73,9 @@ host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py insta
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
-host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them (a new dev
+                            session per fix round; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:
+                            RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned

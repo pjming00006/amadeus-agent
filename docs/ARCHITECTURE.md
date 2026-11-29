@@ -188,7 +188,8 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 They only serve Telegram chats; Remote Control stays on `agent_provider`. Log one in with
 `sudo agentctl login codex` (runs its `provider_login`; the main service keeps running).
 
-Dev jobs reuse `provider_chat` with two extra variables: `RA_WORKDIR` (the job's git worktree) and
+Dev jobs reuse `provider_chat` with three extra variables: `RA_CLI_GUARD` (stubs for the other agent CLIs,
+[Background dev jobs](#background-dev-jobs)), `RA_WORKDIR` (the job's git worktree) and
 `RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
@@ -338,12 +339,36 @@ sequenceDiagram
     W->>Rev: review git diff base...HEAD
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
-    W->>Dev: findings (same conversation) if "changes"
+    W->>Dev: new session if "changes": task + findings + diffstat + last PR body
     Dev-->>W: fix commits, pushed
   end
   W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
   You->>GH: merge, then /deploy
 ```
+
+Each fix round is a **new dev session** (`provider_chat` without a session id), not a resumed one. Its
+prompt is self-contained: the task, "fix round N" on branch `agent/…` in the current worktree, the
+reviewer's findings in full, `git log --oneline` and `git diff --stat` against the base (cut at 4,000
+characters each), the previous round's PR description, and a pointer to `git log/diff <base>...HEAD`.
+Resuming the first dev session made every step of a fix re-read its whole context (~170k cached tokens),
+so a fix round cost more than the first round (traces of 2026-11-28: $4.60 vs $3.26, $3.87 vs $2.79). The
+reviewer still resumes its own session: its context is small and it remembers what it asked for. The job
+file keeps `dev_session` (round 0), `dev_sessions` (every dev turn, in order) and `review_session`.
+
+**No other agents in jobs.** Dev and reviewer sessions must not hand work to other agent CLIs (`codex`,
+`claude`, `agent-dev`, `agentctl`); their own subagents (Claude's Agent tool) stay available. Both rules
+prompts say so, and `lib/cli_guard.py` enforces it: the runner passes `RA_CLI_GUARD`, a directory of stubs
+with those names (`~/.local/state/remote-agent/cli-guard/`) that exit 126 with the reason, and every
+`provider_chat` resolves its own CLI first, then starts it with the stubs first on `PATH`
+(`common.sh cli_guard_path`). Claude also gets `--disallowedTools` Bash deny rules per name (bare,
+`name *`, `/…/name`, `~/…/name`, `env … name`, `bash|sh -c '… name …'`); deny rules hold in every
+permission mode, and Claude Code checks each subcommand of `cd x && codex …`, pipes and `$(…)`, and matches
+past `VAR=…` and `timeout`/`nohup`. Codex has no per-run deny rules (exec-policy files are per account and
+would hit chats), so it relies on the stubs, with the shell snapshot off for job turns so `~/.bashrc` can't
+put `~/.local/bin` back in front. Gaps: an absolute path that dodges the patterns
+(`"$HOME/.local/bin/codex"`, a script that runs it) gets past Claude's rules, and any absolute path gets
+past the stubs; Codex's sandbox then only limits what that CLI can write. Telegram chats and scheduled tasks
+get the rule only (`lib/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
 One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
 swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
@@ -1316,7 +1341,8 @@ Everything after that goes through `make deploy`.
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
 | Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash; these four scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
-| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded) |
+| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
+| Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
