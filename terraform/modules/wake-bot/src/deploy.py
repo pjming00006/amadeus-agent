@@ -23,6 +23,7 @@ import urllib.request
 import boto3
 
 import handler as h
+from tgfmt import notice
 
 DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
 DEPLOY_PARAMETERS = os.environ.get("DEPLOY_PARAMETERS", "")
@@ -87,20 +88,16 @@ def review_link(last, head=BRANCH):
 
 def plain_reply(last, reason=None):
     """Today's reply: no GitHub lookup, no buttons."""
-    lines = [f"Last Telegram deploy: {last[:7] if last else 'none yet'}"]
-    if DEPLOY_REPO:
-        lines.append(f"Review: {review_link(last)}")
-    lines.append(USAGE)
-    if reason:
-        lines.append(f"(No deploy buttons: {reason}.)")
-    return "\n".join(lines)
+    return notice("🚀 Deploy", ("Last deploy", last[:7] if last else "none yet"),
+                  ("Review", review_link(last) if DEPLOY_REPO else None), USAGE,
+                  reason and f"No deploy buttons: {reason}.")
 
 
 def buttons(sha):
     short = sha[:7]
     return {"inline_keyboard": [[
-        {"text": f"🚀 Deploy {short}", "callback_data": f"deploy:{sha}"},
-        {"text": f"🚀 Deploy {short} now", "callback_data": f"deploy:{sha}:now"},
+        {"text": f"Deploy {short}", "callback_data": f"deploy:{sha}"},
+        {"text": f"Deploy {short} Now", "callback_data": f"deploy:{sha}:now"},
     ]]}
 
 
@@ -110,11 +107,12 @@ def main_reply(last, token):
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("unexpected SHA from GitHub")
     e = html.escape
-    lines = [f"main is at <b>{sha[:7]}</b>: {e(subj)}", f"<code>{sha}</code>", ""]
+    lines = ["🚀 <b>Deploy main</b>", f"Main: <b>{sha[:7]}</b> {e(subj)}", f"Commit: <code>{sha}</code>",
+             f"Last deploy: {e(last[:7]) if last else 'none yet'}", ""]
     if not last:
         lines.append("No Telegram deploy yet.")
     elif last == sha:
-        lines.append(f"Nothing new since {e(last[:7])}.")
+        lines.append("Nothing new since the last deploy.")
     else:
         cmp = github_get(f"compare/{last}...{sha}", token)
         commits = cmp.get("commits") or []
@@ -122,7 +120,7 @@ def main_reply(last, token):
         status = cmp.get("status")
         if status in ("behind", "diverged"):
             lines.append(f"⚠️ The last deploy ({e(last[:7])}) isn't an ancestor of main ({status}).")
-        lines.append(f"{n} commit{'' if n == 1 else 's'} since the last deploy ({e(last[:7])}):")
+        lines.append(f"{n} commit{'' if n == 1 else 's'} since the last deploy:")
         for c in reversed(commits[-MAX_SUBJECTS:]):  # newest first
             lines.append(f"• {e(subject(c))}")
         if n > MAX_SUBJECTS:
@@ -134,14 +132,14 @@ def main_reply(last, token):
 def do_deploy(text, chat_id):
     """/deploy [<sha> [now]]: returns a webhook response."""
     if not DEPLOY_PROJECT:
-        return h.telegram_reply(chat_id, "Telegram deploys are off (telegram_deploy in terraform.tfvars).")
+        return h.telegram_reply(chat_id, notice("⚠️ Telegram deploys are off", "Turn on telegram_deploy in terraform.tfvars."))
     args = text.split()[1:]
     if not args:
         return h.telegram_reply(chat_id, **deploy_overview())
     sha = args[0].lower()
     now = args[1:] == ["now"]
     if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
-        return h.telegram_reply(chat_id, USAGE)
+        return h.telegram_reply(chat_id, notice("ℹ️ /deploy", USAGE))
     _, reply = start_build(sha, now, chat_id)
     return h.telegram_reply(chat_id, reply)
 
@@ -178,10 +176,10 @@ def start_build(sha, now, chat_id):
         ])
     except Exception as e:  # botocore ClientError; not imported so tests run without botocore
         if (getattr(e, "response", None) or {}).get("Error", {}).get("Code") == "AccountLimitExceededException":
-            return False, "A deploy is already running. Wait for its result."
+            return False, notice("⏳ A deploy is already running", "Wait for its result.")
         raise
     when = "Restarts right away if needed." if now else "If the agent must restart, that waits until it's idle."
-    return True, f"Deploying {sha[:7]}: plan, apply, update the host. {when} Result here in ~3-5 min."
+    return True, notice(f"🚀 Deploying {sha[:7]}", "Plan, apply, update the host.", when, "Result here in ~3-5 min.")
 
 
 # --- Button tap --------------------------------------------------------------
@@ -194,7 +192,7 @@ def handle_callback(cq):
         print(f"rejected deploy callback from {user_id}")
         return h.answer_ok(cq, "Not allowed.")
     if not DEPLOY_PROJECT:
-        return h.answer_ok(cq, "Telegram deploys are off.")
+        return h.answer_ok(cq, "⚠️ Telegram deploys are off")
     sha, now = m[1], bool(m[2])
     started, result = start_build(sha, now, chat_id)
     if started and not is_main_head(sha):
@@ -203,8 +201,7 @@ def handle_callback(cq):
     if not started:
         return h.http(200, "ok")  # keep the buttons for a retry
     # Editing without reply_markup removes the buttons, so the message can't be tapped twice.
-    return h.webhook_call("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
-                          disable_web_page_preview=True, text=f"{msg.get('text', '')}\n\n🚀 {result}"[:4096])
+    return h.append_result(chat_id, msg, result, disable_web_page_preview=True)
 
 
 def is_main_head(sha):

@@ -7,6 +7,7 @@
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> shortcut [--rotate]
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-pr-token
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-app
+#        wake-setup.sh <aws-cli> <region> <function-url> <wake-secrets-prefix> github-repo-admin-token
 set -euo pipefail
 
 aws=$1 region=$2 url=${3%/} prefix=$4 cmd=${5:-} flag=${6:-}
@@ -150,10 +151,31 @@ minimal. You can delete the downloaded .pem now. Optionally drop the PAT fallbac
 EOF
 }
 
+# Admin token the wake-bot Lambda uses to create a new private repo after the owner taps Create under an
+# ra-repo request (terraform/modules/wake-bot/src/repo_create.py). It can delete repos if leaked, so it lives
+# only in the Lambda's prefix, which the host role is denied (wake-bot chat.tf lambda_only_secrets).
+setup_github_repo_admin_token() {
+  case "$prefix" in */secrets) ;; *) echo "error: expected the wake bot's secrets prefix, got $prefix" >&2; exit 1 ;; esac
+  echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
+  echo "  Resource owner: your GitHub user account. Repository access: All repositories."
+  echo "  Repository permissions: Administration = Read and write (Metadata = Read-only is added). Nothing else."
+  echo "  Expiration: set one (e.g. 90 days); re-run this target with a new token before it expires."
+  echo "It could delete or change any of your repos if it leaked, so it's stored only where the wake-bot"
+  echo "Lambda can read it, never on the host. The Lambda uses it for exactly: GET /user, GET /repos/<you>/<name>"
+  echo "(must not exist), POST /user/repos (private), POST /repos/<you>/<name>/keys (the host's deploy key)."
+  printf 'Paste the token (input hidden): '
+  local token
+  read -rs token
+  echo
+  [[ "$token" =~ ^github_pat_[A-Za-z0-9_]+$ ]] || { echo "error: that doesn't look like a fine-grained token (github_pat_...)" >&2; exit 1; }
+  put_secret github-repo-admin-token <<<"$token"
+}
+
 case "$cmd" in
   telegram) setup_telegram ;;
   shortcut) setup_shortcut ;;
   github-pr-token) setup_github_pr_token ;;
   github-app) setup_github_app ;;
-  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token|github-app}" >&2; exit 2 ;;
+  github-repo-admin-token) setup_github_repo_admin_token ;;
+  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token|github-app|github-repo-admin-token}" >&2; exit 2 ;;
 esac

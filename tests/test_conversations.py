@@ -1,0 +1,654 @@
+"""Offline tests for Telegram conversations (host/lib/conversations.py, lib/chat_idle.py,
+lib/bridge_controls.py and their use in lib/telegram_bridge.py): the registry + migration, the
+message_id index, reply-to-switch with its notice and "stay" button, /here, /where, fallbacks,
+pruning, the idle notice, and the Lambda's new buttons. Fake Telegram, no network, no AWS.
+"""
+
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+
+import support
+from support import ROOT
+
+support.stub_boto3()
+import bridge_controls  # noqa: E402
+import chat_idle  # noqa: E402
+import conversations as cv  # noqa: E402
+import host_config  # noqa: E402
+import telegram_api  # noqa: E402
+import telegram_bridge as tb  # noqa: E402
+
+USER = "42"
+DAY = 86400
+
+
+class FakeTelegram:
+    """send() answers with message ids, like telegram_api.Telegram.send; a reply can be split in parts."""
+
+    def __init__(self):
+        self.sent = []  # {"chat_id", "text", "buttons", "silent", "ids"}
+        self.next_id = 1000
+        self.parts = 1  # message parts per send (a split reply)
+
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False):
+        ids = list(range(self.next_id, self.next_id + self.parts))
+        self.next_id += self.parts
+        self.sent.append({"chat_id": chat_id, "text": text, "buttons": buttons, "silent": silent, "ids": ids})
+        return ids
+
+    def typing_while(self, chat_id, stop):
+        stop.wait()
+
+    def texts(self):
+        return [s["text"] for s in self.sent]
+
+
+class ConversationTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls = []        # (agent, session, text)
+        self.limited = set()   # agents at their limit
+        self.gone = set()      # sessions the provider can't resume
+        self.metrics = {}
+        patches = {
+            "STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json",
+            "chat_agents": lambda: ["claude", "codex"],
+            "default_agent": lambda: "claude",
+            "fallback_agents": lambda: [],
+            "logged_in": lambda agent, account="main": True,
+            "run_agent": self.fake_agent,
+        }
+        for k, v in patches.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        self.tg = FakeTelegram()
+        self.state = {}
+        self.seq = 0
+
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
+                   task_kind=None, images=()):
+        self.calls.append((agent, session, text))
+        if turn is not None:
+            turn.metrics = self.metrics
+        if session in self.gone:
+            return session, f"{agent} error: No conversation found with session ID: {session}", None
+        if agent in self.limited:
+            return session, f"{agent} error: You've hit your 5-hour limit · resets 9pm", {"resets": "9pm"}
+        return session or f"{agent}-{len(self.calls)}", f"{agent}: {text.splitlines()[-1][-15:]}", None
+
+    def say(self, text, reply_to=None, turn=None, sent=None, **extra):
+        """An owner chat message; reply_to: the Telegram message_id it replies to; sent: its
+        SentTimestamp (ms). -> its message_id."""
+        self.seq += 1
+        msg = {"chat_id": 1, "user_id": USER, "text": text, "message_id": self.seq, **extra}
+        if reply_to:
+            msg["reply_to"] = {"from": "bot", "name": None, "text": "quoted", "partial": False, "media": None,
+                               "message_id": reply_to}
+        tb.handle(self.tg, {USER}, self.state, msg, turn or tb.Turn("1", "chat", None, sent or self.seq * 10, msg))
+        return self.seq
+
+    def new(self, text="/new"):
+        tb.new_conversation(self.state, "1", text, tb.chat_agents())
+
+    def chat(self):
+        return self.state["1"]
+
+    def last_reply_id(self):
+        return self.tg.sent[-1]["ids"][-1]
+
+
+class RegistryTest(ConversationTestBase):
+    def test_old_single_session_chat_is_migrated(self):
+        self.state["1"] = {"agent": "codex", "account": "main", "session": "old-s", "new_at": 5,
+                           "history": [{"role": "user", "text": "plan the trip to Kyoto in spring please, with kids"},
+                                       {"role": "assistant", "text": "ok", "agent": "codex"}]}
+        self.say("and the hotels?")
+        chat = self.chat()
+        self.assertEqual(self.calls[-1][:2], ("codex", "old-s"), "the old session continues")
+        self.assertTrue(chat["conv_id"])
+        self.assertEqual(chat["title"], "plan the trip to Kyoto in spring please,…")
+        self.assertEqual(chat["new_at"], 5)
+        self.assertEqual(len(chat["history"]), 4)
+
+    def test_title_and_message_index_incl_split_replies(self):
+        self.tg.parts = 3
+        mid = self.say("what's a good name for a cat?")
+        chat = self.chat()
+        self.assertEqual(chat["title"], "what's a good name for a cat?")
+        reply_ids = self.tg.sent[-1]["ids"]
+        for i in [mid, *reply_ids]:
+            self.assertEqual(cv.conv_of(chat, i), chat["conv_id"], i)
+        self.assertEqual(len(chat["msgs"]), 4)
+
+    def test_task_result_registers_a_parked_conversation(self):
+        self.say("hello")
+        cur = self.chat()["conv_id"]
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check the news",
+                                                "task": {"id": "t1", "summary": "Daily news"}})
+        chat = self.chat()
+        self.assertEqual(chat["conv_id"], cur, "a task run never becomes current by itself")
+        task_conv = cv.conv_of(chat, self.last_reply_id())
+        self.assertIn(task_conv, chat["convs"])
+        conv = chat["convs"][task_conv]
+        self.assertTrue(conv["title"].startswith("⏰ Daily news "))
+        self.assertEqual((conv["agent"], conv["session"]), ("claude", "claude-2"))
+
+    def test_no_update_task_registers_nothing(self):
+        tb.run_agent = lambda *a, **k: ("s", "NO_UPDATE", None)
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
+                                                "task": {"id": "t2", "summary": "x", "kind": "followup"}})
+        self.assertEqual((self.state, self.tg.sent), ({}, []))
+
+    def test_pruning(self):
+        chat = {"conv_id": "cur", "agent": "claude", "session": "s",
+                "convs": {"a": {"conv_id": "a", "session": "sa"}, "b": {"conv_id": "b", "session": "sb"}}}
+        t = 100 * DAY
+        cv.index(chat, [2], "b", t)
+        chat["msgs"]["1"] = ["a", t - 31 * DAY]  # too old
+        cv.prune(chat, t)
+        self.assertEqual(list(chat["msgs"]), ["2"])
+        self.assertEqual(list(chat["convs"]), ["b"], "nothing points at a: unreachable, dropped")
+        cv.index(chat, range(10, 10 + cv.MSG_MAX + 50), "cur", t)
+        self.assertEqual(len(chat["msgs"]), cv.MSG_MAX)
+        self.assertNotIn("10", chat["msgs"], "the oldest go first")
+
+    def test_where(self):
+        self.say("first topic here")
+        self.new()
+        self.say("second topic")
+        text = cv.where_report(self.chat(), "UTC", "claude")
+        self.assertTrue(text.startswith("💬 Current conversation\nConversation: \"second topic\"\n"), text)
+        self.assertIn("Agent: claude", text)
+        self.assertIn("Started: ", text)
+        self.assertIn("1 other conversation", text)
+
+
+class SwitchTest(ConversationTestBase):
+    def two_conversations(self):
+        """Conversation A (claude), then /new codex -> B. -> A's bot reply id."""
+        self.say("topic A: gardening")
+        a_reply = self.last_reply_id()
+        self.new("/new codex")
+        self.say("topic B: taxes")
+        return a_reply
+
+    def test_reply_to_other_conversation_switches_and_notice_goes_first(self):
+        a_reply = self.two_conversations()
+        n = len(self.tg.sent)
+        self.say("more on that", reply_to=a_reply)
+        notice, answer = self.tg.sent[n], self.tg.sent[n + 1]
+        self.assertTrue(notice["text"].startswith("↩️ Switched conversation\nConversation: \"topic A: gardening\"\n"),
+                        notice["text"])
+        self.assertIn("\nAgent: claude (was codex)\n", notice["text"], "agent change is mentioned")
+        self.assertIn("Your previous conversation \"topic B: taxes\" is kept", notice["text"])
+        self.assertEqual(notice["buttons"][0][0], "Stay in Previous")
+        self.assertRegex(notice["buttons"][0][1], r"^chat:stay:[0-9a-f]{1,16}$")
+        self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"), "the turn runs in A's session")
+        self.assertIn("[Replying to the bot's message:]", self.calls[-1][2])
+        self.assertEqual(answer["text"], "claude: more on that")
+        chat = self.chat()
+        self.assertEqual((chat["agent"], chat["title"]), ("claude", "topic A: gardening"))
+        self.assertEqual(cv.conv_of(chat, answer["ids"][0]), chat["conv_id"])
+        # Replying to B's message goes back.
+        b_conv = next(c for c, v in chat["convs"].items() if v.get("title") == "topic B: taxes")
+        b_msg = next(k for k, v in chat["msgs"].items() if v[0] == b_conv)
+        self.say("back to taxes", reply_to=int(b_msg))
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+
+    def test_reply_in_current_or_unindexed_is_unchanged(self):
+        self.say("hello")
+        own = self.last_reply_id()
+        n = len(self.tg.sent)
+        self.say("why?", reply_to=own)
+        self.say("and this?", reply_to=99999)  # not indexed (e.g. a deploy notice)
+        self.assertEqual(len(self.tg.sent), n + 2, "no notices, just the two answers")
+        self.assertEqual([c[1] for c in self.calls], [None, "claude-1", "claude-1"])
+        self.assertIn("> quoted", self.calls[-1][2])
+
+    def test_here_never_switches(self):
+        a_reply = self.two_conversations()
+        n = len(self.tg.sent)
+        self.say("compare with this", reply_to=a_reply, here=True)
+        self.assertEqual(len(self.tg.sent), n + 1)
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertIn("> quoted", self.calls[-1][2])
+
+    def test_new_keeps_the_old_conversation_reachable(self):
+        a_reply = self.two_conversations()
+        self.assertEqual(len(self.chat()["convs"]), 1)
+        self.new()
+        self.assertEqual(len(self.chat()["convs"]), 2)
+        self.say("about A again", reply_to=a_reply)
+        self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"))
+
+    def test_fallback_when_agent_unavailable(self):
+        a_reply = self.two_conversations()
+        tb.chat_agents = lambda: ["codex"]
+        self.say("more", reply_to=a_reply)
+        self.assertTrue(self.tg.sent[-2]["text"].startswith("↪️ Not switched\nConversation: \"topic A: gardening\"\n"))
+        self.assertIn("Reason: its agent claude isn't available here", self.tg.sent[-2]["text"])
+        self.assertIsNone(self.tg.sent[-2]["buttons"])
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertIn("> quoted", self.calls[-1][2])
+
+    def test_fallback_when_session_missing(self):
+        self.say("current")
+        chat = self.chat()
+        chat.setdefault("convs", {})["x"] = {"conv_id": "x", "agent": "claude", "session": None, "title": "t",
+                                             "history": [{"role": "user", "text": "t"}]}
+        cv.index(chat, [555], "x")
+        self.say("more", reply_to=555)
+        self.assertIn("Reason: it has no session to resume", self.tg.sent[-2]["text"])
+        self.assertEqual(self.calls[-1][1], "claude-1")
+
+    def test_resume_error_goes_back_and_runs_in_previous(self):
+        a_reply = self.two_conversations()
+        self.gone.add("claude-1")
+        self.say("more", reply_to=a_reply)
+        texts = self.tg.texts()
+        self.assertTrue(texts[-3].startswith("↩️ Switched conversation"))
+        self.assertTrue(texts[-2].startswith("↪️ Back to previous conversation\nConversation: \"topic B: taxes\"\n"),
+                        texts[-2])
+        self.assertIn("Reason: \"topic A: gardening\": the claude session can't be resumed", texts[-2])
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"), "re-run in B")
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+        self.assertNotIn("switch", self.chat())
+
+    def test_limit_goes_back_and_runs_in_previous(self):
+        a_reply = self.two_conversations()
+        self.limited.add("claude")
+        self.say("more", reply_to=a_reply)
+        self.assertIn("claude hit its usage limit", self.tg.texts()[-2])
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertEqual(self.tg.texts()[-1], "[codex] codex: more")
+
+
+class FakeBridgeSQS:
+    def __init__(self):
+        self.deleted = []
+
+    def delete_message(self, QueueUrl, ReceiptHandle):
+        self.deleted.append(ReceiptHandle)
+
+
+class BridgeControlsTest(ConversationTestBase):
+    """Buttons and /here, /where through the Bridge (no threads: the worker's handle() is called here)."""
+
+    def setUp(self):
+        super().setUp()
+        self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state)
+        self.addCleanup(setattr, chat_idle, "minutes", chat_idle.minutes)
+        chat_idle.minutes = lambda cfg=None: 30
+
+    def dispatch(self, body, sent):
+        self.seq += 1
+        self.bridge.dispatch({"MessageId": f"m{self.seq}", "ReceiptHandle": f"h{self.seq}",
+                              "Body": json.dumps(dict({"chat_id": 1, "user_id": USER}, **body)),
+                              "Attributes": {"SentTimestamp": str(sent)}})
+
+    def run_pending(self):
+        while self.bridge.pending:
+            item, turn = self.bridge.next_message()
+            tb.handle(self.tg, {USER}, self.state, item["body"], turn)
+            self.bridge.current = None
+
+    def switched(self):
+        """A, /new codex -> B, then a reply to A that switched (turn not run yet). -> (stay data, turn)."""
+        self.say("topic A: gardening")
+        a_reply = self.last_reply_id()
+        self.new("/new codex")
+        self.say("topic B: taxes")
+        return a_reply
+
+    def test_stay_aborts_the_switched_turn_and_reruns_in_previous(self):
+        a_reply = self.switched()
+        msg = {"chat_id": 1, "user_id": USER, "text": "more on that", "message_id": 77,
+               "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
+        turn = tb.Turn("1", "chat", self.bridge.lock, 500, msg)
+        tapped = []
+
+        def agent_tapping_stay(agent, session, text, chat_id=None, user_id=None, turn=None, **kw):
+            # The owner taps the notice's button while the switched turn runs.
+            if not tapped:
+                tapped.append(1)
+                data = self.tg.sent[-1]["buttons"][0][1]
+                self.bridge.current = turn
+                self.dispatch({"command": "stay", "token": data.split(":")[2], "text": ""}, 600)
+                self.assertTrue(turn.aborted, "stay stops the switched turn")
+                return None, "", None
+            return self.fake_agent(agent, session, text, chat_id, user_id, turn=turn, **kw)
+
+        tb.run_agent = agent_tapping_stay
+        tb.handle(self.tg, {USER}, self.state, msg, turn)
+        self.bridge.current = None
+        self.assertNotIn("claude: more on that", self.tg.texts(), "nothing from the aborted turn")
+        self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nAnswering your message here.", self.tg.texts())
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"), "re-run in B")
+        self.assertIn("> quoted", self.calls[-1][2])
+        self.assertEqual(self.tg.texts()[-1], "[codex] codex: more on that")
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+
+    def test_stale_stay_tap(self):
+        a_reply = self.switched()
+        self.say("more", reply_to=a_reply)
+        token = next(s for s in self.tg.sent if s["buttons"])["buttons"][0][1].split(":")[2]
+        self.say("another message")  # in A: the stay button is out of date now
+        before = json.loads(json.dumps(self.state))
+        self.dispatch({"command": "stay", "token": token, "text": ""}, 10 ** 6)
+        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertEqual(self.state, before)
+        self.assertEqual(self.bridge.pending, {})
+
+    def test_stay_tap_after_the_answer_still_goes_back(self):
+        a_reply = self.switched()
+        self.say("more", reply_to=a_reply)
+        token = next(s for s in self.tg.sent if s["buttons"])["buttons"][0][1].split(":")[2]
+        self.dispatch({"command": "stay", "token": token, "text": ""}, 10 ** 6)
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.dispatch({"command": "stay", "token": token, "text": ""}, 10 ** 6 + 1)
+        self.assertIn("out of date", self.tg.texts()[-1], "a second tap")
+
+    def test_here_and_where_commands(self):
+        a_reply = self.switched()
+        self.dispatch({"text": "/here compare", "reply_to": {"from": "bot", "text": "q", "message_id": a_reply}}, 900)
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.dispatch({"text": "/here"}, 901)
+        self.assertIn("Usage", self.tg.texts()[-1])
+        self.dispatch({"text": "/where"}, 902)
+        self.assertIn("Conversation: \"topic B: taxes\"", self.tg.texts()[-1])
+
+    def test_new_says_old_is_reachable(self):
+        self.say("hello")
+        self.dispatch({"text": "/new"}, 10 ** 6)
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: claude (main)\nReply to an old message to go back to it.")
+        self.dispatch({"text": "/new"}, 10 ** 6 + 1)
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: claude (main)", "the empty one isn't kept")
+
+    # --- Part B: idle notice ---
+
+    def idle_chat(self, tokens=170_000, cost=0.62, account="main"):
+        self.metrics = {"usage": {"input_tokens": 5, "cache_read_input_tokens": tokens - 5}, "num_turns": 1,
+                        "total_cost_usd": cost}
+        if account != "main":
+            self.state["1"] = {"agent": "claude", "account": account, "session": None}
+        self.say("a long topic")
+        return int(self.chat()["last_reply"])
+
+    def test_idle_notice_once_after_threshold(self):
+        t0 = self.idle_chat()
+        n = len(self.tg.sent)
+        self.bridge.idle_tick(t0 + 29 * 60)
+        self.assertEqual(len(self.tg.sent), n, "not yet")
+        self.bridge.idle_tick(t0 + 35 * 60)
+        notice = self.tg.sent[-1]
+        self.assertEqual(notice["text"], "💤 Conversation idle\nIdle: 35 min\nContext: ~170k tokens\nLast reply: $0.62\n"
+                                         "The next message re-reads all of it: reply to keep going, or start fresh.")
+        self.assertTrue(notice["silent"])
+        self.assertEqual(notice["buttons"], [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")])
+        self.assertIsNone(cv.conv_of(self.chat(), notice["ids"][0]), "the notice isn't indexed")
+        self.bridge.idle_tick(t0 + 90 * 60)
+        self.assertEqual(len(self.tg.sent), n + 1, "one per idle period")
+        # Persisted: a new bridge on the saved state doesn't resend.
+        bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, json.loads(tb.STATE_FILE.read_text()))
+        bridge.idle_tick(t0 + 120 * 60)
+        self.assertEqual(len(self.tg.sent), n + 1)
+        # The next reply starts a new idle period.
+        self.say("more")
+        t1 = int(self.chat()["last_reply"])
+        self.bridge.idle_tick(t1 + 31 * 60)
+        self.assertEqual(len(self.tg.sent), n + 3)
+
+    def test_no_idle_notice_for_small_new_running_or_off(self):
+        t0 = self.idle_chat(tokens=20_000)
+        self.bridge.idle_tick(t0 + 60 * 60)
+        self.assertNotIn("idle", " ".join(self.tg.texts()), "small conversation")
+        self.state.clear()
+        self.state["1"] = {"agent": "claude", "account": "main", "session": None, "last_reply": t0}
+        self.bridge.idle_tick(t0 + 60 * 60)
+        self.assertNotIn("idle", " ".join(self.tg.texts()), "no session yet")
+        self.state.clear()
+        t0 = self.idle_chat()
+        self.bridge.current = tb.Turn("1", "chat", self.bridge.lock, 1, {})
+        self.bridge.idle_tick(t0 + 60 * 60)
+        self.assertNotIn("idle", " ".join(self.tg.texts()), "a turn is running")
+        self.bridge.current = None
+        chat_idle.minutes = lambda cfg=None: 0
+        self.bridge.idle_tick(t0 + 60 * 60)
+        self.assertNotIn("idle", " ".join(self.tg.texts()), "0 = off")
+        chat_idle.minutes = lambda cfg=None: 30
+        self.bridge.idle_tick(t0 + 60 * 60)
+        self.assertIn("Idle: 60 min", self.tg.texts()[-1])
+
+    def test_unknown_size_sends_without_numbers(self):
+        self.metrics = {}
+        self.say("codex-like turn without usage")
+        t0 = int(self.chat()["last_reply"])
+        self.bridge.idle_tick(t0 + 31 * 60)
+        self.assertEqual(self.tg.texts()[-1], "💤 Conversation idle\nIdle: 31 min\nThe next message re-reads all "
+                                              "of it: reply to keep going, or start fresh.")
+
+    def test_idle_button_starts_new_conversation_same_agent_and_account(self):
+        home = pathlib.Path(self.tmp.name) / "home"  # claude's alt account dir must exist for /new
+        (home / ".claude-alt").mkdir(parents=True)
+        saved = os.environ.get("HOME")
+        self.addCleanup(os.environ.__setitem__, "HOME", saved)
+        os.environ["HOME"] = str(home)
+        t0 = self.idle_chat(account="alt")
+        old = self.chat()["conv_id"]
+        self.bridge.idle_tick(t0 + 40 * 60)
+        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 41 * 60) * 1000)
+        chat = self.chat()
+        self.assertTrue(self.tg.texts()[-1].startswith("🆕 New conversation\nAgent: claude (alt)\n"), self.tg.texts()[-1])
+        self.assertIn("Reply to an old message to go back to it.", self.tg.texts()[-1])
+        self.assertEqual((chat["agent"], chat["account"], chat["session"]), ("claude", "alt", None))
+        self.assertIn(old, chat["convs"], "the old one stays reachable by reply")
+        self.assertEqual(self.bridge.pending, {}, "no stray message queued")
+
+    def test_stale_idle_tap(self):
+        t0 = self.idle_chat()
+        self.bridge.idle_tick(t0 + 40 * 60)
+        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        self.say("I'm back")  # the owner kept going
+        conv = self.chat()["conv_id"]
+        self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 50 * 60) * 1000)
+        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], conv)
+        # /new since the notice: stale too.
+        t1 = int(self.chat()["last_reply"])
+        self.bridge.idle_tick(t1 + 40 * 60)
+        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        self.dispatch({"text": "/new"}, (t1 + 41 * 60) * 1000)
+        self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t1 + 42 * 60) * 1000)
+        self.assertIn("out of date", self.tg.texts()[-1])
+
+    def test_limited_message_after_the_notice_makes_the_tap_stale(self):
+        t0 = self.idle_chat()
+        self.bridge.idle_tick(t0 + 40 * 60)
+        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        self.limited.add("claude")
+        self.say("I'm back", sent=(t0 + 45 * 60) * 1000)  # hits the limit: no answered reply
+        conv = self.chat()["conv_id"]
+        self.assertIn("stalled", self.chat())
+        self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 46 * 60) * 1000)
+        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], conv)
+        self.assertIn("stalled", self.chat(), "Continue with still has its message")
+
+    def test_no_idle_notice_after_an_unanswered_owner_message(self):
+        t0 = self.idle_chat()
+        self.limited.add("claude")
+        self.say("one more thing", sent=(t0 + 20 * 60) * 1000)
+        n = len(self.tg.sent)
+        self.bridge.idle_tick(t0 + 35 * 60)
+        self.bridge.idle_tick(t0 + 90 * 60)
+        self.assertEqual(len(self.tg.sent), n, "the owner just wrote: not idle")
+        self.limited.clear()
+        self.say("again", sent=(t0 + 91 * 60) * 1000)
+        self.chat()["last_reply"] = t0 + 92 * 60  # answered a minute later (record() uses the real clock)
+        self.bridge.idle_tick(t0 + 92 * 60 + 31 * 60)
+        self.assertIn("idle", self.tg.texts()[-1], "an answered reply starts a new idle period")
+
+    # --- stay while the switched message's file is still downloading; /here as a caption ---
+
+    FILE = {"kind": "document", "file_id": "f", "name": "a.pdf", "mime": "application/pdf", "size": 10}
+
+    def switched_file_message(self, receive):
+        """Reply to A with a file (receive: fake telegram_files.receive_many). -> the turn's Turn."""
+        a_reply = self.switched()
+        self.addCleanup(setattr, tb.telegram_files, "receive_many", tb.telegram_files.receive_many)
+        tb.telegram_files.receive_many = receive
+        msg = {"chat_id": 1, "user_id": USER, "text": "see file", "message_id": 77, "file": self.FILE,
+               "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
+        tb.handle(self.tg, {USER}, self.state, msg, tb.Turn("1", "chat", self.bridge.lock, 500, msg))
+
+    def tap_stay_now(self):
+        token = next(s for s in self.tg.sent if s["buttons"])["buttons"][0][1].split(":")[2]
+        self.dispatch({"command": "stay", "token": token, "text": ""}, 600)
+
+    def test_stay_tapped_while_the_file_downloads_runs_in_previous(self):
+        def receive(tg, msg, files, caption, *a):
+            self.tap_stay_now()  # the owner taps while the file downloads
+            return f"[file]\n{caption}", []
+
+        self.switched_file_message(receive)
+        n = 2  # A and B
+        texts = self.tg.texts()
+        self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nI'll answer your message there once it's ready.", texts)
+        self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nAnswering your message here.", texts)
+        self.assertEqual(len(self.calls), n + 1, "runs once, never in A")
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertIn("> quoted", self.calls[-1][2])
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+        self.assertNotIn("switch", self.chat())
+
+    def test_stay_and_a_file_that_fails(self):
+        def receive_fails_after_tap(tg, msg, files, caption, *a):
+            self.tap_stay_now()
+            return None, None
+
+        self.switched_file_message(receive_fails_after_tap)
+        n = 2  # A and B; the failed file never runs
+        self.assertEqual(self.tg.texts()[-1], "↩️ Back to previous conversation\nConversation: \"topic B: taxes\"")
+        self.assertEqual((len(self.calls), self.chat()["title"]), (n, "topic B: taxes"))
+
+    def test_stay_tapped_after_a_file_failed_goes_back(self):
+        self.switched_file_message(lambda *a: (None, None))
+        self.assertEqual(self.chat()["title"], "topic A: gardening")
+        n = len(self.calls)
+        self.tap_stay_now()
+        self.assertEqual(self.tg.texts()[-1], "↩️ Back to previous conversation\nConversation: \"topic B: taxes\"")
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+        self.assertEqual((len(self.calls), self.bridge.pending), (n, {}), "nothing to re-run")
+
+    def test_here_as_a_file_caption_never_switches(self):
+        a_reply = self.switched()
+        self.addCleanup(setattr, tb.telegram_files, "receive_many", tb.telegram_files.receive_many)
+        tb.telegram_files.receive_many = lambda tg, msg, files, caption, *a: (f"[file]\n{caption}", [])
+        self.dispatch({"text": "/here compare", "file": self.FILE,
+                       "reply_to": {"from": "bot", "text": "q", "message_id": a_reply}}, 900)
+        body = next(iter(self.bridge.pending.values()))["body"]
+        self.assertEqual((body["text"], body["here"]), ("compare", True))
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertNotIn("/here", self.calls[-1][2])
+        self.assertFalse(any(t.startswith("↩️") for t in self.tg.texts()))
+
+    def test_button_from_unknown_user_is_ignored(self):
+        self.idle_chat()
+        n = len(self.tg.sent)
+        self.dispatch({"command": "idle_new", "token": "1", "text": "", "user_id": "999"}, 5)
+        self.assertEqual(len(self.tg.sent), n)
+
+
+class ContextTest(unittest.TestCase):
+    def test_context_of(self):
+        claude = {"usage": {"input_tokens": 10, "cache_read_input_tokens": 150_000,
+                            "cache_creation_input_tokens": 50_000, "output_tokens": 999},
+                  "num_turns": 2, "total_cost_usd": 1.204}
+        self.assertEqual(chat_idle.context_of(claude), {"tokens": 100_005, "cost": 1.2})
+        codex = {"usage": {"input_tokens": 80_000, "cache_read_input_tokens": 70_000}, "num_turns": None,
+                 "total_cost_usd": None}
+        self.assertEqual(chat_idle.context_of(codex), {"tokens": None, "cost": None},
+                         "codex sums every model call of a turn: size unknown")
+        self.assertEqual(chat_idle.context_of(None), {"tokens": None, "cost": None})
+
+    def test_setting(self):
+        self.assertEqual(host_config.chat_idle_notice_minutes({}), 30)
+        self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "0"}}), 0)
+        self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "45"}}), 45)
+        self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "x"}}), 30)
+
+
+class TelegramSendIdsTest(unittest.TestCase):
+    def test_send_returns_ids_of_every_part_and_silent(self):
+        calls = []
+
+        class Fake(telegram_api.Telegram):
+            def call(self, method, **params):
+                calls.append(params)
+                return {"ok": True, "result": {"message_id": 100 + len(calls)}}
+
+        tg = Fake("T")
+        self.assertEqual(tg.send(1, "x" * 9000), [101, 102, 103])
+        self.assertNotIn("disable_notification", calls[0])
+        self.assertEqual(tg.send(1, "hi", silent=True, buttons=[("A", "a")]), [104])
+        self.assertTrue(calls[-1]["disable_notification"])
+        Fake.call = lambda self, method, **p: None
+        self.assertEqual(tg.send(1, "unreachable"), [])
+
+
+class LambdaButtonsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.update(INSTANCE_ID="i-1", SECRETS_PREFIX="/ra/secrets", ALLOWED_USER_IDS=USER,
+                          CHAT_QUEUE_URL="https://sqs/q")
+        sys.path.insert(0, str(ROOT / "terraform/modules/wake-bot/src"))
+        import handler
+        cls.h = handler
+
+    def setUp(self):
+        self.queued, self.api = [], []
+        h = self.h
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
+        self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
+        h.CHAT_QUEUE_URL, h.ALLOWED_USER_IDS = "https://sqs/q", {USER}
+        h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
+            json.loads(MessageBody)))
+        h.instance = lambda: {"State": {"Name": "running"}}
+        h.telegram_api = lambda method, **kw: self.api.append((method, kw))
+
+    def tap(self, data, user=USER):
+        return self.h.handle_chat_callback({"id": "cb", "data": data, "from": {"id": int(user)},
+                                            "message": {"message_id": 7, "chat": {"id": 1}, "text": "notice"}})
+
+    def test_stay_and_idle_new_are_queued(self):
+        self.tap("chat:stay:1795954437")
+        self.tap("chat:idlenew:1795954437")
+        self.assertEqual([(q["command"], q["token"]) for q in self.queued],
+                         [("stay", "1795954437"), ("idle_new", "1795954437")])
+        for data in ("chat:stay:", "chat:stay:../x", "chat:idlenew:1;rm"):
+            self.tap(data)
+            self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        self.tap("chat:stay:12", user="999")
+        self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        self.assertEqual(len(self.queued), 2)
+
+    def test_here_and_where_go_to_the_bridge(self):
+        self.assertEqual(self.h.COMMANDS["here"][0], self.h.BRIDGE)
+        self.assertEqual(self.h.COMMANDS["where"][0], self.h.BRIDGE)
+        self.assertEqual(tb.COMMANDS["here"], "here")
+        self.assertTrue(callable(getattr(bridge_controls.Controls, "cmd_where")))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,67 @@
+version: 2
+
+# Raw-value checks warn instead of failing: a new outcome or entry in the JSONL (a newer schema)
+# must not stop the marts from building. Key checks fail the build.
+models:
+  - name: stg_turns
+    description: One row per provider_chat call (turn event). Metadata only, like the raw events.
+    columns:
+      - name: event_date
+        data_tests: [not_null]
+      - name: entry
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [telegram, scheduled, dev_job]
+              config: {severity: warn}
+      - name: provider
+        data_tests: [not_null]
+      - name: outcome
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [ok, error, limited, aborted]
+              config: {severity: warn}
+
+  - name: stg_actions
+    description: One row per ra-email / ra-mail / ra-drive / ra-repo / ra-app (root) and tg-send (agent) action event.
+    columns:
+      - name: event_date
+        data_tests: [not_null]
+      - name: action
+        data_tests: [not_null]
+      - name: writer
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [root, agent]
+              config: {severity: warn}
+      - name: outcome
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [ok, pending_approval, refused, error]
+              config: {severity: warn}
+
+  - name: stg_tool_calls
+    description: One row per finished tool call (Claude hooks, Codex exec --json); empty without tools/ files.
+    columns:
+      - name: event_date
+        data_tests: [not_null]
+      - name: tool_name
+        data_tests: [not_null]
+      - name: kind
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [shell, file, mcp, web, agent, other]
+              config: {severity: warn}
+      - name: outcome
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [ok, error]
+              config: {severity: warn}

@@ -7,6 +7,12 @@ the draft and single use, sends, and tells the owner the outcome itself; this on
 couldn't. The bridge is just a courier: the signature is the authority (host/bin/ra-email).
 /sendas taps travel the same way (same key, own signing domain). {"sendas_status": true} (the Lambda's
 /sendas, host running) asks for the current setting: `sudo -n ra-email --sendas-status`, display only.
+Google Drive share taps ({"drive_approval": {...}}, same key, own signing domain) go to
+`sudo -n ra-drive --approval` the same way, and app request taps ({"app_approval": {...}}, own signing domain)
+to `sudo -n ra-app --approval` (a longer timeout: it may build a venv or run the app's apply step).
+A new GitHub repo the owner approved ({"repo_created": {"id", "owner", "name"}}, queued by the Lambda after it
+created the repo; nothing to sign: it only names a repo to clone) goes to `sudo -n ra-repo --created`, which
+clones it if it's one of the host's own waiting requests; the bridge sends the owner its outcome line.
 """
 
 import json
@@ -15,19 +21,24 @@ import subprocess
 from host_config import log  # noqa: F401  (same directory)
 
 RA_EMAIL = "/usr/local/bin/ra-email"
+RA_DRIVE = "/usr/local/bin/ra-drive"
+RA_REPO = "/usr/local/bin/ra-repo"
+RA_APP = "/usr/local/bin/ra-app"
 
 
 def stderr_tail(p, chars):
-    """The end of a finished ra-email run's stderr for the owner, else its exit status."""
+    """The end of a finished root-run tool's stderr for the owner, else its exit status."""
     return p.stderr.decode("utf-8", "replace").strip()[-chars:] or f"exit {p.returncode}"
 
 
-def run_email_approval(tg, body, runner=subprocess.run):
-    """Pass a signed approval to root-run ra-email; tell the owner if ra-email couldn't."""
+def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
+                       failed="❌ Email approval failed", flag="--approval", timeout=300):
+    """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
+    owner if the tool couldn't, or what it reports when it doesn't notify them itself."""
     chat_id = body.get("chat_id")
     try:
-        p = runner(["sudo", "-n", RA_EMAIL, "--approval"], input=json.dumps(body["email_approval"]).encode(),
-                   capture_output=True, timeout=300)
+        p = runner(["sudo", "-n", tool, flag], input=json.dumps(body[key]).encode(),
+                   capture_output=True, timeout=timeout)
         out = p.stdout.decode("utf-8", "replace").strip().splitlines()
         try:
             result = json.loads(out[-1]) if out else {}
@@ -35,13 +46,13 @@ def run_email_approval(tg, body, runner=subprocess.run):
             result = {}
         if not isinstance(result, dict):
             result = {}
-        log(f"email approval: exit {p.returncode}, notified {result.get('notified')}")
+        log(f"{key.replace('_', ' ')}: exit {p.returncode}, notified {result.get('notified')}")
         if result.get("notified"):
             return
-        text = result.get("text") or f"✉️ Email approval failed: {stderr_tail(p, 500)}"
+        text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
     except Exception as e:  # noqa: BLE001
-        log(f"email approval error: {e!r}")
-        text = f"✉️ Email approval failed on the host: {e}"
+        log(f"{key.replace('_', ' ')} error: {e!r}")
+        text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
         tg.send(chat_id, text)
 
@@ -52,17 +63,45 @@ def run_sendas_status(tg, body, runner=subprocess.run):
     try:
         p = runner(["sudo", "-n", RA_EMAIL, "--sendas-status"], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
-        text = (f"Current setting (reported by the host):\n{out}" if p.returncode == 0 and out else
-                f"Couldn't read the current setting: {stderr_tail(p, 300)}")
+        text = (f"✉️ Sender setting\n{out}" if p.returncode == 0 and out else
+                f"❌ Couldn't read the sender setting\nReason: {stderr_tail(p, 300)}")
     except Exception as e:  # noqa: BLE001
-        text = f"Couldn't read the current setting: {e}"
+        text = f"❌ Couldn't read the sender setting\nReason: {e}"
     if chat_id:
         tg.send(chat_id, text)
+
+
+def run_drive_approval(tg, body, runner=subprocess.run):
+    """Pass a signed Drive share approval to root-run ra-drive."""
+    run_email_approval(tg, body, runner, RA_DRIVE, "drive_approval", "❌ Drive share approval failed")
+
+
+def run_app_approval(tg, body, runner=subprocess.run):
+    """Pass a signed app request approval to root-run ra-app (venv build / apply can take a while)."""
+    run_email_approval(tg, body, runner, RA_APP, "app_approval", "❌ App request failed", timeout=3600)
+
+
+def run_repo_created(tg, body, runner=subprocess.run):
+    """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
+    run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
+
+
+def wanted(body):
+    """True for the bodies relay() handles (the bridge runs them at once, never queued behind a turn)."""
+    return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
+                                       or "app_approval" in body or "repo_created" in body
+                                       or bool(body.get("sendas_status")))
 
 
 def relay(tg, body):
     """The bridge's entry point (in a thread): a signed approval / tap, or a /sendas status request."""
     if "email_approval" in body:
         run_email_approval(tg, body)
+    elif "drive_approval" in body:
+        run_drive_approval(tg, body)
+    elif "app_approval" in body:
+        run_app_approval(tg, body)
+    elif "repo_created" in body:
+        run_repo_created(tg, body)
     else:
         run_sendas_status(tg, body)

@@ -1,0 +1,6 @@
+# Trace analytics venv (lib/trace_analytics.py install). Re-lock into requirements.txt with:
+#   .venv/bin/pip-compile --generate-hashes --strip-extras --no-header --allow-unsafe \
+#     --output-file host/analytics/requirements.txt host/analytics/requirements.in
+# dbt-core stays on 1.11: 1.12 needs dbt-core-experimental-parser, which has no linux arm64 wheel.
+dbt-duckdb==1.11.1
+dbt-core==1.11.17

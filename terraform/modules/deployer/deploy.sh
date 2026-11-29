@@ -11,11 +11,12 @@ build_url="https://${AWS_REGION}.console.aws.amazon.com/codesuite/codebuild/proj
 
 param() { aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Value --output text; }
 
-# Sends a Telegram message; the bot token stays out of argv.
+# Sends a Telegram message; the bot token stays out of argv. The first line is the title, sent bold
+# (the system-message format of host/lib/telegram_format.py).
 notify() {
   local token
   token=$(param "$BOT_TOKEN_PARAM") || return 0
-  python3 -c 'import json,sys; print(json.dumps({"chat_id": sys.argv[1], "text": sys.stdin.read()[:4000], "disable_web_page_preview": True}))' \
+  python3 -c 'import json,sys; t=sys.stdin.read()[:4000]; n=len(t.split("\n")[0].rstrip().encode("utf-16-le"))//2; print(json.dumps({"chat_id": sys.argv[1], "text": t, "disable_web_page_preview": True, "entities": [{"type": "bold", "offset": 0, "length": n}] if n else []}))' \
     "$CHAT_ID" <<<"$1" |
     curl -fsS -o /dev/null -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token") \
       -H 'Content-Type: application/json' --data @- || echo "telegram notify failed" >&2
@@ -24,7 +25,9 @@ notify() {
 finish() {
   local rc=$?
   [ "$rc" -eq 0 ] && return
-  notify "❌ Deploy ${short} failed while ${stage}.${detail:+
+  notify "❌ Deploy failed
+Commit: ${short}
+Stage: ${stage}${detail:+
 ${detail}}
 Log: ${build_url}"
 }
@@ -117,7 +120,8 @@ if [ "$state" = stopping ]; then
 fi
 if [ "$state" = stopped ]; then
   aws ec2 start-instances --instance-ids "$id" >/dev/null
-  woke=" (woke the host for it)"
+  woke="
+Woke the host for it."
 fi
 aws ec2 wait instance-running --instance-ids "$id"
 
@@ -147,7 +151,8 @@ fi
 
 aws ssm put-parameter --name "$PARAM_PREFIX/last-sha" --type String --overwrite --value "$full" >/dev/null
 stage="done"
-notify "✅ Deployed ${short}${woke}: ${subject}
+notify "✅ Deployed
+Commit: ${short} ${subject}${woke}
 Terraform: ${summary%%$'\n'*}
 Commits:
 ${commits}

@@ -20,6 +20,7 @@ resource "aws_ssm_parameter" "chat_config" {
     telegram_user_ids   = var.telegram_user_ids
     function_name       = var.name
     timezone            = var.timezone
+    github_owner        = var.github_owner
   })
 }
 
@@ -30,8 +31,9 @@ data "aws_iam_policy_document" "host_chat" {
     resources = [aws_sqs_queue.chat.arn]
   }
 
-  # agent-tasks asks the bot to create/list/cancel tasks. The bot only ever
-  # creates them disabled; enabling needs a Confirm tap in Telegram.
+  # agent-tasks asks the bot to create/list/cancel tasks. The bot creates them
+  # disabled; enabling needs a Confirm tap in Telegram. Exception: bounded one-time
+  # follow-ups (5 waiting, 10/day, <= 7 days), enabled at once with an FYI + Cancel.
   statement {
     sid       = "RequestTasks"
     actions   = ["lambda:InvokeFunction"]
@@ -48,7 +50,8 @@ data "aws_iam_policy_document" "host_chat" {
   # AmazonSSMManagedInstanceCore (on the host role for SSM) allows ssm:GetParameter(s) on every
   # parameter in the account, so "Lambda-only" needs an explicit Deny. With the webhook secret the
   # host could forge the owner's Telegram taps; with the approval key it could approve its own
-  # emails to anyone (ra-email). Add any new Lambda-only secret here.
+  # emails to anyone (ra-email); with the GitHub admin token it could create, change or delete any of
+  # the owner's repos (ra-repo). Add any new Lambda-only secret here.
   statement {
     sid     = "DenyLambdaOnlySecrets"
     effect  = "Deny"
@@ -59,10 +62,19 @@ data "aws_iam_policy_document" "host_chat" {
       "arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}"],
     )
   }
+
+  # New-repo requests are written only by the Lambda: a host-written one would skip its checks.
+  # (The host role has no parameter writes and the boundary allows none; this keeps it that way.)
+  statement {
+    sid       = "DenyWritingRepoProposals"
+    effect    = "Deny"
+    actions   = ["ssm:PutParameter", "ssm:DeleteParameter", "ssm:DeleteParameters", "ssm:LabelParameterVersion"]
+    resources = local.repo_proposals_arns
+  }
 }
 
 locals {
-  lambda_only_secrets = ["telegram-webhook-secret", "wake-token", "email-approval-key"]
+  lambda_only_secrets = ["telegram-webhook-secret", "wake-token", "email-approval-key", "github-repo-admin-token"]
 }
 
 resource "aws_iam_role_policy" "host_chat" {

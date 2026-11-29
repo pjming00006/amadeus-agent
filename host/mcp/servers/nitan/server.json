@@ -1,0 +1,57 @@
+{
+  "name": "nitan",
+  "description": "Read-only search and reading of the 美卡论坛 (uscardforum.com) Discourse forum: US credit cards, points, miles, banking.",
+  "enabled": true,
+  "runtime": "node",
+  "package": "@nitansde/mcp",
+  "version": "2.1.1",
+  "integrity": "sha512-1v2k1Juk0W9LtnYs/QHdebGyIjHYtSXyxGrKrCENamyOV32rWNR0nXmzzS/jgQanKoyAaVjyrqpaaA2Ih9KEsA==",
+  "source": {
+    "repo": "https://github.com/nitansde/nitan-mcp",
+    "commit": "d5580cc3a02094d7bb3d69619103f603e0b089f3",
+    "license": "MIT",
+    "verified": "2026-11-27: npm tarball 2.1.1 (gitHead = commit, tag v2.1.1) rebuilt from source with tsc: dist/ identical except a stale, unimported dist/tools/remote/ left over from older builds"
+  },
+  "bin": "nitan-mcp",
+  "transport": "stdio",
+  "args": [
+    "--site", "https://www.uscardforum.com/",
+    "--python_path", "{python}",
+    "--bypass_method", "curl_cffi",
+    "--max_read_length", "20000",
+    "--log_level", "info"
+  ],
+  "port": 39101,
+  "env": {},
+  "secrets": [],
+  "memory_max": "300M",
+  "python": {
+    "packages": [
+      "curl_cffi==0.17.0"
+    ]
+  },
+  "tools": {
+    "allow": [
+      "discourse_search",
+      "discourse_read_topic",
+      "discourse_get_user_activity",
+      "discourse_list_hot_topics",
+      "discourse_list_top_topics",
+      "discourse_list_excellent_topics",
+      "discourse_list_funny_topics"
+    ],
+    "deny": [
+      "discourse_list_notifications",
+      "discourse_get_trust_level_progress"
+    ]
+  },
+  "providers": [
+    "claude",
+    "codex"
+  ],
+  "accounts": [
+    "main",
+    "alt"
+  ],
+  "notes": "No forum login: never set NITAN_USERNAME/NITAN_PASSWORD or a user API key (the server's HOME is read-only, so its /auth page can't save one). Cloudflare bypass: approved by the owner on 2026-11-27 for this read-only, no-login, low-volume use. Upstream's curl_cffi wrapper (Chrome TLS impersonation) runs on {python}, this server's own hash-locked venv (python-requirements.txt). cloudscraper is not installed (Cloudflare answers it with 403 from the AWS IP, and upstream's default 'both' mode doesn't fall through to curl_cffi on a 403), so --bypass_method curl_cffi; the startup import check then logs a harmless 'Python dependencies are not fully installed' warning. If the bypass fails, upstream falls back to plain fetch and the tool returns the HTTP error (see docs/MCP.md, Nitan)."
+}

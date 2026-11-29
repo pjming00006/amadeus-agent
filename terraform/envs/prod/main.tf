@@ -37,6 +37,8 @@ module "wake_bot" {
   idle_stop_minutes     = var.idle_stop_minutes
 
   permissions_boundary = local.permissions_boundary
+  # New private repos from Telegram (ra-repo): this account, default the owner of github_repo.
+  github_owner = var.github_owner != "" ? var.github_owner : split("/", var.github_repo)[0]
   deploy = var.telegram_deploy ? {
     project          = "${var.name}-deploy"
     parameter_prefix = "/${var.name}-deploy"

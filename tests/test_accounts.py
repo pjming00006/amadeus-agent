@@ -9,6 +9,7 @@ network, no AWS.
 
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -16,7 +17,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
 from unittest import mock
 
@@ -38,7 +38,7 @@ def load_script(name):
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
-    return mod
+    return support.point_traces(mod)
 
 
 class TempHome(unittest.TestCase):
@@ -304,7 +304,7 @@ class ChatSelectionTest(TempHome):
         logins = {("claude", "main"), ("codex", "main"), ("claude", "alt")}
         text = cs.agent_report({"agent": "claude", "account": "alt", "session": "s"}, self.AGENTS, ["codex"],
                                {"claude": set(), "codex": set()}, lambda a, acct: (a, acct) in logins, "claude")
-        self.assertTrue(text.startswith("This chat: claude (alt) · conversation: ongoing\nFallback: codex"))
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: claude (alt)\nConversation: ongoing\nFallback: codex"), text)
         self.assertIn("claude: personal (logged in) · ▶ work (logged in)", text)
         self.assertIn("codex: main (logged in) · alt (not logged in)", text)
 
@@ -316,7 +316,7 @@ class FakeTelegram:
     def __init__(self):
         self.sent = []
 
-    def send(self, chat_id, text, reply_to=None, buttons=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
         self.sent.append(text)
 
     def typing_while(self, chat_id, stop):
@@ -340,7 +340,7 @@ class BridgeAccountTest(TempHome):
             setattr(tb, k, v)
         self.tg, self.state = FakeTelegram(), {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, task_kind=None):
         self.calls.append((agent, session, account))
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
@@ -422,7 +422,7 @@ class BridgeAccountTest(TempHome):
         return mock.patch.object(accounts, "accounts_of",
                                  lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
 
-    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None):
+    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, task_kind=None):
         self.calls.append((agent, session, account))
         if agent == "claude":
             return None, "", {"resets": "5pm"}
@@ -438,7 +438,7 @@ class BridgeAccountTest(TempHome):
         self.assertIn("No fallback is logged in on the alt account", self.tg.sent[-1])
         tb.run_task(self.tg, ["claude", "codex"], msg, task)  # codex has work too
         self.assertEqual(self.calls[-1], ("codex", None, "alt"))
-        self.assertIn("ran on codex", self.tg.sent[-1])
+        self.assertIn("Ran on codex", self.tg.sent[-1])
 
     def test_fallback_button_names_another_account(self):
         tb.run_agent = self.limited_claude
@@ -480,7 +480,7 @@ class BridgeAccountTest(TempHome):
         self.new("/new claude work")
         text = tb.agent_report(self.state["1"], ["claude", "codex"], {"claude": set(), "codex": set()},
                                checker=lambda a, acct: True)
-        self.assertTrue(text.startswith("This chat: claude (alt) · conversation: new\nFallback: codex"))
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: claude (alt)\nConversation: new\nFallback: codex"), text)
 
     def test_run_agent_env(self):
         seen = {}
@@ -492,13 +492,46 @@ class BridgeAccountTest(TempHome):
 
         self.addCleanup(setattr, tb, "run_agent", tb.run_agent)
         tb.run_agent = self.real_run_agent
-        with mock.patch.object(tb.subprocess, "Popen", FakePopen), \
+        with mock.patch.object(accounts.subprocess, "Popen", FakePopen), \
                 mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/leak"}):
             tb.run_agent("claude", None, "hi", account="main")
             self.assertNotIn("CLAUDE_CONFIG_DIR", seen)
             tb.run_agent("claude", None, "hi", account="alt")
             self.assertTrue(seen["CLAUDE_CONFIG_DIR"].endswith("/.claude-alt"))
             self.assertEqual(seen["RA_ACCOUNT"], "alt")
+            self.assertNotIn("RA_TASK_KIND", seen, "chat turns aren't task runs")
+            tb.run_agent("claude", None, "hi", task_kind="followup")
+            self.assertEqual(seen["RA_TASK_KIND"], "followup")
+            seen.clear()
+            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):  # never inherited
+                tb.run_agent("claude", None, "hi")
+            self.assertNotIn("RA_TASK_KIND", seen)
+
+    def test_agent_tasks_followup_request_and_no_chains(self):
+        agent_tasks = load_script("agent-tasks")
+        calls = []
+
+        class Lam:
+            def invoke(self, FunctionName, Payload):
+                calls.append(json.loads(Payload)["task_request"])
+                return {"Payload": io.BytesIO(b'{"ok": true}')}
+
+        cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
+        argv = ["agent-tasks", "followup", "--in", "2d", "--reason", "hotel", "--prompt", "check mail"]
+        with mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+                mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", io.StringIO()) as out:
+            with mock.patch.dict(os.environ, {"RA_CHAT_ID": "7", "RA_TASK_KIND": "task"}):
+                self.assertEqual(agent_tasks.main(), 0)
+            self.assertEqual({k: calls[0][k] for k in ("action", "chat_id", "in", "at", "reason", "prompt",
+                                                       "origin_kind")},
+                             {"action": "followup", "chat_id": "7", "in": "2d", "at": None, "reason": "hotel",
+                              "prompt": "check mail", "origin_kind": "task"})
+            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):
+                self.assertEqual(agent_tasks.main(), 1)
+            self.assertEqual(len(calls), 1, "a follow-up's run never reaches the Lambda")
+            self.assertIn("no chains", out.getvalue())
 
     real_run_agent = staticmethod(tb.run_agent)
 
@@ -521,7 +554,7 @@ class UsageLabelTest(TempHome):
 
     def test_single_account_is_unlabelled(self):
         self.creds(".claude")
-        self.assertTrue(self.report().startswith("Claude (max plan, current chat agent)\n"))
+        self.assertTrue(self.report().startswith("📊 Usage\nClaude (max plan, current chat agent)\n"))
 
     def test_both_accounts_labelled_active_tagged(self):
         self.creds(".claude")
@@ -593,9 +626,11 @@ class DevJobAccountTest(TempHome):
             def communicate(self, input=None, timeout=None):
                 return '{"session_id": "s", "text": "ok", "error": null}\n', ""
 
-        runner = types.SimpleNamespace(job={"id": "abcdef", "agent": "codex", "account": "alt"},
-                                       deadline=float("inf"), check_cancel=lambda: None)
+        runner = object.__new__(dev_jobs.Runner)
+        runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "codex", "account": "alt"},
+                                                            float("inf"), lambda: None)
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), \
+                mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.home / "guard"), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": "/leak"}):
             out = dev_jobs.Runner.agent_turn(runner, None, "task", self.home, "rules")
         self.assertEqual(out, ("s", "ok"))

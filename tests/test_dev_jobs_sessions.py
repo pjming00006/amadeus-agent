@@ -1,0 +1,266 @@
+"""Dev jobs: a fresh dev session per fix round, and the guard against other agent CLIs.
+
+- Runner.run(): each "changes" round starts a NEW dev session (provider_chat with no session id) whose
+  prompt holds the task, the findings, the commits/diffstat and the previous PR body; the reviewer
+  keeps resuming its own; the job records dev_session (round 0) and dev_sessions (one per dev turn)
+- cli_guard.ensure(): RA_CLI_GUARD stubs (codex, claude, agent-dev, agentctl) that refuse to run
+- provider_chat with RA_CLI_GUARD: claude gets --disallowedTools Bash deny rules, both CLIs run with
+  the stubs first on PATH (codex also without the shell snapshot); reviewer (RA_READONLY) flags stay
+- the rules prompts (dev, review, chats/tasks) say not to hand work to other agent CLIs
+"""
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import support  # (sys.path, env scrub)
+
+support.stub_boto3()
+import cli_guard  # noqa: E402
+import dev_jobs  # noqa: E402
+
+ROOT = support.ROOT
+HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
+
+PR_BODY = "## Why\nBecause.\n## What\n- {what}\n## Validation\nmake validate\n## Deployment\nNo deploy needed"
+REVIEW_CHANGES = 'Looks close.\n```json\n{"verdict": "changes", "summary": "One bug.", "findings": [' \
+                 '{"file": "host/x.py", "line": 7, "severity": "major", "issue": "off-by-one in loop", ' \
+                 '"fix": "use range(n)"}]}\n```'
+REVIEW_APPROVE = '```json\n{"verdict": "approve", "summary": "Good now.", "findings": []}\n```'
+
+
+class FakeAuth:
+    def __init__(self, repo, note):
+        self.mode = None
+
+    def git_identity(self):
+        return None
+
+
+class FixRoundSessionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / "workspace/r/.git").mkdir(parents=True)
+        for name, value in (("WORKSPACE", self.tmp / "workspace"), ("WORKTREES", self.tmp / "worktrees"),
+                            ("JOBS_DIR", self.tmp / "jobs"), ("CLI_GUARD_DIR", self.tmp / "guard"),
+                            ("GitHubAuth", FakeAuth), ("git", self.fake_git)):
+            p = mock.patch.object(dev_jobs, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        (self.tmp / "jobs").mkdir()
+        self.heads = iter(["h1", "h2", "h3", "h4"])
+        self.calls = []  # (session arg, stdin text, env)
+        self.replies = [
+            ("dev-1", PR_BODY.format(what="first try")),
+            ("rev-1", REVIEW_CHANGES),
+            ("dev-2", "Fixed the loop.\n\n" + PR_BODY.format(what="fixed")),
+            ("rev-1", REVIEW_APPROVE),
+        ]
+
+    def fake_git(self, cwd, *args, check=True):
+        if args[:1] == ("symbolic-ref",):
+            return "origin/main"
+        if args[:2] == ("remote", "get-url"):
+            return "git@github.com:owner/repo.git"
+        if args[:1] == ("rev-list",):
+            return "c1"
+        if args == ("rev-parse", "HEAD"):
+            return next(self.heads)
+        if args[:2] == ("log", "--oneline"):
+            return "c1 Add the thing"
+        if args[:2] == ("diff", "--stat"):
+            return "host/x.py | 3 ++-\n1 file changed"
+        return ""
+
+    def popen(self, test):
+        class FakePopen:
+            def __init__(self, argv, env=None, **k):
+                self.argv, self.env, self.pid, self.returncode = argv, env, 0, 0
+
+            def communicate(self, input=None, timeout=None):
+                sid, text = test.replies[len(test.calls)]
+                test.calls.append((self.argv[4], input, self.env))
+                return json.dumps({"session_id": sid, "text": text, "error": None}) + "\n", ""
+        return FakePopen
+
+    def run_job(self):
+        job = {"id": "abcdef", "agent": "claude", "repo": "r", "task": "Make the loop count right.",
+               "status": "running", "created": dev_jobs.now_iso()}
+        runner = dev_jobs.Runner(job, None, None)
+        self.addCleanup(runner.logf.close)
+        with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)):
+            verdict, _ = runner.run()
+        return job, verdict
+
+    def test_fix_round_starts_a_fresh_self_contained_session(self):
+        job, verdict = self.run_job()
+        self.assertEqual(verdict, "approve")
+        self.assertEqual(len(self.calls), 4)
+        (s0, _, e0), (s1, _, e1), (s2, fix, e2), (s3, _, e3) = self.calls
+        # dev round 0, review 1, dev fix 1 (NEW session), review 2 (resumes the reviewer)
+        self.assertEqual([s0, s1, s2, s3], ["", "", "", "rev-1"])
+        self.assertEqual([e["RA_READONLY"] for e in (e0, e1, e2, e3)], ["", "1", "", "1"])
+        for text in ("Make the loop count right.", "fix round 1", "branch `agent/", "origin/main..HEAD",
+                     "git diff origin/main...HEAD", "c1 Add the thing", "host/x.py | 3 ++-",
+                     "- first try", "off-by-one in loop", "use range(n)", "host/x.py:7", "One bug.",
+                     "## Why, ## What, ## Validation, ## Deployment"):
+            self.assertIn(text, fix)
+        self.assertEqual(e2["RA_INSTRUCTIONS"], e0["RA_INSTRUCTIONS"])  # same dev rules
+        # Job state: round 0's session, every dev session, the reviewer's.
+        saved = json.loads((self.tmp / "jobs/abcdef.json").read_text())
+        for state in (job, saved):
+            self.assertEqual(state["dev_session"], "dev-1")
+            self.assertEqual(state["dev_sessions"], ["dev-1", "dev-2"])
+            self.assertEqual(state["review_session"], "rev-1")
+            self.assertEqual(state["round"], 2)
+
+    def test_every_turn_gets_the_cli_guard(self):
+        self.run_job()
+        for _, _, env in self.calls:
+            self.assertEqual(env["RA_CLI_GUARD"], str(self.tmp / "guard"))
+        self.assertTrue(os.access(self.tmp / "guard/codex", os.X_OK))
+
+    def test_long_git_context_is_cut(self):
+        runner = object.__new__(dev_jobs.Runner)
+        runner.job = {"task": "T"}
+        with mock.patch.object(dev_jobs, "git", lambda cwd, *a, check=True: "x" * 10000):
+            ask = runner.fix_prompt(2, self.tmp, "origin/main", "b", "S", {"summary": "s", "findings": []})
+        self.assertIn("(cut; run the command for the rest)", ask)
+        self.assertLess(len(ask), 2 * dev_jobs.FIX_CONTEXT_CHARS + 3000)
+        self.assertIn("fix round 2 of at most 2", ask)
+
+
+class CliGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def test_guards_every_provider_cli_and_the_wrappers(self):
+        self.assertEqual(cli_guard.names(), ["agent-dev", "agentctl", "claude", "codex"])
+
+    def test_stubs_refuse_with_a_reason(self):
+        guard = cli_guard.ensure(self.tmp / "g")
+        self.assertEqual(sorted(p.name for p in guard.iterdir()), cli_guard.names())
+        env = dict(os.environ, PATH=f"{guard}:{os.environ['PATH']}")
+        for cmd in ("codex exec hi", "cd /tmp && claude -p hi", "env FOO=1 agent-dev start", "agentctl status"):
+            p = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(p.returncode, 126, cmd)
+            self.assertIn("blocked in remote-agent background dev jobs", p.stderr)
+            self.assertIn("built-in subagents", p.stderr)
+
+    def test_idempotent_and_drops_stale_stubs(self):
+        guard = cli_guard.ensure(self.tmp / "g", guarded=["codex", "old"])
+        os.utime(guard / "codex", (1, 1))
+        cli_guard.ensure(guard, guarded=["codex"])
+        self.assertEqual([p.name for p in guard.iterdir()], ["codex"])
+        self.assertEqual((guard / "codex").stat().st_mtime, 1)  # unchanged: not rewritten
+        (guard / "codex").write_text("#!/bin/sh\nexec /real/codex \"$@\"\n")  # tampered: restored
+        cli_guard.ensure(guard, guarded=["codex"])
+        self.assertIn("exit 126", (guard / "codex").read_text())
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class ProviderGuardTest(unittest.TestCase):
+    """provider_chat with fake CLIs in ~/.local/bin that record their args and PATH."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        (self.tmp / ".local/bin").mkdir(parents=True)
+        record = 'printf "%s\\n" "$@" >"$HOME/args"; printf "%s" "$PATH" >"$HOME/path"; cat >/dev/null\n'
+        for name, out in (("claude", '{"session_id": "s", "result": "ok", "is_error": false}'),
+                          ("codex", '{"type": "thread.started", "thread_id": "t"}\n{"type": "turn.completed"}')):
+            fake = self.tmp / ".local/bin" / name
+            fake.write_text(f"#!/bin/bash\n{record}cat <<'EOF'\n{out}\nEOF\n")
+            fake.chmod(0o755)
+        self.guard = cli_guard.ensure(self.tmp / "guard")
+        (self.tmp / "alt").mkdir()
+        (self.tmp / "config.json").write_text(json.dumps({"provider": "claude", "settings": {}}))
+
+    def chat(self, provider, session="", guard=True, ro=""):
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{ROOT}/host/providers/{provider}/provider.sh'; "
+                  f"provider_chat '{session}'")
+        env = {k: v for k, v in os.environ.items() if k != "RA_CLI_GUARD"}
+        env.update(HOME=str(self.tmp), RA_CONFIG=str(self.tmp / "config.json"), RA_WORKDIR=str(self.tmp / "alt"),
+                   RA_ACCOUNT_DIR=str(self.tmp / f".{provider}"), RA_READONLY=ro, RA_INSTRUCTIONS="rules")
+        if guard:
+            env["RA_CLI_GUARD"] = str(self.guard)
+        p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hi", capture_output=True,
+                           text=True, env=env, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIsNone(json.loads(p.stdout.strip().splitlines()[-1])["error"])
+        args = (self.tmp / "args").read_text().splitlines()  # written by the fake, not the stub
+        return args, (self.tmp / "path").read_text().split(":")
+
+    def denied(self, args):
+        if "--disallowedTools" not in args:
+            return []
+        rest = args[args.index("--disallowedTools") + 1:]
+        return rest[:next((i for i, a in enumerate(rest) if a.startswith("--")), len(rest))]
+
+    def test_claude_dev_turn_denies_agent_clis(self):
+        args, path = self.chat("claude")
+        deny = self.denied(args)
+        for rule in ("Bash(codex)", "Bash(codex *)", "Bash(claude *)", "Bash(agent-dev *)", "Bash(agentctl *)",
+                     "Bash(/*/codex *)", "Bash(~/*/claude *)", "Bash(env *codex *)", "Bash(bash -*c *codex*)"):
+            self.assertIn(rule, deny)
+        self.assertFalse([r for r in deny if not r.startswith("Bash(")])  # never a bare tool (Agent stays)
+        self.assertEqual(path[0], str(self.guard))
+        self.assertEqual(args[args.index("--permission-mode") + 1], "auto")
+
+    def test_claude_reviewer_keeps_its_readonly_flags(self):
+        args, _ = self.chat("claude", session="rev-1", ro="1")
+        self.assertEqual(args[args.index("--tools") + 1], "Read,Grep,Glob,Bash")
+        self.assertEqual(args[args.index("--permission-mode") + 1], "dontAsk")
+        self.assertIn("--strict-mcp-config", args)
+        self.assertIn("Bash(git diff:*)", args)
+        self.assertIn("Bash(codex *)", self.denied(args))
+        self.assertEqual(args[args.index("--resume") + 1], "rev-1")
+
+    def test_claude_chat_without_guard_is_unchanged(self):
+        args, path = self.chat("claude", guard=False)
+        self.assertNotIn("--disallowedTools", args)
+        self.assertNotIn(str(self.guard), path)
+
+    def test_codex_dev_turn_runs_with_the_stubs_first(self):
+        args, path = self.chat("codex", session="t-old")
+        self.assertEqual(path[0], str(self.guard))
+        i = args.index("--disable")
+        self.assertEqual(args[i + 1], "shell_snapshot")
+        self.assertLess(i, args.index("resume"))  # an exec option, before `resume`
+        self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
+
+    def test_codex_reviewer_keeps_its_readonly_flags(self):
+        args, path = self.chat("codex", ro="1")
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertIn("--ignore-rules", args)
+        self.assertIn("shell_snapshot", args)
+        self.assertEqual(path[0], str(self.guard))
+
+    def test_codex_chat_without_guard_is_unchanged(self):
+        args, path = self.chat("codex", guard=False)
+        self.assertNotIn("--disable", args)
+        self.assertNotIn(str(self.guard), path)
+
+
+class RulesTextTest(unittest.TestCase):
+    def test_dev_and_review_rules(self):
+        for rules in (dev_jobs.DEV_RULES, dev_jobs.REVIEW_RULES):
+            self.assertIn("Don't call other agent CLIs such as codex or claude", rules)
+            self.assertIn("your own subagents are fine", rules)
+
+    def test_chat_and_task_instructions(self):
+        text = (ROOT / "host/lib/agent-tasks.md").read_text()
+        self.assertIn("# Other agents on this host", text)
+        self.assertIn("unless the owner explicitly asks", text)
+        self.assertIn("built-in subagents", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
