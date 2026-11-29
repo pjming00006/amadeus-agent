@@ -8,7 +8,7 @@ inherits it; sudoers keeps it for the root ra-* tools (env_keep), which write th
 Files (one JSON object per line, file name = the America/Los_Angeles date):
   /srv/agent/traces/turns/YYYY-MM-DD.jsonl    written as the agent user (this module): turn events,
                                               tg-send's action events. The agent could edit these.
-  /srv/agent/traces/actions/YYYY-MM-DD.jsonl  written by root only (ra-email, ra-mail, ra-drive carry
+  /srv/agent/traces/actions/YYYY-MM-DD.jsonl  written by root only (ra-email, ra-mail, ra-drive, ra-repo, ra-app carry
                                               their own copy of the writer: they run as `python3 -I`)
   /srv/agent/traces/tools/YYYY-MM-DD.jsonl    written as the agent user: one tool event per tool call
                                               (providers/claude/tool_hook.py, providers/codex/tool_trace.py
@@ -213,7 +213,7 @@ BUILTINS = {"cd", "echo", "printf", "export", "set", "unset", "local", "source",
             "for", "case", "select", "function", "mapfile", "readarray", "getopts", "hash", "builtin", "pushd",
             "popd", "dirs", "shopt", "disown", "command", "exec", "time"}
 OWN_TOOLS = {"agentctl", "agent-tasks", "agent-dev", "deploy-logs", "tg-send", "ra-email", "ra-mail", "ra-drive",
-             "ra-sleep"}
+             "ra-repo", "ra-app", "ra-sleep", "ra-sandbox"}
 ALIASES = {"[": "test", "[[": "test"}
 # Prefixes that run the next word: (options without a value, options with one). Any other option
 # makes the command "(other)": guessing could record its value as the program.
