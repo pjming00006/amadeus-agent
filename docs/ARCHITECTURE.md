@@ -419,6 +419,18 @@ GitHub identity per job: if the App secrets are in SSM, the worker signs an RS25
 that repo (re-minted after 50 min). PRs and reviews then come from `<app-slug>[bot]`, and the dev worktree's
 per-worktree git config commits as `<bot-id>+<app-slug>[bot]@users.noreply.github.com`. Otherwise it falls
 back to the owner's PR token, then to compare links. Pushes always use the repo's deploy key.
+(`lib/github_auth.py`.)
+
+**Rules and repos.** Jobs run on any repo in `~/workspace` (remote-agent, but also the vault and the owner's
+apps), so the job rules are generic: `lib/dev-job-rules.md` and `lib/review-rules.md`, read fresh for every
+job with `{BRANCH}`, `{REPO}` and `{BASE_REF}` filled in. Both tell the agent to read the target repo's own
+AGENTS.md / CLAUDE.md / README and follow (or, for the reviewer, check against) them; repo-specific rules,
+such as remote-agent's deploy/restart notes for the PR description, live there ("Dev jobs on this repo" in
+remote-agent's AGENTS.md).
+
+**Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
+worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
+commits that aren't on origin (a failed push), so no work is lost. The remote branch, and its PR, always stay.
 
 ### Email (Gmail, send-only)
 
@@ -940,7 +952,7 @@ a remote-agent PR you merge and deploy.
 
 A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The
 rule ships to every agent in `host/lib/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
-`DEV_RULES`). Promoting a tier-1 repo to tier 2 means a PR, not a flag.
+`lib/dev-job-rules.md`). Promoting a tier-1 repo to tier 2 means a PR, not a flag.
 
 ### Third-party repos (ra-sandbox)
 
@@ -951,7 +963,7 @@ the metadata endpoint (169.254.169.254). A `postinstall` script run directly on 
 
 This is tier 1 in [Repo trust tiers](#repo-trust-tiers) above.
 
-**Flow** (`host/bin/ra-sandbox`; the rules are in `lib/agent-tasks.md` for chats and in `DEV_RULES` for dev jobs):
+**Flow** (`host/bin/ra-sandbox`; the rules are in `lib/agent-tasks.md` for chats and in `lib/dev-job-rules.md` for dev jobs):
 
 1. `ra-sandbox fetch https://github.com/OWNER/REPO [--ref SHA|TAG]` makes a `--depth 1` HTTPS fetch into
    `~/sandbox/OWNER__REPO`. It runs with no user/system git config (no credential helper, URL rewrites

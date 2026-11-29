@@ -795,7 +795,7 @@ class WiringTest(unittest.TestCase):
     def test_dev_jobs_are_told_mcp_output_is_data(self):
         support.stub_boto3()
         import dev_jobs  # noqa: PLC0415
-        self.assertIn("MCP tools included", dev_jobs.DEV_RULES)
+        self.assertIn("MCP tools included", dev_jobs.DEV_RULES_FILE.read_text())
 
     def test_agents_are_told_mcp_output_is_data(self):
         text = (HOST / "lib/agent-tasks.md").read_text()

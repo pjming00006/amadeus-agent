@@ -88,7 +88,9 @@ host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, cr
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them (a new dev
-                            session per fix round; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:
+                            session per fix round; generic job rules in lib/dev-job-rules.md + lib/review-rules.md,
+                            repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client
+                            in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
@@ -140,11 +142,47 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
 - **PR descriptions:** four sections, Why / What / Validation / Deployment, as in
   `.github/pull_request_template.md`. Deployment says `/deploy <sha>` vs `/deploy <sha> now`, what restarts
   ("What restarts after a host deploy" in docs/ARCHITECTURE.md §6), and any laptop-only steps (or "no deploy needed").
-  Dev jobs write the same format (`DEV_RULES` in `host/lib/dev_jobs.py`).
+  Dev jobs write the same format (`host/lib/dev-job-rules.md`; this repo's details in "Dev jobs on this repo").
 - **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
   outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
   capped once Telegram deploys are on. Telegram deploys can't change the deployer, so say it needs a laptop apply.
+
+## Where code goes
+Shared helpers already exist; use them, and extend the shared one when it's missing something. Don't copy-paste
+a helper (or a near-copy with a tweak) into a new file.
+- `host/lib/host_config.py`: config.json and settings, SSM parameters/secrets, boto3 clients, chat config,
+  time zone, `log()`, atomic JSON writes.
+- `host/lib/telegram_api.py` (Bot API calls), `telegram_format.py` (Markdown -> Telegram HTML, `notice()`).
+- `host/lib/accounts.py`: provider/account env, and `provider_script`/`start_chat` for calling provider.sh.
+- `host/lib/chat_turn.py`, `chat_reply.py`: running a chat turn and parsing provider_chat replies.
+- `host/lib/tracing.py`: trace ids and events. `host/lib/github_auth.py`: GitHub identity and PR calls.
+- `host/lib/common.sh`: shell helpers for provider.sh.
+- Prompts and agent rules are Markdown files next to the code that loads them (`host/lib/*.md`), not Python strings.
+A new module gets a line in the Layout above (tests/test_repo_tidy.py checks host/bin; keep host/lib listed too).
+
+## Dev jobs on this repo
+Background dev jobs (`agent-dev`) follow the generic `host/lib/dev-job-rules.md` / `review-rules.md`; these are
+this repo's details for them (and for anyone writing a PR here).
+- **Validation:** `make validate` (fmt, validate, ruff, shellcheck, tests) before committing. Say what was NOT
+  tested (e.g. "not run against real AWS/GitHub/Telegram").
+- **Deployment section of the PR description:**
+  - Only docs, tests, `.github/` or laptop-side `scripts/` changed: "No deploy needed".
+  - `host/` or `terraform/envs/prod` (or modules it uses) changed: "`/deploy <merge sha>` after merge"
+    (Telegram; or `make deploy` from the laptop). Say what it restarts: the chat bridge restarts on every host
+    deploy; the jobs worker restarts after the running job; the agent service (Remote Control sessions)
+    restarts only when the config/hostname, its own unit (`systemd/remote-agent.service`) or the active
+    provider's `provider.sh` changed (other units don't), and waits until the agent is idle unless the owner
+    uses "`/deploy <merge sha> now`". Say which one fits and why.
+  - Laptop-only steps, if any: `make apply ENV=deployer` (changes to `envs/deployer` or `modules/deployer`,
+    incl. the permissions boundary for new prod IAM permissions), `make apply ENV=account`,
+    `make telegram-setup`, `make github-pr-token`, new SSM secrets, etc.
+  - New always-billing AWS resources or cost changes.
+- **Reviewers** check that section against the diff: e.g. a change to the active provider's `provider.sh` or
+  `systemd/remote-agent.service` restarts the agent service and needs a restart note (other units don't);
+  Terraform IAM changes for prod roles may need the deployer boundary and a laptop `make apply ENV=deployer`;
+  docs-only changes need no deploy.
+- Jobs never deploy, apply Terraform or start/stop the host (Guardrails below).
 
 ## Guardrails
 Ask the owner before running `apply`, `deploy`, `start`, `stop`, `destroy`, or anything else that costs money or changes
