@@ -10,6 +10,9 @@ couldn't. The bridge is just a courier: the signature is the authority (host/bin
 Google Drive share taps ({"drive_approval": {...}}, same key, own signing domain) go to
 `sudo -n ra-drive --approval` the same way, and app request taps ({"app_approval": {...}}, own signing domain)
 to `sudo -n ra-app --approval` (a longer timeout: it may build a venv or run the app's apply step).
+A new GitHub repo the owner approved ({"repo_created": {"id", "owner", "name"}}, queued by the Lambda after it
+created the repo; nothing to sign: it only names a repo to clone) goes to `sudo -n ra-repo --created`, which
+clones it if it's one of the host's own waiting requests; the bridge sends the owner its outcome line.
 """
 
 import json
@@ -19,15 +22,17 @@ from host_config import log  # noqa: F401  (same directory)
 
 RA_EMAIL = "/usr/local/bin/ra-email"
 RA_DRIVE = "/usr/local/bin/ra-drive"
+RA_REPO = "/usr/local/bin/ra-repo"
 RA_APP = "/usr/local/bin/ra-app"
 
 
 def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
-                       failed="✉️ Email approval failed", timeout=300):
-    """Pass a signed approval to root-run ra-email (or ra-drive); tell the owner if the tool couldn't."""
+                       failed="✉️ Email approval failed", flag="--approval", timeout=300):
+    """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
+    owner if the tool couldn't, or what it reports when it doesn't notify them itself."""
     chat_id = body.get("chat_id")
     try:
-        p = runner(["sudo", "-n", tool, "--approval"], input=json.dumps(body[key]).encode(),
+        p = runner(["sudo", "-n", tool, flag], input=json.dumps(body[key]).encode(),
                    capture_output=True, timeout=timeout)
         out = p.stdout.decode("utf-8", "replace").strip().splitlines()
         try:
@@ -73,10 +78,16 @@ def run_app_approval(tg, body, runner=subprocess.run):
     run_email_approval(tg, body, runner, RA_APP, "app_approval", "🧾 App request failed", timeout=3600)
 
 
+def run_repo_created(tg, body, runner=subprocess.run):
+    """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
+    run_email_approval(tg, body, runner, RA_REPO, "repo_created", "📦 Cloning the new repo failed", "--created")
+
+
 def wanted(body):
     """True for the bodies relay() handles (the bridge runs them at once, never queued behind a turn)."""
     return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
-                                       or "app_approval" in body or bool(body.get("sendas_status")))
+                                       or "app_approval" in body or "repo_created" in body
+                                       or bool(body.get("sendas_status")))
 
 
 def relay(tg, body):
@@ -87,5 +98,7 @@ def relay(tg, body):
         run_drive_approval(tg, body)
     elif "app_approval" in body:
         run_app_approval(tg, body)
+    elif "repo_created" in body:
+        run_repo_created(tg, body)
     else:
         run_sendas_status(tg, body)

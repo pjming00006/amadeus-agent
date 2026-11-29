@@ -168,7 +168,7 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-drive", "ra-app", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
@@ -691,6 +691,90 @@ or move files to the trash (restorable for 30 days, logged). It could upload a s
 (the refusal list is a guardrail against mistakes and injected instructions, not a sandbox), but only into the
 bot's own Drive, which no one else sees without an approved share.
 
+### New GitHub repos (ra-repo)
+
+The agent can ask for a **new private** repo in the owner's GitHub account; the wake-bot Lambda creates it after
+the owner's tap. Unlike email and Drive, the powerful credential is not on the host at all: the host only asks and
+later clones.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"sudo ra-repo request NAME"| rr["/usr/local/bin/ra-repo<br/>(root)"]
+  rr -->|"agentctl repo-key owner/NAME"| key["~/.ssh/deploy_owner__NAME<br/>(new ed25519 key)"]
+  rr -->|"{repo_proposal: name, description, pubkey}"| lam["wake-bot Lambda"]
+  lam -->|"store: /name-wake/repo-proposals/ID<br/>(only the Lambda writes)"| ssm[("SSM")]
+  lam -->|"Create / Discard<br/>repo:c|d:ID:hash"| tg["Telegram (you)"]
+  tg -->|tap| lam
+  lam -->|"admin token (Lambda-only SecureString):<br/>GET /user · GET /repos/o/n = 404 ·<br/>POST /user/repos private · POST keys"| gh["GitHub"]
+  lam -->|"{repo_created: id, owner, name}"| q["SQS → chat bridge"]
+  q -->|"sudo -n ra-repo --created"| rr
+  rr -->|"agentctl clone owner/NAME"| ws["~/workspace/NAME"]
+```
+
+- **Request (host).** `ra-repo request NAME [--description TEXT]` (root, `python3 -I`, stdlib + system boto3)
+  checks NAME (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, not `*.git`) and the description (≤ 200 characters, one
+  line, no control or invisible characters), refuses if `~/workspace/NAME` exists, reads `github_owner` and the
+  function name from the bot's `/<name>/chat` parameter, makes (or reuses) the per-repo key with
+  `agentctl repo-key`, and invokes the Lambda with `{"repo_proposal": {name, description, pubkey}}`. It keeps
+  its own list in `/srv/agent/secrets/repo-pending/<id>.json` (root 0700) for `--list-pending`, `--discard ID`
+  (also tells the Lambda: `{"repo_discard": {id}}`) and to recognise the result later.
+- **Proposal (Lambda, `src/repo_create.py`).** Re-validates everything (same name rule; the public key must be
+  exactly one ed25519 key, comment dropped), needs the admin token to exist, allows at most 5 waiting requests and
+  one per name, and stores `{id, owner, name, description, pubkey, exp = now + 24 h, chat_id, message_id}` as a
+  plain String parameter under `/<name>-wake/repo-proposals/<id>` (free standard parameters; expired ones are
+  deleted at the next proposal). Only the Lambda role may write there (its policy + the permissions boundary);
+  the host role has no parameter writes and an explicit Deny on that path. The owner sees the repo, "Visibility:
+  private", the description, the key's SHA256 fingerprint and the expiry, with **✅ Create private repo** /
+  **🗑 Discard** buttons carrying `repo:<c|d>:<id>:<hash>` (hash: 128 bits of the SHA-256 of the canonical
+  proposal).
+- **Tap.** Checked like an email tap: the webhook secret re-read from SSM, the owner's user ID. Then the stored
+  proposal must exist, its hash must equal the button's, the tapped message's text must be the Lambda's own
+  rendering of that proposal (normalized like email previews; only Telegram's automatic entities, nothing
+  hidden), and the tapped button's label must be the action's own label. Only then is the parameter deleted
+  (DeleteParameter succeeds once: single use, even for two quick taps) and the expiry checked. Discard stops
+  there.
+- **Create (the only GitHub calls, allowlisted in `check_request()`, redirects not followed).** With the admin
+  token (`/<name>-wake/secrets/github-repo-admin-token`, read per tap): `GET /user` must be `github_owner`;
+  `GET /repos/<owner>/<name>` must be **404** (any other answer, including a 301 for a renamed repo's old name,
+  refuses); `POST /user/repos` with `private: true` (a constant; `auto_init: true`, the description); the
+  response must be that full name, private and owned by the owner, or no key is added; `POST
+  /repos/<owner>/<name>/keys` with the proposal's key (`read_only: false`, "remote-agent (aws)"). Then the
+  message gets the outcome (buttons removed) and `{"repo_created": {id, owner, name}}` is queued for the host,
+  waking it.
+- **Clone.** The bridge (`email_relay.py`) runs `sudo -n ra-repo --created`; it clones only a repo that is one of
+  its own waiting requests (same id, owner and name), with `agentctl clone`, and the bridge sends the outcome.
+
+**Threat model.** Assume the agent is prompt-injected. It can run `ra-repo` (so request any name, any number of
+times within the caps), invoke the Lambda directly with any payload, and use the bot token, so it can post any
+text with any buttons and any callback data in the owner's chat (`sendMessage`, `copyMessage`, editing its own
+messages). Why that still creates nothing without a genuine owner tap on a Lambda-rendered proposal:
+- Taps reach only the Lambda (Telegram's webhook, checked with the webhook secret the host can't read), and the
+  Lambda acts only on taps by the owner's user ID. The agent can't produce a tap; it can only try to get the
+  owner to tap something.
+- What gets created comes from the proposal stored in SSM, which only the Lambda writes and only after its own
+  checks, never from the message or the callback data. A button whose `repo:c:<id>:<hash>` names a stored
+  proposal works only under a message whose text is exactly that proposal's rendering (repo, "private",
+  description, key fingerprint, expiry) and on a button labelled "✅ Create private repo". So a decoy message
+  ("tap here for the summary") carrying a copied Create button does nothing, and neither does a genuine text
+  with a mislabelled button: whatever the owner tapped, they were looking at exactly the repo that gets made.
+  Hidden formatting (spoilers, text links, custom entities) is refused. Each proposal is used once and expires
+  after 24 h; a bogus tap doesn't use it up.
+- The host never holds the admin token: it lives only under the Lambda's secrets prefix, explicitly denied to
+  the host role (`DenyLambdaOnlySecrets`, as for the webhook secret and approval key), and the Lambda code is the
+  only thing that uses it, for four fixed calls. No code path on the Lambda deletes, renames, transfers or
+  reconfigures a repo, changes visibility or adds collaborators. (A Telegram `/deploy` could change the Lambda's
+  code, but deploys need the owner and the repo's reviewed history.)
+- **Existing repos are safe.** The agent could propose the name of an existing repo (or a renamed repo's old
+  name) hoping to get a write deploy key on it. The Lambda refuses unless `GET /repos/<owner>/<name>` is a 404;
+  if the token somehow can't see an existing repo, `POST /user/repos` fails with 422 and no key is added; and the
+  key is only ever added to the repo the same call just created, after checking the response's name, owner and
+  `private`. Other accounts and organisations are out of reach (`POST /user/repos`, `github_owner` must be the
+  token's user).
+- Worst case from the host: proposal spam (5 waiting, each one a message you can Discard) and, after a real
+  Create tap, a private repo with a write deploy key for this host, which is what you asked for. A leaked admin
+  token would be serious (it can delete repos), hence: Lambda-only, fine-grained, an expiration date, and it can
+  be revoked on GitHub at once.
+
 ### Apps with secrets (ra-app)
 
 Some of your own repos need real secrets (Plaid, a Google service account). The agent can edit and push those
@@ -817,18 +901,19 @@ A fork you modify is tier 0; merging upstream into it means reviewing the upstre
 rule ships to every agent in `host/lib/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
 `DEV_RULES`).
 
+
 ### Tracing
 
 Who asked for what, what it cost and what the agent did with the root tools, as JSON lines on the data volume.
 This is the one place the schema is written down (`v: 1` on every event); `host/lib/tracing.py` writes the
 agent-side events, the root tools carry their own small copy of the writer (they run as `python3 -I`, stdlib
-only, nothing imported from the bundle; `tests/test_tracing.py` checks the three copies match).
+only, nothing imported from the bundle; `tests/test_tracing.py` checks the copies match).
 
 ```mermaid
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive · ra-repo · ra-app (root)"]
   pc --> tg["tg-send (agent)"]
   pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
@@ -853,7 +938,7 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
-| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-repo, ra-app (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
@@ -1042,6 +1127,7 @@ flowchart TB
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
   kind -->|"button tap email:… / sendas:… / drive:…"| emailcb["sign the email approval, Bot/Me choice or Drive share (HMAC)<br/>→ queue for the host's ra-email / ra-drive"]
+  kind -->|"button tap repo:…"| repocb["check the stored proposal, create the private repo + deploy key on GitHub<br/>→ queue {repo_created} for ra-repo (clone)"]
   kind -->|"lambda: /sendas"| sendas["Bot / Me buttons<br/>(+ status request to the bridge if running)"]
   chatcb --> q
   emailcb --> q
@@ -1474,7 +1560,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive)). The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-repo, /usr/local/bin/ra-app` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
 
@@ -1556,7 +1642,7 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these five scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap, read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these six scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
@@ -1587,7 +1673,7 @@ us-west-2, on-demand prices, November 2026.
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
-| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`) | free | — |
+| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
 Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (about 140 MB of RAM for the first one). Monthly AWS total by how much the host is on:
@@ -1637,5 +1723,5 @@ passes $25 and $50 in a month.
 | Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
-| Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
+| Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-repo/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
 | Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

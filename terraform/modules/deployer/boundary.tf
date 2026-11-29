@@ -5,11 +5,11 @@
 #
 # It lists what the prod roles use today. If a new feature needs another
 # action, add it here and apply envs/deployer from the laptop first.
-# Size: ~5.3k of IAM's 6,144-character policy limit; keep additions small.
+# Size: ~5.5k of IAM's 6,144-character policy limit; keep additions small.
 
 data "aws_iam_policy_document" "boundary" {
   # The SSM agent on the host (AmazonSSMManagedInstanceCore) and parameter reads.
-  # No SendCommand, StartSession or parameter writes.
+  # No SendCommand, StartSession or parameter writes (except WakeBotRepoProposals below).
   statement {
     sid = "SsmAgentAndParameters"
     actions = [
@@ -41,6 +41,13 @@ data "aws_iam_policy_document" "boundary" {
       "ce:GetCostAndUsage", "ce:GetCostForecast",
     ]
     resources = ["*"]
+  }
+
+  # The wake bot keeps the agent's waiting new-repo requests (ra-repo) in its own SSM path.
+  statement {
+    sid       = "WakeBotRepoProposals"
+    actions   = ["ssm:PutParameter", "ssm:DeleteParameter"]
+    resources = ["arn:aws:ssm:*:${local.account}:parameter/${var.project}-wake/repo-proposals/*"]
   }
 
   # Power on/off: only this project's instances.
