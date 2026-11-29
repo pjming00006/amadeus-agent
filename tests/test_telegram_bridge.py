@@ -242,8 +242,10 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("reply to first", self.tg.texts(), "a killed turn sends nothing")
         self.assertIn("⏰ t1 · Daily\n\nreply to do the task", self.tg.texts())
         self.assertIn("reply to third", self.tg.texts())
-        self.assertEqual(self.chat_state(), {"agent": "fake", "account": "main", "session": None, "new_at": 9},
-                         "nothing saved from the killed turn")
+        chat = self.chat_state()
+        self.assertEqual({k: chat.get(k) for k in ("agent", "account", "session", "new_at", "history", "title")},
+                         {"agent": "fake", "account": "main", "session": None, "new_at": 9, "history": None,
+                          "title": None}, "nothing saved from the killed turn")
         self.pump(lambda: not self.sqs.messages)
 
     def test_new_does_not_stop_a_scheduled_task(self):

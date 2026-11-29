@@ -46,6 +46,12 @@ Email/Drive share approvals, /sendas taps and status requests (signed by the Lam
 Files ("file": photo/document metadata): lib/telegram_files.py; an album's photos (same
 "media_group_id") run as one turn: lib/chat_album.py. Replies/quotes ("reply_to"): lib/telegram_reply.py.
 
+Conversations (lib/conversations.py): a chat keeps every conversation, the current one inline. Replying to
+a message of another conversation (agent replies, task results, the owner's own messages are indexed by
+message_id) switches to it: a notice with a "stay" button goes out first, then the turn runs there. /here
+never switches, /where shows the current one. Idle notice with a "New conversation" button: lib/chat_idle.py.
+Those buttons, /here and /where: lib/bridge_controls.py (a Bridge mixin).
+
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
                                     runs in its own process group (/new kills it); prints one JSON line:
@@ -79,7 +85,7 @@ import boto3
 import accounts  # same directory
 import agent_memory  # same directory
 import chat_album  # same directory
-import chat_selection  # same directory
+import chat_idle, chat_selection, conversations  # noqa: E401  (same directory)
 from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
 from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
@@ -88,6 +94,7 @@ import host_config  # same directory
 import idle_stop  # same directory
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
 import tracing  # same directory
+from bridge_controls import Controls  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -212,6 +219,8 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
+    if turn is not None:
+        turn.metrics = tracing.metrics_from_reply(out)  # context size for the idle notice (lib/chat_idle.py)
     return result
 
 
@@ -284,10 +293,19 @@ def handle(tg, allowed, state, msg, turn=None):
 
     task = msg.get("task")
     if task:
-        run_task(tg, agents, msg, task)
+        run_task(tg, agents, msg, task, state, turn.lock)
         return
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
+        return
+    if msg.get("command") == "stay":  # lib/bridge_controls.py went back; run the same text here
+        r = msg.get("rerun") or {}
+        with turn.lock:
+            if turn.aborted or older_than_new(state, key, turn):
+                return
+            sel = current_selection(state, key)
+        chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), r.get("images") or [],
+                  r.get("need"))
         return
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
@@ -298,25 +316,79 @@ def handle(tg, allowed, state, msg, turn=None):
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
             return
-        chat = state.setdefault(key, new_chat())
-        agent, session, account = chat["agent"], chat["session"], chat_account(chat)
+        sw, note = route_reply(state, key, msg, turn, agents)
+        agent, session, account = current_selection(state, key)
+    if note:  # the switch notice goes out before anything runs
+        tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
     # An album is photos or documents only (Telegram doesn't mix them), so one feature covers it.
     images, need = [], (telegram_files.needed_feature(file) if file else None)
     if file:
         now = telegram_files.local_now(TIMEZONE)
         text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents, agent_features, now)
         if text is None:
-            return
+            return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
     text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
+    back = sw and keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need)
+    if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
+        sw, (agent, session, account) = None, back
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
+    chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
 
-    trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": len(files)}
+
+def current_selection(state, key):
+    """(agent, session, account) of the chat's current conversation (made one if new). Caller holds the lock."""
+    chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
+    return chat["agent"], chat["session"], chat_account(chat)
+
+
+def route_reply(state, key, msg, turn, agents):
+    """An owner message replying to another conversation's message switches to it (lib/conversations.py).
+    -> (switch id or None, (notice, buttons) or None). Caller holds the lock."""
+    chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
+    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, lambda a, acct: (
+        chat_selection.choose(None, agents, a, acct if acct != accounts.DEFAULT else None, default_agent())))
+    if sw:
+        save_state(state)
+        log(f"chat {key}: a reply switched to conversation {chat.get('conv_id')}")
+    return sw, note
+
+
+def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need):
+    """Keep the switched turn's prompt for its stay button. -> the (agent, session, account) to run
+    in when a stay tap came first (while the file downloaded): it went back now and said so."""
+    with turn.lock:
+        back = None if turn.aborted else conversations.keep_prompt(state.get(key) or {}, sw, text, brief, images,
+                                                                  need)
+        sel = current_selection(state, key) if back else None
+        save_state(state)
+    if back:
+        tg.send(msg["chat_id"], f"好的，留在「{back[1]}」，在这里回答。" if text is not None else f"好的，回到「{back[1]}」。")
+    return sel
+
+
+def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0):
+    """One chat turn in the chat's current conversation sel = (agent, session, account): run, save,
+    reply, index the messages. sw: this turn switched conversations (reply-switch); if the session
+    there can't be resumed or is at its usage limit, it goes back and runs in the previous one."""
+    agent, session, account = sel
+    trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": attachments}
     session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images, account, trace)
+    if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
+        with turn.lock:
+            back = None if turn.aborted else conversations.go_back(state.get(key) or {}, sw)
+            if back:
+                save_state(state)
+                sel = current_selection(state, key)
+        if back:
+            why = limit_note(agent, limit) if limit is not None else f"{agent} 的会话已无法恢复"
+            tg.send(msg["chat_id"], f"↪️ 「{back[0]}」{why}，已回到「{back[1]}」在这里回答。")
+            chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, None, attachments)
+            return
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
-    fb = pick_fallback(agent, agents, account) if limit is not None and not turn.aborted else (None, None)
+    fb = pick_fallback(agent, chat_agents(), account) if limit is not None and not turn.aborted else (None, None)
     with turn.lock:
         if turn.aborted:  # /new threw this turn away while it ran
             log(f"chat {key}: turn stopped by /new; nothing sent or saved")
@@ -332,11 +404,25 @@ def handle(tg, allowed, state, msg, turn=None):
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             remember(chat, "user", brief)
             remember(chat, "assistant", reply, agent)
+        conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
+                                    chat_idle.context_of(turn.metrics) if limit is None else None)
         save_state(state)
     if limit is not None:
         offer_fallback(tg, msg, agent, limit, fb, account)
-        return
-    tg.send(chat_id, labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
+        ids = []
+    else:
+        ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
+    index_messages(state, key, turn.lock, conv, [msg.get("message_id"), *(ids or [])])
+
+
+def index_messages(state, key, lock, conv, ids):
+    """Index a conversation's Telegram messages (lib/conversations.py)."""
+    ids = [i for i in ids if i]
+    if ids:
+        with lock:
+            chat = state.setdefault(key, {})
+            conversations.index(chat, ids, conv)
+            save_state(state)
 
 
 def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None):
@@ -404,9 +490,9 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             same = account == old_account
             history = list(old.get("history") or []) if same else []
             last = stalled.get("text")
-            state[key] = dict(new_chat(agent, account), history=list(history))
-            if old.get("new_at"):
-                state[key]["new_at"] = old["new_at"]
+            # The limited conversation is parked (reachable by reply); the new one keeps its title.
+            conversations.start_new(state.setdefault(key, {}), agent, account, title=old.get("title"),
+                                    history=list(history))
             save_state(state)
     if refused:
         tg.send(chat_id, f"{agent} can't read {refused}, so it can't answer that file. Still chatting with "
@@ -446,8 +532,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             if last:
                 remember(chat, "user", stalled.get("brief") or last)
             remember(chat, "assistant", reply, agent)
+        conv = conversations.record(chat, default_agent(), last, chat_idle.context_of(turn.metrics)
+                                    if limit is None else None)
         save_state(state)
-    tg.send(chat_id, labeled(agent, reply, account), markdown=True)
+    index_messages(state, key, turn.lock, conv, tg.send(chat_id, labeled(agent, reply, account), markdown=True) or [])
 
 
 def older_than_new(state, key, turn):
@@ -474,7 +562,7 @@ def new_conversation(state, key, text, agents, sent=0, picked=None):
     which validates before it stops anything). The caller holds the state lock."""
     want, want_account, rest = parse_new(text, agents)
     agent, account = picked or chat_selection.choose(state.get(key), agents, want, want_account, default_agent())
-    state[key] = new_chat(agent, account)
+    conversations.start_new(state.setdefault(key, {}), agent, account)  # the old one stays reachable by reply
     if sent:
         state[key]["new_at"] = sent
     save_state(state)
@@ -499,8 +587,10 @@ def agent_report(chat, agents, features=None, checker=None):
 #           checks logins (seconds) on its own short-lived thread
 #   report  local reads, well under a second: answered inline
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
+#   here    queues its text as a chat message that never switches conversations; where: inline
+# (Their handlers and the conversation buttons: lib/bridge_controls.py.)
 COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
-            "stopjob": "report", "usage": "slow"}
+            "stopjob": "report", "usage": "slow", "here": "here", "where": "where"}
 
 
 def command_name(text):
@@ -527,12 +617,13 @@ def job_command(text):
     return dev_jobs.telegram_command(text)
 
 
-def run_task(tg, agents, msg, task):
+def run_task(tg, agents, msg, task, state=None, lock=None):
     """A scheduled task fired: fresh conversation, labeled reply. Agent "auto" (or none) is
     the default agent now, not when the task was created. It runs on the task's account
     (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
     hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
-    to tap them). A follow-up's run gets RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing."""
+    to tap them). A follow-up's run gets RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing.
+    The result's conversation is registered (parked) in the chat state: replying to it continues it."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
     kind = "followup" if task.get("kind") == "followup" else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
@@ -545,8 +636,8 @@ def run_task(tg, agents, msg, task):
     log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
     trace = {"trace_id": tracing.new_trace_id(), "entry": "scheduled", "task_id": str(task.get("id") or ""),
              "attachments": 0}
-    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account, trace=trace,
-                                task_kind=kind)
+    session, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
+                                      trace=trace, task_kind=kind)
     note = ""
     if limit is not None:
         hit = limit_note(agent, limit)
@@ -559,8 +650,8 @@ def run_task(tg, agents, msg, task):
             return
         log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
         account = fb_account
-        _, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                    trace=dict(trace, fallback=True), task_kind=kind)
+        session, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
+                                          trace=dict(trace, fallback=True), task_kind=kind)
         if limit is not None:
             tg.send(chat_id, f"{label}\n\nDidn't run: {hit}, and {limit_note(fb, limit)} too.")
             return
@@ -568,7 +659,12 @@ def run_task(tg, agents, msg, task):
     if no_update(reply):
         log(f"task {task.get('id')}: {NO_UPDATE}, nothing sent")
         return
-    tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}", markdown=True)
+    ids = tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}", markdown=True) or []
+    if session and ids and state is not None:
+        with lock:
+            conversations.add_task(state.setdefault(str(chat_id), {}), task, agent, account, session, prompt, reply,
+                                   ids, TIMEZONE)
+            save_state(state)
 
 
 # --- Main loop -----------------------------------------------------------------
@@ -601,7 +697,9 @@ def run_task(tg, agents, msg, task):
 #     SQS as the pending turn for <message> (if the bridge restarts first, the /new is simply
 #     done again).
 
-class Bridge:
+class Bridge(Controls):
+    tb = sys.modules[__name__]  # bridge_controls reaches this module's functions through it
+
     def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None):
         self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
         # idle_stop marker (None: don't keep one, e.g. tests); activity() -> the default
@@ -645,6 +743,7 @@ class Bridge:
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
+                self.idle_tick()
             except Exception as e:  # noqa: BLE001
                 log(f"poll error (retrying in {backoff} s): {e!r}")
                 time.sleep(backoff)
@@ -676,7 +775,12 @@ class Bridge:
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if not task and not body.get("file") and text.startswith("/"):  # a file's caption is never a command
+        if body.get("command") in ("stay", "idle_new"):  # conversation buttons: answered now
+            self.button(body, mid, receipt, sent)
+            return
+        if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption
+            body = dict(body, text="".join(text.split(None, 1)[1:]), here=True)
+        elif not task and not body.get("file") and text.startswith("/"):  # other captions are never commands
             try:
                 self.command(body, text, mid, receipt, sent)
             except Exception as e:  # noqa: BLE001
@@ -708,110 +812,14 @@ class Bridge:
             log(f"ignored command from user {body.get('user_id')}")
             return
         how = COMMANDS.get(command_name(text))
-        if how == "new":
-            self.cmd_new(body, text, mid, receipt, sent)
+        if how in ("new", "here"):  # may queue a turn: keep the SQS message until it runs
+            getattr(self, f"cmd_{how}")(body, text, mid, receipt, sent)
             return
         self.delete(receipt)
         if how is None:
             self.tg.send(body["chat_id"], UNKNOWN)
             return
         getattr(self, f"cmd_{how}")(body["chat_id"], text)
-
-    def chat_copy(self, chat_id):
-        with self.lock:
-            return dict(self.state.get(str(chat_id)) or {})
-
-    def cmd_agent(self, chat_id, text):  # login checks take seconds: own thread, like /usage
-        chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
-        threading.Thread(target=self.answer, args=(chat_id, "/agent", agent_report, chat, chat_agents()),
-                         daemon=True).start()
-
-    def answer(self, chat_id, name, fn, *args):
-        try:
-            self.tg.send(chat_id, fn(*args))
-        except Exception as e:  # noqa: BLE001
-            log(f"error answering {name}: {e!r}")
-
-    def cmd_report(self, chat_id, text):
-        self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
-
-    def cmd_slow(self, chat_id, text):
-        args = (chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
-        threading.Thread(target=self.answer_fast, args=args, daemon=True).start()
-
-    def cmd_new(self, body, text, mid, receipt, sent):
-        """/new [agent] [account] [message]: one conversation per chat, so this throws away
-        whatever is unfinished right now: the chat's running turn and its waiting messages
-        (sent before this /new). Scheduled task runs and dev jobs aren't touched. Other chats
-        aren't either: each has its own agent and account. An account that can't be used is
-        refused before anything is thrown away."""
-        chat_id = body["chat_id"]
-        key, agents, dropped, stopped = str(chat_id), chat_agents(), [], False
-        w_agent, w_account, rest = parse_new(text, agents)
-        with self.lock:
-            new_at = (self.state.get(key) or {}).get("new_at") or 0
-            if sent and sent <= new_at:
-                # Older than the chat's latest /new (SQS reordering), or this very /new again
-                # after a bridge restart: never reset a conversation a newer message started.
-                # A repeated "/new <message>" whose message hasn't run yet still queues it.
-                # Checked before the account: a replay was valid when it was applied.
-                rest = rest if sent == new_at else ""
-                if rest:
-                    with self.cond:
-                        self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
-                        self.cond.notify()
-                else:
-                    self.delete(receipt)
-                log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
-                return
-            try:  # before anything is stopped or dropped: a refused /new changes nothing
-                picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, default_agent())
-            except ValueError as e:
-                self.delete(receipt)
-                self.tg.send(chat_id, f"Nothing changed: {e}\n{chat_selection.NEW_USAGE}")
-                return
-            with self.cond:
-                cur = self.current
-                if cur and cur.key == key and cur.kind == "chat" and not cur.committed:
-                    cur.abort()
-                    if cur.sent <= sent:
-                        stopped = True
-                    else:
-                        # Sent after this /new but received first (SQS doesn't keep order):
-                        # it belongs to the new conversation, so run it again there. Its SQS
-                        # message is already deleted, so this copy lives in memory only.
-                        self.pending[f"rerun-{mid}"] = {"handle": None, "sent": cur.sent, "body": cur.body}
-                        self.cond.notify()
-                for other, item in list(self.pending.items()):
-                    b = item["body"]
-                    if str(b.get("chat_id")) == key and not b.get("task") and item["sent"] <= sent:
-                        del self.pending[other]
-                        self.done.append(other)
-                        dropped.append(item["handle"])
-            want, account, rest = new_conversation(self.state, key, text, agents, sent, picked)
-            if rest:  # the message after /new is the conversation's first turn
-                with self.cond:
-                    self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
-                    self.cond.notify()
-        for h in dropped:
-            if h:  # None: an in-memory re-run (see above), nothing in SQS
-                self.delete(h)
-        if not rest:
-            self.delete(receipt)
-        reply = f"New conversation with {accounts.label(want, account)}."
-        if stopped:
-            reply += " Stopped the unfinished reply."
-        if dropped:
-            reply += f" Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}."
-        log(f"chat {key}: /new with {accounts.label(want, account)}{', stopped a turn' if stopped else ''}"
-            f"{f', dropped {len(dropped)}' if dropped else ''}")
-        self.tg.send(chat_id, reply)
-
-    def answer_fast(self, chat_id, text, note, chat):
-        try:
-            self.tg.send(chat_id, fast_reply(text, note, chat))
-        except Exception as e:  # noqa: BLE001
-            log(f"error answering {text.split()[0]}: {e!r}")
 
     def bridge_note(self):
         """One line for /host about the chat queue (read without the lock: display only)."""
@@ -823,6 +831,8 @@ class Bridge:
         return f"Chat: agent turn running {mins}m{f', {waiting} waiting' if waiting else ''}"
 
     def delete(self, receipt):
+        if not receipt:  # an in-memory message (a re-run): nothing in SQS
+            return
         try:
             self.sqs.delete_message(QueueUrl=self.queue_url, ReceiptHandle=receipt)
         except Exception as e:  # noqa: BLE001

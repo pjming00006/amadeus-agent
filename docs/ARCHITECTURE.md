@@ -967,18 +967,19 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"every /command: /new /agent /host /usage /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
+  main -->|"every /command: /new /agent /where /host /usage /jobs /job /stopjob,<br/>stay / New conversation taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
   pending --> worker["worker thread<br/>one agent turn at a time"]
   worker -->|"delete, then provider_chat<br/>(own process group)"| tg
 ```
 
-- `/new [agent] [message]` takes effect at once, even mid-turn: there's one conversation per chat, so the
+- `/new [agent] [message]` takes effect at once, even mid-turn: there's one current conversation per chat, so the
   bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
   sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
   messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
-  message) and replies "New conversation with X" ("Stopped the unfinished reply." if one was killed). A
+  message; the old conversation is parked, reachable by reply) and replies "New conversation with X"
+  ("回复旧消息可切回。" when the old one had anything, "Stopped the unfinished reply." if one was killed). A
   message after `/new` becomes the next turn. The chat queue is a standard SQS queue (no ordering), so
   `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
   chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
@@ -1009,8 +1010,9 @@ flowchart LR
 - Commands are deleted on receipt and answered. `/new <message>` instead stays in SQS as the pending turn
   for `<message>`; if the bridge restarts before it runs, the `/new` is simply done again.
 
-The bridge keeps one conversation per chat in `~/.local/state/remote-agent/telegram-chats.json` and
-continues it with `--resume` until you send `/new`. Next to it, each chat keeps its last 10 messages
+The bridge keeps each chat's conversations in `~/.local/state/remote-agent/telegram-chats.json` and
+continues the current one with `--resume` until you send `/new` or reply to another one's message
+([Conversations](#conversations-reply-to-switch)). Next to it, each chat keeps its last 10 messages
 (user and agent, each cut to 1500 characters) for a usage-limit handoff.
 
 ### Files (photos and documents)
@@ -1075,6 +1077,56 @@ owner's instructions:
 It's context only: the Lambda and the bridge route slash commands from the owner's own `text`, never from
 the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
 characters, so a usage-limit handoff still shows what the owner asked.
+
+### Conversations (reply-to-switch)
+
+`reply_to` also carries the replied-to `message_id` (messages in this chat only). The chat state
+(`host/lib/conversations.py`) keeps every conversation of a chat: the current one inline (the `agent`,
+`account`, `session`, `history`, `stalled` keys the bridge has always used, plus `conv_id`, `title`, `created`,
+`last_active`, `last_reply`, `ctx`), the others parked under `convs`, and an index `msgs`
+(`message_id -> [conv_id, time]`). `telegram_api.Telegram.send()` returns the sent message ids, so the bridge
+indexes the owner's message and every part of the agent's reply after each turn, and a scheduled run's result
+(its session becomes a parked conversation titled "⏰ <summary> <MM/DD>"; a `NO_UPDATE` run sends and registers
+nothing). Notices, buttons and command answers aren't indexed. Pruning: entries older than 30 days or beyond 400
+per chat; a parked conversation no entry points at is dropped. An old single-session chat is migrated on first
+use (it becomes the current conversation).
+
+```mermaid
+flowchart TD
+  msg["owner message with reply_to.message_id"] --> idx{"msgs[message_id]"}
+  idx -->|"none, current conversation, or /here"| cur["run in current conversation,<br/>quote as context"]
+  idx -->|"another conversation"| ok{"agent installed, account usable,<br/>session known?"}
+  ok -->|no| fb["notice: why not; run in current"]
+  ok -->|yes| sw["make it current; notice ↩️ + 留在原对话 button<br/>(sent before the turn); run there"]
+  sw -->|"resume error / usage limit"| back["switch back, say why, run in previous"]
+  sw -.->|"tap chat:stay:&lt;id&gt; (Lambda → SQS)"| stay["main thread: abort the switched turn (like /new),<br/>switch back, queue the same prompt there"]
+```
+
+The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
+`handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
+them at once (`host/lib/bridge_controls.py`). A stay tap is out of date once the owner sent another chat message
+(`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
+switched turn's prompt is ready (its file still downloading) sets `stay` on the switch record; `handle()` then
+goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
+file couldn't be received; a later tap on such a switch, `no_turn`, also just goes back). `/here <text>` is
+queued like a chat message flagged `here` (never switches; also as a file's caption, the one caption that is a
+command); `/where` is answered inline.
+
+### Idle-conversation notice
+
+`Bridge.idle_tick()` (main loop, every 30 s, not in the first 90 s after a start so a message that woke the host
+arrives first) sends one silent message (`disable_notification`) when the current conversation's last reply is
+`chat_idle_notice_minutes` old (`agent_settings`, default 30, 0 = off), the owner sent no chat message since it
+(`owner_sent`, so one that hit the usage limit or ended early counts too), nothing of that chat runs or waits, it
+has a session, and the last turn's context was at least 50k tokens (`host/lib/chat_idle.py`; unknown size:
+sent without numbers). Context ≈ prompt tokens per model call of the last turn (input + cache reads + cache
+writes / `num_turns`), cost = its `total_cost_usd`, both from the `metrics` provider_chat reports. Codex reports
+`num_turns: null` and its usage sums every model call of the turn, so its size is unknown (and its cost too):
+its notices have no numbers and the 50k skip doesn't apply. The notice is
+recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
+reply starts a new idle period. Its **New conversation** button (`chat:idlenew:<time>`) is `/new <agent>
+<account>` while all three still match, the owner sent nothing since the notice and nothing runs or waits;
+otherwise "out of date".
 
 ### How agent replies look (Markdown → Telegram HTML)
 
