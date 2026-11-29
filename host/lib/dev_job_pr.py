@@ -1,6 +1,6 @@
 """Dev jobs (lib/dev_jobs.py): the PR description and the reviewer's verdict.
 
-The dev agent's final reply is the PR body (## Why / What / Validation / Deployment, see DEV_RULES);
+The dev agent's final reply is the PR body (## Why / What / Validation / Deployment, see lib/dev-job-rules.md);
 pr_body() adds the task and footer, or wraps a reply without the format. parse_review() reads the
 reviewer's fenced JSON verdict; format_findings() turns it into text for the PR and the next dev session.
 """

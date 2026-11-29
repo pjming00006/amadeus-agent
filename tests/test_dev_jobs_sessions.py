@@ -42,7 +42,10 @@ class FakeAuth:
         return None
 
 
-class FixRoundSessionTest(unittest.TestCase):
+class JobHarness(unittest.TestCase):
+    """A Runner in a temp dir with fake git (fake_git), fake provider_chat (self.replies, in order;
+    each call recorded in self.calls) and FakeAuth. No tests of its own: test_dev_jobs_runner reuses it."""
+
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
@@ -98,6 +101,8 @@ class FixRoundSessionTest(unittest.TestCase):
             verdict, _ = runner.run()
         return job, verdict
 
+
+class FixRoundSessionTest(JobHarness):
     def test_fix_round_starts_a_fresh_self_contained_session(self):
         job, verdict = self.run_job()
         self.assertEqual(verdict, "approve")
@@ -251,9 +256,25 @@ class ProviderGuardTest(unittest.TestCase):
 
 class RulesTextTest(unittest.TestCase):
     def test_dev_and_review_rules(self):
-        for rules in (dev_jobs.DEV_RULES, dev_jobs.REVIEW_RULES):
+        for path in (dev_jobs.DEV_RULES_FILE, dev_jobs.REVIEW_RULES_FILE):
+            rules = path.read_text()
             self.assertIn("Don't call other agent CLIs such as codex or claude", rules)
             self.assertIn("your own subagents are fine", rules)
+            # Generic: dev jobs also run on other repos, whose own AGENTS.md / CLAUDE.md hold their rules.
+            self.assertIn("AGENTS.md and CLAUDE.md", rules)
+            for remote_agent_only in ("systemd/", "provider.sh", "ENV=deployer", "/deploy <merge sha>"):
+                self.assertNotIn(remote_agent_only, rules)
+        self.assertIn("patch-style duplication", dev_jobs.REVIEW_RULES_FILE.read_text())
+
+    def test_placeholders_are_filled(self):
+        dev = dev_jobs.load_rules(dev_jobs.DEV_RULES_FILE, branch="agent/x-abcdef", repo="o/r")
+        review = dev_jobs.load_rules(dev_jobs.REVIEW_RULES_FILE, branch="agent/x-abcdef", repo="o/r",
+                                     base_ref="origin/main")
+        self.assertIn("branch `agent/x-abcdef` of o/r", dev)
+        self.assertIn("git diff origin/main...HEAD", review)
+        self.assertIn('{"verdict": "approve" | "changes"', review)  # literal braces survive
+        for text in (dev, review):
+            self.assertNotRegex(text, r"\{[A-Z_]+\}")
 
     def test_chat_and_task_instructions(self):
         text = (ROOT / "host/lib/agent-tasks.md").read_text()
