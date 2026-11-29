@@ -15,11 +15,17 @@ It connects to the address it checked, so DNS rebinding can't swap it afterwards
 
 Supported: HTTP CONNECT (https, git over https, pip, npm, cargo, go...) and plain absolute-URI
 HTTP requests. Not supported: raw TCP to other ports, UDP, DNS lookups inside the sandbox
-(proxy-aware tools don't need them). Each decision is logged (one line per connection).
+(proxy-aware tools don't need them). Each decision is logged (one line per connection, control
+characters escaped so the sandbox can't forge lines).
+
+The proxy runs in ra-sandbox's own process, outside the sandbox's cgroup and limits, so it bounds
+what the sandbox can make it hold: at most MAX_CONNECTIONS connections at once (more are closed at
+once and counted as refused), and a request head must arrive within HEAD_TIMEOUT in total.
 """
 
 import ipaddress
 import os
+import re
 import socket
 import threading
 import time
@@ -29,6 +35,27 @@ ALLOWED_PORTS = frozenset({80, 443})
 METADATA_ADDRESSES = ("169.254.169.254", "fd00:ec2::254")
 MAX_HEAD = 64 * 1024
 CONNECT_TIMEOUT = 15
+HEAD_TIMEOUT = 20  # seconds for the whole request head, not per recv
+MAX_CONNECTIONS = 32  # each is one thread here (two while tunnelling)
+HOSTNAME_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9_.])?\.?")
+METHOD_RE = re.compile(r"[A-Z]{1,16}")
+
+
+def printable(text, limit=300):
+    """text with control/non-printable characters escaped (\\n, \\x1b...), cut to limit: safe for one log line."""
+    text = str(text)[:limit]
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
+def check_host(host):
+    """host if it's a DNS name or an IP literal; ValueError otherwise (spaces, control characters, ...)."""
+    if HOSTNAME_RE.fullmatch(host):
+        return host
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise ValueError("bad host") from None
+    return host
 
 
 def address_allowed(ip):
@@ -70,13 +97,17 @@ def split_host_port(text, default_port):
         host, port = text, ""
     if not host:
         raise ValueError("no host")
-    return host, int(port) if port else default_port
+    if port and not port.isdigit():
+        raise ValueError("bad port")
+    return check_host(host), int(port) if port else default_port
 
 
 def parse_head(head):
     """Request head bytes -> (method, host, port, bytes to send upstream or None for CONNECT)."""
     lines = head.split(b"\r\n")
     method, target, version = lines[0].decode("latin-1").split(" ", 2)
+    if not METHOD_RE.fullmatch(method):
+        raise ValueError("bad method")
     if method.upper() == "CONNECT":
         host, port = split_host_port(target, 443)
         return method, host, port, None
@@ -118,7 +149,9 @@ class Proxy:
         self.resolver = resolver
         self.allowed = 0
         self.refused = 0
+        self.busy = 0  # connections closed because MAX_CONNECTIONS were open
         self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(self.path)
         os.chmod(self.path, 0o600)
@@ -141,7 +174,22 @@ class Proxy:
                 conn, _ = self.server.accept()
             except OSError:
                 return
-            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+            if not self._slots.acquire(blocking=False):
+                with self._lock:
+                    self.refused += 1
+                    self.busy += 1
+                    if self.busy == 1:  # one line, not one per connection
+                        self.log(f"{time.strftime('%H:%M:%S')} REFUSE {MAX_CONNECTIONS} connections already open"
+                                 " (further ones are closed and only counted)")
+                conn.close()
+                continue
+            threading.Thread(target=self._handle_slot, args=(conn,), daemon=True).start()
+
+    def _handle_slot(self, conn):
+        try:
+            self._handle(conn)
+        finally:
+            self._slots.release()
 
     def _record(self, ok, line):
         with self._lock:
@@ -149,14 +197,18 @@ class Proxy:
                 self.allowed += 1
             else:
                 self.refused += 1
-        self.log(f"{time.strftime('%H:%M:%S')} {'ALLOW' if ok else 'REFUSE'} {line}")
+        self.log(f"{time.strftime('%H:%M:%S')} {'ALLOW' if ok else 'REFUSE'} {printable(line)}")
 
     def _handle(self, conn):
         upstream = None
         try:
-            conn.settimeout(30)
+            deadline = time.monotonic() + HEAD_TIMEOUT
             head = b""
             while b"\r\n\r\n" not in head:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return
+                conn.settimeout(left)
                 chunk = conn.recv(8192)
                 if not chunk:
                     return
@@ -176,7 +228,7 @@ class Proxy:
                 addrs = self.resolver(host, port)
             except PermissionError as e:
                 self._record(False, f"{method} {target}: {e}")
-                conn.sendall(f"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nX-Ra-Sandbox: {e}\r\n\r\n".encode())
+                conn.sendall(f"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nX-Ra-Sandbox: {printable(e)}\r\n\r\n".encode())
                 return
             except (OSError, UnicodeError) as e:
                 self._record(False, f"{method} {target}: {e}")

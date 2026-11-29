@@ -24,6 +24,7 @@ import json
 import os
 import pathlib
 import re
+import stat
 import tomllib
 
 READ_LIMIT = 1024 * 1024
@@ -95,7 +96,11 @@ def walk(root):
 
 
 def read_head(path, n=READ_LIMIT):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    # O_NONBLOCK: a FIFO swapped in after the is_file() check must not hang the review.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return b""
     with os.fdopen(fd, "rb") as f:
         return f.read(n)
 
@@ -258,6 +263,9 @@ def render(report, meta=None):
     if meta:
         out += [f"repo:    {meta.get('url')}", f"commit:  {meta.get('sha')}"
                 + (f" (asked for {meta['ref']})" if meta.get("ref") else ""), f"fetched: {meta.get('fetched_at')}"]
+        if re.fullmatch(r"[0-9a-f]{40}", meta.get("ref") or ""):
+            out.append("warning: fetched by commit SHA; GitHub also serves commits that exist only in a fork of "
+                       "this repo, so tell the owner the commit's origin wasn't verified")
     out += [f"files:   {report.files} ({report.size / 1024:.0f} KiB)"
             + (f", {len(benign)} images/fonts/media" if benign else ""), ""]
     order = ["install/build hooks", "URL/git dependencies", "download-and-execute", "obfuscation", "binaries",

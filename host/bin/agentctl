@@ -793,6 +793,9 @@ cmd_idle_check() {
   if systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null | grep -q .; then
     last=$now; busy=1
   fi
+  # A third-party repo is running in ra-sandbox (an I/O-bound install or a demo server can stay under
+  # the load threshold); its own --time limit (default 30 min) ends it.
+  if pgrep -u "$AGENT_USER" -f 'ra-sandbox run ' >/dev/null; then last=$now; busy=1; fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
   if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; busy=1; fi

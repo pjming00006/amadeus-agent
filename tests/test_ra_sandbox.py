@@ -80,6 +80,16 @@ class AddressPolicyTest(unittest.TestCase):
         self.assertEqual(up, b"GET /a?b HTTP/1.1\r\nHost: example.org")
         with self.assertRaises(ValueError):
             sandbox_net.parse_head(b"GET /relative HTTP/1.1")
+        # Hosts must be a DNS name or an IP literal: no control characters to forge net.log lines.
+        for bad in (b"CONNECT evil\n12:00:00 ALLOW x:443 HTTP/1.1", b"CONNECT a\tb:443 HTTP/1.1",
+                    b"CONNECT x\x1b[2J:443 HTTP/1.1", b"CONNECT x:44a HTTP/1.1", b"conn\nect x:443 HTTP/1.1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                sandbox_net.parse_head(bad)
+        self.assertEqual(sandbox_net.parse_head(b"CONNECT [2001:db8::1]:443 HTTP/1.1")[1], "2001:db8::1")
+
+    def test_printable(self):
+        self.assertEqual(sandbox_net.printable("a\nb\x1bc\td"), "a\\nb\\x1bc\\td")
+        self.assertEqual(len(sandbox_net.printable("x" * 500)), 300)
 
 
 class ProxyTest(unittest.TestCase):
@@ -153,6 +163,46 @@ class ProxyTest(unittest.TestCase):
     def test_malformed(self):
         data, _ = self.ask(b"HELLO\r\n\r\n")
         self.assertTrue(data.startswith(b"HTTP/1.1 400"))
+        data, _ = self.ask(b"CONNECT evil\n12:00:00 ALLOW fake:443 HTTP/1.1\r\n\r\n")
+        self.assertTrue(data.startswith(b"HTTP/1.1 400"))
+        self.assertTrue(all("\n" not in ln and "fake" not in ln for ln in self.lines), self.lines)
+
+    def connect_idle(self):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(os.path.join(self.dir, "p.sock"))
+        self.addCleanup(s.close)
+        return s
+
+    def test_connection_cap(self):
+        before = threading.active_count()
+        held = [self.connect_idle() for _ in range(sandbox_net.MAX_CONNECTIONS + 20)]
+        # The extra ones are closed by the proxy (EOF), the first MAX_CONNECTIONS stay open.
+        closed = 0
+        for s in held[sandbox_net.MAX_CONNECTIONS:]:
+            try:
+                closed += s.recv(1) == b""
+            except OSError:
+                closed += 1
+        self.assertEqual(closed, 20)
+        self.assertLessEqual(threading.active_count() - before, sandbox_net.MAX_CONNECTIONS)
+        self.assertEqual(self.proxy.busy, 20)
+        self.assertEqual(sum("already open" in ln for ln in self.lines), 1)
+        for s in held:
+            s.close()
+
+    def test_head_deadline_is_total_not_per_recv(self):
+        old = sandbox_net.HEAD_TIMEOUT
+        sandbox_net.HEAD_TIMEOUT = 0.5
+        self.addCleanup(setattr, sandbox_net, "HEAD_TIMEOUT", old)
+        s = self.connect_idle()
+        for _ in range(6):  # trickle a byte every 0.2 s: never idle for long, still cut off
+            try:
+                s.sendall(b"C")
+            except OSError:
+                break
+            threading.Event().wait(0.2)
+        self.assertEqual(s.recv(1), b"")
 
 
 class FakeRepoMixin:
@@ -247,7 +297,10 @@ class CliTest(FakeRepoMixin, unittest.TestCase):
         finally:
             del os.environ["RA_SANDBOX_NO_SYSTEMD"]
         self.assertEqual(how, "rlimit")
-        self.assertEqual(prefix, ["prlimit", "--core=0", "--cpu=60", f"--data={1 << 30}", "--"])
+        self.assertEqual(prefix[:3], ["prlimit", "--core=0", f"--cpu={60 * (os.cpu_count() or 1)}"])
+        self.assertRegex(prefix[3], r"^--nproc=\d+$")
+        self.assertGreaterEqual(int(prefix[3].split("=")[1]), 512 + 1)
+        self.assertEqual(prefix[4:], [f"--data={1 << 30}", "--"])
 
     def test_sizes_and_durations(self):
         self.assertEqual(self.mod.parse_size("512M"), 512 << 20)
