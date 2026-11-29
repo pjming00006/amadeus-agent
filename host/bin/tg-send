@@ -88,7 +88,7 @@ def owner_chat(cfg, environ=None):
     """The owner's chat id: RA_CHAT_ID only if it's an allowlisted user (private chat id == user
     id), else the first allowlisted user. Never anything else."""
     environ = os.environ if environ is None else environ
-    users = [str(u) for u in cfg.get("telegram_user_ids") or []]
+    users = host_config.chat_users(cfg)
     if not users:
         raise Failed("no Telegram owner configured (telegram_user_ids is empty)")
     asked = str(environ.get("RA_CHAT_ID") or "")
@@ -101,7 +101,7 @@ def load_config():
     try:
         ssm = host_config.aws_client("ssm")
         cfg = host_config.chat_config(ssm)
-        token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
+        token = host_config.bot_token(cfg, ssm)
     except Exception as e:  # noqa: BLE001
         raise Failed(f"Telegram isn't set up or not reachable ({e.__class__.__name__}); "
                      "is the wake bot deployed (make telegram-setup)?") from None

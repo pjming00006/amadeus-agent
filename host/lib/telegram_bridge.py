@@ -76,7 +76,6 @@ import collections
 import json
 import pathlib
 import re
-import subprocess
 import sys
 import threading
 import time
@@ -113,11 +112,11 @@ log = host_config.log
 
 
 def load_chat_config():
+    """The /<name>/chat config, or None when the wake bot isn't deployed."""
     try:
-        v = ssm.get_parameter(Name=f"/{RA_NAME}/chat")["Parameter"]["Value"]
+        return host_config.chat_config(ssm)
     except ssm.exceptions.ParameterNotFound:
         return None
-    return json.loads(v)
 
 
 def default_agent():
@@ -228,25 +227,12 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
-    script = (
-        "set -euo pipefail; "
-        f". '{RA_ROOT}/lib/common.sh'; . '{RA_ROOT}/providers/{agent}/provider.sh'; "
-        'cd ~; provider_chat "$1"'
-    )
+    extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
+                 RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
+                 RA_TASK_KIND=task_kind or None)  # None: unset, never inherited
     try:
-        env = accounts.env(agent, account or accounts.DEFAULT)
-    except ValueError as e:
-        return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
-    env.update(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
-               RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
-    env.pop("RA_TASK_KIND", None)
-    if task_kind:
-        env["RA_TASK_KIND"] = task_kind
-    try:
-        p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
-                             env=env, start_new_session=True)
-    except OSError as e:
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
+    except (ValueError, OSError) as e:
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
         turn.started(p)
@@ -391,14 +377,10 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, chat_agents(), account) if limit is not None and not turn.aborted else (None, None)
-    with turn.lock:
-        if turn.aborted:  # /new threw this turn away while it ran
-            log(f"chat {key}: turn stopped by /new; nothing sent or saved")
-            return
-        turn.committed = True
-        chat = state.setdefault(key, new_chat(agent, account))
-        if session:
-            chat["session"], chat["account"] = session, account
+    conv = None
+
+    def update(chat):
+        nonlocal conv
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need, "brief": brief}
@@ -408,13 +390,32 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
             remember(chat, "assistant", reply, agent)
         conv = conversations.record(chat, default_agent(), msg.get("text") or brief,
                                     chat_idle.context_of(turn.metrics) if limit is None else None)
-        save_state(state)
+    if not commit_turn(state, key, turn, agent, account, session, "turn", update):
+        return
     if limit is not None:
         offer_fallback(tg, msg, agent, limit, fb, account)
         ids = []
     else:
         ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
     index_messages(state, key, turn.lock, conv, [msg.get("message_id"), *(ids or [])])
+
+
+def commit_turn(state, key, turn, agent, account, session, what, update):
+    """Save a finished chat turn (chat_turn) or handoff (switch_agent), unless /new threw it away
+    while it ran (then log and return False: send nothing). Under turn.lock: marks the turn
+    committed (too late to abort), keeps the new conversation ID with the account it runs on,
+    lets update(chat) record the outcome, then saves the state."""
+    with turn.lock:
+        if turn.aborted:
+            log(f"chat {key}: {what} stopped by /new; nothing sent or saved")
+            return False
+        turn.committed = True
+        chat = state.setdefault(key, new_chat(agent, account))
+        if session:
+            chat["session"], chat["account"] = session, account
+        update(chat)
+        save_state(state)
+    return True
 
 
 def index_messages(state, key, lock, conv, ids):
@@ -521,14 +522,10 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
              "attachments": 1 if stalled.get("need") or images else 0}
     session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
                                             account, trace)
-    with turn.lock:
-        if turn.aborted:
-            log(f"chat {key}: handoff stopped by /new; nothing sent or saved")
-            return
-        turn.committed = True
-        chat = state.setdefault(key, new_chat(agent, account))
-        if session:
-            chat["session"], chat["account"] = session, account
+    conv = None
+
+    def update(chat):
+        nonlocal conv
         if limit is not None:
             if last:
                 chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
@@ -538,7 +535,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
             remember(chat, "assistant", reply, agent)
         conv = conversations.record(chat, default_agent(), last, chat_idle.context_of(turn.metrics)
                                     if limit is None else None)
-        save_state(state)
+    if not commit_turn(state, key, turn, agent, account, session, "handoff", update):
+        return
     index_messages(state, key, turn.lock, conv, tg.send(chat_id, labeled(agent, reply, account), markdown=True) or [])
 
 
@@ -891,16 +889,15 @@ def main():
         time.sleep(600)
         return 0
     TIMEZONE = cfg.get("timezone") or "UTC"
-    token = ssm.get_parameter(Name=cfg["bot_token_parameter"], WithDecryption=True)["Parameter"]["Value"]
-    bridge = Bridge(Telegram(token), sqs, cfg["queue_url"],
-                    {str(u) for u in cfg.get("telegram_user_ids", [])}, load_state(),
+    bridge = Bridge(Telegram(host_config.bot_token(cfg, ssm)), sqs, cfg["queue_url"],
+                    set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=agent_activity)
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
 
     def refresh_allowed():
         # Picks up allowlist changes from `make apply` without a restart.
-        bridge.allowed = {str(u) for u in (load_chat_config() or cfg).get("telegram_user_ids", [])}
+        bridge.allowed = set(host_config.chat_users(load_chat_config() or cfg))
 
     bridge.run(refresh_allowed)
 
