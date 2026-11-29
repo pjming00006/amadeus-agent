@@ -35,6 +35,34 @@ turns_dir() {
   printf '%s' "${RA_TRACES:-/srv/agent/traces}/turns"
 }
 
+# The trace warehouse (lib/trace_analytics.py: warehouse.duckdb, dbt target/ and logs/, .lock).
+# Sandboxed CLIs need it writable for `agentctl traces build|report|sql`.
+warehouse_dir() {
+  printf '%s' "${RA_TRACES:-/srv/agent/traces}/warehouse"
+}
+
+# Background dev jobs (lib/dev_jobs.py ensure_cli_guard) set RA_CLI_GUARD to a directory of stubs named
+# after the other agent CLIs (codex, claude, agent-dev, agentctl) that refuse to run. cli_guard_path
+# prints PATH with that directory in front (plain PATH without it): provider_chat resolves its own CLI
+# first, then starts it with this PATH so the agent's shell commands find the stubs, not the real CLIs.
+cli_guard_path() {
+  if [ -n "${RA_CLI_GUARD:-}" ] && [ -d "$RA_CLI_GUARD" ]; then
+    printf '%s:%s' "$RA_CLI_GUARD" "$PATH"
+  else
+    printf '%s' "$PATH"
+  fi
+}
+
+# Names of the stubs in RA_CLI_GUARD, one per line (nothing without it).
+cli_guard_names() {
+  [ -n "${RA_CLI_GUARD:-}" ] && [ -d "$RA_CLI_GUARD" ] || return 0
+  local f
+  for f in "$RA_CLI_GUARD"/*; do
+    [ -f "$f" ] && [ -x "$f" ] && printf '%s\n' "${f##*/}"
+  done
+  return 0
+}
+
 # The account's config dir (lib/accounts.py env sets RA_ACCOUNT_DIR, plus RA_ACCOUNT and the CLI's
 # own config-dir variable). provider.sh reads the CLI's files only through this, never via a
 # hard-coded ~/.<cli> path, so the same code serves the personal and the alt account.

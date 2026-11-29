@@ -1,7 +1,7 @@
 """Host config and state helpers shared by the host's Python tools (bridge, /host, dev jobs, CLIs).
 
 - /etc/remote-agent/config.json (agentctl refresh_config, from SSM /<name>/config):
-  load(), default_agent(), settings(), chat_fallback(), fallback_providers()
+  load(), default_agent(), settings(), chat_fallback(), fallback_providers(), chat_idle_notice_minutes()
 - /etc/remote-agent/env (AWS_REGION, RA_NAME; cloud-init): env_file_defaults() for tools
   started outside the bridge (e.g. from a Remote Control session), which don't inherit them;
   ra_name() for the /<name>/... SSM paths
@@ -58,6 +58,16 @@ def chat_fallback(cfg=None):
     """agent_settings.chat_fallback as a list of names (comma-separated; blanks dropped, order kept)."""
     raw = settings(cfg).get("chat_fallback") or ""
     return [p.strip() for p in str(raw).split(",") if p.strip()]
+
+
+def chat_idle_notice_minutes(cfg=None, default=30):
+    """agent_settings.chat_idle_notice_minutes: Telegram idle-conversation notice after this many
+    minutes (lib/chat_idle.py). 0 = off; unset or not a number = default."""
+    raw = str(settings(cfg).get("chat_idle_notice_minutes", "")).strip()
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return default
 
 
 def fallback_providers(cfg=None, root=None, main=None, warn=None):

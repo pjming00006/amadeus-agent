@@ -191,8 +191,11 @@ EOF
 # - the agent may run exactly /usr/local/bin/ra-sleep (power off when the owner asks),
 #   /usr/local/bin/ra-email (email allowlisted people; anyone else only after the owner taps Send
 #   in Telegram), /usr/local/bin/ra-mail (read the owner's verified forwards, mark them read) and
-#   /usr/local/bin/ra-drive (the bot account's Google Drive; shares only after the owner taps Share)
-#   as root, and nothing else. Those are
+#   /usr/local/bin/ra-drive (the bot account's Google Drive; shares only after the owner taps Share),
+#   /usr/local/bin/ra-repo (ask for a new private GitHub repo; the wake-bot Lambda creates it after the
+#   owner taps Create, the host never holds that token) and /usr/local/bin/ra-app (the owner's apps with
+#   secrets, from owner-approved commits only; apply steps only after the owner taps Approve) as root, and
+#   nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
 # - for exactly those tools, sudo keeps RA_TRACE_ID (env_keep; sudo resets everything else): the
@@ -204,9 +207,9 @@ EOF
 SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
-ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive)
+ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-repo ra-app)
 # ra-email's, ra-mail's and ra-drive's OAuth tokens (separate files), allowlist, rate-limit and seen
-# state, logs, approval key, drafts and share requests: root only, so the agent can't read a token or the approval key, or edit the
+# state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
 SECRETS_DIR=/srv/agent/secrets
 ensure_sudoers() {
@@ -229,20 +232,33 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-repo/ra-app won't work)"
   fi
+}
+
+# Apps with secrets (host/apps/<app>.json, run by the root-owned ra-app): one system user
+# ra-app-<app> per manifest plus its directories (/srv/agent/apps/<app>, its secrets dir under
+# /srv/agent/secrets/apps). A broken manifest only warns: the rest of the deploy goes on.
+ensure_apps() {
+  [ -d "$RA_ROOT/apps" ] || return 0
+  # ra-app refuses manifests anyone but root could change (whatever modes the bundle zip carried).
+  chown -R root:root "$RA_ROOT/apps" && chmod -R go-w "$RA_ROOT/apps"
+  /usr/local/bin/ra-app --install || log "warning: ra-app --install reported a problem (see above)"
 }
 
 # Trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"), on the data volume:
 #   actions/  root:root 0755: the root ra-* tools' action events (the agent reads, can't forge or delete)
 #   turns/    agent 0755: the bridge's, task runner's and dev jobs' turn events, tg-send's action events
+#   tools/    agent 0755: one event per tool call (providers/claude/tool_hook.py, providers/codex/tool_trace.py)
+#   warehouse/ agent 0755: the DuckDB file + dbt target/logs of `agentctl traces` (lib/trace_analytics.py);
+#             rebuilt from the JSONL on every build, never pruned (a few MB)
 # Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install.
 TRACES_DIR=/srv/agent/traces
 TRACE_KEEP_DAYS=90
 ensure_traces() {
   install -d -m 755 -o root -g root "$TRACES_DIR" "$TRACES_DIR/actions"
   chown root:root "$TRACES_DIR" "$TRACES_DIR/actions" && chmod 755 "$TRACES_DIR" "$TRACES_DIR/actions"
-  install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns"
+  install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns" "$TRACES_DIR/tools" "$TRACES_DIR/warehouse"
 }
 prune_traces() {
   [ -d "$TRACES_DIR" ] || return 0
@@ -281,6 +297,19 @@ mcp_sync() {
   mcp_providers
   # shellcheck disable=SC2016 # expanded by the agent-user shell
   as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+}
+
+# Trace analytics (lib/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB +
+# dbt-duckdb in a pinned venv of the agent user (~/.local/share/remote-agent/analytics/venv, ~200 MB,
+# on the data volume so a rebuilt instance keeps it), the warehouse in $TRACES_DIR/warehouse.
+#   agentctl traces install|build|report [--days N]|sql QUERY|status   (always as the agent user)
+cmd_traces() {
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'cd ~ && exec python3 -I "$1/lib/trace_analytics.py" "${@:2}"' "$RA_ROOT" "$@"
+}
+# install: only when requirements.txt changed (its hash is stamped in the venv). Never fatal.
+ensure_analytics() {
+  cmd_traces install || log "warning: trace analytics install failed (sudo agentctl traces install)"
 }
 
 # agentctl mcp status|sync|install
@@ -396,7 +425,18 @@ ensure_bwrap() {
   fi
 }
 
-# The accounts a provider has (both when provider.sh declares ACCOUNT_ENV, else personal).
+# ra-sandbox (third-party repos in bwrap, see host/bin/ra-sandbox):
+# - build-essential: gcc/g++/make/libc headers for native builds (pip sdists, node-gyp, cargo's cc);
+# - lingering for the agent user: a systemd user manager (user@2000.service, cgroup delegation of
+#   memory/pids/cpu) so `systemd-run --user --scope` can put each run in a MemoryMax/TasksMax cgroup;
+#   without it ra-sandbox falls back to per-process rlimits.
+ensure_sandbox() {
+  dpkg -s build-essential >/dev/null 2>&1 || apt-get install -y -q build-essential >/dev/null ||
+    log "warning: installing build-essential failed; native builds in ra-sandbox won't work"
+  [ -f "/var/lib/systemd/linger/$AGENT_USER" ] || loginctl enable-linger "$AGENT_USER" ||
+    log "warning: loginctl enable-linger $AGENT_USER failed; ra-sandbox uses rlimits instead of a cgroup"
+}
+
 # Repo skills (host/skills/<name>/, docs/ARCHITECTURE.md "Skills"): lib/skills.py (as the agent,
 # like mcp_sync) copies each into the skills dir of the main and chat_fallback providers (those whose
 # provider.sh sets SKILLS_DIR). Runs before refresh_work_accounts, which links a alt account's
@@ -421,6 +461,7 @@ cmd_skills() {
   esac
 }
 
+# The accounts a provider has (both when provider.sh declares ACCOUNT_ENV, else personal).
 provider_accounts() {
   if grep -q '^ACCOUNT_ENV=' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
 }
@@ -541,6 +582,7 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ensure_bwrap
+  ensure_sandbox
   # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ROOT_TOOLS
   # (root-owned copies, see ensure_sudoers).
   local tool
@@ -550,6 +592,7 @@ cmd_install() {
   done
   ensure_swap
   ensure_user
+  ensure_apps
   prune_traces
   ensure_shared_memory
   ensure_skills
@@ -567,6 +610,7 @@ cmd_install() {
   done
   install_unit
   ensure_mcp
+  ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
     if [ "$(service_account)" = personal ]; then
       log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
@@ -769,6 +813,15 @@ cmd_idle_check() {
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
   # A dev job is running (it can sit in a long build without writing transcripts).
   if [ -f "$JOBS_ACTIVE" ]; then last=$now; busy=1; fi
+  # An app with secrets is running (sudo ra-app: a long sync, a venv build or an approved apply the
+  # bridge started); its sandboxed transient units are named ra-app-<app>.run-<hex>.service or ra-app-<app>.build-<hex>.service.
+  if systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null | grep -q .; then
+    last=$now; busy=1
+  fi
+  # A third-party repo is running in ra-sandbox (an I/O-bound install or a demo server can stay under
+  # the load threshold); its own --time limit (default 30 min) ends it. Anchored to the interpreter so a
+  # chat whose command line merely mentions "ra-sandbox run" (agent-tasks.md is passed as an argument) doesn't count.
+  if pgrep -u "$AGENT_USER" -f '^[^ ]*python[0-9.]* (-[^ ]+ )?[^ ]*/ra-sandbox run ' >/dev/null; then last=$now; busy=1; fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
   if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; busy=1; fi
@@ -864,9 +917,10 @@ case "${1:-}" in
   restart) need_root restart; restart_service ;;
   mcp) cmd_mcp "${@:2}" ;;
   skills) cmd_skills "${@:2}" ;;
+  traces) cmd_traces "${@:2}" ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|restart|logs}" >&2
     exit 2
     ;;
 esac

@@ -168,12 +168,12 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-drive", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
-  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`
-  and the "one plain command" rule in `lib/agent-tasks.md`.
+  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`,
+  `ra-app put-file NAME --file PATH` and the "one plain command" rule in `lib/agent-tasks.md`.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
 - **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
@@ -188,7 +188,8 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 They only serve Telegram chats; Remote Control stays on `agent_provider`. Log one in with
 `sudo agentctl login codex` (runs its `provider_login`; the main service keeps running).
 
-Dev jobs reuse `provider_chat` with two extra variables: `RA_WORKDIR` (the job's git worktree) and
+Dev jobs reuse `provider_chat` with three extra variables: `RA_CLI_GUARD` (stubs for the other agent CLIs,
+[Background dev jobs](#background-dev-jobs)), `RA_WORKDIR` (the job's git worktree) and
 `RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
@@ -378,12 +379,36 @@ sequenceDiagram
     W->>Rev: review git diff base...HEAD
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
-    W->>Dev: findings (same conversation) if "changes"
+    W->>Dev: new session if "changes": task + findings + diffstat + last PR body
     Dev-->>W: fix commits, pushed
   end
   W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
   You->>GH: merge, then /deploy
 ```
+
+Each fix round is a **new dev session** (`provider_chat` without a session id), not a resumed one. Its
+prompt is self-contained: the task, "fix round N" on branch `agent/…` in the current worktree, the
+reviewer's findings in full, `git log --oneline` and `git diff --stat` against the base (cut at 4,000
+characters each), the previous round's PR description, and a pointer to `git log/diff <base>...HEAD`.
+Resuming the first dev session made every step of a fix re-read its whole context (~170k cached tokens),
+so a fix round cost more than the first round (traces of 2026-11-28: $4.60 vs $3.26, $3.87 vs $2.79). The
+reviewer still resumes its own session: its context is small and it remembers what it asked for. The job
+file keeps `dev_session` (round 0), `dev_sessions` (every dev turn, in order) and `review_session`.
+
+**No other agents in jobs.** Dev and reviewer sessions must not hand work to other agent CLIs (`codex`,
+`claude`, `agent-dev`, `agentctl`); their own subagents (Claude's Agent tool) stay available. Both rules
+prompts say so, and `lib/cli_guard.py` enforces it: the runner passes `RA_CLI_GUARD`, a directory of stubs
+with those names (`~/.local/state/remote-agent/cli-guard/`) that exit 126 with the reason, and every
+`provider_chat` resolves its own CLI first, then starts it with the stubs first on `PATH`
+(`common.sh cli_guard_path`). Claude also gets `--disallowedTools` Bash deny rules per name (bare,
+`name *`, `/…/name`, `~/…/name`, `env … name`, `bash|sh -c '… name …'`); deny rules hold in every
+permission mode, and Claude Code checks each subcommand of `cd x && codex …`, pipes and `$(…)`, and matches
+past `VAR=…` and `timeout`/`nohup`. Codex has no per-run deny rules (exec-policy files are per account and
+would hit chats), so it relies on the stubs, with the shell snapshot off for job turns so `~/.bashrc` can't
+put `~/.local/bin` back in front. Gaps: an absolute path that dodges the patterns
+(`"$HOME/.local/bin/codex"`, a script that runs it) gets past Claude's rules, and any absolute path gets
+past the stubs; Codex's sandbox then only limits what that CLI can write. Telegram chats and scheduled tasks
+get the rule only (`lib/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
 One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
 swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
@@ -706,19 +731,314 @@ or move files to the trash (restorable for 30 days, logged). It could upload a s
 (the refusal list is a guardrail against mistakes and injected instructions, not a sandbox), but only into the
 bot's own Drive, which no one else sees without an approved share.
 
+### New GitHub repos (ra-repo)
+
+The agent can ask for a **new private** repo in the owner's GitHub account; the wake-bot Lambda creates it after
+the owner's tap. Unlike email and Drive, the powerful credential is not on the host at all: the host only asks and
+later clones.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"sudo ra-repo request NAME"| rr["/usr/local/bin/ra-repo<br/>(root)"]
+  rr -->|"agentctl repo-key owner/NAME"| key["~/.ssh/deploy_owner__NAME<br/>(new ed25519 key)"]
+  rr -->|"{repo_proposal: name, description, pubkey}"| lam["wake-bot Lambda"]
+  lam -->|"store: /name-wake/repo-proposals/ID<br/>(only the Lambda writes)"| ssm[("SSM")]
+  lam -->|"Create / Discard<br/>repo:c|d:ID:hash"| tg["Telegram (you)"]
+  tg -->|tap| lam
+  lam -->|"admin token (Lambda-only SecureString):<br/>GET /user · GET /repos/o/n = 404 ·<br/>POST /user/repos private · POST keys"| gh["GitHub"]
+  lam -->|"{repo_created: id, owner, name}"| q["SQS → chat bridge"]
+  q -->|"sudo -n ra-repo --created"| rr
+  rr -->|"agentctl clone owner/NAME"| ws["~/workspace/NAME"]
+```
+
+- **Request (host).** `ra-repo request NAME [--description TEXT]` (root, `python3 -I`, stdlib + system boto3)
+  checks NAME (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, not `*.git`) and the description (≤ 200 characters, one
+  line, no control or invisible characters), refuses if `~/workspace/NAME` exists, reads `github_owner` and the
+  function name from the bot's `/<name>/chat` parameter, makes (or reuses) the per-repo key with
+  `agentctl repo-key`, and invokes the Lambda with `{"repo_proposal": {name, description, pubkey}}`. It keeps
+  its own list in `/srv/agent/secrets/repo-pending/<id>.json` (root 0700) for `--list-pending`, `--discard ID`
+  (also tells the Lambda: `{"repo_discard": {id}}`) and to recognise the result later.
+- **Proposal (Lambda, `src/repo_create.py`).** Re-validates everything (same name rule; the public key must be
+  exactly one ed25519 key, comment dropped), needs the admin token to exist, allows at most 5 waiting requests and
+  one per name, and stores `{id, owner, name, description, pubkey, exp = now + 24 h, chat_id, message_id}` as a
+  plain String parameter under `/<name>-wake/repo-proposals/<id>` (free standard parameters; expired ones are
+  deleted at the next proposal). Only the Lambda role may write there (its policy + the permissions boundary);
+  the host role has no parameter writes and an explicit Deny on that path. The owner sees the repo, "Visibility:
+  private", the description, the key's SHA256 fingerprint and the expiry, with **✅ Create private repo** /
+  **🗑 Discard** buttons carrying `repo:<c|d>:<id>:<hash>` (hash: 128 bits of the SHA-256 of the canonical
+  proposal).
+- **Tap.** Checked like an email tap: the webhook secret re-read from SSM, the owner's user ID. Then the stored
+  proposal must exist, its hash must equal the button's, the tapped message's text must be the Lambda's own
+  rendering of that proposal (normalized like email previews; only Telegram's automatic entities, nothing
+  hidden), and the tapped button's label must be the action's own label. Only then is the parameter deleted
+  (DeleteParameter succeeds once: single use, even for two quick taps) and the expiry checked. Discard stops
+  there.
+- **Create (the only GitHub calls, allowlisted in `check_request()`, redirects not followed).** With the admin
+  token (`/<name>-wake/secrets/github-repo-admin-token`, read per tap): `GET /user` must be `github_owner`;
+  `GET /repos/<owner>/<name>` must be **404** (any other answer, including a 301 for a renamed repo's old name,
+  refuses); `POST /user/repos` with `private: true` (a constant; `auto_init: true`, the description); the
+  response must be that full name, private and owned by the owner, or no key is added; `POST
+  /repos/<owner>/<name>/keys` with the proposal's key (`read_only: false`, "remote-agent (aws)"). Then the
+  message gets the outcome (buttons removed) and `{"repo_created": {id, owner, name}}` is queued for the host,
+  waking it.
+- **Clone.** The bridge (`email_relay.py`) runs `sudo -n ra-repo --created`; it clones only a repo that is one of
+  its own waiting requests (same id, owner and name), with `agentctl clone`, and the bridge sends the outcome.
+
+**Threat model.** Assume the agent is prompt-injected. It can run `ra-repo` (so request any name, any number of
+times within the caps), invoke the Lambda directly with any payload, and use the bot token, so it can post any
+text with any buttons and any callback data in the owner's chat (`sendMessage`, `copyMessage`, editing its own
+messages). Why that still creates nothing without a genuine owner tap on a Lambda-rendered proposal:
+- Taps reach only the Lambda (Telegram's webhook, checked with the webhook secret the host can't read), and the
+  Lambda acts only on taps by the owner's user ID. The agent can't produce a tap; it can only try to get the
+  owner to tap something.
+- What gets created comes from the proposal stored in SSM, which only the Lambda writes and only after its own
+  checks, never from the message or the callback data. A button whose `repo:c:<id>:<hash>` names a stored
+  proposal works only under a message whose text is exactly that proposal's rendering (repo, "private",
+  description, key fingerprint, expiry) and on a button labelled "✅ Create private repo". So a decoy message
+  ("tap here for the summary") carrying a copied Create button does nothing, and neither does a genuine text
+  with a mislabelled button: whatever the owner tapped, they were looking at exactly the repo that gets made.
+  Hidden formatting (spoilers, text links, custom entities) is refused. Each proposal is used once and expires
+  after 24 h; a bogus tap doesn't use it up.
+- The host never holds the admin token: it lives only under the Lambda's secrets prefix, explicitly denied to
+  the host role (`DenyLambdaOnlySecrets`, as for the webhook secret and approval key), and the Lambda code is the
+  only thing that uses it, for four fixed calls. No code path on the Lambda deletes, renames, transfers or
+  reconfigures a repo, changes visibility or adds collaborators. (A Telegram `/deploy` could change the Lambda's
+  code, but deploys need the owner and the repo's reviewed history.)
+- **Existing repos are safe.** The agent could propose the name of an existing repo (or a renamed repo's old
+  name) hoping to get a write deploy key on it. The Lambda refuses unless `GET /repos/<owner>/<name>` is a 404;
+  if the token somehow can't see an existing repo, `POST /user/repos` fails with 422 and no key is added; and the
+  key is only ever added to the repo the same call just created, after checking the response's name, owner and
+  `private`. Other accounts and organisations are out of reach (`POST /user/repos`, `github_owner` must be the
+  token's user).
+- Worst case from the host: proposal spam (5 waiting, each one a message you can Discard) and, after a real
+  Create tap, a private repo with a write deploy key for this host, which is what you asked for. A leaked admin
+  token would be serious (it can delete repos), hence: Lambda-only, fine-grained, an expiration date, and it can
+  be revoked on GitHub at once.
+
+### Apps with secrets (ra-app)
+
+Some of your own repos need real secrets (Plaid, a Google service account). The agent can edit and push those
+repos (write deploy key, no branch protection on GitHub Free), so code it can change must never run with the
+secrets until you approved that exact commit. `sudo ra-app` (root-owned copy in `/usr/local/bin`, sudo rule next
+to ra-drive) runs them from a pinned, root-owned copy, as a per-app system user, with secrets the agent can't read.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"git push (deploy key)"| gh["GitHub repo"]
+  agent -->|"sudo ra-app APP update"| ra["/usr/local/bin/ra-app<br/>(root)"]
+  ra -->|"fetch with the app's own<br/>read-only key"| bare["/srv/agent/apps/APP/repo.git<br/>(root)"]
+  ra -->|"{app_proposal}: commits, diffstat, compare link"| lam["wake-bot Lambda"]
+  lam -->|"Approve / Discard"| tg["Telegram (you)"]
+  tg -->|tap| lam
+  lam -->|"{app_approval}: HMAC(approval key, ra-app-approval/v1, …)"| q["SQS → chat bridge"]
+  q -->|"sudo -n ra-app --approval"| ra
+  ra -->|"pin SHA, build venv<br/>(pip as the app user)"| state["state.json (root)"]
+  agent -->|"sudo ra-app APP VERB"| ra
+  ra -->|"git archive SHA + secrets,<br/>systemd-run sandbox"| app["app as ra-app-APP<br/>(own data dir only)"]
+  app -->|"output, secrets [redacted]"| agent
+```
+
+- **Manifest.** `host/apps/<app>.json` in the bundle (`/opt/remote-agent/apps`, root-owned; ra-app refuses a
+  manifest or directory anyone else could write). `validate_manifest()` is the schema: `repo`, `branch`,
+  `python` (`3` or `3.N`), `requirements`, `secrets` (one file each: `json`, `max_bytes`, `redact`), `env`
+  (each variable is exactly one of `secret` (the value), `secret_file` (the path of the injected file), `data`
+  (a path in the data dir) or `value`), `files` (secrets placed in the checkout, e.g. `.plaid/items.json`,
+  optionally `writeback`), `touch` (empty files such as `.env`), `data_dirs`, `inputs` (files the agent may
+  supply with `put-file`, JSON-checked) and `verbs`. A verb is `read` (runs at once) or `approve` (dry run now,
+  apply after your tap); its argv starts with `{python}` (the app's venv), `{code}` appears only in an approve
+  verb's apply argv, and options are only the declared ones, each value matched by its regex. Variable names
+  like `PATH`, `LD_*`, `PYTHON*` are refused. Unknown keys, unused secrets, `..` or `.git` paths fail validation.
+- **Code pinning.** The app never runs from `~/workspace`. `ra-app APP update` fetches `origin/<branch>` into a
+  root-owned bare repo with the app's **own read-only deploy key** (`/srv/agent/secrets/ra-app/<app>/deploy_key`,
+  `make app-add`; not the agent's write key, which lives in `~/.ssh` where the agent could swap it), with git
+  hooks off and GitHub's host key pinned. It proposes the new commit (subjects, diffstat, a compare link,
+  warnings for a force-push, a changed requirements file or install/import-time files such as `setup.py` or
+  `.pth`). Your tap pins it; a request made against another pinned commit is refused. Each run exports exactly
+  the pinned commit (`git archive`) into a fresh run dir, extracted as the app user with tarfile's `data` filter.
+- **Venv.** Built when you approve an update, keyed by python + the requirements file's content (reused when it
+  doesn't change): `python -m venv` and `pip install -r` run as the app user in the same sandbox without the data
+  dir, then the venv is chowned to root and made read-only (`chown -R -h`/`chmod -R`, which don't follow the
+  symlinks the build may have left). Its "complete" marker is `venvs/<key>.ok`, root's, beside the venv dir and
+  never inside what the app user owned. The key includes the real interpreter path (`python3` → `python3.12`), so
+  after an OS upgrade `update` rebuilds the pinned commit's venv without a new approval (same commit). Without
+  `--require-hashes` in the file, pip resolves versions at build time; the diffstat warns whenever the file
+  changes. An update preview too long for one message drops diffstat lines first, then the oldest commit lines,
+  and says how many of each are left out; warnings and the link always stay.
+- **Isolation.** Each app has a system user `ra-app-<app>` (no login, no home; `ra-app --install`, run by
+  `agentctl install`). A run is `systemd-run` with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
+  `PrivateTmp`, no capabilities, `IPAddressDeny` for the instance metadata endpoint (no instance role),
+  `/srv/agent/home`, `/srv/agent/secrets`, `/etc/remote-agent` and the traces inaccessible, and only the run
+  and data dirs writable. `/srv/agent/apps/<app>` is `root:ra-app-<app>` 0750 and the data dir is the app user's
+  0700, so neither the agent nor other apps can read them. The uid is whatever `useradd` gives; after an instance
+  rebuild `ra-app --install` re-owns the app's data and secret files that belong to no user any more
+  (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
+- **Builds vs runs.** pip (setup.py, build backends from PyPI) runs as the app user, the same user whose
+  secret files sit in `run/` during a run, so a venv build takes the app's run lock as well (order repo → run):
+  builds and runs never overlap, and a SIGKILLed run's leftover `run/` is removed before a build. systemd-run gets
+  `--expand-environment=no` (otherwise `${VAR}` in argv is expanded from the unit's environment, secrets included,
+  into a command line any user can read), and `$` is refused in manifest argv and option values.
+- **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
+  run's transient unit is stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
+  SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>.run-*` units and removes stale
+  `run-*.env` files; the next venv build (under the repo lock) does the same for `ra-app-<app>.build-*` and
+  `build-*.env`. Each kind clears only its own, so a run never stops a build going on meanwhile, and `.` (never in
+  an app name) keeps app `x`'s pattern off app `x-y`'s units. An active `ra-app-*` unit counts as busy for `agentctl idle-check`, so the idle stop never powers off
+  mid-apply or mid-build. An approval the bridge started still dies with a bridge restart (the outcome says so);
+  ask the agent to run the verb again.
+- **Secrets.** `/srv/agent/secrets/apps/<app>/NAME` (0600, the app user's, inside root-0700 `/srv/agent/secrets`).
+  Root reads them per run: env values go into a root-0600 EnvironmentFile that systemd reads before the sandbox
+  starts (never argv or unit properties, which every user can list), files are written into the run dir by a
+  child that has dropped to the app user (no symlink tricks with root's rights). `writeback` files are read back
+  the same way after the run, checked (size, JSON) and stored; the run dir is then removed. Output to the caller
+  (and into Telegram) has every injected value replaced by `[redacted]`: whole values, token-like JSON string
+  leaves (one word of 8+ characters with a digit, or 20+ characters; labels like "Plaid Checking" or
+  "depository" stay readable), token-like words of non-JSON values, lines of 16+ characters of multi-line values
+  (e.g. a private key) and their JSON-escaped form. Both the old values and whatever the app wrote back (kept or
+  refused) are redacted, so a rotated-out token doesn't leak either. `redact: false` for harmless values like
+  `PLAID_ENV`. Best effort: an app that prints a transformed secret (base64, a substring) isn't caught.
+- **Approve verbs.** `sudo ra-app APP apply` runs the dry-run argv, takes the approval code from its output with
+  the verb's `code` regex (letters, digits, `_`, `-`, never starting with `-`), and freezes a request: app, verb,
+  options, code, the pinned SHA, the sha256 of the inputs the verb reads, and the last lines of the redacted
+  output (with a note when earlier lines were left out or long ones cut). Your tap runs the apply argv with
+  exactly that code; it's refused if the pinned commit or an input changed since the dry run. Both checks happen
+  under the app's run lock right before the run, and the request records the commit and input hashes the dry run
+  itself used (read under the same lock); `put-file` and pinning wait for that lock, so what was checked is what
+  runs. `put-file NAME --file PATH` reads the file in a child dropped to the sudo caller (as `ra-email
+  --body-file`), never as root; stdin works too. The outcome (exit code + redacted tail) comes back as
+  `{"app_notice"}`.
+- **Approvals.** As Drive shares: `pending/<id>.json` (12 hex id, 128-bit hash of the canonical JSON), shown
+  through the Lambda with **Approve / Discard** (`app:<a|d>:<id>:<hash>`), the tap signed with the email approval
+  key over `ra-app-approval/v1\nid\nh\na\nexp\np\nu` (its own first line, so no email or share signature passes),
+  `{"app_approval"}` queued, the bridge runs `sudo -n ra-app --approval` (up to an hour: venv build or the apply).
+  Root checks shape, signature, expiry (≤ 1 h), that the request is pending and unchanged (update 24 h, approve
+  verbs the manifest's `approval_ttl`, default 6 h) and that the text you saw is its own preview, then uses it up.
+  At most 10 requests wait, 30 a day (all apps).
+- **Secret upload.** `make app-secret APP=x NAME=y FILE=path`: the laptop agrees on a key with root by
+  Diffie-Hellman (RFC 3526 group 14, as `make email-approval-key`; root keeps `transfer.key`), encrypts the file
+  (HMAC-SHA256 keystream + tag over app, name, nonce and ciphertext; stdlib only) and sends only ciphertext through
+  SSM Run Command in pieces, so no secret lands in SSM's command history. `--secret-commit` checks the tag, that
+  the name is declared, size and JSON, and stores it. The owner-only commands (`--install`, `--key`,
+  `--transfer-key`, `--secret-*`) refuse the agent (`SUDO_USER=agent`).
+- **Audit.** `ra-app.log` (append-only, fsynced; never values: args, SHAs, request ids, secret names, exit codes),
+  `<app>/runs.jsonl` (verb, phase, SHA, exit, duration), one action event per run in the traces.
+
+Threat model: a prompt-injected agent can push any code to the app's repo, propose any number of updates and
+dry runs, write the declared input files and read redacted output. It can't make the signature, so nothing it
+pushed runs with the secrets before you approved that commit (review the diff: an approved commit can do
+anything with its own secrets and data), and no apply step runs without your tap on that request. It can't read
+the secrets, the deploy key, the data dir or another app's anything, and can't change a manifest except through
+a remote-agent PR you merge and deploy.
+
+### Repo trust tiers
+
+| Tier | What | Access | Runs how |
+|---|---|---|---|
+| 0 | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>` | normal work: edit, test, commit, push |
+| 0 + secrets | your repos that need real secrets | as tier 0 for development; secrets only in `/srv/agent/secrets/apps/<app>` | only through `sudo ra-app`, from a commit you approved; never secrets in `~` |
+| 1 | third-party code from the internet | no deploy key, not on the GitHub App/PAT; pinned, credential-free clone in `~/sandbox/OWNER__REPO` | only through `ra-sandbox`: static review reported to the owner, then bubblewrap with no secrets ([Third-party repos](#third-party-repos-ra-sandbox)); never given keys or tokens |
+| 2 | third-party code the host keeps running (the shared MCP servers) | added by PR with hash-locked deps | own `ra-mcp` user and systemd sandbox ([MCP.md](MCP.md#security-model)) |
+
+A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The
+rule ships to every agent in `host/lib/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
+`DEV_RULES`). Promoting a tier-1 repo to tier 2 means a PR, not a flag.
+
+### Third-party repos (ra-sandbox)
+
+The owner sometimes wants the agent to try a repo found online: a CLI, a scraper, a demo. That code is
+untrusted. The agent's own processes can read the CLI logins (`~/.claude*`, `~/.codex*`), deploy keys
+(`~/.ssh`), every clone in `~/workspace`, `~/agent-memory`, and the instance role's AWS credentials from
+the metadata endpoint (169.254.169.254). A `postinstall` script run directly on the host could take all of it.
+
+This is tier 1 in [Repo trust tiers](#repo-trust-tiers) above.
+
+**Flow** (`host/bin/ra-sandbox`; the rules are in `lib/agent-tasks.md` for chats and in `DEV_RULES` for dev jobs):
+
+1. `ra-sandbox fetch https://github.com/OWNER/REPO [--ref SHA|TAG]` makes a `--depth 1` HTTPS fetch into
+   `~/sandbox/OWNER__REPO`. It runs with no user/system git config (no credential helper, URL rewrites
+   or LFS filters), no prompts, https only, an empty hook template with `core.hooksPath=/dev/null`, and no
+   submodules. The commit lands in `~/sandbox/.meta/OWNER__REPO.json`, outside the repo dir, so the repo's code can't change it.
+   `--ref SHA` prints a warning (and the review repeats it): GitHub serves any commit of the repo's fork network
+   through the parent repo, so a SHA may exist only in someone's fork. A depth-1 fetch can't check that; prefer a tag or branch.
+2. `ra-sandbox review DIR` (`lib/sandbox_review.py`) reads the files without running anything. It prints a
+   checklist: install/build hooks (package.json lifecycle scripts, setup.py, unusual or in-tree pyproject
+   backends, Makefiles, `*.sh`, build.rs, binding.gyp, registry overrides in .npmrc/pip.conf), git/URL
+   dependencies, `curl | sh`, base64 blobs and decode-then-eval, binaries, network endpoints, symlinks that
+   leave the repo, and submodules. `run` refuses a repo that was never reviewed. The agent reports the findings
+   to the owner before the first run (a rule in the instructions; the code can't check it).
+3. `ra-sandbox run DIR [--net off|on] [--mem 1G] [--time 30m] -- CMD` runs CMD under bubblewrap (the AppArmor
+   `bwrap` profile, see "Codex sandbox" in [the host and its agents](#2-the-host-and-its-agents)):
+   - **Filesystem:** the repo at `/work` (rw), a scratch HOME `/home/sandbox` and `/tmp` from
+     `~/sandbox/.scratch/OWNER__REPO/` (pip/npm/cargo/go caches live there; it's wiped on re-fetch), the repo's `.git` read-only (so the code can't plant a `core.fsmonitor` or hook that a later `git` on the host would run; both are bound by an `O_NOFOLLOW` fd, so a `.git` symlink can't redirect the mount),
+     read-only `/usr` with `/usr/local/{bin,sbin}` hidden, and a short allowlist of `/etc` files (TLS roots,
+     loader cache, time zone). It also gets a generated `passwd`/`group`/`hosts`. Nothing under `/srv`, `/opt`, `/root`,
+     `/home`, the rest of `/etc`, other `~/sandbox` repos or the metadata is mounted. The environment is cleared.
+   - **Namespaces:** new user, PID, IPC, UTS, cgroup and network namespaces, all capabilities dropped,
+     `--new-session` (no TIOCSTI into the agent's terminal), `--die-with-parent`. `sudo` can't work in it
+     (no-new-privs, and no sudoers or setuid helpers it can reach).
+   - **Network:** the sandbox's network namespace only has `lo`, so with `--net off` (the default) nothing
+     leaves the sandbox: no route, so no DNS, no egress, no metadata endpoint. With `--net on` the namespace
+     stays the same. Only `lib/sandbox_relay.py` (inside, 127.0.0.1:3128) forwards to a Unix socket that's
+     bind-mounted in. Behind it, `lib/sandbox_net.py` (outside, a thread of `ra-sandbox`) is an HTTP CONNECT/
+     plain-HTTP proxy. It resolves the name itself and connects only if every address is public
+     (`ipaddress.is_global`, IPv4-mapped/NAT64 unwrapped) and the port is 80 or 443. It connects to the
+     address it checked. So 169.254.169.254 / `fd00:ec2::254`, the VPC (incl. its DNS), this host's
+     localhost services (MCP servers) and every other private range are refused, whatever the spelling
+     (`0xa9fea9fe`, octal, a DNS name pointing there). `http(s)_proxy` and npm's proxy settings point at
+     the relay; pip, npm, git, curl, cargo and go all use them. Each decision is logged to `.scratch/…/net.log`
+     (control characters escaped, hosts must be a DNS name or IP literal, so the sandbox can't forge log lines)
+     and counted at the end of the run. The proxy runs in ra-sandbox's process, outside the run's cgroup, so it
+     caps what the sandbox can make it hold: 32 connections at once (more are closed and counted) and 20 s for a
+     whole request head.
+   - **Limits:** with the agent's systemd user manager (lingering, enabled by `agentctl install`), each
+     run is a `systemd-run --user --scope` with `MemoryMax=--mem`, `MemorySwapMax=0`, `TasksMax=1024`
+     and `CPUWeight=50`, so a build can't push the chat or Remote Control into swap. Without the user
+     manager, ra-sandbox falls back to `RLIMIT_DATA` = `--mem` per process (not in total) and `RLIMIT_NPROC` =
+     the agent user's current task count + 512 (a fork bomb stops there). Always: `RLIMIT_CPU` = `--time` × CPUs
+     (it sums a process's threads; a safety net, the wall clock is the real limit), no core dumps, stdin is
+     `/dev/null`, and the wall-clock `--time` (default 30 min) after which the whole process group is killed (exit 124).
+
+Why a proxy and not pasta/slirp4netns or nftables: no root, no extra package, and the rule is "public
+addresses only", not just "not 169.254.169.254". pasta/slirp4netns would need their own egress filter
+for the metadata endpoint and the host's loopback. A host-wide nftables rule can't tell sandbox traffic
+from the agent's own (same uid), short of cgroup matching. The cost: only proxy-aware TCP to 80/443.
+Raw sockets, UDP, SSH remotes and other ports don't work. Pick the step that needs the network (usually
+the dependency install) and run the build and tests with `--net off`.
+
+What it doesn't cover: kernel bugs in user namespaces (bwrap shares the host kernel), CPU/disk exhaustion
+beyond the limits above (the repo dir and scratch are on the data volume; there is no quota), and the
+agent itself carelessly reading a planted symlink or copying output back into a tier-0 repo (the review
+lists symlinks and the instructions say not to). Native builds use `build-essential`, installed by
+`agentctl install`. Runtimes not in `/usr` (a newer Node, Rust) go into the scratch HOME from inside the
+sandbox with `--net on`. The 2 GB swap file (`ensure_swap`) is already there for builds and the agents together.
+The rules reach Telegram chats, scheduled tasks and dev jobs, but not Remote Control sessions (they only
+get the owner's `INSTRUCTIONS.md`). In Codex chats an exec-policy rule runs `ra-sandbox` outside Codex's own sandbox (bwrap can't nest, and
+`~/sandbox` isn't a Codex writable root). A running `ra-sandbox run` counts as busy for `agentctl idle-check`.
+
+Lingering is a wider change than ra-sandbox needs: the agent's user manager starts at boot, so the agent (or
+an injected prompt) could enable `~/.config/systemd/user` units or timers that start with the host, and
+`systemd-run --user` processes run outside `remote-agent-chat.service` (not stopped by its restart) and without a
+dev job's `RA_CLI_GUARD` PATH. That's no new privilege (same uid, same files), only persistence: the same
+"a script that runs it" gap as crontab-like tricks. Check `systemctl --user list-unit-files --state=enabled`
+as the agent if in doubt.
+
+Later option, not built: `ra-sandbox run --remote` on a throwaway CodeBuild build (more RAM, nothing of
+the host at all). The deployer's CodeBuild project has prod-apply rights, so this would need its own
+project, role (no permissions beyond logs) and source upload. That's a new deployer-stack change for a laptop apply.
+
 ### Tracing
 
 Who asked for what, what it cost and what the agent did with the root tools, as JSON lines on the data volume.
 This is the one place the schema is written down (`v: 1` on every event); `host/lib/tracing.py` writes the
 agent-side events, the root tools carry their own small copy of the writer (they run as `python3 -I`, stdlib
-only, nothing imported from the bundle; `tests/test_tracing.py` checks the three copies match).
+only, nothing imported from the bundle; `tests/test_tracing.py` checks the copies match).
 
 ```mermaid
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive · ra-repo · ra-app (root)"]
   pc --> tg["tg-send (agent)"]
+  pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
   tg --> turns
   root --> actions["/srv/agent/traces/actions/DATE.jsonl<br/>root:root 0755, files 0644"]
@@ -736,15 +1056,19 @@ the tools accept only `t_` + 8–32 hex and record anything else, or nothing (yo
 SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
 
 **Files.** One file per day, named by the America/Los_Angeles date; `ts` is local time in that zone with its
-offset, to the millisecond. Both directories are on the persistent EBS volume, created by `agentctl install`:
+offset, to the millisecond. All of them are on the persistent EBS volume, created by `agentctl install`:
 
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
-| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-repo, ra-app (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
+| `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
-(`tracing.py prune`). A failed write never breaks anything: the bridge, job or tool goes on and prints one
+(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Prune
+runs as root on agent-owned dirs, so it opens each directory with `O_NOFOLLOW` and works only fd-relative
+(regular files with the expected names): swapping a dir for a symlink can't point it anywhere else. A failed write never breaks anything: the bridge, job or tool goes on and prints one
 warning to stderr (the tool's exit code is unchanged).
 
 **Privacy rule: metadata only, never content.** No message or reply text, email bodies or subjects, file
@@ -794,8 +1118,121 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`.
 
-Out of scope for now: tool-level events (Claude PreToolUse/PostToolUse hooks, Codex `exec --json` item events)
-and analysis tables (DuckDB/dbt). Reading them: README, "Reading traces".
+**Tool event** (`type: "tool"`), one per finished tool call, in `tools/`:
+
+| Field | Meaning |
+|---|---|
+| `v`, `ts`, `trace_id`, `type` | 1, when the call finished, the request's id (null in Remote Control sessions and SSM shells), `"tool"` |
+| `provider`, `session_id` | `claude` \| `codex`; the CLI's conversation id, the same as the turn event's `session_id` |
+| `tool_use_id` | Claude's `toolu_…` id; Codex's item id (`item_3`, unique within a session only) |
+| `tool_name`, `kind` | the CLI's tool name (`Bash`, `Edit`, `mcp__nitan__discourse_search`; Codex: `command_execution`, `file_change`, `web_search`, `mcp__<server>__<tool>`); `shell` \| `file` \| `mcp` \| `web` \| `agent` \| `other`, so both CLIs can be counted together |
+| `duration_ms` | Claude: its own `duration_ms` if the hook input has one, else PostToolUse minus PreToolUse; Codex: `item.started` to `item.completed` (null if there was no start item) |
+| `outcome`, `reason` | `ok` \| `error` (Claude: PostToolUseFailure or an interrupted Bash; Codex: failed status, non-zero exit code or an MCP error); reason `interrupted`, `declined` (Codex's approval policy) or null |
+| `input_chars`, `response_chars` | size of the tool input (JSON) and of the response / error / command output in characters; never the text |
+| `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call |
+
+Program names, never arguments: `sudo ra-email --to …` is `ra-email`, `X=1 timeout 5 git push` is `git`,
+Codex's `bash -lc '…'` wrapper is unwrapped. `tracing.shell_programs` is a small quote-aware scanner, not a
+shell: operators, `#` comments and heredoc markers count only outside quotes, heredoc bodies are dropped (any
+delimiter form: `<<EOF`, `<<\EOF`, `<<'END-OF-FILE'`, `<<-`), redirection targets and array assignments are
+skipped, and wrapper options (`sudo -u x`, `xargs -a f`) are matched against a known list. It fails closed,
+and the name check below backs that up:
+- text it can't parse (an unbalanced quote, a `<<` without a delimiter) is `["(other)"]`;
+- an unknown wrapper option makes that command `(other)`;
+- a name is written down only if it is a shell builtin, one of this repo's tools or on `PATH`, else `(other)`;
+- a path outside the system bin dirs (`/usr/bin`, `~/.local/bin`, `.venv/bin`, …) is `(path)`, because a
+  script's name can be a file name.
+
+Known limits: commands inside `$(…)`/backticks aren't listed; a real program name used where the scanner
+expects a command (e.g. a `case` pattern that happens to be `ls`) would be recorded as that program, never as
+any other word. Grep/Glob patterns, WebFetch URLs and search queries are content and are not stored.
+
+- **Claude:** `providers/claude/tool_hook.py`, a PreToolUse + PostToolUse + PostToolUseFailure hook (matcher
+  `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
+  own handler is added or updated, everything else stays; `agent_settings.tool_trace = "off"` takes it out). A
+  alt account's `settings.json` is a symlink to it, so every account and Remote Control session gets it. Pre
+  writes the start time to `tools/.pending/<tool_use_id>`, Post writes the event and removes the marker; a call
+  that never finishes (permission denied, session killed) leaves only a marker. It prints nothing, exits 0 on any
+  error and the settings command ends in `|| true`, so a trace can never block or fail a tool call (Python's
+  exit 2 would block one, e.g. while a deploy swaps `/opt/remote-agent`). About 55 ms per hook run, mostly Python
+  startup.
+- **Codex** has no hooks: `provider_chat` pipes `codex exec --json` through `providers/codex/tool_trace.py`, which
+  copies every line out first and then records `command_execution`, `file_change`, `mcp_tool_call` and
+  `web_search` items (codex's exit code is kept; plain `cat` if the tracer is off or can't start). Interactive
+  `codex` in tmux (`make attach`) isn't traced.
+
+**Joining.** A tool event belongs to the turn event with the same `trace_id` and `session_id` (a dev job's
+turns share one trace id, and `session_id` tells its dev and review sessions apart). Remote Control sessions
+have no trace id or turn event: group their tool events by `session_id`.
+
+#### Analytics (DuckDB + dbt)
+
+A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
+(as the agent user, `host/lib/trace_analytics.py`) runs the dbt project in `host/analytics/`.
+
+```mermaid
+flowchart LR
+  turns["turns/*.jsonl"] --> st["stg_turns"]
+  turns --> sa["stg_actions<br/>(tg-send's, writer agent)"]
+  actions["actions/*.jsonl"] --> sa
+  tools["tools/*.jsonl"] --> sc["stg_tool_calls"]
+  st --> f["fct_traces<br/>one row per trace_id"]
+  sa --> f
+  sc --> f
+  st --> m["mart_daily_agent_metrics<br/>one row per local day"]
+  sa --> m
+  sc --> m
+  f --> m
+  m --> r["agentctl traces report<br/>(Telegram text)"]
+```
+
+- **Staging** (`staging.*`): `read_json(…, union_by_name = true)` with an explicit column list per directory
+  (`macros/read_traces.sql`), so a key no event has yet is NULL and a new one is ignored; malformed lines
+  are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
+  `event_date` is the local (America/Los_Angeles) date from `ts`, the same as the file name. Codex's
+  `input_tokens` lose the cache reads they include, so `input_tokens` means the same for both CLIs (the
+  "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
+  tg-send events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
+  contributes only tg-send's own `tg.*` actions, so a line the agent writes there (an `email.send` claiming
+  `writer: "root"`) counts nowhere: root action numbers come only from the root-owned `actions/`. Rows
+  without a parsable `ts` or their key fields (provider/outcome, action/outcome) are dropped in staging, so one
+  bad line in an agent-writable file can't stop the marts from building.
+- **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none): entry,
+  first provider, turns, summed cost and tokens, `duration_ms` (summed turn wall time), tool calls and
+  failures, action counts (`action_counts` map, emails sent / waiting for approval, refused, failed),
+  `outcome` = the last turn's (`no_turn` if only actions or tools were seen, e.g. a job still running),
+  `hit_usage_limit`, `used_fallback`.
+- **`marts.mart_daily_agent_metrics`**: per day: requests by entry, turns, cost, tokens, p50/p95 latency
+  (turn `wall_ms`, all and Telegram only), error / usage-limit / fallback rates (per turn), tool calls and
+  failure rate (Remote Control's included), action counts by type (map), refused/failed actions, and the share
+  of emails needing approval (drafts proposed for a tap / those + direct sends; an approved draft's own
+  `email.send` isn't counted twice). Rates are NULL on a day with nothing to divide by; the report re-divides
+  the sums for its window and takes percentiles from `stg_turns` (they don't add up across days).
+- **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and `metric_date`, not_null on
+  the keys and outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report
+  shows "Data checks: N warnings"): a newer event schema must not stop the marts from building.
+- **Install**: `agentctl install` (every deploy) runs `trace_analytics.py install` as the agent: a venv at
+  `~/.local/share/remote-agent/analytics/venv` built with `pip --require-hashes --no-deps --only-binary=:all:`
+  from `host/analytics/requirements.txt` (dbt-duckdb 1.11.1, dbt-core 1.11.17, duckdb 2.0.1; dbt-core 1.12
+  needs a parser wheel with no linux arm64 build). The file's sha256 is stamped in the venv, so it is only
+  rebuilt when the lock changes (~20 s) or when `venv/bin/python` now runs another Python minor version
+  than it was built for (the venv is on the data volume, the system python on the rebuilt root volume; the
+  stamp records both); a failure is a warning, never a failed deploy. Re-lock with
+  `.venv/bin/pip-compile --generate-hashes --strip-extras --no-header --allow-unsafe --output-file
+  host/analytics/requirements.txt host/analytics/requirements.in`.
+- **Small box**: one dbt thread, DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
+  `warehouse.duckdb.tmp`, `nice 10`; no extension downloads (json/icu/parquet are built in), no dbt
+  telemetry or version check. A build of a day of real traces: ~5 s, ~170 MB peak RSS.
+- **Disk**: the venv ~190 MB in the agent's home; `/srv/agent/traces/warehouse/` (agent 0755, made by
+  `agentctl install`, not pruned) holds `warehouse.duckdb` (a few MB for 90 days), dbt's `target/` (~2 MB)
+  and `logs/` (capped at 1 MB per file). The dbt project in `/opt/remote-agent/analytics` is never written to.
+- **Concurrency**: builds take an exclusive `flock` on `warehouse/.lock`, `report`/`sql` a shared one; `sql`
+  opens the database read-only.
+- **Sandboxes**: everything `agentctl traces` writes is under `warehouse/` (lock, database, spill, dbt
+  target/logs; nothing in `$HOME`). Codex's workspace-write sandbox gets it with `--add-dir`
+  (`lib/common.sh warehouse_dir`), so a Codex chat or scheduled task can run the report.
+
+Nothing is scheduled by default; README, "Reading traces", shows how to have a weekly report sent.
 
 ## 3. Telegram message routing
 
@@ -813,6 +1250,7 @@ flowchart TB
   kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
   kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
   kind -->|"button tap email:… / sendas:… / drive:…"| emailcb["sign the email approval, Bot/Me choice or Drive share (HMAC)<br/>→ queue for the host's ra-email / ra-drive"]
+  kind -->|"button tap repo:…"| repocb["check the stored proposal, create the private repo + deploy key on GitHub<br/>→ queue {repo_created} for ra-repo (clone)"]
   kind -->|"lambda: /sendas"| sendas["Bot / Me buttons<br/>(+ status request to the bridge if running)"]
   chatcb --> q
   emailcb --> q
@@ -864,18 +1302,19 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"every /command: /new /agent /host /usage /jobs /job /stopjob<br/>(delete, answer now)"| tg["Telegram reply"]
+  main -->|"every /command: /new /agent /where /host /usage /jobs /job /stopjob,<br/>stay / New conversation taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
   pending --> worker["worker thread<br/>one agent turn at a time"]
   worker -->|"delete, then provider_chat<br/>(own process group)"| tg
 ```
 
-- `/new [agent] [message]` takes effect at once, even mid-turn: there's one conversation per chat, so the
+- `/new [agent] [message]` takes effect at once, even mid-turn: there's one current conversation per chat, so the
   bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
   sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
   messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
-  message) and replies "New conversation with X" ("Stopped the unfinished reply." if one was killed). A
+  message; the old conversation is parked, reachable by reply) and replies "New conversation with X"
+  ("回复旧消息可切回。" when the old one had anything, "Stopped the unfinished reply." if one was killed). A
   message after `/new` becomes the next turn. The chat queue is a standard SQS queue (no ordering), so
   `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
   chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
@@ -906,8 +1345,9 @@ flowchart LR
 - Commands are deleted on receipt and answered. `/new <message>` instead stays in SQS as the pending turn
   for `<message>`; if the bridge restarts before it runs, the `/new` is simply done again.
 
-The bridge keeps one conversation per chat in `~/.local/state/remote-agent/telegram-chats.json` and
-continues it with `--resume` until you send `/new`. Next to it, each chat keeps its last 10 messages
+The bridge keeps each chat's conversations in `~/.local/state/remote-agent/telegram-chats.json` and
+continues the current one with `--resume` until you send `/new` or reply to another one's message
+([Conversations](#conversations-reply-to-switch)). Next to it, each chat keeps its last 10 messages
 (user and agent, each cut to 1500 characters) for a usage-limit handoff.
 
 ### Files (photos and documents)
@@ -926,6 +1366,10 @@ flowchart LR
 
 - The Lambda never touches file bytes; it queues only Telegram's `file_id` and metadata. Telegram's 20 MB
   `getFile` limit is checked there (from the update's size) and again by the bridge while downloading.
+- **Albums:** Telegram sends each photo of an album as its own update with a shared `media_group_id`, which the
+  Lambda passes on. The bridge's worker waits until 1.5 s pass without another photo of that album
+  (`chat_album.ALBUM_WAIT`), takes the rest of it out of the pending queue and runs one turn: every file saved, one
+  `[owner sent a photo: ...]` line each, and the caption (Telegram puts it on just one photo).
 - `host/lib/telegram_files.py` sanitises names (last path component only, no control/bidi characters, no
   leading dot), creates files with `O_EXCL` (collisions get `-1`, `-2`...) and refuses a symlinked folder.
   Storage is persistent and never cleaned automatically; the agent deletes files when the owner asks.
@@ -968,6 +1412,56 @@ owner's instructions:
 It's context only: the Lambda and the bridge route slash commands from the owner's own `text`, never from
 the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
 characters, so a usage-limit handoff still shows what the owner asked.
+
+### Conversations (reply-to-switch)
+
+`reply_to` also carries the replied-to `message_id` (messages in this chat only). The chat state
+(`host/lib/conversations.py`) keeps every conversation of a chat: the current one inline (the `agent`,
+`account`, `session`, `history`, `stalled` keys the bridge has always used, plus `conv_id`, `title`, `created`,
+`last_active`, `last_reply`, `ctx`), the others parked under `convs`, and an index `msgs`
+(`message_id -> [conv_id, time]`). `telegram_api.Telegram.send()` returns the sent message ids, so the bridge
+indexes the owner's message and every part of the agent's reply after each turn, and a scheduled run's result
+(its session becomes a parked conversation titled "⏰ <summary> <MM/DD>"; a `NO_UPDATE` run sends and registers
+nothing). Notices, buttons and command answers aren't indexed. Pruning: entries older than 30 days or beyond 400
+per chat; a parked conversation no entry points at is dropped. An old single-session chat is migrated on first
+use (it becomes the current conversation).
+
+```mermaid
+flowchart TD
+  msg["owner message with reply_to.message_id"] --> idx{"msgs[message_id]"}
+  idx -->|"none, current conversation, or /here"| cur["run in current conversation,<br/>quote as context"]
+  idx -->|"another conversation"| ok{"agent installed, account usable,<br/>session known?"}
+  ok -->|no| fb["notice: why not; run in current"]
+  ok -->|yes| sw["make it current; notice ↩️ + 留在原对话 button<br/>(sent before the turn); run there"]
+  sw -->|"resume error / usage limit"| back["switch back, say why, run in previous"]
+  sw -.->|"tap chat:stay:&lt;id&gt; (Lambda → SQS)"| stay["main thread: abort the switched turn (like /new),<br/>switch back, queue the same prompt there"]
+```
+
+The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
+`handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
+them at once (`host/lib/bridge_controls.py`). A stay tap is out of date once the owner sent another chat message
+(`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
+switched turn's prompt is ready (its file still downloading) sets `stay` on the switch record; `handle()` then
+goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
+file couldn't be received; a later tap on such a switch, `no_turn`, also just goes back). `/here <text>` is
+queued like a chat message flagged `here` (never switches; also as a file's caption, the one caption that is a
+command); `/where` is answered inline.
+
+### Idle-conversation notice
+
+`Bridge.idle_tick()` (main loop, every 30 s, not in the first 90 s after a start so a message that woke the host
+arrives first) sends one silent message (`disable_notification`) when the current conversation's last reply is
+`chat_idle_notice_minutes` old (`agent_settings`, default 30, 0 = off), the owner sent no chat message since it
+(`owner_sent`, so one that hit the usage limit or ended early counts too), nothing of that chat runs or waits, it
+has a session, and the last turn's context was at least 50k tokens (`host/lib/chat_idle.py`; unknown size:
+sent without numbers). Context ≈ prompt tokens per model call of the last turn (input + cache reads + cache
+writes / `num_turns`), cost = its `total_cost_usd`, both from the `metrics` provider_chat reports. Codex reports
+`num_turns: null` and its usage sums every model call of the turn, so its size is unknown (and its cost too):
+its notices have no numbers and the 50k skip doesn't apply. The notice is
+recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
+reply starts a new idle period. Its **New conversation** button (`chat:idlenew:<time>`) is `/new <agent>
+<account>` while all three still match, the owner sent nothing since the notice and nothing runs or waits;
+otherwise "out of date".
 
 ### How agent replies look (Markdown → Telegram HTML)
 
@@ -1060,6 +1554,41 @@ sequenceDiagram
   L-->>U: message edited: "Active"
 ```
 
+### Follow-ups (agent-set check-backs, no Confirm)
+
+`agent-tasks followup --in 2d|36h|90m | --at 'YYYY-MM-DD HH:MM' --reason TEXT --prompt TEXT` is the agent's
+one-time "check back on this later" (the follow-up timer of an always-on agent). A Confirm tap would kill
+it, so it's bounded instead, all in `tasks.py` (`create_followup`):
+
+- **One time, 15 min to 7 days ahead** (`--in` is counted in real hours, so 36h across DST stays 36h; one
+  landing in the repeated fall-back hour moves to its end, since an `at()` wall time means the first pass).
+- **At most 5 waiting, 10 created per local day;** reason ≤ 200 and prompt ≤ 2,000 characters (UTF-16, as
+  Telegram counts). Over a limit it's refused with an error pointing at `agent-tasks create` (Confirm).
+  Follow-ups don't take any of the 20 task slots, so they never block your `/at`, `/every` or a confirmed task.
+- **Owner's private chat only:** `chat_id` and `user_id` must both be allowlisted (a private chat's ID is
+  the user's), so the FYI, the Cancel button and the run's reply can't go to a chat the host names.
+- **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
+  "⏰ Follow-up set for <local time> (in …): <reason>" plus the **whole** prompt, with a Cancel button
+  (`task:del:f…`; `task:on:f…` is refused). If that message fails (Telegram error, timeout, `ok: false`),
+  the schedule is deleted again and the agent gets an error: a follow-up never runs unannounced.
+  `agent-tasks list` shows `kind: followup`.
+- **Read/check and report only** (policy): the stored prompt starts with `FOLLOWUP_PREAMBLE` (no email,
+  Drive shares, dev jobs or new tasks; suggest them instead; `NO_UPDATE` if nothing changed). ra-email and
+  ra-drive approvals still gate the risky actions whatever a run does.
+- **No chains:** the Lambda passes `kind` with the queued task, the bridge sets `RA_TASK_KIND=followup`
+  for that run (`task` for other task runs, unset in chat), and both `agent-tasks followup` and the
+  Lambda (`origin_kind`) refuse a follow-up from it. Plain `create` still works (it needs Confirm).
+  Like the other rules here, this is policy, not a security boundary: the host can invoke the Lambda directly.
+- **Daily count without extra storage:** follow-ups use `ActionAfterCompletion: NONE` and cancel
+  disables them instead of deleting, so the day's ones stay in the group (by `CreationDate`). Finished ones
+  are hidden from `/tasks` and `list`, and deleted (`prune`) once created before today and either cancelled
+  or over an hour past their time (Scheduler retries delivery for up to an hour, so not sooner).
+  No new IAM permissions.
+
+**NO_UPDATE:** any scheduled run (task or follow-up) whose whole reply is `NO_UPDATE` (spaces, backticks or
+a trailing period allowed) sends nothing to Telegram; the bridge logs it (`host/lib/chat_reply.py`).
+Error and limit messages are always sent.
+
 ### Strict commands (no agent, works while the host is broken)
 
 `/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,
@@ -1090,7 +1619,7 @@ sequenceDiagram
   opt agent hit its usage limit
     B->>A: same prompt on the chat_fallback agent (no buttons)
   end
-  B->>U: "⏰ t1a2b · Weekdays 09:00" + result
+  B->>U: "⏰ t1a2b · Weekdays 09:00" + result (nothing if the reply is NO_UPDATE)
   Note over B: last-turn marker: task t1a2b finished at T
   Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
 ```
@@ -1118,7 +1647,7 @@ doesn't keep the normal clock.
 `agentctl idle-check` (root, every 5 min) first applies the normal rule: idle since the newest of boot,
 `provider_last_activity` of the main provider **and** every `chat_fallback` provider (so a Telegram chat that
 continued on codex after a usage limit counts), the marker's owner activity (`at` of `chat`, `human_at` of
-`busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job or load meaning "now". If that doesn't stop
+`busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job, active `ra-app-*` unit, `ra-sandbox run` or load meaning "now". If that doesn't stop
 the host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no
 transcript (main or fallback agent) was written after it (60 s grace), there's no SSM session, dev job (`jobs/ACTIVE`) or load, at
 least `task_idle_stop_minutes` passed since the task **and** `idle_stop_minutes` since the owner's last
@@ -1154,7 +1683,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive)). The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-repo, /usr/local/bin/ra-app` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
 
@@ -1235,14 +1764,19 @@ Everything after that goes through `make deploy`.
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash; these four scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
+| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these six scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
-| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded) |
+| Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
+| Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
+| Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
-need your Confirm tap, and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook;
+need your Confirm tap (the one exception, follow-ups, is bounded and announced instead: a prompt-injected
+agent can still schedule a later unattended run within those limits, and the follow-up's read-only rule
+is only a prompt policy; risky external actions still need your tap through ra-email/ra-drive), and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook;
 recover with BotFather `/revoke` and `make telegram-setup FLAGS=--new-token`.
 The GitHub App private key is readable the same way, so the App gets only Pull requests write and
 Contents/Metadata read, and is installed only on the agent's repos. If it leaks, generate a new key on
@@ -1263,7 +1797,7 @@ us-west-2, on-demand prices, November 2026.
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
-| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`) | free | — |
+| Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
 Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (about 140 MB of RAM for the first one). Monthly AWS total by how much the host is on:
@@ -1304,11 +1838,16 @@ passes $25 and $50 in a month.
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
 | Google Drive: ra-drive's `drive` token (`drive.json`), share requests (`drive-pending/`), audit log (`drive.log`) | `/srv/agent/secrets` (root 0700) on the EBS volume; the files themselves in the bot account's Drive | `sudo ra-drive --setup` (owner, `make shell`); requests by the agent, approvals by your Telegram tap |
+| Apps with secrets: manifests | `host/apps/<app>.json` in the repo → `/opt/remote-agent/apps` | you (PR + deploy) |
+| Apps with secrets: secrets, pinned SHA, requests, read-only deploy key, run log | `/srv/agent/secrets/apps/<app>/` (app user 0600), `/srv/agent/secrets/ra-app/` (root 0700) | `make app-secret`, `make app-add`; pins and applies by your Telegram tap |
+| Apps with secrets: bare repo, venvs, data dir | `/srv/agent/apps/<app>/` (`root:ra-app-<app>` 0750; `data/` the app user's) | `ra-app` (`update`, approvals, runs); dirs by `agentctl install` |
 | MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](MCP.md)) |
 | MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_runtime.py`) |
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
 | Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | Agent skills | `host/skills/` in the repo → `~/.claude/skills/<name>`, `~/.codex/skills/<name>` (backups of replaced copies: `~/.claude/skills-backup/`, `~/.codex/skills-backup/`) | `agentctl install` (`lib/skills.py`) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
+| Third-party repos (clones, metadata + review, scratch HOME/caches, net log) | `~/sandbox/OWNER__REPO`, `~/sandbox/.meta/`, `~/sandbox/.scratch/` on the EBS volume | `ra-sandbox fetch/review/run` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
-| Trace events (turns: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive (actions), tg-send; dirs and pruning by `agentctl` |
+| Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-repo/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
+| Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

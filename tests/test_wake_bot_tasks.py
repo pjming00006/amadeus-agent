@@ -7,7 +7,7 @@ import json
 import os
 import types
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import support
@@ -34,11 +34,24 @@ class Invalid(Exception):
 class FakeScheduler:
     exceptions = types.SimpleNamespace(ResourceNotFoundException=NotFound, ValidationException=Invalid)
 
-    def __init__(self):
+    def __init__(self, clock=None):
         self.schedules = {}
+        self.clock = clock or (lambda: NOW)
 
     def create_schedule(self, **kw):
-        self.schedules[kw["Name"]] = kw
+        if kw["Name"] in self.schedules:
+            raise Invalid("exists")
+        self.schedules[kw["Name"]] = dict(kw, CreationDate=self.clock())
+
+    def update_schedule(self, **kw):
+        if kw["Name"] not in self.schedules:
+            raise NotFound(kw["Name"])
+        self.schedules[kw["Name"]] = dict(kw, CreationDate=self.schedules[kw["Name"]]["CreationDate"])
+
+    def delete_schedule(self, Name, GroupName):
+        if Name not in self.schedules:
+            raise NotFound(Name)
+        del self.schedules[Name]
 
     def get_schedule(self, Name, GroupName):
         if Name not in self.schedules:
@@ -53,10 +66,11 @@ class FakeScheduler:
 
 class TasksTest(unittest.TestCase):
     def setUp(self):
-        self.sched = FakeScheduler()
+        self.now = NOW
+        self.sched = FakeScheduler(lambda: self.now)
         self.sent = []
         patches = [(tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
-                   (tasks, "now_local", lambda: NOW),
+                   (tasks, "now_local", lambda: self.now),
                    (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True})]
         for mod, k, v in patches:
             self.addCleanup(setattr, mod, k, getattr(mod, k))
@@ -199,6 +213,241 @@ class TasksTest(unittest.TestCase):
         d = tasks.as_dict({"State": "ENABLED", "ScheduleExpression": "cron(0 9 ? * MON-FRI *)"},
                           {"id": "t1", "summary": "x", "prompt": "p", "agent": "claude"})
         self.assertEqual(d["agent"], "claude")
+
+    def test_create_is_unchanged(self):
+        # Normal create: t<hex>, DISABLED, deleted after a one-time run, Confirm + Cancel, no kind in the input.
+        out = self.create(at="2026-11-25 09:00", summary="Tomorrow 09:00")
+        self.assertEqual(set(out), {"ok", "id", "state", "schedule", "timezone", "next_run", "agent", "account"})
+        self.assertRegex(out["id"], r"^t[0-9a-f]{4}$")
+        self.assertEqual(out["state"], "pending: the user must tap Confirm in Telegram")
+        s = self.sched.schedules[out["id"]]
+        self.assertEqual((s["State"], s["ActionAfterCompletion"]), ("DISABLED", "DELETE"))
+        task = json.loads(s["Target"]["Input"])["scheduled_task"]
+        self.assertEqual(task["prompt"], "Remind the owner to call mom")
+        self.assertNotIn("kind", task)
+        buttons = self.sent[-1][1]["reply_markup"]["inline_keyboard"][0]
+        self.assertEqual([b["callback_data"] for b in buttons], [f"task:on:{out['id']}", f"task:del:{out['id']}"])
+        self.assertEqual(tasks.handle_request({"action": "list"})["tasks"][0]["kind"], "task")
+        self.assertTrue(tasks.handle_request({"action": "cancel", "id": out["id"]})["ok"])
+        self.assertEqual(self.sched.schedules, {}, "a task is deleted on cancel")
+
+    def test_cancel_says_why_it_failed(self):
+        out = tasks.handle_request({"action": "cancel", "id": "t9999"})
+        self.assertEqual(out, {"ok": False, "id": "t9999", "not_found": True, "error":
+                               "no such task t9999 (already cancelled, discarded, or never confirmed)"})
+
+        def broken(Name, GroupName):
+            raise RuntimeError("ThrottlingException: Rate exceeded")
+        self.sched.delete_schedule = broken
+        out = tasks.handle_request({"action": "cancel", "id": "t1234"})
+        self.assertFalse(out["ok"])
+        self.assertNotIn("not_found", out, "a Scheduler error isn't reported as a missing task")
+        self.assertEqual(out["error"], "Scheduler error cancelling t1234: ThrottlingException: Rate exceeded")
+
+    # --- agent-tasks followup ---
+
+    def followup(self, **req):
+        base = {"action": "followup", "chat_id": "42", "user_id": "42", "reason": "Hotel reply about late check-in",
+                "prompt": "Look in ~/mail for a reply from the hotel and tell the owner what it says."}
+        if "at" not in req:
+            base["in"] = "1d"
+        return tasks.handle_request({**base, **req})
+
+    def test_duration_parsing(self):
+        cases = {"90m": timedelta(minutes=90), "36h": timedelta(hours=36), "2d": timedelta(days=2),
+                 "1d12h": timedelta(days=1, hours=12), "2h30m": timedelta(hours=2, minutes=30),
+                 " 3D ": timedelta(days=3), "1d 6h": timedelta(days=1, hours=6)}
+        for v, want in cases.items():
+            self.assertEqual(tasks.parse_duration(v), want, v)
+        for bad in ("", "2", "tomorrow", "2w", "1.5d", "-2h", "h", "30s", "2m1h"):
+            with self.assertRaisesRegex(ValueError, "--in must be like", msg=bad):
+                tasks.parse_duration(bad)
+
+    def test_followup_window_15_minutes_to_7_days(self):
+        self.assertEqual(tasks.followup_time("15m")[0], "at(2026-11-24T18:43:00)")
+        self.assertEqual(tasks.followup_time("7d")[0], "at(2026-12-01T18:28:00)")
+        self.assertEqual(tasks.followup_time(at_value="2026-11-24 18:43")[0], "at(2026-11-24T18:43:00)")
+        for kw in ({"in_value": "14m"}, {"in_value": "0m"}, {"at_value": "2026-11-24 18:40"},
+                   {"at_value": "2026-11-24 10:00"}):
+            with self.assertRaisesRegex(ValueError, "at least 15 minutes ahead"):
+                tasks.followup_time(**kw)
+        for kw in ({"in_value": "7d1m"}, {"in_value": "8d"}, {"at_value": "2026-12-01 18:29"}):
+            with self.assertRaisesRegex(ValueError, "at most 7 days ahead"):
+                tasks.followup_time(**kw)
+        with self.assertRaisesRegex(ValueError, "not UTC"):
+            tasks.followup_time(at_value="2026-11-25T04:30Z")
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            tasks.followup_time("1h", "2026-11-25 09:00")
+        # Real hours across DST: 36h from Sat Oct 31 12:00 PDT is Sun Nov 1 23:00 PST.
+        now = datetime(2026, 10, 31, 12, 0, tzinfo=LA)
+        self.assertEqual(tasks.followup_time("36h", now=now)[0], "at(2026-11-01T23:00:00)")
+        # Landing in the repeated hour (01:30 PST, second pass): at() would mean 01:30 PDT, an hour
+        # early, so it moves to the end of that hour. The first pass (01:30 PDT) stays as it is.
+        now = datetime(2026, 10, 31, 13, 30, tzinfo=LA)
+        self.assertEqual(tasks.followup_time("13h", now=now)[0], "at(2026-11-01T02:00:00)")
+        self.assertEqual(tasks.followup_time("12h", now=now)[0], "at(2026-11-01T01:30:00)")
+        out = self.followup(**{"in": "10m"})
+        self.assertFalse(out["ok"])
+        self.assertIn("at least 15 minutes", out["error"])
+        self.assertEqual((self.sched.schedules, self.sent), ({}, []))
+
+    def test_followup_is_enabled_at_once_with_fyi_and_cancel(self):
+        out = self.followup(**{"in": "2d"}, account="alt")
+        self.assertTrue(out["ok"], out)
+        self.assertRegex(out["id"], r"^f[0-9a-f]{4}$")
+        self.assertEqual((out["kind"], out["next_run"]), ("followup", "Thu Nov 26 18:28 PST (in 2d)"))
+        s = self.sched.schedules[out["id"]]
+        self.assertEqual((s["State"], s["ScheduleExpression"]), ("ENABLED", "at(2026-11-26T18:28:00)"))
+        self.assertEqual(s["ActionAfterCompletion"], "NONE", "kept for the daily count")
+        task = json.loads(s["Target"]["Input"])["scheduled_task"]
+        self.assertEqual((task["kind"], task["agent"], task["account"]), ("followup", "auto", "alt"))
+        self.assertEqual(task["summary"], "Follow-up: Hotel reply about late check-in")
+        self.assertTrue(task["prompt"].startswith(tasks.FOLLOWUP_PREAMBLE))
+        self.assertTrue(task["prompt"].endswith("tell the owner what it says."))
+        for word in ("Do not send email", "Drive", "agent-dev", "scheduled tasks", "NO_UPDATE",
+                     "suggest it to the owner"):
+            self.assertIn(word, tasks.FOLLOWUP_PREAMBLE)
+        self.assertEqual(len(self.sent), 1)
+        method, msg = self.sent[0]
+        self.assertEqual(method, "sendMessage")
+        self.assertTrue(msg["text"].startswith(
+            "⏰ Follow-up set for Thu Nov 26 18:28 PST (in 2d): Hotel reply about late check-in"), msg["text"])
+        self.assertNotIn("Confirm", json.dumps(msg["reply_markup"]))
+        self.assertEqual(msg["reply_markup"], {"inline_keyboard": [[
+            {"text": "❌ Cancel", "callback_data": f"task:del:{out['id']}"}]]})
+        # list shows the kind and the agent's own prompt (no preamble).
+        d = tasks.handle_request({"action": "list"})["tasks"][0]
+        self.assertEqual((d["kind"], d["state"]), ("followup", "active"))
+        self.assertTrue(d["prompt"].startswith("Look in ~/mail"))
+        self.assertIn("Follow-up: Hotel reply", tasks.handle_command("tasks", "/tasks", 42, "42"))
+        self.assertEqual(msg["chat_id"], 42)
+
+    def test_followup_fyi_shows_the_whole_prompt(self):
+        prompt = "a" * 1990 + "THE-END"
+        self.assertTrue(self.followup(prompt=prompt, reason="r" * 200)["ok"])
+        text = self.sent[-1][1]["text"]
+        self.assertTrue(text.endswith(prompt), "nothing cut off")
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        emoji = "😀" * 1000  # 2000 UTF-16 units: the most allowed, and it still fits
+        self.assertTrue(self.followup(prompt=emoji, reason="😀" * 200)["ok"])
+        text = self.sent[-1][1]["text"]
+        self.assertTrue(text.endswith(emoji))
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        self.assertIn("emoji count as 2", self.followup(prompt=emoji + "x")["error"])
+
+    def test_followup_is_removed_when_the_fyi_fails(self):
+        def boom(method, **kw):
+            raise OSError("HTTP Error 429: Too Many Requests")
+        for fake in (boom, lambda method, **kw: {"ok": False, "description": "chat not found"}):
+            h.telegram_api = fake
+            out = self.followup()
+            self.assertFalse(out["ok"])
+            self.assertIn("Couldn't tell the owner", out["error"])
+            self.assertEqual(self.sched.schedules, {}, "never left active without the FYI")
+
+    def test_followup_only_from_the_owners_private_chat(self):
+        for chat, user in (("7", "42"), ("-1001", "42"), ("43", "43"), ("42", "43"), ("", "42")):
+            out = self.followup(chat_id=chat, user_id=user)
+            self.assertFalse(out["ok"], (chat, user))
+            self.assertIn("owner's private chat", out["error"])
+            self.assertIn("agent-tasks create", out["error"])
+        self.assertEqual((self.sched.schedules, self.sent), ({}, []))
+
+    def tap(self, data):
+        cq = {"id": "cq", "from": {"id": 42}, "data": data,
+              "message": {"chat": {"id": 42}, "message_id": 5, "text": "⏰ Follow-up set"}}
+        return tasks.handle_callback(cq)
+
+    def test_followup_cancel_button(self):
+        fid = self.followup()["id"]
+        r = self.tap(f"task:on:{fid}")  # a follow-up has no Confirm, so "on" is refused
+        self.assertEqual(self.sent[-1][1]["text"], "Not allowed.")
+        self.assertEqual(self.sched.schedules[fid]["State"], "ENABLED")
+        r = self.tap(f"task:del:{fid}")
+        self.assertIn("❌ Cancelled.", json.loads(r["body"])["text"])
+        self.assertEqual(self.sched.schedules[fid]["State"], "DISABLED", "kept (disabled) for the daily count")
+        self.assertEqual(tasks.handle_request({"action": "list"})["tasks"], [])
+        r = self.tap(f"task:del:{fid}")
+        self.assertIn("Already gone.", json.loads(r["body"])["text"])
+        out = tasks.handle_request({"action": "cancel", "id": fid})
+        self.assertFalse(out["ok"])
+        self.assertIn("already ran, already cancelled", out["error"])
+
+    def test_followup_pending_limit(self):
+        ids = [self.followup(**{"in": f"{i + 1}h"})["id"] for i in range(5)]
+        self.assertEqual(len(set(ids)), 5)
+        out = self.followup()
+        self.assertFalse(out["ok"])
+        self.assertIn("Already 5 follow-ups waiting", out["error"])
+        self.assertIn("agent-tasks create", out["error"])
+        self.assertTrue(tasks.handle_request({"action": "cancel", "id": ids[0]})["ok"])
+        self.assertTrue(self.followup()["ok"], "cancelling one frees a pending slot")
+
+    def test_followup_daily_limit_counts_ran_and_cancelled_ones(self):
+        for i in range(10):
+            out = self.followup(**{"in": "30m"})
+            self.assertTrue(out["ok"], out)
+            if i % 2:
+                tasks.handle_request({"action": "cancel", "id": out["id"]})
+            else:
+                self.now += timedelta(minutes=31)  # it ran
+        self.assertEqual(len(self.sched.schedules), 10)
+        out = self.followup()
+        self.assertFalse(out["ok"])
+        self.assertIn("Already 10 follow-ups set today", out["error"])
+        self.assertIn("agent-tasks create", out["error"])
+        self.assertTrue(self.create(at="2026-11-25 09:00", summary="Tomorrow 09:00")["ok"], "create still works")
+        # Next local day: yesterday's finished follow-ups are pruned and the count starts over.
+        self.now = datetime(2026, 11, 25, 0, 5, tzinfo=LA)
+        self.assertTrue(self.followup()["ok"])
+        self.assertEqual(sum(n.startswith("f") for n in self.sched.schedules), 1)
+
+    def test_followups_do_not_count_as_tasks(self):
+        self.addCleanup(setattr, tasks, "MAX_TASKS", tasks.MAX_TASKS)
+        tasks.MAX_TASKS = 2
+        tasks.handle_request({"action": "cancel", "id": self.followup()["id"]})
+        for i in range(4):
+            self.assertTrue(self.followup(**{"in": f"{i + 1}h"})["ok"])
+        self.assertTrue(self.create(at="2026-11-25 09:00", summary="x")["ok"])
+        self.assertTrue(self.create(at="2026-11-25 09:00", summary="x")["ok"], "pending follow-ups take no slot")
+        self.assertIn("Already 2 tasks", self.create(at="2026-11-25 09:00", summary="x")["error"])
+        self.assertTrue(self.followup()["ok"], "and full task slots don't block a follow-up")
+
+    def test_prune_waits_out_the_scheduler_retry_window(self):
+        fid = self.followup(**{"in": "23h"})["id"]  # Wed Nov 25 17:28
+        self.now = datetime(2026, 11, 25, 17, 40, tzinfo=LA)  # just after its time: may still be delivered
+        tasks.handle_request({"action": "list"})
+        self.assertIn(fid, self.sched.schedules)
+        self.now = datetime(2026, 11, 25, 18, 29, tzinfo=LA)  # over an hour past
+        tasks.handle_request({"action": "list"})
+        self.assertNotIn(fid, self.sched.schedules)
+
+    def test_followup_limits_on_text(self):
+        out = self.followup(reason="x" * 201)
+        self.assertIn("--reason is too long", out["error"])
+        self.assertIn("needs --reason", self.followup(reason="  ")["error"])
+        self.assertIn("--prompt is too long", self.followup(prompt="x" * 2001)["error"])
+        self.assertIn("needs --prompt", self.followup(prompt="")["error"])
+        self.assertTrue(self.followup(reason="x" * 200, prompt="y" * 2000)["ok"])
+
+    def test_no_followup_chains(self):
+        out = self.followup(origin_kind="followup")
+        self.assertFalse(out["ok"])
+        self.assertIn("no chains", out["error"])
+        self.assertEqual((self.sched.schedules, self.sent), ({}, []))
+        self.assertTrue(self.followup(origin_kind="task")["ok"], "a normal task's run may set one")
+
+    def test_scheduled_followup_carries_its_kind_to_the_host(self):
+        sent = []
+        self.addCleanup(setattr, h, "sqs", h.sqs)
+        self.addCleanup(setattr, h, "ensure_running", h.ensure_running)
+        h.sqs = types.SimpleNamespace(send_message=lambda **kw: sent.append(json.loads(kw["MessageBody"])))
+        h.ensure_running = lambda: None
+        fid = self.followup()["id"]
+        h.handle_scheduled(json.loads(self.sched.schedules[fid]["Target"]["Input"])["scheduled_task"])
+        self.assertEqual(sent[-1]["task"]["kind"], "followup")
+        h.handle_scheduled({"id": "t1234", "chat_id": 7, "prompt": "p"})
+        self.assertEqual(sent[-1]["task"]["kind"], "task")
 
     # --- /at and /every ---
 

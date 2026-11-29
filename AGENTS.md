@@ -35,7 +35,9 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it)
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
+host/lib/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
@@ -47,14 +49,25 @@ host/lib/chat_history.py    rolling chat history + handoff prompt for the usage-
 host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
-                            (and a Drive share approval to `sudo ra-drive --approval`)
+                            (and a Drive share approval to `sudo ra-drive --approval`, an app request to
+                            `sudo ra-app --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+host/lib/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
+host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) + its "New conversation" tap check
+host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
 host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with their own
-                            inline copy of the writer; schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
+                            inline copy of the writer; tool events -> tools/ (tool_event, shell_programs), built by
+                            providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json);
+                            schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
+host/lib/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
+                            dbt build of host/analytics, weekly summary (bold label -> value, no tables)
+host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls) ->
+                            fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
+                            warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
@@ -66,9 +79,15 @@ host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py co
 host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
                             ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
-host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
+host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
+                            except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
-host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them
+host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
+                            checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
+                            netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them (a new dev
+                            session per fix round; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:
+                            RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
@@ -80,12 +99,23 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
+host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it (the owner's apps with secrets:
+                            manifest-only verbs, run as ra-app-<app> in a systemd-run sandbox from an owner-approved
+                            commit (root bare repo + own read-only deploy key); approve verbs and new commits only via
+                            a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
+                            redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
+host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app); first: personalAccounting
+host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
+                            deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
+                            on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
-                            email-approval-key.sh); ssm-exec.sh is the one way to run a command on the host
+                            email-approval-key.sh, app-add.sh, app-secret.sh); ssm-exec.sh is the one way to run a
+                            command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback) and
-                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval
+                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval;
+                            repo_create (new private repos: the only GitHub admin calls, on the owner's tap)
 ```
 
 ## Conventions

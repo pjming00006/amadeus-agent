@@ -39,6 +39,7 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.committed = False  # its result is already saved: too late to abort
         self.proc = None
+        self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat_idle.py)
         self._plock = threading.Lock()
 
     def started(self, proc):

@@ -12,6 +12,7 @@
 #                       can't write outside the working directory, /tmp, the shared
 #                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
+#   tool_trace          on | off (default on): tool events from the exec --json stream (tool_trace.py)
 #
 # sudo: the bubblewrap sandbox sets no_new_privs, so `sudo ra-email` etc. fail inside it.
 # codex_ensure_rules writes an exec-policy rule that runs exactly those commands outside the sandbox.
@@ -39,8 +40,10 @@ provider_install() {
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
 }
 
-# Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain `sudo ra-email|ra-mail|ra-drive|ra-sleep ...`
-# runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain
+# `sudo ra-email|ra-mail|ra-drive|ra-repo|ra-app|ra-sleep ...` runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# `ra-sandbox ...` (no sudo) also runs outside it: it is its own bubblewrap sandbox (bwrap can't nest in
+# Codex's) and writes ~/sandbox, which isn't a writable root. Not a root tool, so not in ROOT_TOOLS.
 # pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
 # hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. It grants nothing beyond
 # sudoers (agentctl ensure_sudoers: only these root-owned tools), so chats and dev sessions get what
@@ -50,7 +53,9 @@ provider_install() {
 CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; changes are overwritten).
 # sudo works only for these root helpers (agentctl ROOT_TOOLS + sudoers); run them outside the
 # sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
-prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-sleep"]], decision="allow")'
+prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")
+# ra-sandbox is its own bubblewrap sandbox for third-party code (bwrap cannot nest in this one).
+prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 codex_ensure_rules() {
   local dir f tmp
   dir="$(account_dir)/rules" || return 1 # the account's CODEX_HOME (lib/accounts.py)
@@ -173,7 +178,18 @@ provider_chat() {
       # tg-send's trace event (lib/tracing.py) goes there.
       local turns; turns=$(turns_dir)
       [ -d "$turns" ] && args+=(--add-dir "$turns")
+      # agentctl traces build|report|sql (lib/trace_analytics.py) write the warehouse there.
+      local warehouse; warehouse=$(warehouse_dir)
+      [ -d "$warehouse" ] && args+=(--add-dir "$warehouse")
     fi
+  fi
+  # Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): no other agent CLIs. Codex has no per-run deny rules
+  # (exec-policy .rules are per account, so they'd hit chats too), so the guard is the PATH stubs:
+  # codex runs with them first on PATH, and without the shell snapshot, which would re-source
+  # ~/.bashrc and put ~/.local/bin (the real codex/claude) back in front. Gap: an absolute path
+  # (~/.local/bin/claude) gets past it; the sandbox then only limits what that CLI can write.
+  if [ -n "$(cli_guard_names)" ]; then
+    args+=(--disable shell_snapshot)
   fi
   local model; model=$(setting codex_model "")
   [ -n "$model" ] && args+=(-m "$model")
@@ -190,9 +206,25 @@ provider_chat() {
   args+=(-)
   local err out rc=0
   err=$(mktemp)
-  out=$(codex "${args[@]}" <<<"$msg" 2>"$err") || rc=$?
+  # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
+  local bin; bin=$(command -v codex || echo codex) # resolved before the guard stubs go on PATH
+  out=$(PATH=$(cli_guard_path) "$bin" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "${1:-}"; exit "${PIPESTATUS[0]}") || rc=$?
   codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
   rm -f "$err"
+}
+
+# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): Codex has no hooks, so the
+# exec --json stream passes through tool_trace.py, which writes one tool event per finished command,
+# file change or MCP call and copies every line through unchanged. Plain cat when it's switched off
+# (agent_settings.tool_trace = "off") or can't start (it reads nothing before its imports succeed).
+# Arg: the resumed session id (or "").
+codex_tool_trace() {
+  local tracer; tracer="$(dirname "${BASH_SOURCE[0]}")/tool_trace.py"
+  if [ "$(setting tool_trace on)" != off ] && [ -f "$tracer" ]; then
+    python3 -I "$tracer" "$1" || cat
+  else
+    cat
+  fi
 }
 
 # Names of the MCP servers in the account's config.toml, one per line (only plain names, which

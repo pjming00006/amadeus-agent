@@ -11,6 +11,7 @@
 #                         is there to approve tool use, so Claude's classifier decides)
 #   review_model     model for the dev-job reviewer (default claude-sonnet-5-5, cheaper
 #                    than the dev agent; "default" = Claude's default model)
+#   tool_trace       on | off (default on): the tool trace hooks (tool_hook.py) in settings.json
 #
 # Docs: https://code.claude.com/docs/en/remote-control
 
@@ -36,6 +37,19 @@ provider_install() {
   if grep -qE 'ANTHROPIC_(API_KEY|AUTH_TOKEN)' ~/.bashrc ~/.profile 2>/dev/null; then
     echo "warning: ANTHROPIC_API_KEY/AUTH_TOKEN set in shell profile; Remote Control needs subscription login" >&2
   fi
+  claude_tool_hooks || echo "warning: couldn't set up the tool trace hooks (non-fatal)" >&2
+}
+
+# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): PreToolUse/PostToolUse/
+# PostToolUseFailure hooks running tool_hook.py, added to the account's settings.json with every
+# other key kept (idempotent). install runs on the main account; a alt account's settings.json
+# is a symlink to it (provider_account_setup), so both accounts and Remote Control get them.
+# agent_settings.tool_trace = "off" takes them out again.
+claude_tool_hooks() {
+  local dir action=install
+  dir=$(account_dir) || return 1
+  [ "$(setting tool_trace on)" = off ] && action=uninstall
+  python3 -I "$(dirname "${BASH_SOURCE[0]}")/tool_hook.py" "$action" "$dir/settings.json"
 }
 
 provider_login() {
@@ -84,7 +98,7 @@ provider_features() { echo "images documents usage"; }
 
 # A new alt account dir gets the main account's non-secret setup as symlinks (lib/common.sh
 # share_into): global CLAUDE.md (-> ~/agent-memory/INSTRUCTIONS.md), settings.json (permissions,
-# autoMemoryDirectory = the shared ~/agent-memory), skills, agents, commands. Never the login
+# autoMemoryDirectory = the shared ~/agent-memory, the tool trace hooks), skills, agents, commands. Never the login
 # (.credentials.json) or the .claude.json state (it holds the signed-in account).
 provider_account_setup() {
   share_into CLAUDE.md settings.json skills agents commands
@@ -126,10 +140,32 @@ provider_chat() {
     local files; files=$(files_dir)
     [ -d "$files" ] && args+=(--add-dir "$files")
   fi
+  local deny=()
+  mapfile -t deny < <(claude_guard_rules)
+  [ ${#deny[@]} -gt 0 ] && args+=(--disallowedTools "${deny[@]}")
   [ -n "${1:-}" ] && args+=(--resume "$1")
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(--append-system-prompt "$RA_INSTRUCTIONS")
   unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
-  claude "${args[@]}" | claude_chat_json
+  # Our own CLI resolved before the dev-job guard stubs (RA_CLI_GUARD) go first on PATH.
+  local bin; bin=$(command -v claude || echo claude)
+  PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
+}
+
+# Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): Bash deny rules, one per line, that keep the session
+# from running the other agent CLIs (each stub name: codex, claude, agent-dev, agentctl). Deny rules
+# hold in every permission mode (auto, dontAsk), and Claude Code checks each subcommand of
+# `cd x && codex …`, pipes, `;` and $(…), and matches past `VAR=… ` and timeout/nohup/nice/time.
+# Added here: `env … codex`, `bash|sh -c '… codex …'`, absolute and ~/ paths. Not a sandbox (Claude
+# Code's own docs say so): a script that runs it or "$HOME/.local/bin/codex" gets past the rules;
+# the PATH stubs then still catch a bare `codex` inside scripts. The Agent tool (subagents) is untouched.
+claude_guard_rules() {
+  local name
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "Bash($name)" "Bash($name *)" "Bash(/*/$name)" "Bash(/*/$name *)" \
+      "Bash(~/*/$name)" "Bash(~/*/$name *)" "Bash(env *$name)" "Bash(env *$name *)" \
+      "Bash(bash -*c *$name*)" "Bash(sh -*c *$name*)"
+  done < <(cli_guard_names)
 }
 
 # claude -p --output-format json -> the provider_chat JSON line. Adds "limited": true and

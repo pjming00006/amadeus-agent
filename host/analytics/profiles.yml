@@ -1,0 +1,17 @@
+# One target: the warehouse file on the data volume (not in the repo). Small limits for the
+# t4g.small (2 GB RAM, shared with the agent): one thread, 256 MB for DuckDB, spill to disk next to it.
+# No extension downloads: json, parquet and icu are built into the duckdb wheel.
+remote_agent_traces:
+  target: host
+  outputs:
+    host:
+      type: duckdb
+      path: "{{ env_var('RA_WAREHOUSE', '/srv/agent/traces/warehouse/warehouse.duckdb') }}"
+      threads: 1
+      settings:
+        memory_limit: "{{ env_var('RA_DUCKDB_MEMORY', '256MB') }}"
+        threads: 1
+        preserve_insertion_order: false
+        temp_directory: "{{ env_var('RA_WAREHOUSE', '/srv/agent/traces/warehouse/warehouse.duckdb') }}.tmp"
+        autoinstall_known_extensions: false
+        autoload_known_extensions: false
