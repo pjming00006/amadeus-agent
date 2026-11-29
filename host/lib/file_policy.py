@@ -40,7 +40,7 @@ SECRET_NAMES = frozenset({
     "authorized_keys", "gmail.json", "secrets.json", "token.json", "service-account.json"})
 SECRET_SUFFIXES = (".env", ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".gpg", ".asc", ".ovpn")
 SYSTEM_SECRET_PATHS = tuple(pathlib.Path(p) for p in (
-    "/srv/agent/secrets", "/etc/remote-agent", "/etc/shadow", "/etc/sudoers", "/etc/ssh", "/proc", "/sys", "/dev"))
+    "/srv/agent/secrets", "/srv/agent/apps", "/etc/remote-agent", "/etc/shadow", "/etc/sudoers", "/etc/ssh", "/proc", "/sys", "/dev"))
 
 
 class Refused(Exception):

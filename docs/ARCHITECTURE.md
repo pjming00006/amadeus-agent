@@ -168,12 +168,12 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-drive", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
-  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`
-  and the "one plain command" rule in `lib/agent-tasks.md`.
+  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`,
+  `ra-app put-file NAME --file PATH` and the "one plain command" rule in `lib/agent-tasks.md`.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
 - **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
@@ -775,6 +775,133 @@ messages). Why that still creates nothing without a genuine owner tap on a Lambd
   token would be serious (it can delete repos), hence: Lambda-only, fine-grained, an expiration date, and it can
   be revoked on GitHub at once.
 
+### Apps with secrets (ra-app)
+
+Some of your own repos need real secrets (Plaid, a Google service account). The agent can edit and push those
+repos (write deploy key, no branch protection on GitHub Free), so code it can change must never run with the
+secrets until you approved that exact commit. `sudo ra-app` (root-owned copy in `/usr/local/bin`, sudo rule next
+to ra-drive) runs them from a pinned, root-owned copy, as a per-app system user, with secrets the agent can't read.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"git push (deploy key)"| gh["GitHub repo"]
+  agent -->|"sudo ra-app APP update"| ra["/usr/local/bin/ra-app<br/>(root)"]
+  ra -->|"fetch with the app's own<br/>read-only key"| bare["/srv/agent/apps/APP/repo.git<br/>(root)"]
+  ra -->|"{app_proposal}: commits, diffstat, compare link"| lam["wake-bot Lambda"]
+  lam -->|"Approve / Discard"| tg["Telegram (you)"]
+  tg -->|tap| lam
+  lam -->|"{app_approval}: HMAC(approval key, ra-app-approval/v1, …)"| q["SQS → chat bridge"]
+  q -->|"sudo -n ra-app --approval"| ra
+  ra -->|"pin SHA, build venv<br/>(pip as the app user)"| state["state.json (root)"]
+  agent -->|"sudo ra-app APP VERB"| ra
+  ra -->|"git archive SHA + secrets,<br/>systemd-run sandbox"| app["app as ra-app-APP<br/>(own data dir only)"]
+  app -->|"output, secrets [redacted]"| agent
+```
+
+- **Manifest.** `host/apps/<app>.json` in the bundle (`/opt/remote-agent/apps`, root-owned; ra-app refuses a
+  manifest or directory anyone else could write). `validate_manifest()` is the schema: `repo`, `branch`,
+  `python` (`3` or `3.N`), `requirements`, `secrets` (one file each: `json`, `max_bytes`, `redact`), `env`
+  (each variable is exactly one of `secret` (the value), `secret_file` (the path of the injected file), `data`
+  (a path in the data dir) or `value`), `files` (secrets placed in the checkout, e.g. `.plaid/items.json`,
+  optionally `writeback`), `touch` (empty files such as `.env`), `data_dirs`, `inputs` (files the agent may
+  supply with `put-file`, JSON-checked) and `verbs`. A verb is `read` (runs at once) or `approve` (dry run now,
+  apply after your tap); its argv starts with `{python}` (the app's venv), `{code}` appears only in an approve
+  verb's apply argv, and options are only the declared ones, each value matched by its regex. Variable names
+  like `PATH`, `LD_*`, `PYTHON*` are refused. Unknown keys, unused secrets, `..` or `.git` paths fail validation.
+- **Code pinning.** The app never runs from `~/workspace`. `ra-app APP update` fetches `origin/<branch>` into a
+  root-owned bare repo with the app's **own read-only deploy key** (`/srv/agent/secrets/ra-app/<app>/deploy_key`,
+  `make app-add`; not the agent's write key, which lives in `~/.ssh` where the agent could swap it), with git
+  hooks off and GitHub's host key pinned. It proposes the new commit (subjects, diffstat, a compare link,
+  warnings for a force-push, a changed requirements file or install/import-time files such as `setup.py` or
+  `.pth`). Your tap pins it; a request made against another pinned commit is refused. Each run exports exactly
+  the pinned commit (`git archive`) into a fresh run dir, extracted as the app user with tarfile's `data` filter.
+- **Venv.** Built when you approve an update, keyed by python + the requirements file's content (reused when it
+  doesn't change): `python -m venv` and `pip install -r` run as the app user in the same sandbox without the data
+  dir, then the venv is chowned to root and made read-only (`chown -R -h`/`chmod -R`, which don't follow the
+  symlinks the build may have left). Its "complete" marker is `venvs/<key>.ok`, root's, beside the venv dir and
+  never inside what the app user owned. The key includes the real interpreter path (`python3` → `python3.12`), so
+  after an OS upgrade `update` rebuilds the pinned commit's venv without a new approval (same commit). Without
+  `--require-hashes` in the file, pip resolves versions at build time; the diffstat warns whenever the file
+  changes. An update preview too long for one message drops diffstat lines first, then the oldest commit lines,
+  and says how many of each are left out; warnings and the link always stay.
+- **Isolation.** Each app has a system user `ra-app-<app>` (no login, no home; `ra-app --install`, run by
+  `agentctl install`). A run is `systemd-run` with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
+  `PrivateTmp`, no capabilities, `IPAddressDeny` for the instance metadata endpoint (no instance role),
+  `/srv/agent/home`, `/srv/agent/secrets`, `/etc/remote-agent` and the traces inaccessible, and only the run
+  and data dirs writable. `/srv/agent/apps/<app>` is `root:ra-app-<app>` 0750 and the data dir is the app user's
+  0700, so neither the agent nor other apps can read them. The uid is whatever `useradd` gives; after an instance
+  rebuild `ra-app --install` re-owns the app's data and secret files that belong to no user any more
+  (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
+- **Builds vs runs.** pip (setup.py, build backends from PyPI) runs as the app user, the same user whose
+  secret files sit in `run/` during a run, so a venv build takes the app's run lock as well (order repo → run):
+  builds and runs never overlap, and a SIGKILLed run's leftover `run/` is removed before a build. systemd-run gets
+  `--expand-environment=no` (otherwise `${VAR}` in argv is expanded from the unit's environment, secrets included,
+  into a command line any user can read), and `$` is refused in manifest argv and option values.
+- **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
+  run's transient unit is stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
+  SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>.run-*` units and removes stale
+  `run-*.env` files; the next venv build (under the repo lock) does the same for `ra-app-<app>.build-*` and
+  `build-*.env`. Each kind clears only its own, so a run never stops a build going on meanwhile, and `.` (never in
+  an app name) keeps app `x`'s pattern off app `x-y`'s units. An active `ra-app-*` unit counts as busy for `agentctl idle-check`, so the idle stop never powers off
+  mid-apply or mid-build. An approval the bridge started still dies with a bridge restart (the outcome says so);
+  ask the agent to run the verb again.
+- **Secrets.** `/srv/agent/secrets/apps/<app>/NAME` (0600, the app user's, inside root-0700 `/srv/agent/secrets`).
+  Root reads them per run: env values go into a root-0600 EnvironmentFile that systemd reads before the sandbox
+  starts (never argv or unit properties, which every user can list), files are written into the run dir by a
+  child that has dropped to the app user (no symlink tricks with root's rights). `writeback` files are read back
+  the same way after the run, checked (size, JSON) and stored; the run dir is then removed. Output to the caller
+  (and into Telegram) has every injected value replaced by `[redacted]`: whole values, token-like JSON string
+  leaves (one word of 8+ characters with a digit, or 20+ characters; labels like "Plaid Checking" or
+  "depository" stay readable), token-like words of non-JSON values, lines of 16+ characters of multi-line values
+  (e.g. a private key) and their JSON-escaped form. Both the old values and whatever the app wrote back (kept or
+  refused) are redacted, so a rotated-out token doesn't leak either. `redact: false` for harmless values like
+  `PLAID_ENV`. Best effort: an app that prints a transformed secret (base64, a substring) isn't caught.
+- **Approve verbs.** `sudo ra-app APP apply` runs the dry-run argv, takes the approval code from its output with
+  the verb's `code` regex (letters, digits, `_`, `-`, never starting with `-`), and freezes a request: app, verb,
+  options, code, the pinned SHA, the sha256 of the inputs the verb reads, and the last lines of the redacted
+  output (with a note when earlier lines were left out or long ones cut). Your tap runs the apply argv with
+  exactly that code; it's refused if the pinned commit or an input changed since the dry run. Both checks happen
+  under the app's run lock right before the run, and the request records the commit and input hashes the dry run
+  itself used (read under the same lock); `put-file` and pinning wait for that lock, so what was checked is what
+  runs. `put-file NAME --file PATH` reads the file in a child dropped to the sudo caller (as `ra-email
+  --body-file`), never as root; stdin works too. The outcome (exit code + redacted tail) comes back as
+  `{"app_notice"}`.
+- **Approvals.** As Drive shares: `pending/<id>.json` (12 hex id, 128-bit hash of the canonical JSON), shown
+  through the Lambda with **Approve / Discard** (`app:<a|d>:<id>:<hash>`), the tap signed with the email approval
+  key over `ra-app-approval/v1\nid\nh\na\nexp\np\nu` (its own first line, so no email or share signature passes),
+  `{"app_approval"}` queued, the bridge runs `sudo -n ra-app --approval` (up to an hour: venv build or the apply).
+  Root checks shape, signature, expiry (≤ 1 h), that the request is pending and unchanged (update 24 h, approve
+  verbs the manifest's `approval_ttl`, default 6 h) and that the text you saw is its own preview, then uses it up.
+  At most 10 requests wait, 30 a day (all apps).
+- **Secret upload.** `make app-secret APP=x NAME=y FILE=path`: the laptop agrees on a key with root by
+  Diffie-Hellman (RFC 3526 group 14, as `make email-approval-key`; root keeps `transfer.key`), encrypts the file
+  (HMAC-SHA256 keystream + tag over app, name, nonce and ciphertext; stdlib only) and sends only ciphertext through
+  SSM Run Command in pieces, so no secret lands in SSM's command history. `--secret-commit` checks the tag, that
+  the name is declared, size and JSON, and stores it. The owner-only commands (`--install`, `--key`,
+  `--transfer-key`, `--secret-*`) refuse the agent (`SUDO_USER=agent`).
+- **Audit.** `ra-app.log` (append-only, fsynced; never values: args, SHAs, request ids, secret names, exit codes),
+  `<app>/runs.jsonl` (verb, phase, SHA, exit, duration), one action event per run in the traces.
+
+Threat model: a prompt-injected agent can push any code to the app's repo, propose any number of updates and
+dry runs, write the declared input files and read redacted output. It can't make the signature, so nothing it
+pushed runs with the secrets before you approved that commit (review the diff: an approved commit can do
+anything with its own secrets and data), and no apply step runs without your tap on that request. It can't read
+the secrets, the deploy key, the data dir or another app's anything, and can't change a manifest except through
+a remote-agent PR you merge and deploy.
+
+### Repo trust tiers
+
+| Tier | What | Access | Runs how |
+|---|---|---|---|
+| 0 | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>` | normal work: edit, test, commit, push |
+| 0 + secrets | your repos that need real secrets | as tier 0 for development; secrets only in `/srv/agent/secrets/apps/<app>` | only through `sudo ra-app`, from a commit you approved; never secrets in `~` |
+| 1 | third-party code from the internet | no deploy key, not on the GitHub App/PAT; read-only pinned clone in `~/sandbox/<repo>` | static review first (install hooks, network calls, obfuscation, binaries); executed only through `ra-sandbox` (a follow-up; until then not at all) |
+
+A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The
+rule ships to every agent in `host/lib/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
+`DEV_RULES`).
+
+
 ### Tracing
 
 Who asked for what, what it cost and what the agent did with the root tools, as JSON lines on the data volume.
@@ -786,7 +913,7 @@ only, nothing imported from the bundle; `tests/test_tracing.py` checks the copie
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive · ra-repo (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive · ra-repo · ra-app (root)"]
   pc --> tg["tg-send (agent)"]
   pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
@@ -811,7 +938,7 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
-| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-repo (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-repo, ra-app (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
@@ -1433,7 +1560,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-repo` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-repo: [New GitHub repos](#new-github-repos-ra-repo)). The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-repo, /usr/local/bin/ra-app` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
 
@@ -1515,7 +1642,8 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap; these five scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these six scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
 | Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
@@ -1586,11 +1714,14 @@ passes $25 and $50 in a month.
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
 | Google Drive: ra-drive's `drive` token (`drive.json`), share requests (`drive-pending/`), audit log (`drive.log`) | `/srv/agent/secrets` (root 0700) on the EBS volume; the files themselves in the bot account's Drive | `sudo ra-drive --setup` (owner, `make shell`); requests by the agent, approvals by your Telegram tap |
+| Apps with secrets: manifests | `host/apps/<app>.json` in the repo → `/opt/remote-agent/apps` | you (PR + deploy) |
+| Apps with secrets: secrets, pinned SHA, requests, read-only deploy key, run log | `/srv/agent/secrets/apps/<app>/` (app user 0600), `/srv/agent/secrets/ra-app/` (root 0700) | `make app-secret`, `make app-add`; pins and applies by your Telegram tap |
+| Apps with secrets: bare repo, venvs, data dir | `/srv/agent/apps/<app>/` (`root:ra-app-<app>` 0750; `data/` the app user's) | `ra-app` (`update`, approvals, runs); dirs by `agentctl install` |
 | MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](MCP.md)) |
 | MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_runtime.py`) |
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
 | Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
-| Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
+| Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-repo/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
 | Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

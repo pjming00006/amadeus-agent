@@ -191,9 +191,11 @@ EOF
 # - the agent may run exactly /usr/local/bin/ra-sleep (power off when the owner asks),
 #   /usr/local/bin/ra-email (email allowlisted people; anyone else only after the owner taps Send
 #   in Telegram), /usr/local/bin/ra-mail (read the owner's verified forwards, mark them read) and
-#   /usr/local/bin/ra-drive (the bot account's Google Drive; shares only after the owner taps Share) and
+#   /usr/local/bin/ra-drive (the bot account's Google Drive; shares only after the owner taps Share),
 #   /usr/local/bin/ra-repo (ask for a new private GitHub repo; the wake-bot Lambda creates it after the
-#   owner taps Create, the host never holds that token) as root, and nothing else. Those are
+#   owner taps Create, the host never holds that token) and /usr/local/bin/ra-app (the owner's apps with
+#   secrets, from owner-approved commits only; apply steps only after the owner taps Approve) as root, and
+#   nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
 # - for exactly those tools, sudo keeps RA_TRACE_ID (env_keep; sudo resets everything else): the
@@ -205,7 +207,7 @@ EOF
 SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
-ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-repo)
+ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-repo ra-app)
 # ra-email's, ra-mail's and ra-drive's OAuth tokens (separate files), allowlist, rate-limit and seen
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
@@ -230,8 +232,18 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-repo won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-repo/ra-app won't work)"
   fi
+}
+
+# Apps with secrets (host/apps/<app>.json, run by the root-owned ra-app): one system user
+# ra-app-<app> per manifest plus its directories (/srv/agent/apps/<app>, its secrets dir under
+# /srv/agent/secrets/apps). A broken manifest only warns: the rest of the deploy goes on.
+ensure_apps() {
+  [ -d "$RA_ROOT/apps" ] || return 0
+  # ra-app refuses manifests anyone but root could change (whatever modes the bundle zip carried).
+  chown -R root:root "$RA_ROOT/apps" && chmod -R go-w "$RA_ROOT/apps"
+  /usr/local/bin/ra-app --install || log "warning: ra-app --install reported a problem (see above)"
 }
 
 # Trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"), on the data volume:
@@ -543,6 +555,7 @@ cmd_install() {
   done
   ensure_swap
   ensure_user
+  ensure_apps
   prune_traces
   ensure_shared_memory
   refresh_work_accounts
@@ -762,6 +775,11 @@ cmd_idle_check() {
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
   # A dev job is running (it can sit in a long build without writing transcripts).
   if [ -f "$JOBS_ACTIVE" ]; then last=$now; busy=1; fi
+  # An app with secrets is running (sudo ra-app: a long sync, a venv build or an approved apply the
+  # bridge started); its sandboxed transient units are named ra-app-<app>.run-<hex>.service or ra-app-<app>.build-<hex>.service.
+  if systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null | grep -q .; then
+    last=$now; busy=1
+  fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
   if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; busy=1; fi
