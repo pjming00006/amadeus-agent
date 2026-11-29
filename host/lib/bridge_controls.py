@@ -25,9 +25,10 @@ import chat_idle  # same directory
 import chat_selection  # same directory
 import conversations  # same directory
 from host_config import log  # same directory
+from telegram_format import notice  # same directory
 
 IDLE_EVERY = 30  # s between idle checks
-OUT_OF_DATE = "That button is out of date (something happened in this chat since); nothing changed."
+OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
 
 
 class Controls:
@@ -70,8 +71,9 @@ class Controls:
         rest = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
         if not rest:
             self.delete(receipt)
-            self.tg.send(body["chat_id"], "Usage: reply to a message with /here <text>: answers in the current "
-                                          "conversation (the quote as context), never switches.")
+            self.tg.send(body["chat_id"], notice("ℹ️ /here", "Usage: reply to a message with /here <text>",
+                                                 "Answers in the current conversation (the quote as context), "
+                                                 "never switches."))
             return
         with self.cond:
             self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest, here=True)}
@@ -108,7 +110,7 @@ class Controls:
                 picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
             except ValueError as e:
                 self.delete(receipt)
-                self.tg.send(chat_id, f"Nothing changed: {e}\n{chat_selection.NEW_USAGE}")
+                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
                 return
             with self.cond:
                 cur = self.current
@@ -139,13 +141,10 @@ class Controls:
                 self.delete(h)
         if not rest:
             self.delete(receipt)
-        reply = f"New conversation with {accounts.label(want, account)}."
-        if kept:
-            reply += " 回复旧消息可切回。"
-        if stopped:
-            reply += " Stopped the unfinished reply."
-        if dropped:
-            reply += f" Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}."
+        reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)),
+                       kept and "Reply to an old message to go back to it.",
+                       stopped and "Stopped the unfinished reply.",
+                       dropped and f"Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}.")
         log(f"chat {key}: /new with {accounts.label(want, account)}{', stopped a turn' if stopped else ''}"
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
@@ -196,11 +195,11 @@ class Controls:
             if back or later is not None:
                 self.tb.save_state(self.state)
         if back:
-            log(f"chat {key}: stay tapped, back to 「{back[1]}」")
-            self.tg.send(chat_id, f"好的，留在「{back[1]}」，在这里重新回答。" if rerun else f"好的，回到「{back[1]}」。")
+            log(f"chat {key}: stay tapped, back to {back[1]!r}")
+            self.tg.send(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun)))
         elif later is not None:
             log(f"chat {key}: stay tapped while the message was being prepared")
-            self.tg.send(chat_id, f"好的，消息准备好后就回到「{later}」在那里回答。")
+            self.tg.send(chat_id, conversations.stay_notice(later, later=True))
         else:
             self.tg.send(chat_id, OUT_OF_DATE)
 

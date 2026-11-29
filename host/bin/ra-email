@@ -1284,11 +1284,11 @@ def apply_sendas(token, now=None):
     current = sender(True, s)
     trace("email.sendas", mode=token["mode"], via="telegram")
     outcome("sendas", [], "", mode=token["mode"], by=token["u"], **({"from": current[1]} if current[1] else {}))
-    text = f"✅ Now sending external mail as: {sender_label(*current)}"
+    text = f"✅ Sender changed\nFrom: {sender_label(*current)}"
     stale = [m["id"] for m in pending_drafts() if m.get("external") and draft_sender(m) != current_sender_for(m, s)]
     if stale:
-        text += (f"\n{len(stale)} waiting draft(s) show the other From ({', '.join(stale)}) and can't be sent "
-                 "now; ask the agent to propose them again.")
+        text += (f"\nStale drafts: {', '.join(stale)}\nThey show the other From and can't be sent now; ask the "
+                 "agent to propose them again.")
     return text
 
 
@@ -1344,14 +1344,15 @@ def apply_approval(token, now=None):
           temp_allow=token["a"] == "allow")
     if token["a"] == "discard":
         log_event("discarded", rcpts, subject, draft=did, hash=h, by="telegram")
-        return f"🗑 Discarded draft {did} to {', '.join(rcpts)} ({subject})."
+        return f"🗑 Email discarded\nDraft: {did}\nTo: {', '.join(rcpts)}\nSubject: {subject}"
     log_event("approved", rcpts, subject, draft=did, hash=h, action=token["a"], by=token["u"])
     extra = {"draft": did, "hash": h, "external": meta["external"], "cc": meta["cc"],
              "eml_sha256": meta["eml_sha256"]}
     if meta.get("attachments"):
         extra["attachments"] = meta["attachments"]
     msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
-    text = f"✅ Sent draft {did} to {', '.join(rcpts)}{cc_note(meta['cc'])}: {subject} (Gmail id {msg_id})."
+    text = (f"✅ Email sent\nDraft: {did}\nTo: {', '.join(rcpts)}\n" + (f"Cc: {', '.join(meta['cc'])}\n" if meta["cc"] else "")
+            + f"Subject: {subject}\nGmail ID: {msg_id}")
     if token["a"] == "allow":
         try:  # it's sent: whatever happens here must not read as "not sent"
             allowlist = load_allowlist()
@@ -1363,16 +1364,16 @@ def apply_approval(token, now=None):
                 save_temp_allowlist(temp)
             outcome("temp-allow", add, subject, draft=did, until=utc(until))
             if add:
-                text += f" Allowed {', '.join(add)} until {utc(until)}."
+                text += f"\nAllowed until {utc(until)}: {', '.join(add)}"
         except (OSError, ValueError, Refused, Failed) as e:
-            text += f" But couldn't allow the recipients for {TEMP_ALLOW_DAYS} days: {e}"
+            text += f"\n⚠️ Couldn't allow the recipients for {TEMP_ALLOW_DAYS} days: {e}"
     return text
 
 
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed = 0, "✉️ Email not sent"
+    code, failed = 0, "❌ Email not sent"
     trace("email.approval")
     try:
         try:
@@ -1380,22 +1381,22 @@ def cmd_approval(stdin):
         except ValueError:
             raise Refused("not a well-formed approval") from None
         if isinstance(token, dict) and "act" in token:  # a /sendas tap (its own shape and signing domain)
-            failed = "✉️ Sender not changed"
+            failed = "❌ Sender not changed"
             text = apply_sendas(token)
         else:
             text = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:  # e.g. a damaged draft file
-        code, text = 1, f"{failed}: internal error ({e.__class__.__name__}: {e})"
+        code, text = 1, f"{failed}\nReason: internal error ({e.__class__.__name__}: {e})"
         trace(reason="internal")
     except Refused as e:
-        code, text = 3, f"{failed}: {e}"
+        code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
         try:
             log_event("approval-refused", [], "", reason=str(e))
         except OSError:
             pass
     except Failed as e:
-        code, text = 1, f"{failed}: {e}"
+        code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
     notified = True
     try:
@@ -1474,8 +1475,8 @@ def cmd_set_bot_address(addr):
 def sendas_status(s=None):
     s = load_settings() if s is None else s
     alias = s.get("alias")
-    return (f"External mail goes out as: {sender_label(*sender(True, s))}\n"
-            f"Registered alias (Me): {alias or 'none (owner: sudo ra-email --set-from ADDR)'}\n"
+    return (f"From: {sender_label(*sender(True, s))}\n"
+            f"Alias (Me): {alias or 'none (owner: sudo ra-email --set-from ADDR)'}\n"
             f"Bot address: {s.get('bot_address') or 'unknown (owner: sudo ra-email --set-bot-address ADDR)'}\n"
             "Mail to the allowlist always comes from the bot. Switch Bot/Me: /sendas in Telegram.")
 

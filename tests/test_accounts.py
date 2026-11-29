@@ -304,7 +304,7 @@ class ChatSelectionTest(TempHome):
         logins = {("claude", "main"), ("codex", "main"), ("claude", "alt")}
         text = cs.agent_report({"agent": "claude", "account": "alt", "session": "s"}, self.AGENTS, ["codex"],
                                {"claude": set(), "codex": set()}, lambda a, acct: (a, acct) in logins, "claude")
-        self.assertTrue(text.startswith("This chat: claude (alt) · conversation: ongoing\nFallback: codex"))
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: claude (alt)\nConversation: ongoing\nFallback: codex"), text)
         self.assertIn("claude: personal (logged in) · ▶ work (logged in)", text)
         self.assertIn("codex: main (logged in) · alt (not logged in)", text)
 
@@ -438,7 +438,7 @@ class BridgeAccountTest(TempHome):
         self.assertIn("No fallback is logged in on the alt account", self.tg.sent[-1])
         tb.run_task(self.tg, ["claude", "codex"], msg, task)  # codex has work too
         self.assertEqual(self.calls[-1], ("codex", None, "alt"))
-        self.assertIn("ran on codex", self.tg.sent[-1])
+        self.assertIn("Ran on codex", self.tg.sent[-1])
 
     def test_fallback_button_names_another_account(self):
         tb.run_agent = self.limited_claude
@@ -480,7 +480,7 @@ class BridgeAccountTest(TempHome):
         self.new("/new claude work")
         text = tb.agent_report(self.state["1"], ["claude", "codex"], {"claude": set(), "codex": set()},
                                checker=lambda a, acct: True)
-        self.assertTrue(text.startswith("This chat: claude (alt) · conversation: new\nFallback: codex"))
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: claude (alt)\nConversation: new\nFallback: codex"), text)
 
     def test_run_agent_env(self):
         seen = {}
@@ -554,7 +554,7 @@ class UsageLabelTest(TempHome):
 
     def test_single_account_is_unlabelled(self):
         self.creds(".claude")
-        self.assertTrue(self.report().startswith("Claude (max plan, current chat agent)\n"))
+        self.assertTrue(self.report().startswith("📊 Usage\nClaude (max plan, current chat agent)\n"))
 
     def test_both_accounts_labelled_active_tagged(self):
         self.creds(".claude")

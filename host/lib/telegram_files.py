@@ -219,9 +219,9 @@ def unsupported_reply(agent, feature, path, others):
     others: {agent: features} for the other chat agents."""
     what = "images" if feature == "images" else "documents"
     can = [a for a, f in others.items() if a != agent and feature in f]
-    hint = (f" Send /new {can[0]} to switch to an agent that can, then ask it about the file."
-            if can else " No other agent here can either.")
-    return f"Saved to {path}, but {agent} can't read {what}.{hint}"
+    hint = (f"Send /new {can[0]} to switch to an agent that can, then ask it about the file."
+            if can else "No other agent here can either.")
+    return f"📎 File saved, not read\nSaved to: {path}\nAgent: {agent} can't read {what}.\n{hint}"
 
 
 # --- Bridge entry point ------------------------------------------------------
@@ -245,7 +245,7 @@ def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
             path = save(tg, file, when)
         except FileError as e:
             print(f"chat {chat_id}: file not saved: {e}", flush=True)
-            tg.send(chat_id, f"Couldn't save your file: {e}", reply_to=msg.get("message_id"))
+            tg.send(chat_id, f"❌ File not saved\nReason: {e}", reply_to=msg.get("message_id"))
             continue
         print(f"chat {chat_id}: saved {file.get('kind')} to {path}", flush=True)
         need = needed_feature(file)

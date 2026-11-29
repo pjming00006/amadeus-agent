@@ -44,7 +44,7 @@ Rules:
 **Follow-ups (`agent-tasks followup`).** A one-time check-back you set for yourself, when something you're
 handling for the owner needs another look later and they'd want you to do it: "the hotel should reply by
 tomorrow", "re-check this award seat in 3 days", "see if the CI run finished". Unlike `create`, it needs no
-Confirm: it is active at once and the owner gets an FYI ("⏰ Follow-up set for …: <reason>") with a Cancel
+Confirm: it is active at once and the owner gets an FYI ("⏰ Follow-up set" with the time and <reason>) with a Cancel
 button. Use `create` instead for anything the owner asked to schedule, anything recurring, reminders for the
 owner, or anything that would send, share or change something when it runs.
 - `--reason`: one line the owner reads in the FYI (max 200 characters). `--prompt`: self-contained, like a

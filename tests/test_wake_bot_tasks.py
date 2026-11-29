@@ -170,7 +170,9 @@ class TasksTest(unittest.TestCase):
         method, msg = self.sent[-1]
         self.assertEqual(method, "sendMessage")
         lines = msg["text"].split("\n")
-        self.assertEqual(lines[:3], ["⏰ New task (needs your OK)", "", "Next run: Tue Nov 24 20:30 PST (in 2h 2m)"])
+        self.assertEqual(lines[:3], ["⏰ New task: confirm?", "Next run: Tue Nov 24 20:30 PST (in 2h 2m)", ""])
+        self.assertEqual(msg["entities"], [{"type": "bold", "offset": 0, "length": 20}])
+        self.assertEqual([b["text"] for b in msg["reply_markup"]["inline_keyboard"][0]], ["Confirm", "Cancel"])
         self.assertIn("default agent when it runs", msg["text"])
         self.assertEqual(msg["text"].count("Next run:"), 1)
 
@@ -311,10 +313,11 @@ class TasksTest(unittest.TestCase):
         method, msg = self.sent[0]
         self.assertEqual(method, "sendMessage")
         self.assertTrue(msg["text"].startswith(
-            "⏰ Follow-up set for Thu Nov 26 18:28 PST (in 2d): Hotel reply about late check-in"), msg["text"])
+            f"⏰ Follow-up set\nTask: {out['id']}\nNext run: Thu Nov 26 18:28 PST (in 2d)\n"
+            "Reason: Hotel reply about late check-in\n\nIt will check:\n"), msg["text"])
         self.assertNotIn("Confirm", json.dumps(msg["reply_markup"]))
         self.assertEqual(msg["reply_markup"], {"inline_keyboard": [[
-            {"text": "❌ Cancel", "callback_data": f"task:del:{out['id']}"}]]})
+            {"text": "Cancel", "callback_data": f"task:del:{out['id']}"}]]})
         # list shows the kind and the agent's own prompt (no preamble).
         d = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((d["kind"], d["state"]), ("followup", "active"))
@@ -355,7 +358,8 @@ class TasksTest(unittest.TestCase):
 
     def tap(self, data):
         cq = {"id": "cq", "from": {"id": 42}, "data": data,
-              "message": {"chat": {"id": 42}, "message_id": 5, "text": "⏰ Follow-up set"}}
+              "message": {"chat": {"id": 42}, "message_id": 5, "text": "⏰ Follow-up set",
+                          "entities": [{"type": "bold", "offset": 0, "length": 15}]}}
         return tasks.handle_callback(cq)
 
     def test_followup_cancel_button(self):
@@ -364,11 +368,13 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(self.sent[-1][1]["text"], "Not allowed.")
         self.assertEqual(self.sched.schedules[fid]["State"], "ENABLED")
         r = self.tap(f"task:del:{fid}")
-        self.assertIn("❌ Cancelled.", json.loads(r["body"])["text"])
+        body = json.loads(r["body"])
+        self.assertEqual(body["text"], "⏰ Follow-up set\n\n🗑 Cancelled")
+        self.assertEqual(body["entities"], [{"type": "bold", "offset": 0, "length": 15}])
         self.assertEqual(self.sched.schedules[fid]["State"], "DISABLED", "kept (disabled) for the daily count")
         self.assertEqual(tasks.handle_request({"action": "list"})["tasks"], [])
         r = self.tap(f"task:del:{fid}")
-        self.assertIn("Already gone.", json.loads(r["body"])["text"])
+        self.assertIn("ℹ️ Already gone", json.loads(r["body"])["text"])
         out = tasks.handle_request({"action": "cancel", "id": fid})
         self.assertFalse(out["ok"])
         self.assertIn("already ran, already cancelled", out["error"])

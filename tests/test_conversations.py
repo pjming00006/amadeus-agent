@@ -163,7 +163,7 @@ class RegistryTest(ConversationTestBase):
         self.new()
         self.say("second topic")
         text = cv.where_report(self.chat(), "UTC", "claude")
-        self.assertIn("「second topic」", text)
+        self.assertTrue(text.startswith("💬 Current conversation\nConversation: \"second topic\"\n"), text)
         self.assertIn("Agent: claude", text)
         self.assertIn("Started: ", text)
         self.assertIn("1 other conversation", text)
@@ -183,11 +183,11 @@ class SwitchTest(ConversationTestBase):
         n = len(self.tg.sent)
         self.say("more on that", reply_to=a_reply)
         notice, answer = self.tg.sent[n], self.tg.sent[n + 1]
-        self.assertTrue(notice["text"].startswith("↩️ 已切回对话「topic A: gardening」"), notice["text"])
-        self.assertIn("claude", notice["text"])
-        self.assertIn("从 codex 换成 claude", notice["text"], "agent change is mentioned")
-        self.assertIn("刚才的对话「topic B: taxes」还在", notice["text"])
-        self.assertEqual(notice["buttons"][0][0], "留在原对话")
+        self.assertTrue(notice["text"].startswith("↩️ Switched conversation\nConversation: \"topic A: gardening\"\n"),
+                        notice["text"])
+        self.assertIn("\nAgent: claude (was codex)\n", notice["text"], "agent change is mentioned")
+        self.assertIn("Your previous conversation \"topic B: taxes\" is kept", notice["text"])
+        self.assertEqual(notice["buttons"][0][0], "Stay in Previous")
         self.assertRegex(notice["buttons"][0][1], r"^chat:stay:[0-9a-f]{1,16}$")
         self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"), "the turn runs in A's session")
         self.assertIn("[Replying to the bot's message:]", self.calls[-1][2])
@@ -231,8 +231,8 @@ class SwitchTest(ConversationTestBase):
         a_reply = self.two_conversations()
         tb.chat_agents = lambda: ["codex"]
         self.say("more", reply_to=a_reply)
-        self.assertIn("没有切换到「topic A: gardening」", self.tg.sent[-2]["text"])
-        self.assertIn("claude", self.tg.sent[-2]["text"])
+        self.assertTrue(self.tg.sent[-2]["text"].startswith("↪️ Not switched\nConversation: \"topic A: gardening\"\n"))
+        self.assertIn("Reason: its agent claude isn't available here", self.tg.sent[-2]["text"])
         self.assertIsNone(self.tg.sent[-2]["buttons"])
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.assertIn("> quoted", self.calls[-1][2])
@@ -244,7 +244,7 @@ class SwitchTest(ConversationTestBase):
                                              "history": [{"role": "user", "text": "t"}]}
         cv.index(chat, [555], "x")
         self.say("more", reply_to=555)
-        self.assertIn("没有可恢复的会话", self.tg.sent[-2]["text"])
+        self.assertIn("Reason: it has no session to resume", self.tg.sent[-2]["text"])
         self.assertEqual(self.calls[-1][1], "claude-1")
 
     def test_resume_error_goes_back_and_runs_in_previous(self):
@@ -252,9 +252,10 @@ class SwitchTest(ConversationTestBase):
         self.gone.add("claude-1")
         self.say("more", reply_to=a_reply)
         texts = self.tg.texts()
-        self.assertTrue(texts[-3].startswith("↩️ 已切回对话"))
-        self.assertIn("会话已无法恢复", texts[-2])
-        self.assertIn("已回到「topic B: taxes」", texts[-2])
+        self.assertTrue(texts[-3].startswith("↩️ Switched conversation"))
+        self.assertTrue(texts[-2].startswith("↪️ Back to previous conversation\nConversation: \"topic B: taxes\"\n"),
+                        texts[-2])
+        self.assertIn("Reason: \"topic A: gardening\": the claude session can't be resumed", texts[-2])
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"), "re-run in B")
         self.assertEqual(self.chat()["title"], "topic B: taxes")
         self.assertNotIn("switch", self.chat())
@@ -327,7 +328,7 @@ class BridgeControlsTest(ConversationTestBase):
         tb.handle(self.tg, {USER}, self.state, msg, turn)
         self.bridge.current = None
         self.assertNotIn("claude: more on that", self.tg.texts(), "nothing from the aborted turn")
-        self.assertIn("好的，留在「topic B: taxes」，在这里重新回答。", self.tg.texts())
+        self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nAnswering your message here.", self.tg.texts())
         self.run_pending()
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"), "re-run in B")
         self.assertIn("> quoted", self.calls[-1][2])
@@ -363,14 +364,14 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"text": "/here"}, 901)
         self.assertIn("Usage", self.tg.texts()[-1])
         self.dispatch({"text": "/where"}, 902)
-        self.assertIn("「topic B: taxes」", self.tg.texts()[-1])
+        self.assertIn("Conversation: \"topic B: taxes\"", self.tg.texts()[-1])
 
     def test_new_says_old_is_reachable(self):
         self.say("hello")
         self.dispatch({"text": "/new"}, 10 ** 6)
-        self.assertEqual(self.tg.texts()[-1], "New conversation with claude (main). 回复旧消息可切回。")
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: claude (main)\nReply to an old message to go back to it.")
         self.dispatch({"text": "/new"}, 10 ** 6 + 1)
-        self.assertEqual(self.tg.texts()[-1], "New conversation with claude (main).", "the empty one isn't kept")
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: claude (main)", "the empty one isn't kept")
 
     # --- Part B: idle notice ---
 
@@ -389,11 +390,10 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(len(self.tg.sent), n, "not yet")
         self.bridge.idle_tick(t0 + 35 * 60)
         notice = self.tg.sent[-1]
-        self.assertEqual(notice["text"], "This conversation has been idle 35 min (context ~170k tokens, last reply "
-                                         "$0.62). The next message re-reads all of it: reply to keep going, or start "
-                                         "fresh.")
+        self.assertEqual(notice["text"], "💤 Conversation idle\nIdle: 35 min\nContext: ~170k tokens\nLast reply: $0.62\n"
+                                         "The next message re-reads all of it: reply to keep going, or start fresh.")
         self.assertTrue(notice["silent"])
-        self.assertEqual(notice["buttons"], [("New conversation", f"chat:idlenew:{t0 + 35 * 60}")])
+        self.assertEqual(notice["buttons"], [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")])
         self.assertIsNone(cv.conv_of(self.chat(), notice["ids"][0]), "the notice isn't indexed")
         self.bridge.idle_tick(t0 + 90 * 60)
         self.assertEqual(len(self.tg.sent), n + 1, "one per idle period")
@@ -426,14 +426,14 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertNotIn("idle", " ".join(self.tg.texts()), "0 = off")
         chat_idle.minutes = lambda cfg=None: 30
         self.bridge.idle_tick(t0 + 60 * 60)
-        self.assertIn("idle 60 min", self.tg.texts()[-1])
+        self.assertIn("Idle: 60 min", self.tg.texts()[-1])
 
     def test_unknown_size_sends_without_numbers(self):
         self.metrics = {}
         self.say("codex-like turn without usage")
         t0 = int(self.chat()["last_reply"])
         self.bridge.idle_tick(t0 + 31 * 60)
-        self.assertEqual(self.tg.texts()[-1], "This conversation has been idle 31 min. The next message re-reads all "
+        self.assertEqual(self.tg.texts()[-1], "💤 Conversation idle\nIdle: 31 min\nThe next message re-reads all "
                                               "of it: reply to keep going, or start fresh.")
 
     def test_idle_button_starts_new_conversation_same_agent_and_account(self):
@@ -448,8 +448,8 @@ class BridgeControlsTest(ConversationTestBase):
         token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 41 * 60) * 1000)
         chat = self.chat()
-        self.assertTrue(self.tg.texts()[-1].startswith("New conversation with claude (alt)."), self.tg.texts()[-1])
-        self.assertIn("回复旧消息可切回", self.tg.texts()[-1])
+        self.assertTrue(self.tg.texts()[-1].startswith("🆕 New conversation\nAgent: claude (alt)\n"), self.tg.texts()[-1])
+        self.assertIn("Reply to an old message to go back to it.", self.tg.texts()[-1])
         self.assertEqual((chat["agent"], chat["account"], chat["session"]), ("claude", "alt", None))
         self.assertIn(old, chat["convs"], "the old one stays reachable by reply")
         self.assertEqual(self.bridge.pending, {}, "no stray message queued")
@@ -523,8 +523,8 @@ class BridgeControlsTest(ConversationTestBase):
         self.switched_file_message(receive)
         n = 2  # A and B
         texts = self.tg.texts()
-        self.assertIn("好的，消息准备好后就回到「topic B: taxes」在那里回答。", texts)
-        self.assertIn("好的，留在「topic B: taxes」，在这里回答。", texts)
+        self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nI'll answer your message there once it's ready.", texts)
+        self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nAnswering your message here.", texts)
         self.assertEqual(len(self.calls), n + 1, "runs once, never in A")
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.assertIn("> quoted", self.calls[-1][2])
@@ -538,7 +538,7 @@ class BridgeControlsTest(ConversationTestBase):
 
         self.switched_file_message(receive_fails_after_tap)
         n = 2  # A and B; the failed file never runs
-        self.assertEqual(self.tg.texts()[-1], "好的，回到「topic B: taxes」。")
+        self.assertEqual(self.tg.texts()[-1], "↩️ Back to previous conversation\nConversation: \"topic B: taxes\"")
         self.assertEqual((len(self.calls), self.chat()["title"]), (n, "topic B: taxes"))
 
     def test_stay_tapped_after_a_file_failed_goes_back(self):
@@ -546,7 +546,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.chat()["title"], "topic A: gardening")
         n = len(self.calls)
         self.tap_stay_now()
-        self.assertEqual(self.tg.texts()[-1], "好的，回到「topic B: taxes」。")
+        self.assertEqual(self.tg.texts()[-1], "↩️ Back to previous conversation\nConversation: \"topic B: taxes\"")
         self.assertEqual(self.chat()["title"], "topic B: taxes")
         self.assertEqual((len(self.calls), self.bridge.pending), (n, {}), "nothing to re-run")
 

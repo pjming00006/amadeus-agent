@@ -114,7 +114,7 @@ class LambdaReplyTest(unittest.TestCase):
 
     def test_command_with_reply_still_runs(self):
         reply = self.send(text="/status", reply_to_message={"message_id": 4, "from": BOT, "text": "hi"})
-        self.assertIn("is running", reply)
+        self.assertTrue(reply.startswith("🟢 Host running\n"), reply)
         self.assertEqual(self.queued, [])
 
     def test_quoted_command_is_not_a_command(self):
