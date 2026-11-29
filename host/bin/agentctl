@@ -794,8 +794,9 @@ cmd_idle_check() {
     last=$now; busy=1
   fi
   # A third-party repo is running in ra-sandbox (an I/O-bound install or a demo server can stay under
-  # the load threshold); its own --time limit (default 30 min) ends it.
-  if pgrep -u "$AGENT_USER" -f 'ra-sandbox run ' >/dev/null; then last=$now; busy=1; fi
+  # the load threshold); its own --time limit (default 30 min) ends it. Anchored to the interpreter so a
+  # chat whose command line merely mentions "ra-sandbox run" (agent-tasks.md is passed as an argument) doesn't count.
+  if pgrep -u "$AGENT_USER" -f '^[^ ]*python[0-9.]* (-[^ ]+ )?[^ ]*/ra-sandbox run ' >/dev/null; then last=$now; busy=1; fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
   if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; busy=1; fi
