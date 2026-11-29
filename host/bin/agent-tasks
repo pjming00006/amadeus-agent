@@ -4,7 +4,9 @@
 Any agent with a shell tool can run it (see host/lib/agent-tasks.md, which the
 chat bridge hands to the agent). It asks the wake-bot Lambda to do the work;
 new tasks are created disabled and only start after the user taps Confirm in
-Telegram.
+Telegram. The exception is `followup`: a bounded one-time check-back (15 min..7 days
+ahead, 5 waiting, 10/day, owner's private chat only) that is active at once; the owner
+gets an FYI with a Cancel button.
 
   agent-tasks create --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Remind the owner to ...'
   agent-tasks create --schedule 'cron(0 9 ? * MON-FRI *)' --summary 'Weekdays 09:00' \

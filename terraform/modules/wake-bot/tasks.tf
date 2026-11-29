@@ -5,7 +5,11 @@
 # the group are runtime data the bot creates (like messages in the queue):
 #   - the host's `agent-tasks` tool asks the Lambda to create one, always DISABLED;
 #   - only a Confirm tap in Telegram (allowlisted user) enables it.
-# So nothing on the host, including a prompt-injected agent, can activate a task.
+# So nothing on the host, including a prompt-injected agent, can activate a task,
+# except a follow-up (`agent-tasks followup`): one-time, 15 min..7 days ahead, at most
+# 5 waiting and 10 a day, only in the owner's private chat, created ENABLED with an FYI +
+# Cancel. A prompt-injected agent can schedule such a later unattended run; its
+# read-only rule is prompt policy only (ra-email/ra-drive approvals still gate sends/shares).
 
 resource "aws_scheduler_schedule_group" "tasks" {
   name = "${var.name}-tasks"

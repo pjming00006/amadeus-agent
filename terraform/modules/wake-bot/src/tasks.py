@@ -57,7 +57,9 @@ FOLLOWUP_MAX_DAYS = 7
 FOLLOWUP_MAX_PENDING = 5
 FOLLOWUP_MAX_PER_DAY = 10
 FOLLOWUP_MAX_REASON = 200
-FOLLOWUP_MAX_PROMPT = 2000
+FOLLOWUP_MAX_PROMPT = 2000  # UTF-16 units, like Telegram: the FYI shows it in full (4096 max)
+# EventBridge Scheduler retries a target for up to an hour; don't prune one that may still fire.
+FOLLOWUP_RETRY_WINDOW = timedelta(hours=1)
 # Fixed, so as_dict can strip it again. NO_UPDATE: the bridge sends nothing for that reply.
 FOLLOWUP_PREAMBLE = (
     "[Automatic follow-up] You set this one-time check-back for yourself earlier; the owner did not "
@@ -278,7 +280,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     if account is not None and not re.fullmatch(r"[a-z0-9_-]{1,32}", account):
         raise ValueError(f"Bad account name '{account}'.")
     validate_expression(expression)
-    if len(live(list_all())) >= MAX_TASKS:
+    # Follow-ups have their own limits (create_followup) and don't take the owner's task slots.
+    if kind != FOLLOWUP and sum(not is_followup(s, t) for s, t in list_all()) >= MAX_TASKS:
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
 
     task_id = ("f" if kind == FOLLOWUP else "t") + pysecrets.token_hex(2)
@@ -367,12 +370,20 @@ def created_today(s, now):
     return c is not None and c >= start_of_today(now)
 
 
+def finished_followup(s, now):
+    """Cancelled, or its time is more than FOLLOWUP_RETRY_WINDOW past (Scheduler may still be
+    delivering it until then)."""
+    when = next_run(s["ScheduleExpression"])
+    return s.get("State") != "ENABLED" or when is None or \
+        when.astimezone(timezone.utc) < now.astimezone(timezone.utc) - FOLLOWUP_RETRY_WINDOW
+
+
 def prune(items, now=None):
     """Delete finished follow-ups created before today (local); returns the rest."""
     now = now or now_local()
     keep = []
     for s, t in items:
-        if is_followup(s, t) and not pending_followup(s, now) and not created_today(s, now):
+        if is_followup(s, t) and finished_followup(s, now) and not created_today(s, now):
             try:
                 sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
             except sched.exceptions.ResourceNotFoundException:
@@ -404,6 +415,10 @@ def followup_time(in_value=None, at_value=None, now=None):
         raise ValueError("A follow-up needs exactly one of --in or --at.")
     if in_value:
         when = (now.astimezone(timezone.utc) + parse_duration(in_value)).astimezone(tz())
+        # In the repeated hour after a DST fall-back, at()'s wall time means the first pass
+        # (Scheduler's choice): move a second-pass time to the end of that hour instead.
+        while when.fold:
+            when = (when.astimezone(timezone.utc) + timedelta(minutes=1)).astimezone(tz())
         expr = f"at({when:%Y-%m-%dT%H:%M:00})"
     else:
         expr = at_expression(at_value)
@@ -424,7 +439,13 @@ def create_followup(req):
         raise ValueError("This run was started by a follow-up, and follow-ups can't set more follow-ups "
                          "(no chains). Tell the owner instead, or use `agent-tasks create` if they asked "
                          "for a task (they confirm it in Telegram).")
-    chat_id = int(req["chat_id"])
+    chat_id, user_id = str(req.get("chat_id", "")).strip(), str(req.get("user_id", "")).strip()
+    # Runs without a Confirm, so the FYI, its Cancel button and the results must reach the owner:
+    # only an allowlisted user's private chat (its ID is the user's ID), never a chat the host names.
+    if chat_id not in h.ALLOWED_USER_IDS or user_id not in h.ALLOWED_USER_IDS:
+        raise ValueError("Follow-ups can only be set from the owner's private chat with the bot. "
+                         "Use `agent-tasks create` instead (the owner confirms it).")
+    chat_id = int(chat_id)
     reason = " ".join((req.get("reason") or "").split())
     if not reason:
         raise ValueError("A follow-up needs --reason (what you're checking back on, shown to the owner).")
@@ -433,8 +454,9 @@ def create_followup(req):
     prompt = (req.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("A follow-up needs --prompt.")
-    if len(prompt) > FOLLOWUP_MAX_PROMPT:
-        raise ValueError(f"--prompt is too long for a follow-up (max {FOLLOWUP_MAX_PROMPT} characters).")
+    if utf16_len(prompt) > FOLLOWUP_MAX_PROMPT:
+        raise ValueError(f"--prompt is too long for a follow-up (max {FOLLOWUP_MAX_PROMPT} characters; "
+                         "emoji count as 2).")
     expr, when = followup_time(req.get("in"), req.get("at"))
     now = now_local()
     followups = [(s, t) for s, t in prune(list_all(), now) if is_followup(s, t)]
@@ -444,18 +466,34 @@ def create_followup(req):
     if sum(created_today(s, now) for s, _ in followups) >= FOLLOWUP_MAX_PER_DAY:
         raise ValueError(f"Already {FOLLOWUP_MAX_PER_DAY} follow-ups set today (the most per day). "
                          "Use `agent-tasks create` instead (the owner confirms it).")
-    task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
+    task_id = create(chat_id, user_id, req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
                      f"Follow-up: {reason}", expr, enabled=True, account=req.get("account") or None,
                      kind=FOLLOWUP)
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
-    text = f"⏰ Follow-up set for {shown}: {reason}\n\nIt will check: {prompt[:1000]}"
-    h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True, text=text,
-                   reply_markup={"inline_keyboard": [[
-                       {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
+    # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
+    text = f"⏰ Follow-up set for {shown}: {reason}\n\nIt will check:\n{prompt}"
+    try:
+        r = h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True, text=text,
+                           reply_markup={"inline_keyboard": [[
+                               {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
+        if not (isinstance(r, dict) and r.get("ok")):
+            raise RuntimeError(f"Telegram said {r!r}"[:200])
+    except Exception as e:  # noqa: BLE001 - any failure: the owner wasn't told, so it must not run
+        try:
+            sched.delete_schedule(Name=task_id, GroupName=GROUP)
+        except sched.exceptions.ResourceNotFoundException:
+            pass
+        print(f"follow-up {task_id}: FYI failed ({type(e).__name__}: {e}); deleted it")
+        raise ValueError("Couldn't tell the owner about this follow-up in Telegram, so it was not set. "
+                         "Try again later, or tell the owner directly.") from e
     return {"ok": True, "id": task_id, "kind": FOLLOWUP, "state": "active (the owner was told and can cancel it)",
             "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
             "agent": d["agent"], "account": d["account"]}
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
 
 
 def as_dict(s, t):

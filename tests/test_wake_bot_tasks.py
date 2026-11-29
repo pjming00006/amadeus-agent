@@ -234,7 +234,7 @@ class TasksTest(unittest.TestCase):
     # --- agent-tasks followup ---
 
     def followup(self, **req):
-        base = {"action": "followup", "chat_id": "7", "user_id": "42", "reason": "Hotel reply about late check-in",
+        base = {"action": "followup", "chat_id": "42", "user_id": "42", "reason": "Hotel reply about late check-in",
                 "prompt": "Look in ~/mail for a reply from the hotel and tell the owner what it says."}
         if "at" not in req:
             base["in"] = "1d"
@@ -268,6 +268,11 @@ class TasksTest(unittest.TestCase):
         # Real hours across DST: 36h from Sat Oct 31 12:00 PDT is Sun Nov 1 23:00 PST.
         now = datetime(2026, 10, 31, 12, 0, tzinfo=LA)
         self.assertEqual(tasks.followup_time("36h", now=now)[0], "at(2026-11-01T23:00:00)")
+        # Landing in the repeated hour (01:30 PST, second pass): at() would mean 01:30 PDT, an hour
+        # early, so it moves to the end of that hour. The first pass (01:30 PDT) stays as it is.
+        now = datetime(2026, 10, 31, 13, 30, tzinfo=LA)
+        self.assertEqual(tasks.followup_time("13h", now=now)[0], "at(2026-11-01T02:00:00)")
+        self.assertEqual(tasks.followup_time("12h", now=now)[0], "at(2026-11-01T01:30:00)")
         out = self.followup(**{"in": "10m"})
         self.assertFalse(out["ok"])
         self.assertIn("at least 15 minutes", out["error"])
@@ -301,11 +306,43 @@ class TasksTest(unittest.TestCase):
         d = tasks.handle_request({"action": "list"})["tasks"][0]
         self.assertEqual((d["kind"], d["state"]), ("followup", "active"))
         self.assertTrue(d["prompt"].startswith("Look in ~/mail"))
-        self.assertIn("Follow-up: Hotel reply", tasks.handle_command("tasks", "/tasks", 7, "42"))
+        self.assertIn("Follow-up: Hotel reply", tasks.handle_command("tasks", "/tasks", 42, "42"))
+        self.assertEqual(msg["chat_id"], 42)
+
+    def test_followup_fyi_shows_the_whole_prompt(self):
+        prompt = "a" * 1990 + "THE-END"
+        self.assertTrue(self.followup(prompt=prompt, reason="r" * 200)["ok"])
+        text = self.sent[-1][1]["text"]
+        self.assertTrue(text.endswith(prompt), "nothing cut off")
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        emoji = "😀" * 1000  # 2000 UTF-16 units: the most allowed, and it still fits
+        self.assertTrue(self.followup(prompt=emoji, reason="😀" * 200)["ok"])
+        text = self.sent[-1][1]["text"]
+        self.assertTrue(text.endswith(emoji))
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        self.assertIn("emoji count as 2", self.followup(prompt=emoji + "x")["error"])
+
+    def test_followup_is_removed_when_the_fyi_fails(self):
+        def boom(method, **kw):
+            raise OSError("HTTP Error 429: Too Many Requests")
+        for fake in (boom, lambda method, **kw: {"ok": False, "description": "chat not found"}):
+            h.telegram_api = fake
+            out = self.followup()
+            self.assertFalse(out["ok"])
+            self.assertIn("Couldn't tell the owner", out["error"])
+            self.assertEqual(self.sched.schedules, {}, "never left active without the FYI")
+
+    def test_followup_only_from_the_owners_private_chat(self):
+        for chat, user in (("7", "42"), ("-1001", "42"), ("43", "43"), ("42", "43"), ("", "42")):
+            out = self.followup(chat_id=chat, user_id=user)
+            self.assertFalse(out["ok"], (chat, user))
+            self.assertIn("owner's private chat", out["error"])
+            self.assertIn("agent-tasks create", out["error"])
+        self.assertEqual((self.sched.schedules, self.sent), ({}, []))
 
     def tap(self, data):
         cq = {"id": "cq", "from": {"id": 42}, "data": data,
-              "message": {"chat": {"id": 7}, "message_id": 5, "text": "⏰ Follow-up set"}}
+              "message": {"chat": {"id": 42}, "message_id": 5, "text": "⏰ Follow-up set"}}
         return tasks.handle_callback(cq)
 
     def test_followup_cancel_button(self):
@@ -350,13 +387,25 @@ class TasksTest(unittest.TestCase):
         self.assertTrue(self.followup()["ok"])
         self.assertEqual(sum(n.startswith("f") for n in self.sched.schedules), 1)
 
-    def test_finished_followups_do_not_count_as_tasks(self):
+    def test_followups_do_not_count_as_tasks(self):
         self.addCleanup(setattr, tasks, "MAX_TASKS", tasks.MAX_TASKS)
         tasks.MAX_TASKS = 2
         tasks.handle_request({"action": "cancel", "id": self.followup()["id"]})
-        self.followup()
+        for i in range(4):
+            self.assertTrue(self.followup(**{"in": f"{i + 1}h"})["ok"])
         self.assertTrue(self.create(at="2026-11-25 09:00", summary="x")["ok"])
+        self.assertTrue(self.create(at="2026-11-25 09:00", summary="x")["ok"], "pending follow-ups take no slot")
         self.assertIn("Already 2 tasks", self.create(at="2026-11-25 09:00", summary="x")["error"])
+        self.assertTrue(self.followup()["ok"], "and full task slots don't block a follow-up")
+
+    def test_prune_waits_out_the_scheduler_retry_window(self):
+        fid = self.followup(**{"in": "23h"})["id"]  # Wed Nov 25 17:28
+        self.now = datetime(2026, 11, 25, 17, 40, tzinfo=LA)  # just after its time: may still be delivered
+        tasks.handle_request({"action": "list"})
+        self.assertIn(fid, self.sched.schedules)
+        self.now = datetime(2026, 11, 25, 18, 29, tzinfo=LA)  # over an hour past
+        tasks.handle_request({"action": "list"})
+        self.assertNotIn(fid, self.sched.schedules)
 
     def test_followup_limits_on_text(self):
         out = self.followup(reason="x" * 201)

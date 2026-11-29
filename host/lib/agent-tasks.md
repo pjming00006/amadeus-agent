@@ -48,8 +48,9 @@ button. Use `create` instead for anything the owner asked to schedule, anything 
 owner, or anything that would send, share or change something when it runs.
 - `--reason`: one line the owner reads in the FYI (max 200 characters). `--prompt`: self-contained, like a
   task's (max 2,000 characters): what to check, where, and what to report.
-- Limits: one time only, 15 minutes to 7 days ahead; at most 5 waiting and 10 set per day. Over a limit it's
-  refused: tell the owner, or use `agent-tasks create` (they confirm it) if it matters.
+- Limits: one time only, 15 minutes to 7 days ahead; at most 5 waiting and 10 set per day; only from the
+  owner's private chat with the bot. Over a limit it's refused: tell the owner, or use `agent-tasks create`
+  (they confirm it) if it matters. If the FYI can't be sent, the follow-up isn't set (you get an error).
 - The run is read/check and report only: it starts with a fixed note saying so. A follow-up's run must not
   send email, share or upload Drive files, start dev jobs or create tasks; it suggests those to the owner.
 - No chains: a run started by a follow-up can't set another follow-up (refused). If it needs more time, it
