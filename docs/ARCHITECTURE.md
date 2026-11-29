@@ -748,6 +748,11 @@ flowchart LR
   0700, so neither the agent nor other apps can read them. The uid is whatever `useradd` gives; after an instance
   rebuild `ra-app --install` re-owns the app's data and secret files that belong to no user any more
   (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
+- **Builds vs runs.** pip (setup.py, build backends from PyPI) runs as the app user, the same user whose
+  secret files sit in `run/` during a run, so a venv build takes the app's run lock as well (order repo → run):
+  builds and runs never overlap, and a SIGKILLed run's leftover `run/` is removed before a build. systemd-run gets
+  `--expand-environment=no` (otherwise `${VAR}` in argv is expanded from the unit's environment, secrets included,
+  into a command line any user can read), and `$` is refused in manifest argv and option values.
 - **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
   run's transient unit is stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
   SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>.run-*` units and removes stale

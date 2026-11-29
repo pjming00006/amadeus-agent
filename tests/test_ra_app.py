@@ -201,6 +201,7 @@ class ManifestTest(unittest.TestCase):
             "verb input": mutate(verbs__plan__inputs=["other.json"]),
             "timeout": mutate(timeout=10 ** 6),
             "no verbs": mutate(verbs={}),
+            "dollar in argv": mutate(verbs__show__argv=["{python}", "app.py", "${DEMO_TOKEN}"]),
         }
         # "inputs__plan__json" can't be addressed by mutate (the name has a dot): set it directly.
         bad["input dir"] = json.loads(json.dumps(MANIFEST))
@@ -227,6 +228,13 @@ class VerbTest(unittest.TestCase):
                            ("plan", ["--month", "2026-10"]), ("nope", []), ("apply", ["-c", "import os"])]:
             with self.subTest(verb=verb, args=args), self.assertRaises(ra.Refused):
                 ra.parse_options(self.m, verb, args)
+
+    def test_dollar_refused_even_if_regex_allows_it(self):
+        m = ra.validate_manifest(mutate(verbs__show__options={"--note": ".+"}), "demo")
+        self.assertEqual(ra.parse_options(m, "show", ["--note", "hello"]), ["--note", "hello"])
+        for value in ("${DEMO_TOKEN}", "$DEMO_TOKEN", "a$b"):
+            with self.subTest(value), self.assertRaises(ra.Refused):
+                ra.parse_options(m, "show", ["--note", value])
 
     def test_build_argv(self):
         v = self.m["verbs"]["apply"]
@@ -290,6 +298,7 @@ class SandboxTest(unittest.TestCase):
             self.assertIn(p, hidden)
         self.assertIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", argv)
         self.assertEqual(argv[-3:], ["--", "/v/bin/python", "app.py"])
+        self.assertIn("--expand-environment=no", argv[:argv.index("--")])
 
     def test_stopped_run_stops_its_unit(self):
         tmp = tempfile.TemporaryDirectory()
@@ -360,11 +369,13 @@ class SandboxTest(unittest.TestCase):
         self.assertRegex(env, r"/build-[0-9a-f]{12}\.env$")
 
     def test_signal_handler_raises_once(self):
-        old = ra.signal.getsignal(ra.signal.SIGHUP)
-        self.addCleanup(ra.signal.signal, ra.signal.SIGHUP, old)
+        for sig in ra.STOP_SIGNALS:
+            self.addCleanup(ra.signal.signal, sig, ra.signal.getsignal(sig))
         with self.assertRaises(ra.Stopped):
             ra.on_signal(ra.signal.SIGHUP, None)
-        self.assertEqual(ra.signal.getsignal(ra.signal.SIGHUP), ra.signal.SIG_IGN)
+        # a second, different stop signal mustn't interrupt the clean-up either
+        for sig in ra.STOP_SIGNALS:
+            self.assertEqual(ra.signal.getsignal(sig), ra.signal.SIG_IGN)
 
     def test_env_file(self):
         self.assertEqual(ra.env_file_text({"A": 'x"y\\z', "B": "$HOME"}), 'A="x\\"y\\\\z"\nB="$HOME"\n')
@@ -633,6 +644,44 @@ class PinTest(Base):
         self.assertTrue(ra.venv_ready("demo", key))
         d = pathlib.Path(ra.app_dir("demo"), "venvs", key)
         self.assertFalse((d / ".ra-complete").exists(), "no marker inside the dir the app user owned")
+
+    def test_venv_build_takes_run_lock_and_clears_stale_run_dir(self):
+        """pip runs as the app user, whose secret files are in run/ during a run: a build holds the run lock
+        (after the repo lock), and a SIGKILLed run's leftover run/ is gone before pip starts."""
+        self.pin_latest()
+        sha = ra.load_state("demo")["sha"]
+        key = ra.venv_key(self.m, sha)[0]
+        os.unlink(ra.venv_marker("demo", key))
+        stale = pathlib.Path(ra.app_dir("demo"), "run", "secrets")
+        stale.mkdir(parents=True)
+        (stale / "sa.json").write_text("leftover secret")
+        held, seen = [], []
+        real_lock = ra.Lock
+
+        class Recording(real_lock):
+            def __enter__(self):
+                held.append(self.name)
+                return super().__enter__()
+
+            def __exit__(self, *exc):
+                held.remove(self.name)
+                return super().__exit__(*exc)
+
+        def made_venv(spec):
+            seen.append((list(held), os.path.lexists(os.path.join(ra.app_dir("demo"), "run"))))
+            if spec["argv"][1:3] == ["-m", "venv"]:
+                os.makedirs(os.path.join(spec["argv"][3], "bin"), exist_ok=True)
+                pathlib.Path(spec["argv"][3], "bin", "python").write_text("")
+            return 0, b""
+        with mock.patch.object(ra, "is_root", lambda: False), mock.patch.object(ra, "execute", made_venv), \
+                mock.patch.object(ra, "Lock", Recording):
+            with ra.Lock("repo-demo"):
+                ORIG_BUILD_VENV(self.m, self.ident, sha)
+        self.assertTrue(seen)
+        for locks, run_exists in seen:
+            self.assertEqual(locks, ["repo-demo", "run-demo"])
+            self.assertFalse(run_exists)
+        self.assertEqual(held, [])
 
     def test_stale_update_refused(self):
         self.ok("demo", "update")
