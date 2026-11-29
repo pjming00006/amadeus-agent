@@ -425,6 +425,18 @@ ensure_bwrap() {
   fi
 }
 
+# ra-sandbox (third-party repos in bwrap, see host/bin/ra-sandbox):
+# - build-essential: gcc/g++/make/libc headers for native builds (pip sdists, node-gyp, cargo's cc);
+# - lingering for the agent user: a systemd user manager (user@2000.service, cgroup delegation of
+#   memory/pids/cpu) so `systemd-run --user --scope` can put each run in a MemoryMax/TasksMax cgroup;
+#   without it ra-sandbox falls back to per-process rlimits.
+ensure_sandbox() {
+  dpkg -s build-essential >/dev/null 2>&1 || apt-get install -y -q build-essential >/dev/null ||
+    log "warning: installing build-essential failed; native builds in ra-sandbox won't work"
+  [ -f "/var/lib/systemd/linger/$AGENT_USER" ] || loginctl enable-linger "$AGENT_USER" ||
+    log "warning: loginctl enable-linger $AGENT_USER failed; ra-sandbox uses rlimits instead of a cgroup"
+}
+
 # The accounts a provider has (both when provider.sh declares ACCOUNT_ENV, else personal).
 provider_accounts() {
   if grep -q '^ACCOUNT_ENV=' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
@@ -546,6 +558,7 @@ cmd_install() {
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
   ensure_bwrap
+  ensure_sandbox
   # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ROOT_TOOLS
   # (root-owned copies, see ensure_sudoers).
   local tool
@@ -780,6 +793,10 @@ cmd_idle_check() {
   if systemctl list-units --type=service --state=active --no-legend --plain 'ra-app-*' 2>/dev/null | grep -q .; then
     last=$now; busy=1
   fi
+  # A third-party repo is running in ra-sandbox (an I/O-bound install or a demo server can stay under
+  # the load threshold); its own --time limit (default 30 min) ends it. Anchored to the interpreter so a
+  # chat whose command line merely mentions "ra-sandbox run" (agent-tasks.md is passed as an argument) doesn't count.
+  if pgrep -u "$AGENT_USER" -f '^[^ ]*python[0-9.]* (-[^ ]+ )?[^ ]*/ra-sandbox run ' >/dev/null; then last=$now; busy=1; fi
   # Something is still working (builds, tests) even if the agent is quiet.
   load=$(cut -d' ' -f2 /proc/loadavg)
   if awk -v l="$load" 'BEGIN{exit !(l >= 0.5)}'; then last=$now; busy=1; fi

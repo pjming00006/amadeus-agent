@@ -123,6 +123,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   apps/<app>.json       ra-app manifests (first: personalAccounting)
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
+  bin/ra-sandbox        third-party GitHub repos: pinned fetch, static review, run in bubblewrap with no host secrets
+                        (network off, or a public-IPs-only proxy; lib/sandbox_*.py; ARCHITECTURE "Third-party repos")
   lib/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
   lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
   lib/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
@@ -1047,7 +1049,7 @@ sudo ra-app --list-pending | --discard ID
 |---|---|---|
 | **0** | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>`, normal work |
 | **0 + secrets** | your repos that need real secrets | develop as tier 0; run with secrets **only** via `sudo ra-app`; secrets never in `~` |
-| **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; read-only pinned clone in `~/sandbox/<repo>`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (a follow-up; until then not at all) |
+| **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; pinned, credential-free clone in `~/sandbox/OWNER__REPO`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (bubblewrap, no host secrets; see `bin/ra-sandbox` above) |
 
 A fork you modify counts as tier 0; merging upstream into it is a reviewed diff. Every agent gets these rules
 (`host/lib/agent-tasks.md`; dev jobs a short version).
