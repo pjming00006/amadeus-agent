@@ -25,7 +25,7 @@ models:
               config: {severity: warn}
 
   - name: stg_actions
-    description: One row per ra-email / ra-mail / ra-drive (root) and tg-send (agent) action event.
+    description: One row per ra-email / ra-mail / ra-drive / ra-repo / ra-app (root) and tg-send (agent) action event.
     columns:
       - name: event_date
         data_tests: [not_null]
