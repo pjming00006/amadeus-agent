@@ -250,6 +250,18 @@ def mismatch_warning(summary, expr, now=None):
 
 # --- Schedules ---------------------------------------------------------------
 
+def new_task_id(prefix):
+    """A short id no schedule has yet. Ids are only 4 hex digits and cancelled/ran follow-ups
+    are kept (daily limit), so a random pick can collide with an existing schedule."""
+    taken = {item["Name"] for page in sched.get_paginator("list_schedules").paginate(GroupName=GROUP)
+             for item in page.get("Schedules", [])}
+    for _ in range(50):
+        task_id = prefix + pysecrets.token_hex(2)
+        if task_id not in taken:
+            return task_id
+    raise ValueError("Couldn't find a free task id; try again.")
+
+
 def list_all():
     out = []
     for page in sched.get_paginator("list_schedules").paginate(GroupName=GROUP):
@@ -285,7 +297,7 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     if kind != FOLLOWUP and sum(not is_followup(s, t) for s, t in list_all()) >= MAX_TASKS:
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
 
-    task_id = ("f" if kind == FOLLOWUP else "t") + pysecrets.token_hex(2)
+    task_id = new_task_id("f" if kind == FOLLOWUP else "t")
     task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "agent": agent,
             "prompt": prompt, "summary": summary[:200]}
     if kind == FOLLOWUP:

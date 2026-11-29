@@ -328,8 +328,10 @@ def record(chat, default_agent, first_text, ctx=None, t=None):
     if not chat.get("title"):
         chat["title"] = title_for(first_text) or None
     chat["last_active"] = t
-    if ctx is not None:  # ms, so two replies within a second start two idle periods
-        chat["last_reply"], chat["ctx"] = round(time.time(), 3), ctx
+    if ctx is not None:  # ms, so two replies within a second start two idle periods; strictly
+        # increasing, so two replies in the same ms (instant fake provider in tests) still do
+        stamp = max(round(time.time(), 3), round((chat.get("last_reply") or 0) + 0.001, 3))
+        chat["last_reply"], chat["ctx"] = stamp, ctx
     return chat["conv_id"]
 
 
