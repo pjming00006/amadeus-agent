@@ -321,10 +321,11 @@ def handle(tg, allowed, state, msg, turn=None):
         now = telegram_files.local_now(TIMEZONE)
         text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, now)
         if text is None:
-            return
+            return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
     text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
-    if sw:
-        keep_for_stay(state, key, turn, sw, text, brief, images, need)
+    back = sw and keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need)
+    if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
+        sw, (agent, session, account) = None, back
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
@@ -349,10 +350,17 @@ def route_reply(state, key, msg, turn, agents):
     return sw, note
 
 
-def keep_for_stay(state, key, turn, sw, text, brief, images, need):
+def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need):
+    """Keep the switched turn's prompt for its stay button. -> the (agent, session, account) to run
+    in when a stay tap came first (while the file downloaded): it went back now and said so."""
     with turn.lock:
-        if conversations.keep_prompt(state.get(key) or {}, sw, text, brief, images, need):
-            save_state(state)
+        back = None if turn.aborted else conversations.keep_prompt(state.get(key) or {}, sw, text, brief, images,
+                                                                  need)
+        sel = current_selection(state, key) if back else None
+        save_state(state)
+    if back:
+        tg.send(msg["chat_id"], f"好的，留在「{back[1]}」，在这里回答。" if text is not None else f"好的，回到「{back[1]}」。")
+    return sel
 
 
 def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0):
@@ -764,7 +772,9 @@ class Bridge(Controls):
         if body.get("command") in ("stay", "idle_new"):  # conversation buttons: answered now
             self.button(body, mid, receipt, sent)
             return
-        if not task and not body.get("file") and text.startswith("/"):  # a file's caption is never a command
+        if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption
+            body = dict(body, text="".join(text.split(None, 1)[1:]), here=True)
+        elif not task and not body.get("file") and text.startswith("/"):  # other captions are never commands
             try:
                 self.command(body, text, mid, receipt, sent)
             except Exception as e:  # noqa: BLE001

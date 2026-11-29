@@ -410,22 +410,25 @@ chat). **Reply to any of them to continue that conversation**: the bot first say
 
 and then answers there (on that conversation's agent and account, which the notice mentions when they differ).
 **留在原对话** (stay) stops that answer, goes back and answers the same text in the conversation you were in, with
-the quote as context; it's out of date once you've sent anything else. Replying to a message of the current
+the quote as context (tapped while a file you sent is still downloading, it answers there once the file is in);
+it's out of date once you've sent anything else. Replying to a message of the current
 conversation, or to one that isn't part of any (commands' answers, deploy/dev-job notices, buttons, the idle
-notice), works as before: the quote is context in the current conversation. `/here <text>` does that even when
-the message belongs to another conversation. When the other conversation can't be continued (its agent isn't
+notice), works as before: the quote is context in the current conversation. `/here <text>` (also as a photo's or
+document's caption) does that even when the message belongs to another conversation. When the other conversation can't be continued (its agent isn't
 installed, its account isn't set up, its session is gone, or it's at its usage limit) the bot says why and answers
 in the current one. A task result's conversation never becomes current by itself, only when you reply to it.
 
 **Idle notice.** Every message re-reads the whole conversation, and after a pause the prompt cache has expired, so
 an old, long conversation is the most expensive place for a new topic. After `chat_idle_notice_minutes`
-(`agent_settings`, default 30, `"0"` = off) without a new message since the agent's last reply, the bot sends one
+(`agent_settings`, default 30, `"0"` = off) without a new message since the agent's last reply (any message
+counts, even one that hit the usage limit), the bot sends one
 silent message per idle period: "This conversation has been idle 35 min (context ~170k tokens, last reply $0.62)…"
 with a **New conversation** button. The button does exactly `/new <same agent> <same account>`; the old
 conversation stays reachable by reply. Doing nothing keeps the conversation and sends no more notices until the
 next reply goes idle. No notice while a reply runs, before the first reply, or when the last turn's context was
-under 50k tokens (the numbers come from the last turn's metrics; when the agent doesn't report them, e.g. Codex
-cost, they're left out). A tap after you've sent something, run `/new` or switched just says the button is out
+under 50k tokens (the numbers come from the last turn's metrics; when the agent doesn't report them they're left
+out: Codex reports neither cost nor its number of model calls, so its notices have no numbers and aren't skipped
+for small conversations). A tap after you've sent something (even a message that got no answer), run `/new` or switched just says the button is out
 of date.
 
 #### Files: photos and documents

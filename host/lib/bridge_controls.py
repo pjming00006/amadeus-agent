@@ -173,29 +173,34 @@ class Controls:
     def tap_stay(self, body, mid, sent):
         """Back to the conversation a reply-switch left; the switched turn is stopped (unless it's
         already answered) and the same text runs in the previous conversation."""
-        chat_id, key, back = body["chat_id"], str(body["chat_id"]), None
+        chat_id, key, back, later, rerun = body["chat_id"], str(body["chat_id"]), None, None, None
         with self.lock:
             chat = self.state.get(key) or {}
             with self.cond:
                 sw = conversations.stay_check(chat, body.get("token"),
                                               self.waiting(key, (chat.get("switch") or {}).get("sent") or 0))
-                if sw and sw.get("prompt") is not None:
+                if sw and sw.get("prompt") is None and not sw.get("no_turn"):
+                    # Its file is still downloading: handle() goes back once the prompt is ready.
+                    later = conversations.request_stay(chat, sw)
+                elif sw:
                     cur = self.current
                     if cur and cur.key == key and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
                         cur.abort()  # what /new does to a running turn: nothing from it is sent or saved
+                    rerun = None if sw.get("no_turn") else {k: sw.get(k) for k in ("prompt", "brief", "images", "need")}
                     back = conversations.go_back(chat, sw["id"])
-                    rerun = {k: sw.get(k) for k in ("prompt", "brief", "images", "need")}
-                    self.pending[f"stay-{mid}"] = {"handle": None, "sent": sent, "body": {
-                        "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
-                        "message_id": sw.get("message_id"), "rerun": rerun}}
-                    self.cond.notify()
-            if back:
+                    if rerun:
+                        self.pending[f"stay-{mid}"] = {"handle": None, "sent": sent, "body": {
+                            "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
+                            "message_id": sw.get("message_id"), "rerun": rerun}}
+                        self.cond.notify()
+            if back or later is not None:
                 self.tb.save_state(self.state)
         if back:
             log(f"chat {key}: stay tapped, back to 「{back[1]}」")
-            self.tg.send(chat_id, f"好的，留在「{back[1]}」，在这里重新回答。")
-        elif sw:
-            self.tg.send(chat_id, "That message is still being prepared; tap again in a moment.")
+            self.tg.send(chat_id, f"好的，留在「{back[1]}」，在这里重新回答。" if rerun else f"好的，回到「{back[1]}」。")
+        elif later is not None:
+            log(f"chat {key}: stay tapped while the message was being prepared")
+            self.tg.send(chat_id, f"好的，消息准备好后就回到「{later}」在那里回答。")
         else:
             self.tg.send(chat_id, OUT_OF_DATE)
 

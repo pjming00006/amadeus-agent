@@ -1101,20 +1101,28 @@ flowchart TD
 The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
 `handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
 them at once (`host/lib/bridge_controls.py`). A stay tap is out of date once the owner sent another chat message
-(`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. `/here <text>` is
-queued like a chat message flagged `here` (never switches); `/where` is answered inline.
+(`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
+switched turn's prompt is ready (its file still downloading) sets `stay` on the switch record; `handle()` then
+goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
+file couldn't be received; a later tap on such a switch, `no_turn`, also just goes back). `/here <text>` is
+queued like a chat message flagged `here` (never switches; also as a file's caption, the one caption that is a
+command); `/where` is answered inline.
 
 ### Idle-conversation notice
 
 `Bridge.idle_tick()` (main loop, every 30 s, not in the first 90 s after a start so a message that woke the host
 arrives first) sends one silent message (`disable_notification`) when the current conversation's last reply is
-`chat_idle_notice_minutes` old (`agent_settings`, default 30, 0 = off), nothing of that chat runs or waits, it
+`chat_idle_notice_minutes` old (`agent_settings`, default 30, 0 = off), the owner sent no chat message since it
+(`owner_sent`, so one that hit the usage limit or ended early counts too), nothing of that chat runs or waits, it
 has a session, and the last turn's context was at least 50k tokens (`host/lib/chat_idle.py`; unknown size:
 sent without numbers). Context ≈ prompt tokens per model call of the last turn (input + cache reads + cache
-writes / `num_turns`), cost = its `total_cost_usd`, both from the `metrics` provider_chat reports. The notice is
+writes / `num_turns`), cost = its `total_cost_usd`, both from the `metrics` provider_chat reports. Codex reports
+`num_turns: null` and its usage sums every model call of the turn, so its size is unknown (and its cost too):
+its notices have no numbers and the 50k skip doesn't apply. The notice is
 recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
 reply starts a new idle period. Its **New conversation** button (`chat:idlenew:<time>`) is `/new <agent>
-<account>` while all three still match and nothing runs or waits; otherwise "out of date".
+<account>` while all three still match, the owner sent nothing since the notice and nothing runs or waits;
+otherwise "out of date".
 
 ### How agent replies look (Markdown → Telegram HTML)
 

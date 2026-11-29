@@ -14,6 +14,8 @@ lib/tracing.py); unknown ones are left out. State in the chat (survives a restar
   ctx (conversation)          {"tokens", "cost"} of the last turn
   idle (chat)                 {"at", "conv", "reply"}: the notice sent for that conversation's
                               last_reply; a tap is current only while all three still match
+  owner_sent (chat)           the owner's latest chat message (ms): no notice is due after it until
+                              the next answered reply, and a tap after it is out of date
 """
 
 import host_config  # same directory
@@ -31,9 +33,10 @@ def minutes(cfg=None):
 
 def context_of(metrics):
     """{"tokens", "cost"} from a turn's metrics (either may be None). tokens ~ the prompt size of
-    one model call: input + cache reads + cache writes, divided by the turn's model calls. Codex
-    reports cached tokens as part of input_tokens (claude doesn't), so cache reads are only
-    added when they're larger than input."""
+    one model call: input + cache reads + cache writes, divided by the turn's model calls
+    (num_turns). Without num_turns (Codex: its usage sums every model call of the turn, so one
+    tool-heavy turn would look huge) the size is unknown. Codex reports cached tokens as part of
+    input_tokens (claude doesn't), so cache reads are only added when they're larger than input."""
     m = metrics if isinstance(metrics, dict) else {}
     u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
 
@@ -43,16 +46,26 @@ def context_of(metrics):
     inp, read, write = num(u.get("input_tokens")), num(u.get("cache_read_input_tokens")), \
         num(u.get("cache_creation_input_tokens"))
     total = inp + write + (read if read > inp else 0)
-    calls = m.get("num_turns") if isinstance(m.get("num_turns"), int) and m.get("num_turns") > 0 else 1
+    calls = m.get("num_turns")
+    calls = calls if isinstance(calls, int) and not isinstance(calls, bool) and calls > 0 else None
     cost = m.get("total_cost_usd")
-    return {"tokens": int(total / calls) if total else None,
+    return {"tokens": int(total / calls) if total and calls else None,
             "cost": round(cost, 2) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None}
+
+
+def owner_wrote_since(chat, t):
+    """The owner sent a chat message after epoch t (owner_sent: its SentTimestamp in ms, set when
+    the bridge takes it, lib/conversations.py). Covers messages that got no answered reply: one
+    that hit the usage limit, or ended early (a file that couldn't be read, an unavailable agent)."""
+    return (chat.get("owner_sent") or 0) > float(t or 0) * 1000
 
 
 def due(chat, t, limit_minutes):
     """The notice text when the chat's current conversation is due one, else None."""
     if not limit_minutes or not chat.get("session") or not chat.get("last_reply"):
         return None
+    if owner_wrote_since(chat, chat["last_reply"]):
+        return None  # the owner wrote since the last reply: not idle (the next answer starts a period)
     idle = t - int(chat["last_reply"])
     if idle < limit_minutes * 60:
         return None
@@ -78,8 +91,9 @@ def mark(chat, t):
 
 def tap_current(chat, token, busy):
     """A "New conversation" tap still matches the chat: same notice, same conversation, no reply
-    since, nothing running or waiting (the owner sent something), no /new since."""
+    since, no owner message since (even an unanswered one), nothing running or waiting, no /new since."""
     sent = (chat or {}).get("idle") or {}
     return bool(sent and not busy and str(sent.get("at")) == str(token)
                 and sent.get("conv") == chat.get("conv_id") and sent.get("reply") == chat.get("last_reply")
+                and not owner_wrote_since(chat, sent.get("at"))
                 and (chat.get("new_at") or 0) <= (sent.get("at") or 0) * 1000)

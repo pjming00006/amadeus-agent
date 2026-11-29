@@ -267,12 +267,27 @@ def switch_for_reply(chat, msg, sent, agents, tz=None, check=None):
 
 
 def keep_prompt(chat, sw, text, brief, images, need):
-    """Keep the switched turn's prompt for the stay button's re-run. -> True if kept."""
+    """Keep the switched turn's prompt for the stay button's re-run (text None: the message won't
+    run, e.g. its file couldn't be received). A stay tap that came while the prompt was still being
+    prepared ("stay" set by request_stay) is honoured now: back to the previous conversation.
+    -> (title left, title now current) when it went back, else None."""
     cur = chat.get("switch") or {}
     if cur.get("id") != sw:
-        return False
-    cur.update(prompt=text, brief=brief, images=list(images or ()), need=need)
-    return True
+        return None
+    if cur.get("stay"):
+        return go_back(chat, sw)
+    if text is None:
+        cur["no_turn"] = True  # a later tap just goes back
+    else:
+        cur.update(prompt=text, brief=brief, images=list(images or ()), need=need)
+    return None
+
+
+def request_stay(chat, sw):
+    """A stay tap before the switched turn's prompt is ready (its file is still downloading): the
+    bridge goes back as soon as it is (keep_prompt), and runs it there. -> the previous title."""
+    sw["stay"] = True
+    return title((chat.get("convs") or {}).get(sw.get("from")) or {})
 
 
 def go_back(chat, sw):

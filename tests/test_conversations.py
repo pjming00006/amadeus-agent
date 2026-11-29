@@ -82,14 +82,15 @@ class ConversationTestBase(unittest.TestCase):
             return session, f"{agent} error: You've hit your 5-hour limit · resets 9pm", {"resets": "9pm"}
         return session or f"{agent}-{len(self.calls)}", f"{agent}: {text.splitlines()[-1][-15:]}", None
 
-    def say(self, text, reply_to=None, turn=None, **extra):
-        """An owner chat message; reply_to: the Telegram message_id it replies to. -> its message_id."""
+    def say(self, text, reply_to=None, turn=None, sent=None, **extra):
+        """An owner chat message; reply_to: the Telegram message_id it replies to; sent: its
+        SentTimestamp (ms). -> its message_id."""
         self.seq += 1
         msg = {"chat_id": 1, "user_id": USER, "text": text, "message_id": self.seq, **extra}
         if reply_to:
             msg["reply_to"] = {"from": "bot", "name": None, "text": "quoted", "partial": False, "media": None,
                                "message_id": reply_to}
-        tb.handle(self.tg, {USER}, self.state, msg, turn or tb.Turn("1", "chat", None, self.seq * 10, msg))
+        tb.handle(self.tg, {USER}, self.state, msg, turn or tb.Turn("1", "chat", None, sent or self.seq * 10, msg))
         return self.seq
 
     def new(self, text="/new"):
@@ -470,6 +471,98 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t1 + 42 * 60) * 1000)
         self.assertIn("out of date", self.tg.texts()[-1])
 
+    def test_limited_message_after_the_notice_makes_the_tap_stale(self):
+        t0 = self.idle_chat()
+        self.bridge.idle_tick(t0 + 40 * 60)
+        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        self.limited.add("claude")
+        self.say("I'm back", sent=(t0 + 45 * 60) * 1000)  # hits the limit: no answered reply
+        conv = self.chat()["conv_id"]
+        self.assertIn("stalled", self.chat())
+        self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 46 * 60) * 1000)
+        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], conv)
+        self.assertIn("stalled", self.chat(), "Continue with still has its message")
+
+    def test_no_idle_notice_after_an_unanswered_owner_message(self):
+        t0 = self.idle_chat()
+        self.limited.add("claude")
+        self.say("one more thing", sent=(t0 + 20 * 60) * 1000)
+        n = len(self.tg.sent)
+        self.bridge.idle_tick(t0 + 35 * 60)
+        self.bridge.idle_tick(t0 + 90 * 60)
+        self.assertEqual(len(self.tg.sent), n, "the owner just wrote: not idle")
+        self.limited.clear()
+        self.say("again", sent=(t0 + 91 * 60) * 1000)
+        self.chat()["last_reply"] = t0 + 92 * 60  # answered a minute later (record() uses the real clock)
+        self.bridge.idle_tick(t0 + 92 * 60 + 31 * 60)
+        self.assertIn("idle", self.tg.texts()[-1], "an answered reply starts a new idle period")
+
+    # --- stay while the switched message's file is still downloading; /here as a caption ---
+
+    FILE = {"kind": "document", "file_id": "f", "name": "a.pdf", "mime": "application/pdf", "size": 10}
+
+    def switched_file_message(self, receive):
+        """Reply to A with a file (receive: fake telegram_files.receive). -> the turn's Turn."""
+        a_reply = self.switched()
+        self.addCleanup(setattr, tb.telegram_files, "receive", tb.telegram_files.receive)
+        tb.telegram_files.receive = receive
+        msg = {"chat_id": 1, "user_id": USER, "text": "see file", "message_id": 77, "file": self.FILE,
+               "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
+        tb.handle(self.tg, {USER}, self.state, msg, tb.Turn("1", "chat", self.bridge.lock, 500, msg))
+
+    def tap_stay_now(self):
+        token = next(s for s in self.tg.sent if s["buttons"])["buttons"][0][1].split(":")[2]
+        self.dispatch({"command": "stay", "token": token, "text": ""}, 600)
+
+    def test_stay_tapped_while_the_file_downloads_runs_in_previous(self):
+        def receive(tg, msg, file, caption, *a):
+            self.tap_stay_now()  # the owner taps while the file downloads
+            return f"[file]\n{caption}", []
+
+        self.switched_file_message(receive)
+        n = 2  # A and B
+        texts = self.tg.texts()
+        self.assertIn("好的，消息准备好后就回到「topic B: taxes」在那里回答。", texts)
+        self.assertIn("好的，留在「topic B: taxes」，在这里回答。", texts)
+        self.assertEqual(len(self.calls), n + 1, "runs once, never in A")
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertIn("> quoted", self.calls[-1][2])
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+        self.assertNotIn("switch", self.chat())
+
+    def test_stay_and_a_file_that_fails(self):
+        def receive_fails_after_tap(tg, msg, file, caption, *a):
+            self.tap_stay_now()
+            return None, None
+
+        self.switched_file_message(receive_fails_after_tap)
+        n = 2  # A and B; the failed file never runs
+        self.assertEqual(self.tg.texts()[-1], "好的，回到「topic B: taxes」。")
+        self.assertEqual((len(self.calls), self.chat()["title"]), (n, "topic B: taxes"))
+
+    def test_stay_tapped_after_a_file_failed_goes_back(self):
+        self.switched_file_message(lambda *a: (None, None))
+        self.assertEqual(self.chat()["title"], "topic A: gardening")
+        n = len(self.calls)
+        self.tap_stay_now()
+        self.assertEqual(self.tg.texts()[-1], "好的，回到「topic B: taxes」。")
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+        self.assertEqual((len(self.calls), self.bridge.pending), (n, {}), "nothing to re-run")
+
+    def test_here_as_a_file_caption_never_switches(self):
+        a_reply = self.switched()
+        self.addCleanup(setattr, tb.telegram_files, "receive", tb.telegram_files.receive)
+        tb.telegram_files.receive = lambda tg, msg, file, caption, *a: (f"[file]\n{caption}", [])
+        self.dispatch({"text": "/here compare", "file": self.FILE,
+                       "reply_to": {"from": "bot", "text": "q", "message_id": a_reply}}, 900)
+        body = next(iter(self.bridge.pending.values()))["body"]
+        self.assertEqual((body["text"], body["here"]), ("compare", True))
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertNotIn("/here", self.calls[-1][2])
+        self.assertFalse(any(t.startswith("↩️") for t in self.tg.texts()))
+
     def test_button_from_unknown_user_is_ignored(self):
         self.idle_chat()
         n = len(self.tg.sent)
@@ -485,7 +578,8 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(chat_idle.context_of(claude), {"tokens": 100_005, "cost": 1.2})
         codex = {"usage": {"input_tokens": 80_000, "cache_read_input_tokens": 70_000}, "num_turns": None,
                  "total_cost_usd": None}
-        self.assertEqual(chat_idle.context_of(codex), {"tokens": 80_000, "cost": None})
+        self.assertEqual(chat_idle.context_of(codex), {"tokens": None, "cost": None},
+                         "codex sums every model call of a turn: size unknown")
         self.assertEqual(chat_idle.context_of(None), {"tokens": None, "cost": None})
 
     def test_setting(self):
