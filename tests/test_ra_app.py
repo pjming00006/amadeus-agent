@@ -1,0 +1,749 @@
+"""Offline tests for host/bin/ra-app (the owner's apps with secrets) and its Telegram approvals (the wake bot's
+email_approval.py "app" kind and the chat bridge's hand-over).
+
+The script is loaded as a module; SECRETS_DIR, APPS_DIR and MANIFEST_DIR point at a temp dir, is_root() is
+faked, the app user is the test user, the "remote" is a local git repo, build_venv is this Python and execute()
+runs the app without systemd-run. The real code does the rest: manifest validation, the verb allowlist, git
+fetch/archive of the pinned commit, the fork-and-drop helpers, secret injection, writeback, redaction, requests,
+signatures and single use.
+"""
+
+import base64
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+import support
+from support import ROOT, point_traces
+
+SCRIPT = ROOT / "host/bin/ra-app"
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("ra_app", str(SCRIPT))
+    spec = importlib.util.spec_from_loader("ra_app", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    point_traces(mod)
+    return mod
+
+
+ra = load()
+
+support.add_wake_bot_src()
+for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
+    os.environ.setdefault(k, v)
+support.stub_boto3()
+import email_relay  # noqa: E402
+
+ea = h = None
+
+
+def lambda_modules():
+    """Imported lazily, as test_ra_drive does: the wake-bot tests install their own fake boto3 first."""
+    global ea, h
+    import email_approval
+    import handler
+    ea, h = email_approval, handler
+
+KEY = "cd" * 32
+OWNER_TG = "42"
+HAVE_GIT = shutil.which("git") is not None
+
+TOKEN = "tok-SECRET-abcdef123456"
+ACCESS = "access-sandbox-9f8e7d6c5b4a"
+KEYLINE = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC"
+SA = {"private_key": f"-----BEGIN PRIVATE KEY-----\n{KEYLINE}\nAAAAlinetwo0123456789abcdef\n-----END PRIVATE KEY-----\n",
+      "client_email": "bot@proj.iam.gserviceaccount.com"}
+
+APP_PY = r'''
+import json, os, sys
+args = sys.argv[1:]
+print("version", open("version.txt").read().strip())
+print("secret", os.environ["DEMO_TOKEN"])
+print("mode", os.environ["MODE"])
+items = json.load(open(".plaid/items.json"))
+print("items", json.dumps(items))
+print("sa", open(os.environ["SA_FILE"]).read())
+print("args", " ".join(args))
+print("cwd-has-env", os.path.exists(".env"))
+if "--rotate" in args:
+    items["access_token"] = "access-rotated-0123456789"
+    json.dump(items, open(".plaid/items.json", "w"))
+if "plan" in args:
+    print("plan", open(os.path.join(os.environ["DATA"], "AUDIT", "plan.json")).read())
+if "--confirm" in args:
+    print("APPLIED with", args[args.index("--confirm") + 1])
+elif "dry" in args:
+    print("Re-run with --confirm CODE1234")
+sys.exit(int(os.environ.get("FAIL", "0")))
+'''
+
+MANIFEST = {
+    "app": "demo", "description": "test app", "repo": "owner/demo", "branch": "main", "python": "3",
+    "requirements": "requirements.txt",
+    "secrets": {"DEMO_TOKEN": {}, "MODE": {"redact": False, "max_bytes": 40},
+                "items.json": {"json": True}, "sa.json": {"json": True}},
+    "env": {"DEMO_TOKEN": {"secret": "DEMO_TOKEN"}, "MODE": {"secret": "MODE"},
+            "SA_FILE": {"secret_file": "sa.json"}, "DATA": {"data": ""}},
+    "files": [{"path": ".plaid/items.json", "secret": "items.json", "writeback": True}],
+    "touch": [".env"],
+    "data_dirs": ["AUDIT"],
+    "inputs": {"plan.json": {"dir": "AUDIT", "json": True, "max_bytes": 1000}},
+    "verbs": {
+        "show": {"kind": "read", "argv": ["{python}", "app.py"],
+                 "options": {"--month": "[0-9]{4}-(0[1-9]|1[0-2])", "--rotate": True}},
+        "plan": {"kind": "read", "argv": ["{python}", "app.py", "plan"], "inputs": ["plan.json"]},
+        "apply": {"kind": "approve", "dry_run": ["{python}", "app.py", "dry"],
+                  "argv": ["{python}", "app.py", "--confirm", "{code}"], "code": "--confirm ([A-Z0-9]+)",
+                  "inputs": ["plan.json"]},
+    },
+}
+
+
+def mutate(**changes):
+    m = json.loads(json.dumps(MANIFEST))
+    for dotted, value in changes.items():
+        target = m
+        keys = dotted.split("__")
+        for k in keys[:-1]:
+            target = target[k]
+        if value is DELETE:
+            del target[keys[-1]]
+        else:
+            target[keys[-1]] = value
+    return m
+
+
+DELETE = object()
+
+
+class ManifestTest(unittest.TestCase):
+    def test_shipped_manifests_validate(self):
+        files = sorted((ROOT / "host/apps").glob("*.json"))
+        self.assertTrue(files)
+        for f in files:
+            m = ra.validate_manifest(json.loads(f.read_text()), f.stem)
+            self.assertTrue(m["user"].startswith("ra-app-"))
+
+    def test_personal_accounting(self):
+        m = ra.validate_manifest(json.loads((ROOT / "host/apps/personalAccounting.json").read_text()),
+                                 "personalAccounting")
+        self.assertEqual(m["repo"], "pjming00006/personalAccounting")
+        kinds = {v: d["kind"] for v, d in m["verbs"].items()}
+        self.assertEqual(kinds, {"sync": "read", "accounts": "read", "dry-run": "read", "review-pending": "read",
+                                 "review-plan": "read", "apply": "approve", "review-apply": "approve"})
+        self.assertEqual(m["verbs"]["apply"]["argv"][1:], ["run_monthly.py", "--apply", "--confirm", "{code}"])
+        self.assertEqual(m["verbs"]["review-apply"]["argv"][1:],
+                         ["-m", "gsheets.review", "apply", "--confirm", "{code}"])
+        self.assertEqual(m["env"]["PERSONAL_ACCOUNTING_USER_PATH"], {"data": ""})
+        self.assertEqual(m["env"]["GOOGLE_SERVICE_ACCOUNT_FILE"], {"secret_file": "google-service-account.json"})
+        self.assertEqual({f["path"] for f in m["files"]}, {".plaid/items.json", ".plaid/accounts.json"})
+        self.assertEqual(m["data_dirs"], ["INPUT_bankStatements", "OUTPUT", "AUDIT", "LOGS"])
+        self.assertEqual(ra.input_rel(m, "review_plan.json"), "AUDIT/review_plan.json")
+        self.assertEqual(ra.parse_options(m, "sync", ["--month", "2026-10"]), ["--month", "2026-10"])
+        import re
+        for text in ("Re-run: python run_monthly.py --apply --confirm 7F3A9C", "Confirmation code: abcd1234"):
+            self.assertTrue(re.search(m["verbs"]["apply"]["code"], text))
+
+    def test_valid(self):
+        m = ra.validate_manifest(MANIFEST, "demo")
+        self.assertEqual(m["user"], "ra-app-demo")
+        self.assertEqual(m["timeout"], 900)
+
+    def test_rejects(self):
+        bad = {
+            "unknown key": mutate(shell="bash"),
+            "name mismatch": mutate(app="other"),
+            "repo": mutate(repo="https://evil.example/x"),
+            "branch": mutate(branch="--upload-pack=x"),
+            "python": mutate(python="2.7"),
+            "argv not venv python": mutate(verbs__show__argv=["/bin/sh", "-c", "id"]),
+            "python twice": mutate(verbs__show__argv=["{python}", "{python}"]),
+            "partial placeholder": mutate(verbs__show__argv=["{python}", "--x={code}"]),
+            "code in read verb": mutate(verbs__show__argv=["{python}", "app.py", "{code}"]),
+            "code in dry run": mutate(verbs__apply__dry_run=["{python}", "app.py", "{code}"]),
+            "apply without code": mutate(verbs__apply__argv=["{python}", "app.py"]),
+            "approve without dry run": mutate(verbs__apply__dry_run=DELETE),
+            "code regex groups": mutate(verbs__apply__code="--confirm [A-Z]+"),
+            "bad regex": mutate(verbs__show__options={"--month": "("}),
+            "option name": mutate(verbs__show__options={"-m": "x"}),
+            "builtin verb": mutate(verbs={"update": MANIFEST["verbs"]["show"]}),
+            "verb kind": mutate(verbs__show__kind="write"),
+            "dry run on read": mutate(verbs__show__dry_run=["{python}"]),
+            "undeclared secret": mutate(env__X={"secret": "nope"}),
+            "unused secret": mutate(secrets__EXTRA={}),
+            "LD_PRELOAD": mutate(env__LD_PRELOAD={"value": "/tmp/x.so"}),
+            "PYTHONPATH": mutate(env__PYTHONPATH={"value": "/tmp"}),
+            "PATH": mutate(env__PATH={"value": "/tmp"}),
+            "two kinds": mutate(env__DATA={"data": "", "value": "x"}),
+            "json secret as env": mutate(env__DEMO_TOKEN={"secret": "sa.json"}),
+            "path traversal": mutate(files=[{"path": "../x", "secret": "items.json"}]),
+            "absolute path": mutate(files=[{"path": "/etc/passwd", "secret": "items.json"}]),
+            "into .git": mutate(files=[{"path": ".git/hooks/post-checkout", "secret": "items.json"}]),
+            "data traversal": mutate(env__DATA={"data": "../../secrets"}),
+            "verb input": mutate(verbs__plan__inputs=["other.json"]),
+            "timeout": mutate(timeout=10 ** 6),
+            "no verbs": mutate(verbs={}),
+        }
+        # "inputs__plan__json" can't be addressed by mutate (the name has a dot): set it directly.
+        bad["input dir"] = json.loads(json.dumps(MANIFEST))
+        bad["input dir"]["inputs"]["plan.json"]["dir"] = "ELSEWHERE"
+        for what, m in bad.items():
+            with self.subTest(what), self.assertRaises(ra.ManifestError):
+                ra.validate_manifest(m, "demo")
+
+
+class VerbTest(unittest.TestCase):
+    def setUp(self):
+        self.m = ra.validate_manifest(MANIFEST, "demo")
+
+    def test_allowed_options(self):
+        self.assertEqual(ra.parse_options(self.m, "show", []), [])
+        self.assertEqual(ra.parse_options(self.m, "show", ["--month", "2026-10"]), ["--month", "2026-10"])
+        self.assertEqual(ra.parse_options(self.m, "show", ["--rotate", "--month=2026-01"]),
+                         ["--month", "2026-01", "--rotate"])
+
+    def test_refused(self):
+        for verb, args in [("show", ["--month", "2026-13"]), ("show", ["--month", "2026-10; rm -rf /"]),
+                           ("show", ["extra"]), ("show", ["--month"]), ("show", ["--other", "x"]),
+                           ("show", ["--month", "2026-10", "--month", "2026-11"]), ("show", ["--rotate=yes"]),
+                           ("plan", ["--month", "2026-10"]), ("nope", []), ("apply", ["-c", "import os"])]:
+            with self.subTest(verb=verb, args=args), self.assertRaises(ra.Refused):
+                ra.parse_options(self.m, verb, args)
+
+    def test_build_argv(self):
+        v = self.m["verbs"]["apply"]
+        self.assertEqual(ra.build_argv(v["argv"], "/venv/bin/python", [], "CODE1234"),
+                         ["/venv/bin/python", "app.py", "--confirm", "CODE1234"])
+        for code in (None, "x", "a b", "--help", "x" * 65):
+            with self.assertRaises(ra.Refused):
+                ra.build_argv(v["argv"], "/p", [], code)
+
+
+class RedactionTest(unittest.TestCase):
+    def setUp(self):
+        self.m = ra.validate_manifest(MANIFEST, "demo")
+
+    def test_values_and_leaves(self):
+        vals = ra.secret_values(self.m, {"DEMO_TOKEN": TOKEN.encode() + b"\n", "MODE": b"sandbox",
+                                         "items.json": json.dumps({"access_token": ACCESS, "c": "c1"}).encode(),
+                                         "sa.json": json.dumps(SA).encode()})
+        out = ra.redact(f"a {TOKEN} b {ACCESS} c {KEYLINE} d {SA['client_email']} sandbox c1 "
+                        + json.dumps(SA["private_key"]), vals)
+        for s in (TOKEN, ACCESS, KEYLINE, SA["client_email"], "AAAAlinetwo"):
+            self.assertNotIn(s, out)
+        self.assertIn("sandbox", out)  # redact: false
+        self.assertIn("c1", out)       # too short to blank
+        self.assertIn("[redacted]", out)
+
+
+class SandboxTest(unittest.TestCase):
+    def test_no_secret_in_argv(self):
+        spec = {"app": "demo", "user": "ra-app-demo", "argv": ["/v/bin/python", "app.py"], "cwd": "/r/src",
+                "writable": ["/r", "/d"], "timeout": 60, "env": {"DEMO_TOKEN": TOKEN}}
+        argv = ra.sandbox_argv(spec, "/srv/agent/secrets/ra-app/demo/run-x.env")
+        joined = " ".join(argv)
+        self.assertNotIn(TOKEN, joined)
+        self.assertEqual(argv[0], "systemd-run")
+        for prop in ("User=ra-app-demo", "NoNewPrivileges=yes", "ProtectSystem=strict",
+                     "EnvironmentFile=/srv/agent/secrets/ra-app/demo/run-x.env", "ReadWritePaths=/r /d"):
+            self.assertIn(f"--property={prop}", argv)
+        hidden = next(a for a in argv if a.startswith("--property=InaccessiblePaths="))
+        for p in ("/srv/agent/home", "/srv/agent/secrets", "/etc/remote-agent"):
+            self.assertIn(p, hidden)
+        self.assertIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", argv)
+        self.assertEqual(argv[-3:], ["--", "/v/bin/python", "app.py"])
+
+    def test_env_file(self):
+        self.assertEqual(ra.env_file_text({"A": 'x"y\\z', "B": "$HOME"}), 'A="x\\"y\\\\z"\nB="$HOME"\n')
+        with self.assertRaises(ra.Failed):
+            ra.env_file_text({"A": "x\nB=evil"})
+
+
+class TransferTest(unittest.TestCase):
+    def test_seal_open(self):
+        x, pub = ra.dh_keypair()
+        y, pub2 = ra.dh_keypair()
+        k1, k2 = ra.dh_shared(x, pub2), ra.dh_shared(y, pub)
+        self.assertEqual(k1, k2)
+        secret = b'{"private_key": "very secret value"}'
+        blob = ra.seal_secret(k1, "demo", "sa.json", secret)
+        self.assertNotIn(b"very secret", base64.b64decode(blob))
+        self.assertEqual(ra.open_secret(k2, "demo", "sa.json", blob), secret)
+        blob = ra.seal_secret(k1, "demo", "sa.json", b'{"k": 1}')
+        self.assertEqual(ra.open_secret(k2, "demo", "sa.json", blob), b'{"k": 1}')
+        for app, name in (("demo", "other.json"), ("other", "sa.json")):
+            with self.assertRaises(ra.Refused):
+                ra.open_secret(k2, app, name, blob)
+        raw = bytearray(base64.b64decode(blob))
+        raw[20] ^= 1
+        with self.assertRaises(ra.Refused):
+            ra.open_secret(k2, "demo", "sa.json", base64.b64encode(bytes(raw)).decode())
+
+
+class FakeBot:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, payload):
+        self.calls.append(payload)
+        return {"ok": True}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        lambda_modules()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        os.chmod(tmp.name, 0o755)
+        manifests = self.tmp / "apps-manifests"
+        manifests.mkdir(mode=0o755)
+        os.chmod(manifests, 0o755)
+        (manifests / "demo.json").write_text(json.dumps(MANIFEST))
+        os.chmod(manifests / "demo.json", 0o644)
+        self.bot = FakeBot()
+        self.runs = []
+        ident = (os.getuid(), os.getgid())
+        for target, value in (("SECRETS_DIR", str(self.tmp / "secrets")), ("APPS_DIR", str(self.tmp / "apps")),
+                              ("MANIFEST_DIR", str(manifests)), ("is_root", lambda: True),
+                              ("invoke_bot", self.bot), ("app_ident", lambda m: ident),
+                              ("build_venv", self.fake_venv), ("execute", self.fake_execute),
+                              ("GIT_PROTOCOL", []), ("remote_url", lambda m: str(self.remote))):
+            p = mock.patch.object(ra, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.m = ra.load_manifest("demo")
+        ra.ensure_app_dirs(self.m, ident)
+        ra.write_private(ra.path("approval.key"), KEY + "\n")
+        self.ident = ident
+        self.secrets = {"DEMO_TOKEN": TOKEN + "\n", "MODE": "sandbox",
+                        "items.json": json.dumps({"access_token": ACCESS, "cursor": "c1"}),
+                        "sa.json": json.dumps(SA)}
+        for name, value in self.secrets.items():
+            ra.write_private(os.path.join(ra.secret_dir("demo"), name), value, owner=ident)
+        self.remote = self.tmp / "remote"
+        if HAVE_GIT:
+            self.git("init", "-q", "-b", "main", str(self.remote), cwd=self.tmp)
+            (self.remote / "app.py").write_text(APP_PY)
+            (self.remote / "requirements.txt").write_text("")
+            self.commit("v1", "first version")
+            ra.write_private(ra.deploy_key("demo"), "not a real key\n")  # fetch() wants one; local remote ignores it
+
+    def git(self, *args, cwd=None):
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
+                              cwd=cwd or self.remote, env=env, check=True, capture_output=True, text=True).stdout
+
+    def commit(self, version, subject):
+        (self.remote / "version.txt").write_text(version + "\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", subject)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def fake_venv(self, m, ident, sha):
+        return "testvenv", sys.executable
+
+    def fake_execute(self, spec):
+        self.runs.append(spec)
+        p = subprocess.run(spec["argv"], cwd=spec["cwd"], env=spec["env"], stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60)
+        return p.returncode, p.stdout
+
+    def main(self, *argv, stdin=b""):
+        out, err = io.StringIO(), io.StringIO()
+        ra.TRACE.clear()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = ra.run(list(argv), io.BytesIO(stdin)) or 0
+            except ra.Refused as e:
+                print(f"refused: {e}", file=sys.stderr)
+                code = 3
+            except ra.Failed as e:
+                print(f"failed: {e}", file=sys.stderr)
+                code = 1
+        return code, out.getvalue(), err.getvalue()
+
+    def ok(self, *argv, stdin=b""):
+        code, out, err = self.main(*argv, stdin=stdin)
+        self.assertEqual(code, 0, out + err)
+        return out
+
+    def proposals(self):
+        return [c["app_proposal"] for c in self.bot.calls if "app_proposal" in c]
+
+    def token(self, prop, action="approve", text=None, exp=None, sign=None):
+        t = {"v": 1, "id": prop["id"], "h": prop["hash"], "a": action,
+             "exp": int(time.time()) + 600 if exp is None else exp,
+             "p": ra.preview_sha(prop["text"] if text is None else text), "u": OWNER_TG}
+        t["sig"] = (sign or ea.sign_app)(bytes.fromhex(KEY), t)
+        return t
+
+    def approve(self, token):
+        env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})  # the bridge runs it as the agent, via sudo
+        with env:
+            code, out, err = self.main("--approval", stdin=json.dumps(token).encode())
+        return code, json.loads(out.strip().splitlines()[-1]), err
+
+    def pin_latest(self):
+        out = self.ok("demo", "update")
+        self.assertIn("NOT pinned yet", out)
+        code, res, err = self.approve(self.token(self.proposals()[-1]))
+        self.assertEqual(code, 0, res)
+        return res
+
+
+@unittest.skipUnless(HAVE_GIT, "needs git")
+class PinTest(Base):
+    def test_nothing_runs_before_approval(self):
+        code, out, err = self.main("demo", "show")
+        self.assertEqual(code, 3)
+        self.assertIn("no approved commit", err)
+        self.ok("demo", "update")
+        code, out, err = self.main("demo", "show")
+        self.assertEqual(code, 3, "a proposed commit isn't approved")
+        self.assertEqual(self.runs, [])
+
+    def test_update_proposal_then_pin(self):
+        out = self.ok("demo", "update")
+        prop, = self.proposals()
+        self.assertIn("first version", prop["text"])
+        self.assertIn("nothing pinned yet", prop["text"])
+        self.assertIn("https://github.com/owner/demo/tree/", prop["text"])
+        self.assertIn(prop["id"], out)
+        self.assertIn("Pinned: nothing yet", self.ok("demo", "status"))
+        self.assertIn("already waiting", self.ok("demo", "update"))
+        self.assertEqual(len(self.proposals()), 1)
+        code, res, _ = self.approve(self.token(prop))
+        self.assertEqual(code, 0, res)
+        self.assertIn("now runs", res["text"])
+        self.assertIn("now runs", self.bot.calls[-1]["app_notice"]["text"])
+        sha = self.git("rev-parse", "HEAD").strip()
+        self.assertEqual(ra.load_state("demo")["sha"], sha)
+        self.assertIn(f"Pinned: {sha[:12]}", self.ok("demo", "status"))
+        self.assertIn("already pinned", self.ok("demo", "update"))
+
+    def test_runs_only_the_pinned_commit(self):
+        self.pin_latest()
+        old = ra.load_state("demo")["sha"]
+        self.commit("v2", "agent pushed this")
+        out = self.ok("demo", "show")
+        self.assertIn("version v1", out)
+        self.ok("demo", "update")
+        prop = self.proposals()[-1]
+        self.assertIn("agent pushed this", prop["text"])
+        self.assertIn(f"From: {old[:12]}", prop["text"])
+        self.assertIn(f"compare/{old[:12]}...", prop["text"])
+        self.assertIn("version v1", self.ok("demo", "show"), "still v1 until the owner approves")
+        self.assertEqual(self.approve(self.token(prop))[0], 0)
+        self.assertIn("version v2", self.ok("demo", "show"))
+
+    def test_force_push_is_flagged(self):
+        self.pin_latest()
+        self.git("commit", "-q", "--amend", "-m", "rewritten")
+        self.ok("demo", "update")
+        self.assertIn("Not a fast-forward", self.proposals()[-1]["text"])
+
+    def test_stale_update_refused(self):
+        self.ok("demo", "update")
+        first = self.proposals()[-1]
+        self.assertEqual(self.approve(self.token(first))[0], 0)
+        self.commit("v2", "two")
+        self.ok("demo", "update")
+        second = self.proposals()[-1]
+        self.commit("v3", "three")
+        self.ok("demo", "update")
+        third = self.proposals()[-1]
+        self.assertEqual(self.approve(self.token(third))[0], 0)
+        code, res, _ = self.approve(self.token(second))
+        self.assertEqual(code, 3)
+        self.assertIn("pinned commit changed", res["text"])
+        self.assertIn("version v3", self.ok("demo", "show"))
+
+
+@unittest.skipUnless(HAVE_GIT, "needs git")
+class ApprovalTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.ok("demo", "update")
+        self.prop = self.proposals()[-1]
+
+    def test_forged_or_replayed_refused(self):
+        bad = self.token(self.prop)
+        bad["sig"] = "0" * 64
+        self.assertEqual(self.approve(bad)[0], 3)
+        self.assertEqual(self.approve(self.token(self.prop, sign=ea.sign_drive))[0], 3, "another domain's signature")
+        self.assertEqual(self.approve(self.token(self.prop, text="📦 Approve new code for demo? harmless"))[0], 3)
+        self.assertEqual(self.approve(self.token(self.prop, exp=int(time.time()) - 1))[0], 3)
+        self.assertEqual(self.approve(self.token(self.prop, exp=int(time.time()) + 99999))[0], 3)
+        self.assertEqual(ra.load_state("demo"), {})
+        self.assertEqual(self.approve(self.token(self.prop))[0], 0)
+        code, res, _ = self.approve(self.token(self.prop))
+        self.assertEqual(code, 3)
+        self.assertIn("already approved", res["text"])
+
+    def test_discard(self):
+        code, res, _ = self.approve(self.token(self.prop, action="discard"))
+        self.assertEqual(code, 0)
+        self.assertIn("Discarded", res["text"])
+        self.assertEqual(ra.load_state("demo"), {})
+        self.assertEqual(self.approve(self.token(self.prop))[0], 3)
+
+    def test_agent_discard_and_list(self):
+        self.assertIn(self.prop["id"], self.ok("--list-pending"))
+        self.ok("--discard", self.prop["id"])
+        self.assertIn("no requests", self.ok("--list-pending"))
+        self.assertEqual(self.approve(self.token(self.prop))[0], 3)
+
+    def test_request_file_tampering_refused(self):
+        p = ra.request_file(self.prop["id"])
+        meta = json.loads(pathlib.Path(p).read_text())
+        meta["sha"] = "f" * 40
+        ra.write_private(p, json.dumps(meta))
+        code, res, _ = self.approve(self.token(self.prop))
+        self.assertEqual(code, 3)
+        self.assertIn("doesn't match", res["text"])
+
+
+@unittest.skipUnless(HAVE_GIT, "needs git")
+class RunTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.pin_latest()
+
+    def test_secrets_injected_and_redacted(self):
+        out = self.ok("demo", "show", "--month", "2026-10")
+        for s in (TOKEN, ACCESS, KEYLINE, SA["client_email"]):
+            self.assertNotIn(s, out)
+        self.assertIn("secret [redacted]", out)
+        self.assertIn("mode sandbox", out)
+        self.assertIn("args --month 2026-10", out)
+        self.assertIn("cwd-has-env True", out)
+        spec = self.runs[-1]
+        self.assertEqual(spec["env"]["DEMO_TOKEN"], TOKEN)
+        self.assertEqual(spec["env"]["DATA"], ra.data_dir("demo"))
+        self.assertEqual(spec["user"], "ra-app-demo")
+        self.assertFalse(os.path.exists(os.path.join(ra.app_dir("demo"), "run")), "run dir removed")
+        runs = ra.last_runs("demo")
+        self.assertEqual((runs[-1]["verb"], runs[-1]["exit"]), ("show", 0))
+        self.assertNotIn(TOKEN, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
+
+    def test_refused_verbs_and_args(self):
+        for argv in (["demo", "show", "--month", "13"], ["demo", "show", "x"], ["demo", "rm"],
+                     ["demo", "show", "--month=2026-10;id"], ["demo", "status", "x"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.main(*argv)[0], 3)
+        self.assertEqual(self.runs, [])
+
+    def test_writeback_and_new_value_redacted(self):
+        out = self.ok("demo", "show", "--rotate")
+        stored = json.loads(pathlib.Path(ra.secret_dir("demo"), "items.json").read_text())
+        self.assertEqual(stored["access_token"], "access-rotated-0123456789")
+        self.assertEqual(oct(os.stat(os.path.join(ra.secret_dir("demo"), "items.json")).st_mode & 0o777), "0o600")
+        self.assertNotIn("access-rotated-0123456789", out)
+        self.assertNotIn("access-rotated", self.ok("demo", "show"))
+
+    def test_missing_secret_named(self):
+        os.unlink(os.path.join(ra.secret_dir("demo"), "sa.json"))
+        code, out, err = self.main("demo", "show")
+        self.assertEqual(code, 3)
+        self.assertIn("sa.json", err)
+        self.assertIn("MISSING", self.ok("demo", "status"))
+
+    def test_exit_code_passed_through(self):
+        with mock.patch.object(ra, "app_env", lambda *a: dict(ORIG_APP_ENV(*a), FAIL="2")):
+            code, out, err = self.main("demo", "show")
+        self.assertEqual(code, 2)
+        self.assertIn("exited 2", out)
+
+    def test_put_file(self):
+        out = self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
+        self.assertIn("stored demo input plan.json", out)
+        self.assertEqual(pathlib.Path(ra.data_dir("demo"), "AUDIT/plan.json").read_bytes(), b'{"rows": [1]}')
+        self.assertIn('plan {"rows": [1]}', self.ok("demo", "plan"))
+        for argv, data in ((["plan.json"], b"not json"), (["plan.json"], b"1"), (["other.json"], b"{}"),
+                           (["plan.json"], b"[" + b"1," * 600 + b"1]"), (["../x"], b"{}"), ([], b"{}")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.main("demo", "put-file", *argv, stdin=data)[0], 3)
+
+    def test_approve_verb(self):
+        self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
+        out = self.ok("demo", "apply")
+        self.assertIn("NOT applied yet", out)
+        self.assertIn("code CODE1234", out)
+        self.assertNotIn(TOKEN, out)
+        prop = self.proposals()[-1]
+        self.assertIn("Approve demo apply?", prop["text"])
+        self.assertIn("Runs: python app.py --confirm CODE1234", prop["text"])
+        self.assertIn("Re-run with --confirm CODE1234", prop["text"])
+        self.assertNotIn(TOKEN, prop["text"])
+        self.assertNotIn(KEYLINE, prop["text"])
+        self.assertFalse(any("--confirm" in s["argv"] for s in self.runs), "only the dry run so far")
+        code, res, _ = self.approve(self.token(prop))
+        self.assertEqual(code, 0, res)
+        self.assertEqual(self.runs[-1]["argv"][1:], ["app.py", "--confirm", "CODE1234"])
+        self.assertIn("APPLIED with CODE1234", res["text"])
+        self.assertNotIn(TOKEN, res["text"])
+        self.assertEqual(self.approve(self.token(prop))[0], 3, "single use")
+
+    def test_apply_refused_after_pin_or_input_change(self):
+        self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
+        self.ok("demo", "apply")
+        prop = self.proposals()[-1]
+        self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [2]}')
+        code, res, _ = self.approve(self.token(prop))
+        self.assertEqual(code, 3)
+        self.assertIn("input file(s) changed", res["text"])
+        self.ok("demo", "apply")
+        prop = self.proposals()[-1]
+        self.commit("v2", "two")
+        self.pin_latest()
+        code, res, _ = self.approve(self.token(prop))
+        self.assertEqual(code, 3)
+        self.assertIn("pinned commit changed", res["text"])
+        self.assertFalse(any("--confirm" in s["argv"] for s in self.runs))
+
+    def test_no_code_no_proposal(self):
+        m = json.loads(json.dumps(MANIFEST))
+        m["verbs"]["apply"]["code"] = "--never ([A-Z]+)"
+        pathlib.Path(ra.MANIFEST_DIR, "demo.json").write_text(json.dumps(m))
+        before = len(self.proposals())
+        code, out, err = self.main("demo", "apply")
+        self.assertEqual(code, 3)
+        self.assertIn("no approval code", out)
+        self.assertEqual(len(self.proposals()), before)
+
+
+ORIG_APP_ENV = ra.app_env
+
+
+class OwnerTest(Base):
+    def test_owner_only_commands_refuse_the_agent(self):
+        for argv in (["--transfer-key"], ["--key", "demo"], ["--install"],
+                     ["--secret-chunk", "0" * 16, "0", "AAAA"],
+                     ["--secret-commit", "demo", "sa.json", "0" * 16, "1", "ab"]):
+            with self.subTest(argv=argv):
+                code, out, err = self.main(*argv)
+                self.assertEqual(code, 3)
+                self.assertIn("only for the owner", err)
+
+    def test_secret_upload(self):
+        with mock.patch.dict(os.environ, {"SUDO_USER": ""}):
+            host_pub = self.ok("--transfer-key").strip()
+            x, pub = ra.dh_keypair()
+            blob = ra.seal_secret(ra.dh_shared(x, host_pub), "demo", "sa.json", b'{"new": "service-account"}')
+            pieces = [blob[i:i + 20] for i in range(0, len(blob), 20)]
+            for i, piece in enumerate(pieces):
+                self.ok("--secret-chunk", "a" * 16, str(i), piece)
+            out = self.ok("--secret-commit", "demo", "sa.json", "a" * 16, str(len(pieces)), pub)
+            self.assertIn("stored demo secret sa.json", out)
+            p = pathlib.Path(ra.secret_dir("demo"), "sa.json")
+            self.assertEqual(p.read_bytes(), b'{"new": "service-account"}')
+            self.assertEqual(oct(p.stat().st_mode & 0o777), "0o600")
+            self.assertEqual(os.listdir(ra.transfer_dir()), [])
+            # undeclared name, wrong JSON, wrong key: refused
+            blob = ra.seal_secret(ra.dh_shared(x, host_pub), "demo", "sa.json", b"not json")
+            self.ok("--secret-chunk", "b" * 16, "0", blob)
+            self.assertEqual(self.main("--secret-commit", "demo", "sa.json", "b" * 16, "1", pub)[0], 3)
+            self.assertEqual(self.main("--secret-commit", "demo", "nope", "b" * 16, "1", pub)[0], 3)
+            self.assertEqual(p.read_bytes(), b'{"new": "service-account"}')
+            self.assertNotIn("service-account", pathlib.Path(ra.state_root(), "ra-app.log").read_text())
+
+    def test_env_secret_must_be_one_line(self):
+        m = ra.load_manifest("demo")
+        self.assertEqual(ra.check_secret_value(m, "DEMO_TOKEN", b"abc\n"), b"abc")
+        with self.assertRaises(ra.Refused):
+            ra.check_secret_value(m, "DEMO_TOKEN", b"abc\nX=1")
+
+    def test_status_lists_names_only(self):
+        out = self.ok("demo", "status")
+        for name in MANIFEST["secrets"]:
+            self.assertIn(f"{name}: set", out)
+        self.assertNotIn(TOKEN, out)
+        self.assertNotIn(ACCESS, out)
+
+    def test_untrusted_manifest_refused(self):
+        os.chmod(os.path.join(ra.MANIFEST_DIR, "demo.json"), 0o666)
+        self.assertEqual(self.main("demo", "status")[0], 1)
+
+
+class LambdaTest(unittest.TestCase):
+    def setUp(self):
+        lambda_modules()
+        self.tg, self.queued = [], []
+
+        class SSM:
+            class ParameterNotFound(Exception):
+                pass
+            exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound)
+
+            def get_parameter(self, Name, WithDecryption=False):
+                return {"Parameter": {"Value": KEY if Name.endswith(ea.KEY_NAME) else "s"}}
+
+        for mod, k, v in [(h, "telegram_api", self.fake_telegram), (h, "ssm", SSM()),
+                          (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
+                          (h, "ALLOWED_USER_IDS", {OWNER_TG})]:
+            p = mock.patch.object(mod, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        env = mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": OWNER_TG})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def fake_telegram(self, method, **params):
+        self.tg.append((method, params))
+        return {"ok": True, "result": {"message_id": len(self.tg)}}
+
+    def test_proposal_buttons(self):
+        self.assertTrue(h.handler({"app_proposal": {"id": "a" * 12, "hash": "b" * 32, "text": "preview"}}, None)["ok"])
+        data = [b["callback_data"] for row in self.tg[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(sorted(data), [f"app:a:{'a' * 12}:{'b' * 32}", f"app:d:{'a' * 12}:{'b' * 32}"])
+        self.assertTrue(h.handler({"app_notice": {"text": "done"}}, None)["ok"])
+
+    def test_tap_signed_in_the_app_domain(self):
+        cq = {"id": "q1", "from": {"id": 42}, "data": f"app:a:{'a' * 12}:{'b' * 32}",
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": "the preview"}}
+        h._secrets["telegram-webhook-secret"] = "s"
+        h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
+        body, = self.queued
+        tok = body["app_approval"]
+        self.assertEqual((tok["a"], tok["p"]), ("approve", ra.preview_sha("the preview")))
+        ra.check_token(tok, bytes.fromhex(KEY), int(time.time()))
+        self.assertEqual(ea.app_signing_input(tok), ra.signing_input(tok))
+        self.assertNotEqual(tok["sig"], ea.sign_drive(bytes.fromhex(KEY), tok))
+        self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))
+
+
+class BridgeTest(unittest.TestCase):
+    def test_runs_ra_app(self):
+        calls, sent = [], []
+        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
+
+        def runner(argv, input, capture_output, timeout):
+            calls.append((argv, json.loads(input), timeout))
+            return types.SimpleNamespace(returncode=3, stdout=b'{"text": "not done", "notified": false}', stderr=b"")
+
+        email_relay.run_app_approval(tg, {"chat_id": 7, "app_approval": {"id": "x"}}, runner)
+        self.assertEqual(calls, [(["sudo", "-n", "/usr/local/bin/ra-app", "--approval"], {"id": "x"}, 3600)])
+        self.assertEqual(sent, ["not done"])
+        self.assertTrue(email_relay.wanted({"app_approval": {}}))
+
+
+if __name__ == "__main__":
+    unittest.main()
