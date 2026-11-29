@@ -433,6 +433,8 @@ def check_argv(argv, what, allow_code):
     for a in argv:
         if not isinstance(a, str) or not a or len(a) > 200 or "\0" in a or any(hidden_char(c) for c in a):
             raise ManifestError(f"{what}: argv elements must be plain strings")
+        if "$" in a:
+            raise ManifestError(f"{what}: no '$' in argv (it would never be expanded; keep it out to be sure)")
         if "{" in a and a not in ("{python}", "{code}"):
             raise ManifestError(f"{what}: only whole-element placeholders {{python}} and {{code}} are allowed")
     if argv.count("{python}") != 1:
@@ -681,7 +683,7 @@ def parse_options(m, verb, args):
                 if i >= len(args):
                     raise Refused(f"{verb}: {name} needs a value")
                 value = args[i]
-            if not re.fullmatch(opts[name], value) or "\0" in value or len(value) > 200:
+            if not re.fullmatch(opts[name], value) or "\0" in value or "$" in value or len(value) > 200:
                 raise Refused(f"{verb}: {name} {value!r} doesn't match {opts[name]}")
             got[name] = value
         i += 1
@@ -1188,7 +1190,10 @@ def sandbox_argv(spec, env_file, unit=None):
              "InaccessiblePaths=" + " ".join(list(SANDBOX_HIDDEN) + [f"-{p}" for p in spec.get("hidden", ())]),
              "ReadWritePaths=" + " ".join(spec["writable"])]
     unit = unit or unit_name(spec)
-    return (["systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--service-type=exec", f"--unit={unit}",
+    # --expand-environment=no: systemd would otherwise expand ${VAR}/$VAR in the command line from the unit's
+    # environment, which holds the secrets (EnvironmentFile), and argv is world-readable in /proc.
+    return (["systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--service-type=exec",
+             "--expand-environment=no", f"--unit={unit}",
              f"--description=ra-app {spec['user']}"] + [f"--property={p}" for p in props] + ["--"] + spec["argv"])
 
 
@@ -1231,8 +1236,12 @@ class Stopped(Failed):
     """SIGTERM/SIGHUP (an agent tool timeout, a bridge restart): raised so every finally block runs."""
 
 
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
 def on_signal(signum, frame):
-    signal.signal(signum, signal.SIG_IGN)  # once: the clean-up itself mustn't be interrupted again
+    for sig in STOP_SIGNALS:  # once, for either: the clean-up itself mustn't be interrupted again
+        signal.signal(sig, signal.SIG_IGN)
     raise Stopped(f"stopped by signal {signal.Signals(signum).name}")
 
 
@@ -1312,7 +1321,6 @@ def build_venv(m, ident, sha):
     py = os.path.join(d, "venv/bin/python")
     if venv_ready(app, key):
         return key, py
-    clear_leftovers(m, "build")  # callers hold repo-<app>: no other build of this app is going on
     if not os.path.lexists(vd):
         os.mkdir(vd, 0o755)
     check_trusted(vd, "dir")
@@ -1327,18 +1335,7 @@ def build_venv(m, ident, sha):
     os.mkdir(os.path.join(d, "home"), 0o700)
     if is_root():
         subprocess.run(["chown", "-R", "-h", f"{ident[0]}:{ident[1]}", d], check=True)
-    base = {"app": app, "user": m["user"], "kind": "build", "cwd": d, "writable": [d], "timeout": 1800,
-            "hidden": [data_dir(app)], "env": {"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"),
-                                               "LANG": "C.UTF-8"}}
-    steps = [[pybin, "-m", "venv", os.path.join(d, "venv")]]
-    if req.strip():
-        steps.append([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
-                      "--no-cache-dir", "-r", os.path.join(d, "requirements.txt")])
-    for argv in steps:
-        code, out = execute(dict(base, argv=argv))
-        if code != 0:
-            raise Failed(f"building the venv failed (exit {code}): "
-                         + clean(out.decode("utf-8", "replace").strip()[-600:], 600))
+    run_venv_steps(m, d, req, pybin, py)
     # From here on, nothing inside d is opened by root by name: chown/chmod -R don't follow symlinks
     # (-h / GNU chmod skips them), rmtree is fd-based; the marker lives outside d.
     shutil.rmtree(os.path.join(d, "home"), ignore_errors=True)
@@ -1349,6 +1346,31 @@ def build_venv(m, ident, sha):
     with os.fdopen(fd, "w") as f:
         f.write(f"{sha}\n")
     return key, py
+
+
+def run_venv_steps(m, d, req, pybin, py):
+    """python -m venv + pip install as the app user, under the app's RUN lock too (callers hold the repo lock;
+    order repo -> run as everywhere). pip runs setup.py / build backends from PyPI as the same user a run uses,
+    and a run's secrets sit in run/ (the app user's, readable by it) while it goes on, so a build must never
+    overlap a run: a run started meanwhile waits for the build, and the other way round."""
+    app = m["app"]
+    base = {"app": app, "user": m["user"], "kind": "build", "cwd": d, "writable": [d], "timeout": 1800,
+            "hidden": [data_dir(app)], "env": {"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"),
+                                               "LANG": "C.UTF-8"}}
+    steps = [[pybin, "-m", "venv", os.path.join(d, "venv")]]
+    if req.strip():
+        steps.append([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                      "--no-cache-dir", "-r", os.path.join(d, "requirements.txt")])
+    with Lock(f"run-{app}"):
+        clear_leftovers(m, "build")
+        run = os.path.join(app_dir(app), "run")
+        if os.path.lexists(run):  # a SIGKILLed run's dir, with its secret files: never there during a build
+            shutil.rmtree(run)
+        for argv in steps:
+            code, out = execute(dict(base, argv=argv))
+            if code != 0:
+                raise Failed(f"building the venv failed (exit {code}): "
+                             + clean(out.decode("utf-8", "replace").strip()[-600:], 600))
 
 
 def prune_venvs(app, keep):
@@ -2380,7 +2402,7 @@ def run(argv, stdin=None):
 
 def main(argv=None):
     TRACE.clear()
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for sig in STOP_SIGNALS:
         signal.signal(sig, on_signal)
     code, error = 1, None
     try:
