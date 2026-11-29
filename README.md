@@ -978,7 +978,7 @@ never hold those secrets, and code it can edit must not run with them until you 
 
 ```
 sudo ra-app --list                       sudo ra-app APP status            sudo ra-app APP update
-sudo ra-app APP VERB [OPTIONS]           sudo ra-app APP put-file NAME < FILE
+sudo ra-app APP VERB [OPTIONS]           sudo ra-app APP put-file NAME --file PATH
 sudo ra-app --list-pending | --discard ID
 ```
 
@@ -994,7 +994,8 @@ sudo ra-app --list-pending | --discard ID
 - **Only the manifest's verbs.** Each verb maps to a fixed argv; options are only the declared ones, each value
   checked by a regex. `read` verbs run at once. `approve` verbs run the dry run, then send you its summary and
   approval code with **Approve / Discard**; your tap runs the real step with exactly that code (refused if the
-  pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share.
+  pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share. A
+  long dry run shows its last lines and says how many earlier ones were left out.
 - `put-file` lets the agent hand the app a declared input file (e.g. a review plan JSON); nothing else.
 
 ### Repo trust tiers
@@ -1025,6 +1026,10 @@ A fork you modify counts as tier 0; merging upstream into it is a reviewed diff.
 Later code changes: push (you or the agent), then `sudo ra-app <app> update` (the agent may run it) and Approve.
 Rotate a secret: `make app-secret` again. Revoke: delete the deploy key on GitHub, or
 `sudo rm /srv/agent/secrets/apps/<app>/<name>` in an SSM shell.
+After an instance rebuild (new root volume, same data volume) the next deploy's `ra-app --install` gives the app's
+data and secret files back to the recreated `ra-app-<app>` user (its uid may differ), and the next
+`sudo ra-app <app> update` rebuilds the pinned commit's venv if the system python changed (no new approval:
+same commit).
 
 ### exampleApp
 
@@ -1037,7 +1042,7 @@ Rotate a secret: `make app-secret` again. Revoke: delete the deploy key on GitHu
 - files `.plaid/items.json` and `.plaid/accounts.json` in the checkout, from the secrets `plaid-items.json` and
   `plaid-accounts.json`, written back after each run if the app changed them (e.g. Plaid cursors)
 - read verbs: `sync [--month YYYY-MM]`, `accounts`, `dry-run`, `review-pending`, `review-plan` (reads
-  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json < plan.json`)
+  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json --file plan.json`)
 - approve verbs: `apply` (dry run `run_monthly.py`, then `run_monthly.py --apply --confirm CODE`) and
   `review-apply` (dry run `gsheets.review plan`, then `gsheets.review apply --confirm CODE`). CODE is taken from
   the dry run's output with the regex in the manifest (`--confirm CODE` or `Confirmation code: CODE`); adjust it

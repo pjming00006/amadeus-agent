@@ -168,12 +168,12 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-drive", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-app", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
-  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`
-  and the "one plain command" rule in `lib/agent-tasks.md`.
+  plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`,
+  `ra-app put-file NAME --file PATH` and the "one plain command" rule in `lib/agent-tasks.md`.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
 - **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
@@ -733,28 +733,48 @@ flowchart LR
   the pinned commit (`git archive`) into a fresh run dir, extracted as the app user with tarfile's `data` filter.
 - **Venv.** Built when you approve an update, keyed by python + the requirements file's content (reused when it
   doesn't change): `python -m venv` and `pip install -r` run as the app user in the same sandbox without the data
-  dir, then the venv is chowned to root and made read-only. Without `--require-hashes` in the file, pip resolves
-  versions at build time; the diffstat warns whenever the file changes.
+  dir, then the venv is chowned to root and made read-only (`chown -R -h`/`chmod -R`, which don't follow the
+  symlinks the build may have left). Its "complete" marker is `venvs/<key>.ok`, root's, beside the venv dir and
+  never inside what the app user owned. The key includes the real interpreter path (`python3` → `python3.12`), so
+  after an OS upgrade `update` rebuilds the pinned commit's venv without a new approval (same commit). Without
+  `--require-hashes` in the file, pip resolves versions at build time; the diffstat warns whenever the file
+  changes. An update preview too long for one message drops diffstat lines first, then the oldest commit lines,
+  and says how many of each are left out; warnings and the link always stay.
 - **Isolation.** Each app has a system user `ra-app-<app>` (no login, no home; `ra-app --install`, run by
   `agentctl install`). A run is `systemd-run` with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
   `PrivateTmp`, no capabilities, `IPAddressDeny` for the instance metadata endpoint (no instance role),
   `/srv/agent/home`, `/srv/agent/secrets`, `/etc/remote-agent` and the traces inaccessible, and only the run
   and data dirs writable. `/srv/agent/apps/<app>` is `root:ra-app-<app>` 0750 and the data dir is the app user's
-  0700, so neither the agent nor other apps can read them.
+  0700, so neither the agent nor other apps can read them. The uid is whatever `useradd` gives; after an instance
+  rebuild `ra-app --install` re-owns the app's data and secret files that belong to no user any more
+  (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
+- **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
+  run's transient unit is stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
+  SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>-*` units and removes stale env
+  files. An active `ra-app-*` unit counts as busy for `agentctl idle-check`, so the idle stop never powers off
+  mid-apply or mid-build. An approval the bridge started still dies with a bridge restart (the outcome says so);
+  ask the agent to run the verb again.
 - **Secrets.** `/srv/agent/secrets/apps/<app>/NAME` (0600, the app user's, inside root-0700 `/srv/agent/secrets`).
   Root reads them per run: env values go into a root-0600 EnvironmentFile that systemd reads before the sandbox
   starts (never argv or unit properties, which every user can list), files are written into the run dir by a
   child that has dropped to the app user (no symlink tricks with root's rights). `writeback` files are read back
   the same way after the run, checked (size, JSON) and stored; the run dir is then removed. Output to the caller
-  (and into Telegram) has every injected value replaced by `[redacted]`: whole values, JSON string leaves of 8+
-  characters, lines of 16+ characters of multi-line values (e.g. a private key) and their JSON-escaped form;
-  `redact: false` for harmless values like `PLAID_ENV`. Best effort: an app that prints a transformed secret
-  (base64, a substring) isn't caught.
+  (and into Telegram) has every injected value replaced by `[redacted]`: whole values, token-like JSON string
+  leaves (one word of 8+ characters with a digit, or 20+ characters; labels like "Plaid Checking" or
+  "depository" stay readable), token-like words of non-JSON values, lines of 16+ characters of multi-line values
+  (e.g. a private key) and their JSON-escaped form. Both the old values and whatever the app wrote back (kept or
+  refused) are redacted, so a rotated-out token doesn't leak either. `redact: false` for harmless values like
+  `PLAID_ENV`. Best effort: an app that prints a transformed secret (base64, a substring) isn't caught.
 - **Approve verbs.** `sudo ra-app APP apply` runs the dry-run argv, takes the approval code from its output with
   the verb's `code` regex (letters, digits, `_`, `-`, never starting with `-`), and freezes a request: app, verb,
   options, code, the pinned SHA, the sha256 of the inputs the verb reads, and the last lines of the redacted
-  output. Your tap runs the apply argv with exactly that code; it's refused if the pinned commit or an input
-  changed since the dry run. The outcome (exit code + redacted tail) comes back as `{"app_notice"}`.
+  output (with a note when earlier lines were left out or long ones cut). Your tap runs the apply argv with
+  exactly that code; it's refused if the pinned commit or an input changed since the dry run. Both checks happen
+  under the app's run lock right before the run, and the request records the commit and input hashes the dry run
+  itself used (read under the same lock); `put-file` and pinning wait for that lock, so what was checked is what
+  runs. `put-file NAME --file PATH` reads the file in a child dropped to the sudo caller (as `ra-email
+  --body-file`), never as root; stdin works too. The outcome (exit code + redacted tail) comes back as
+  `{"app_notice"}`.
 - **Approvals.** As Drive shares: `pending/<id>.json` (12 hex id, 128-bit hash of the canonical JSON), shown
   through the Lambda with **Approve / Discard** (`app:<a|d>:<id>:<hash>`), the tap signed with the email approval
   key over `ra-app-approval/v1\nid\nh\na\nexp\np\nu` (its own first line, so no email or share signature passes),

@@ -9,7 +9,8 @@ reading those secrets or running code the owner hasn't approved.
                                          read verbs run at once and print their (redacted) output;
                                          approve verbs run their dry run, then wait for the owner's tap
                                          in Telegram before the apply step runs with the dry run's code
-  sudo ra-app APP put-file NAME < FILE give the app one of its declared input files (e.g. a review plan)
+  sudo ra-app APP put-file NAME --file PATH   give the app one of its declared input files (e.g. a review
+                                       plan; read with the caller's own permissions; or `< PATH` on stdin)
   sudo ra-app --list-pending           requests waiting for the owner;  --discard ID  drops one
   ra-app --approval < TOKEN            apply a signed Telegram approval (the chat bridge runs this)
 Owner only (an SSM shell or SSM Run Command, never the agent):
@@ -47,7 +48,11 @@ Approvals use the email approval key and the wake-bot Lambda like ra-drive's sha
 ("ra-app-approval/v1"): the request is frozen in pending/<id>.json, shown with Approve / Discard, the Lambda signs
 the tap with the sha256 of the message the owner saw, the bridge runs --approval, root checks signature, expiry,
 single use and that the owner saw exactly this request's preview. An approve verb's request also records the
-pinned commit and the sha256 of the inputs it reads: if either changed since the dry run, the apply is refused.
+commit and the sha256 of the inputs its dry run used: if either changed since, the apply is refused. Both are
+read and checked under the app's run lock right before the run (put-file and pinning wait for it).
+
+SIGTERM/SIGHUP stop the run's systemd unit and clean up (env file, writeback, run dir) before ra-app exits; a
+SIGKILLed run's leftovers are cleared before the next one.
 
 Files (root 0700 unless noted):
   /srv/agent/secrets/apps/<app>/NAME   the app's secrets (0600, owned by the app user; make app-secret)
@@ -72,6 +77,7 @@ import pwd
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -754,13 +760,36 @@ def ensure_app_dirs(m, ident):
     if not os.path.lexists(d):
         os.mkdir(d, 0o700)
         chown(d, uid, gid)
+    reown_orphans(d, ident)
     st = os.lstat(d)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != (uid if is_root() else os.geteuid()):
         raise Failed(f"{d}: must be a directory owned by {m['user']}")
     as_app(ident, child_mkdirs, d, m["data_dirs"])
     ensure_dir(state_dir(m["app"]))
     ensure_dir(path("apps"))
+    if os.path.lexists(secret_dir(m["app"])):
+        reown_orphans(secret_dir(m["app"]), ident)
     ensure_dir(secret_dir(m["app"]), owner=ident)
+
+
+def reown_orphans(p, ident):
+    """The data volume outlives the instance: after a rebuild, useradd may give ra-app-<app> another uid, and
+    the app's data and secrets are owned by a uid no user has. Those files (only those: chown --from, symlinks
+    not followed) go to the app user again. A dir owned by another existing user is refused, not taken."""
+    if not is_root():
+        return False
+    st = os.lstat(p)
+    if st.st_uid == ident[0] or not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        owner = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        owner = None
+    if owner is not None:
+        raise Failed(f"{p} is owned by {owner}, not the app user; not taking it over")
+    subprocess.run(["chown", "-R", "-h", f"--from={st.st_uid}", f"{ident[0]}:{ident[1]}", "--", p], check=True)
+    log_event("reowned", path=p, old_uid=st.st_uid, uid=ident[0])
+    return True
 
 
 def cmd_install():
@@ -866,8 +895,9 @@ def safe_write(base, rel, data, mode=0o600):
         os.close(fd)
 
 
-def safe_read(base, rel, limit):
-    """bytes of base/rel (a regular file, no symlinks on the way), None if missing; refuses > limit."""
+def safe_read(base, rel, limit, cut=False):
+    """bytes of base/rel (a regular file, no symlinks on the way), None if missing; refuses > limit (or, with
+    `cut`, returns its first limit + 1 bytes, so the caller sees it's too big)."""
     parts = rel.split("/")
     try:
         fd = open_dir(base, parts[:-1], False)
@@ -888,6 +918,9 @@ def safe_read(base, rel, limit):
                     break
                 n += len(c)
                 if n > limit:
+                    if cut:
+                        chunks.append(c)
+                        return b"".join(chunks)[:limit + 1]
                     raise OSError(f"{rel} is larger than {limit} bytes")
                 chunks.append(c)
             return b"".join(chunks)
@@ -919,10 +952,11 @@ def child_prepare(run, archive, files, touch):
 
 
 def child_read(base, rels, limit):
-    """{rel: base64 or None} for files the app wrote (writeback)."""
+    """{rel: base64 or None} for files the app wrote (writeback); a file over `limit` comes back cut to
+    limit + 1 bytes (refused as too big, still redacted)."""
     out = {}
     for rel in rels:
-        data = safe_read(base, rel, limit)
+        data = safe_read(base, rel, limit, cut=True)
         out[rel] = None if data is None else base64.b64encode(data).decode()
     return out
 
@@ -1089,9 +1123,17 @@ def json_strings(v):
             yield from json_strings(x)
 
 
+def token_like(s):
+    """A JSON leaf that looks like a credential or id (blanked) rather than a label the owner needs to read:
+    ("Plaid Checking", "depository", "Chase" stay): one word with a digit, or one long word, or multi-line."""
+    if "\n" in s.strip():
+        return True
+    return len(s) >= 8 and not any(c.isspace() for c in s) and (any(c.isdigit() for c in s) or len(s) >= 20)
+
+
 def secret_values(m, values):
-    """The strings to blank in output: each secret's whole value, its JSON string leaves (>= 8 chars) and the
-    long lines (>= 16 chars) of multi-line values. Longest first."""
+    """The strings to blank in output: each secret's whole value, its token-like JSON string leaves (words, if
+    it isn't JSON) and the long lines (>= 16 chars) of multi-line values. Longest first."""
     out = set()
     for name, data in values.items():
         if name in m["secrets"] and not m["secrets"][name]["redact"]:
@@ -1099,9 +1141,9 @@ def secret_values(m, values):
         text = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
         cands = [text.strip()]
         try:
-            cands += [s for s in json_strings(json.loads(text)) if len(s) >= 8]
-        except ValueError:
-            pass
+            cands += [s for s in json_strings(json.loads(text)) if token_like(s)]
+        except ValueError:  # not JSON (or a broken writeback): its token-like words
+            cands += [w for w in text.split() if token_like(w)]
         for c in list(cands):
             cands += [line.strip() for line in c.splitlines() if len(line.strip()) >= 16]
             if "\n" in c:
@@ -1132,7 +1174,7 @@ def env_file_text(env):
     return "\n".join(lines) + "\n"
 
 
-def sandbox_argv(spec, env_file):
+def sandbox_argv(spec, env_file, unit=None):
     """systemd-run for one app process. No secret is in here (it's visible to every user): they come in
     through env_file (root 0600, read by systemd before the sandbox) and files in the run dir."""
     props = [f"User={spec['user']}", f"Group={spec['user']}", f"WorkingDirectory={spec['cwd']}",
@@ -1145,27 +1187,67 @@ def sandbox_argv(spec, env_file):
              "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
              "InaccessiblePaths=" + " ".join(list(SANDBOX_HIDDEN) + [f"-{p}" for p in spec.get("hidden", ())]),
              "ReadWritePaths=" + " ".join(spec["writable"])]
-    unit = f"{spec['user']}-{secrets.token_hex(4)}"
+    unit = unit or unit_name(spec)
     return (["systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--service-type=exec", f"--unit={unit}",
              f"--description=ra-app {spec['user']}"] + [f"--property={p}" for p in props] + ["--"] + spec["argv"])
 
 
+def unit_name(spec):
+    return f"{spec['user']}-{secrets.token_hex(4)}"
+
+
+def stop_units(pattern):
+    """systemctl stop for the app's transient units (a glob over loaded units); never raises."""
+    try:
+        subprocess.run(["systemctl", "stop", "--no-ask-password", "--", pattern], stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=90)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def clear_leftovers(m):
+    """Before a run, under its lock: a unit and env file an earlier ra-app left behind when it was killed
+    (SIGKILL, power loss; SIGTERM/SIGHUP clean up after themselves in execute())."""
+    if is_root():
+        stop_units(f"{m['user']}-*.service")
+    d = state_dir(m["app"])
+    if os.path.isdir(d):
+        for n in os.listdir(d):
+            if re.fullmatch(r"run-[0-9a-f]{12}\.env", n):
+                os.unlink(os.path.join(d, n))
+
+
+class Stopped(Failed):
+    """SIGTERM/SIGHUP (an agent tool timeout, a bridge restart): raised so every finally block runs."""
+
+
+def on_signal(signum, frame):
+    signal.signal(signum, signal.SIG_IGN)  # once: the clean-up itself mustn't be interrupted again
+    raise Stopped(f"stopped by signal {signal.Signals(signum).name}")
+
+
 def execute(spec):
-    """Run spec["argv"] as the app user in the sandbox; returns (exit code, output bytes, stdout+stderr)."""
+    """Run spec["argv"] as the app user in the sandbox; returns (exit code, stdout+stderr bytes). If ra-app
+    is stopped meanwhile, the unit is stopped too and the env file removed before the exception goes on."""
     if not is_root():
         raise Failed("needs root")
     if not shutil.which("systemd-run"):
         raise Failed("systemd-run is missing")
     ensure_dir(state_dir(spec["app"]))
     env_file = os.path.join(state_dir(spec["app"]), f"run-{secrets.token_hex(6)}.env")
+    unit = unit_name(spec)
     write_private(env_file, env_file_text(spec["env"]))
+    done = False
     try:
-        p = subprocess.run(sandbox_argv(spec, env_file), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        p = subprocess.run(sandbox_argv(spec, env_file, unit), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=spec["timeout"] + 60)
+        done = True
         return p.returncode, p.stdout
     except subprocess.TimeoutExpired as e:
         return 124, (e.stdout or b"") + b"\n[ra-app: timed out]\n"
     finally:
+        if not done:
+            stop_units(f"{unit}.service")
         os.unlink(env_file)
 
 
@@ -1176,20 +1258,46 @@ def python_binary(m):
     return p
 
 
+def venv_key(m, sha):
+    """(key, requirements bytes, python binary): one venv per real interpreter (python3 -> python3.12, so a new
+    minor version after an OS upgrade gets a new venv) + requirements content."""
+    req = git_show_file(m["app"], sha, m["requirements"]) if m["requirements"] else b""
+    if req is None:
+        raise Failed(f"{m['requirements']} isn't in commit {sha[:12]}")
+    pybin = python_binary(m)
+    key = hashlib.sha256(os.path.realpath(pybin).encode() + b"\n" + req).hexdigest()[:16]
+    return key, req, pybin
+
+
+def venv_marker(app, key):
+    """venvs/<key>.ok: root's, beside (never inside) the venv dir the app user owned during the build."""
+    return os.path.join(app_dir(app), "venvs", f"{key}.ok")
+
+
+def venv_ready(app, key):
+    try:
+        st = os.lstat(venv_marker(app, key))
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+
+
 def build_venv(m, ident, sha):
     """The venv for this commit's requirements (one per python + requirements content, reused): pip runs as the
     app user in the sandbox without its data, then the result is root's and read-only. -> (key, python path)."""
     app = m["app"]
-    req = git_show_file(app, sha, m["requirements"]) if m["requirements"] else b""
-    if req is None:
-        raise Failed(f"{m['requirements']} isn't in commit {sha[:12]}")
-    pybin = python_binary(m)
-    key = hashlib.sha256(pybin.encode() + b"\n" + req).hexdigest()[:16]
-    d = os.path.join(app_dir(app), "venvs", key)
+    key, req, pybin = venv_key(m, sha)
+    vd = os.path.join(app_dir(app), "venvs")
+    d = os.path.join(vd, key)
     py = os.path.join(d, "venv/bin/python")
-    if os.path.exists(os.path.join(d, ".ra-complete")):
+    if venv_ready(app, key):
         return key, py
-    os.makedirs(os.path.dirname(d), 0o755, exist_ok=True)
+    if not os.path.lexists(vd):
+        os.mkdir(vd, 0o755)
+    check_trusted(vd, "dir")
+    marker = venv_marker(app, key)
+    if os.path.lexists(marker):
+        os.unlink(marker)
     if os.path.lexists(d):
         shutil.rmtree(d)
     os.mkdir(d, 0o755)
@@ -1210,11 +1318,14 @@ def build_venv(m, ident, sha):
         if code != 0:
             raise Failed(f"building the venv failed (exit {code}): "
                          + clean(out.decode("utf-8", "replace").strip()[-600:], 600))
+    # From here on, nothing inside d is opened by root by name: chown/chmod -R don't follow symlinks
+    # (-h / GNU chmod skips them), rmtree is fd-based; the marker lives outside d.
     shutil.rmtree(os.path.join(d, "home"), ignore_errors=True)
     if is_root():
         subprocess.run(["chown", "-R", "-h", "root:root", d], check=True)
         subprocess.run(["chmod", "-R", "u+rwX,go+rX,go-w", d], check=True)
-    with open(os.path.join(d, ".ra-complete"), "w") as f:
+    fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
         f.write(f"{sha}\n")
     return key, py
 
@@ -1224,8 +1335,13 @@ def prune_venvs(app, keep):
     if not os.path.isdir(vd):
         return
     for k in os.listdir(vd):
-        if k not in keep:
-            shutil.rmtree(os.path.join(vd, k), ignore_errors=True)
+        if k.removesuffix(".ok") in keep:
+            continue
+        p = os.path.join(vd, k)
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            os.unlink(p)
 
 
 # ---- one run ----------------------------------------------------------------------------------------
@@ -1266,54 +1382,83 @@ def record_run(app, **entry):
         print(f"ra-app: warning: couldn't record the run ({e})", file=sys.stderr)
 
 
-def run_app(m, verb, extra, phase, code=None, request=None):
+def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
     """One run of a verb's argv (phase "read" / "apply") or dry run ("dry-run") from the pinned commit, as the
-    app user, with its secrets. -> (exit code, output with secret values redacted)."""
+    app user, with its secrets. The pinned commit and the verb's input files are read under the app's run lock
+    (put-file and pinning wait for it), so what is checked is what runs. `expect` ({"sha", "inputs"}, an
+    approved request's): refused unless both are still exactly that.
+    -> (exit code, output with secret values redacted, {"sha", "inputs"} this run used)."""
     app = m["app"]
     v = m["verbs"][verb]
-    st = load_state(app)
-    if not SHA.fullmatch(st.get("sha") or ""):
-        raise Refused(f"{app} has no approved commit yet: run `sudo ra-app {app} update` and have the owner "
-                      "approve it in Telegram")
     ident = app_ident(m)
-    secret_bytes = load_secrets(m, ident)
-    argv = build_argv(v["dry_run"] if phase == "dry-run" else v["argv"], st["python"], extra, code)
-    written = {}
-    t0 = time.time()
+    written, changed, t0 = {}, {}, time.time()
     with Lock(f"run-{app}"):
+        st = load_state(app)
+        if not SHA.fullmatch(st.get("sha") or ""):
+            raise Refused(f"{app} has no approved commit yet: run `sudo ra-app {app} update` and have the owner "
+                          "approve it in Telegram")
+        used = {"sha": st["sha"], "inputs": input_hashes(m, v["inputs"], ident)}
+        if expect is not None:
+            if used["sha"] != expect["sha"]:
+                raise Refused(f"{app}'s pinned commit changed since the dry run; run `{verb}` again for a new "
+                              "request")
+            if used["inputs"] != expect["inputs"]:
+                raise Refused(f"{app}'s input file(s) changed since the dry run; run `{verb}` again for a new "
+                              "request")
+        if not os.path.exists(st["python"]):
+            raise Failed(f"{app}'s venv is missing ({st.get('venv')}); run `sudo ra-app {app} update` to rebuild it")
+        secret_bytes = load_secrets(m, ident)
+        argv = build_argv(v["dry_run"] if phase == "dry-run" else v["argv"], st["python"], extra, code)
         archive = git_archive(app, st["sha"])
+        clear_leftovers(m)
         run = os.path.join(app_dir(app), "run")
         if os.path.lexists(run):
             shutil.rmtree(run)
         os.mkdir(run, 0o700)
         chown(run, *ident)
+        prepared = False
         try:
             as_app(ident, child_prepare, run, archive, run_files(m, secret_bytes), m["touch"])
+            prepared = True
             env = app_env(m, run, secret_bytes, st["python"])
             rc, out = execute({"app": app, "user": m["user"], "argv": argv, "env": env, "cwd": os.path.join(run, "src"),
                                "writable": [run, data_dir(app)], "timeout": m["timeout"]})
-            written = writeback(m, ident, run, secret_bytes)
         finally:
-            shutil.rmtree(run, ignore_errors=True)
+            # also when ra-app is stopped mid-run (execute() has stopped the unit): keep refreshed tokens
+            try:
+                if prepared:
+                    written, changed = writeback(m, ident, run, secret_bytes)
+            finally:
+                shutil.rmtree(run, ignore_errors=True)
     if len(out) > MAX_CAPTURE:
         out = out[-MAX_CAPTURE:]
         out = out[out.find(b"\n") + 1:]
-    text = redact(out.decode("utf-8", "replace"), secret_values(m, {**secret_bytes, **written}))
-    record_run(app, verb=verb, phase=phase, sha=st["sha"][:12], exit=rc, seconds=round(time.time() - t0, 1),
+    text = redact(out.decode("utf-8", "replace"), redaction_values(m, secret_bytes, changed))
+    record_run(app, verb=verb, phase=phase, sha=used["sha"][:12], exit=rc, seconds=round(time.time() - t0, 1),
                request=request, writeback=sorted(written))
     trace(exit=rc)
-    return rc, text
+    return rc, text, used
+
+
+def redaction_values(m, *values):
+    """Every value any of these {secret name: bytes} maps held: the old secrets AND whatever the app wrote back
+    (kept or refused), so neither a rotated-out token nor a new one reaches the caller."""
+    out = set()
+    for vals in values:
+        out.update(secret_values(m, vals))
+    return sorted(out, key=len, reverse=True)
 
 
 def writeback(m, ident, run, secret_bytes):
     """Files the app may update (e.g. Plaid item cursors): read back as the app user, checked, stored if
-    changed. -> {secret name: new bytes} (also redacted from the output). A bad file keeps the old secret."""
+    changed. -> ({secret name: stored bytes}, {secret name: every changed content, stored or refused}); both
+    are redacted from the output. A bad file keeps the old secret."""
     wb = [f for f in m["files"] if f["writeback"]]
     if not wb:
-        return {}
+        return {}, {}
     got = as_app(ident, child_read, run, [f"src/{f['path']}" for f in wb],
                  max(m["secrets"][f["secret"]]["max_bytes"] for f in wb))
-    written = {}
+    written, changed = {}, {}
     for f in wb:
         b64 = got.get(f"src/{f['path']}")
         if b64 is None:
@@ -1321,6 +1466,7 @@ def writeback(m, ident, run, secret_bytes):
         data = base64.b64decode(b64)
         if data == secret_bytes[f["secret"]]:
             continue
+        changed[f["secret"]] = data
         try:
             data = check_secret_value(m, f["secret"], data)
         except Refused as e:
@@ -1329,13 +1475,13 @@ def writeback(m, ident, run, secret_bytes):
         write_private(os.path.join(secret_dir(m["app"]), f["secret"]), data, owner=ident)
         written[f["secret"]] = data
         outcome("writeback", app=m["app"], secret=f["secret"], size=len(data))
-    return written
+    return written, changed
 
 
 def cmd_read(m, verb, args):
     extra = parse_options(m, verb, args)
     trace(app=m["app"], verb=verb, kind="read")
-    rc, text = run_app(m, verb, extra, "read")
+    rc, text, _ = run_app(m, verb, extra, "read")
     return rc, cut_output(text) + ("" if rc == 0 else f"\n[ra-app: {m['app']} {verb} exited {rc}]")
 
 
@@ -1352,18 +1498,68 @@ def input_rel(m, name):
     return f"{spec['dir']}/{name}" if spec["dir"] else name
 
 
+def caller_ident():
+    """(uid, gid) of the user who ran sudo (sudo sets SUDO_UID/SUDO_GID itself; the agent's rule has no
+    SETENV); None for root (no sudo, or sudo from root)."""
+    if "SUDO_UID" not in os.environ:
+        if os.environ.get("SUDO_USER"):
+            raise Refused("SUDO_USER is set but SUDO_UID isn't; can't tell whose file to read")
+        return None
+    try:
+        uid, gid = int(os.environ["SUDO_UID"]), int(os.environ.get("SUDO_GID", ""))
+    except ValueError:
+        raise Refused("SUDO_UID/SUDO_GID aren't numbers; can't tell whose file to read") from None
+    return None if uid == 0 else (uid, gid)
+
+
+def child_read_caller(p, limit):
+    """As the sudo caller: a regular file it can read itself (symlinks followed with its own rights; O_NONBLOCK
+    so a FIFO can't hang), at most limit + 1 bytes, base64."""
+    fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{p!r} isn't a regular file")
+        os.set_blocking(fd, True)
+        chunks, n = [], 0
+        while n <= limit:
+            c = os.read(fd, min(1 << 16, limit + 1 - n))
+            if not c:
+                break
+            chunks.append(c)
+            n += len(c)
+        return base64.b64encode(b"".join(chunks)).decode()
+    finally:
+        os.close(fd)
+
+
+def read_as_caller(p, limit):
+    """--file PATH: read with the caller's own permissions, never root's (like ra-email --body-file)."""
+    ident = caller_ident()
+    if ident is None:
+        return base64.b64decode(child_read_caller(p, limit))
+    try:
+        return base64.b64decode(as_app(ident, child_read_caller, p, limit))
+    except Failed as e:
+        raise Refused(f"can't read {p!r} as you: {str(e).removeprefix('as the app user: ')}") from None
+
+
 def cmd_put_file(m, args, stdin):
-    if len(args) != 1:
-        raise Refused(f"usage: sudo ra-app {m['app']} put-file NAME < FILE")
+    usage = f"usage: sudo ra-app {m['app']} put-file NAME --file PATH  (or: ... put-file NAME < PATH)"
+    if len(args) == 3 and args[1] == "--file":
+        source = "file"
+    elif len(args) == 1:
+        source = "stdin"
+    else:
+        raise Refused(usage)
     name = args[0]
     if name not in m["inputs"]:
         raise Refused(f"{m['app']} takes no input file {name!r} (inputs: {', '.join(m['inputs']) or 'none'})")
     spec = m["inputs"][name]
-    data = stdin.read(spec["max_bytes"] + 1)
+    data = read_as_caller(args[2], spec["max_bytes"]) if source == "file" else stdin.read(spec["max_bytes"] + 1)
     if len(data) > spec["max_bytes"]:
         raise Refused(f"{name} is larger than {spec['max_bytes']} bytes")
     if not data:
-        raise Refused(f"{name}: nothing on stdin (sudo ra-app {m['app']} put-file {name} < FILE)")
+        raise Refused(f"{name}: the {source} is empty ({usage.removeprefix('usage: ')})")
     if spec["json"]:
         try:
             v = json.loads(data.decode("utf-8"))
@@ -1372,7 +1568,8 @@ def cmd_put_file(m, args, stdin):
         if not isinstance(v, (dict, list)):
             raise Refused(f"{name} must be a JSON object or array")
     trace(app=m["app"], size=len(data))
-    as_app(app_ident(m), child_put, data_dir(m["app"]), input_rel(m, name), data)
+    with Lock(f"run-{m['app']}"):  # never while a run reads its inputs (what was checked is what runs)
+        as_app(app_ident(m), child_put, data_dir(m["app"]), input_rel(m, name), data)
     h = hashlib.sha256(data).hexdigest()
     return 0, f"stored {m['app']} input {name} ({len(data)} bytes, sha256 {h[:16]})"
 
@@ -1453,6 +1650,8 @@ def render_preview(meta, h):
         if meta["count"] > len(meta["commits"]):
             lines.append(f"… and {meta['count'] - len(meta['commits'])} more")
         lines += [f"Changes: {meta['shortstat'] or 'none'}"] + meta["stat"]
+        if meta.get("stat_more"):
+            lines.append(f"… and {meta['stat_more']} more file(s) (see Review)")
         lines += [f"Review: {meta['url']}",
                   f"Expires: {utc(meta['expires'])}  ·  hash {h}",
                   "Approve pins exactly this commit: ra-app then runs it with the app's secrets until the next "
@@ -1472,18 +1671,49 @@ def render_preview(meta, h):
     return text
 
 
-def fit_summary(meta, output):
-    """The last lines of the dry run that fit the preview (cleaned), stored in the request."""
-    lines = [clean(x, 200) for x in output.strip().splitlines() if x.strip()][-60:]
+def fits(meta):
+    try:
+        render_preview(meta, "0" * 32)
+        return True
+    except Refused:
+        return False
+
+
+def fit_update(meta):
+    """An update proposal that fits one message: diffstat lines go first, then the oldest commit lines (the
+    preview says how many of each are left out). Warnings, the shortstat and the URL always stay."""
+    files = meta.pop("files", len(meta["stat"]))
     while True:
-        meta["summary"] = "\n".join(lines)
-        try:
-            render_preview(meta, "0" * 32)
+        meta["stat_more"] = max(0, files - len(meta["stat"]))
+        if fits(meta):
             return meta
-        except Refused:
-            if not lines:
-                raise
-            lines = lines[1:]
+        if meta["stat"]:
+            meta["stat"] = meta["stat"][:-1]
+        elif len(meta["commits"]) > 1:
+            meta["commits"] = meta["commits"][:-1]
+        else:
+            raise Refused("the update request doesn't fit one Telegram message even without its commit list")
+
+
+def fit_summary(meta, output):
+    """The last lines of the dry run that fit the preview (cleaned), stored in the request. Lines left out at
+    the start or cut at 200 characters are announced, so the owner knows the summary isn't everything."""
+    every = [x for x in output.strip().splitlines() if x.strip()]
+    k = min(60, len(every))
+    while True:
+        shown = every[len(every) - k:]
+        notes = []
+        if len(every) > k:
+            notes.append(f"({len(every) - k} earlier line(s) not shown; the agent got the full output)")
+        cut = sum(1 for x in shown if len(x) > 200)
+        if cut:
+            notes.append(f"({cut} long line(s) cut at 200 characters, ending in ...)")
+        meta["summary"] = "\n".join(notes + [clean(x, 200) for x in shown])
+        if fits(meta):
+            return meta
+        if not k:
+            raise Refused("the request doesn't fit one Telegram message")
+        k -= 1
 
 
 def read_env_file():
@@ -1548,6 +1778,8 @@ def propose(meta, ttl):
         meta = dict({"v": 1, "id": rid, "created": now, "expires": now + ttl}, **meta)
         if meta["type"] == "verb":
             fit_summary(meta, meta.pop("output"))
+        else:
+            fit_update(meta)
         h = request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
@@ -1570,9 +1802,11 @@ def cmd_update(m):
     trace(app=app)
     with Lock(f"repo-{app}"):
         sha = fetch(m)
-        old = load_state(app).get("sha")
+        st = load_state(app)
+        old = st.get("sha")
         if old == sha:
-            return 0, f"{app} is already pinned at {sha[:12]} (origin/{m['branch']}); nothing to approve."
+            note = refresh_venv(m, st)
+            return 0, f"{app} is already pinned at {sha[:12]} (origin/{m['branch']}); nothing to approve.{note}"
         for r in pending_requests():
             if r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old:
                 return 0, (f"request {r['id']} for {sha[:12]} is already waiting for the owner in Telegram "
@@ -1596,6 +1830,7 @@ def cmd_update(m):
         names = git_text(app, "diff", "--name-only", *diff).splitlines()
         stat_lines = [clean(x.rstrip(), 120) for x in
                       git_text(app, "diff", "--stat=100,70", f"--stat-count={MAX_STAT}", *diff).splitlines()[:-1]]
+        stat_lines = [x for x in stat_lines if x.strip() != "..."]  # git's own "more files" line: fit_update says it
         if m["requirements"] and m["requirements"] in names:
             warnings.append(f"{m['requirements']} changed: approving builds a new venv from it (pip, as the app user).")
         risky = sorted({n for n in names if n.split("/")[-1] in ("setup.py", "setup.cfg", "pyproject.toml",
@@ -1607,11 +1842,25 @@ def cmd_update(m):
                diff[0] == old else f"https://github.com/{m['repo']}/tree/{sha}")
         meta = {"type": "update", "app": app, "repo": m["repo"], "branch": m["branch"], "sha": sha, "old": old,
                 "warnings": warnings, "commits": commits, "count": count, "shortstat": shortstat,
-                "stat": stat_lines, "url": url}
+                "stat": stat_lines, "files": len(names), "url": url}
         meta, h = propose(meta, UPDATE_TTL)
     return 0, (f"NOT pinned yet: request {meta['id']} to run {app} at {sha[:12]} (was "
                f"{old[:12] if old else 'nothing'}) is waiting for the owner's approval in Telegram (Approve / "
                f"Discard; expires {utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it.")
+
+
+def refresh_venv(m, st):
+    """The pinned commit's venv again if it's gone or was built for another interpreter (instance rebuilt, OS
+    upgrade). Same approved commit and requirements, so no new approval. Call with the repo lock held."""
+    key = venv_key(m, st["sha"])[0]
+    if st.get("venv") == key and venv_ready(m["app"], key) and os.path.exists(st.get("python") or ""):
+        return ""
+    key, py = build_venv(m, app_ident(m), st["sha"])
+    with Lock(f"run-{m['app']}"):
+        save_state(m["app"], dict(load_state(m["app"]), python=py, venv=key))
+        prune_venvs(m["app"], {key})
+    outcome("venv-rebuilt", app=m["app"], sha=st["sha"], venv=key)
+    return f" Rebuilt its venv ({key}) for the current python."
 
 
 def cmd_approve_verb(m, verb, args):
@@ -1619,8 +1868,7 @@ def cmd_approve_verb(m, verb, args):
     v = m["verbs"][verb]
     extra = parse_options(m, verb, args)
     trace(app=m["app"], verb=verb, kind="approve")
-    inputs_before = input_hashes(m, v["inputs"])
-    rc, text = run_app(m, verb, extra, "dry-run")
+    rc, text, used = run_app(m, verb, extra, "dry-run")
     if rc != 0:
         return rc, cut_output(text) + f"\n[ra-app: the dry run exited {rc}; nothing proposed]"
     codes = [mt.group(1) for mt in re.finditer(v["code"], text)]
@@ -1629,10 +1877,9 @@ def cmd_approve_verb(m, verb, args):
         return 3, cut_output(text) + (f"\n[ra-app: no approval code in the dry run's output (looked for "
                                       f"{v['code']}); nothing proposed]")
     code = codes[-1]
-    st = load_state(m["app"])
     argv = build_argv(v["argv"], "python", extra, code)
-    meta = {"type": "verb", "app": m["app"], "verb": verb, "sha": st["sha"], "options": extra, "code": code,
-            "inputs": inputs_before, "display": clean(display_argv(argv), 300), "output": text}
+    meta = {"type": "verb", "app": m["app"], "verb": verb, "sha": used["sha"], "options": extra, "code": code,
+            "inputs": used["inputs"], "display": clean(display_argv(argv), 300), "output": text}
     meta, h = propose(meta, m["approval_ttl"])
     return 0, cut_output(text) + (
         f"\n\nNOT applied yet: request {meta['id']} ({m['app']} {verb}, code {code}) is waiting for the owner's "
@@ -1728,8 +1975,9 @@ def pin(meta, by):
         key, py = build_venv(m, app_ident(m), meta["sha"])
         new = {"sha": meta["sha"], "python": py, "venv": key, "approved_at": int(time.time()), "by_telegram": by,
                "request": meta["id"], "previous": st.get("sha")}
-        save_state(app, new)
-        prune_venvs(app, {key, st.get("venv")})
+        with Lock(f"run-{app}"):  # not while a run is between reading the pin and starting
+            save_state(app, new)
+            prune_venvs(app, {key})
     outcome("pinned", app=app, sha=meta["sha"], old=meta["old"], request=meta["id"])
     trace(app=app)
     return f"✅ {app} now runs {meta['sha'][:12]} (was {(meta['old'] or 'nothing')[:12]}); venv {key} ready."
@@ -1741,14 +1989,14 @@ def apply_verb(meta):
     v = m["verbs"].get(verb)
     if not v or v["kind"] != "approve":
         raise Refused(f"{app} has no approve verb {verb!r} any more")
-    if load_state(app).get("sha") != meta["sha"]:
-        raise Refused(f"{app}'s pinned commit changed since the dry run; run `{verb}` again for a new request")
     if parse_options(m, verb, meta["options"]) != meta["options"]:
         raise Refused(f"{verb}'s options aren't allowed any more")
-    if input_hashes(m, v["inputs"]) != meta["inputs"]:
-        raise Refused(f"{app}'s input file(s) changed since the dry run; run `{verb}` again for a new request")
+    if set(v["inputs"]) != set(meta["inputs"]):
+        raise Refused(f"{verb}'s input files changed in the manifest; run `{verb}` again for a new request")
     trace(app=app, verb=verb, kind="apply")
-    rc, text = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"])
+    # run_app checks the pinned commit and the inputs' hashes under the run lock, right before the run
+    rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"],
+                          expect={"sha": meta["sha"], "inputs": meta["inputs"]})
     tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
     head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
     return head + ("\n" + tail if tail else ""), rc
@@ -2111,6 +2359,8 @@ def run(argv, stdin=None):
 
 def main(argv=None):
     TRACE.clear()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)
     code, error = 1, None
     try:
         code = run(sys.argv[1:] if argv is None else argv) or 0
