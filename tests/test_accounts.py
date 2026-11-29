@@ -211,7 +211,8 @@ class ProviderShellTest(TempHome):
 class NoDirectAccessTest(unittest.TestCase):
     """No host code reads ~/.claude or ~/.codex directly: everything goes through lib/accounts.py.
     Allowed: the ACCOUNT_DIR= declaration in provider.sh, accounts.py itself (docstring), comments,
-    and lib/shared-memory.sh (sets up the personal dirs the work dirs link to, and migrates them)."""
+    and lib/shared-memory.sh (sets up the personal dirs the work dirs link to, and migrates them).
+    host/skills/ is skipped: skills are instructions the agent reads (they may name its own paths)."""
 
     PATTERN = re.compile(r"(?<![\w.])\.(claude|codex)(?![\w-])")
     ALLOWED_FILES = {"host/lib/accounts.py", "host/lib/shared-memory.sh"}
@@ -220,7 +221,7 @@ class NoDirectAccessTest(unittest.TestCase):
         hits = []
         for path in sorted((ROOT / "host").rglob("*")):
             rel = str(path.relative_to(ROOT))
-            if not path.is_file() or rel in self.ALLOWED_FILES:
+            if not path.is_file() or rel in self.ALLOWED_FILES or rel.startswith("host/skills/"):
                 continue
             for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
                 code = line.strip()
