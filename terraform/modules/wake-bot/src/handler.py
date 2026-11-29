@@ -14,7 +14,7 @@ Two entry points on one Lambda Function URL:
                    X-Wake-Token header.
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up);
-"chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
+"chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation": the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive).
@@ -266,7 +266,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -294,7 +294,9 @@ MEDIA_KINDS = ("photo", "video", "animation", "audio", "voice", "video_note", "s
 
 def reply_of(msg):
     """The message the owner replied to (quoted), as context for the agent, or None:
-    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None}.
+    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None,
+     "message_id": int|None}. message_id (a message in this chat only) lets the bridge continue the
+    conversation that message belongs to (host/lib/conversations.py).
     "text" is the quote when Telegram sends one (partial=True only if the owner picked it: is_manual),
     else the replied-to message's text or caption. A forwarded message counts as its origin's ("other"). "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
     external_reply (a message from another chat) carries no text: only a selected quote and its media.
@@ -302,8 +304,9 @@ def reply_of(msg):
     inner = msg.get("reply_to_message")
     external = msg.get("external_reply")
     quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else {}
+    message_id = None
     if isinstance(inner, dict) and not inner.get("forum_topic_created"):
-        source = inner
+        source, message_id = inner, inner.get("message_id")
         sender = inner.get("from") or {}
         who = ("other" if inner.get("forward_origin") else "bot" if sender.get("is_bot") else
                "owner" if str(sender.get("id", "")) == str((msg.get("from") or {}).get("id", "")) else "other")
@@ -322,7 +325,8 @@ def reply_of(msg):
              next((f"[{k.replace('_', ' ')}]" for k in MEDIA_KINDS if source.get(k)), None))
     if not text and not media:
         return None
-    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media}
+    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media,
+            "message_id": message_id if isinstance(message_id, int) else None}
 
 
 def origin_name(origin):
@@ -368,18 +372,27 @@ def queue_for_bridge(body):
 
 
 def handle_chat_callback(cq):
-    """Buttons under the bridge's "<agent> hit its usage limit" message:
-    chat:fallback:<agent>  queue a command for the bridge to continue with <agent>
-    chat:wait              just acknowledge; the user sends the message again later"""
+    """Buttons the bridge puts under its messages:
+    chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
+    chat:wait              just acknowledge; the user sends the message again later
+    chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
+    chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
+    The bridge checks stay/idlenew taps against its chat state (an out-of-date one changes nothing)."""
     user_id = str((cq.get("from") or {}).get("id", ""))
     msg = cq.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait))", cq.get("data") or "")
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew):([0-9a-f]{1,16}))",
+                     cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         answer_callback(cq, "Not allowed.")
         return http(200, "ok")
-    if m[1] and not CHAT_QUEUE_URL:
+    if (m[1] or m[4]) and not CHAT_QUEUE_URL:
         result = "Telegram chat isn't set up."
+    elif m[4]:
+        note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
+                                 "command": "stay" if m[4] == "stay" else "idle_new", "token": m[5],
+                                 "message_id": msg.get("message_id"), "date": msg.get("date")})
+        result = ("→ 留在原对话…" if m[4] == "stay" else "→ New conversation…") + (f" {note}" if note else "")
     elif m[1]:
         agent = m[2]
         note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",

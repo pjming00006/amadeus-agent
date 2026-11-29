@@ -53,6 +53,9 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+host/lib/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
+host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) + its "New conversation" tap check
+host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
 host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with their own
                             inline copy of the writer; tool events -> tools/ (tool_event, shell_programs), built by

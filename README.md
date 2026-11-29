@@ -358,19 +358,22 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | Send | Does |
 |---|---|
 | any text | continues the current conversation with the current agent |
-| `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped |
+| a reply to an older message | continues **that message's conversation** (see [Conversations](#conversations-reply-to-switch-and-the-idle-notice)) |
+| `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped; the old conversation stays reachable by replying to its messages |
 | `/new <message>` | starts a fresh conversation and sends the message in one go |
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
 | a reply to a message (or a selected quote) | your text, with the quoted message in front of it (`[Replying to the bot's message:]` + `> ` lines, up to 2000 characters); commands are read only from your own text |
+| `/here <text>` (as a reply) | answers in the current conversation with the quote as context, never switches |
+| `/where` | the current conversation: title, agent/account, started and last active |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
 | `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
-Every command (`/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within seconds even
-while the agent is busy with a long reply; normal messages still run one at a time, in order. There's one
-conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat (nothing from it is sent
-or saved), drops your messages still waiting for it, and starts over. Scheduled task runs and dev jobs keep
+Every command (`/new`, `/agent`, `/where`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
+seconds even while the agent is busy with a long reply; normal messages (and `/here`) still run one at a time, in
+order. There's one current conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat
+(nothing from it is sent or saved), drops your messages still waiting for it, and starts over. Scheduled task runs and dev jobs keep
 running. Unknown commands get "Unknown command, send /help" at once. `/host` and `/usage` need the host
 running: when it's stopped, the bot says so (send `/wake`) instead of waking it.
 
@@ -395,6 +398,35 @@ the last snapshot Codex wrote in `~/.codex/sessions` is shown, labeled with its 
 - After deploying a new bot feature, run `make telegram-setup` once more: it refreshes the command menu and
   which update types Telegram sends (button taps need it). The user-ID / allowlist steps are first-time only;
   once `telegram_user_ids` is set, the script says so and skips them.
+
+#### Conversations: reply-to-switch and the idle notice
+
+A chat keeps all its conversations, one of them current. Agent replies (every part of a long one), scheduled-task
+results and your own messages remember which conversation they belong to (for 30 days, a few hundred messages per
+chat). **Reply to any of them to continue that conversation**: the bot first says so, e.g.
+
+> ↩️ 已切回对话「plan the Kyoto trip」· 11/27 18:02 · claude
+> 刚才的对话「fix the tests」还在，回复它的任一消息即可切回。  [留在原对话]
+
+and then answers there (on that conversation's agent and account, which the notice mentions when they differ).
+**留在原对话** (stay) stops that answer, goes back and answers the same text in the conversation you were in, with
+the quote as context; it's out of date once you've sent anything else. Replying to a message of the current
+conversation, or to one that isn't part of any (commands' answers, deploy/dev-job notices, buttons, the idle
+notice), works as before: the quote is context in the current conversation. `/here <text>` does that even when
+the message belongs to another conversation. When the other conversation can't be continued (its agent isn't
+installed, its account isn't set up, its session is gone, or it's at its usage limit) the bot says why and answers
+in the current one. A task result's conversation never becomes current by itself, only when you reply to it.
+
+**Idle notice.** Every message re-reads the whole conversation, and after a pause the prompt cache has expired, so
+an old, long conversation is the most expensive place for a new topic. After `chat_idle_notice_minutes`
+(`agent_settings`, default 30, `"0"` = off) without a new message since the agent's last reply, the bot sends one
+silent message per idle period: "This conversation has been idle 35 min (context ~170k tokens, last reply $0.62)…"
+with a **New conversation** button. The button does exactly `/new <same agent> <same account>`; the old
+conversation stays reachable by reply. Doing nothing keeps the conversation and sends no more notices until the
+next reply goes idle. No notice while a reply runs, before the first reply, or when the last turn's context was
+under 50k tokens (the numbers come from the last turn's metrics; when the agent doesn't report them, e.g. Codex
+cost, they're left out). A tap after you've sent something, run `/new` or switched just says the button is out
+of date.
 
 #### Files: photos and documents
 
