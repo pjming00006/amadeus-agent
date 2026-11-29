@@ -1163,6 +1163,34 @@ sequenceDiagram
   L-->>U: message edited: "Active"
 ```
 
+### Follow-ups (agent-set check-backs, no Confirm)
+
+`agent-tasks followup --in 2d|36h|90m | --at 'YYYY-MM-DD HH:MM' --reason TEXT --prompt TEXT` is the agent's
+one-time "check back on this later" (the follow-up timer of an always-on agent). A Confirm tap would kill
+it, so it's bounded instead, all in `tasks.py` (`create_followup`):
+
+- **One time, 15 min to 7 days ahead** (`--in` is counted in real hours, so 36h across DST stays 36h).
+- **At most 5 waiting, 10 created per local day;** reason ≤ 200 and prompt ≤ 2,000 characters. Over a
+  limit it's refused with an error pointing at `agent-tasks create` (Confirm).
+- **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
+  "⏰ Follow-up set for <local time> (in …): <reason>" with a Cancel button (`task:del:f…`; `task:on:f…`
+  is refused). `agent-tasks list` shows `kind: followup`.
+- **Read/check and report only** (policy): the stored prompt starts with `FOLLOWUP_PREAMBLE` (no email,
+  Drive shares, dev jobs or new tasks; suggest them instead; `NO_UPDATE` if nothing changed). ra-email and
+  ra-drive approvals still gate the risky actions whatever a run does.
+- **No chains:** the Lambda passes `kind` with the queued task, the bridge sets `RA_TASK_KIND=followup`
+  for that run (`task` for other task runs, unset in chat), and both `agent-tasks followup` and the
+  Lambda (`origin_kind`) refuse a follow-up from it. Plain `create` still works (it needs Confirm).
+  Like the other rules here, this is policy, not a security boundary: the host can invoke the Lambda directly.
+- **Daily count without extra storage:** follow-ups use `ActionAfterCompletion: NONE` and cancel
+  disables them instead of deleting, so the day's ones stay in the group (by `CreationDate`). Finished ones
+  are hidden from `/tasks`, `list` and the 20-task limit, and deleted (`prune`) once created before today.
+  No new IAM permissions.
+
+**NO_UPDATE:** any scheduled run (task or follow-up) whose whole reply is `NO_UPDATE` (spaces, backticks or
+a trailing period allowed) sends nothing to Telegram; the bridge logs it (`host/lib/chat_reply.py`).
+Error and limit messages are always sent.
+
 ### Strict commands (no agent, works while the host is broken)
 
 `/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,
@@ -1193,7 +1221,7 @@ sequenceDiagram
   opt agent hit its usage limit
     B->>A: same prompt on the chat_fallback agent (no buttons)
   end
-  B->>U: "⏰ t1a2b · Weekdays 09:00" + result
+  B->>U: "⏰ t1a2b · Weekdays 09:00" + result (nothing if the reply is NO_UPDATE)
   Note over B: last-turn marker: task t1a2b finished at T
   Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
 ```

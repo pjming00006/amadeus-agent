@@ -255,6 +255,8 @@ class BridgeFallbackTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.limited = set()  # agents currently at their limit
+        self.kinds = []       # task_kind of each run_agent call
+        self.replies = {}     # prompt -> canned reply
         self.calls = []       # (agent, session, text)
         patches = {
             "STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json",
@@ -270,8 +272,12 @@ class BridgeFallbackTest(unittest.TestCase):
         self.tg = FakeTelegram()
         self.state = {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
+                   task_kind=None):
         self.calls.append((agent, session, text))
+        self.kinds.append(task_kind)
+        if text in self.replies:
+            return session or f"{agent}-s", self.replies[text], None
         if agent in self.limited:
             return session or f"{agent}-s", f"{agent} error: You've hit your 5-hour limit · resets 9pm (UTC)", \
                 {"resets": "9pm (UTC)"}
@@ -459,6 +465,35 @@ class BridgeFallbackTest(unittest.TestCase):
         text = self.fire("auto")[1]
         self.assertIn("Didn't run: claude hit its usage limit", text)
         self.assertIn("codex hit its usage limit (resets 9pm (UTC)) too", text)
+
+    def test_task_runs_get_their_kind_and_chats_none(self):
+        self.say("hi")
+        self.fire("auto")
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
+                                                "task": {"id": "fab12", "summary": "Follow-up: x", "kind": "followup"}})
+        self.assertEqual(self.kinds, [None, "task", "followup"])
+        self.limited.add("claude")  # the fallback run is a follow-up's run too
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
+                                                "task": {"id": "fab12", "summary": "Follow-up: x", "kind": "followup"}})
+        self.assertEqual(self.kinds[-2:], ["followup", "followup"])
+
+    def test_no_update_reply_sends_nothing(self):
+        for reply in ("NO_UPDATE", "  NO_UPDATE\n", "`NO_UPDATE`", "NO_UPDATE."):
+            self.replies["check"] = reply
+            for kind in ("followup", None):
+                task = {"id": "fab12", "summary": "Follow-up: x"}
+                if kind:
+                    task["kind"] = kind
+                tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check", "task": task})
+        self.assertEqual(self.tg.sent, [], "nothing changed: nothing sent, for follow-ups and plain tasks")
+        for reply in ("NO_UPDATE: the hotel hasn't replied", "No update", "claude error: NO_UPDATE"):
+            self.replies["check"] = reply
+            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "check",
+                                                    "task": {"id": "t1", "summary": "Daily"}})
+            self.assertEqual(self.tg.sent[-1][1], f"⏰ t1 · Daily\n\n{reply}")
+        self.replies["NO_UPDATE"] = "NO_UPDATE"
+        self.say("NO_UPDATE")  # a chat reply is always sent
+        self.assertEqual(self.tg.sent[-1][1], "NO_UPDATE")
 
     def test_parse_reply_limit_fields(self):
         out = json.dumps({"session_id": "s", "text": "", "error": "limit!", "limited": True, "resets": "Mon"})

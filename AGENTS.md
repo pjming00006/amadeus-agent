@@ -35,6 +35,7 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it)
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
@@ -71,7 +72,8 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
 host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
                             ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
-host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm)
+host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
+                            except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them (a new dev
                             session per fix round; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:

@@ -18,6 +18,9 @@ chat's unfinished turn. Agent work runs in one worker thread in message order (s
 Scheduled tasks arrive on the same queue with a "task" field; each run gets a
 fresh conversation and the reply is labeled with the task. Agent "auto" means the
 default agent at run time; if the agent hits its usage limit, the fallback runs it.
+The run gets RA_TASK_KIND (task | followup: agent-tasks refuses a follow-up from a follow-up's
+run, so they can't chain). A run whose whole reply is NO_UPDATE sends nothing (logged only):
+"nothing changed" for follow-ups and tasks that report only changes.
 
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
 queued/finished, the owner active), so `agentctl idle-check` can stop the host after
@@ -53,6 +56,7 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       lib/agent-memory.md unless provider.sh defines provider_native_memory);
                       pass them however the CLI supports (system prompt, instructions file)
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools
+    RA_TASK_KIND      scheduled-task runs only: "task" or "followup" (agent-tasks: no follow-up chains)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_TRACE_ID       the request's trace id (lib/tracing.py): inherited by the agent's commands, kept by
                       sudo for the ra-* tools (their action events carry it)
@@ -74,6 +78,7 @@ import boto3
 import accounts  # same directory
 import agent_memory  # same directory
 import chat_selection  # same directory
+from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
 from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
@@ -181,9 +186,6 @@ def instructions(agent=None):
     return agent_memory.with_memory(agent, text) if agent else text
 
 
-NOW_LINE = re.compile(r"\A\s*\[Now: [^\]\n]*\][ \t]*(?:\n|\Z)")
-
-
 def with_now(text):
     """Every message to an agent starts with a fresh "[Now: …]" line. RA_INSTRUCTIONS has
     {NOW} too, but some CLIs apply instructions only when a conversation starts (codex's
@@ -192,24 +194,26 @@ def with_now(text):
     return f"[Now: {now_text()} {TIMEZONE}]\n{text}"
 
 
-def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
+def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
+              task_kind=None):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
     account: lib/accounts.py account (default main).
     trace: {"trace_id", "entry" (telegram | scheduled), "fallback", "attachments", "task_id"}; the
-    trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written."""
+    trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written.
+    task_kind: RA_TASK_KIND for a scheduled-task run (task | followup); unset for chat turns."""
     trace = dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     started = time.monotonic()
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
-                                              trace["trace_id"])
+                                              trace["trace_id"], task_kind)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     return result
 
 
-def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id):
+def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     script = (
         "set -euo pipefail; "
@@ -222,6 +226,9 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     env.update(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images))
+    env.pop("RA_TASK_KIND", None)
+    if task_kind:
+        env["RA_TASK_KIND"] = task_kind
     try:
         p = subprocess.Popen(["bash", "-c", script, "_", session or ""], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
@@ -238,46 +245,6 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
             "timeout", out
     result = parse_reply(agent, p.returncode, out, err)
     return (result, *tracing.reply_outcome(out, result[2] is not None), out)
-
-
-def usage_limit(text):
-    """Extract a provider usage-limit signal from raw CLI error output.
-
-    Some CLI versions put limit errors on stderr or fail before emitting their JSON result.
-    Keep the patterns specific enough that normal assistant text mentioning a limit is ignored.
-    """
-    text = str(text or "")
-    hit = re.search(
-        r"(?:you['’]ve|you have)\s+(?:hit|reached)\s+your\s+(?:[\w-]+\s+){0,2}limit"
-        r"|(?:usage|rate)\s+limit\s+(?:has\s+been\s+)?(?:reached|exceeded)",
-        text, re.I,
-    )
-    if not hit:
-        return None
-    resets = None
-    m = re.search(r"\b(?:resets?|try again)\s+(?:at\s+)?([^\n.]+)", text[hit.start():], re.I)
-    if m:
-        resets = m.group(1).strip().rstrip(" ,;") or None
-    return {"resets": resets}
-
-
-def parse_reply(agent, returncode, stdout, stderr):
-    lines = [ln for ln in stdout.strip().splitlines() if ln.startswith("{")]
-    raw = "\n".join(part for part in (stdout, stderr) if part)
-    if not lines:
-        tail = (stderr or stdout).strip()[-800:]
-        return None, f"{agent} failed (exit {returncode}):\n{tail}", usage_limit(raw)
-    try:
-        out = json.loads(lines[-1])
-    except (TypeError, ValueError):
-        tail = raw.strip()[-800:]
-        return None, f"{agent} returned invalid JSON (exit {returncode}):\n{tail}", usage_limit(raw)
-    limit = {"resets": out.get("resets")} if out.get("limited") else None
-    if limit is None and out.get("error"):
-        limit = usage_limit(out["error"])
-    if out.get("error"):
-        return out.get("session_id"), f"{agent} error: {out['error']}", limit
-    return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
 def labeled(agent, reply, account=None):
@@ -560,8 +527,9 @@ def run_task(tg, agents, msg, task):
     the default agent now, not when the task was created. It runs on the task's account
     (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
     hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
-    to tap them)."""
+    to tap them). A follow-up's run gets RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
+    kind = "followup" if task.get("kind") == "followup" else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
     pinned = task.get("agent")
     agent = default_agent() if pinned in (None, "", "auto") else pinned
@@ -572,7 +540,8 @@ def run_task(tg, agents, msg, task):
     log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
     trace = {"trace_id": tracing.new_trace_id(), "entry": "scheduled", "task_id": str(task.get("id") or ""),
              "attachments": 0}
-    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account, trace=trace)
+    _, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account, trace=trace,
+                                task_kind=kind)
     note = ""
     if limit is not None:
         hit = limit_note(agent, limit)
@@ -586,11 +555,14 @@ def run_task(tg, agents, msg, task):
         log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
         account = fb_account
         _, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                    trace=dict(trace, fallback=True))
+                                    trace=dict(trace, fallback=True), task_kind=kind)
         if limit is not None:
             tg.send(chat_id, f"{label}\n\nDidn't run: {hit}, and {limit_note(fb, limit)} too.")
             return
         note, agent = f" ({agent} hit its limit, ran on {fb})", fb
+    if no_update(reply):
+        log(f"task {task.get('id')}: {NO_UPDATE}, nothing sent")
+        return
     tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}", markdown=True)
 
 
