@@ -750,8 +750,10 @@ flowchart LR
   (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
 - **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
   run's transient unit is stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
-  SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>-*` units and removes stale env
-  files. An active `ra-app-*` unit counts as busy for `agentctl idle-check`, so the idle stop never powers off
+  SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>.run-*` units and removes stale
+  `run-*.env` files; the next venv build (under the repo lock) does the same for `ra-app-<app>.build-*` and
+  `build-*.env`. Each kind clears only its own, so a run never stops a build going on meanwhile, and `.` (never in
+  an app name) keeps app `x`'s pattern off app `x-y`'s units. An active `ra-app-*` unit counts as busy for `agentctl idle-check`, so the idle stop never powers off
   mid-apply or mid-build. An approval the bridge started still dies with a bridge restart (the outcome says so);
   ask the agent to run the verb again.
 - **Secrets.** `/srv/agent/secrets/apps/<app>/NAME` (0600, the app user's, inside root-0700 `/srv/agent/secrets`).

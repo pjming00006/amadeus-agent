@@ -1192,8 +1192,12 @@ def sandbox_argv(spec, env_file, unit=None):
              f"--description=ra-app {spec['user']}"] + [f"--property={p}" for p in props] + ["--"] + spec["argv"])
 
 
+KINDS = ("run", "build")  # a run of a verb (run lock) / a venv build step (repo lock): never each other's leftovers
+
+
 def unit_name(spec):
-    return f"{spec['user']}-{secrets.token_hex(4)}"
+    """ra-app-<app>.<kind>-<hex>: '.' can't be in an app name, so app x's glob never matches app x-y's units."""
+    return f"{spec['user']}.{spec.get('kind', 'run')}-{secrets.token_hex(4)}"
 
 
 def stop_units(pattern):
@@ -1205,16 +1209,22 @@ def stop_units(pattern):
         pass
 
 
-def clear_leftovers(m):
-    """Before a run, under its lock: a unit and env file an earlier ra-app left behind when it was killed
-    (SIGKILL, power loss; SIGTERM/SIGHUP clean up after themselves in execute())."""
+def clear_leftovers(m, kind):
+    """Before a run (under run-<app>) or a venv build (under repo-<app>): the units and env files of that kind an
+    earlier ra-app left behind when it was killed (SIGKILL, power loss; SIGTERM/SIGHUP clean up after themselves
+    in execute()). Only that kind: a run must not stop a venv build going on meanwhile, nor the other way round."""
+    if kind not in KINDS:
+        raise ValueError(kind)
     if is_root():
-        stop_units(f"{m['user']}-*.service")
+        stop_units(f"{m['user']}.{kind}-*.service")
     d = state_dir(m["app"])
     if os.path.isdir(d):
         for n in os.listdir(d):
-            if re.fullmatch(r"run-[0-9a-f]{12}\.env", n):
-                os.unlink(os.path.join(d, n))
+            if re.fullmatch(kind + r"-[0-9a-f]{12}\.env", n):
+                try:
+                    os.unlink(os.path.join(d, n))
+                except FileNotFoundError:
+                    pass
 
 
 class Stopped(Failed):
@@ -1234,7 +1244,10 @@ def execute(spec):
     if not shutil.which("systemd-run"):
         raise Failed("systemd-run is missing")
     ensure_dir(state_dir(spec["app"]))
-    env_file = os.path.join(state_dir(spec["app"]), f"run-{secrets.token_hex(6)}.env")
+    kind = spec.get("kind", "run")
+    if kind not in KINDS:
+        raise ValueError(kind)
+    env_file = os.path.join(state_dir(spec["app"]), f"{kind}-{secrets.token_hex(6)}.env")
     unit = unit_name(spec)
     write_private(env_file, env_file_text(spec["env"]))
     done = False
@@ -1248,7 +1261,10 @@ def execute(spec):
     finally:
         if not done:
             stop_units(f"{unit}.service")
-        os.unlink(env_file)
+        try:
+            os.unlink(env_file)
+        except FileNotFoundError:
+            pass
 
 
 def python_binary(m):
@@ -1275,11 +1291,15 @@ def venv_marker(app, key):
 
 
 def venv_ready(app, key):
+    """The marker (root's regular file) and the venv's python both there: a venv dir removed by hand while its
+    marker stayed counts as missing, so it's rebuilt instead of reported as rebuilt."""
     try:
         st = os.lstat(venv_marker(app, key))
     except FileNotFoundError:
         return False
-    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+    if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()):
+        return False
+    return os.path.exists(os.path.join(app_dir(app), "venvs", key, "venv/bin/python"))
 
 
 def build_venv(m, ident, sha):
@@ -1292,6 +1312,7 @@ def build_venv(m, ident, sha):
     py = os.path.join(d, "venv/bin/python")
     if venv_ready(app, key):
         return key, py
+    clear_leftovers(m, "build")  # callers hold repo-<app>: no other build of this app is going on
     if not os.path.lexists(vd):
         os.mkdir(vd, 0o755)
     check_trusted(vd, "dir")
@@ -1306,7 +1327,7 @@ def build_venv(m, ident, sha):
     os.mkdir(os.path.join(d, "home"), 0o700)
     if is_root():
         subprocess.run(["chown", "-R", "-h", f"{ident[0]}:{ident[1]}", d], check=True)
-    base = {"app": app, "user": m["user"], "cwd": d, "writable": [d], "timeout": 1800,
+    base = {"app": app, "user": m["user"], "kind": "build", "cwd": d, "writable": [d], "timeout": 1800,
             "hidden": [data_dir(app)], "env": {"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"),
                                                "LANG": "C.UTF-8"}}
     steps = [[pybin, "-m", "venv", os.path.join(d, "venv")]]
@@ -1410,7 +1431,7 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
         secret_bytes = load_secrets(m, ident)
         argv = build_argv(v["dry_run"] if phase == "dry-run" else v["argv"], st["python"], extra, code)
         archive = git_archive(app, st["sha"])
-        clear_leftovers(m)
+        clear_leftovers(m, "run")
         run = os.path.join(app_dir(app), "run")
         if os.path.lexists(run):
             shutil.rmtree(run)
@@ -1421,7 +1442,7 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             as_app(ident, child_prepare, run, archive, run_files(m, secret_bytes), m["touch"])
             prepared = True
             env = app_env(m, run, secret_bytes, st["python"])
-            rc, out = execute({"app": app, "user": m["user"], "argv": argv, "env": env, "cwd": os.path.join(run, "src"),
+            rc, out = execute({"app": app, "user": m["user"], "kind": "run", "argv": argv, "env": env, "cwd": os.path.join(run, "src"),
                                "writable": [run, data_dir(app)], "timeout": m["timeout"]})
         finally:
             # also when ra-app is stopped mid-run (execute() has stopped the unit): keep refreshed tokens
