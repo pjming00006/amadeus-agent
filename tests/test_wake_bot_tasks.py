@@ -231,6 +231,19 @@ class TasksTest(unittest.TestCase):
         self.assertTrue(tasks.handle_request({"action": "cancel", "id": out["id"]})["ok"])
         self.assertEqual(self.sched.schedules, {}, "a task is deleted on cancel")
 
+    def test_cancel_says_why_it_failed(self):
+        out = tasks.handle_request({"action": "cancel", "id": "t9999"})
+        self.assertEqual(out, {"ok": False, "id": "t9999", "not_found": True, "error":
+                               "no such task t9999 (already cancelled, discarded, or never confirmed)"})
+
+        def broken(Name, GroupName):
+            raise RuntimeError("ThrottlingException: Rate exceeded")
+        self.sched.delete_schedule = broken
+        out = tasks.handle_request({"action": "cancel", "id": "t1234"})
+        self.assertFalse(out["ok"])
+        self.assertNotIn("not_found", out, "a Scheduler error isn't reported as a missing task")
+        self.assertEqual(out["error"], "Scheduler error cancelling t1234: ThrottlingException: Rate exceeded")
+
     # --- agent-tasks followup ---
 
     def followup(self, **req):
@@ -356,7 +369,9 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(tasks.handle_request({"action": "list"})["tasks"], [])
         r = self.tap(f"task:del:{fid}")
         self.assertIn("Already gone.", json.loads(r["body"])["text"])
-        self.assertFalse(tasks.handle_request({"action": "cancel", "id": fid})["ok"])
+        out = tasks.handle_request({"action": "cancel", "id": fid})
+        self.assertFalse(out["ok"])
+        self.assertIn("already ran, already cancelled", out["error"])
 
     def test_followup_pending_limit(self):
         ids = [self.followup(**{"in": f"{i + 1}h"})["id"] for i in range(5)]

@@ -43,7 +43,8 @@ Replies on a alt account are labeled "[claude (alt)]".
 
 Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) go to lib/email_relay.py.
 
-Files ("file": photo/document metadata): lib/telegram_files.py. Replies/quotes ("reply_to"): lib/telegram_reply.py.
+Files ("file": photo/document metadata): lib/telegram_files.py; an album's photos (same
+"media_group_id") run as one turn: lib/chat_album.py. Replies/quotes ("reply_to"): lib/telegram_reply.py.
 
 Conversations (lib/conversations.py): a chat keeps every conversation, the current one inline. Replying to
 a message of another conversation (agent replies, task results, the owner's own messages are indexed by
@@ -83,6 +84,7 @@ import boto3
 
 import accounts  # same directory
 import agent_memory  # same directory
+import chat_album  # same directory
 import chat_idle, chat_selection, conversations  # noqa: E401  (same directory)
 from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
 from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
@@ -306,6 +308,8 @@ def handle(tg, allowed, state, msg, turn=None):
                   r.get("need"))
         return
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
+    files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
+    file = files[0] if files else None
     if not text and not file:
         return
 
@@ -316,10 +320,11 @@ def handle(tg, allowed, state, msg, turn=None):
         agent, session, account = current_selection(state, key)
     if note:  # the switch notice goes out before anything runs
         tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
+    # An album is photos or documents only (Telegram doesn't mix them), so one feature covers it.
     images, need = [], (telegram_files.needed_feature(file) if file else None)
     if file:
         now = telegram_files.local_now(TIMEZONE)
-        text, images = telegram_files.receive(tg, msg, file, text, agent, agents, agent_features, now)
+        text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents, agent_features, now)
         if text is None:
             return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
     text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
@@ -329,7 +334,7 @@ def handle(tg, allowed, state, msg, turn=None):
     if agent not in agents:
         tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
         return
-    chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, 1 if file else 0)
+    chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
 
 
 def current_selection(state, key):
@@ -709,6 +714,7 @@ class Bridge(Controls):
         self.cond = threading.Condition()  # guards pending/done/current; wakes the worker
         self.current = None             # Turn the worker is running, or None
         self.busy_since = None          # monotonic start of the current worker message
+        self.album_seen = {}            # chat_album.key -> monotonic arrival of its latest photo
         # A busy marker left by a restart or power-off mid-task (nothing runs yet in a new
         # process) has a stale human_at: fall back to the normal clock from now.
         with self.cond:
@@ -782,6 +788,7 @@ class Bridge(Controls):
             return
         with self.cond:
             self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
+            chat_album.arrived(self.album_seen, body)
             if task:
                 self.mark(idle_stop.on_task_queued(self.marker, task.get("id"), activity, int(time.time())))
             self.cond.notify()
@@ -845,14 +852,18 @@ class Bridge(Controls):
             self.current = Turn(str(body.get("chat_id")), "task" if body.get("task") else "chat", self.lock,
                                 item["sent"], body)
             self.busy_since = time.monotonic()
+            if chat_album.key(body):  # one photo of an album: wait for the rest, run them as one turn
+                item = chat_album.gather(self, item, mid, self.current)
             return item, self.current
+
 
     def work(self):
         while True:
             item, turn = self.next_message()
             # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
-            if item["handle"]:
-                self.delete(item["handle"])
+            for h in item.get("handles") or [item["handle"]]:
+                if h:
+                    self.delete(h)
             try:
                 handle(self.tg, self.allowed, self.state, item["body"], turn)
             except Exception as e:  # noqa: BLE001

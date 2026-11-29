@@ -339,6 +339,20 @@ def cancel(task_id):
         return False
 
 
+def cancel_request(task_id):
+    """agent-tasks cancel: a reason on failure, so "that task is gone" (nothing to do) reads
+    differently from a Scheduler error (worth retrying or reporting)."""
+    try:
+        ok = cancel(task_id)
+    except Exception as e:  # noqa: BLE001  (botocore ClientError: throttling, access denied...)
+        return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}"}
+    if ok:
+        return {"ok": True, "id": task_id, "state": "cancelled"}
+    why = ("already ran, already cancelled, or never existed" if is_followup_id(task_id)
+           else "already cancelled, discarded, or never confirmed")
+    return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})"}
+
+
 # --- Follow-ups ----------------------------------------------------------------
 
 def is_followup_id(task_id):
@@ -557,7 +571,7 @@ def handle_request(req):
         if action == "list":
             return {"ok": True, "timezone": TZ_NAME, "tasks": [as_dict(s, t) for s, t in live(prune(list_all()))]}
         if action == "cancel":
-            return {"ok": cancel(req["id"])}
+            return cancel_request(req["id"])
         return {"ok": False, "error": f"unknown action {action!r}"}
     except (ValueError, KeyError) as e:
         return {"ok": False, "error": str(e)}

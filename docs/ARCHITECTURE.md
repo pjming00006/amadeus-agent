@@ -1031,6 +1031,10 @@ flowchart LR
 
 - The Lambda never touches file bytes; it queues only Telegram's `file_id` and metadata. Telegram's 20 MB
   `getFile` limit is checked there (from the update's size) and again by the bridge while downloading.
+- **Albums:** Telegram sends each photo of an album as its own update with a shared `media_group_id`, which the
+  Lambda passes on. The bridge's worker waits until 1.5 s pass without another photo of that album
+  (`chat_album.ALBUM_WAIT`), takes the rest of it out of the pending queue and runs one turn: every file saved, one
+  `[owner sent a photo: ...]` line each, and the caption (Telegram puts it on just one photo).
 - `host/lib/telegram_files.py` sanitises names (last path component only, no control/bidi characters, no
   leading dot), creates files with `O_EXCL` (collisions get `-1`, `-2`...) and refuses a symlinked folder.
   Storage is persistent and never cleaned automatically; the agent deletes files when the owner asks.

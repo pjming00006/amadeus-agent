@@ -503,10 +503,10 @@ class BridgeControlsTest(ConversationTestBase):
     FILE = {"kind": "document", "file_id": "f", "name": "a.pdf", "mime": "application/pdf", "size": 10}
 
     def switched_file_message(self, receive):
-        """Reply to A with a file (receive: fake telegram_files.receive). -> the turn's Turn."""
+        """Reply to A with a file (receive: fake telegram_files.receive_many). -> the turn's Turn."""
         a_reply = self.switched()
-        self.addCleanup(setattr, tb.telegram_files, "receive", tb.telegram_files.receive)
-        tb.telegram_files.receive = receive
+        self.addCleanup(setattr, tb.telegram_files, "receive_many", tb.telegram_files.receive_many)
+        tb.telegram_files.receive_many = receive
         msg = {"chat_id": 1, "user_id": USER, "text": "see file", "message_id": 77, "file": self.FILE,
                "reply_to": {"from": "bot", "text": "quoted", "message_id": a_reply}}
         tb.handle(self.tg, {USER}, self.state, msg, tb.Turn("1", "chat", self.bridge.lock, 500, msg))
@@ -516,7 +516,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"command": "stay", "token": token, "text": ""}, 600)
 
     def test_stay_tapped_while_the_file_downloads_runs_in_previous(self):
-        def receive(tg, msg, file, caption, *a):
+        def receive(tg, msg, files, caption, *a):
             self.tap_stay_now()  # the owner taps while the file downloads
             return f"[file]\n{caption}", []
 
@@ -532,7 +532,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertNotIn("switch", self.chat())
 
     def test_stay_and_a_file_that_fails(self):
-        def receive_fails_after_tap(tg, msg, file, caption, *a):
+        def receive_fails_after_tap(tg, msg, files, caption, *a):
             self.tap_stay_now()
             return None, None
 
@@ -552,8 +552,8 @@ class BridgeControlsTest(ConversationTestBase):
 
     def test_here_as_a_file_caption_never_switches(self):
         a_reply = self.switched()
-        self.addCleanup(setattr, tb.telegram_files, "receive", tb.telegram_files.receive)
-        tb.telegram_files.receive = lambda tg, msg, file, caption, *a: (f"[file]\n{caption}", [])
+        self.addCleanup(setattr, tb.telegram_files, "receive_many", tb.telegram_files.receive_many)
+        tb.telegram_files.receive_many = lambda tg, msg, files, caption, *a: (f"[file]\n{caption}", [])
         self.dispatch({"text": "/here compare", "file": self.FILE,
                        "reply_to": {"from": "bot", "text": "q", "message_id": a_reply}}, 900)
         body = next(iter(self.bridge.pending.values()))["body"]

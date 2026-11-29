@@ -346,6 +346,8 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
             "message_id": msg.get("message_id"), "date": msg.get("date")}
     if file:
         body["file"] = file
+        if msg.get("media_group_id"):  # one photo of an album: the bridge merges them into one turn
+            body["media_group_id"] = str(msg["media_group_id"])
     reply = reply_of(msg)
     if reply:
         body["reply_to"] = reply
