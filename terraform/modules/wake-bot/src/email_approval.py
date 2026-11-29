@@ -23,6 +23,21 @@ is that mode's label (the agent, with the bot token, could otherwise put "Bot" o
 signed in its own domain and queued like an approval:
   {"email_approval": {"v": 1, "act": "set_from", "mode", "n", "iat", "exp", "u", "sig"}}
 Root ra-email checks it, uses the nonce once, refuses taps older than the last change, and confirms.
+
+Google Drive shares (host/bin/ra-drive) use the same mechanism and key, in their own signing domain:
+  {"drive_proposal": {"id", "hash", "text"}}   direct invoke: show the share request with Share / Discard
+                                               ("drive:<s|d>:<id>:<hash>")
+  {"drive_notice": {"text"}}                   direct invoke: the outcome, for the owner
+  tap -> {"drive_approval": {"v": 1, "id", "h", "a": share|discard, "exp", "p", "u", "sig"}} for the host,
+  which runs `ra-drive --approval`.
+
+Apps with secrets (host/bin/ra-app: a new pinned commit, or an approve verb's apply step) the same way, in their
+own signing domain:
+  {"app_proposal": {"id", "hash", "text"}}     direct invoke: show the request with Approve / Discard
+                                               ("app:<a|d>:<id>:<hash>")
+  {"app_notice": {"text"}}                     direct invoke: the outcome, for the owner
+  tap -> {"app_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
+  which runs `ra-app --approval`.
 """
 
 import hashlib
@@ -33,12 +48,17 @@ import time
 import unicodedata
 
 import handler as h
+from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
 CALLBACK_RE = re.compile(r"email:([sad]):([0-9a-f]{12}):([0-9a-f]{32})")
 ID_RE = re.compile(r"[0-9a-f]{12}")
 HASH_RE = re.compile(r"[0-9a-f]{32}")
 ACTIONS = {"s": "send", "a": "allow", "d": "discard"}
+DRIVE_CALLBACK_RE = re.compile(r"drive:([sd]):([0-9a-f]{12}):([0-9a-f]{32})")
+DRIVE_ACTIONS = {"s": "share", "d": "discard"}
+APP_CALLBACK_RE = re.compile(r"app:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
+APP_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
 # expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
@@ -63,6 +83,24 @@ def signing_input(t):
 
 def sign(key, token):
     return hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
+
+
+def drive_signing_input(t):
+    """Same as signing_input() in host/bin/ra-drive: its own first line (domain separation)."""
+    return "\n".join(["ra-drive-share/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def sign_drive(key, token):
+    return hmac.new(key, drive_signing_input(token), hashlib.sha256).hexdigest()
+
+
+def app_signing_input(t):
+    """Same as signing_input() in host/bin/ra-app: its own first line (domain separation)."""
+    return "\n".join(["ra-app-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def sign_app(key, token):
+    return hmac.new(key, app_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def sendas_signing_input(t):
@@ -103,32 +141,34 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def handle_proposal(req):
-    """Direct invoke from the host: show a draft to the owner with the three buttons."""
+def handle_proposal(req, kind="email"):
+    """Direct invoke from the host: show a draft (email), share request (drive) or app request (app) to the owner
+    with its buttons."""
+    k = KINDS[kind]
     req = req if isinstance(req, dict) else {}
     did, dh, text = req.get("id"), req.get("hash"), req.get("text")
     if not (isinstance(did, str) and ID_RE.fullmatch(did) and isinstance(dh, str) and HASH_RE.fullmatch(dh)
             and isinstance(text, str) and text.strip() and utf16_len(text) <= TG_MAX):
-        return {"ok": False, "error": "bad email_proposal"}
+        return {"ok": False, "error": f"bad {kind}_proposal"}
     chat = owner_chat()
     if not chat:
         return {"ok": False, "error": "no Telegram user is allowlisted"}
-    buttons = [[{"text": "✅ Send", "callback_data": f"email:s:{did}:{dh}"},
-                {"text": "🗑 Discard", "callback_data": f"email:d:{did}:{dh}"}],
-               [{"text": "✅ Send + allow these recipients 7 days", "callback_data": f"email:a:{did}:{dh}"}]]
-    r = h.telegram_send(chat, text, reply_markup={"inline_keyboard": buttons})
+    buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
+               for row in k["buttons"]]
+    # No bold title: the tap checks the preview has only Telegram's automatic entities.
+    r = h.telegram_send(chat, text, title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
         return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
-    print(f"email draft {did} shown to the owner")
+    print(f"{kind} request {did} shown to the owner")
     return {"ok": True, "message_id": r["result"].get("message_id")}
 
 
 def handle_notice(req):
-    """Direct invoke from the host: the outcome of an approval."""
+    """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice / app_notice)."""
     text = (req or {}).get("text") if isinstance(req, dict) else None
     chat = owner_chat()
     if not isinstance(text, str) or not text.strip() or not chat:
-        return {"ok": False, "error": "bad email_notice"}
+        return {"ok": False, "error": "bad notice"}
     r = h.telegram_send(chat, text[:TG_MAX])
     return {"ok": bool((r or {}).get("ok"))}
 
@@ -137,10 +177,11 @@ def answer(cq, text):
     return h.answer_ok(cq, text)
 
 
-def queue_signed(cq, chat_id, user_id, msg, token, toast):
-    """Queue a signed token for the host like a chat message (waking it), acknowledge the tap and
-    remove the message's buttons: one tap per draft / menu."""
-    note = h.queue_for_bridge(h.chat_body(chat_id, user_id, msg, "", email_approval=token))
+def queue_signed(cq, chat_id, user_id, msg, queue, token, toast):
+    """Queue a signed token for the host like a chat message (waking it) under body key queue
+    (email_approval, drive_approval, ...), acknowledge the tap and remove the message's buttons:
+    one tap per request / menu."""
+    note = h.queue_for_bridge(h.chat_body(chat_id, user_id, msg, "", **{queue: token}))
     h.answer_callback(cq, toast)
     if note:
         h.telegram_send(chat_id, note)
@@ -148,43 +189,70 @@ def queue_signed(cq, chat_id, user_id, msg, token, toast):
                           reply_markup={"inline_keyboard": []})
 
 
-def handle_callback(cq, headers):
-    """Send / Send + allow / Discard under a draft: sign what was tapped and queue it for the host.
-    headers: the webhook request's (lower-cased); the secret is checked again against SSM itself."""
+def handle_callback(cq, headers, kind="email"):
+    """Send / Send + allow / Discard under a draft, or Share / Discard under a Drive share request: sign what
+    was tapped and queue it for the host. headers: the webhook request's (lower-cased); the secret is checked
+    again against SSM itself."""
+    k = KINDS[kind]
     if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
-        print("email callback with a stale or wrong webhook secret")
+        print(f"{kind} callback with a stale or wrong webhook secret")
         return h.http(401, "unauthorized")
     user_id, msg, chat_id = h.callback_parts(cq)
-    m = CALLBACK_RE.fullmatch(cq.get("data") or "")
+    m = k["re"].fullmatch(cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
-        print(f"rejected email callback from {user_id}")
+        print(f"rejected {kind} callback from {user_id}")
         return answer(cq, "Not allowed.")
     text = msg.get("text")
     entities = msg.get("entities") or []
     if not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities):
-        print("email callback on a message that can't be a draft preview")
-        return answer(cq, "This message can't approve an email.")
+        print(f"{kind} callback on a message that can't be a preview")
+        return answer(cq, k["not_preview"])
     if not h.CHAT_QUEUE_URL:
-        return answer(cq, "Telegram chat isn't set up, so the host can't get the approval.")
+        return answer(cq, "⚠️ Telegram chat isn't set up, so the host can't get the approval.")
     key = approval_key()
     if not key:
-        return answer(cq, "Email approvals aren't set up: run `make email-approval-key` on the laptop.")
-    action = ACTIONS[m[1]]
+        return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
+    action = k["actions"][m[1]]
     token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
-    token["sig"] = sign(key, token)
-    print(f"email draft {m[2]}: {action} approved by {user_id}")
-    result = {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
-              "discard": "Discarding…"}[action]
-    # The host also uses each draft up once.
-    return queue_signed(cq, chat_id, user_id, msg, token, result)
+    token["sig"] = k["sign"](key, token)
+    print(f"{kind} request {m[2]}: {action} approved by {user_id}")
+    # The host also uses each request up once.
+    return queue_signed(cq, chat_id, user_id, msg, k["queue"], token, k["results"][action])
+
+
+def handle_drive_callback(cq, headers):
+    return handle_callback(cq, headers, "drive")
+
+
+def handle_app_callback(cq, headers):
+    return handle_callback(cq, headers, "app")
+
+
+KINDS = {
+    "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
+              "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow Recipients 7 Days")]],
+              "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
+                          "discard": "Discarding…"},
+              "not_preview": "This message can't approve an email."},
+    "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "sign": sign_drive, "queue": "drive_approval",
+              "buttons": [[("s", BUTTON["share"]), ("d", BUTTON["discard"])]],
+              "results": {"share": "Approved: sharing…", "discard": "Discarding…"},
+              "not_preview": "This message can't approve a Drive share."},
+    "app": {"re": APP_CALLBACK_RE, "actions": APP_ACTIONS, "sign": sign_app, "queue": "app_approval",
+            "buttons": [[("a", "✅ Approve"), ("d", "🗑 Discard")]],
+            "results": {"approve": "Approved: running…", "discard": "Discarding…"},
+            "not_preview": "This message can't approve an app request."},
+}
 
 
 # --- /sendas -----------------------------------------------------------------------------------------
 
 SENDAS_RE = re.compile(r"sendas:(bot|me)")
 SENDAS_TITLE = "✉️ Send external email as…"
-SENDAS_LABELS = {"bot": "🤖 Bot", "me": "👤 Me (my address)"}
+SENDAS_LABELS = {"bot": "Bot", "me": "Me (My Address)"}
+# Labels of /sendas menus sent before the buttons lost their emoji: still accepted for the same mode.
+SENDAS_OLD_LABELS = {"bot": "🤖 Bot", "me": "👤 Me (my address)"}
 
 
 def sendas_text(status):
@@ -200,7 +268,7 @@ def sendas_text(status):
 def cmd_sendas(text, chat_id, user_id):
     """/sendas: the two buttons; the host's bridge reports the current setting below if the host runs."""
     if not h.CHAT_QUEUE_URL:
-        return h.telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't get the choice.")
+        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get the choice."))
     state = h.instance()["State"]["Name"]
     if state == "running":
         h.send_to_bridge({"sendas_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""})
@@ -208,7 +276,8 @@ def cmd_sendas(text, chat_id, user_id):
     else:
         status = f"unknown ({h.HOST_LABEL} is {state}). A tap wakes it, applies your choice and confirms."
     buttons = [[{"text": SENDAS_LABELS[m], "callback_data": f"sendas:{m}"} for m in ("bot", "me")]]
-    return h.telegram_reply(chat_id, sendas_text(status), reply_markup={"inline_keyboard": buttons})
+    # Not bolded: a tap is only honoured on a menu without formatting entities (handle_sendas_callback).
+    return h.telegram_reply(chat_id, sendas_text(status), reply_markup={"inline_keyboard": buttons}, title=False)
 
 
 def tapped_labels(msg, data):
@@ -233,7 +302,7 @@ def handle_sendas_callback(cq, headers):
     text = msg.get("text")
     labels = tapped_labels(msg, data)
     if (not isinstance(text, str) or not text.startswith(SENDAS_TITLE) or not labels
-            or any(label != SENDAS_LABELS[mode] for label in labels)
+            or any(label not in (SENDAS_LABELS[mode], SENDAS_OLD_LABELS[mode]) for label in labels)
             or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
         print("sendas callback on a message that isn't the /sendas menu")
         return answer(cq, "This message can't change the sender. Send /sendas.")
@@ -245,4 +314,4 @@ def handle_sendas_callback(cq, headers):
              "exp": now + APPROVAL_TTL, "u": user_id}
     token["sig"] = sign_sendas(key, token)
     print(f"sendas {mode} approved by {user_id}")
-    return queue_signed(cq, chat_id, user_id, msg, token, f"Switching to {SENDAS_LABELS[mode]}…")
+    return queue_signed(cq, chat_id, user_id, msg, "email_approval", token, f"Switching to {SENDAS_LABELS[mode]}…")

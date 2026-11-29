@@ -169,10 +169,14 @@ def provider_script(provider, call, root=RA_ROOT, strict=False, cd_home=True, op
 def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
     """provider_chat [session] for (provider, account) in its own process group (so the caller can
     kill all of it), stdin/stdout/stderr piped as text -> the Popen. extra_env goes on top of
-    env(). Raises ValueError (the provider lacks the account) or OSError (couldn't start).
+    env() (a None value unsets that variable). Raises ValueError (the provider lacks the account) or OSError (couldn't start).
     Shared by the chat bridge's turns and dev jobs."""
     e = env(provider, account, root=root)
-    e.update(extra_env)
+    for k, v in extra_env.items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
     return subprocess.Popen(["bash", "-c", provider_script(provider, 'provider_chat "$1"', root, strict=True),
                              "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, env=e, start_new_session=True, **popen_kw)

@@ -4,13 +4,22 @@
 Any agent with a shell tool can run it (see host/lib/agent-tasks.md, which the
 chat bridge hands to the agent). It asks the wake-bot Lambda to do the work;
 new tasks are created disabled and only start after the user taps Confirm in
-Telegram.
+Telegram. The exception is `followup`: a bounded one-time check-back (15 min..7 days
+ahead, 5 waiting, 10/day, owner's private chat only) that is active at once; the owner
+gets an FYI with a Cancel button.
 
   agent-tasks create --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Remind the owner to ...'
   agent-tasks create --schedule 'cron(0 9 ? * MON-FRI *)' --summary 'Weekdays 09:00' \
                      --prompt 'Summarize new commits in ~/workspace/my-vault' [--until 2026-12-31] [--agent claude]
+  agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
+  agent-tasks followup --at '2026-12-02 09:00' --reason '...' --prompt '...'
   agent-tasks list
   agent-tasks cancel t1a2b
+
+followup: a one-time check-back the agent sets for itself. No Confirm: it's active at once
+and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
+ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
+(RA_TASK_KIND=followup): no chains.
 
 Times are the owner's local time (the time zone in the /<name>/chat config), never
 UTC. The create reply includes "next_run" in plain local time to check against.
@@ -49,6 +58,10 @@ def task_account(agent, wanted=None, environ=None):
     return accounts.from_env(agent, environ)
 
 
+NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
+            "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
+
+
 def main():
     # Sessions outside the bridge (e.g. Remote Control) don't inherit RA_NAME/AWS_REGION.
     host_config.env_file_defaults()
@@ -66,6 +79,12 @@ def main():
                    help="agent that runs it, only if the owner named one (default: auto = the default agent then)")
     c.add_argument("--account", choices=accounts.ACCOUNTS,
                    help="login it runs on, only if the owner named one (default: this chat's account)")
+    f = sub.add_parser("followup", help="one-time check-back you set yourself (active at once, owner can cancel)")
+    fwhen = f.add_mutually_exclusive_group(required=True)
+    fwhen.add_argument("--in", dest="in_", metavar="DURATION", help="from now: 90m, 36h, 2d, 1d12h")
+    fwhen.add_argument("--at", help="'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
+    f.add_argument("--reason", required=True, help="what you're checking back on, shown to the owner (max 200)")
+    f.add_argument("--prompt", required=True, help="self-contained instructions for the check")
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
@@ -83,6 +102,15 @@ def main():
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent,
                    account=task_account(a.agent, a.account))
+    elif a.action == "followup":
+        if os.environ.get("RA_TASK_KIND") == "followup":
+            print(json.dumps({"ok": False, "error": NO_CHAIN}, indent=1))
+            return 1
+        if not chat_id:
+            sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
+        req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
+                   account=task_account("auto"), origin_kind=os.environ.get("RA_TASK_KIND") or None,
+                   **{"in": a.in_})
     elif a.action == "cancel":
         req["id"] = a.id
 

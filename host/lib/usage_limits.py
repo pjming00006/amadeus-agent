@@ -236,4 +236,4 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
     if extra:
         out.append(f"Usage-limit fallback (chat_fallback): {', '.join(extra)}")
     out.append("Switch with /new <agent> <main|alt>.")
-    return "\n".join(out).strip()
+    return "📊 Usage\n" + "\n".join(out).strip()

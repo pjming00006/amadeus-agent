@@ -12,6 +12,7 @@
 #                       can't write outside the working directory, /tmp, the shared
 #                       memory folder ~/agent-memory and the Telegram files in ~/files)
 #   codex_model         optional model for chats (codex -m)
+#   tool_trace          on | off (default on): tool events from the exec --json stream (tool_trace.py)
 #
 # sudo: the bubblewrap sandbox sets no_new_privs, so `sudo ra-email` etc. fail inside it.
 # codex_ensure_rules writes an exec-policy rule that runs exactly those commands outside the sandbox.
@@ -36,8 +37,10 @@ provider_install() {
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
 }
 
-# Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain `sudo ra-email|ra-mail|ra-sleep ...`
-# runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain
+# `sudo ra-email|ra-mail|ra-drive|ra-repo|ra-app|ra-sleep ...` runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# `ra-sandbox ...` (no sudo) also runs outside it: it is its own bubblewrap sandbox (bwrap can't nest in
+# Codex's) and writes ~/sandbox, which isn't a writable root. Not a root tool, so not in ROOT_TOOLS.
 # pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
 # hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. It grants nothing beyond
 # sudoers (agentctl ensure_sudoers: only these root-owned tools), so chats and dev sessions get what
@@ -47,7 +50,9 @@ provider_install() {
 CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; changes are overwritten).
 # sudo works only for these root helpers (agentctl ROOT_TOOLS + sudoers); run them outside the
 # sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
-prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-sleep"]], decision="allow")'
+prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")
+# ra-sandbox is its own bubblewrap sandbox for third-party code (bwrap cannot nest in this one).
+prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 codex_ensure_rules() {
   local dir f tmp
   dir="$(account_dir)/rules" || return 1 # the account's CODEX_HOME (lib/accounts.py)
@@ -136,8 +141,10 @@ provider_last_activity() {
 }
 
 # One headless turn (Telegram bridge, dev jobs): message on stdin, optional session ID
-# to continue; prints one JSON line {"session_id","text","error"} plus "limited" and
-# "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's.
+# to continue; prints one JSON line {"session_id","text","error","metrics"} plus "limited" and
+# "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's. RA_TRACE_ID is
+# inherited by codex's shell commands (its default env policy only drops *KEY*/*SECRET*/*TOKEN*),
+# including the exec-policy `sudo ra-*` ones that run outside the sandbox.
 provider_chat() {
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
@@ -149,6 +156,11 @@ provider_chat() {
     # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
     # (like the Claude reviewer, whose tool allowlist has no sudo).
     args+=(--sandbox read-only --ignore-rules)
+    # ...and no MCP servers (the shared ones are auto-approved in config.toml, providers/codex/mcp.py).
+    local mcp
+    while IFS= read -r mcp; do
+      [ -n "$mcp" ] && args+=(-c "mcp_servers.$mcp.enabled=false")
+    done < <(codex_mcp_names)
   else
     local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
     args+=(--sandbox "$sandbox")
@@ -160,7 +172,21 @@ provider_chat() {
       # Telegram files (lib/telegram_files.py): the owner may ask to delete them.
       local files; files=$(files_dir)
       [ -d "$files" ] && args+=(--add-dir "$files")
+      # tg-send's trace event (lib/tracing.py) goes there.
+      local turns; turns=$(turns_dir)
+      [ -d "$turns" ] && args+=(--add-dir "$turns")
+      # agentctl traces build|report|sql (lib/trace_analytics.py) write the warehouse there.
+      local warehouse; warehouse=$(warehouse_dir)
+      [ -d "$warehouse" ] && args+=(--add-dir "$warehouse")
     fi
+  fi
+  # Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): no other agent CLIs. Codex has no per-run deny rules
+  # (exec-policy .rules are per account, so they'd hit chats too), so the guard is the PATH stubs:
+  # codex runs with them first on PATH, and without the shell snapshot, which would re-source
+  # ~/.bashrc and put ~/.local/bin (the real codex/claude) back in front. Gap: an absolute path
+  # (~/.local/bin/claude) gets past it; the sandbox then only limits what that CLI can write.
+  if [ -n "$(cli_guard_names)" ]; then
+    args+=(--disable shell_snapshot)
   fi
   local model; model=$(setting codex_model "")
   [ -n "$model" ] && args+=(-m "$model")
@@ -177,9 +203,35 @@ provider_chat() {
   args+=(-)
   local err out rc=0
   err=$(mktemp)
-  out=$(codex "${args[@]}" <<<"$msg" 2>"$err") || rc=$?
-  codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" <<<"$out"
+  # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
+  local bin; bin=$(command -v codex || echo codex) # resolved before the guard stubs go on PATH
+  out=$(PATH=$(cli_guard_path) "$bin" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "${1:-}"; exit "${PIPESTATUS[0]}") || rc=$?
+  codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
   rm -f "$err"
+}
+
+# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): Codex has no hooks, so the
+# exec --json stream passes through tool_trace.py, which writes one tool event per finished command,
+# file change or MCP call and copies every line through unchanged. Plain cat when it's switched off
+# (agent_settings.tool_trace = "off") or can't start (it reads nothing before its imports succeed).
+# Arg: the resumed session id (or "").
+codex_tool_trace() {
+  local tracer; tracer="$(dirname "${BASH_SOURCE[0]}")/tool_trace.py"
+  if [ "$(setting tool_trace on)" != off ] && [ -f "$tracer" ]; then
+    python3 -I "$tracer" "$1" || cat
+  else
+    cat
+  fi
+}
+
+# Names of the MCP servers in the account's config.toml, one per line (only plain names, which
+# are safe in a -c key). Used to switch them all off for read-only reviewer runs.
+codex_mcp_names() {
+  local f; f="$(account_dir)/config.toml" || return 0
+  [ -f "$f" ] || return 0
+  python3 -I -c 'import re, sys, tomllib
+s = tomllib.load(open(sys.argv[1], "rb")).get("mcp_servers", {})
+print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"[A-Za-z0-9_-]+", n)))' "$f" 2>/dev/null || true
 }
 
 # codex exec --json events (JSONL on stdin) -> the provider_chat JSON line.
@@ -188,9 +240,11 @@ provider_chat() {
 #   {"type":"item.completed","item":{"type":"error",...}}  NON-fatal (e.g. "Code Mode is unavailable")
 #   {"type":"turn.completed"}                         success
 #   {"type":"turn.failed","error":{"message"}} / {"type":"error","message"}   failure
-# Args: resumed session id (or ""), codex exit code, stderr tail.
+#   {"type":"turn.completed","usage":{input_tokens,cached_input_tokens,output_tokens}}  -> "metrics"
+#                                                     (turn trace event, lib/tracing.py; the rest stays null)
+# Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
-  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" '
+  jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '
     [inputs | fromjson? | objects] as $ev
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
     | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
@@ -200,7 +254,12 @@ codex_parse() {
             // (if $stderr != "" then $stderr else null end)
             // "codex exited \($rc) without a reply"
        end) as $error
-    | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error}
+    | ([$ev[] | select(.type == "turn.completed") | .usage | objects] | last) as $u
+    | {session_id: ($sid // (if $resume == "" then null else $resume end)), text: ($text // ""), error: $error,
+       metrics: {model: (if $model == "" then null else $model end), duration_ms: null, num_turns: null,
+                 total_cost_usd: null,
+                 usage: {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
+                         cache_read_input_tokens: $u.cached_input_tokens, cache_creation_input_tokens: null}}}
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true,
              resets: ([$error | capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first)}

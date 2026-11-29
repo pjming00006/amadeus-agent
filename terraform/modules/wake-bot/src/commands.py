@@ -13,6 +13,8 @@ import json
 MENU = [
     ("new", "Fresh conversation (/new [agent] [main|alt])"),
     ("agent", "This chat's agent + account, logins, features"),
+    ("where", "Which conversation this chat is in"),
+    ("here", "Reply with /here <text>: answer here, don't switch"),
     ("tasks", "Scheduled tasks"),
     ("cancel", "Delete a task: /cancel <id>"),
     ("at", "One-time task: /at in 2h: <prompt>"),
@@ -29,13 +31,18 @@ MENU = [
 ]
 
 HELP = (
+    "ℹ️ Help\n"
     "Just type to chat with the agent (it wakes the host if needed). "
     "To schedule something, just ask, e.g. \"every weekday at 9 summarize new commits\"; "
     "you'll get a Confirm button. Photos and documents (up to 20 MB) go to the agent too, "
-    "saved in ~/files on the host; ask it to send files back or to delete old ones.\n\n"
+    "saved in ~/files on the host; ask it to send files back or to delete old ones. "
+    "Replying to an older message continues that message's conversation (you're told when it switches; "
+    "tap Stay in Previous to stay).\n\n"
     "/new [agent] [main|alt] [message]  start a fresh conversation in this chat, optionally on "
     "another agent and/or account, e.g. /new codex work (drops an unfinished reply; other chats keep theirs)\n"
     "/agent  this chat's agent and account, which logins work, what each agent supports\n"
+    "/where  the current conversation: title, agent, started, last active\n"
+    "/here <text>  (sent as a reply) answer in the current conversation, with the quote as context\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/tasks  scheduled tasks\n"
     "/cancel <id>  delete a task\n"

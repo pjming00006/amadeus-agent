@@ -13,18 +13,27 @@ Two entry points on one Lambda Function URL:
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
-Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
-"chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
+Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up);
+"chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation": the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
-"sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me).
+"sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
+"drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
+"app:..." -> email_approval.handle_app_callback (Approve/Discard for an app's new commit or apply step, ra-app).
+"repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
-  {"task_request": ...}     the host's agent-tasks tool (create/list/cancel)
+  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
+  {"drive_proposal": ...}   host's ra-drive: show a share request for approval (email_approval.py)
+  {"drive_notice": ...}     host's ra-drive: the outcome of an approved share
+  {"app_proposal": ...}     host's ra-app: show a new commit / apply step for approval (email_approval.py)
+  {"app_notice": ...}       host's ra-app: the outcome of an approved request
+  {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
+  {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
@@ -42,6 +51,7 @@ from datetime import datetime, timezone
 import boto3
 
 from commands import HELP
+from tgfmt import kept_bold, notice, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -114,11 +124,10 @@ def do_status():
     i = instance()
     state = i["State"]["Name"]
     if state == "running":
-        text = f"{HOST_LABEL} is running (up {ago(i['LaunchTime'])}).\n{OPEN_URL}"
-        if IDLE_STOP_MINUTES:
-            text += f"\nIt stops itself after {IDLE_STOP_MINUTES} min without activity."
-        return text
-    return f"{HOST_LABEL} is {state}."
+        return notice("🟢 Host running", ("Host", HOST_LABEL), ("Up", ago(i["LaunchTime"])),
+                      ("Idle stop", f"after {IDLE_STOP_MINUTES} min without activity" if IDLE_STOP_MINUTES else None),
+                      ("Open", OPEN_URL))
+    return notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL))
 
 
 def do_wake():
@@ -127,24 +136,26 @@ def do_wake():
     if state in ("running", "pending"):
         return do_status(), False
     if state == "stopping":
-        return f"{HOST_LABEL} is still stopping. Try again in a minute.", False
+        return notice("⏳ Host still stopping", ("Host", HOST_LABEL), "Try again in a minute."), False
     if state != "stopped":
-        return f"{HOST_LABEL} is {state}; can't start it.", False
+        return notice("❌ Can't start the host", ("Host", HOST_LABEL), ("State", state)), False
     ec2.start_instances(InstanceIds=[INSTANCE_ID])
-    return f"Starting {HOST_LABEL}. It takes about a minute; I'll message you when it's up.", True
+    return notice("🚀 Starting host", ("Host", HOST_LABEL),
+                  "It takes about a minute; I'll message you when it's up."), True
 
 
 def do_sleep():
     state = instance()["State"]["Name"]
     if state in ("stopped", "stopping"):
-        return f"{HOST_LABEL} is already {state}."
+        return notice(f"💤 Host already {state}", ("Host", HOST_LABEL))
     ec2.stop_instances(InstanceIds=[INSTANCE_ID])
-    return f"Stopping {HOST_LABEL}. Open sessions end; your login and workspaces are kept."
+    return notice("💤 Stopping host", ("Host", HOST_LABEL), "Open sessions end; your login and workspaces are kept.")
 
 
 # --- Telegram --------------------------------------------------------------
 
-UNKNOWN = "Unknown command, send /help."
+UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
+STATE_EMOJI = {"stopped": "💤", "stopping": "💤", "pending": "⏳", "running": "🟢"}
 TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile refuses bigger files
 
 
@@ -163,15 +174,27 @@ def answer_callback(cq, text):
     telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
 
 
+def titled(text, extra):
+    """The system-message title (first line) in bold (tgfmt), unless the text has its own markup
+    (parse_mode / entities) or title=False."""
+    if extra.pop("title", True) and "parse_mode" not in extra and "entities" not in extra:
+        bold = title_entities(text)
+        if bold:
+            extra["entities"] = bold
+    return extra
+
+
 def telegram_send(chat_id, text, **extra):
-    """sendMessage (no link previews) -> the Bot API's answer. extra: reply_markup, ..."""
-    return telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **extra)
+    """sendMessage (no link previews, bold title) -> the Bot API's answer. extra: reply_markup, title=False, ..."""
+    return telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
+                        **titled(text, extra))
 
 
 def telegram_reply(chat_id, text, **extra):
     # Telegram accepts a Bot API call as the webhook's response body, so a
-    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup.
-    return webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **extra)
+    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup, title=False.
+    return webhook_call("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True,
+                        **titled(text, extra))
 
 
 def webhook_call(method, **params):
@@ -192,10 +215,10 @@ def answer_ok(cq, text):
 
 
 def append_result(chat_id, msg, result, **extra):
-    """Edit the tapped message to its text plus "\n\n<result>"; without reply_markup in extra that
-    also removes its buttons, so they can't be tapped twice."""
+    """Edit the tapped message to its text plus "\n\n<result>" (its bold title kept); without
+    reply_markup in extra that also removes its buttons, so they can't be tapped twice."""
     return webhook_call("editMessageText", chat_id=chat_id, message_id=msg.get("message_id"),
-                        text=f"{msg.get('text', '')}\n\n{result}", **extra)
+                        entities=kept_bold(msg), text=f"{msg.get('text', '')}\n\n{result}", **extra)
 
 
 def chat_body(chat_id, user_id, msg, text, **extra):
@@ -227,6 +250,15 @@ def handle_telegram(event, headers):
         if data.startswith("sendas:"):
             import email_approval
             return email_approval.handle_sendas_callback(cq, headers)
+        if data.startswith("drive:"):
+            import email_approval
+            return email_approval.handle_drive_callback(cq, headers)
+        if data.startswith("app:"):
+            import email_approval
+            return email_approval.handle_app_callback(cq, headers)
+        if data.startswith("repo:"):
+            import repo_create
+            return repo_create.handle_callback(cq, headers)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
@@ -241,13 +273,14 @@ def handle_telegram(event, headers):
 
     if user_id not in ALLOWED_USER_IDS:
         print(f"rejected telegram user {user_id}")
-        return telegram_reply(chat_id, f"Not authorized. Your Telegram user ID is {user_id}.")
+        return telegram_reply(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
 
     if file:
         if (file.get("size") or 0) > TG_DOWNLOAD_LIMIT:
             mb = file["size"] / (1024 * 1024)
-            return telegram_reply(chat_id, f"That file is {mb:.1f} MB; bots can only download files up to "
-                                           f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB. Nothing was sent to the agent.")
+            return telegram_reply(chat_id, notice("❌ File too big", ("Size", f"{mb:.1f} MB"),
+                                                  ("Limit", f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB (bot downloads)"),
+                                                  "Nothing was sent to the agent."))
         return forward_to_chat(chat_id, user_id, msg, text, file)  # a caption is never a command
     if not text.startswith("/"):
         return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
@@ -316,7 +349,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -337,11 +370,70 @@ def file_of(msg):
     return None
 
 
+REPLY_TEXT_MAX = 4000  # Telegram caps a message at 4096 chars; the bridge shortens it further for the agent
+MEDIA_KINDS = ("photo", "video", "animation", "audio", "voice", "video_note", "sticker", "location", "poll",
+               "contact")
+
+
+def reply_of(msg):
+    """The message the owner replied to (quoted), as context for the agent, or None:
+    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None,
+     "message_id": int|None}. message_id (a message in this chat only) lets the bridge continue the
+    conversation that message belongs to (host/lib/conversations.py).
+    "text" is the quote when Telegram sends one (partial=True only if the owner picked it: is_manual),
+    else the replied-to message's text or caption. A forwarded message counts as its origin's ("other"). "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
+    external_reply (a message from another chat) carries no text: only a selected quote and its media.
+    Only ever context: commands are parsed from the owner's own text, never from this."""
+    inner = msg.get("reply_to_message")
+    external = msg.get("external_reply")
+    quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else {}
+    message_id = None
+    if isinstance(inner, dict) and not inner.get("forum_topic_created"):
+        source, message_id = inner, inner.get("message_id")
+        sender = inner.get("from") or {}
+        who = ("other" if inner.get("forward_origin") else "bot" if sender.get("is_bot") else
+               "owner" if str(sender.get("id", "")) == str((msg.get("from") or {}).get("id", "")) else "other")
+        name = None if who != "other" else (origin_name(inner.get("forward_origin"))
+                                            or sender.get("first_name") or sender.get("username"))
+    elif isinstance(external, dict):
+        source, who, name = external, "other", origin_name(external.get("origin"))
+    else:
+        return None
+    text = (quote.get("text") or "").strip()
+    partial = bool(text and quote.get("is_manual"))
+    if not text:
+        text = (source.get("text") or source.get("caption") or "").strip()
+    doc = source.get("document")
+    media = (f"[file: {doc.get('file_name') or 'unnamed'}]" if isinstance(doc, dict) else
+             next((f"[{k.replace('_', ' ')}]" for k in MEDIA_KINDS if source.get(k)), None))
+    if not text and not media:
+        return None
+    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media,
+            "message_id": message_id if isinstance(message_id, int) else None}
+
+
+def origin_name(origin):
+    """A MessageOrigin (forward_origin / external_reply.origin) -> who wrote it, or None."""
+    if not isinstance(origin, dict):
+        return None
+    user = origin.get("sender_user") or {}
+    return (user.get("first_name") or user.get("username") or origin.get("sender_user_name")
+            or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
+
+
 def forward_to_chat(chat_id, user_id, msg, text, file=None):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, HELP)
-    note = queue_for_bridge(chat_body(chat_id, user_id, msg, text, **({"file": file} if file else {})))
+    body = chat_body(chat_id, user_id, msg, text)
+    if file:
+        body["file"] = file
+        if msg.get("media_group_id"):  # one photo of an album: the bridge merges them into one turn
+            body["media_group_id"] = str(msg["media_group_id"])
+    reply = reply_of(msg)
+    if reply:
+        body["reply_to"] = reply
+    note = queue_for_bridge(body)
     return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
 
 
@@ -354,33 +446,43 @@ def queue_for_bridge(body):
         return None
     if state == "stopped":
         ec2.start_instances(InstanceIds=[INSTANCE_ID])
-        return f"{HOST_LABEL} was asleep; waking it. I'll answer in a minute or two."
+        return notice("⏳ Waking the host", ("Host", HOST_LABEL), "I'll answer in a minute or two.")
     if state == "pending":
-        return f"{HOST_LABEL} is starting; I'll answer shortly."
+        return notice("⏳ Host starting", ("Host", HOST_LABEL), "I'll answer shortly.")
     if state == "stopping":
         invoke_self({"ensure_running": True})
-        return f"{HOST_LABEL} is shutting down; I'll start it again right after and answer in a few minutes."
-    return f"{HOST_LABEL} is {state}; your message is queued."
+        return notice("⏳ Host shutting down", ("Host", HOST_LABEL),
+                      "I'll start it again right after and answer in a few minutes.")
+    return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
 
 
 def handle_chat_callback(cq):
-    """Buttons under the bridge's "<agent> hit its usage limit" message:
-    chat:fallback:<agent>  queue a command for the bridge to continue with <agent>
-    chat:wait              just acknowledge; the user sends the message again later"""
+    """Buttons the bridge puts under its messages:
+    chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
+    chat:wait              just acknowledge; the user sends the message again later
+    chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
+    chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
+    The bridge checks stay/idlenew taps against its chat state (an out-of-date one changes nothing)."""
     user_id, msg, chat_id = callback_parts(cq)
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait))", cq.get("data") or "")
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew):([0-9a-f]{1,16}))",
+                     cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         return answer_ok(cq, "Not allowed.")
-    if m[1] and not CHAT_QUEUE_URL:
-        result = "Telegram chat isn't set up."
+    note = None
+    if (m[1] or m[4]) and not CHAT_QUEUE_URL:
+        result = "⚠️ Telegram chat isn't set up"
+    elif m[4]:
+        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", token=m[5],
+                                          command="stay" if m[4] == "stay" else "idle_new"))
+        result = "↩️ Going back to the previous conversation…" if m[4] == "stay" else "🆕 Starting a new conversation…"
     elif m[1]:
         agent = m[2]
         note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="fallback", agent=agent))
-        result = f"→ Continuing with {agent}…" + (f" {note}" if note else "")
+        result = f"🔀 Continuing with {agent}…"
     else:
-        result = "OK, waiting. Send your message again after the reset."
+        result = "⏳ Waiting: send your message again after the reset"
     answer_callback(cq, result)
-    return append_result(chat_id, msg, result)  # the choice replaces the buttons
+    return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 
 
 def host_report(chat_id, user_id, msg, text):
@@ -388,12 +490,12 @@ def host_report(chat_id, user_id, msg, text):
     logins there), but only a running host can. Don't queue them or wake the host just
     to report on it."""
     if not CHAT_QUEUE_URL:
-        return telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't report. Try /status.")
+        return telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't report. Try /status."))
     state = instance()["State"]["Name"]
     if state != "running":
         cmd = text.split()[0].split("@")[0]  # as typed (not command_name: keeps its case)
-        hint = f"it's starting; try {cmd} in a minute" if state == "pending" else "/wake to start it"
-        return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; {hint}.")
+        hint = f"Try {cmd} in a minute." if state == "pending" else "Send /wake to start it."
+        return telegram_reply(chat_id, notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL), hint))
     send_to_bridge(chat_body(chat_id, user_id, msg, text))
     return http(200, "ok")  # the bridge replies within seconds, even mid agent turn
 
@@ -420,7 +522,7 @@ def handle_scheduled(task):
     send_to_bridge({
         "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
         "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
-                 "summary": task.get("summary")},
+                 "summary": task.get("summary"), "kind": task.get("kind") or "task"},
     })
     print(f"queued task {task['id']}")
     ensure_running()
@@ -432,11 +534,12 @@ def follow_up(chat_id):
         ec2.get_waiter("instance_running").wait(
             InstanceIds=[INSTANCE_ID], WaiterConfig={"Delay": 5, "MaxAttempts": 36})
     except Exception as e:  # noqa: BLE001
-        telegram_send(chat_id, f"{HOST_LABEL} didn't reach 'running' ({e}). Try /status.")
+        telegram_send(chat_id, notice("❌ Host didn't start", ("Host", HOST_LABEL), ("Reason", e), "Try /status."))
         return
     # The agent service needs a little longer to boot and reconnect.
     time.sleep(40)
-    telegram_send(chat_id, f"{HOST_LABEL} is up. Remote Control should be connected now:\n{OPEN_URL}")
+    telegram_send(chat_id, notice("🟢 Host is up", ("Host", HOST_LABEL), ("Open", OPEN_URL),
+                                  "Remote Control should be connected now."))
 
 
 # --- Shortcut --------------------------------------------------------------
@@ -492,6 +595,24 @@ def handler(event, context):
     if "email_notice" in event:
         import email_approval
         return email_approval.handle_notice(event["email_notice"])
+    if "drive_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["drive_proposal"], "drive")
+    if "drive_notice" in event:
+        import email_approval
+        return email_approval.handle_notice(event["drive_notice"])
+    if "app_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["app_proposal"], "app")
+    if "app_notice" in event:
+        import email_approval
+        return email_approval.handle_notice(event["app_notice"])
+    if "repo_proposal" in event:
+        import repo_create
+        return repo_create.handle_proposal(event["repo_proposal"])
+    if "repo_discard" in event:
+        import repo_create
+        return repo_create.handle_discard(event["repo_discard"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:

@@ -1,0 +1,127 @@
+"""Codex: MCP server registration for lib/mcp_sync.py (contract in its docstring).
+
+Servers go into the account's config.toml ($CODEX_HOME/config.toml; a alt account's is by
+default a symlink to the personal one, written through) as one table each, marked by a comment:
+
+    # remote-agent MCP server nitan (host/mcp/servers; changes are overwritten)
+    [mcp_servers.nitan]
+    url = "http://127.0.0.1:39101/mcp"
+    default_tools_approval_mode = "approve"   # no approval prompt: `codex exec` can't answer one
+    enabled_tools = [...]                     # tools.allow (only these are loaded)
+    disabled_tools = [...]                    # tools.deny
+
+Ownership: a server is ours when this file wrote it (the names are kept in the returned state)
+or its table carries the marker comment (in case the state is lost). Only our [mcp_servers.<name>]
+tables (and their sub-tables) are rewritten or removed, wherever they are in the file; every other
+line stays where it is, including tables Codex itself adds between or after ours. A same-named
+server defined by hand wins (skipped). The result is checked before writing: parsed, it must be
+the old file with exactly our servers replaced, else nothing is written.
+"""
+
+import json
+import re
+import tomllib
+
+MARK = "# remote-agent MCP server {name} (host/mcp/servers; changes are overwritten)"
+MARK_RE = re.compile(r"^# remote-agent MCP server ([A-Za-z0-9_-]+) \(host/mcp/servers; changes are overwritten\)\s*$")
+HEADER_RE = re.compile(r"^\s*\[\[?\s*([^\]\[]+?)\s*\]\]?\s*(#.*)?$")
+
+# lib/mcp_sync.py: link the main account's file into a alt account that has none.
+SHARED = ("config.toml",)
+
+
+def config_file(ctx):
+    return ctx.account_dir / "config.toml"
+
+
+def toml_str(s):
+    return json.dumps(s, ensure_ascii=True)  # a JSON string is a valid TOML basic string
+
+
+def toml_list(items):
+    return "[" + ", ".join(toml_str(i) for i in items) + "]"
+
+
+def table(server):
+    lines = [MARK.format(name=server["name"]), f"[mcp_servers.{server['name']}]",
+             f"url = {toml_str(server['url'])}", 'default_tools_approval_mode = "approve"']
+    if server["allow"]:
+        lines.append(f"enabled_tools = {toml_list(server['allow'])}")
+    if server["deny"]:
+        lines.append(f"disabled_tools = {toml_list(server['deny'])}")
+    if server.get("startup_timeout_sec"):
+        lines.append(f"startup_timeout_sec = {int(server['startup_timeout_sec'])}")
+    if server.get("headers"):
+        pairs = ", ".join(f"{toml_str(k)} = {toml_str(v)}" for k, v in sorted(server["headers"].items()))
+        lines.append(f"http_headers = {{ {pairs} }}")
+    return "\n".join(lines)
+
+
+def server_of(header):
+    """"nitan" for [mcp_servers.nitan] / [mcp_servers."nitan".env], else None."""
+    parts = [p.strip().strip('"').strip("'") for p in header.split(".")]
+    return parts[1] if len(parts) >= 2 and parts[0] == "mcp_servers" else None
+
+
+def sections(text):
+    """The file as [(server name or None, lines)]: the part before the first table header, then
+    one section per header. A marker comment opens the section of the table right after it."""
+    out = [[None, []]]
+    pending = []  # marker + blank lines waiting for their header
+    for line in text.splitlines(keepends=True):
+        m = HEADER_RE.match(line)
+        if MARK_RE.match(line):
+            pending.append(line)
+        elif m and not line.lstrip().startswith("#"):
+            out.append([server_of(m.group(1)), pending + [line]])
+            pending = []
+        elif pending and not line.strip():
+            pending.append(line)
+        else:
+            out[-1][1].extend(pending + [line])
+            pending = []
+    out[-1][1].extend(pending)
+    return out
+
+
+def marked(text):
+    return {m.group(1) for line in text.splitlines() if (m := MARK_RE.match(line))}
+
+
+def sync(ctx, servers, state):
+    path = config_file(ctx)
+    text = ctx.read_text(path) or ""
+    before = tomllib.loads(text)  # unparseable: mcp_sync leaves the account alone
+    existing = before.get("mcp_servers", {}) if isinstance(before.get("mcp_servers"), dict) else {}
+    ours = (set(state.get("servers", [])) | marked(text)) & set(existing)
+    theirs = set(existing) - ours
+    keep = []
+    for s in servers:
+        if s["name"] in theirs:
+            ctx.log(f"codex {ctx.account}: MCP server {s['name']} is defined by hand in {path}; left alone")
+        else:
+            keep.append(s)
+    # Drop our old tables (any sub-tables too) and the marker lines; keep every other line in place.
+    rest = "".join("".join(MARK_RE.sub("", ln) if MARK_RE.match(ln) else ln for ln in lines)
+                   for name, lines in sections(text) if name not in ours)
+    rest = re.sub(r"\n{3,}", "\n\n", rest).rstrip("\n")
+    tables = "\n\n".join(table(s) for s in keep)
+    new = "\n\n".join(p for p in (rest, tables) if p)
+    new = new + "\n" if new else ""
+    after = tomllib.loads(new)  # raises before anything is written
+    expect = {k: v for k, v in before.items() if k != "mcp_servers"}
+    got = {k: v for k, v in after.items() if k != "mcp_servers"}
+    want_servers = {n: v for n, v in existing.items() if n in theirs}
+    want_servers.update({s["name"]: tomllib.loads(table(s))["mcp_servers"][s["name"]] for s in keep})
+    if got != expect or after.get("mcp_servers", {}) != want_servers:
+        raise ValueError(f"merging into {path} would change more than its remote-agent MCP servers")
+    if new != text:
+        ctx.write_text(path, new)
+        ctx.log(f"codex {ctx.account}: MCP servers in {path}: {', '.join(s['name'] for s in keep) or 'none'}")
+    return {"servers": sorted(s["name"] for s in keep)}
+
+
+def registered(ctx):
+    text = ctx.read_text(config_file(ctx)) or ""
+    servers = tomllib.loads(text).get("mcp_servers", {})
+    return set(servers) if isinstance(servers, dict) else set()

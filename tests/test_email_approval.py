@@ -251,7 +251,7 @@ class ApprovalTest(EmailBase):
         self.assertIsNone(msg["From"])
         self.assertIn("quiet room", msg.get_content())
         self.assertTrue(result["ok"] and result["notified"])
-        self.assertIn("Sent draft", self.bot.notices()[-1])
+        self.assertTrue(self.bot.notices()[-1].startswith("✅ Email sent\nDraft: "), self.bot.notices()[-1])
         self.assertTrue(os.path.exists(ra.draft_file(did, "used.json")))
         self.assertFalse(os.path.exists(ra.draft_file(did)))
         self.assertEqual(self.log_events()[-3:], ["approved", "attempt", "sent"])
@@ -304,7 +304,7 @@ class ApprovalTest(EmailBase):
         did, dh, text = self.propose()
         code, result, _ = self.approve(self.token(did, dh, text, action="discard"))
         self.assertEqual(code, 0)
-        self.assertIn("Discarded", result["text"])
+        self.assertTrue(result["text"].startswith("🗑 Email discarded\nDraft: "), result["text"])
         self.assertEqual(self.approve(self.token(did, dh, text))[0], 3)
         self.assertEqual(self.google.calls, [])
 
@@ -325,8 +325,8 @@ class ApprovalTest(EmailBase):
         with mock.patch.object(ra, "save_temp_allowlist", side_effect=OSError("disk full")):
             code, result, _ = self.approve(self.token(did, dh, text, action="allow"))
         self.assertEqual(code, 0)
-        self.assertIn("Sent draft", result["text"])
-        self.assertIn("couldn't allow", result["text"])
+        self.assertTrue(result["text"].startswith("✅ Email sent\nDraft: "), result["text"])
+        self.assertIn("\n⚠️ Couldn't allow the recipients", result["text"])
         self.assertNotIn("not sent", result["text"])
 
     def test_notice_failure_reported_to_bridge(self):
@@ -486,9 +486,9 @@ class SendAsTapTest(EmailBase):
         self.register_alias()
         code, result, _ = self.approve(self.sendas_token("me"))
         self.assertEqual(code, 0, result)
-        self.assertIn(f"Now sending external mail as: 👤 ME (your address) <{OWNER}>", result["text"])
+        self.assertIn(f"✅ Sender changed\nFrom: 👤 ME (your address) <{OWNER}>", result["text"])
         self.assertEqual(ra.sender(True), ("me", OWNER))
-        self.assertIn("Now sending external mail as", self.bot.notices()[-1])
+        self.assertTrue(self.bot.notices()[-1].startswith("✅ Sender changed\nFrom: "))
         self.assertEqual(self.approve(self.sendas_token("bot"))[0], 0)
         self.assertEqual(ra.sender(True), ("bot", BOT))
         self.assertIn("sendas", self.log_events())
@@ -584,8 +584,8 @@ class SendAsTapTest(EmailBase):
         self.register_alias()
         code, out, _ = self.main("--sendas-status")
         self.assertEqual(code, 0)
-        self.assertIn(f"External mail goes out as: 🤖 BOT <{BOT}>", out)
-        self.assertIn(f"Registered alias (Me): {OWNER}", out)
+        self.assertIn(f"From: 🤖 BOT <{BOT}>", out)
+        self.assertIn(f"\nAlias (Me): {OWNER}\n", out)
 
 
 class SendAsLambdaTest(EmailBase):
@@ -637,6 +637,16 @@ class SendAsLambdaTest(EmailBase):
         ra.check_sendas_token(tok, bytes.fromhex(KEY), int(time.time()))
         self.assertEqual(json.loads(r["body"])["reply_markup"], {"inline_keyboard": []})
 
+    def test_menu_is_unformatted_and_old_emoji_labels_still_work(self):
+        menu = self.menu()
+        self.assertNotIn("entities", menu, "a tap is only honoured on a menu without formatting entities")
+        self.assertEqual([b["text"] for row in menu["reply_markup"]["inline_keyboard"] for b in row],
+                         ["Bot", "Me (My Address)"])
+        self.tap_menu(menu, "me", label="👤 Me (my address)")  # a menu sent before the labels lost their emoji
+        self.assertEqual(len(self.queued), 1)
+        self.tap_menu(menu, "me", label="🤖 Bot")  # the old "Bot" label on a "me" button: still refused
+        self.assertEqual(len(self.queued), 1)
+
     def test_wrong_user_mislabelled_button_or_other_message_rejected(self):
         menu = self.menu()
         self.tap_menu(menu, "me", user=99)
@@ -656,7 +666,7 @@ class SendAsLambdaTest(EmailBase):
         self.tap_menu(self.menu(), "me")
         code, result, err = self.approve(self.queued[-1]["email_approval"])
         self.assertEqual(code, 0, err)
-        self.assertIn("Now sending external mail as: 👤 ME", self.tg[-1][1]["text"])
+        self.assertIn("✅ Sender changed\nFrom: 👤 ME", self.tg[-1][1]["text"])
         _, _, text = self.propose()
         self.assertIn("⚠ SENDING AS YOU", text)
 
@@ -677,7 +687,7 @@ class SendAsBridgeTest(unittest.TestCase):
                                          stderr=b"")
         email_relay.run_sendas_status(tg, {"chat_id": 7, "sendas_status": True}, runner)
         self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-email", "--sendas-status"]])
-        self.assertIn("reported by the host", sent[-1][1])
+        self.assertTrue(sent[-1][1].startswith("✉️ Sender setting\n"), sent[-1][1])
 
     def test_dispatch(self):
         seen = []
@@ -835,7 +845,7 @@ class EndToEndTest(EmailBase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.google.sent()[-1][0]["To"], HOTEL)
         self.assertEqual(self.tg[-1][0], "sendMessage")  # the notice
-        self.assertIn("Sent draft", self.tg[-1][1]["text"])
+        self.assertTrue(self.tg[-1][1]["text"].startswith("✅ Email sent\nDraft: "), self.tg[-1][1]["text"])
         self.assertIn(HOTEL, ra.load_temp_allowlist())
 
     def test_agent_made_message_cant_approve_a_different_draft(self):

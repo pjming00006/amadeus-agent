@@ -114,14 +114,14 @@ class CommandTableTest(unittest.TestCase):
     def test_routing(self):
         self.assertEqual(self.send("/help"), h.HELP)
         self.assertEqual(self.send("/start"), h.HELP)
-        self.assertIn("is running", self.send("/status"))
+        self.assertTrue(self.send("/status").startswith("🟢 Host running\nHost: "))
         for text in ("hello there", "/new codex hi", "/agent", "/jobs", "/host", "/Usage@my_bot"):
             self.send(text)
         self.assertEqual([q["text"] for q in self.queued],
                          ["hello there", "/new codex hi", "/agent", "/jobs", "/host", "/Usage@my_bot"])
         self.queued.clear()
         self.state["Name"] = "stopped"
-        self.assertIn("/wake to start it", self.send("/host"))
+        self.assertEqual("💤 Host stopped\nHost: agent host\nSend /wake to start it.", self.send("/host"))
         self.assertEqual(self.queued, [], "/host doesn't queue or wake a stopped host")
 
 

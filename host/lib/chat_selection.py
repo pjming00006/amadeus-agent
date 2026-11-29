@@ -86,8 +86,8 @@ def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
     pairs = [(a, acct) for a in agents for acct in accounts.accounts_of(a)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
         state = dict(zip(pairs, pool.map(lambda pa: checker(*pa), pairs)))
-    lines = [f"This chat: {accounts.label(agent, account)} · "
-             f"conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
+    lines = ["🤖 Agents", f"Agent: {accounts.label(agent, account)}",
+             f"Conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
              f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)", "",
              "Accounts (▶ = this chat):"]
     for a in agents:

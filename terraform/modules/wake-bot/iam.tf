@@ -5,6 +5,13 @@ locals {
   account      = data.aws_caller_identity.current.account_id
   region       = data.aws_region.current.region
   function_arn = "arn:aws:lambda:${local.region}:${local.account}:function:${var.name}"
+  # Waiting new-repo requests (src/repo_create.py): plain String parameters only this function writes
+  # (the host role is denied it explicitly, chat.tf). Standard parameters: free.
+  repo_proposals_path = "/${var.name}/repo-proposals"
+  repo_proposals_arns = [
+    "arn:aws:ssm:${local.region}:${local.account}:parameter${local.repo_proposals_path}",
+    "arn:aws:ssm:${local.region}:${local.account}:parameter${local.repo_proposals_path}/*",
+  ]
 }
 
 data "aws_iam_policy_document" "assume_lambda" {
@@ -73,6 +80,14 @@ data "aws_iam_policy_document" "bot" {
       variable = "kms:ViaService"
       values   = ["ssm.${local.region}.amazonaws.com"]
     }
+  }
+
+  # ra-repo's requests: store, read, list (housekeeping) and delete (single use) the waiting ones.
+  # The admin token itself is under secrets/ (ReadOwnSecrets above).
+  statement {
+    sid       = "KeepRepoProposals"
+    actions   = ["ssm:GetParameter", "ssm:GetParametersByPath", "ssm:PutParameter", "ssm:DeleteParameter"]
+    resources = local.repo_proposals_arns
   }
 
   statement {
