@@ -895,12 +895,95 @@ a remote-agent PR you merge and deploy.
 |---|---|---|---|
 | 0 | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>` | normal work: edit, test, commit, push |
 | 0 + secrets | your repos that need real secrets | as tier 0 for development; secrets only in `/srv/agent/secrets/apps/<app>` | only through `sudo ra-app`, from a commit you approved; never secrets in `~` |
-| 1 | third-party code from the internet | no deploy key, not on the GitHub App/PAT; read-only pinned clone in `~/sandbox/<repo>` | static review first (install hooks, network calls, obfuscation, binaries); executed only through `ra-sandbox` (a follow-up; until then not at all) |
+| 1 | third-party code from the internet | no deploy key, not on the GitHub App/PAT; pinned, credential-free clone in `~/sandbox/OWNER__REPO` | only through `ra-sandbox`: static review reported to the owner, then bubblewrap with no secrets ([Third-party repos](#third-party-repos-ra-sandbox)); never given keys or tokens |
+| 2 | third-party code the host keeps running (the shared MCP servers) | added by PR with hash-locked deps | own `ra-mcp` user and systemd sandbox ([MCP.md](MCP.md#security-model)) |
 
 A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The
 rule ships to every agent in `host/lib/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
-`DEV_RULES`).
+`DEV_RULES`). Promoting a tier-1 repo to tier 2 means a PR, not a flag.
 
+### Third-party repos (ra-sandbox)
+
+The owner sometimes wants the agent to try a repo found online: a CLI, a scraper, a demo. That code is
+untrusted. The agent's own processes can read the CLI logins (`~/.claude*`, `~/.codex*`), deploy keys
+(`~/.ssh`), every clone in `~/workspace`, `~/agent-memory`, and the instance role's AWS credentials from
+the metadata endpoint (169.254.169.254). A `postinstall` script run directly on the host could take all of it.
+
+This is tier 1 in [Repo trust tiers](#repo-trust-tiers) above.
+
+**Flow** (`host/bin/ra-sandbox`; the rules are in `lib/agent-tasks.md` for chats and in `DEV_RULES` for dev jobs):
+
+1. `ra-sandbox fetch https://github.com/OWNER/REPO [--ref SHA|TAG]` makes a `--depth 1` HTTPS fetch into
+   `~/sandbox/OWNER__REPO`. It runs with no user/system git config (no credential helper, URL rewrites
+   or LFS filters), no prompts, https only, an empty hook template with `core.hooksPath=/dev/null`, and no
+   submodules. The commit lands in `~/sandbox/.meta/OWNER__REPO.json`, outside the repo dir, so the repo's code can't change it.
+   `--ref SHA` prints a warning (and the review repeats it): GitHub serves any commit of the repo's fork network
+   through the parent repo, so a SHA may exist only in someone's fork. A depth-1 fetch can't check that; prefer a tag or branch.
+2. `ra-sandbox review DIR` (`lib/sandbox_review.py`) reads the files without running anything. It prints a
+   checklist: install/build hooks (package.json lifecycle scripts, setup.py, unusual or in-tree pyproject
+   backends, Makefiles, `*.sh`, build.rs, binding.gyp, registry overrides in .npmrc/pip.conf), git/URL
+   dependencies, `curl | sh`, base64 blobs and decode-then-eval, binaries, network endpoints, symlinks that
+   leave the repo, and submodules. `run` refuses a repo that was never reviewed. The agent reports the findings
+   to the owner before the first run (a rule in the instructions; the code can't check it).
+3. `ra-sandbox run DIR [--net off|on] [--mem 1G] [--time 30m] -- CMD` runs CMD under bubblewrap (the AppArmor
+   `bwrap` profile, see "Codex sandbox" in [the host and its agents](#2-the-host-and-its-agents)):
+   - **Filesystem:** the repo at `/work` (rw), a scratch HOME `/home/sandbox` and `/tmp` from
+     `~/sandbox/.scratch/OWNER__REPO/` (pip/npm/cargo/go caches live there; it's wiped on re-fetch), the repo's `.git` read-only (so the code can't plant a `core.fsmonitor` or hook that a later `git` on the host would run; both are bound by an `O_NOFOLLOW` fd, so a `.git` symlink can't redirect the mount),
+     read-only `/usr` with `/usr/local/{bin,sbin}` hidden, and a short allowlist of `/etc` files (TLS roots,
+     loader cache, time zone). It also gets a generated `passwd`/`group`/`hosts`. Nothing under `/srv`, `/opt`, `/root`,
+     `/home`, the rest of `/etc`, other `~/sandbox` repos or the metadata is mounted. The environment is cleared.
+   - **Namespaces:** new user, PID, IPC, UTS, cgroup and network namespaces, all capabilities dropped,
+     `--new-session` (no TIOCSTI into the agent's terminal), `--die-with-parent`. `sudo` can't work in it
+     (no-new-privs, and no sudoers or setuid helpers it can reach).
+   - **Network:** the sandbox's network namespace only has `lo`, so with `--net off` (the default) nothing
+     leaves the sandbox: no route, so no DNS, no egress, no metadata endpoint. With `--net on` the namespace
+     stays the same. Only `lib/sandbox_relay.py` (inside, 127.0.0.1:3128) forwards to a Unix socket that's
+     bind-mounted in. Behind it, `lib/sandbox_net.py` (outside, a thread of `ra-sandbox`) is an HTTP CONNECT/
+     plain-HTTP proxy. It resolves the name itself and connects only if every address is public
+     (`ipaddress.is_global`, IPv4-mapped/NAT64 unwrapped) and the port is 80 or 443. It connects to the
+     address it checked. So 169.254.169.254 / `fd00:ec2::254`, the VPC (incl. its DNS), this host's
+     localhost services (MCP servers) and every other private range are refused, whatever the spelling
+     (`0xa9fea9fe`, octal, a DNS name pointing there). `http(s)_proxy` and npm's proxy settings point at
+     the relay; pip, npm, git, curl, cargo and go all use them. Each decision is logged to `.scratch/…/net.log`
+     (control characters escaped, hosts must be a DNS name or IP literal, so the sandbox can't forge log lines)
+     and counted at the end of the run. The proxy runs in ra-sandbox's process, outside the run's cgroup, so it
+     caps what the sandbox can make it hold: 32 connections at once (more are closed and counted) and 20 s for a
+     whole request head.
+   - **Limits:** with the agent's systemd user manager (lingering, enabled by `agentctl install`), each
+     run is a `systemd-run --user --scope` with `MemoryMax=--mem`, `MemorySwapMax=0`, `TasksMax=1024`
+     and `CPUWeight=50`, so a build can't push the chat or Remote Control into swap. Without the user
+     manager, ra-sandbox falls back to `RLIMIT_DATA` = `--mem` per process (not in total) and `RLIMIT_NPROC` =
+     the agent user's current task count + 512 (a fork bomb stops there). Always: `RLIMIT_CPU` = `--time` × CPUs
+     (it sums a process's threads; a safety net, the wall clock is the real limit), no core dumps, stdin is
+     `/dev/null`, and the wall-clock `--time` (default 30 min) after which the whole process group is killed (exit 124).
+
+Why a proxy and not pasta/slirp4netns or nftables: no root, no extra package, and the rule is "public
+addresses only", not just "not 169.254.169.254". pasta/slirp4netns would need their own egress filter
+for the metadata endpoint and the host's loopback. A host-wide nftables rule can't tell sandbox traffic
+from the agent's own (same uid), short of cgroup matching. The cost: only proxy-aware TCP to 80/443.
+Raw sockets, UDP, SSH remotes and other ports don't work. Pick the step that needs the network (usually
+the dependency install) and run the build and tests with `--net off`.
+
+What it doesn't cover: kernel bugs in user namespaces (bwrap shares the host kernel), CPU/disk exhaustion
+beyond the limits above (the repo dir and scratch are on the data volume; there is no quota), and the
+agent itself carelessly reading a planted symlink or copying output back into a tier-0 repo (the review
+lists symlinks and the instructions say not to). Native builds use `build-essential`, installed by
+`agentctl install`. Runtimes not in `/usr` (a newer Node, Rust) go into the scratch HOME from inside the
+sandbox with `--net on`. The 2 GB swap file (`ensure_swap`) is already there for builds and the agents together.
+The rules reach Telegram chats, scheduled tasks and dev jobs, but not Remote Control sessions (they only
+get the owner's `INSTRUCTIONS.md`). In Codex chats an exec-policy rule runs `ra-sandbox` outside Codex's own sandbox (bwrap can't nest, and
+`~/sandbox` isn't a Codex writable root). A running `ra-sandbox run` counts as busy for `agentctl idle-check`.
+
+Lingering is a wider change than ra-sandbox needs: the agent's user manager starts at boot, so the agent (or
+an injected prompt) could enable `~/.config/systemd/user` units or timers that start with the host, and
+`systemd-run --user` processes run outside `remote-agent-chat.service` (not stopped by its restart) and without a
+dev job's `RA_CLI_GUARD` PATH. That's no new privilege (same uid, same files), only persistence: the same
+"a script that runs it" gap as crontab-like tricks. Check `systemctl --user list-unit-files --state=enabled`
+as the agent if in doubt.
+
+Later option, not built: `ra-sandbox run --remote` on a throwaway CodeBuild build (more RAM, nothing of
+the host at all). The deployer's CodeBuild project has prod-apply rights, so this would need its own
+project, role (no permissions beyond logs) and source upload. That's a new deployer-stack change for a laptop apply.
 
 ### Tracing
 
@@ -1524,7 +1607,7 @@ doesn't keep the normal clock.
 `agentctl idle-check` (root, every 5 min) first applies the normal rule: idle since the newest of boot,
 `provider_last_activity` of the main provider **and** every `chat_fallback` provider (so a Telegram chat that
 continued on codex after a usage limit counts), the marker's owner activity (`at` of `chat`, `human_at` of
-`busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job or load meaning "now". If that doesn't stop
+`busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job, active `ra-app-*` unit, `ra-sandbox run` or load meaning "now". If that doesn't stop
 the host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no
 transcript (main or fallback agent) was written after it (60 s grace), there's no SSM session, dev job (`jobs/ACTIVE`) or load, at
 least `task_idle_stop_minutes` passed since the task **and** `idle_stop_minutes` since the owner's last
@@ -1645,6 +1728,7 @@ Everything after that goes through `make deploy`.
 | Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these six scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
+| Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
 | Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
@@ -1722,6 +1806,7 @@ passes $25 and $50 in a month.
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |
 | Hosted MCP OAuth logins (e.g. seats.aero Pro) | each CLI account: `~/.claude{,-work}/.credentials.json`, `$CODEX_HOME` (`~/.codex{,-work}`) | you, once per account ([MCP.md](MCP.md#log-in-to-seatsaero-pro-once-per-account)) |
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
+| Third-party repos (clones, metadata + review, scratch HOME/caches, net log) | `~/sandbox/OWNER__REPO`, `~/sandbox/.meta/`, `~/sandbox/.scratch/` on the EBS volume | `ra-sandbox fetch/review/run` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
 | Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-repo/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
 | Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

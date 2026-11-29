@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""ra-sandbox: fetch, review and run third-party GitHub repos without exposing this host's secrets.
+
+  ra-sandbox fetch <github-url> [--ref SHA|TAG|BRANCH] [--force]
+  ra-sandbox review <dir>
+  ra-sandbox run <dir> [--net off|on] [--mem 1G] [--time 30m] -- CMD...
+  ra-sandbox list
+
+fetch   Shallow HTTPS clone with no credentials (no git config, no credential helper, no
+        prompts, https only) into ~/sandbox/<owner>__<repo>: no hooks (empty template,
+        core.hooksPath=/dev/null), no submodules, no LFS filters. The pinned commit goes to
+        ~/sandbox/.meta/<owner>__<repo>.json (outside the repo dir, so the repo's code can't edit it).
+review  Static checklist (lib/sandbox_review.py) of what to read before anything runs; saved
+        next to the metadata. `run` refuses a repo that was never reviewed.
+run     CMD inside bubblewrap: the repo dir at /work (read-write), a scratch HOME at
+        /home/sandbox (~/sandbox/.scratch/<name>/home: pip/npm/cargo/go caches live there) and
+        /tmp, the repo's .git read-only, read-only /usr and a short list of /etc files. Nothing else of the host: no ~/.ssh,
+        agent CLI logins, ~/workspace, ~/agent-memory, /srv/agent/secrets, /opt, /usr/local/bin.
+        New user, PID, IPC, UTS, cgroup and network namespaces; all capabilities dropped; a new
+        session (no terminal injection); dies with ra-sandbox.
+        Network: the sandbox's own namespace has loopback only. --net off (default): nothing else.
+        --net on: http(s)_proxy=127.0.0.1:3128, relayed to lib/sandbox_net.py outside, which only
+        connects to public addresses on ports 80/443 (never 169.254.169.254, the VPC or this host's
+        localhost); each connection is logged to ~/sandbox/.scratch/<name>/net.log.
+        Limits: --mem (default 1G; cgroup MemoryMax with no swap via `systemd-run --user` when the
+        user manager runs, else RLIMIT_DATA per process), --time wall clock (default 30m, then
+        killed; also RLIMIT_CPU), and a lower CPU weight under systemd. 0 disables a limit.
+        Exit status: CMD's, 124 on timeout, 2 usage/refused.
+list    The fetched repos and their pinned commits.
+
+Background and the trust tiers: docs/ARCHITECTURE.md "Third-party repos (ra-sandbox)".
+RA_SANDBOX_ROOT overrides ~/sandbox (tests).
+"""
+
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+LIB = pathlib.Path(__file__).resolve().parent.parent / "lib"
+sys.path.insert(0, str(LIB))
+import sandbox_net  # noqa: E402
+import sandbox_review  # noqa: E402
+
+ROOT = pathlib.Path(os.environ.get("RA_SANDBOX_ROOT") or pathlib.Path.home() / "sandbox")
+GITHUB_RE = re.compile(r"^(?:https://)?(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
+                       r"([A-Za-z0-9_.-]{1,100}?)(?:\.git)?/?$")
+REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*__[A-Za-z0-9_.-]+$")
+PROXY_PORT = 3128
+# GitHub serves any commit of a repo's fork network by SHA through the parent repo, so a SHA fetched from
+# github.com/popular/tool may exist only in someone's fork. Not checked (a shallow fetch can't), only flagged.
+SHA_WARNING = ("fetched by commit SHA: GitHub also serves commits that exist only in a fork of this repo, so "
+               "this commit may not be the project's own. Prefer a tag or branch, or confirm the SHA on the repo's page.")
+# Without the cgroup (no user manager): at most this many more processes/threads than the agent user
+# already has (RLIMIT_NPROC counts all of the uid's tasks on the host, not just the sandbox's).
+FALLBACK_NPROC = 512
+INNER_WORK = "/work"
+INNER_HOME = "/home/sandbox"
+INNER_RA = "/ra-sandbox"
+# Read-only /etc entries a build needs (TLS roots, the loader cache, locale/time, interpreters' config).
+# Not python3.12: its sitecustomize is apport's crash hook, which needs apt and /var.
+ETC = ["alternatives", "ssl", "ca-certificates", "ca-certificates.conf", "ld.so.cache", "ld.so.conf",
+       "ld.so.conf.d", "localtime", "timezone", "nsswitch.conf", "mime.types", "gai.conf", "host.conf",
+       "protocols", "services", "os-release", "lsb-release", "debian_version", "python3",
+       "perl", "magic", "magic.mime", "inputrc", "bash.bashrc", "profile", "gitconfig", "xml", "sgml", "java-21-openjdk"]
+
+
+class Refused(Exception):
+    pass
+
+
+def die(msg, code=2):
+    print(f"ra-sandbox: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def meta_path(name):
+    return ROOT / ".meta" / f"{name}.json"
+
+
+def load_meta(name):
+    try:
+        return json.loads(meta_path(name).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save_meta(name, meta):
+    path = meta_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def parse_github(url):
+    m = GITHUB_RE.match(url.strip())
+    if not m or m.group(2) in (".", "..") or m.group(2).startswith("."):
+        raise Refused(f"not a github.com repo URL: {url!r} (https://github.com/OWNER/REPO)")
+    return m.group(1), m.group(2)
+
+
+def repo_dir(arg):
+    """The fetched repo a `review`/`run` argument names: a direct child of ROOT with metadata."""
+    p = pathlib.Path(arg)
+    if not p.is_absolute() and not p.exists() and NAME_RE.match(arg):
+        p = ROOT / arg  # bare name
+    if p.is_symlink():
+        raise Refused(f"{arg} is a symlink")
+    real = p.resolve()
+    root = ROOT.resolve()
+    if real.parent != root or not NAME_RE.match(real.name) or not real.is_dir():
+        raise Refused(f"{arg} is not a repo fetched by ra-sandbox (expected {root}/<owner>__<repo>)")
+    meta = load_meta(real.name)
+    if meta is None:
+        raise Refused(f"no metadata for {real.name}: fetch it with ra-sandbox fetch")
+    return real, meta
+
+
+# ---- fetch ------------------------------------------------------------------------------------
+
+def git_env(home):
+    """No user/system config (credential helpers, url rewrites, LFS filters), no prompts, no ssh."""
+    return {"PATH": "/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false",
+            "SSH_ASKPASS": "/bin/false", "GIT_SSH_COMMAND": "/bin/false", "GIT_PROTOCOL_FROM_USER": "0",
+            "GIT_ALLOW_PROTOCOL": "https"}
+
+
+def git(args, env, cwd=None):
+    r = subprocess.run(["git", *args], env=env, cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Refused(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[-500:]}")
+    return r.stdout.strip()
+
+
+def cmd_fetch(a):
+    owner, repo = parse_github(a.url)
+    if a.ref and not REF_RE.match(a.ref):
+        raise Refused(f"bad --ref {a.ref!r}")
+    name = f"{owner}__{repo}"
+    dest = ROOT / name
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if dest.exists() or dest.is_symlink():
+        if not a.force:
+            raise Refused(f"{dest} exists (--force replaces it)")
+        if dest.is_symlink():
+            dest.unlink()
+        else:
+            shutil.rmtree(dest)
+    url = f"https://github.com/{owner}/{repo}.git"
+    with tempfile.TemporaryDirectory(prefix="ra-sandbox-git-") as home:
+        env = git_env(home)
+        try:
+            git(["init", "--quiet", "--template=", str(dest)], env)
+            for k, v in (("core.hooksPath", "/dev/null"), ("credential.helper", ""), ("protocol.allow", "never"),
+                         ("protocol.https.allow", "always"), ("submodule.recurse", "false"),
+                         ("fetch.recurseSubmodules", "false"), ("transfer.fsckObjects", "true"),
+                         ("core.fsmonitor", "false"), ("http.followRedirects", "initial")):
+                git(["config", k, v], env, cwd=dest)
+            git(["remote", "add", "origin", url], env, cwd=dest)
+            git(["fetch", "--quiet", "--depth", "1", "--no-tags", "--no-recurse-submodules", "origin",
+                 a.ref or "HEAD"], env, cwd=dest)
+            git(["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", "FETCH_HEAD"], env, cwd=dest)
+            sha = git(["rev-parse", "HEAD"], env, cwd=dest)
+        except Refused:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+    if a.ref and SHA_RE.match(a.ref) and sha != a.ref:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise Refused(f"fetched {sha}, not the requested {a.ref}")
+    meta = {"url": f"https://github.com/{owner}/{repo}", "ref": a.ref, "sha": sha, "fetched_at": now_iso(),
+            "reviewed_at": None, "runs": 0}
+    save_meta(name, meta)
+    shutil.rmtree(ROOT / ".scratch" / name, ignore_errors=True)  # a fresh fetch starts with a fresh HOME
+    print(f"fetched {meta['url']} at {sha}\n  -> {dest}")
+    if a.ref and SHA_RE.match(a.ref):
+        print(f"warning: {SHA_WARNING}")
+    print(f"next: ra-sandbox review {dest}")
+    return 0
+
+
+# ---- review -----------------------------------------------------------------------------------
+
+def cmd_review(a):
+    d, meta = repo_dir(a.dir)
+    text = sandbox_review.render(sandbox_review.scan(d), meta)
+    out = ROOT / ".meta" / f"{d.name}.review.txt"
+    out.write_text(text)
+    meta["reviewed_at"] = now_iso()
+    save_meta(d.name, meta)
+    sys.stdout.write(text)
+    print(f"(saved to {out})")
+    return 0
+
+
+def cmd_list(_a):
+    for p in sorted((ROOT / ".meta").glob("*.json")) if (ROOT / ".meta").is_dir() else []:
+        m = load_meta(p.stem) or {}
+        print(f"{p.stem}  {m.get('sha', '?')[:12]}  fetched {m.get('fetched_at')}  "
+              f"reviewed {m.get('reviewed_at') or 'never'}  runs {m.get('runs', 0)}")
+    return 0
+
+
+# ---- run --------------------------------------------------------------------------------------
+
+def parse_size(text):
+    m = re.fullmatch(r"(\d+)([KMG]?)", text.strip().upper())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad size {text!r} (e.g. 512M, 1G, 0 = no limit)")
+    return int(m.group(1)) * {"": 1, "K": 1 << 10, "M": 1 << 20, "G": 1 << 30}[m.group(2)]
+
+
+def parse_duration(text):
+    m = re.fullmatch(r"(\d+)([smh]?)", text.strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError(f"bad duration {text!r} (e.g. 90s, 30m, 2h, 0 = no limit)")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+
+
+def system_mounts():
+    """Read-only /usr with the merged-/usr symlinks, a few /etc files, host tools hidden."""
+    args = ["--ro-bind", "/usr", "/usr", "--tmpfs", "/usr/local/bin", "--tmpfs", "/usr/local/sbin"]
+    for d in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
+        p = pathlib.Path("/", d)
+        if p.is_symlink():
+            args += ["--symlink", os.readlink(p), f"/{d}"]
+        elif p.is_dir():
+            args += ["--ro-bind", str(p), f"/{d}"]
+    for e in ETC:
+        args += ["--ro-bind-try", f"/etc/{e}", f"/etc/{e}"]
+    return args
+
+
+def sandbox_env(net):
+    env = {"PATH": f"{INNER_HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin", "HOME": INNER_HOME, "USER": "sandbox",
+           "LOGNAME": "sandbox", "SHELL": "/bin/sh", "LANG": "C.UTF-8", "TERM": os.environ.get("TERM", "dumb"),
+           "TMPDIR": "/tmp", "XDG_CACHE_HOME": f"{INNER_HOME}/.cache", "PIP_CACHE_DIR": f"{INNER_HOME}/.cache/pip",
+           "npm_config_cache": f"{INNER_HOME}/.npm", "CARGO_HOME": f"{INNER_HOME}/.cargo",
+           "GOPATH": f"{INNER_HOME}/go", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "RA_SANDBOX": "1"}
+    if net:
+        proxy = f"http://127.0.0.1:{PROXY_PORT}"
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "npm_config_proxy",
+                  "npm_config_https_proxy"):
+            env[k] = proxy
+        env["no_proxy"] = env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    return env
+
+
+def bwrap_argv(fds, scratch, runtime, net, cmd):
+    """fds: open O_PATH fds of the repo dir and its .git (or None), bound by fd so no symlink can redirect them."""
+    uid, gid = os.getuid(), os.getgid()
+    (runtime / "passwd").write_text(f"root:x:0:0::/:/usr/sbin/nologin\nsandbox:x:{uid}:{gid}::{INNER_HOME}:/bin/sh\n")
+    (runtime / "group").write_text(f"root:x:0:\nsandbox:x:{gid}:\n")
+    (runtime / "hosts").write_text("127.0.0.1 localhost sandbox\n::1 localhost\n")
+    argv = ["bwrap", "--unshare-all", "--hostname", "sandbox", "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL", "--clearenv"]
+    for k, v in sandbox_env(net).items():
+        argv += ["--setenv", k, v]
+    argv += system_mounts()
+    argv += ["--ro-bind", str(runtime / "passwd"), "/etc/passwd", "--ro-bind", str(runtime / "group"), "/etc/group",
+             "--ro-bind", str(runtime / "hosts"), "/etc/hosts",
+             "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/dev/shm", "--dir", "/run", "--dir", "/var/tmp",
+             "--bind", str(scratch / "home"), INNER_HOME, "--bind", str(scratch / "tmp"), "/tmp",
+             "--bind-fd", str(fds[0]), INNER_WORK]
+    if fds[1] is not None:
+        # Read-only .git: code in the sandbox must not plant core.fsmonitor/hooksPath/aliases that a later
+        # `git` on the host would run.
+        argv += ["--ro-bind-fd", str(fds[1]), f"{INNER_WORK}/.git"]
+    argv += ["--chdir", INNER_WORK]
+    if net:
+        argv += ["--ro-bind", str(LIB / "sandbox_relay.py"), f"{INNER_RA}/relay.py",
+                 "--bind", str(runtime / "proxy.sock"), f"{INNER_RA}/proxy.sock"]
+        argv += ["--", "/bin/sh", "-c",
+                 f'/usr/bin/python3 -I {INNER_RA}/relay.py {PROXY_PORT} {INNER_RA}/proxy.sock || exit 125; exec "$@"',
+                 "ra-sandbox", *cmd]
+    else:
+        argv += ["--", *cmd]
+    return argv
+
+
+def open_binds(alt):
+    """O_PATH fds of the repo dir and its .git; refuses a .git that is a symlink or not a directory."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    wfd = os.open(work, flags)
+    try:
+        gfd = os.open(".git", flags, dir_fd=wfd)
+    except FileNotFoundError:
+        gfd = None
+    except OSError:
+        os.close(wfd)
+        raise Refused(f"{work}/.git is not a directory (a symlink?); fetch the repo again with --force")
+    return wfd, gfd
+
+
+def user_systemd_env():
+    env = dict(os.environ)
+    if not env.get("XDG_RUNTIME_DIR") and os.path.isdir(f"/run/user/{os.getuid()}"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    return env
+
+
+def have_user_systemd(env):
+    if os.environ.get("RA_SANDBOX_NO_SYSTEMD") or not shutil.which("systemd-run"):
+        return False
+    try:
+        r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], env=env,
+                           capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def user_tasks():
+    """Threads (what RLIMIT_NPROC counts) of processes whose real uid is ours."""
+    uid, n = str(os.getuid()), 0
+    for p in pathlib.Path("/proc").glob("[0-9]*/status"):
+        try:
+            fields = dict(line.split(":", 1) for line in p.read_text().splitlines() if ":" in line)
+        except OSError:
+            continue
+        if fields.get("Uid", "").split()[:1] == [uid]:
+            n += int(fields.get("Threads", "1").strip() or 1)
+    return n
+
+
+def limit_prefix(mem, seconds, env):
+    """systemd-run --user scope (cgroup memory/pids/CPU weight) when available, else prlimit (per-process
+    memory, processes); plus RLIMIT_CPU of --time × CPUs (it counts all of a process's threads; the wall clock
+    is what really stops a run)."""
+    prefix, how = [], "rlimit"
+    if have_user_systemd(env):
+        prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "CPUWeight=50",
+                  "-p", "TasksMax=1024"]
+        if mem:
+            prefix += ["-p", f"MemoryMax={mem}", "-p", "MemorySwapMax=0"]
+        prefix.append("--")
+        how = "cgroup"
+    pl = ["prlimit", "--core=0"]
+    if seconds:
+        pl.append(f"--cpu={seconds * (os.cpu_count() or 1)}")
+    if how == "rlimit":
+        # RLIMIT_NPROC counts every process of this uid in the sandbox's user namespace; without it a fork
+        # bomb would have no cap at all here.
+        pl.append(f"--nproc={user_tasks() + FALLBACK_NPROC}")
+        if mem:
+            pl.append(f"--data={mem}")
+    return prefix + pl + ["--"], how
+
+
+def cmd_run(a):
+    if not a.cmd:
+        raise Refused("nothing to run: ra-sandbox run DIR [options] -- CMD...")
+    work, meta = repo_dir(a.dir)
+    if not meta.get("reviewed_at"):
+        raise Refused(f"{work.name} was never reviewed: run `ra-sandbox review {work}` and report it to the owner first")
+    if not shutil.which("bwrap"):
+        raise Refused("bubblewrap (bwrap) is not installed")
+    name = work.name
+    scratch = ROOT / ".scratch" / name
+    for sub in ("home", "tmp"):
+        (scratch / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
+    net = a.net == "on"
+    env = user_systemd_env()
+    prefix, how = limit_prefix(a.mem, a.time, env)
+    proxy = None
+    log = None
+    with tempfile.TemporaryDirectory(prefix="ra-sandbox-") as rt:
+        runtime = pathlib.Path(rt)
+        if net:
+            log = open(scratch / "net.log", "a", buffering=1)
+            log.write(f"--- {now_iso()} {sandbox_net.printable(' '.join(a.cmd), 200)}\n")
+            proxy = sandbox_net.Proxy(runtime / "proxy.sock", log=lambda line: log.write(line + "\n")).start()
+        fds = open_binds(alt)
+        argv = prefix + bwrap_argv(fds, scratch, runtime, net, a.cmd)
+        meta["runs"] = int(meta.get("runs") or 0) + 1
+        meta["last_run"] = {"at": now_iso(), "cmd": a.cmd[:20], "net": a.net}
+        save_meta(name, meta)
+        print(f"ra-sandbox: {name} @ {meta['sha'][:12]}  net={a.net}  mem={a.mem or 'unlimited'} ({how})  "
+              f"time={a.time or 'unlimited'}s", file=sys.stderr)
+        # stdin: /dev/null, so code in the sandbox never holds the terminal of an attached owner session.
+        proc = subprocess.Popen(argv, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                pass_fds=[f for f in fds if f is not None])
+        for f in fds:
+            if f is not None:
+                os.close(f)
+        try:
+            code = proc.wait(timeout=a.time or None)
+        except subprocess.TimeoutExpired:
+            print(f"ra-sandbox: time limit ({a.time}s) reached; killing", file=sys.stderr)
+            kill_group(proc)
+            code = 124
+        except KeyboardInterrupt:
+            kill_group(proc)
+            code = 130
+        finally:
+            if proxy:
+                proxy.stop()
+                print(f"ra-sandbox: network: {proxy.allowed} connection(s) allowed, {proxy.refused} refused "
+                      f"(log: {scratch / 'net.log'})", file=sys.stderr)
+                log.close()
+    return code
+
+
+def kill_group(proc):
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            proc.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="ra-sandbox", description="Fetch, review and run third-party repos in a sandbox.")
+    sub = ap.add_subparsers(dest="command", required=True)
+    f = sub.add_parser("fetch", help="shallow, credential-free clone into ~/sandbox/<owner>__<repo>")
+    f.add_argument("url")
+    f.add_argument("--ref", help="commit SHA (40 hex), tag or branch; default: the default branch")
+    f.add_argument("--force", action="store_true", help="replace an existing fetch")
+    r = sub.add_parser("review", help="static checklist before anything runs")
+    r.add_argument("dir")
+    sub.add_parser("list", help="fetched repos")
+    n = sub.add_parser("run", help="run CMD in the sandbox (after `--`)")
+    n.add_argument("dir")
+    n.add_argument("--net", choices=("off", "on"), default="off")
+    n.add_argument("--mem", type=parse_size, default=parse_size("1G"))
+    n.add_argument("--time", type=parse_duration, default=parse_duration("30m"))
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = []
+    if argv[:1] == ["run"] and "--" in argv:  # everything after the first `--` is the command, verbatim
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1:]
+    a = ap.parse_args(argv)
+    a.cmd = cmd
+    try:
+        return {"fetch": cmd_fetch, "review": cmd_review, "run": cmd_run, "list": cmd_list}[a.command](a)
+    except Refused as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

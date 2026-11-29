@@ -80,6 +80,9 @@ host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py insta
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
                             except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
+host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
+                            checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
+                            netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them (a new dev
                             session per fix round; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
