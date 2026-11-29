@@ -1,0 +1,2134 @@
+#!/usr/bin/python3 -I
+"""ra-app: run the owner's own apps that need real secrets (bank, Google, ...) without the agent ever
+reading those secrets or running code the owner hasn't approved.
+
+  sudo ra-app --list                   the apps this host knows (host/apps/<app>.json in the bundle)
+  sudo ra-app APP status               pinned commit, secrets (names only), inputs, pending requests, last runs
+  sudo ra-app APP update               fetch origin, propose the new commit in Telegram (Approve / Discard)
+  sudo ra-app APP VERB [OPTIONS]       run one of the manifest's verbs:
+                                         read verbs run at once and print their (redacted) output;
+                                         approve verbs run their dry run, then wait for the owner's tap
+                                         in Telegram before the apply step runs with the dry run's code
+  sudo ra-app APP put-file NAME < FILE give the app one of its declared input files (e.g. a review plan)
+  sudo ra-app --list-pending           requests waiting for the owner;  --discard ID  drops one
+  ra-app --approval < TOKEN            apply a signed Telegram approval (the chat bridge runs this)
+Owner only (an SSM shell or SSM Run Command, never the agent):
+  ra-app --install                     users and directories for every manifest (agentctl install runs it)
+  ra-app --key APP                     create/print the app's own read-only deploy key (make app-add)
+  ra-app --transfer-key                the host's public key for secret uploads (make app-secret)
+  ra-app --secret-chunk TID I DATA     one piece of an encrypted secret upload (make app-secret)
+  ra-app --secret-commit APP NAME TID COUNT PEER   decrypt and store it (make app-secret)
+
+Manifests: /opt/remote-agent/apps/<app>.json, from host/apps/ in the root-owned bundle (only a deploy changes
+them). validate_manifest() is the schema: repo + branch, python version + requirements file, the secrets
+(each one file), how they reach the app (env values, secret file paths, files placed in the checkout), the data
+directories, the input files the agent may supply, and a fixed list of verbs mapped to argv. Nothing else runs:
+argv starts with the app's own venv python, options are only the manifest's (each value matched by its regex),
+no other arguments.
+
+Code pinning. The app never runs from ~/workspace: `update` fetches origin/<branch> as root into a root-owned
+bare repo (/srv/agent/apps/<app>/repo.git) with the app's OWN read-only deploy key (--key; the agent's write key
+lives in ~/.ssh, where the agent could swap it), and proposes the new commit in Telegram with its commit list,
+diffstat and a GitHub compare link. Only a signed tap pins it (state.json). Each run exports exactly the pinned
+commit (git archive) into a fresh run directory; the venv is built from that commit's requirements file when it
+is approved (pip runs as the app user, never as root, then the venv is handed to root, read-only).
+
+Isolation. Each app has its own system user ra-app-<app> (no login, no home). Runs go through systemd-run with a
+hardened sandbox (no new privileges, read-only system, /srv/agent/home, /srv/agent/secrets, /etc/remote-agent
+and the trace dirs inaccessible, no instance metadata endpoint, only the run and data dirs writable). Secrets
+are read by root and handed over per run: env values through a root-only EnvironmentFile that systemd reads
+before the sandbox starts (never argv or the unit's properties, which any user can list), secret files written
+into the run directory by a child that has dropped to the app user. After the run, files marked "writeback"
+(e.g. refreshed tokens) are read back as the app user, checked and stored; then the run directory is removed.
+Output that goes back to the caller has every injected secret value replaced by [redacted] (best effort: the
+full values, JSON string leaves and long lines of multi-line secrets).
+
+Approvals use the email approval key and the wake-bot Lambda like ra-drive's shares, in their own signing domain
+("ra-app-approval/v1"): the request is frozen in pending/<id>.json, shown with Approve / Discard, the Lambda signs
+the tap with the sha256 of the message the owner saw, the bridge runs --approval, root checks signature, expiry,
+single use and that the owner saw exactly this request's preview. An approve verb's request also records the
+pinned commit and the sha256 of the inputs it reads: if either changed since the dry run, the apply is refused.
+
+Files (root 0700 unless noted):
+  /srv/agent/secrets/apps/<app>/NAME   the app's secrets (0600, owned by the app user; make app-secret)
+  /srv/agent/secrets/ra-app/           approval/state: <app>/state.json (pinned sha), <app>/runs.jsonl,
+                                       <app>/deploy_key, pending/, transfer.key + transfer/, ra-app.log
+  /srv/agent/apps/<app>/               root:ra-app-<app> 0750: repo.git (root), venvs/ (root, read-only),
+                                       data/ (the app user's, 0700), run/ (only during a run)
+
+Runs as root: stdlib only, isolated mode (-I); nothing from the bundle or the agent's home is imported. The
+laptop side of make app-secret loads this file for dh_keypair/dh_shared/seal_secret (stdlib only).
+"""
+
+import base64
+import datetime
+import fcntl
+import hashlib
+import hmac
+import io
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import unicodedata
+
+BUNDLE = "/opt/remote-agent"
+MANIFEST_DIR = BUNDLE + "/apps"
+SECRETS_DIR = "/srv/agent/secrets"
+APPS_DIR = "/srv/agent/apps"
+ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl install)
+AGENT_USER = "agent"
+USER_PREFIX = "ra-app-"
+GITHUB_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"  # agentctl's pin
+
+MAX_PENDING = 10                 # requests waiting at once (all apps)
+MAX_PROPOSALS_PER_DAY = 30       # proposals per rolling 24 h (each one is a Telegram message)
+UPDATE_TTL = 24 * 3600           # an update request not approved by then is dropped
+APPROVAL_TTL = 3600              # the Lambda's signature is valid this long (ra-email's bound too)
+USED_KEEP = 7 * 86400            # how long used requests' metadata stays (replay answers, audit)
+PREVIEW_LIMIT = 3900             # Telegram message size, in UTF-16 code units
+NOTICE_OUTPUT = 2500             # characters of (redacted) apply output in the outcome notice
+MAX_OUTPUT = 200_000             # characters of (redacted) output printed to the caller
+MAX_CAPTURE = 8 * 1024 * 1024    # bytes of app output kept (the rest is cut off at the start)
+MAX_ARCHIVE = 200 * 1024 * 1024  # bytes of the pinned commit's tree
+MAX_COMMITS = 20                 # commit lines in an update proposal
+MAX_STAT = 15                    # diffstat lines in an update proposal
+MAX_CHUNK = 16_000               # base64 characters per secret upload piece (one SSM command each)
+MAX_CHUNKS = 64
+RUNS_SHOWN = 10
+MIN_REDACT = 6                   # shorter secret values aren't redacted (they'd blank ordinary words)
+
+APP_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")
+REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
+BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+SECRET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
+VERB_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
+OPTION_NAME = re.compile(r"--[a-z][a-z0-9-]{0,31}")
+PATH_PART = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}")
+SHA = re.compile(r"[0-9a-f]{40}")
+CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,63}")  # never starts with "-" (no option smuggling)
+REQUEST_ID = re.compile(r"[0-9a-f]{12}")
+REQUEST_HASH = re.compile(r"[0-9a-f]{32}")
+TRANSFER_ID = re.compile(r"[0-9a-f]{16}")
+B64 = re.compile(r"[A-Za-z0-9+/=]{1,%d}" % MAX_CHUNK)
+ACTIONS = ("approve", "discard")
+SIGNING_DOMAIN = "ra-app-approval/v1"  # ra-drive's shares: "ra-drive-share/v1", ra-email's: "ra-email-approval/v1"
+BUILTIN_VERBS = frozenset({"status", "update", "put-file", "help"})
+RESERVED_ENV = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "IFS", "ENV", "BASH_ENV"})
+RESERVED_ENV_PREFIXES = ("LD_", "PYTHON", "SYSTEMD_", "RA_", "GIT_", "SSH_", "SUDO_", "BASH_FUNC_")
+SANDBOX_HIDDEN = ("-/srv/agent/home", "-/srv/agent/secrets", "-/etc/remote-agent", "-/srv/agent/traces",
+                  "-/opt/remote-agent.old", "-/opt/remote-agent.bad", "-/root")
+
+
+class Refused(Exception):
+    """A policy refusal (bad input, not allowed, not approved): exit 3, nothing done."""
+
+
+class Failed(Exception):
+    """Setup trouble, git/pip/systemd failures: exit 1."""
+
+
+class ManifestError(Failed):
+    """host/apps/<app>.json doesn't pass validate_manifest()."""
+
+
+# ---- trace events (docs/ARCHITECTURE.md "Tracing"): one action event per run, metadata only ------------
+# The same block is in ra-email, ra-mail and ra-drive (tests/test_tracing.py checks): they run as root with
+# `python3 -I`, so they can't import host/lib/tracing.py. Written by root to TRACE_DIR (root:root 0755, files
+# 0644: the agent can read them, not forge or delete them). RA_TRACE_ID comes through sudo (env_keep in
+# agentctl's sudoers) and only correlates (the agent could set any id); missing or malformed -> null.
+# Never content: no bodies, subjects, file names or full addresses. A write failure only warns.
+TRACE_DIR = "/srv/agent/traces/actions"
+TRACE_TZ = "America/Los_Angeles"
+TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
+TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
+# Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
+# and addresses are blanked (so a file or address can't steer the code); first match wins.
+TRACE_REASONS = (("not_root", r"needs root"),
+                 ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner"),
+                 ("not_owner", r"only for the owner"),
+                 ("blocked_file", r"\(executables, scripts\)|an executable or script|looks like a secret|"
+                                  r"files under .* are never|blocked"),
+                 ("rate_limit", r"rate limit|already waiting"),
+                 ("approval", r"signature|expired|already (applied|approved)|isn't pending|doesn't match|\btaps?\b"),
+                 ("attachment", r"\battach"), ("recipient", r"\baddress|recipient|allowlist"),
+                 ("subject", r"\bsubject\b"), ("body", r"\bbody\b"), ("not_verified", r"\bverified\b"),
+                 ("too_large", r"larger than|too long|too large|at most"),
+                 ("not_found", r"not found|no such|isn't a|no file|doesn't exist"),
+                 ("network", r"can't reach|couldn't reach|timed out"), ("api", r"failed \(|refused it|didn't take"))
+TRACE_BLANK = re.compile(r"(?<!\w)'[^'\n]*'(?!\w)|\"[^\"\n]*\"|(?<![\w-])/[^\s:;,)]+|\S+@\S+")
+TRACE_DOMAIN = re.compile(r"(?=.{1,100}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+
+
+def trace(action=None, outcome=None, reason=None, **meta):
+    """Note this run's action (later calls refine it); meta: counts, sizes, domains, ids only."""
+    if action:
+        TRACE["action"] = action
+    if outcome:
+        TRACE["outcome"] = outcome
+    if reason:
+        TRACE["reason"] = reason
+    TRACE.setdefault("meta", {}).update(meta)
+
+
+def trace_domains(addrs):
+    """Recipient domains that look like hostnames (anything else, e.g. unvalidated input, is dropped)."""
+    out = {a.rsplit("@", 1)[-1].lower() for a in addrs if isinstance(a, str) and "@" in a}
+    return sorted(d for d in out if TRACE_DOMAIN.fullmatch(d))
+
+
+def trace_ext(name):
+    ext = os.path.splitext(name or "")[1].lower()
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else None
+
+
+def trace_reason(error):
+    text = TRACE_BLANK.sub(" ", str(error)).lower()
+    return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
+
+
+def trace_write(tool, code, error=None):
+    """Append this run's action event (if one was noted). code: the exit code. Never raises."""
+    try:
+        if not TRACE.get("action"):
+            return
+        outcome = TRACE.get("outcome") or "ok"
+        if code:
+            outcome = "refused" if code == 3 else "error"
+        reason = trace_reason(error) if error is not None else TRACE.get("reason")
+        try:
+            import zoneinfo
+            now = datetime.datetime.now(zoneinfo.ZoneInfo(TRACE_TZ))
+        except Exception:  # noqa: BLE001
+            now = datetime.datetime.now().astimezone()
+        tid = os.environ.get("RA_TRACE_ID") or ""
+        event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
+                 "trace_id": tid if TRACE_ID.fullmatch(tid) else None, "type": "action", "writer": "root",
+                 "tool": tool, "action": TRACE["action"], "outcome": outcome, "reason": reason,
+                 "meta": TRACE.get("meta") or {}}
+        line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()
+        if not os.path.isdir(TRACE_DIR):
+            os.makedirs(TRACE_DIR, 0o755, exist_ok=True)
+            os.chmod(TRACE_DIR, 0o755)
+        fd = os.open(os.path.join(TRACE_DIR, f"{now:%Y-%m-%d}.jsonl"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            os.fchmod(fd, 0o644)  # whatever the caller's umask (sudo merges it in): the agent must read it
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception as e:  # noqa: BLE001 (tracing must never change what the tool did or its exit code)
+        print(f"{tool}: warning: couldn't write the trace event ({e.__class__.__name__}: {e})", file=sys.stderr)
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+def path(*parts):
+    return os.path.join(SECRETS_DIR, *parts)
+
+
+def state_root():
+    return path("ra-app")
+
+
+def state_dir(app):
+    return path("ra-app", app)
+
+
+def secret_dir(app):
+    return path("apps", app)
+
+
+def app_dir(app):
+    return os.path.join(APPS_DIR, app)
+
+
+def data_dir(app):
+    return os.path.join(app_dir(app), "data")
+
+
+def need_owner(what):
+    """sudo sets SUDO_USER itself; the agent's rule has no SETENV. The owner's SSM shell is ssm-user or root."""
+    if os.environ.get("SUDO_USER") == AGENT_USER:
+        raise Refused(f"{what} is only for the owner, from an SSM shell or `make app-...` on the laptop")
+
+
+# ---- root-only files (as ra-drive) -------------------------------------------------------------------
+
+def check_private(p, kind, owners=None):
+    """Ours (root) or one of `owners`, not a symlink, not group/other-accessible (for secrets) or writable."""
+    st = os.lstat(p)
+    ok_type = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+    allowed = {os.geteuid()} | set(owners or ())
+    if not ok_type or st.st_uid not in allowed or st.st_mode & 0o077:
+        raise Failed(f"{p}: must be a private {kind} (0600/0700) owned by root or the app user; not using it")
+
+
+def ensure_dir(p, owner=None, mode=0o700):
+    """A private directory (created if missing), parents under SECRETS_DIR root 0700."""
+    if not os.path.lexists(p):
+        parent = os.path.dirname(p)
+        if parent and parent != p and not os.path.lexists(parent):
+            ensure_dir(parent)
+        os.mkdir(p, mode)
+    if owner is not None and is_root():
+        os.chown(p, owner[0], owner[1], follow_symlinks=False)
+    check_private(p, "dir", [owner[0]] if owner else None)
+    os.chmod(p, mode)
+    return p
+
+
+def write_private(p, data, mode=0o600, owner=None):
+    """Atomically replace p with data, created with `mode` (never readable by others first)."""
+    tmp = f"{p}.tmp{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        if owner is not None and is_root():
+            os.fchown(fd, owner[0], owner[1])
+        with os.fdopen(fd, "wb") as f:
+            f.write(data.encode("utf-8") if isinstance(data, str) else data)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, p)
+
+
+def read_private(p, owners=None, limit=None):
+    check_private(p, "file", owners)
+    with open(p, "rb") as f:
+        data = f.read() if limit is None else f.read(limit + 1)
+    if limit is not None and len(data) > limit:
+        raise Failed(f"{p}: larger than {limit} bytes")
+    return data
+
+
+def read_json_private(p, default=None):
+    if not os.path.lexists(p):
+        return default
+    try:
+        return json.loads(read_private(p))
+    except ValueError:
+        raise Failed(f"{p}: not valid JSON") from None
+
+
+class Lock:
+    """Exclusive flock on <secrets>/ra-app/<name>.lock for the with-block."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        ensure_dir(state_root())
+        self.fd = os.open(os.path.join(state_root(), f"{self.name}.lock"),
+                          os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+# ---- audit log ---------------------------------------------------------------------------------------
+
+def log_event(event, **extra):
+    """Append one JSON line to ra-app.log (O_APPEND, fsynced) and journald. Never secret values: only app,
+    verb, validated options, commit SHAs, request ids, exit codes and secret NAMES."""
+    line = json.dumps({"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+                       "event": event, "by": os.environ.get("SUDO_USER") or "root", **extra}, ensure_ascii=True)
+    try:
+        import syslog
+        syslog.openlog("ra-app")
+        syslog.syslog(syslog.LOG_INFO, line)
+    except Exception:  # noqa: BLE001
+        pass
+    ensure_dir(state_root())
+    fd = os.open(os.path.join(state_root(), "ra-app.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                 0o600)
+    with os.fdopen(fd, "a", encoding="ascii") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def outcome(event, **extra):
+    try:
+        log_event(event, **extra)
+    except OSError as e:
+        print(f"ra-app: warning: couldn't log the outcome ({e}); the request is logged", file=sys.stderr)
+
+
+# ---- untrusted text (commit subjects, app output) ------------------------------------------------------
+
+BIDI_CONTROLS = frozenset("؜‎‏‪‫‬‭‮⁦⁧⁨⁩")
+INVISIBLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2060, 0x206F),
+                    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+                    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+
+
+def hidden_char(c):
+    """ra-drive's rule: controls, format and bidi characters, separators, private-use, default-ignorables."""
+    if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or c in BIDI_CONTROLS:
+        return True
+    o = ord(c)
+    return any(lo <= o <= hi for lo, hi in INVISIBLE_RANGES)
+
+
+def clean(text, limit=300):
+    """One display-safe line: hidden characters become U+FFFD, cut to `limit` characters."""
+    text = "".join("�" if hidden_char(c) else c for c in str(text or "").replace("\t", " "))
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+def clean_block(text, limit_line=300):
+    return "\n".join(clean(line, limit_line) for line in str(text or "").splitlines())
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def utc(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+# ---- manifests ---------------------------------------------------------------------------------------
+
+def check_rel_path(p, what, allow_empty=False):
+    """A relative path inside the checkout / data dir: plain parts, no '..', no leading '/', not .git."""
+    if allow_empty and p == "":
+        return p
+    if not isinstance(p, str) or not p or len(p) > 300:
+        raise ManifestError(f"{what}: must be a relative path")
+    parts = p.split("/")
+    if any(not PATH_PART.fullmatch(x) or x in (".", "..") for x in parts) or parts[0] == ".git":
+        raise ManifestError(f"{what}: {p!r} isn't a plain relative path (no '..', '/', '.git' or odd characters)")
+    return p
+
+
+def check_argv(argv, what, allow_code):
+    if not isinstance(argv, list) or not argv or len(argv) > 32:
+        raise ManifestError(f"{what}: argv must be a non-empty list")
+    if argv[0] != "{python}":
+        raise ManifestError(f"{what}: argv must start with \"{{python}}\" (the app's own venv python)")
+    for a in argv:
+        if not isinstance(a, str) or not a or len(a) > 200 or "\0" in a or any(hidden_char(c) for c in a):
+            raise ManifestError(f"{what}: argv elements must be plain strings")
+        if "{" in a and a not in ("{python}", "{code}"):
+            raise ManifestError(f"{what}: only whole-element placeholders {{python}} and {{code}} are allowed")
+    if argv.count("{python}") != 1:
+        raise ManifestError(f"{what}: {{python}} only once, first")
+    n = argv.count("{code}")
+    if (n != 1) if allow_code else n:
+        raise ManifestError(f"{what}: {{code}} " + ("exactly once (the apply argv)" if allow_code
+                                                   else "is only allowed in an approve verb's argv"))
+    return list(argv)
+
+
+def check_keys(d, allowed, required, what):
+    if not isinstance(d, dict):
+        raise ManifestError(f"{what}: must be an object")
+    extra = set(d) - set(allowed)
+    if extra:
+        raise ManifestError(f"{what}: unknown key(s) {', '.join(sorted(extra))}")
+    missing = [k for k in required if k not in d]
+    if missing:
+        raise ManifestError(f"{what}: missing {', '.join(missing)}")
+
+
+def check_regex(rx, what, groups=None):
+    if not isinstance(rx, str) or not rx or len(rx) > 300:
+        raise ManifestError(f"{what}: must be a regex string")
+    try:
+        c = re.compile(rx)
+    except re.error as e:
+        raise ManifestError(f"{what}: bad regex ({e})") from None
+    if groups is not None and c.groups != groups:
+        raise ManifestError(f"{what}: needs exactly {groups} capture group(s)")
+    return rx
+
+
+def int_in(v, lo, hi, what):
+    if type(v) is not int or not lo <= v <= hi:
+        raise ManifestError(f"{what}: must be an integer {lo}..{hi}")
+    return v
+
+
+def validate_manifest(m, name):
+    """The manifest schema. Returns a normalized copy (defaults filled in) or raises ManifestError."""
+    check_keys(m, ("app", "description", "repo", "branch", "python", "requirements", "timeout", "approval_ttl",
+                   "secrets", "env", "files", "touch", "data_dirs", "inputs", "verbs"),
+               ("app", "repo", "python", "verbs"), "manifest")
+    app = m["app"]
+    if not isinstance(app, str) or not APP_NAME.fullmatch(app) or app != name:
+        raise ManifestError(f"\"app\" must be {name!r} (the file name) and match {APP_NAME.pattern}")
+    out = {"app": app, "description": str(m.get("description") or ""), "user": USER_PREFIX + app.lower()}
+    if len(out["user"]) > 32:
+        raise ManifestError("app name too long for its system user (ra-app-<name>, 32 characters at most)")
+    if not isinstance(m["repo"], str) or not REPO.fullmatch(m["repo"]) or ".." in m["repo"]:
+        raise ManifestError("\"repo\" must be owner/name")
+    out["repo"] = m["repo"]
+    branch = m.get("branch", "main")
+    if not isinstance(branch, str) or not BRANCH.fullmatch(branch) or ".." in branch or branch.startswith(("-", "/")):
+        raise ManifestError("\"branch\" isn't a plain branch name")
+    out["branch"] = branch
+    if not isinstance(m["python"], str) or not re.fullmatch(r"3(\.[0-9]{1,2})?", m["python"]):
+        raise ManifestError("\"python\" must be \"3\" (the system python3) or \"3.N\"")
+    out["python"] = m["python"]
+    req = m.get("requirements")
+    out["requirements"] = None if req is None else check_rel_path(req, "requirements")
+    out["timeout"] = int_in(m.get("timeout", 900), 10, 3600, "timeout")
+    out["approval_ttl"] = int_in(m.get("approval_ttl", 6 * 3600), 300, 86400, "approval_ttl")
+
+    secrets_ = m.get("secrets") or {}
+    if not isinstance(secrets_, dict):
+        raise ManifestError("\"secrets\" must be an object")
+    out["secrets"] = {}
+    for sname, s in secrets_.items():
+        if not SECRET_NAME.fullmatch(sname):
+            raise ManifestError(f"secret {sname!r}: names match {SECRET_NAME.pattern}")
+        check_keys(s, ("description", "json", "redact", "max_bytes"), (), f"secret {sname}")
+        out["secrets"][sname] = {"description": str(s.get("description") or ""), "json": bool(s.get("json", False)),
+                                 "redact": bool(s.get("redact", True)),
+                                 "max_bytes": int_in(s.get("max_bytes", 65536), 1, 1024 * 1024,
+                                                     f"secret {sname} max_bytes")}
+    used = set()
+
+    def secret_ref(sname, what):
+        if sname not in out["secrets"]:
+            raise ManifestError(f"{what}: secret {sname!r} isn't declared in \"secrets\"")
+        used.add(sname)
+        return sname
+
+    data_dirs = m.get("data_dirs") or []
+    if not isinstance(data_dirs, list):
+        raise ManifestError("\"data_dirs\" must be a list")
+    out["data_dirs"] = [check_rel_path(d, "data_dirs") for d in data_dirs]
+
+    env = m.get("env") or {}
+    if not isinstance(env, dict):
+        raise ManifestError("\"env\" must be an object")
+    out["env"] = {}
+    for var, spec in env.items():
+        if (not ENV_NAME.fullmatch(var) or var in RESERVED_ENV or var.startswith(RESERVED_ENV_PREFIXES)):
+            raise ManifestError(f"env {var!r}: not an allowed variable name")
+        check_keys(spec, ("secret", "secret_file", "data", "value"), (), f"env {var}")
+        if len(spec) != 1:
+            raise ManifestError(f"env {var}: exactly one of secret, secret_file, data, value")
+        (kind, val), = spec.items()
+        if kind in ("secret", "secret_file"):
+            secret_ref(val, f"env {var}")
+            if kind == "secret" and out["secrets"][val]["json"]:
+                raise ManifestError(f"env {var}: a JSON secret can't be an env value (use secret_file)")
+        elif kind == "data":
+            check_rel_path(val, f"env {var} data", allow_empty=True)
+        elif not isinstance(val, str) or len(val) > 500 or any(hidden_char(c) for c in val):
+            raise ManifestError(f"env {var}: value must be a plain one-line string")
+        out["env"][var] = {kind: val}
+
+    files = m.get("files") or []
+    if not isinstance(files, list):
+        raise ManifestError("\"files\" must be a list")
+    out["files"] = []
+    seen = set()
+    for i, f in enumerate(files):
+        check_keys(f, ("path", "secret", "writeback"), ("path", "secret"), f"files[{i}]")
+        p = check_rel_path(f["path"], f"files[{i}].path")
+        if p in seen:
+            raise ManifestError(f"files: {p} twice")
+        seen.add(p)
+        out["files"].append({"path": p, "secret": secret_ref(f["secret"], f"files[{i}]"),
+                             "writeback": bool(f.get("writeback", False))})
+    touch = m.get("touch") or []
+    if not isinstance(touch, list):
+        raise ManifestError("\"touch\" must be a list")
+    out["touch"] = [check_rel_path(t, "touch") for t in touch]
+    unused = set(out["secrets"]) - used
+    if unused:
+        raise ManifestError(f"secret(s) {', '.join(sorted(unused))} declared but never given to the app")
+
+    inputs = m.get("inputs") or {}
+    if not isinstance(inputs, dict):
+        raise ManifestError("\"inputs\" must be an object")
+    out["inputs"] = {}
+    for iname, spec in inputs.items():
+        if not SECRET_NAME.fullmatch(iname):
+            raise ManifestError(f"input {iname!r}: file names match {SECRET_NAME.pattern}")
+        check_keys(spec, ("dir", "json", "max_bytes", "description"), ("dir",), f"input {iname}")
+        d = spec["dir"]
+        if d != "" and d not in out["data_dirs"]:
+            raise ManifestError(f"input {iname}: dir {d!r} isn't one of data_dirs")
+        out["inputs"][iname] = {"dir": d, "json": bool(spec.get("json", True)),
+                                "max_bytes": int_in(spec.get("max_bytes", 1024 * 1024), 1, 8 * 1024 * 1024,
+                                                    f"input {iname} max_bytes"),
+                                "description": str(spec.get("description") or "")}
+
+    verbs = m["verbs"]
+    if not isinstance(verbs, dict) or not verbs:
+        raise ManifestError("\"verbs\" must be a non-empty object")
+    out["verbs"] = {}
+    for vname, v in verbs.items():
+        if not VERB_NAME.fullmatch(vname) or vname in BUILTIN_VERBS:
+            raise ManifestError(f"verb {vname!r}: must match {VERB_NAME.pattern} and not be a built-in "
+                                f"({', '.join(sorted(BUILTIN_VERBS))})")
+        check_keys(v, ("kind", "description", "argv", "options", "dry_run", "code", "inputs"), ("kind", "argv"),
+                   f"verb {vname}")
+        kind = v["kind"]
+        if kind not in ("read", "approve"):
+            raise ManifestError(f"verb {vname}: kind must be read or approve")
+        opts = v.get("options") or {}
+        if not isinstance(opts, dict):
+            raise ManifestError(f"verb {vname}: options must be an object")
+        for o, rx in opts.items():
+            if not OPTION_NAME.fullmatch(o):
+                raise ManifestError(f"verb {vname}: option {o!r} must look like --name")
+            if rx is not True:
+                check_regex(rx, f"verb {vname} option {o}")
+        verb = {"kind": kind, "description": str(v.get("description") or ""), "options": dict(opts),
+                "argv": check_argv(v["argv"], f"verb {vname}", kind == "approve")}
+        vin = v.get("inputs") or []
+        if not isinstance(vin, list) or any(x not in out["inputs"] for x in vin):
+            raise ManifestError(f"verb {vname}: inputs must name declared inputs")
+        verb["inputs"] = list(vin)
+        if kind == "approve":
+            if "dry_run" not in v or "code" not in v:
+                raise ManifestError(f"verb {vname}: an approve verb needs dry_run (argv) and code (regex)")
+            verb["dry_run"] = check_argv(v["dry_run"], f"verb {vname} dry_run", False)
+            verb["code"] = check_regex(v["code"], f"verb {vname} code", groups=1)
+        elif "dry_run" in v or "code" in v:
+            raise ManifestError(f"verb {vname}: dry_run and code are only for approve verbs")
+        out["verbs"][vname] = verb
+    return out
+
+
+def check_trusted(p, kind):
+    """A manifest (and its directory) must be root's and not writable by anyone else: only a deploy changes it."""
+    st = os.lstat(p)
+    ok_type = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+    if not ok_type or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise Failed(f"{p}: must be a {kind} owned by root and not writable by others; not using it")
+
+
+def app_names():
+    if not os.path.isdir(MANIFEST_DIR):
+        return []
+    check_trusted(MANIFEST_DIR, "dir")
+    return sorted(n[:-5] for n in os.listdir(MANIFEST_DIR) if n.endswith(".json") and APP_NAME.fullmatch(n[:-5]))
+
+
+def load_manifest(app):
+    if not isinstance(app, str) or not APP_NAME.fullmatch(app):
+        raise Refused(f"{app!r} isn't an app name")
+    p = os.path.join(MANIFEST_DIR, f"{app}.json")
+    if not os.path.lexists(p):
+        known = ", ".join(app_names()) or "none"
+        raise Refused(f"no app {app!r} (known: {known}; manifests are host/apps/<app>.json, shipped by a deploy)")
+    check_trusted(MANIFEST_DIR, "dir")
+    check_trusted(p, "file")
+    try:
+        with open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+    except ValueError as e:
+        raise ManifestError(f"{p}: not valid JSON ({e})") from None
+    return validate_manifest(raw, app)
+
+
+# ---- verbs: the allowlist ---------------------------------------------------------------------------
+
+def parse_options(m, verb, args):
+    """The caller's arguments for a verb -> the option argv (manifest order). Only declared options, each
+    at most once, each value matching its regex; nothing positional."""
+    if verb not in m["verbs"]:
+        raise Refused(f"{m['app']} has no verb {verb!r} (verbs: {', '.join(m['verbs'])}; built-ins: "
+                      "status, update, put-file)")
+    opts = m["verbs"][verb]["options"]
+    got = {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        name, eq, value = a.partition("=")
+        if name not in opts:
+            raise Refused(f"{verb}: {a!r} isn't allowed" + (f" (options: {', '.join(opts)})" if opts
+                                                             else " (this verb takes no arguments)"))
+        if name in got:
+            raise Refused(f"{verb}: {name} given twice")
+        if opts[name] is True:
+            if eq:
+                raise Refused(f"{verb}: {name} takes no value")
+            got[name] = None
+        else:
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    raise Refused(f"{verb}: {name} needs a value")
+                value = args[i]
+            if not re.fullmatch(opts[name], value) or "\0" in value or len(value) > 200:
+                raise Refused(f"{verb}: {name} {value!r} doesn't match {opts[name]}")
+            got[name] = value
+        i += 1
+    out = []
+    for name in opts:
+        if name in got:
+            out += [name] if got[name] is None else [name, got[name]]
+    return out
+
+
+def build_argv(template, python, extra, code=None):
+    """The manifest argv with {python} and {code} filled in, then the validated options."""
+    out = []
+    for a in template:
+        if a == "{python}":
+            out.append(python)
+        elif a == "{code}":
+            if code is None or not CODE.fullmatch(code):
+                raise Refused("no valid approval code")
+            out.append(code)
+        else:
+            out.append(a)
+    return out + list(extra)
+
+
+def display_argv(argv):
+    return " ".join(["python" if i == 0 else a for i, a in enumerate(argv)])
+
+
+# ---- users and directories --------------------------------------------------------------------------
+
+def app_ident(m):
+    """(uid, gid) of the app's system user (created by --install, i.e. agentctl install)."""
+    try:
+        pw = pwd.getpwnam(m["user"])
+    except KeyError:
+        raise Failed(f"user {m['user']} is missing: deploy this version (agentctl install runs ra-app --install)") \
+            from None
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        raise Failed(f"user {m['user']} must not be root")
+    return pw.pw_uid, pw.pw_gid
+
+
+def chown(p, uid, gid):
+    if is_root():
+        os.chown(p, uid, gid, follow_symlinks=False)
+
+
+def ensure_user(m):
+    try:
+        pwd.getpwnam(m["user"])
+        return False
+    except KeyError:
+        pass
+    subprocess.run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
+                    "--shell", "/usr/sbin/nologin", "--comment", f"remote-agent app {m['app']}", m["user"]],
+                   check=True)
+    return True
+
+
+def ensure_app_dirs(m, ident):
+    """/srv/agent/apps (root 0755) / <app> (root:<app group> 0750) / data (the app's 0700, + data_dirs);
+    secrets/apps/<app> (the app's 0700) and secrets/ra-app/<app> (root 0700)."""
+    uid, gid = ident
+    if not os.path.lexists(APPS_DIR):
+        os.mkdir(APPS_DIR, 0o755)
+    check_trusted(APPS_DIR, "dir")
+    a = app_dir(m["app"])
+    if not os.path.lexists(a):
+        os.mkdir(a, 0o750)
+    check_trusted(a, "dir")
+    if is_root():
+        os.chown(a, os.geteuid(), gid, follow_symlinks=False)
+    os.chmod(a, 0o750)
+    d = data_dir(m["app"])
+    if not os.path.lexists(d):
+        os.mkdir(d, 0o700)
+        chown(d, uid, gid)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != (uid if is_root() else os.geteuid()):
+        raise Failed(f"{d}: must be a directory owned by {m['user']}")
+    as_app(ident, child_mkdirs, d, m["data_dirs"])
+    ensure_dir(state_dir(m["app"]))
+    ensure_dir(path("apps"))
+    ensure_dir(secret_dir(m["app"]), owner=ident)
+
+
+def cmd_install():
+    """Owner/agentctl: every manifest's user and directories. Prints one line per app; bad manifests are
+    reported and skipped (exit 1 at the end)."""
+    need_owner("--install")
+    lines, bad = [], 0
+    for app in app_names():
+        try:
+            m = load_manifest(app)
+            created = ensure_user(m)
+            ensure_app_dirs(m, app_ident(m))
+            lines.append(f"{app}: user {m['user']}{' (created)' if created else ''}, dirs ok")
+        except (Failed, Refused, OSError, subprocess.CalledProcessError) as e:
+            bad += 1
+            lines.append(f"{app}: NOT installed: {e}")
+    print("\n".join(lines) or "(no apps in " + MANIFEST_DIR + ")")
+    return 1 if bad else 0
+
+
+# ---- running as the app user (forked child) -----------------------------------------------------------
+
+def drop_privileges(ident):
+    """Become the app user for good (real, effective and saved ids; only its own group). Without root this
+    can only confirm we already are that uid (tests)."""
+    uid, gid = ident
+    was_root = os.geteuid() == 0
+    if was_root:
+        os.setgroups([gid])
+        os.setresgid(gid, gid, gid)
+        os.setresuid(uid, uid, uid)
+    if os.getresuid() != (uid, uid, uid) or (was_root and os.getresgid() != (gid, gid, gid)):
+        raise OSError(f"couldn't switch to uid {uid}")
+    os.umask(0o077)
+
+
+def as_app(ident, fn, *args):
+    """fn(*args) in a forked child that has dropped to the app user; returns its JSON-able result.
+    Everything the app user can change (run dir, data dir) is only touched this way, never as root."""
+    r, w = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # child
+        os.close(r)
+        code = 0
+        try:
+            drop_privileges(ident)
+            out = json.dumps({"ok": fn(*args)})
+        except BaseException as e:  # noqa: BLE001
+            out, code = json.dumps({"error": f"{e.__class__.__name__}: {e}"}), 1
+        try:
+            data = out.encode()
+            while data:
+                data = data[os.write(w, data):]
+        finally:
+            os._exit(code)
+    os.close(w)
+    with os.fdopen(r, "rb") as f:
+        data = f.read()
+    os.waitpid(pid, 0)
+    try:
+        res = json.loads(data)
+    except ValueError:
+        raise Failed("the app-user helper died") from None
+    if "error" in res:
+        raise Failed(f"as the app user: {res['error']}")
+    return res["ok"]
+
+
+def open_dir(base, parts, create):
+    """fd of base/parts..., never following a symlink; created (0700) if `create`."""
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for p in parts:
+            try:
+                nfd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(p, 0o700, dir_fd=fd)
+                nfd = os.open(p, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def safe_write(base, rel, data, mode=0o600):
+    parts = rel.split("/")
+    fd = open_dir(base, parts[:-1], True)
+    try:
+        tmp = f".{parts[-1]}.ra-tmp{os.getpid()}"
+        f = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+        try:
+            while data:
+                data = data[os.write(f, data):]
+            os.fsync(f)
+        finally:
+            os.close(f)
+        os.replace(tmp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def safe_read(base, rel, limit):
+    """bytes of base/rel (a regular file, no symlinks on the way), None if missing; refuses > limit."""
+    parts = rel.split("/")
+    try:
+        fd = open_dir(base, parts[:-1], False)
+    except FileNotFoundError:
+        return None
+    try:
+        try:
+            f = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        except FileNotFoundError:
+            return None
+        try:
+            if not stat.S_ISREG(os.fstat(f).st_mode):
+                raise OSError(f"{rel} isn't a regular file")
+            chunks, n = [], 0
+            while True:
+                c = os.read(f, 1 << 16)
+                if not c:
+                    break
+                n += len(c)
+                if n > limit:
+                    raise OSError(f"{rel} is larger than {limit} bytes")
+                chunks.append(c)
+            return b"".join(chunks)
+        finally:
+            os.close(f)
+    finally:
+        os.close(fd)
+
+
+def child_mkdirs(base, dirs):
+    for d in dirs:
+        os.close(open_dir(base, d.split("/"), True))
+    return True
+
+
+def child_prepare(run, archive, files, touch):
+    """As the app user, in the fresh run dir: the pinned tree in src/ (tarfile's "data" filter: no absolute
+    paths, links out or special files), secret files, empty `touch` files, home/."""
+    for d in ("src", "secrets", "home"):
+        os.mkdir(os.path.join(run, d), 0o700)
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as t:
+        t.extractall(os.path.join(run, "src"), filter="data")
+    for rel, data in files:
+        safe_write(run, rel, data)
+    for rel in touch:
+        if safe_read(os.path.join(run, "src"), rel, 1 << 20) is None:
+            safe_write(os.path.join(run, "src"), rel, b"")
+    return True
+
+
+def child_read(base, rels, limit):
+    """{rel: base64 or None} for files the app wrote (writeback)."""
+    out = {}
+    for rel in rels:
+        data = safe_read(base, rel, limit)
+        out[rel] = None if data is None else base64.b64encode(data).decode()
+    return out
+
+
+def child_hashes(base, rels):
+    out = {}
+    for rel in rels:
+        data = safe_read(base, rel, 64 * 1024 * 1024)
+        out[rel] = None if data is None else hashlib.sha256(data).hexdigest()
+    return out
+
+
+def child_put(base, rel, data):
+    safe_write(base, rel, data)
+    return True
+
+
+# ---- git (root, on the root-owned bare repo only) --------------------------------------------------------
+
+GIT_PROTOCOL = ["-c", "protocol.allow=never", "-c", "protocol.ssh.allow=always"]  # tests allow file://
+
+
+def repo_dir(app):
+    return os.path.join(app_dir(app), "repo.git")
+
+
+def remote_url(m):
+    return f"git@github.com:{m['repo']}.git"
+
+
+def deploy_key(app):
+    return os.path.join(state_dir(app), "deploy_key")
+
+
+def known_hosts():
+    p = os.path.join(state_root(), "known_hosts")
+    want = f"github.com {GITHUB_HOST_KEY}\n"
+    if not os.path.lexists(p) or read_private(p).decode() != want:
+        write_private(p, want)
+    return p
+
+
+def git_env(app):
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/false"}
+    key = deploy_key(app)
+    if os.path.lexists(key):
+        env["GIT_SSH_COMMAND"] = (f"ssh -F /dev/null -i {key} -o IdentitiesOnly=yes -o BatchMode=yes "
+                                  f"-o StrictHostKeyChecking=yes -o UserKnownHostsFile={known_hosts()}")
+    return env
+
+
+def git(app, *args, check=True, timeout=300):
+    argv = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *GIT_PROTOCOL,
+            "--git-dir", repo_dir(app), *args]
+    p = subprocess.run(argv, env=git_env(app), capture_output=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise Failed(f"git {args[0]} failed: {clean(p.stderr.decode('utf-8', 'replace').strip()[-400:], 400)}")
+    return p
+
+
+def git_text(app, *args, **kw):
+    return git(app, *args, **kw).stdout.decode("utf-8", "replace")
+
+
+def fetch(m):
+    """origin/<branch> into the root-owned bare repo; returns its commit SHA."""
+    app = m["app"]
+    if not os.path.lexists(deploy_key(app)):
+        raise Failed(f"{app} has no read-only deploy key yet: the owner runs `make app-add APP={app}` on the laptop")
+    r = repo_dir(app)
+    if not os.path.isdir(r):
+        os.makedirs(r, 0o700)
+        git(app, "init", "--bare", "--quiet")
+    check_trusted(r, "dir")
+    os.chmod(r, 0o700)
+    git(app, "config", "remote.origin.url", remote_url(m))
+    ref = f"refs/remotes/origin/{m['branch']}"
+    git(app, "fetch", "--quiet", "--no-tags", "--prune", "--no-recurse-submodules", "origin",
+        f"+refs/heads/{m['branch']}:{ref}", timeout=600)
+    sha = git_text(app, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
+    if not SHA.fullmatch(sha):
+        raise Failed(f"unexpected commit id from git: {sha!r}")
+    return sha
+
+
+def git_archive(app, sha):
+    data = git(app, "archive", "--format=tar", sha, timeout=300).stdout
+    if len(data) > MAX_ARCHIVE:
+        raise Failed(f"the pinned tree is larger than {MAX_ARCHIVE} bytes")
+    return data
+
+
+def git_show_file(app, sha, rel):
+    p = git(app, "cat-file", "blob", f"{sha}:{rel}", check=False)
+    return p.stdout if p.returncode == 0 else None
+
+
+# ---- state, secrets ---------------------------------------------------------------------------------
+
+def load_state(app):
+    st = read_json_private(os.path.join(state_dir(app), "state.json"), {})
+    return st if isinstance(st, dict) else {}
+
+
+def save_state(app, st):
+    ensure_dir(state_dir(app))
+    write_private(os.path.join(state_dir(app), "state.json"), json.dumps(st, indent=1))
+
+
+def secret_status(m):
+    """{name: size or None} (names and sizes only, never contents)."""
+    out = {}
+    for name in m["secrets"]:
+        p = os.path.join(secret_dir(m["app"]), name)
+        try:
+            st = os.lstat(p)
+            out[name] = st.st_size if stat.S_ISREG(st.st_mode) else None
+        except FileNotFoundError:
+            out[name] = None
+    return out
+
+
+def load_secrets(m, ident):
+    """{name: bytes} for every declared secret; refuses (names only) if any is missing."""
+    missing = [n for n, size in secret_status(m).items() if size is None]
+    if missing:
+        raise Refused(f"{m['app']} is missing secret(s) {', '.join(missing)}: the owner runs "
+                      f"`make app-secret APP={m['app']} NAME=<name> FILE=<path>` on the laptop")
+    check_private(path("apps"), "dir")
+    check_private(secret_dir(m["app"]), "dir", [ident[0]])
+    return {n: read_private(os.path.join(secret_dir(m["app"]), n), [ident[0]], m["secrets"][n]["max_bytes"])
+            for n in m["secrets"]}
+
+
+def check_secret_value(m, name, data):
+    """A secret about to be stored (upload or writeback): size, JSON if declared, one line if it's an env value."""
+    spec = m["secrets"][name]
+    if len(data) > spec["max_bytes"]:
+        raise Refused(f"secret {name} is larger than {spec['max_bytes']} bytes")
+    if spec["json"]:
+        try:
+            json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise Refused(f"secret {name} must be valid JSON") from None
+    if any(name == s.get("secret") for s in m["env"].values()):
+        text = data.decode("utf-8", "replace").strip()
+        if not text or any(c in text for c in "\n\r\0") or "�" in text:
+            raise Refused(f"secret {name} is an env value: one line of UTF-8 text")
+        data = text.encode()
+    return data
+
+
+# ---- redaction ---------------------------------------------------------------------------------------
+
+def json_strings(v):
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield from json_strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from json_strings(x)
+
+
+def secret_values(m, values):
+    """The strings to blank in output: each secret's whole value, its JSON string leaves (>= 8 chars) and the
+    long lines (>= 16 chars) of multi-line values. Longest first."""
+    out = set()
+    for name, data in values.items():
+        if name in m["secrets"] and not m["secrets"][name]["redact"]:
+            continue
+        text = data.decode("utf-8", "replace") if isinstance(data, bytes) else str(data)
+        cands = [text.strip()]
+        try:
+            cands += [s for s in json_strings(json.loads(text)) if len(s) >= 8]
+        except ValueError:
+            pass
+        for c in list(cands):
+            cands += [line.strip() for line in c.splitlines() if len(line.strip()) >= 16]
+            if "\n" in c:
+                cands.append(json.dumps(c)[1:-1])  # as printed inside JSON (\n escapes)
+        out.update(c for c in cands if len(c) >= MIN_REDACT)
+    return sorted(out, key=len, reverse=True)
+
+
+def redact(text, values):
+    for v in values:
+        if v in text:
+            text = text.replace(v, "[redacted]")
+    return text
+
+
+# ---- the sandboxed process -------------------------------------------------------------------------
+
+def env_file_text(env):
+    """systemd EnvironmentFile lines: KEY="value" with \\ and " escaped; one-line values only."""
+    lines = []
+    for k, v in env.items():
+        if not ENV_NAME.fullmatch(k) and k not in RESERVED_ENV | {"LANG", "TZ", "PYTHONUNBUFFERED",
+                                                                   "PYTHONDONTWRITEBYTECODE", "RA_APP"}:
+            raise Failed(f"bad env name {k!r}")
+        if any(c in v for c in "\n\r\0"):
+            raise Failed(f"env {k}: one-line values only")
+        lines.append(f'{k}="' + v.replace("\\", "\\\\").replace('"', '\\"') + '"')
+    return "\n".join(lines) + "\n"
+
+
+def sandbox_argv(spec, env_file):
+    """systemd-run for one app process. No secret is in here (it's visible to every user): they come in
+    through env_file (root 0600, read by systemd before the sandbox) and files in the run dir."""
+    props = [f"User={spec['user']}", f"Group={spec['user']}", f"WorkingDirectory={spec['cwd']}",
+             f"EnvironmentFile={env_file}", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
+             "PrivateTmp=yes", "PrivateDevices=yes", "ProtectProc=invisible", "ProtectKernelTunables=yes",
+             "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes", "ProtectClock=yes",
+             "ProtectHostname=yes", "RestrictSUIDSGID=yes", "RestrictRealtime=yes", "RestrictNamespaces=yes",
+             "LockPersonality=yes", "CapabilityBoundingSet=", "AmbientCapabilities=", "UMask=0077",
+             "RemoveIPC=yes", "MemoryMax=800M", "TasksMax=128", f"RuntimeMaxSec={spec['timeout']}",
+             "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
+             "InaccessiblePaths=" + " ".join(list(SANDBOX_HIDDEN) + [f"-{p}" for p in spec.get("hidden", ())]),
+             "ReadWritePaths=" + " ".join(spec["writable"])]
+    unit = f"{spec['user']}-{secrets.token_hex(4)}"
+    return (["systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--service-type=exec", f"--unit={unit}",
+             f"--description=ra-app {spec['user']}"] + [f"--property={p}" for p in props] + ["--"] + spec["argv"])
+
+
+def execute(spec):
+    """Run spec["argv"] as the app user in the sandbox; returns (exit code, output bytes, stdout+stderr)."""
+    if not is_root():
+        raise Failed("needs root")
+    if not shutil.which("systemd-run"):
+        raise Failed("systemd-run is missing")
+    ensure_dir(state_dir(spec["app"]))
+    env_file = os.path.join(state_dir(spec["app"]), f"run-{secrets.token_hex(6)}.env")
+    write_private(env_file, env_file_text(spec["env"]))
+    try:
+        p = subprocess.run(sandbox_argv(spec, env_file), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=spec["timeout"] + 60)
+        return p.returncode, p.stdout
+    except subprocess.TimeoutExpired as e:
+        return 124, (e.stdout or b"") + b"\n[ra-app: timed out]\n"
+    finally:
+        os.unlink(env_file)
+
+
+def python_binary(m):
+    p = "/usr/bin/python3" if m["python"] == "3" else f"/usr/bin/python{m['python']}"
+    if not os.path.exists(p):
+        raise Failed(f"{p} isn't installed (manifest \"python\": {m['python']!r})")
+    return p
+
+
+def build_venv(m, ident, sha):
+    """The venv for this commit's requirements (one per python + requirements content, reused): pip runs as the
+    app user in the sandbox without its data, then the result is root's and read-only. -> (key, python path)."""
+    app = m["app"]
+    req = git_show_file(app, sha, m["requirements"]) if m["requirements"] else b""
+    if req is None:
+        raise Failed(f"{m['requirements']} isn't in commit {sha[:12]}")
+    pybin = python_binary(m)
+    key = hashlib.sha256(pybin.encode() + b"\n" + req).hexdigest()[:16]
+    d = os.path.join(app_dir(app), "venvs", key)
+    py = os.path.join(d, "venv/bin/python")
+    if os.path.exists(os.path.join(d, ".ra-complete")):
+        return key, py
+    os.makedirs(os.path.dirname(d), 0o755, exist_ok=True)
+    if os.path.lexists(d):
+        shutil.rmtree(d)
+    os.mkdir(d, 0o755)
+    with open(os.path.join(d, "requirements.txt"), "wb") as f:
+        f.write(req)
+    os.mkdir(os.path.join(d, "home"), 0o700)
+    if is_root():
+        subprocess.run(["chown", "-R", "-h", f"{ident[0]}:{ident[1]}", d], check=True)
+    base = {"app": app, "user": m["user"], "cwd": d, "writable": [d], "timeout": 1800,
+            "hidden": [data_dir(app)], "env": {"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"),
+                                               "LANG": "C.UTF-8"}}
+    steps = [[pybin, "-m", "venv", os.path.join(d, "venv")]]
+    if req.strip():
+        steps.append([py, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                      "--no-cache-dir", "-r", os.path.join(d, "requirements.txt")])
+    for argv in steps:
+        code, out = execute(dict(base, argv=argv))
+        if code != 0:
+            raise Failed(f"building the venv failed (exit {code}): "
+                         + clean(out.decode("utf-8", "replace").strip()[-600:], 600))
+    shutil.rmtree(os.path.join(d, "home"), ignore_errors=True)
+    if is_root():
+        subprocess.run(["chown", "-R", "-h", "root:root", d], check=True)
+        subprocess.run(["chmod", "-R", "u+rwX,go+rX,go-w", d], check=True)
+    with open(os.path.join(d, ".ra-complete"), "w") as f:
+        f.write(f"{sha}\n")
+    return key, py
+
+
+def prune_venvs(app, keep):
+    vd = os.path.join(app_dir(app), "venvs")
+    if not os.path.isdir(vd):
+        return
+    for k in os.listdir(vd):
+        if k not in keep:
+            shutil.rmtree(os.path.join(vd, k), ignore_errors=True)
+
+
+# ---- one run ----------------------------------------------------------------------------------------
+
+def app_env(m, run, secret_bytes, python):
+    env = {"PATH": f"{os.path.dirname(python)}:/usr/local/bin:/usr/bin:/bin", "HOME": os.path.join(run, "home"),
+           "LANG": "C.UTF-8", "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1", "RA_APP": m["app"]}
+    for var, spec in m["env"].items():
+        (kind, val), = spec.items()
+        if kind == "secret":
+            env[var] = check_secret_value(m, val, secret_bytes[val]).decode()
+        elif kind == "secret_file":
+            env[var] = os.path.join(run, "secrets", val)
+        elif kind == "data":
+            env[var] = os.path.join(data_dir(m["app"]), val) if val else data_dir(m["app"])
+        else:
+            env[var] = val
+    return env
+
+
+def run_files(m, secret_bytes):
+    """(path relative to the run dir, bytes) for every secret file the app gets."""
+    out = [(f"src/{f['path']}", secret_bytes[f["secret"]]) for f in m["files"]]
+    out += [(f"secrets/{v['secret_file']}", secret_bytes[v["secret_file"]])
+            for v in m["env"].values() if "secret_file" in v]
+    return out
+
+
+def record_run(app, **entry):
+    try:
+        ensure_dir(state_dir(app))
+        line = json.dumps({"time": int(time.time()), "by": os.environ.get("SUDO_USER") or "root", **entry})
+        fd = os.open(os.path.join(state_dir(app), "runs.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT |
+                     os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(line + "\n")
+    except OSError as e:
+        print(f"ra-app: warning: couldn't record the run ({e})", file=sys.stderr)
+
+
+def run_app(m, verb, extra, phase, code=None, request=None):
+    """One run of a verb's argv (phase "read" / "apply") or dry run ("dry-run") from the pinned commit, as the
+    app user, with its secrets. -> (exit code, output with secret values redacted)."""
+    app = m["app"]
+    v = m["verbs"][verb]
+    st = load_state(app)
+    if not SHA.fullmatch(st.get("sha") or ""):
+        raise Refused(f"{app} has no approved commit yet: run `sudo ra-app {app} update` and have the owner "
+                      "approve it in Telegram")
+    ident = app_ident(m)
+    secret_bytes = load_secrets(m, ident)
+    argv = build_argv(v["dry_run"] if phase == "dry-run" else v["argv"], st["python"], extra, code)
+    written = {}
+    t0 = time.time()
+    with Lock(f"run-{app}"):
+        archive = git_archive(app, st["sha"])
+        run = os.path.join(app_dir(app), "run")
+        if os.path.lexists(run):
+            shutil.rmtree(run)
+        os.mkdir(run, 0o700)
+        chown(run, *ident)
+        try:
+            as_app(ident, child_prepare, run, archive, run_files(m, secret_bytes), m["touch"])
+            env = app_env(m, run, secret_bytes, st["python"])
+            rc, out = execute({"app": app, "user": m["user"], "argv": argv, "env": env, "cwd": os.path.join(run, "src"),
+                               "writable": [run, data_dir(app)], "timeout": m["timeout"]})
+            written = writeback(m, ident, run, secret_bytes)
+        finally:
+            shutil.rmtree(run, ignore_errors=True)
+    if len(out) > MAX_CAPTURE:
+        out = out[-MAX_CAPTURE:]
+        out = out[out.find(b"\n") + 1:]
+    text = redact(out.decode("utf-8", "replace"), secret_values(m, {**secret_bytes, **written}))
+    record_run(app, verb=verb, phase=phase, sha=st["sha"][:12], exit=rc, seconds=round(time.time() - t0, 1),
+               request=request, writeback=sorted(written))
+    trace(exit=rc)
+    return rc, text
+
+
+def writeback(m, ident, run, secret_bytes):
+    """Files the app may update (e.g. Plaid item cursors): read back as the app user, checked, stored if
+    changed. -> {secret name: new bytes} (also redacted from the output). A bad file keeps the old secret."""
+    wb = [f for f in m["files"] if f["writeback"]]
+    if not wb:
+        return {}
+    got = as_app(ident, child_read, run, [f"src/{f['path']}" for f in wb],
+                 max(m["secrets"][f["secret"]]["max_bytes"] for f in wb))
+    written = {}
+    for f in wb:
+        b64 = got.get(f"src/{f['path']}")
+        if b64 is None:
+            continue
+        data = base64.b64decode(b64)
+        if data == secret_bytes[f["secret"]]:
+            continue
+        try:
+            data = check_secret_value(m, f["secret"], data)
+        except Refused as e:
+            print(f"ra-app: warning: not keeping the app's new {f['secret']} ({e})", file=sys.stderr)
+            continue
+        write_private(os.path.join(secret_dir(m["app"]), f["secret"]), data, owner=ident)
+        written[f["secret"]] = data
+        outcome("writeback", app=m["app"], secret=f["secret"], size=len(data))
+    return written
+
+
+def cmd_read(m, verb, args):
+    extra = parse_options(m, verb, args)
+    trace(app=m["app"], verb=verb, kind="read")
+    rc, text = run_app(m, verb, extra, "read")
+    return rc, cut_output(text) + ("" if rc == 0 else f"\n[ra-app: {m['app']} {verb} exited {rc}]")
+
+
+def cut_output(text):
+    if len(text) <= MAX_OUTPUT:
+        return text
+    return f"[ra-app: output cut to its last {MAX_OUTPUT} characters]\n" + text[-MAX_OUTPUT:]
+
+
+# ---- input files from the agent ----------------------------------------------------------------------
+
+def input_rel(m, name):
+    spec = m["inputs"][name]
+    return f"{spec['dir']}/{name}" if spec["dir"] else name
+
+
+def cmd_put_file(m, args, stdin):
+    if len(args) != 1:
+        raise Refused(f"usage: sudo ra-app {m['app']} put-file NAME < FILE")
+    name = args[0]
+    if name not in m["inputs"]:
+        raise Refused(f"{m['app']} takes no input file {name!r} (inputs: {', '.join(m['inputs']) or 'none'})")
+    spec = m["inputs"][name]
+    data = stdin.read(spec["max_bytes"] + 1)
+    if len(data) > spec["max_bytes"]:
+        raise Refused(f"{name} is larger than {spec['max_bytes']} bytes")
+    if not data:
+        raise Refused(f"{name}: nothing on stdin (sudo ra-app {m['app']} put-file {name} < FILE)")
+    if spec["json"]:
+        try:
+            v = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as e:
+            raise Refused(f"{name} isn't valid JSON ({e.__class__.__name__})") from None
+        if not isinstance(v, (dict, list)):
+            raise Refused(f"{name} must be a JSON object or array")
+    trace(app=m["app"], size=len(data))
+    as_app(app_ident(m), child_put, data_dir(m["app"]), input_rel(m, name), data)
+    h = hashlib.sha256(data).hexdigest()
+    return 0, f"stored {m['app']} input {name} ({len(data)} bytes, sha256 {h[:16]})"
+
+
+def input_hashes(m, names, ident=None):
+    if not names:
+        return {}
+    got = as_app(ident or app_ident(m), child_hashes, data_dir(m["app"]), [input_rel(m, n) for n in names])
+    return {n: got[input_rel(m, n)] for n in names}
+
+
+# ---- requests the owner approves in Telegram ---------------------------------------------------------
+
+def pending_dir():
+    return path("ra-app", "pending")
+
+
+def request_file(rid, kind="json"):
+    return os.path.join(pending_dir(), f"{rid}.{kind}")
+
+
+def housekeeping(now=None):
+    """Drop expired requests and old used-request records. Call with the pending lock held."""
+    now = time.time() if now is None else now
+    if not os.path.lexists(pending_dir()):
+        return
+    d = ensure_dir(pending_dir())
+    for name in os.listdir(d):
+        p = os.path.join(d, name)
+        rid, _, kind = name.partition(".")
+        try:
+            if kind == "json":
+                if json.loads(read_private(p)).get("expires", 0) <= now:
+                    outcome("expired", request=rid)
+                    os.unlink(p)
+            elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
+                os.unlink(p)
+        except (OSError, ValueError, AttributeError, Failed):
+            continue
+
+
+def pending_requests():
+    if not os.path.lexists(pending_dir()):
+        return []
+    out = []
+    for name in sorted(os.listdir(ensure_dir(pending_dir()))):
+        rid, _, kind = name.partition(".")
+        if kind == "json" and REQUEST_ID.fullmatch(rid):
+            try:
+                out.append(json.loads(read_private(request_file(rid))))
+            except (ValueError, Failed):
+                continue
+    return sorted(out, key=lambda r: r.get("created", 0))
+
+
+def take_proposal_slot(now):
+    p = path("ra-app", "proposed.json")
+    times = read_json_private(p, []) if os.path.lexists(p) else []
+    times = [t for t in times if isinstance(t, (int, float)) and now - t < 86400] if isinstance(times, list) else []
+    if len(times) >= MAX_PROPOSALS_PER_DAY:
+        raise Refused(f"rate limit: {MAX_PROPOSALS_PER_DAY} approval requests per 24 hours already")
+    write_private(p, json.dumps(times + [now]))
+
+
+def request_hash(meta):
+    canon = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
+
+
+def render_preview(meta, h):
+    """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
+    if meta["type"] == "update":
+        lines = [f"📦 Approve new code for {meta['app']}? (request {meta['id']})",
+                 f"Repo: {meta['repo']} ({meta['branch']})",
+                 f"From: {meta['old'][:12] if meta['old'] else 'nothing pinned yet'}  →  To: {meta['sha'][:12]}"]
+        lines += [f"⚠ {w}" for w in meta["warnings"]]
+        lines += [f"Commits ({meta['count']}, newest first):"] + meta["commits"]
+        if meta["count"] > len(meta["commits"]):
+            lines.append(f"… and {meta['count'] - len(meta['commits'])} more")
+        lines += [f"Changes: {meta['shortstat'] or 'none'}"] + meta["stat"]
+        lines += [f"Review: {meta['url']}",
+                  f"Expires: {utc(meta['expires'])}  ·  hash {h}",
+                  "Approve pins exactly this commit: ra-app then runs it with the app's secrets until the next "
+                  "approved update. Discard keeps the current one."]
+    else:
+        lines = [f"🧾 Approve {meta['app']} {meta['verb']}? (request {meta['id']})",
+                 f"Commit: {meta['sha'][:12]} (pinned)",
+                 f"Runs: {meta['display']}"]
+        if meta["inputs"]:
+            lines.append("Inputs: " + ", ".join(f"{n} ({(v or 'missing')[:12]})" for n, v in meta["inputs"].items()))
+        lines += ["Dry run (secrets redacted, last lines):", meta["summary"] or "(no output)",
+                  f"Expires: {utc(meta['expires'])}  ·  hash {h}",
+                  "Nothing is applied until you tap Approve."]
+    text = "\n".join(lines)
+    if utf16_len(text) > PREVIEW_LIMIT:
+        raise Refused("the request doesn't fit one Telegram message")
+    return text
+
+
+def fit_summary(meta, output):
+    """The last lines of the dry run that fit the preview (cleaned), stored in the request."""
+    lines = [clean(x, 200) for x in output.strip().splitlines() if x.strip()][-60:]
+    while True:
+        meta["summary"] = "\n".join(lines)
+        try:
+            render_preview(meta, "0" * 32)
+            return meta
+        except Refused:
+            if not lines:
+                raise
+            lines = lines[1:]
+
+
+def read_env_file():
+    env = {}
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k and v:
+                    env[k] = v
+    except OSError:
+        pass
+    return env
+
+
+def root_aws_environment():
+    """As ra-drive: none of the caller's AWS settings may reach boto3 running as root. Instance role only."""
+    for k in list(os.environ):
+        if k.startswith(("AWS_", "BOTO")):
+            del os.environ[k]
+    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
+                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
+
+
+def invoke_bot(payload):
+    """Direct-invoke the wake-bot Lambda (function name from /<name>/chat) with the instance role, through the
+    system python3-boto3. Tests replace this."""
+    env = read_env_file()
+    root_aws_environment()
+    try:
+        import boto3
+    except ImportError:
+        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
+    region = env.get("AWS_REGION")
+    try:
+        ssm = boto3.client("ssm", region_name=region)
+        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
+        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
+                                                               Payload=json.dumps(payload).encode())
+        out = json.loads(r["Payload"].read() or b"null")
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
+    if not isinstance(out, dict) or not out.get("ok"):
+        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
+    return out
+
+
+def propose(meta, ttl):
+    """Freeze a request and show it to the owner. -> (request id, hash). Nothing runs here."""
+    now = int(time.time())
+    with Lock("pending"):
+        housekeeping(now)
+        if len(pending_requests()) >= MAX_PENDING:
+            raise Refused(f"{MAX_PENDING} requests are already waiting for the owner; discard some first "
+                          "(sudo ra-app --list-pending, --discard ID)")
+        take_proposal_slot(now)
+        d = ensure_dir(pending_dir())
+        while True:
+            rid = secrets.token_hex(6)
+            if not any(n.startswith(rid + ".") for n in os.listdir(d)):
+                break
+        meta = dict({"v": 1, "id": rid, "created": now, "expires": now + ttl}, **meta)
+        if meta["type"] == "verb":
+            fit_summary(meta, meta.pop("output"))
+        h = request_hash(meta)
+        preview = render_preview(meta, h)
+        write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
+    try:
+        outcome("proposed", request=rid, hash=h, app=meta["app"], type=meta["type"], sha=meta["sha"],
+                verb=meta.get("verb"))
+        invoke_bot({"app_proposal": {"id": rid, "hash": h, "text": preview}})
+    except (OSError, Failed) as e:
+        with Lock("pending"):
+            if os.path.lexists(request_file(rid)):
+                os.unlink(request_file(rid))
+        outcome("proposal-undelivered", request=rid, error=str(e))
+        raise Failed(f"couldn't show the request to the owner ({e}); nothing proposed") from None
+    trace(outcome="pending_approval", request_id=rid)
+    return meta, h
+
+
+def cmd_update(m):
+    app = m["app"]
+    trace(app=app)
+    with Lock(f"repo-{app}"):
+        sha = fetch(m)
+        old = load_state(app).get("sha")
+        if old == sha:
+            return 0, f"{app} is already pinned at {sha[:12]} (origin/{m['branch']}); nothing to approve."
+        for r in pending_requests():
+            if r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old:
+                return 0, (f"request {r['id']} for {sha[:12]} is already waiting for the owner in Telegram "
+                           f"(expires {utc(r['expires'])}).")
+        warnings, commits, count = [], [], 0
+        fmt = "--format=%h %s (%an)"
+        if old and git(app, "cat-file", "-e", f"{old}^{{commit}}", check=False).returncode == 0:
+            if git(app, "merge-base", "--is-ancestor", old, sha, check=False).returncode != 0:
+                warnings.append("Not a fast-forward: origin's history was rewritten (force-push?) since the pinned "
+                                "commit. Review the whole diff.")
+            rng = [f"{old}..{sha}"]
+            diff = [old, sha]
+        else:
+            if old:
+                warnings.append(f"The pinned commit {old[:12]} is gone from origin; showing the whole tree.")
+            rng = [sha]
+            diff = ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", sha]  # the empty tree
+        count = int(git_text(app, "rev-list", "--count", *rng).strip() or 0)
+        commits = [clean(x, 120) for x in git_text(app, "log", fmt, f"-{MAX_COMMITS}", *rng).splitlines()]
+        shortstat = clean(git_text(app, "diff", "--shortstat", *diff).strip(), 200)
+        names = git_text(app, "diff", "--name-only", *diff).splitlines()
+        stat_lines = [clean(x.rstrip(), 120) for x in
+                      git_text(app, "diff", "--stat=100,70", f"--stat-count={MAX_STAT}", *diff).splitlines()[:-1]]
+        if m["requirements"] and m["requirements"] in names:
+            warnings.append(f"{m['requirements']} changed: approving builds a new venv from it (pip, as the app user).")
+        risky = sorted({n for n in names if n.split("/")[-1] in ("setup.py", "setup.cfg", "pyproject.toml",
+                                                                    "sitecustomize.py", "usercustomize.py",
+                                                                    "conftest.py") or n.endswith(".pth")})
+        if risky:
+            warnings.append("Changes files that run on install/import: " + clean(", ".join(risky[:5]), 200))
+        url = (f"https://github.com/{m['repo']}/compare/{old[:12]}...{sha[:12]}" if old and len(diff) == 2 and
+               diff[0] == old else f"https://github.com/{m['repo']}/tree/{sha}")
+        meta = {"type": "update", "app": app, "repo": m["repo"], "branch": m["branch"], "sha": sha, "old": old,
+                "warnings": warnings, "commits": commits, "count": count, "shortstat": shortstat,
+                "stat": stat_lines, "url": url}
+        meta, h = propose(meta, UPDATE_TTL)
+    return 0, (f"NOT pinned yet: request {meta['id']} to run {app} at {sha[:12]} (was "
+               f"{old[:12] if old else 'nothing'}) is waiting for the owner's approval in Telegram (Approve / "
+               f"Discard; expires {utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it.")
+
+
+def cmd_approve_verb(m, verb, args):
+    """An approve verb: dry run now, the apply only after the owner's tap."""
+    v = m["verbs"][verb]
+    extra = parse_options(m, verb, args)
+    trace(app=m["app"], verb=verb, kind="approve")
+    inputs_before = input_hashes(m, v["inputs"])
+    rc, text = run_app(m, verb, extra, "dry-run")
+    if rc != 0:
+        return rc, cut_output(text) + f"\n[ra-app: the dry run exited {rc}; nothing proposed]"
+    codes = [mt.group(1) for mt in re.finditer(v["code"], text)]
+    codes = [c for c in codes if CODE.fullmatch(c or "")]
+    if not codes:
+        return 3, cut_output(text) + (f"\n[ra-app: no approval code in the dry run's output (looked for "
+                                      f"{v['code']}); nothing proposed]")
+    code = codes[-1]
+    st = load_state(m["app"])
+    argv = build_argv(v["argv"], "python", extra, code)
+    meta = {"type": "verb", "app": m["app"], "verb": verb, "sha": st["sha"], "options": extra, "code": code,
+            "inputs": inputs_before, "display": clean(display_argv(argv), 300), "output": text}
+    meta, h = propose(meta, m["approval_ttl"])
+    return 0, cut_output(text) + (
+        f"\n\nNOT applied yet: request {meta['id']} ({m['app']} {verb}, code {code}) is waiting for the owner's "
+        f"approval in Telegram (Approve / Discard; expires {utc(meta['expires'])}). Tell the owner to check "
+        "Telegram; you can't approve it yourself.")
+
+
+def load_approval_key():
+    p = path("approval.key")
+    if not os.path.lexists(p):
+        raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
+    try:
+        key = bytes.fromhex(read_private(p).decode().strip())
+    except ValueError:
+        raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
+    if len(key) < 32:
+        raise Failed(f"{p}: key too short; rerun `make email-approval-key`")
+    return key
+
+
+def signing_input(t):
+    """Same as app_signing_input() in the wake bot's email_approval.py; its own first line (domain separation)."""
+    return "\n".join([SIGNING_DOMAIN, t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def normalize_preview(text):
+    """Same as normalize() in the wake bot's email_approval.py (and ra-email's, ra-drive's)."""
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def preview_sha(text):
+    return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
+
+
+INT = (lambda v: type(v) is int)
+HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
+USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
+APPROVAL_SHAPE = {"v": lambda v: v == 1, "id": REQUEST_ID.fullmatch, "h": REQUEST_HASH.fullmatch,
+                  "a": ACTIONS.__contains__, "exp": INT, "p": HEX64, "u": USER_ID, "sig": HEX64}
+
+
+def check_token(token, key, now):
+    if not (isinstance(token, dict) and set(token) == set(APPROVAL_SHAPE) and all(
+            (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in APPROVAL_SHAPE.items())):
+        raise Refused("not a well-formed approval")
+    want = hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, token["sig"]):
+        raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
+    if token["exp"] <= now:
+        raise Refused("the approval expired; ask the agent to request it again")
+    if token["exp"] > now + APPROVAL_TTL + 300:
+        raise Refused("the approval's expiry is too far ahead")
+    return token
+
+
+def take_request(token, now):
+    """Under the lock: the pending request the token names, unchanged and matching what the owner saw, used up
+    (renamed to <id>.used.json) before anything runs."""
+    rid = token["id"]
+    with Lock("pending"):
+        housekeeping(now)
+        if not os.path.lexists(request_file(rid)):
+            if os.path.lexists(request_file(rid, "used.json")):
+                raise Refused(f"request {rid} was already approved or discarded (each approval works once)")
+            raise Refused(f"request {rid} isn't pending (expired or discarded)")
+        meta = json.loads(read_private(request_file(rid)))
+        h = request_hash(meta)
+        if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
+            raise Refused(f"request {rid} doesn't match the approved one")
+        if meta["expires"] <= now:
+            raise Refused(f"request {rid} expired")
+        if not hmac.compare_digest(preview_sha(render_preview(meta, h)), token["p"]):
+            raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
+        used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
+        write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
+        os.unlink(request_file(rid))
+    return meta, h
+
+
+def pin(meta, by):
+    """An approved update: build its venv, then pin the commit."""
+    m = load_manifest(meta["app"])
+    app = m["app"]
+    if m["repo"] != meta["repo"] or m["branch"] != meta["branch"]:
+        raise Refused(f"{app}'s manifest now names another repo or branch; run update again")
+    with Lock(f"repo-{app}"):
+        st = load_state(app)
+        if st.get("sha") != meta["old"]:
+            raise Refused(f"{app}'s pinned commit changed since this request ({(st.get('sha') or 'none')[:12]}); "
+                          "run update again")
+        if git(app, "cat-file", "-e", f"{meta['sha']}^{{commit}}", check=False).returncode != 0:
+            raise Refused(f"commit {meta['sha'][:12]} isn't in the local copy any more; run update again")
+        key, py = build_venv(m, app_ident(m), meta["sha"])
+        new = {"sha": meta["sha"], "python": py, "venv": key, "approved_at": int(time.time()), "by_telegram": by,
+               "request": meta["id"], "previous": st.get("sha")}
+        save_state(app, new)
+        prune_venvs(app, {key, st.get("venv")})
+    outcome("pinned", app=app, sha=meta["sha"], old=meta["old"], request=meta["id"])
+    trace(app=app)
+    return f"✅ {app} now runs {meta['sha'][:12]} (was {(meta['old'] or 'nothing')[:12]}); venv {key} ready."
+
+
+def apply_verb(meta):
+    m = load_manifest(meta["app"])
+    app, verb = m["app"], meta["verb"]
+    v = m["verbs"].get(verb)
+    if not v or v["kind"] != "approve":
+        raise Refused(f"{app} has no approve verb {verb!r} any more")
+    if load_state(app).get("sha") != meta["sha"]:
+        raise Refused(f"{app}'s pinned commit changed since the dry run; run `{verb}` again for a new request")
+    if parse_options(m, verb, meta["options"]) != meta["options"]:
+        raise Refused(f"{verb}'s options aren't allowed any more")
+    if input_hashes(m, v["inputs"]) != meta["inputs"]:
+        raise Refused(f"{app}'s input file(s) changed since the dry run; run `{verb}` again for a new request")
+    trace(app=app, verb=verb, kind="apply")
+    rc, text = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"])
+    tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
+    head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
+    return head + ("\n" + tail if tail else ""), rc
+
+
+def apply_approval(token, now=None):
+    """Verify a signed approval and carry it out. -> (text for the owner, exit code)."""
+    now = int(time.time()) if now is None else now
+    token = check_token(token, load_approval_key(), now)
+    meta, h = take_request(token, now)
+    trace(request_id=meta["id"], app=meta["app"], verb=meta.get("verb"), via="telegram_approval")
+    what = f"{meta['app']} update to {meta['sha'][:12]}" if meta["type"] == "update" else \
+        f"{meta['app']} {meta['verb']}"
+    if token["a"] == "discard":
+        log_event("discarded", request=meta["id"], hash=h, by_telegram=token["u"])
+        return f"🗑 Discarded request {meta['id']} ({what}).", 0
+    log_event("approved", request=meta["id"], hash=h, by_telegram=token["u"], app=meta["app"], type=meta["type"],
+              sha=meta["sha"])
+    if meta["type"] == "update":
+        return pin(meta, token["u"]), 0
+    return apply_verb(meta)
+
+
+def cmd_approval(stdin):
+    """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
+    {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
+    code, failed = 0, "🧾 App request not done"
+    try:
+        try:
+            token = json.loads(stdin.read(4096))
+        except ValueError:
+            raise Refused("not a well-formed approval") from None
+        text, code = apply_approval(token)
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        code, text = 1, f"{failed}: internal error ({e.__class__.__name__}: {e})"
+    except Refused as e:
+        code, text = 3, f"{failed}: {e}"
+        outcome("approval-refused", reason=str(e))
+    except Failed as e:
+        code, text = 1, f"{failed}: {e}"
+    notified = True
+    try:
+        invoke_bot({"app_notice": {"text": text}})
+    except Failed:
+        notified = False
+    print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
+    return code
+
+
+def cmd_discard(rid):
+    if not REQUEST_ID.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} isn't a request id (12 hex digits; see --list-pending)")
+    with Lock("pending"):
+        housekeeping()
+        if not os.path.lexists(request_file(rid)):
+            raise Refused(f"request {rid} isn't pending")
+        meta = json.loads(read_private(request_file(rid)))
+        used = dict(meta, used={"action": "discard", "by": os.environ.get("SUDO_USER") or "root",
+                                "at": int(time.time())})
+        write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
+        os.unlink(request_file(rid))
+    return 0, f"Discarded request {rid} (its Telegram buttons no longer work)."
+
+
+def describe_request(r):
+    what = (f"update {r['app']} to {r['sha'][:12]}" if r.get("type") == "update"
+            else f"{r['app']} {r.get('verb')} (code {r.get('code')})")
+    return f"{r['id']}  {what}  expires {utc(r['expires'])}"
+
+
+def cmd_list_pending():
+    with Lock("pending"):
+        housekeeping()
+        reqs = pending_requests()
+    return 0, "\n".join(describe_request(r) for r in reqs) or "(no requests waiting)"
+
+
+# ---- status ----------------------------------------------------------------------------------------
+
+def cmd_list():
+    lines = []
+    for app in app_names():
+        try:
+            m = load_manifest(app)
+            sha = load_state(app).get("sha") if is_root() else None
+            lines.append(f"{app}  {m['repo']}  pinned {sha[:12] if sha else 'nothing yet'}  verbs: "
+                         + ", ".join(f"{v} ({d['kind']})" for v, d in m["verbs"].items()))
+        except (Failed, Refused) as e:
+            lines.append(f"{app}  BROKEN: {e}")
+    return 0, "\n".join(lines) or "(no apps: add host/apps/<app>.json and deploy)"
+
+
+def last_runs(app, n=RUNS_SHOWN):
+    p = os.path.join(state_dir(app), "runs.jsonl")
+    if not os.path.lexists(p):
+        return []
+    out = []
+    for line in read_private(p).decode("utf-8", "replace").splitlines()[-n:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def cmd_status(m):
+    app = m["app"]
+    st = load_state(app)
+    lines = [f"{app}: {m['description']}".rstrip(": "), f"Repo: {m['repo']} ({m['branch']})"]
+    if st.get("sha"):
+        lines.append(f"Pinned: {st['sha'][:12]}, approved {utc(st['approved_at'])} (request {st.get('request')}); "
+                     f"venv {st.get('venv')}")
+    else:
+        lines.append(f"Pinned: nothing yet (sudo ra-app {app} update, then the owner approves in Telegram)")
+    lines.append("Deploy key: " + ("ok" if os.path.lexists(deploy_key(app)) else
+                                   f"missing (owner: make app-add APP={app})"))
+    lines.append("Secrets (names only):")
+    for name, size in secret_status(m).items():
+        lines.append(f"  {name}: " + ("set" if size is not None else
+                                      f"MISSING (owner: make app-secret APP={app} NAME={name} FILE=...)"))
+    if m["inputs"]:
+        lines.append("Inputs (put-file): " + ", ".join(m["inputs"]))
+    lines.append("Verbs: " + ", ".join(f"{v} ({d['kind']}" + (f"; {' '.join(d['options'])}" if d['options'] else "")
+                                       + ")" for v, d in m["verbs"].items()))
+    with Lock("pending"):
+        housekeeping()
+        mine = [r for r in pending_requests() if r.get("app") == app]
+    lines.append("Waiting for the owner: " + ("none" if not mine else ""))
+    lines += [f"  {describe_request(r)}" for r in mine]
+    runs = last_runs(app)
+    lines.append("Last runs: " + ("none" if not runs else ""))
+    for r in reversed(runs):
+        lines.append(f"  {utc(r['time'])}  {r.get('verb')} {r.get('phase')}  {r.get('sha')}  exit {r.get('exit')}  "
+                     f"{r.get('seconds')}s" + (f"  request {r['request']}" if r.get("request") else ""))
+    return 0, "\n".join(lines)
+
+
+# ---- owner setup: deploy key, secret upload ----------------------------------------------------------
+
+def cmd_key(app):
+    need_owner("--key")
+    m = load_manifest(app)
+    ensure_dir(state_dir(app))
+    key = deploy_key(app)
+    if not os.path.lexists(key):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"remote-agent ra-app {m['repo']}",
+                        "-f", key], check=True)
+    check_private(key, "file")
+    with open(key + ".pub", encoding="utf-8") as f:
+        pub = f.read().strip()
+    return 0, f"repo: {m['repo']}\n{pub}"
+
+
+# Key agreement for secret uploads: ra-email's finite-field Diffie-Hellman (RFC 3526 group 14, generator 2),
+# stdlib only. The host keeps one private exponent (transfer.key, root 0600); the laptop makes a fresh one per
+# upload, encrypts the file with the shared key (HMAC-SHA256 counter-mode keystream + HMAC tag over app, name,
+# nonce and ciphertext) and sends only ciphertext through SSM Run Command, whose parameters stay in SSM's history.
+DH_P = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+    "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+    "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+    "83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+    "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+    "15728E5A8AACAA68FFFFFFFFFFFFFFFF", 16)
+DH_G = 2
+SEAL_DOMAIN = b"ra-app-secret/v1"
+
+
+def dh_keypair():
+    x = secrets.randbits(256) | (1 << 255)
+    return x, format(pow(DH_G, x, DH_P), "x")
+
+
+def dh_shared(private, peer_hex):
+    if not re.fullmatch(r"[0-9a-f]{1,600}", peer_hex or ""):
+        raise Refused("the peer's public value isn't hex")
+    y = int(peer_hex, 16)
+    if not 1 < y < DH_P - 1:
+        raise Refused("the peer's public value is out of range")
+    return hashlib.sha256(SEAL_DOMAIN + b"\n" + pow(y, private, DH_P).to_bytes(256, "big")).digest()
+
+
+def _keystream(key, nonce, n):
+    enc = hmac.new(key, b"enc", hashlib.sha256).digest()
+    out = bytearray()
+    i = 0
+    while len(out) < n:
+        out += hmac.new(enc, nonce + i.to_bytes(8, "big"), hashlib.sha256).digest()
+        i += 1
+    return bytes(out[:n])
+
+
+def _tag(key, app, name, nonce, ct):
+    mac = hmac.new(key, b"mac", hashlib.sha256).digest()
+    return hmac.new(mac, b"\n".join([SEAL_DOMAIN, app.encode(), name.encode(), nonce, ct]), hashlib.sha256).digest()
+
+
+def seal_secret(key, app, name, plaintext):
+    nonce = secrets.token_bytes(16)
+    ct = bytes(a ^ b for a, b in zip(plaintext, _keystream(key, nonce, len(plaintext))))
+    return base64.b64encode(nonce + ct + _tag(key, app, name, nonce, ct)).decode()
+
+
+def open_secret(key, app, name, blob):
+    try:
+        raw = base64.b64decode(blob, validate=True)
+    except ValueError:
+        raise Refused("the upload isn't base64") from None
+    if len(raw) < 48:
+        raise Refused("the upload is too short")
+    nonce, ct, tag = raw[:16], raw[16:-32], raw[-32:]
+    if not hmac.compare_digest(tag, _tag(key, app, name, nonce, ct)):
+        raise Refused("the upload doesn't verify (wrong key, app or name, or damaged)")
+    return bytes(a ^ b for a, b in zip(ct, _keystream(key, nonce, len(ct))))
+
+
+def transfer_private():
+    p = path("ra-app", "transfer.key")
+    ensure_dir(state_root())
+    if not os.path.lexists(p):
+        x, pub = dh_keypair()
+        write_private(p, json.dumps({"private": format(x, "x"), "public": pub}))
+    k = json.loads(read_private(p))
+    return int(k["private"], 16), k["public"]
+
+
+def transfer_dir():
+    return path("ra-app", "transfer")
+
+
+def cmd_transfer_key():
+    need_owner("--transfer-key")
+    return 0, transfer_private()[1]
+
+
+def cmd_secret_chunk(tid, index, data):
+    need_owner("--secret-chunk")
+    if not TRANSFER_ID.fullmatch(tid or "") or not re.fullmatch(r"[0-9]{1,2}", index or "") \
+            or int(index) >= MAX_CHUNKS or not B64.fullmatch(data or ""):
+        raise Refused("bad upload piece")
+    d = ensure_dir(transfer_dir())
+    now = time.time()
+    for n in os.listdir(d):  # pieces of abandoned uploads
+        p = os.path.join(d, n)
+        if os.lstat(p).st_mtime < now - 3600:
+            os.unlink(p)
+    write_private(os.path.join(d, f"{tid}.{int(index)}"), data)
+    return 0, f"piece {int(index)} of {tid} stored"
+
+
+def cmd_secret_commit(app, name, tid, count, peer):
+    need_owner("--secret-commit")
+    m = load_manifest(app)
+    if name not in m["secrets"]:
+        raise Refused(f"{app} declares no secret {name!r} (secrets: {', '.join(m['secrets']) or 'none'})")
+    if not TRANSFER_ID.fullmatch(tid or "") or not re.fullmatch(r"[0-9]{1,2}", count or "") \
+            or not 0 < int(count) <= MAX_CHUNKS:
+        raise Refused("bad upload id or piece count")
+    parts = []
+    try:
+        for i in range(int(count)):
+            p = os.path.join(transfer_dir(), f"{tid}.{i}")
+            if not os.path.lexists(p):
+                raise Refused(f"piece {i} of the upload is missing; run make app-secret again")
+            parts.append(read_private(p).decode())
+        private, _ = transfer_private()
+        data = check_secret_value(m, name, open_secret(dh_shared(private, peer.strip().lower()), app, name,
+                                                       "".join(parts)))
+    finally:
+        for i in range(MAX_CHUNKS):
+            p = os.path.join(transfer_dir(), f"{tid}.{i}")
+            if os.path.lexists(p):
+                os.unlink(p)
+    ident = app_ident(m)
+    ensure_dir(path("apps"))
+    ensure_dir(secret_dir(app), owner=ident)
+    write_private(os.path.join(secret_dir(app), name), data, owner=ident)
+    outcome("secret-stored", app=app, secret=name, size=len(data))
+    trace(app=app, size=len(data))
+    return 0, f"stored {app} secret {name} ({len(data)} bytes, 0600, owner {m['user']})"
+
+
+# ---- command line ----------------------------------------------------------------------------------
+
+USAGE = __doc__.split("\n\n")[1]
+
+
+def dispatch(argv, stdin):
+    """-> (exit code, text) or an int (--approval prints its own line)."""
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        return 0, USAGE
+    first = argv[0]
+    flags = {"--list": (0, lambda: cmd_list()), "--list-pending": (0, lambda: cmd_list_pending()),
+             "--discard": (1, lambda rid: cmd_discard(rid)), "--approval": (0, lambda: cmd_approval(stdin)),
+             "--install": (0, lambda: (cmd_install(), "")), "--key": (1, lambda a: cmd_key(a)),
+             "--transfer-key": (0, lambda: cmd_transfer_key()),
+             "--secret-chunk": (3, lambda t, i, d: cmd_secret_chunk(t, i, d)),
+             "--secret-commit": (5, lambda a, n, t, c, p: cmd_secret_commit(a, n, t, c, p))}
+    if first.startswith("-"):
+        if first not in flags or len(argv) - 1 != flags[first][0]:
+            raise Refused(f"unknown or incomplete option {first!r}\n{USAGE}")
+        r = flags[first][1](*argv[1:])
+        if first == "--install":
+            return r[0], ""
+        return r
+    m = load_manifest(first)
+    verb, args = (argv[1], argv[2:]) if len(argv) > 1 else ("status", [])
+    if verb == "status":
+        if args:
+            raise Refused("status takes no arguments")
+        return cmd_status(m)
+    if verb == "update":
+        if args:
+            raise Refused("update takes no arguments")
+        return cmd_update(m)
+    if verb == "put-file":
+        return cmd_put_file(m, args, stdin)
+    if verb in m["verbs"] and m["verbs"][verb]["kind"] == "approve":
+        return cmd_approve_verb(m, verb, args)
+    return cmd_read(m, verb, args)
+
+
+def trace_command(argv):
+    if not argv or argv[0].startswith("-"):
+        name = (argv[0] if argv else "--help").lstrip("-").replace("-", "_")
+        return f"app.{name}"
+    verb = argv[1] if len(argv) > 1 else "status"
+    return {"status": "app.status", "update": "app.update_request", "put-file": "app.put_file"}.get(verb, "app.run")
+
+
+def run(argv, stdin=None):
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0
+    if not is_root():
+        raise Failed("needs root; run: sudo ra-app " + " ".join(argv))
+    trace(trace_command(argv))
+    safe_args = [a for a in argv if not B64.fullmatch(a) or len(a) < 40][:12]  # never upload pieces
+    try:
+        log_event("request", args=safe_args)
+    except OSError as e:
+        raise Failed(f"can't write the ra-app log ({e}); doing nothing without an audit record") from None
+    try:
+        result = dispatch(argv, stdin)
+    except Refused as e:
+        outcome("refused", args=safe_args, reason=str(e)[:300])
+        raise
+    except Failed as e:
+        outcome("failed", args=safe_args, error=str(e)[:300])
+        raise
+    if isinstance(result, int):
+        return result
+    code, text = result
+    outcome("ok" if code == 0 else "exit", args=safe_args, code=code)
+    if text:
+        print(text)
+    return code
+
+
+def main(argv=None):
+    TRACE.clear()
+    code, error = 1, None
+    try:
+        code = run(sys.argv[1:] if argv is None else argv) or 0
+    except Refused as e:
+        print(f"ra-app: refused: {e}", file=sys.stderr)
+        code, error = 3, e
+    except Failed as e:
+        print(f"ra-app: {e}", file=sys.stderr)
+        code, error = 1, e
+    except (KeyboardInterrupt, EOFError) as e:
+        print("\nra-app: cancelled", file=sys.stderr)
+        code, error = 1, e
+    except BaseException as e:
+        trace_write("ra-app", e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else 1, e)
+        raise
+    trace_write("ra-app", code if code in (0, 1, 3) else 1, error)
+    return code if 0 <= code < 256 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
