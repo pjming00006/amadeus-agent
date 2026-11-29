@@ -19,6 +19,7 @@ Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Ca
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
 "app:..." -> email_approval.handle_app_callback (Approve/Discard for an app's new commit or apply step, ra-app).
+"repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
@@ -31,6 +32,8 @@ Direct invocations (no URL):
   {"drive_notice": ...}     host's ra-drive: the outcome of an approved share
   {"app_proposal": ...}     host's ra-app: show a new commit / apply step for approval (email_approval.py)
   {"app_notice": ...}       host's ra-app: the outcome of an approved request
+  {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
+  {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
@@ -183,6 +186,9 @@ def handle_telegram(event, headers):
         if data.startswith("app:"):
             import email_approval
             return email_approval.handle_app_callback(cq, headers)
+        if data.startswith("repo:"):
+            import repo_create
+            return repo_create.handle_callback(cq, headers)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
@@ -542,6 +548,12 @@ def handler(event, context):
     if "app_notice" in event:
         import email_approval
         return email_approval.handle_notice(event["app_notice"])
+    if "repo_proposal" in event:
+        import repo_create
+        return repo_create.handle_proposal(event["repo_proposal"])
+    if "repo_discard" in event:
+        import repo_create
+        return repo_create.handle_discard(event["repo_discard"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:

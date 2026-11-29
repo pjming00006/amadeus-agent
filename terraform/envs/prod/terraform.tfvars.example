@@ -56,3 +56,7 @@ timezone = "America/Los_Angeles"
 # Telegram /deploy <commit>. First apply envs/deployer (README: "Deploying from Telegram").
 telegram_deploy = false
 github_repo     = "owner/remote-agent"
+
+# The GitHub account the agent may ask for new private repos in (sudo ra-repo, approved in Telegram;
+# README: "New GitHub repos"). Default: the owner part of github_repo.
+# github_owner = "owner"

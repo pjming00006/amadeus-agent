@@ -41,7 +41,8 @@ leave their account).
 Scheduled tasks run on the account they were created with (task "account", default main).
 Replies on a alt account are labeled "[claude (alt)]".
 
-Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) go to lib/email_relay.py.
+Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) and new repos the owner
+approved (ra-repo) go to lib/email_relay.py.
 
 Files ("file": photo/document metadata): lib/telegram_files.py; an album's photos (same
 "media_group_id") run as one turn: lib/chat_album.py. Replies/quotes ("reply_to"): lib/telegram_reply.py.

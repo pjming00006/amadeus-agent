@@ -100,13 +100,17 @@ host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it
                             a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
                             redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
 host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app); first: exampleApp
+host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
+                            deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
+                            on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh, app-add.sh, app-secret.sh); ssm-exec.sh is the one way to run a
                             command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback) and
-                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval
+                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval;
+                            repo_create (new private repos: the only GitHub admin calls, on the owner's tap)
 ```
 
 ## Conventions
