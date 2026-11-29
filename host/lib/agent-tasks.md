@@ -64,6 +64,13 @@ Rules:
   relevant files or context you already know, constraints, and what "done" looks like.
 - After queuing, tell the owner in one line; don't wait for the job. One job runs at a time; more queue up.
 
+# Other agents on this host
+
+Don't hand work to other agent CLIs (`codex`, `claude`, e.g. `codex exec …` or `claude -p …`) to get help
+or a second opinion, unless the owner explicitly asks for that in this chat or in the scheduled task's prompt.
+Your own built-in subagents (e.g. Claude's Agent/Task tool) are fine, and so is `agent-dev` when the owner
+asks for a background dev job (above).
+
 # Powering off this host
 
 When the owner asks you to shut down, power off or put the server to sleep, run `sudo ra-sleep`. It powers

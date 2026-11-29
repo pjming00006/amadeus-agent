@@ -176,6 +176,14 @@ provider_chat() {
       [ -d "$warehouse" ] && args+=(--add-dir "$warehouse")
     fi
   fi
+  # Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): no other agent CLIs. Codex has no per-run deny rules
+  # (exec-policy .rules are per account, so they'd hit chats too), so the guard is the PATH stubs:
+  # codex runs with them first on PATH, and without the shell snapshot, which would re-source
+  # ~/.bashrc and put ~/.local/bin (the real codex/claude) back in front. Gap: an absolute path
+  # (~/.local/bin/claude) gets past it; the sandbox then only limits what that CLI can write.
+  if [ -n "$(cli_guard_names)" ]; then
+    args+=(--disable shell_snapshot)
+  fi
   local model; model=$(setting codex_model "")
   [ -n "$model" ] && args+=(-m "$model")
   # No --append-system-prompt in codex: developer_instructions adds a developer message
@@ -192,7 +200,8 @@ provider_chat() {
   local err out rc=0
   err=$(mktemp)
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
-  out=$(codex "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "${1:-}"; exit "${PIPESTATUS[0]}") || rc=$?
+  local bin; bin=$(command -v codex || echo codex) # resolved before the guard stubs go on PATH
+  out=$(PATH=$(cli_guard_path) "$bin" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "${1:-}"; exit "${PIPESTATUS[0]}") || rc=$?
   codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
   rm -f "$err"
 }

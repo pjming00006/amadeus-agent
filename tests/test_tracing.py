@@ -157,6 +157,9 @@ class PropagationTest(unittest.TestCase):
         tb.RA_ROOT = self.tmp
         os.environ["OUT"] = str(self.tmp)
         self.addCleanup(os.environ.pop, "OUT", None)
+        guard = mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.tmp / "guard")  # dev-job turns write it
+        guard.start()
+        self.addCleanup(guard.stop)
 
     def test_bridge_sets_ra_trace_id_and_writes_the_turn(self):
         trace = {"trace_id": TID, "entry": "telegram", "attachments": 1}
