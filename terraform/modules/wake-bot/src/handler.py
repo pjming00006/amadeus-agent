@@ -13,21 +13,27 @@ Two entry points on one Lambda Function URL:
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
-Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
-"chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
+Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up);
+"chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation": the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
-"drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive).
+"drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
+"app:..." -> email_approval.handle_app_callback (Approve/Discard for an app's new commit or apply step, ra-app).
+"repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
-  {"task_request": ...}     the host's agent-tasks tool (create/list/cancel)
+  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
   {"drive_proposal": ...}   host's ra-drive: show a share request for approval (email_approval.py)
   {"drive_notice": ...}     host's ra-drive: the outcome of an approved share
+  {"app_proposal": ...}     host's ra-app: show a new commit / apply step for approval (email_approval.py)
+  {"app_notice": ...}       host's ra-app: the outcome of an approved request
+  {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
+  {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
@@ -177,6 +183,12 @@ def handle_telegram(event, headers):
         if data.startswith("drive:"):
             import email_approval
             return email_approval.handle_drive_callback(cq, headers)
+        if data.startswith("app:"):
+            import email_approval
+            return email_approval.handle_app_callback(cq, headers)
+        if data.startswith("repo:"):
+            import repo_create
+            return repo_create.handle_callback(cq, headers)
         import tasks
         return tasks.handle_callback(cq)
     msg = update.get("message") or {}
@@ -266,7 +278,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -294,7 +306,9 @@ MEDIA_KINDS = ("photo", "video", "animation", "audio", "voice", "video_note", "s
 
 def reply_of(msg):
     """The message the owner replied to (quoted), as context for the agent, or None:
-    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None}.
+    {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None,
+     "message_id": int|None}. message_id (a message in this chat only) lets the bridge continue the
+    conversation that message belongs to (host/lib/conversations.py).
     "text" is the quote when Telegram sends one (partial=True only if the owner picked it: is_manual),
     else the replied-to message's text or caption. A forwarded message counts as its origin's ("other"). "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
     external_reply (a message from another chat) carries no text: only a selected quote and its media.
@@ -302,8 +316,9 @@ def reply_of(msg):
     inner = msg.get("reply_to_message")
     external = msg.get("external_reply")
     quote = msg.get("quote") if isinstance(msg.get("quote"), dict) else {}
+    message_id = None
     if isinstance(inner, dict) and not inner.get("forum_topic_created"):
-        source = inner
+        source, message_id = inner, inner.get("message_id")
         sender = inner.get("from") or {}
         who = ("other" if inner.get("forward_origin") else "bot" if sender.get("is_bot") else
                "owner" if str(sender.get("id", "")) == str((msg.get("from") or {}).get("id", "")) else "other")
@@ -322,7 +337,8 @@ def reply_of(msg):
              next((f"[{k.replace('_', ' ')}]" for k in MEDIA_KINDS if source.get(k)), None))
     if not text and not media:
         return None
-    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media}
+    return {"from": who, "name": name, "text": text[:REPLY_TEXT_MAX], "partial": partial, "media": media,
+            "message_id": message_id if isinstance(message_id, int) else None}
 
 
 def origin_name(origin):
@@ -342,6 +358,8 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
             "message_id": msg.get("message_id"), "date": msg.get("date")}
     if file:
         body["file"] = file
+        if msg.get("media_group_id"):  # one photo of an album: the bridge merges them into one turn
+            body["media_group_id"] = str(msg["media_group_id"])
     reply = reply_of(msg)
     if reply:
         body["reply_to"] = reply
@@ -368,18 +386,27 @@ def queue_for_bridge(body):
 
 
 def handle_chat_callback(cq):
-    """Buttons under the bridge's "<agent> hit its usage limit" message:
-    chat:fallback:<agent>  queue a command for the bridge to continue with <agent>
-    chat:wait              just acknowledge; the user sends the message again later"""
+    """Buttons the bridge puts under its messages:
+    chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
+    chat:wait              just acknowledge; the user sends the message again later
+    chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
+    chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
+    The bridge checks stay/idlenew taps against its chat state (an out-of-date one changes nothing)."""
     user_id = str((cq.get("from") or {}).get("id", ""))
     msg = cq.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait))", cq.get("data") or "")
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew):([0-9a-f]{1,16}))",
+                     cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         answer_callback(cq, "Not allowed.")
         return http(200, "ok")
-    if m[1] and not CHAT_QUEUE_URL:
+    if (m[1] or m[4]) and not CHAT_QUEUE_URL:
         result = "Telegram chat isn't set up."
+    elif m[4]:
+        note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
+                                 "command": "stay" if m[4] == "stay" else "idle_new", "token": m[5],
+                                 "message_id": msg.get("message_id"), "date": msg.get("date")})
+        result = ("→ 留在原对话…" if m[4] == "stay" else "→ New conversation…") + (f" {note}" if note else "")
     elif m[1]:
         agent = m[2]
         note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
@@ -435,7 +462,7 @@ def handle_scheduled(task):
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
         "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
         "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
-                 "summary": task.get("summary")},
+                 "summary": task.get("summary"), "kind": task.get("kind") or "task"},
     }))
     print(f"queued task {task['id']}")
     ensure_running()
@@ -515,6 +542,18 @@ def handler(event, context):
     if "drive_notice" in event:
         import email_approval
         return email_approval.handle_notice(event["drive_notice"])
+    if "app_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["app_proposal"], "app")
+    if "app_notice" in event:
+        import email_approval
+        return email_approval.handle_notice(event["app_notice"])
+    if "repo_proposal" in event:
+        import repo_create
+        return repo_create.handle_proposal(event["repo_proposal"])
+    if "repo_discard" in event:
+        import repo_create
+        return repo_create.handle_discard(event["repo_discard"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:

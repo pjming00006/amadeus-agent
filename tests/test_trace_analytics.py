@@ -1,0 +1,378 @@
+"""Offline tests for trace analytics (host/analytics dbt project, lib/trace_analytics.py).
+
+Always run: the report text (bold label -> value lines, no tables), the pinned + hash-locked
+requirements, an idempotent install, dbt's environment and the agentctl wiring.
+With the analytics venv installed (the host after a deploy, or RA_ANALYTICS_VENV): dbt build on a
+small fixture dataset, the fct/mart numbers, a missing tools/ (and actions/) dir, and no traces at all.
+CI has no dbt, so those skip there.
+"""
+
+import datetime
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from support import ROOT
+
+import trace_analytics as ta
+
+AGENTCTL = ROOT / "host/bin/agentctl"
+SCRIPT = ROOT / "host/lib/trace_analytics.py"
+HAVE_DBT = ta.installed()
+TODAY = "2026-11-21"
+
+
+def sample_metrics(**over):
+    m = {"days": 7, "start": "2026-11-15", "end": TODAY, "traces": 6, "telegram_traces": 3,
+         "scheduled_traces": 1, "dev_job_traces": 1, "turns": 6, "cost_usd": 2.0, "turns_without_cost": 2,
+         "input_tokens": 1_250_000, "output_tokens": 340_000, "cache_read_tokens": 999, "cache_creation_tokens": 0,
+         "ok_turns": 4, "error_turns": 1, "limited_turns": 1, "aborted_turns": 0, "fallback_turns": 1,
+         "tool_calls": 6, "tool_errors": 1, "actions": 5, "actions_refused": 1, "actions_failed": 0,
+         "emails_sent": 2, "emails_sent_direct": 1, "emails_needing_approval": 1, "files_sent": 1,
+         "latency_p50_ms": 40000.0, "latency_p95_ms": 120000.0, "telegram_latency_p50_ms": 10000.0,
+         "telegram_latency_p95_ms": 28000.0, "error_rate": 1 / 6, "usage_limit_rate": 1 / 6,
+         "fallback_rate": 1 / 6, "tool_failure_rate": 1 / 6, "email_approval_share": 0.5,
+         "top_tools": [["Bash", 3, 1], ["Edit", 2, 0]], "action_counts": [["email.send", 2], ["drive.put", 1]],
+         "costliest_day": {"date": TODAY, "cost_usd": 1.9, "traces": 3}}
+    m.update(over)
+    return m
+
+
+class ReportTextTest(unittest.TestCase):
+    def test_bold_label_lines_no_tables(self):
+        text = ta.format_report(sample_metrics(), warnings=1)
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "**Agent traces, last 7 days** (2026-11-15 to 2026-11-21)")
+        for line in lines[1:]:
+            self.assertRegex(line, r"^\*\*[A-Z][^*]+:\*\* \S")
+        self.assertNotIn("|", text)
+        self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, no agent call yet 1)", text)
+        self.assertIn("**Cost:** $2.00 (2 calls report no cost, e.g. Codex)", text)
+        self.assertIn("**Tokens:** 1.2M in, 340k out, 999 cache read, 0 cache write", text)
+        self.assertIn("**Telegram reply time:** p50 10 s, p95 28 s", text)
+        self.assertIn("**All agent calls:** p50 40 s, p95 2.0 min", text)
+        self.assertIn("**Usage limits:** 1 calls (16.7%)", text)
+        self.assertIn("**Tool calls:** 6, 1 failed (16.7%)", text)
+        self.assertIn("**Top tools:** Bash 3, Edit 2", text)
+        self.assertIn("**Actions:** 5 (email.send 2, drive.put 1)", text)
+        self.assertIn("**Emails needing approval:** 1 of 2 (50.0%)", text)
+        self.assertIn("**Costliest day:** 2026-11-21, $1.90 (3 requests)", text)
+        self.assertIn("**Data checks:** 1 warning(s)", text)
+
+    def test_empty_window(self):
+        m = sample_metrics(turns=0, tool_calls=0, actions=0)
+        self.assertEqual(ta.format_report(m).splitlines()[1], "No trace events in this window.")
+
+    def test_no_tools_no_rates(self):
+        text = ta.format_report(sample_metrics(tool_calls=0, tool_errors=0, tool_failure_rate=None, top_tools=[],
+                                               actions=0, action_counts=[], emails_sent_direct=0,
+                                               emails_needing_approval=0, telegram_latency_p50_ms=None))
+        self.assertIn("**Tool calls:** 0, 0 failed (n/a)", text)
+        self.assertNotIn("Top tools", text)
+        self.assertNotIn("Emails needing approval", text)
+        self.assertNotIn("Telegram reply time", text)
+
+
+class InstallTest(unittest.TestCase):
+    def test_requirements_pinned_and_hashed(self):
+        reqs = (ROOT / "host/analytics/requirements.txt").read_text()
+        pins = re.findall(r"^([a-z0-9][a-z0-9._-]*)==(\S+) \\$", reqs, re.M)
+        names = {n for n, _ in pins}
+        self.assertTrue({"dbt-duckdb", "dbt-core", "duckdb"} <= names, names)
+        blocks = re.split(r"^(?=[a-z0-9])", reqs, flags=re.M)[1:]
+        self.assertEqual(len(blocks), len(pins), "every requirement is a pinned ==")
+        for block in blocks:
+            self.assertIn("--hash=sha256:", block)
+
+    def test_install_is_idempotent_and_clean_on_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            venv = pathlib.Path(d) / "venv"
+            ver = "3.12"
+            py = pathlib.Path(d) / f"python{ver}"  # the system interpreter the venv links to
+            py.write_text("")
+
+            def fake_run(argv, check):
+                if argv[1:3] == ["-m", "venv"]:
+                    (venv / "bin").mkdir(parents=True)
+                    (venv / "bin/dbt").write_text("")
+                    (venv / "bin/python").symlink_to(py)
+                    (venv / f"lib/python{ver}/site-packages").mkdir(parents=True)
+                return subprocess.CompletedProcess(argv, 0)
+
+            run = mock.Mock(side_effect=fake_run)
+            with mock.patch("sys.stderr"):
+                self.assertTrue(ta.install(venv, python="python3", run=run))
+            self.assertEqual(run.call_count, 2)
+            pip = run.call_args_list[1].args[0]
+            for flag in ("--require-hashes", "--no-deps", "--only-binary=:all:"):
+                self.assertIn(flag, pip)
+            self.assertTrue(ta.installed(venv))
+            self.assertTrue(ta.install(venv, python="python3", run=run))
+            self.assertEqual(run.call_count, 2, "a current venv isn't rebuilt")
+
+            # The instance was rebuilt with another python3: the venv's link now runs 3.13.
+            newer = pathlib.Path(d) / "python3.13"
+            newer.write_text("")
+            (venv / "bin/python").unlink()
+            (venv / "bin/python").symlink_to(newer)
+            self.assertFalse(ta.installed(venv), "a venv for another python minor version is rebuilt")
+            (venv / "bin/python").unlink()
+            (venv / "bin/python").symlink_to(py)
+            self.assertTrue(ta.installed(venv))
+
+            (venv / ta.STAMP).write_text("stale\n")
+            failing = mock.Mock(side_effect=[subprocess.CompletedProcess([], 0),
+                                             subprocess.CalledProcessError(1, "pip")])
+            with mock.patch("sys.stderr"):
+                self.assertFalse(ta.install(venv, python="python3", run=failing))
+            self.assertFalse(venv.exists(), "a failed build leaves no half venv")
+
+    def test_dbt_env_keeps_output_out_of_the_project(self):
+        env = ta.dbt_env({"HOME": "/h", "AWS_SECRET_ACCESS_KEY": "x"})
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
+        self.assertEqual(env["DBT_SEND_ANONYMOUS_USAGE_STATS"], "false")
+        self.assertEqual(env["DBT_VERSION_CHECK"], "false")
+        self.assertEqual(env["RA_DUCKDB_MEMORY"], "256MB")
+        for key in ("DBT_TARGET_PATH", "DBT_LOG_PATH", "RA_WAREHOUSE"):
+            self.assertTrue(env[key].startswith(str(ta.warehouse_dir())), key)
+            self.assertFalse(env[key].startswith(str(ta.PROJECT)), key)
+
+    def test_agentctl_wiring(self):
+        text = AGENTCTL.read_text()
+        self.assertRegex(text, r'install -d -m 755 -o "\$AGENT_USER" .*"\$TRACES_DIR/warehouse"')
+        body = re.search(r"^cmd_install\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
+        self.assertIn("ensure_analytics", body)
+        self.assertRegex(text, r'traces\) cmd_traces "\$\{@:2\}" ;;')
+        self.assertIn('lib/trace_analytics.py', re.search(r"^cmd_traces\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1))
+
+
+# ---- the dbt models on a fixture dataset -----------------------------------------------------------
+
+def turn(ts, tid, entry, provider, outcome="ok", cost=None, wall=None, usage=None, fallback=False, **kw):
+    e = {"v": 1, "ts": ts, "trace_id": tid, "type": "turn", "entry": entry, "role": None, "round": None,
+         "task_id": None, "job_id": None, "provider": provider, "account": "main", "model": None,
+         "session_id": "s-" + (tid or "x"), "duration_ms": wall, "wall_ms": wall, "num_turns": 1,
+         "total_cost_usd": cost, "usage": usage or {}, "outcome": outcome, "reason": None, "fallback": fallback,
+         "message_chars": 10, "attachments": 0}
+    e.update(kw)
+    return e
+
+
+def action(ts, tid, act, outcome="ok", writer="root", **meta):
+    family = act.split(".")[0]
+    return {"v": 1, "ts": ts, "trace_id": tid, "type": "action", "writer": writer,
+            "tool": "tg-send" if family == "tg" else f"ra-{family}", "action": act, "outcome": outcome,
+            "reason": None, "meta": meta}
+
+
+def tool(ts, tid, name, outcome="ok", kind="shell"):
+    return {"v": 1, "ts": ts, "trace_id": tid, "type": "tool", "provider": "claude", "session_id": "s-" + (tid or "rc"),
+            "tool_use_id": "toolu_x", "tool_name": name, "kind": kind, "duration_ms": 5, "outcome": outcome,
+            "reason": None, "input_chars": 1, "response_chars": 2, "meta": {"program": "ls"}}
+
+
+D1, D2, OLD = "2026-11-20T10:00:00.000-08:00", "2026-11-21T09:00:00.000-08:00", "2026-11-01T08:00:00.000-07:00"
+
+
+def d1(minute):
+    return D1.replace("10:00", f"10:{minute:02d}")
+
+
+def d2(minute):
+    return D2.replace("09:00", f"09:{minute:02d}")
+
+
+FIXTURE = {
+    "turns/2026-11-01.jsonl": [turn(OLD, "t_00000000000000a0", "telegram", "claude", cost=5.0, wall=1000)],
+    "turns/2026-11-20.jsonl": [
+        turn(d1(0), "t_00000000000000a1", "telegram", "claude", cost=0.10, wall=10000,
+             usage={"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 1000,
+                    "cache_creation_input_tokens": 10}),
+        turn(d1(5), "t_00000000000000a2", "telegram", "claude", outcome="limited", wall=2000),
+        turn(d1(6), "t_00000000000000a3", "telegram", "codex", wall=30000, fallback=True,
+             usage={"input_tokens": 500, "output_tokens": 40, "cache_read_input_tokens": 200}),
+    ],
+    "turns/2026-11-21.jsonl": [
+        turn(d2(0), "t_00000000000000a4", "scheduled", "claude", cost=0.50, wall=60000,
+             usage={"input_tokens": 10}),
+        action(d2(1), "t_00000000000000a4", "tg.send_file", writer="agent", ext=".pdf", bytes=10),
+        turn(d2(10), "t_00000000000000a5", "dev_job", "claude", cost=1.0, wall=100000, role="dev", round=0,
+             usage={"input_tokens": 10}),
+        turn(d2(20), "t_00000000000000a5", "dev_job", "claude", outcome="error", cost=0.4, wall=50000,
+             role="review", round=1, usage={"input_tokens": 10}),
+    ],
+    "actions/2026-11-20.jsonl": [action(d1(1), "t_00000000000000a1", "email.send", recipients=1)],
+    "actions/2026-11-21.jsonl": [
+        action(d2(2), "t_00000000000000a4", "email.propose", outcome="pending_approval", draft_id="d1"),
+        action(d2(30), None, "email.send", via="telegram_approval", recipients=1),
+        action(d2(40), "t_00000000000000a6", "drive.put", outcome="refused", ext=".sh"),
+    ],
+    "tools/2026-11-20.jsonl": [tool(d1(0), "t_00000000000000a1", "Bash"),
+                               tool(d1(0), "t_00000000000000a1", "Bash", outcome="error"),
+                               tool(d1(0), "t_00000000000000a1", "Read", kind="file")],
+    "tools/2026-11-21.jsonl": [tool(d2(11), "t_00000000000000a5", "Edit", kind="file"),
+                               tool(d2(12), "t_00000000000000a5", "Edit", kind="file"),
+                               tool(d2(50), None, "Bash")],
+}
+
+
+# Lines none of the numbers may count: turns/ and tools/ are agent-writable, so the agent could forge
+# root actions there (stg_actions takes only tg-send's tg.* actions from turns/, and the writer from
+# the directory), and a valid-JSON line missing key fields or with an unparsable time must be dropped
+# rather than fail the build.
+FORGED_AND_BAD = {
+    "turns/2026-11-21.jsonl": [
+        action(d2(3), "t_00000000000000a4", "email.send", writer="root", recipients=1),
+        dict(action(d2(3), "t_00000000000000a4", "email.propose", outcome="pending_approval"), writer=None),
+        dict(action(d2(3), "t_00000000000000a4", "email.send"), tool="tg-send"),
+        {k: v for k, v in turn(d2(4), "t_00000000000000a4", "scheduled", "claude", cost=9.0).items()
+         if k != "outcome"},
+        turn("2026-11-21Tnot-a-time", "t_00000000000000a4", "scheduled", "claude", cost=9.0),
+    ],
+    "tools/2026-11-21.jsonl": [dict(tool(d2(13), "t_00000000000000a5", "Bash"), outcome=None)],
+}
+
+
+def write_fixture(base, skip=()):
+    for rel, events in FIXTURE.items():
+        if rel.split("/")[0] in skip:
+            continue
+        p = pathlib.Path(base) / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(e) for e in events + FORGED_AND_BAD.get(rel, [])]
+        if rel == "tools/2026-11-21.jsonl":
+            lines.insert(1, '{"v":1,"ts":"2026-11-21T09:1')  # a line cut short: skipped
+        p.write_text("\n".join(lines) + "\n")
+
+
+def run_cli(base, *args):
+    env = dict(os.environ, RA_TRACES=str(base), RA_ANALYTICS_VENV=str(ta.venv_dir()))
+    env.pop(ta.REEXEC, None)
+    return subprocess.run(["python3", "-I", str(SCRIPT), *args], env=env, capture_output=True, text=True,
+                          timeout=600)
+
+
+def query(base, sql):
+    """Rows of one query on the built warehouse, as dicts (the venv's python has duckdb)."""
+    code = ("import duckdb, json, sys; c = duckdb.connect(sys.argv[1], read_only=True); cur = c.execute(sys.argv[2]);"
+            "n = [d[0] for d in cur.description];"
+            "print(json.dumps([dict(zip(n, r)) for r in cur.fetchall()], default=str))")
+    p = subprocess.run([str(ta.venv_dir() / "bin/python"), "-I", "-c", code,
+                        str(pathlib.Path(base) / "warehouse/warehouse.duckdb"), sql],
+                       capture_output=True, text=True, check=True)
+    return json.loads(p.stdout)
+
+
+@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+class DbtModelsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.base = pathlib.Path(cls.tmp.name)
+        write_fixture(cls.base)
+        cls.report = run_cli(cls.base, "report", "--json", "--days", "7", "--today", TODAY)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_build_and_window_metrics(self):
+        self.assertEqual(self.report.returncode, 0, self.report.stderr)
+        m = json.loads(self.report.stdout)
+        expect = {"traces": 6, "telegram_traces": 3, "scheduled_traces": 1, "dev_job_traces": 1, "turns": 6,
+                  "turns_without_cost": 2, "input_tokens": 430, "output_tokens": 90, "cache_read_tokens": 1200,
+                  "ok_turns": 4, "error_turns": 1, "limited_turns": 1, "fallback_turns": 1,
+                  "tool_calls": 6, "tool_errors": 1, "actions": 5, "actions_refused": 1, "emails_sent": 2,
+                  "emails_sent_direct": 1, "emails_needing_approval": 1, "files_sent": 1}
+        self.assertEqual({k: m[k] for k in expect}, expect)
+        self.assertAlmostEqual(m["cost_usd"], 2.0)
+        self.assertAlmostEqual(m["usage_limit_rate"], 1 / 6)
+        self.assertAlmostEqual(m["fallback_rate"], 1 / 6)
+        self.assertAlmostEqual(m["tool_failure_rate"], 1 / 6)
+        self.assertAlmostEqual(m["email_approval_share"], 0.5)
+        self.assertAlmostEqual(m["telegram_latency_p50_ms"], 10000)
+        self.assertAlmostEqual(m["telegram_latency_p95_ms"], 28000)
+        self.assertEqual(m["top_tools"][0], ["Bash", 3, 1])
+        self.assertEqual(dict(m["action_counts"]), {"email.send": 2, "email.propose": 1, "tg.send_file": 1,
+                                                    "drive.put": 1})
+        self.assertEqual(m["costliest_day"], {"date": TODAY, "cost_usd": 1.9, "traces": 3})
+
+    def test_fct_traces(self):
+        rows = {r["trace_id"]: r for r in query(self.base, "select * from marts.fct_traces")}
+        self.assertEqual(len(rows), 7)  # the old one too: the mart keeps every day
+        dev = rows["t_00000000000000a5"]
+        self.assertEqual((dev["entry"], dev["turn_count"], dev["outcome"], dev["duration_ms"], dev["tool_calls"]),
+                         ("dev_job", 2, "error", 150000, 2))
+        self.assertAlmostEqual(dev["total_cost_usd"], 1.4)
+        first = rows["t_00000000000000a1"]
+        self.assertEqual((first["tool_errors"], first["emails_sent"], first["action_count"]), (1, 1, 1))
+        self.assertTrue(rows["t_00000000000000a2"]["hit_usage_limit"])
+        codex = rows["t_00000000000000a3"]
+        self.assertEqual((codex["provider"], codex["used_fallback"], codex["input_tokens"]), ("codex", True, 300))
+        self.assertEqual(rows["t_00000000000000a4"]["emails_pending_approval"], 1)
+        self.assertEqual(rows["t_00000000000000a4"]["files_sent"], 1)
+        self.assertEqual((rows["t_00000000000000a6"]["outcome"], rows["t_00000000000000a6"]["entry"]),
+                         ("no_turn", "unknown"))
+
+    def test_forged_root_actions_in_turns_are_dropped(self):
+        rows = query(self.base, "select writer, tool, action from staging.stg_actions order by event_at")
+        self.assertEqual(sorted((r["writer"], r["action"]) for r in rows),
+                         [("agent", "tg.send_file"), ("root", "drive.put"), ("root", "email.propose"),
+                          ("root", "email.send"), ("root", "email.send")])
+
+    def test_daily_mart(self):
+        rows = query(self.base, "select metric_date, turns, cost_usd, tool_calls, email_approval_share "
+                                "from marts.mart_daily_agent_metrics order by metric_date")
+        self.assertEqual([r["metric_date"] for r in rows], ["2026-11-01", "2026-11-20", "2026-11-21"])
+        self.assertEqual([r["turns"] for r in rows], [1, 3, 3])
+        self.assertEqual([r["tool_calls"] for r in rows], [0, 3, 3])
+        self.assertAlmostEqual(rows[2]["cost_usd"], 1.9)
+        self.assertEqual(rows[1]["email_approval_share"], 0.0)  # only a direct send: 0 / 1 ...
+        self.assertEqual(rows[2]["email_approval_share"], 1.0)  # ... the approved send isn't counted twice
+
+    def test_text_report_and_sql(self):
+        p = run_cli(self.base, "report", "--no-build", "--days", "7", "--today", TODAY)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, no agent call yet 1)", p.stdout)
+        p = run_cli(self.base, "sql", "select count(*) as n from staging.stg_tool_calls")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("6", p.stdout)
+        p = run_cli(self.base, "sql", "create table x as select 1")
+        self.assertNotEqual(p.returncode, 0, "the sql command is read-only")
+
+
+@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+class DbtMissingDirsTest(unittest.TestCase):
+    def test_missing_tools_and_actions_dirs(self):
+        with tempfile.TemporaryDirectory() as d:
+            write_fixture(d, skip=("tools", "actions"))
+            p = run_cli(d, "report", "--json", "--today", TODAY)
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            m = json.loads(p.stdout)
+            self.assertEqual((m["turns"], m["tool_calls"], m["tool_failure_rate"], m["top_tools"]), (6, 0, None, []))
+            self.assertEqual(m["actions"], 1)  # tg-send's, from turns/
+
+    def test_no_traces_at_all(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = run_cli(d, "report", "--today", TODAY)
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            self.assertIn("No trace events in this window.", p.stdout)
+
+
+class FixtureSanityTest(unittest.TestCase):
+    def test_fixture_dates_match_file_names(self):
+        for rel, events in FIXTURE.items():
+            day = pathlib.Path(rel).stem
+            for e in events:
+                with self.subTest(rel=rel):
+                    self.assertEqual(e["ts"][:10], day)
+                    datetime.datetime.fromisoformat(e["ts"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -157,6 +157,9 @@ class PropagationTest(unittest.TestCase):
         tb.RA_ROOT = self.tmp
         os.environ["OUT"] = str(self.tmp)
         self.addCleanup(os.environ.pop, "OUT", None)
+        guard = mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.tmp / "guard")  # dev-job turns write it
+        guard.start()
+        self.addCleanup(guard.stop)
 
     def test_bridge_sets_ra_trace_id_and_writes_the_turn(self):
         trace = {"trace_id": TID, "entry": "telegram", "attachments": 1}
@@ -239,7 +242,7 @@ class ActionBlockTest(unittest.TestCase):
         email = self.block("ra-email")
         self.assertIn('TRACE_DIR = "/srv/agent/traces/actions"', email)
         self.assertNotIn("RA_TRACES", email)  # root never takes its log location from the environment
-        for tool in ("ra-mail", "ra-drive"):
+        for tool in ("ra-mail", "ra-drive", "ra-repo", "ra-app"):
             self.assertEqual(self.block(tool), email, f"{tool}'s trace block differs from ra-email's")
 
 
@@ -444,7 +447,8 @@ class SudoersTest(unittest.TestCase):
         p, f = self.run_ensure()
         self.assertEqual(p.returncode, 0, p.stderr)
         text = f.read_text()
-        tools = "/usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive"
+        tools = ("/usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, "
+                 "/usr/local/bin/ra-repo, /usr/local/bin/ra-app")
         self.assertIn(f"Cmnd_Alias REMOTE_AGENT_TOOLS = {tools}\n", text)
         self.assertIn('Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID"\n', text)
         self.assertIn("agent ALL=(root) NOPASSWD: REMOTE_AGENT_TOOLS\n", text)

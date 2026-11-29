@@ -61,6 +61,12 @@ variable "telegram_deploy" {
   default     = false
 }
 
+variable "github_owner" {
+  description = "GitHub account the agent may ask for new private repos in (ra-repo; README \"New GitHub repos\"). \"\" = the owner part of github_repo."
+  type        = string
+  default     = ""
+}
+
 variable "github_repo" {
   description = "owner/repo of this repository, for the review links /deploy sends."
   type        = string

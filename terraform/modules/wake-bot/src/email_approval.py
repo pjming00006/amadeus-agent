@@ -30,6 +30,14 @@ Google Drive shares (host/bin/ra-drive) use the same mechanism and key, in their
   {"drive_notice": {"text"}}                   direct invoke: the outcome, for the owner
   tap -> {"drive_approval": {"v": 1, "id", "h", "a": share|discard, "exp", "p", "u", "sig"}} for the host,
   which runs `ra-drive --approval`.
+
+Apps with secrets (host/bin/ra-app: a new pinned commit, or an approve verb's apply step) the same way, in their
+own signing domain:
+  {"app_proposal": {"id", "hash", "text"}}     direct invoke: show the request with Approve / Discard
+                                               ("app:<a|d>:<id>:<hash>")
+  {"app_notice": {"text"}}                     direct invoke: the outcome, for the owner
+  tap -> {"app_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
+  which runs `ra-app --approval`.
 """
 
 import hashlib
@@ -50,6 +58,8 @@ HASH_RE = re.compile(r"[0-9a-f]{32}")
 ACTIONS = {"s": "send", "a": "allow", "d": "discard"}
 DRIVE_CALLBACK_RE = re.compile(r"drive:([sd]):([0-9a-f]{12}):([0-9a-f]{32})")
 DRIVE_ACTIONS = {"s": "share", "d": "discard"}
+APP_CALLBACK_RE = re.compile(r"app:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
+APP_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
 # expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
@@ -83,6 +93,15 @@ def drive_signing_input(t):
 
 def sign_drive(key, token):
     return hmac.new(key, drive_signing_input(token), hashlib.sha256).hexdigest()
+
+
+def app_signing_input(t):
+    """Same as signing_input() in host/bin/ra-app: its own first line (domain separation)."""
+    return "\n".join(["ra-app-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def sign_app(key, token):
+    return hmac.new(key, app_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def sendas_signing_input(t):
@@ -129,7 +148,8 @@ def utf16_len(text):
 
 
 def handle_proposal(req, kind="email"):
-    """Direct invoke from the host: show a draft (email) or share request (drive) to the owner with its buttons."""
+    """Direct invoke from the host: show a draft (email), share request (drive) or app request (app) to the owner
+    with its buttons."""
     k = KINDS[kind]
     req = req if isinstance(req, dict) else {}
     did, dh, text = req.get("id"), req.get("hash"), req.get("text")
@@ -150,7 +170,7 @@ def handle_proposal(req, kind="email"):
 
 
 def handle_notice(req):
-    """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice)."""
+    """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice / app_notice)."""
     text = (req or {}).get("text") if isinstance(req, dict) else None
     chat = owner_chat()
     if not isinstance(text, str) or not text.strip() or not chat:
@@ -209,6 +229,10 @@ def handle_drive_callback(cq, headers):
     return handle_callback(cq, headers, "drive")
 
 
+def handle_app_callback(cq, headers):
+    return handle_callback(cq, headers, "app")
+
+
 KINDS = {
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
               "buttons": [[("s", "✅ Send"), ("d", "🗑 Discard")], [("a", "✅ Send + allow these recipients 7 days")]],
@@ -219,6 +243,10 @@ KINDS = {
               "buttons": [[("s", "✅ Share"), ("d", "🗑 Discard")]],
               "results": {"share": "Approved: sharing…", "discard": "Discarding…"},
               "not_preview": "This message can't approve a Drive share."},
+    "app": {"re": APP_CALLBACK_RE, "actions": APP_ACTIONS, "sign": sign_app, "queue": "app_approval",
+            "buttons": [[("a", "✅ Approve"), ("d", "🗑 Discard")]],
+            "results": {"approve": "Approved: running…", "discard": "Discarding…"},
+            "not_preview": "This message can't approve an app request."},
 }
 
 

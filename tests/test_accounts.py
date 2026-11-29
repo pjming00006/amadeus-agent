@@ -9,6 +9,7 @@ network, no AWS.
 
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -340,7 +341,7 @@ class BridgeAccountTest(TempHome):
             setattr(tb, k, v)
         self.tg, self.state = FakeTelegram(), {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, task_kind=None):
         self.calls.append((agent, session, account))
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
@@ -422,7 +423,7 @@ class BridgeAccountTest(TempHome):
         return mock.patch.object(accounts, "accounts_of",
                                  lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root))
 
-    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None):
+    def limited_claude(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, task_kind=None):
         self.calls.append((agent, session, account))
         if agent == "claude":
             return None, "", {"resets": "5pm"}
@@ -499,6 +500,39 @@ class BridgeAccountTest(TempHome):
             tb.run_agent("claude", None, "hi", account="alt")
             self.assertTrue(seen["CLAUDE_CONFIG_DIR"].endswith("/.claude-alt"))
             self.assertEqual(seen["RA_ACCOUNT"], "alt")
+            self.assertNotIn("RA_TASK_KIND", seen, "chat turns aren't task runs")
+            tb.run_agent("claude", None, "hi", task_kind="followup")
+            self.assertEqual(seen["RA_TASK_KIND"], "followup")
+            seen.clear()
+            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):  # never inherited
+                tb.run_agent("claude", None, "hi")
+            self.assertNotIn("RA_TASK_KIND", seen)
+
+    def test_agent_tasks_followup_request_and_no_chains(self):
+        agent_tasks = load_script("agent-tasks")
+        calls = []
+
+        class Lam:
+            def invoke(self, FunctionName, Payload):
+                calls.append(json.loads(Payload)["task_request"])
+                return {"Payload": io.BytesIO(b'{"ok": true}')}
+
+        cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
+        argv = ["agent-tasks", "followup", "--in", "2d", "--reason", "hotel", "--prompt", "check mail"]
+        with mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+                mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                mock.patch.object(sys, "argv", argv), mock.patch("sys.stdout", io.StringIO()) as out:
+            with mock.patch.dict(os.environ, {"RA_CHAT_ID": "7", "RA_TASK_KIND": "task"}):
+                self.assertEqual(agent_tasks.main(), 0)
+            self.assertEqual({k: calls[0][k] for k in ("action", "chat_id", "in", "at", "reason", "prompt",
+                                                       "origin_kind")},
+                             {"action": "followup", "chat_id": "7", "in": "2d", "at": None, "reason": "hotel",
+                              "prompt": "check mail", "origin_kind": "task"})
+            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):
+                self.assertEqual(agent_tasks.main(), 1)
+            self.assertEqual(len(calls), 1, "a follow-up's run never reaches the Lambda")
+            self.assertIn("no chains", out.getvalue())
 
     real_run_agent = staticmethod(tb.run_agent)
 
@@ -597,6 +631,7 @@ class DevJobAccountTest(TempHome):
         runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "codex", "account": "alt"},
                                                             float("inf"), lambda: None)
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), \
+                mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.home / "guard"), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": "/leak"}):
             out = dev_jobs.Runner.agent_turn(runner, None, "task", self.home, "rules")
         self.assertEqual(out, ("s", "ok"))

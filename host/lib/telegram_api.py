@@ -37,27 +37,41 @@ class Telegram:
             log(f"telegram {method} failed: {e}")
             return None
 
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part.
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
-        blocks (lib/telegram_format.py); a part Telegram refuses goes again as its plain Markdown."""
+        blocks (lib/telegram_format.py); a part Telegram refuses goes again as its plain Markdown.
+        silent=True: disable_notification (no sound/alert). -> the sent parts' message_ids
+        (the bridge indexes them, lib/conversations.py); [] when nothing got through."""
         text = text.strip() or "(empty reply)"
         if markdown:
             parts = telegram_format.chunks(text, TG_LIMIT)
         else:
             parts = [(None, text[i:i + TG_LIMIT]) for i in range(0, len(text), TG_LIMIT)]
+        ids = []
+
+        def call(params, **extra):
+            if silent:
+                params["disable_notification"] = True
+            answer = self.call("sendMessage", **params, **extra)
+            mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
+            if mid:
+                ids.append(mid)
+            return answer
+
         for n, (html, plain) in enumerate(parts):
             first, last = n == 0, n == len(parts) - 1
             if html is not None:
-                answer = self.call("sendMessage", **self._message(chat_id, html, reply_to if first else None,
-                                                                  buttons if last else None), parse_mode="HTML")
+                answer = call(self._message(chat_id, html, reply_to if first else None,
+                                            buttons if last else None), parse_mode="HTML")
                 if answer is None or answer.get("ok"):  # None: unreachable, plain text wouldn't get through either
                     continue
                 log(f"telegram refused the HTML ({answer.get('description')}); sending that part as plain text")
             pieces = [plain[i:i + TG_LIMIT] for i in range(0, len(plain), TG_LIMIT)] or ["(empty reply)"]
             for k, piece in enumerate(pieces):
-                self.call("sendMessage", **self._message(chat_id, piece, reply_to if first and k == 0 else None,
-                                                         buttons if last and k == len(pieces) - 1 else None))
+                call(self._message(chat_id, piece, reply_to if first and k == 0 else None,
+                                   buttons if last and k == len(pieces) - 1 else None))
+        return ids
 
     @staticmethod
     def _message(chat_id, text, reply_to=None, buttons=None):

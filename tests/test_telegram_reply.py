@@ -58,7 +58,7 @@ class LambdaReplyTest(unittest.TestCase):
         q, = self.queued
         self.assertEqual(q["text"], "why?")
         self.assertEqual(q["reply_to"], {"from": "bot", "name": None, "text": "[codex] It's 42.",
-                                         "partial": False, "media": None})
+                                         "partial": False, "media": None, "message_id": 4})
 
     def test_partial_quote_preferred(self):
         self.send(text="this part", quote={"text": "line two", "position": 9, "is_manual": True},
@@ -101,7 +101,7 @@ class LambdaReplyTest(unittest.TestCase):
                   external_reply={"origin": {"type": "channel", "chat": {"id": -1, "title": "News"}},
                                   "photo": [{"file_id": "p"}]})
         self.assertEqual(self.queued[0]["reply_to"], {"from": "other", "name": "News", "text": "big news",
-                                                      "partial": True, "media": "[photo]"})
+                                                      "partial": True, "media": "[photo]", "message_id": None})
 
     def test_no_reply_unchanged(self):
         self.send(text="hello")

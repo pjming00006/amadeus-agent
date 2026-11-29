@@ -1,0 +1,328 @@
+"""Telegram chat conversations for the chat bridge (lib/telegram_bridge.py): which conversation a
+message belongs to, so replying to an old message continues that message's conversation.
+
+Chat state (one entry per Telegram chat in telegram-chats.json):
+
+  top-level CONV_KEYS   the CURRENT conversation, inline (the shape the bridge has always used,
+                        so "agent"/"account"/"session"/"history"/"stalled" mean "this chat now"):
+                        conv_id, agent, account, session, title, created, last_active, last_reply
+                        (epoch of the agent's last reply), history, stalled, ctx ({"tokens", "cost"}
+                        of the last turn, lib/chat_idle.py)
+  "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
+                        "Continue with", a reply-switch park the current one here; scheduled task
+                        runs register theirs here (never current until the owner replies to them)
+  "msgs"                message index: {str(telegram message_id): [conv_id, epoch]} for every
+                        message that is part of a conversation (the owner's chat messages, agent
+                        replies incl. every part of a split one, task results). Not indexed:
+                        commands' answers, notices, buttons (fallback offer, idle notice, switch
+                        notice), dev-job/deploy/email messages: replying to those stays put
+  "switch"              the last reply-switch, for its "stay" button (chat:stay:<id>)
+  "new_at", "owner_sent", "idle"   chat-level watermarks (/new; the owner's latest chat message's
+                        SentTimestamp; the idle notice, lib/chat_idle.py)
+
+A chat from before conversations existed is migrated on first use (ensure): it becomes the current
+conversation with a new conv_id. Pruning: index entries older than MSG_DAYS or beyond MSG_MAX per
+chat go; a parked conversation no index entry points at any more can't be reached and goes too.
+
+Pure functions on the chat dict: the bridge holds its state lock and saves.
+"""
+
+import re
+import secrets
+import time
+from datetime import datetime
+
+import host_config  # same directory
+
+CONV_KEYS = ("conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
+             "history", "stalled", "ctx")
+TITLE_CHARS = 40
+MSG_DAYS = 30
+MSG_MAX = 400
+UNTITLED = "earlier conversation"
+# A resumed session the provider can't find any more (claude: "No conversation found with session
+# ID", codex: "no rollout found"); only checked on error replies.
+RESUME_ERROR = re.compile(r"no conversation found|no rollout found|session[^\n]{0,40}(?:not found|expired)|"
+                          r"could not (?:find|resume)|thread[^\n]{0,40}not found", re.I)
+STAY_LABEL = "留在原对话"
+
+
+def now():
+    return int(time.time())
+
+
+def new_id():
+    return secrets.token_hex(4)
+
+
+def title_for(text):
+    """The first TITLE_CHARS of the owner's message, on one line (a quote prefix dropped)."""
+    text = str(text or "").strip()
+    if text.startswith("[Replying to") and "\n\n" in text:
+        text = text.split("\n\n", 1)[1]
+    text = " ".join(text.split())
+    return text if len(text) <= TITLE_CHARS else text[:TITLE_CHARS].rstrip() + "…"
+
+
+def task_title(task, t=None, tz=None):
+    """"⏰ <task summary> <MM/DD>" for a scheduled run's conversation."""
+    what = " ".join(str(task.get("summary") or task.get("id") or "task").split())[:TITLE_CHARS]
+    return f"⏰ {what} {stamp(t, tz, '%m/%d')}"
+
+
+def stamp(t, tz=None, fmt="%m/%d %H:%M"):
+    return datetime.fromtimestamp(t or now(), host_config.zone(tz or "UTC")).strftime(fmt)
+
+
+def ensure(chat, default_agent, t=None):
+    """Give the chat's current conversation an id (migrating an old single-session chat) and an
+    agent. -> chat."""
+    chat.setdefault("agent", default_agent)
+    chat.setdefault("session", None)
+    if not chat.get("conv_id"):
+        t = t or now()
+        chat["conv_id"] = new_id()
+        chat.setdefault("created", t)
+        chat.setdefault("last_active", t)
+        if not chat.get("title") and chat.get("session"):
+            first = next((h.get("text") for h in chat.get("history") or [] if h.get("role") == "user"), None)
+            chat["title"] = title_for(first) or UNTITLED
+    return chat
+
+
+def current(chat):
+    return {k: chat[k] for k in CONV_KEYS if k in chat}
+
+
+def nonempty(conv):
+    return bool((conv or {}).get("session") or (conv or {}).get("history"))
+
+
+def get(chat, conv_id):
+    if conv_id and conv_id == chat.get("conv_id"):
+        return current(chat)
+    return (chat.get("convs") or {}).get(conv_id)
+
+
+def park(chat, keep_empty=False):
+    """Move the current conversation into "convs" (dropped when it's empty). -> True if kept."""
+    conv = current(chat)
+    for k in CONV_KEYS:
+        chat.pop(k, None)
+    if conv.get("conv_id") and (keep_empty or nonempty(conv)):
+        chat.setdefault("convs", {})[conv["conv_id"]] = conv
+        return True
+    return False
+
+
+def start_new(chat, agent, account, t=None, **fields):
+    """Park the current conversation and start an empty one. -> True if the old one was kept."""
+    kept = park(chat)
+    t = t or now()
+    chat.update(conv_id=new_id(), agent=agent, account=account, session=None, created=t, last_active=t, **fields)
+    chat.pop("switch", None)
+    return kept
+
+
+def activate(chat, conv_id):
+    """Make a parked conversation current (the current one is parked). -> the previous conv_id."""
+    prev = chat.get("conv_id")
+    target = (chat.get("convs") or {}).pop(conv_id)
+    park(chat, keep_empty=True)  # an empty one too: the stay button may go back to it
+    chat.update(target)
+    return prev
+
+
+def index(chat, message_ids, conv_id, t=None):
+    t = t or now()
+    msgs = chat.setdefault("msgs", {})
+    for mid in message_ids or ():
+        if mid:
+            msgs[str(mid)] = [conv_id, t]
+    prune(chat, t)
+
+
+def conv_of(chat, message_id):
+    entry = (chat.get("msgs") or {}).get(str(message_id)) if message_id else None
+    return entry[0] if isinstance(entry, list) and entry else None
+
+
+def prune(chat, t=None):
+    """Drop index entries older than MSG_DAYS or beyond the newest MSG_MAX, then the parked
+    conversations nothing points at (except the one a "stay" button would go back to)."""
+    t = t or now()
+    msgs = {k: v for k, v in (chat.get("msgs") or {}).items()
+            if isinstance(v, list) and len(v) == 2 and t - (v[1] or 0) <= MSG_DAYS * 86400}
+    if len(msgs) > MSG_MAX:
+        msgs = dict(sorted(msgs.items(), key=lambda kv: (kv[1][1], int(kv[0]) if kv[0].isdigit() else 0))[-MSG_MAX:])
+    chat["msgs"] = msgs
+    keep = {v[0] for v in msgs.values()} | {(chat.get("switch") or {}).get("from")}
+    if chat.get("convs"):
+        chat["convs"] = {c: v for c, v in chat["convs"].items() if c in keep}
+
+
+def label(conv, default_agent=None):
+    """"claude" or "claude/work"."""
+    agent = (conv or {}).get("agent") or default_agent or "?"
+    account = (conv or {}).get("account")
+    return agent if not account or account == "main" else f"{agent}/{account}"
+
+
+def title(conv):
+    return (conv or {}).get("title") or ("new conversation" if not nonempty(conv) else UNTITLED)
+
+
+def route(chat, reply, here, agents, check=None):
+    """Where an owner message replying to `reply` runs. -> (plan, conv_id, reason):
+    ("stay", None, None)        current conversation, as before (not a reply, /here, the replied-to
+                                message is in the current conversation or not indexed)
+    ("switch", conv_id, None)   continue the replied-to message's conversation
+    ("fallback", conv_id, why)  it's another conversation, but it can't be continued here
+    check(agent, account) raises ValueError when that account can't be used (chat_selection.choose)."""
+    mid = reply.get("message_id") if isinstance(reply, dict) else None
+    cid = conv_of(chat, mid)
+    if here or not cid or cid == chat.get("conv_id") or cid not in (chat.get("convs") or {}):
+        return "stay", None, None
+    target = chat["convs"][cid]
+    agent = target.get("agent")
+    if agent not in agents:
+        return "fallback", cid, f"它的 agent {agent} 在这里不可用"
+    if not target.get("session"):
+        return "fallback", cid, "那个对话没有可恢复的会话"
+    if check:
+        try:
+            check(agent, target.get("account"))
+        except ValueError as e:
+            return "fallback", cid, f"{label(target)} 现在用不了（{e}）"
+    return "switch", cid, None
+
+
+def resume_failed(agent, reply):
+    """An error reply saying the resumed session is gone (expired or deleted transcript)."""
+    reply = str(reply or "")
+    return reply.startswith((f"{agent} error:", f"{agent} failed")) and bool(RESUME_ERROR.search(reply))
+
+
+def switch_notice(target, prev, tz=None):
+    """The notice sent before a switched turn runs (with the STAY_LABEL button)."""
+    when = stamp(target.get("last_active") or target.get("created"), tz)
+    head = f"↩️ 已切回对话「{title(target)}」· {when} · {label(target)}"
+    if prev and (prev.get("agent"), prev.get("account") or "main") != \
+            (target.get("agent"), target.get("account") or "main"):
+        head += f"（agent/账号从 {label(prev)} 换成 {label(target)}）"
+    if prev and nonempty(prev):
+        return head + f"\n刚才的对话「{title(prev)}」还在，回复它的任一消息即可切回。"
+    return head
+
+
+def fallback_notice(target, current_conv, why):
+    return (f"↪️ 没有切换到「{title(target)}」：{why}。在当前对话「{title(current_conv)}」里回答，"
+            "引用的消息作为上下文。")
+
+
+def where_report(chat, tz=None, default_agent=None):
+    conv = current(chat)
+    lines = [f"Current conversation: 「{title(conv)}」", f"Agent: {label(conv, default_agent)}",
+             f"Started: {stamp(conv.get('created'), tz)}" if conv.get("created") else "Started: -",
+             f"Last active: {stamp(conv.get('last_active'), tz)}" if conv.get("last_active") else "Last active: -"]
+    others = len(chat.get("convs") or {})
+    if others:
+        lines.append(f"{others} other conversation{'s' if others > 1 else ''}: reply to one of their messages "
+                     "to go back (/here <text> stays here).")
+    return "\n".join(lines)
+
+
+def begin_switch(chat, prev, sent, message_id):
+    """Remember a reply-switch for its stay button. -> the button's id."""
+    sw_id = str(int(sent or 0) or now())[-12:]
+    chat["switch"] = {"id": sw_id, "from": prev, "to": chat.get("conv_id"), "sent": sent or 0,
+                      "message_id": message_id}
+    return sw_id
+
+
+def stay_check(chat, token, newer_message):
+    """A "stay" tap: the switch it belongs to, or None when the button is out of date (another
+    switch since, the owner sent another message, /new, or nothing to go back to)."""
+    sw = chat.get("switch") or {}
+    if (not sw or str(sw.get("id")) != str(token) or chat.get("conv_id") != sw.get("to") or newer_message
+            or (chat.get("owner_sent") or 0) > (sw.get("sent") or 0)
+            or sw.get("from") not in (chat.get("convs") or {})):
+        return None
+    return sw
+
+
+def switch_for_reply(chat, msg, sent, agents, tz=None, check=None):
+    """Route an owner message (route) and, for "switch", make that conversation current.
+    -> (switch id or None, (notice, buttons) or None)."""
+    chat["owner_sent"] = max(chat.get("owner_sent") or 0, sent or 0)
+    plan, cid, why = route(chat, msg.get("reply_to"), msg.get("here"), agents, check)
+    if plan == "fallback":
+        return None, (fallback_notice(chat["convs"][cid], chat, why), None)
+    if plan != "switch":
+        return None, None
+    prev = current(chat)
+    activate(chat, cid)
+    sw = begin_switch(chat, prev.get("conv_id"), sent, msg.get("message_id"))
+    return sw, (switch_notice(current(chat), prev, tz), [(STAY_LABEL, f"chat:stay:{sw}")])
+
+
+def keep_prompt(chat, sw, text, brief, images, need):
+    """Keep the switched turn's prompt for the stay button's re-run (text None: the message won't
+    run, e.g. its file couldn't be received). A stay tap that came while the prompt was still being
+    prepared ("stay" set by request_stay) is honoured now: back to the previous conversation.
+    -> (title left, title now current) when it went back, else None."""
+    cur = chat.get("switch") or {}
+    if cur.get("id") != sw:
+        return None
+    if cur.get("stay"):
+        return go_back(chat, sw)
+    if text is None:
+        cur["no_turn"] = True  # a later tap just goes back
+    else:
+        cur.update(prompt=text, brief=brief, images=list(images or ()), need=need)
+    return None
+
+
+def request_stay(chat, sw):
+    """A stay tap before the switched turn's prompt is ready (its file is still downloading): the
+    bridge goes back as soon as it is (keep_prompt), and runs it there. -> the previous title."""
+    sw["stay"] = True
+    return title((chat.get("convs") or {}).get(sw.get("from")) or {})
+
+
+def go_back(chat, sw):
+    """Undo reply-switch sw (the conversation can't take the turn, or "stay" was tapped).
+    -> (title left, title now current), or None when sw isn't the chat's switch any more."""
+    cur = chat.get("switch") or {}
+    if cur.get("id") != sw or cur.get("from") not in (chat.get("convs") or {}):
+        return None
+    left = title(current(chat))
+    activate(chat, cur["from"])
+    chat.pop("switch", None)
+    return left, title(current(chat))
+
+
+def record(chat, default_agent, first_text, ctx=None, t=None):
+    """After a turn: the title (the owner's first message), last_active, and for an answered turn
+    last_reply + ctx (lib/chat_idle.py). -> conv_id."""
+    t = t or now()
+    ensure(chat, default_agent, t)
+    if not chat.get("title"):
+        chat["title"] = title_for(first_text) or None
+    chat["last_active"] = t
+    if ctx is not None:  # ms, so two replies within a second start two idle periods
+        chat["last_reply"], chat["ctx"] = round(time.time(), 3), ctx
+    return chat["conv_id"]
+
+
+def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None):
+    """A scheduled run's result: a parked conversation (current only once the owner replies to it)."""
+    from chat_history import remember  # same directory
+    t = t or now()
+    conv = {"conv_id": new_id(), "agent": agent, "account": account, "session": session,
+            "title": task_title(task, t, tz), "created": t, "last_active": t, "last_reply": t}
+    remember(conv, "user", prompt)
+    remember(conv, "assistant", reply, agent)
+    chat.setdefault("convs", {})[conv["conv_id"]] = conv
+    index(chat, message_ids, conv["conv_id"], t)
+    return conv["conv_id"]
