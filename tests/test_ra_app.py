@@ -82,6 +82,9 @@ print("cwd-has-env", os.path.exists(".env"))
 if "--rotate" in args:
     items["access_token"] = "access-rotated-0123456789"
     json.dump(items, open(".plaid/items.json", "w"))
+if "--break" in args:
+    print("broken", "broken-secret-123456789")
+    open(".plaid/items.json", "w").write("broken-secret-123456789 not json")
 if "plan" in args:
     print("plan", open(os.path.join(os.environ["DATA"], "AUDIT", "plan.json")).read())
 if "--confirm" in args:
@@ -104,7 +107,7 @@ MANIFEST = {
     "inputs": {"plan.json": {"dir": "AUDIT", "json": True, "max_bytes": 1000}},
     "verbs": {
         "show": {"kind": "read", "argv": ["{python}", "app.py"],
-                 "options": {"--month": "[0-9]{4}-(0[1-9]|1[0-2])", "--rotate": True}},
+                 "options": {"--month": "[0-9]{4}-(0[1-9]|1[0-2])", "--rotate": True, "--break": True}},
         "plan": {"kind": "read", "argv": ["{python}", "app.py", "plan"], "inputs": ["plan.json"]},
         "apply": {"kind": "approve", "dry_run": ["{python}", "app.py", "dry"],
                   "argv": ["{python}", "app.py", "--confirm", "{code}"], "code": "--confirm ([A-Z0-9]+)",
@@ -249,6 +252,26 @@ class RedactionTest(unittest.TestCase):
         self.assertIn("c1", out)       # too short to blank
         self.assertIn("[redacted]", out)
 
+    def test_json_labels_stay_readable(self):
+        accounts = {"accounts": [{"name": "Plaid Checking", "type": "depository", "subtype": "checking",
+                                  "institution": "Chase", "account_id": "BxBXxLj1m4HMXBm9WZZmCWVbPjX16EHwv99vp"}]}
+        vals = ra.secret_values(self.m, {"items.json": json.dumps(accounts).encode()})
+        a = accounts["accounts"][0]
+        out = ra.redact(" | ".join(a.values()), vals)
+        for word in ("Plaid Checking", "depository", "checking", "Chase"):
+            self.assertIn(word, out)
+        self.assertNotIn("BxBXxLj1m4HMXBm9WZZmCWVbPjX16EHwv99vp", out)
+        self.assertTrue(ra.token_like("access-production-1234"))
+        self.assertTrue(ra.token_like("abcdefghijklmnopqrstuvwxyz"))
+        self.assertFalse(ra.token_like("Bank of America 2"))
+
+    def test_union_keeps_old_values(self):
+        vals = ra.redaction_values(self.m, {"items.json": json.dumps({"t": ACCESS}).encode()},
+                                   {"items.json": b'{"t": "access-rotated-0123456789"}'})
+        out = ra.redact(f"{ACCESS} access-rotated-0123456789", vals)
+        self.assertNotIn(ACCESS, out)
+        self.assertNotIn("access-rotated", out)
+
 
 class SandboxTest(unittest.TestCase):
     def test_no_secret_in_argv(self):
@@ -266,6 +289,36 @@ class SandboxTest(unittest.TestCase):
             self.assertIn(p, hidden)
         self.assertIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", argv)
         self.assertEqual(argv[-3:], ["--", "/v/bin/python", "app.py"])
+
+    def test_stopped_run_stops_its_unit(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        stopped = []
+
+        def killed(argv, **kw):
+            raise ra.Stopped("stopped by signal SIGTERM")
+        with mock.patch.object(ra, "SECRETS_DIR", tmp.name), mock.patch.object(ra, "is_root", lambda: True), \
+                mock.patch.object(ra.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch.object(ra.subprocess, "run", killed), mock.patch.object(ra, "stop_units", stopped.append):
+            spec = {"app": "demo", "user": "ra-app-demo", "argv": ["/v/bin/python"], "cwd": "/", "writable": [],
+                    "timeout": 60, "env": {"DEMO_TOKEN": TOKEN}}
+            with self.assertRaises(ra.Stopped):
+                ra.execute(spec)
+            self.assertEqual(len(stopped), 1)
+            self.assertRegex(stopped[0], r"^ra-app-demo-[0-9a-f]{8}\.service$")
+            self.assertEqual([n for n in os.listdir(ra.state_dir("demo")) if n.endswith(".env")], [])
+            # a SIGKILLed one's leftovers: cleared before the next run
+            ra.write_private(os.path.join(ra.state_dir("demo"), "run-0123456789ab.env"), "X=1\n")
+            ra.clear_leftovers({"app": "demo", "user": "ra-app-demo"})
+            self.assertEqual(stopped[-1], "ra-app-demo-*.service")
+            self.assertEqual(os.listdir(ra.state_dir("demo")), [])
+
+    def test_signal_handler_raises_once(self):
+        old = ra.signal.getsignal(ra.signal.SIGHUP)
+        self.addCleanup(ra.signal.signal, ra.signal.SIGHUP, old)
+        with self.assertRaises(ra.Stopped):
+            ra.on_signal(ra.signal.SIGHUP, None)
+        self.assertEqual(ra.signal.getsignal(ra.signal.SIGHUP), ra.signal.SIG_IGN)
 
     def test_env_file(self):
         self.assertEqual(ra.env_file_text({"A": 'x"y\\z', "B": "$HOME"}), 'A="x\\"y\\\\z"\nB="$HOME"\n')
@@ -317,12 +370,15 @@ class Base(unittest.TestCase):
         os.chmod(manifests / "demo.json", 0o644)
         self.bot = FakeBot()
         self.runs = []
+        self.stopped = []
+        self.during_run = None
         ident = (os.getuid(), os.getgid())
         for target, value in (("SECRETS_DIR", str(self.tmp / "secrets")), ("APPS_DIR", str(self.tmp / "apps")),
                               ("MANIFEST_DIR", str(manifests)), ("is_root", lambda: True),
                               ("invoke_bot", self.bot), ("app_ident", lambda m: ident),
                               ("build_venv", self.fake_venv), ("execute", self.fake_execute),
-                              ("GIT_PROTOCOL", []), ("remote_url", lambda m: str(self.remote))):
+                              ("GIT_PROTOCOL", []), ("remote_url", lambda m: str(self.remote)),
+                              ("stop_units", self.stopped.append)):
             p = mock.patch.object(ra, target, value)
             p.start()
             self.addCleanup(p.stop)
@@ -358,10 +414,16 @@ class Base(unittest.TestCase):
         return self.git("rev-parse", "HEAD").strip()
 
     def fake_venv(self, m, ident, sha):
-        return "testvenv", sys.executable
+        key = ra.venv_key(m, sha)[0]
+        os.makedirs(os.path.join(ra.app_dir(m["app"]), "venvs"), exist_ok=True)
+        pathlib.Path(ra.venv_marker(m["app"], key)).write_text(sha + "\n")
+        self.venv_builds = getattr(self, "venv_builds", 0) + 1
+        return key, sys.executable
 
     def fake_execute(self, spec):
         self.runs.append(spec)
+        if self.during_run:
+            self.during_run(spec)
         p = subprocess.run(spec["argv"], cwd=spec["cwd"], env=spec["env"], stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=60)
         return p.returncode, p.stdout
@@ -459,6 +521,55 @@ class PinTest(Base):
         self.git("commit", "-q", "--amend", "-m", "rewritten")
         self.ok("demo", "update")
         self.assertIn("Not a fast-forward", self.proposals()[-1]["text"])
+
+    def test_long_update_is_trimmed_to_fit(self):
+        long = "x" * 90
+        for i in range(25):
+            (self.remote / "pkg" / f"{'deeply_nested_directory_' * 3}{i}").mkdir(parents=True)
+            (self.remote / "pkg" / f"{'deeply_nested_directory_' * 3}{i}" / f"module_{'😀' * 20}_{i}.py").write_text(
+                f"x = {i}\n")
+            (self.remote / "setup.py").write_text(f"# {i}\n")
+            self.commit(f"v{i}", f"{i} 🚀 {long} 😀😀😀")
+        out = self.ok("demo", "update")
+        self.assertIn("NOT pinned yet", out)
+        prop = self.proposals()[-1]
+        text = prop["text"]
+        self.assertLessEqual(ra.utf16_len(text), ra.PREVIEW_LIMIT)
+        self.assertIn("more file(s) (see Review)", text)
+        self.assertRegex(text, r"… and \d+ more")
+        self.assertIn("setup.py", text)  # warnings are never dropped
+        self.assertIn("https://github.com/owner/demo/tree/", text)
+        self.assertEqual(self.approve(self.token(prop))[0], 0)
+
+    def test_venv_rebuilt_when_missing(self):
+        self.pin_latest()
+        builds = self.venv_builds
+        self.assertNotIn("Rebuilt", self.ok("demo", "update"))
+        key = ra.load_state("demo")["venv"]
+        os.unlink(ra.venv_marker("demo", key))
+        self.assertIn("Rebuilt its venv", self.ok("demo", "update"))
+        self.assertEqual(self.venv_builds, builds + 1)
+        self.assertNotIn("Rebuilt", self.ok("demo", "update"))
+
+    def test_venv_marker_never_followed(self):
+        self.pin_latest()
+        sha = ra.load_state("demo")["sha"]
+        key = ra.venv_key(self.m, sha)[0]
+        victim = self.tmp / "victim"
+        victim.write_text("keep me")
+        marker = pathlib.Path(ra.venv_marker("demo", key))
+        marker.unlink()
+        marker.symlink_to(victim)
+        self.assertFalse(ra.venv_ready("demo", key))
+        with mock.patch.object(ra, "is_root", lambda: False), \
+                mock.patch.object(ra, "execute", lambda spec: (0, b"")):
+            k, py = ORIG_BUILD_VENV(self.m, self.ident, sha)
+        self.assertEqual(k, key)
+        self.assertEqual(victim.read_text(), "keep me")
+        self.assertFalse(marker.is_symlink())
+        self.assertTrue(ra.venv_ready("demo", key))
+        d = pathlib.Path(ra.app_dir("demo"), "venvs", key)
+        self.assertFalse((d / ".ra-complete").exists(), "no marker inside the dir the app user owned")
 
     def test_stale_update_refused(self):
         self.ok("demo", "update")
@@ -559,6 +670,92 @@ class RunTest(Base):
         self.assertNotIn("access-rotated-0123456789", out)
         self.assertNotIn("access-rotated", self.ok("demo", "show"))
 
+    def test_rotated_out_and_refused_values_redacted(self):
+        out = self.ok("demo", "show", "--rotate")
+        self.assertIn("items", out)
+        self.assertNotIn(ACCESS, out, "the old token the app printed before rotating it")
+        code, out, err = self.main("demo", "show", "--break")
+        self.assertEqual(code, 0, err)
+        self.assertIn("not keeping", err)
+        self.assertNotIn("broken-secret-123456789", out, "refused writeback content is redacted too")
+        stored = json.loads(pathlib.Path(ra.secret_dir("demo"), "items.json").read_text())
+        self.assertEqual(stored["access_token"], "access-rotated-0123456789")
+
+    def test_put_file_from_path_read_as_caller(self):
+        src = self.tmp / "plan-src.json"
+        src.write_text('{"rows": [3]}')
+        with mock.patch.dict(os.environ, {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid())}):
+            out = self.ok("demo", "put-file", "plan.json", "--file", str(src))
+            self.assertIn("stored demo input plan.json", out)
+            self.assertIn('plan {"rows": [3]}', self.ok("demo", "plan"))
+            fifo = self.tmp / "fifo"
+            os.mkfifo(fifo)
+            for argv in ((str(self.tmp / "missing"),), (str(self.tmp),), (str(fifo),)):
+                with self.subTest(argv=argv):
+                    code, out, err = self.main("demo", "put-file", "plan.json", "--file", *argv)
+                    self.assertEqual(code, 3, err)
+            self.assertEqual(self.main("demo", "put-file", "plan.json", "--path", str(src))[0], 3)
+            self.assertEqual(self.main("demo", "put-file", "plan.json", "--file")[0], 3)
+
+    def test_put_file_waits_for_a_run(self):
+        import threading
+        done = threading.Event()
+        lock = ra.Lock("run-demo")
+        lock.__enter__()
+        try:
+            t = threading.Thread(target=lambda: (self.main("demo", "put-file", "plan.json", stdin=b"{}"), done.set()))
+            t.start()
+            self.assertFalse(done.wait(0.5), "put-file must wait while a run holds the lock")
+        finally:
+            lock.__exit__(None, None, None)
+        t.join(10)
+        self.assertTrue(done.is_set())
+
+    def test_dry_run_records_what_it_ran(self):
+        self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
+        pinned = ra.load_state("demo")["sha"]
+
+        def race(spec):  # a pin (and a new plan) landing while the dry run runs
+            self.during_run = None
+            st = ra.load_state("demo")
+            ra.save_state("demo", dict(st, sha="e" * 40))
+        self.during_run = race
+        self.ok("demo", "apply")
+        meta = json.loads(pathlib.Path(ra.request_file(self.proposals()[-1]["id"])).read_text())
+        self.assertEqual(meta["sha"], pinned, "the commit the dry run ran, not the one pinned afterwards")
+        import hashlib
+        self.assertEqual(meta["inputs"]["plan.json"], hashlib.sha256(b'{"rows": [1]}').hexdigest())
+
+    def test_apply_checks_inputs_under_the_run_lock(self):
+        self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
+        self.ok("demo", "apply")
+        prop = self.proposals()[-1]
+        real = ra.input_hashes
+        calls = []
+
+        def swap_then_hash(m, names, ident=None):
+            # a put-file racing the apply: it can only land before the locked check, which then sees it
+            if not calls:
+                ra.as_app(self.ident, ra.child_put, ra.data_dir("demo"), "AUDIT/plan.json", b'{"rows": [9]}')
+            calls.append(names)
+            return real(m, names, ident)
+        with mock.patch.object(ra, "input_hashes", swap_then_hash):
+            code, res, _ = self.approve(self.token(prop))
+        self.assertEqual(code, 3)
+        self.assertIn("input file(s) changed", res["text"])
+        self.assertFalse(any("--confirm" in s["argv"] for s in self.runs))
+
+    def test_long_dry_run_says_what_is_left_out(self):
+        meta = {"type": "verb", "app": "demo", "verb": "apply", "id": "a" * 12, "sha": "b" * 40, "display": "x",
+                "inputs": {}, "expires": 0}
+        ra.fit_summary(meta, "\n".join(f"line {i} " + "y" * 250 for i in range(100)))
+        self.assertIn("earlier line(s) not shown", meta["summary"])
+        self.assertIn("cut at 200 characters", meta["summary"])
+        self.assertIn("line 99", meta["summary"])
+        self.assertLessEqual(ra.utf16_len(ra.render_preview(meta, "0" * 32)), ra.PREVIEW_LIMIT)
+        ra.fit_summary(meta, "one\ntwo")
+        self.assertEqual(meta["summary"], "one\ntwo")
+
     def test_missing_secret_named(self):
         os.unlink(os.path.join(ra.secret_dir("demo"), "sa.json"))
         code, out, err = self.main("demo", "show")
@@ -631,6 +828,7 @@ class RunTest(Base):
 
 
 ORIG_APP_ENV = ra.app_env
+ORIG_BUILD_VENV = ra.build_venv
 
 
 class OwnerTest(Base):

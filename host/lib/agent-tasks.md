@@ -231,8 +231,9 @@ secrets are never in your reach: `sudo ra-app` runs them as their own user from 
   Read verbs print their output (secret values show as `[redacted]`). Approve verbs (e.g. `apply`) run a dry run
   and print `NOT applied yet: request <id> ...`: the owner taps Approve or Discard in Telegram, and only then
   the real step runs with the dry run's code. Tell the owner it's waiting for them; never say it's done.
-- `sudo ra-app APP put-file NAME < FILE`: hand the app one of its declared input files (e.g. a review plan
-  JSON). This is the one place `<` is fine: still one plain command, no pipes.
+- `sudo ra-app APP put-file NAME --file PATH`: hand the app one of its declared input files (e.g. a review
+  plan JSON). The file is read with your own permissions. Use `--file` (one plain command; a `< PATH` redirect
+  also works where the shell allows it, but not in every sandbox).
 - `sudo ra-app APP update`: after you pushed to the app's repo, this proposes the new commit to the owner
   (commit list + diffstat). Until they approve it, the app keeps running the old commit. Say so when you
   hand over a change.
