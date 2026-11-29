@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). These four scripts are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). These five scripts are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -119,6 +119,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
                         anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
   bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule)
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
+  bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
   lib/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
   lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
@@ -304,7 +305,7 @@ that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl instal
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
-exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive ...`
+exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-repo ...`
 outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
 so the agents are told to run these as one plain command. If it ever fails, send `/sleep`.
 
@@ -717,6 +718,48 @@ The command is idempotent: re-running it just fast-forwards the clone. Each key 
 your whole GitHub account. To revoke access, delete the key under the repo's Settings → Deploy keys. Commits made
 on the host are authored as `remote-agent`.
 
+### New GitHub repos (ra-repo)
+
+Ask in Telegram ("make a private repo `reading-notes` for this") and the agent runs
+`sudo ra-repo request reading-notes --description "..."`. Nothing is created yet: the wake bot shows you
+
+> 📦 The agent asks for a NEW GitHub repository · Repository: you/reading-notes · Visibility: private ·
+> Description · Deploy key fingerprint · expiry (24 h) · **✅ Create private repo** / **🗑 Discard**
+
+Tap **Create** and the wake-bot Lambda (not the host) creates `you/reading-notes` as a **private** repo
+(with a README), adds the host's new per-repo key as its write deploy key (titled "remote-agent (aws)", like
+`make repo-add`), then the host clones it into `~/workspace/reading-notes` and tells you. The agent can list
+(`--list-pending`) and drop (`--discard ID`) its waiting requests.
+
+What it can't do: touch a repo that already exists (the Lambda refuses the name, so a request can't get a deploy
+key on one of your existing repos), make anything public, delete, rename or change settings, or add
+collaborators. The token that can do those never reaches the host: it's a Lambda-only secret, and the Lambda's
+code makes exactly four allowlisted GitHub calls with it. For access to an *existing* repo use `make repo-add`.
+Why a forged message or button can't create anything: [docs/ARCHITECTURE.md, "New GitHub repos"](docs/ARCHITECTURE.md#new-github-repos-ra-repo).
+
+**One-time setup** (laptop):
+1. **Create a fine-grained personal access token** on GitHub (Settings → Developer settings → Personal access
+   tokens → Fine-grained tokens → Generate new token):
+   - Resource owner: **your GitHub user account**; Repository access: **All repositories** (the new repos don't exist
+     yet, so "Only select repositories" can't work);
+   - Repository permissions: **Administration: Read and write** (Metadata: Read-only is added automatically).
+     Nothing else;
+   - an **expiration date** (e.g. 90 days; repeat steps 1-2 before it runs out).
+
+   Treat it as powerful: if it leaked, it could delete or reconfigure any of your repositories. That's why it's
+   stored only where the wake-bot Lambda can read it: the host role is explicitly denied it.
+2. `make github-repo-admin-token` and paste it (hidden input; stored as the SSM SecureString
+   `/<name>-wake/secrets/github-repo-admin-token`).
+3. `make apply ENV=deployer` (laptop only: the permissions boundary now lets the wake bot keep waiting requests in
+   `/<name>-wake/repo-proposals/`; a Telegram deploy can't change it).
+4. Deploy: `/deploy <sha>` (or `make deploy`). Its apply updates the wake bot (code, IAM, the host role's Deny,
+   `github_owner` in the bot's chat config: the owner part of `github_repo`, or set `github_owner` in
+   `terraform.tfvars`), then the host gets `sudo ra-repo` and the agent learns about it.
+5. Test: ask the agent for a throwaway repo, tap Create, check it's private on GitHub, then delete it yourself.
+
+Revoke: delete the token on GitHub (and `aws ssm delete-parameter --name /<name>-wake/secrets/github-repo-admin-token`);
+requests then fail with "hasn't stored the admin token". Remove a repo's access: its Settings → Deploy keys.
+
 ## Email (Gmail)
 
 The agent (and scheduled tasks, e.g. "every Monday 9:00 … and email me the result") can send email to you and a
@@ -1060,6 +1103,8 @@ agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: ag
 - Reading email: `sudo ra-mail` shows the agent only your own forwards that Google verified (DKIM/DMARC) and
   marks the forwarded part as untrusted. Its `gmail.modify` token could send or trash mail, but it stays root-only
   and the script allows only list, read and "remove UNREAD" requests (see "Reading forwarded email").
+- New GitHub repos: the admin token that creates them is a Lambda-only secret (the host role is denied it);
+  `sudo ra-repo` only asks, the Lambda creates a private repo after your Create tap and refuses existing names.
 - Google Drive: `sudo ra-drive` uses a root-only `drive` token; it never deletes (trash only), never edits
   Docs/Sheets, and shares nothing (not even with you) until you tap Share on that exact request in Telegram.
   Uploads are read as the agent user with tg-send's refusal list (see "Google Drive (ra-drive)").

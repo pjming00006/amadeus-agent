@@ -134,6 +134,11 @@ email-approval-key: host-ids ## Rotate the webhook secret, then create/rotate th
 	$(WAKE) telegram --new-webhook-secret
 	./scripts/email-approval-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(call tf_output,wake_secrets_prefix)"
 
+# Lambda-only SecureString (the host role is denied it): the wake bot creates new private repos with it after
+# your Create tap under an agent's `sudo ra-repo request` (README: "New GitHub repos").
+github-repo-admin-token: host-ids ## Store the GitHub admin token the wake bot creates approved private repos with
+	$(WAKE) github-repo-admin-token
+
 wake-logs: host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
@@ -175,4 +180,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut github-pr-token github-app email-approval-key wake-logs deploy-key deploy-sync lock fmt validate test help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync lock fmt validate test help
