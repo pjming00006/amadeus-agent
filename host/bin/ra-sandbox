@@ -56,6 +56,13 @@ REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*__[A-Za-z0-9_.-]+$")
 PROXY_PORT = 3128
+# GitHub serves any commit of a repo's fork network by SHA through the parent repo, so a SHA fetched from
+# github.com/popular/tool may exist only in someone's fork. Not checked (a shallow fetch can't), only flagged.
+SHA_WARNING = ("fetched by commit SHA: GitHub also serves commits that exist only in a fork of this repo, so "
+               "this commit may not be the project's own. Prefer a tag or branch, or confirm the SHA on the repo's page.")
+# Without the cgroup (no user manager): at most this many more processes/threads than the agent user
+# already has (RLIMIT_NPROC counts all of the uid's tasks on the host, not just the sandbox's).
+FALLBACK_NPROC = 512
 INNER_WORK = "/work"
 INNER_HOME = "/home/sandbox"
 INNER_RA = "/ra-sandbox"
@@ -179,7 +186,10 @@ def cmd_fetch(a):
             "reviewed_at": None, "runs": 0}
     save_meta(name, meta)
     shutil.rmtree(ROOT / ".scratch" / name, ignore_errors=True)  # a fresh fetch starts with a fresh HOME
-    print(f"fetched {meta['url']} at {sha}\n  -> {dest}\nnext: ra-sandbox review {dest}")
+    print(f"fetched {meta['url']} at {sha}\n  -> {dest}")
+    if a.ref and SHA_RE.match(a.ref):
+        print(f"warning: {SHA_WARNING}")
+    print(f"next: ra-sandbox review {dest}")
     return 0
 
 
@@ -306,13 +316,31 @@ def user_systemd_env():
 def have_user_systemd(env):
     if os.environ.get("RA_SANDBOX_NO_SYSTEMD") or not shutil.which("systemd-run"):
         return False
-    r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], env=env,
-                       capture_output=True, timeout=20)
+    try:
+        r = subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect", "true"], env=env,
+                           capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
     return r.returncode == 0
 
 
+def user_tasks():
+    """Threads (what RLIMIT_NPROC counts) of processes whose real uid is ours."""
+    uid, n = str(os.getuid()), 0
+    for p in pathlib.Path("/proc").glob("[0-9]*/status"):
+        try:
+            fields = dict(line.split(":", 1) for line in p.read_text().splitlines() if ":" in line)
+        except OSError:
+            continue
+        if fields.get("Uid", "").split()[:1] == [uid]:
+            n += int(fields.get("Threads", "1").strip() or 1)
+    return n
+
+
 def limit_prefix(mem, seconds, env):
-    """systemd-run --user scope (cgroup memory/pids/CPU weight) when available, else prlimit; plus RLIMIT_CPU."""
+    """systemd-run --user scope (cgroup memory/pids/CPU weight) when available, else prlimit (per-process
+    memory, processes); plus RLIMIT_CPU of --time × CPUs (it counts all of a process's threads; the wall clock
+    is what really stops a run)."""
     prefix, how = [], "rlimit"
     if have_user_systemd(env):
         prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p", "CPUWeight=50",
@@ -323,9 +351,13 @@ def limit_prefix(mem, seconds, env):
         how = "cgroup"
     pl = ["prlimit", "--core=0"]
     if seconds:
-        pl.append(f"--cpu={seconds}")
-    if mem and how == "rlimit":
-        pl.append(f"--data={mem}")
+        pl.append(f"--cpu={seconds * (os.cpu_count() or 1)}")
+    if how == "rlimit":
+        # RLIMIT_NPROC counts every process of this uid in the sandbox's user namespace; without it a fork
+        # bomb would have no cap at all here.
+        pl.append(f"--nproc={user_tasks() + FALLBACK_NPROC}")
+        if mem:
+            pl.append(f"--data={mem}")
     return prefix + pl + ["--"], how
 
 
@@ -350,7 +382,7 @@ def cmd_run(a):
         runtime = pathlib.Path(rt)
         if net:
             log = open(scratch / "net.log", "a", buffering=1)
-            log.write(f"--- {now_iso()} {' '.join(a.cmd)[:200]}\n")
+            log.write(f"--- {now_iso()} {sandbox_net.printable(' '.join(a.cmd), 200)}\n")
             proxy = sandbox_net.Proxy(runtime / "proxy.sock", log=lambda line: log.write(line + "\n")).start()
         fds = open_binds(alt)
         argv = prefix + bwrap_argv(fds, scratch, runtime, net, a.cmd)
@@ -359,7 +391,9 @@ def cmd_run(a):
         save_meta(name, meta)
         print(f"ra-sandbox: {name} @ {meta['sha'][:12]}  net={a.net}  mem={a.mem or 'unlimited'} ({how})  "
               f"time={a.time or 'unlimited'}s", file=sys.stderr)
-        proc = subprocess.Popen(argv, env=env, start_new_session=True, pass_fds=[f for f in fds if f is not None])
+        # stdin: /dev/null, so code in the sandbox never holds the terminal of an attached owner session.
+        proc = subprocess.Popen(argv, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                pass_fds=[f for f in fds if f is not None])
         for f in fds:
             if f is not None:
                 os.close(f)

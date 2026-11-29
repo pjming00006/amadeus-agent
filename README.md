@@ -1049,7 +1049,7 @@ sudo ra-app --list-pending | --discard ID
 |---|---|---|
 | **0** | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>`, normal work |
 | **0 + secrets** | your repos that need real secrets | develop as tier 0; run with secrets **only** via `sudo ra-app`; secrets never in `~` |
-| **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; read-only pinned clone in `~/sandbox/<repo>`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (bubblewrap, no host secrets; see `bin/ra-sandbox` above) |
+| **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; pinned, credential-free clone in `~/sandbox/OWNER__REPO`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (bubblewrap, no host secrets; see `bin/ra-sandbox` above) |
 
 A fork you modify counts as tier 0; merging upstream into it is a reviewed diff. Every agent gets these rules
 (`host/lib/agent-tasks.md`; dev jobs a short version).
