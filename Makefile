@@ -110,6 +110,19 @@ repo-add: host-ids ## Give the agent one GitHub repo: REPO=owner/name (deploy ke
 shell: host-ids ## Plain shell on the host via SSM
 	$(AWS) ssm start-session --target $(INSTANCE_ID)
 
+##@ Apps with secrets (host/apps/<app>.json, run by ra-app; README: "Apps with secrets")
+app-add: host-ids ## Read-only deploy key for an app's repo + propose its first commit: APP=name
+	@[ -n "$(APP)" ] || { echo "usage: make app-add APP=name" >&2; exit 1; }
+	./scripts/app-add.sh "$(EXEC)" "$(APP)"
+
+app-secret: host-ids ## Store one app secret, encrypted in transit: APP=name NAME=secret FILE=path
+	@[ -n "$(APP)" ] && [ -n "$(NAME)" ] && [ -n "$(FILE)" ] || { echo "usage: make app-secret APP=name NAME=secret FILE=path" >&2; exit 1; }
+	./scripts/app-secret.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(APP)" "$(NAME)" "$(FILE)"
+
+app-status: host-ids ## Pinned commit, secrets (names only) and last runs of an app: APP=name
+	@[ -n "$(APP)" ] || { echo "usage: make app-status APP=name" >&2; exit 1; }
+	$(EXEC) /usr/local/bin/ra-app "$(APP)" status
+
 ##@ Wake from phone (Telegram bot / iOS Shortcut)
 WAKE = ./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,wake_secrets_prefix)"
 
@@ -180,4 +193,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync lock fmt validate test help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync lock fmt validate test help

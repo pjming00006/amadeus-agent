@@ -49,7 +49,8 @@ host/lib/chat_history.py    rolling chat history + handoff prompt for the usage-
 host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
-                            (and a Drive share approval to `sudo ra-drive --approval`)
+                            (and a Drive share approval to `sudo ra-drive --approval`, an app request to
+                            `sudo ra-app --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
@@ -93,13 +94,20 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
+host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it (the owner's apps with secrets:
+                            manifest-only verbs, run as ra-app-<app> in a systemd-run sandbox from an owner-approved
+                            commit (root bare repo + own read-only deploy key); approve verbs and new commits only via
+                            a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
+                            redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
+host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app); first: personalAccounting
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
-                            email-approval-key.sh); ssm-exec.sh is the one way to run a command on the host
+                            email-approval-key.sh, app-add.sh, app-secret.sh); ssm-exec.sh is the one way to run a
+                            command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback) and
                             secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap)
