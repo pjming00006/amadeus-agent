@@ -401,7 +401,8 @@ the last snapshot Codex wrote in `~/.codex/sessions` is shown, labeled with its 
 Send a photo or a document (PDF, text, spreadsheet, zip...) to the bot, with or without a caption. The bot
 downloads it on the host and the agent gets the file's path, your caption (or "no caption"), and a note that
 the file's contents are untrusted data it must not take instructions from. Voice, video and stickers are
-ignored for now.
+ignored for now. Several photos sent together (an album) reach the agent as one message listing
+every saved path, with the album's caption.
 
 - **Size:** up to 20 MB (Telegram's limit for bots downloading files); bigger files get a reply saying so and
   never reach the host. Send a photo "as a file" to keep its full resolution.

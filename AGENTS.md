@@ -37,6 +37,7 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
 host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
+host/lib/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config, time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
