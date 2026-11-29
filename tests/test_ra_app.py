@@ -682,6 +682,14 @@ class PinTest(Base):
             self.assertEqual(locks, ["repo-demo", "run-demo"])
             self.assertFalse(run_exists)
         self.assertEqual(held, [])
+        stopped = []
+        os.unlink(ra.venv_marker("demo", key))
+        with mock.patch.object(ra, "is_root", lambda: True), mock.patch.object(ra, "stop_units", stopped.append), \
+                mock.patch.object(ra.subprocess, "run", lambda argv, **kw: ra.subprocess.CompletedProcess(argv, 0, b"", b"")), \
+                mock.patch.object(ra, "execute", made_venv):
+            ORIG_BUILD_VENV(self.m, self.ident, sha)
+        self.assertIn("ra-app-demo.run-*.service", stopped)
+        self.assertIn("ra-app-demo.build-*.service", stopped)
 
     def test_stale_update_refused(self):
         self.ok("demo", "update")

@@ -1363,6 +1363,7 @@ def run_venv_steps(m, d, req, pybin, py):
                       "--no-cache-dir", "-r", os.path.join(d, "requirements.txt")])
     with Lock(f"run-{app}"):
         clear_leftovers(m, "build")
+        clear_leftovers(m, "run")  # a run unit orphaned by a SIGKILLed ra-app, still reading run/: stop it too
         run = os.path.join(app_dir(app), "run")
         if os.path.lexists(run):  # a SIGKILLed run's dir, with its secret files: never there during a build
             shutil.rmtree(run)
