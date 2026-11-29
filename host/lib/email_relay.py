@@ -9,6 +9,9 @@ couldn't. The bridge is just a courier: the signature is the authority (host/bin
 /sendas, host running) asks for the current setting: `sudo -n ra-email --sendas-status`, display only.
 Google Drive share taps ({"drive_approval": {...}}, same key, own signing domain) go to
 `sudo -n ra-drive --approval` the same way.
+A new GitHub repo the owner approved ({"repo_created": {"id", "owner", "name"}}, queued by the Lambda after it
+created the repo; nothing to sign: it only names a repo to clone) goes to `sudo -n ra-repo --created`, which
+clones it if it's one of the host's own waiting requests; the bridge sends the owner its outcome line.
 """
 
 import json
@@ -18,14 +21,16 @@ from host_config import log  # noqa: F401  (same directory)
 
 RA_EMAIL = "/usr/local/bin/ra-email"
 RA_DRIVE = "/usr/local/bin/ra-drive"
+RA_REPO = "/usr/local/bin/ra-repo"
 
 
 def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
-                       failed="✉️ Email approval failed"):
-    """Pass a signed approval to root-run ra-email (or ra-drive); tell the owner if the tool couldn't."""
+                       failed="✉️ Email approval failed", flag="--approval"):
+    """Pass a signed approval to root-run ra-email (or ra-drive, or a created repo to ra-repo); tell the owner
+    if the tool couldn't, or what it reports when it doesn't notify them itself."""
     chat_id = body.get("chat_id")
     try:
-        p = runner(["sudo", "-n", tool, "--approval"], input=json.dumps(body[key]).encode(),
+        p = runner(["sudo", "-n", tool, flag], input=json.dumps(body[key]).encode(),
                    capture_output=True, timeout=300)
         out = p.stdout.decode("utf-8", "replace").strip().splitlines()
         try:
@@ -66,10 +71,15 @@ def run_drive_approval(tg, body, runner=subprocess.run):
     run_email_approval(tg, body, runner, RA_DRIVE, "drive_approval", "📁 Drive share approval failed")
 
 
+def run_repo_created(tg, body, runner=subprocess.run):
+    """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
+    run_email_approval(tg, body, runner, RA_REPO, "repo_created", "📦 Cloning the new repo failed", "--created")
+
+
 def wanted(body):
     """True for the bodies relay() handles (the bridge runs them at once, never queued behind a turn)."""
     return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
-                                       or bool(body.get("sendas_status")))
+                                       or "repo_created" in body or bool(body.get("sendas_status")))
 
 
 def relay(tg, body):
@@ -78,5 +88,7 @@ def relay(tg, body):
         run_email_approval(tg, body)
     elif "drive_approval" in body:
         run_drive_approval(tg, body)
+    elif "repo_created" in body:
+        run_repo_created(tg, body)
     else:
         run_sendas_status(tg, body)

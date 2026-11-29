@@ -93,12 +93,16 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
+host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
+                            deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
+                            on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh); ssm-exec.sh is the one way to run a command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback) and
-                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval
+                            secrets; commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval;
+                            repo_create (new private repos: the only GitHub admin calls, on the owner's tap)
 ```
 
 ## Conventions
