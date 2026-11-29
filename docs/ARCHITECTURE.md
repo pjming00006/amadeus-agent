@@ -1163,6 +1163,41 @@ sequenceDiagram
   L-->>U: message edited: "Active"
 ```
 
+### Follow-ups (agent-set check-backs, no Confirm)
+
+`agent-tasks followup --in 2d|36h|90m | --at 'YYYY-MM-DD HH:MM' --reason TEXT --prompt TEXT` is the agent's
+one-time "check back on this later" (the follow-up timer of an always-on agent). A Confirm tap would kill
+it, so it's bounded instead, all in `tasks.py` (`create_followup`):
+
+- **One time, 15 min to 7 days ahead** (`--in` is counted in real hours, so 36h across DST stays 36h; one
+  landing in the repeated fall-back hour moves to its end, since an `at()` wall time means the first pass).
+- **At most 5 waiting, 10 created per local day;** reason ≤ 200 and prompt ≤ 2,000 characters (UTF-16, as
+  Telegram counts). Over a limit it's refused with an error pointing at `agent-tasks create` (Confirm).
+  Follow-ups don't take any of the 20 task slots, so they never block your `/at`, `/every` or a confirmed task.
+- **Owner's private chat only:** `chat_id` and `user_id` must both be allowlisted (a private chat's ID is
+  the user's), so the FYI, the Cancel button and the run's reply can't go to a chat the host names.
+- **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
+  "⏰ Follow-up set for <local time> (in …): <reason>" plus the **whole** prompt, with a Cancel button
+  (`task:del:f…`; `task:on:f…` is refused). If that message fails (Telegram error, timeout, `ok: false`),
+  the schedule is deleted again and the agent gets an error: a follow-up never runs unannounced.
+  `agent-tasks list` shows `kind: followup`.
+- **Read/check and report only** (policy): the stored prompt starts with `FOLLOWUP_PREAMBLE` (no email,
+  Drive shares, dev jobs or new tasks; suggest them instead; `NO_UPDATE` if nothing changed). ra-email and
+  ra-drive approvals still gate the risky actions whatever a run does.
+- **No chains:** the Lambda passes `kind` with the queued task, the bridge sets `RA_TASK_KIND=followup`
+  for that run (`task` for other task runs, unset in chat), and both `agent-tasks followup` and the
+  Lambda (`origin_kind`) refuse a follow-up from it. Plain `create` still works (it needs Confirm).
+  Like the other rules here, this is policy, not a security boundary: the host can invoke the Lambda directly.
+- **Daily count without extra storage:** follow-ups use `ActionAfterCompletion: NONE` and cancel
+  disables them instead of deleting, so the day's ones stay in the group (by `CreationDate`). Finished ones
+  are hidden from `/tasks` and `list`, and deleted (`prune`) once created before today and either cancelled
+  or over an hour past their time (Scheduler retries delivery for up to an hour, so not sooner).
+  No new IAM permissions.
+
+**NO_UPDATE:** any scheduled run (task or follow-up) whose whole reply is `NO_UPDATE` (spaces, backticks or
+a trailing period allowed) sends nothing to Telegram; the bridge logs it (`host/lib/chat_reply.py`).
+Error and limit messages are always sent.
+
 ### Strict commands (no agent, works while the host is broken)
 
 `/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,
@@ -1193,7 +1228,7 @@ sequenceDiagram
   opt agent hit its usage limit
     B->>A: same prompt on the chat_fallback agent (no buttons)
   end
-  B->>U: "⏰ t1a2b · Weekdays 09:00" + result
+  B->>U: "⏰ t1a2b · Weekdays 09:00" + result (nothing if the reply is NO_UPDATE)
   Note over B: last-turn marker: task t1a2b finished at T
   Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
 ```
@@ -1338,7 +1373,7 @@ Everything after that goes through `make deploy`.
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task, approve an email, start/stop instances, start or change deploys |
+| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
 | Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash; these four scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
@@ -1346,7 +1381,9 @@ Everything after that goes through `make deploy`.
 | Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
-need your Confirm tap, and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook;
+need your Confirm tap (the one exception, follow-ups, is bounded and announced instead: a prompt-injected
+agent can still schedule a later unattended run within those limits, and the follow-up's read-only rule
+is only a prompt policy; risky external actions still need your tap through ra-email/ra-drive), and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook;
 recover with BotFather `/revoke` and `make telegram-setup FLAGS=--new-token`.
 The GitHub App private key is readable the same way, so the App gets only Pull requests write and
 Contents/Metadata read, and is installed only on the agent's repos. If it leaks, generate a new key on

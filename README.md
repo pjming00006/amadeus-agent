@@ -482,6 +482,18 @@ $0.20/month (about $0.75 with `task_idle_stop_minutes = 0`).
 Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
 them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
 
+**Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
+replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set for Wed Nov 25 09:00
+PST (in 14h 32m): reason** with a **Cancel** button. They're bounded instead: one time only, 15 minutes to
+7 days ahead, at most 5 waiting and 10 a day; the run may only read/check and report (no email, Drive
+shares, dev jobs or new tasks: it suggests those to you), and it can't set another follow-up (no chains).
+Over a limit the agent falls back to a normal task you confirm. Follow-ups show in `/tasks` as
+"Follow-up: …"; `/cancel ID` works too.
+
+**NO_UPDATE.** A scheduled run (follow-up or task) whose whole reply is `NO_UPDATE` sends nothing (the
+bridge logs it), so "tell me only if something changed" stays quiet. Follow-ups are told to use it; for a
+task, ask for it in plain words (*"…only message me if the price dropped"*).
+
 ### Dev jobs (background dev ⇄ review loop)
 
 Ask in chat, e.g. *"have a dev agent add X to remote-agent"*. The agent queues a job with `agent-dev` and

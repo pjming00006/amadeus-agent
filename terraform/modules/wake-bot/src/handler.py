@@ -13,7 +13,7 @@ Two entry points on one Lambda Function URL:
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
-Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel);
+Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up);
 "chat:..." -> handle_chat_callback (usage-limit fallback offered by the bridge);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
@@ -21,7 +21,7 @@ Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Ca
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
-  {"task_request": ...}     the host's agent-tasks tool (create/list/cancel)
+  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
@@ -435,7 +435,7 @@ def handle_scheduled(task):
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
         "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
         "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
-                 "summary": task.get("summary")},
+                 "summary": task.get("summary"), "kind": task.get("kind") or "task"},
     }))
     print(f"queued task {task['id']}")
     ensure_running()

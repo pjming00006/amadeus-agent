@@ -30,8 +30,9 @@ data "aws_iam_policy_document" "host_chat" {
     resources = [aws_sqs_queue.chat.arn]
   }
 
-  # agent-tasks asks the bot to create/list/cancel tasks. The bot only ever
-  # creates them disabled; enabling needs a Confirm tap in Telegram.
+  # agent-tasks asks the bot to create/list/cancel tasks. The bot creates them
+  # disabled; enabling needs a Confirm tap in Telegram. Exception: bounded one-time
+  # follow-ups (5 waiting, 10/day, <= 7 days), enabled at once with an FYI + Cancel.
   statement {
     sid       = "RequestTasks"
     actions   = ["lambda:InvokeFunction"]
