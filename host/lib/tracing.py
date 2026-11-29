@@ -213,7 +213,7 @@ BUILTINS = {"cd", "echo", "printf", "export", "set", "unset", "local", "source",
             "for", "case", "select", "function", "mapfile", "readarray", "getopts", "hash", "builtin", "pushd",
             "popd", "dirs", "shopt", "disown", "command", "exec", "time"}
 OWN_TOOLS = {"agentctl", "agent-tasks", "agent-dev", "deploy-logs", "tg-send", "ra-email", "ra-mail", "ra-drive",
-             "ra-sleep"}
+             "ra-sleep", "ra-sandbox"}
 ALIASES = {"[": "test", "[[": "test"}
 # Prefixes that run the next word: (options without a value, options with one). Any other option
 # makes the command "(other)": guessing could record its value as the program.

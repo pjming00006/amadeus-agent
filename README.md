@@ -120,6 +120,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule)
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
+  bin/ra-sandbox        third-party GitHub repos: pinned fetch, static review, run in bubblewrap with no host secrets
+                        (network off, or a public-IPs-only proxy; lib/sandbox_*.py; ARCHITECTURE "Third-party repos")
   lib/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
   lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
   lib/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
