@@ -122,7 +122,9 @@ class CodexParserTest(unittest.TestCase):
         self.assertEqual(r["error"], "codex exited 2 without a reply")
 
 
-RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-sleep"]], decision="allow")'
+RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")'
+# ra-sandbox (no sudo) runs outside codex's sandbox too: it is its own bwrap sandbox, which can't nest.
+SANDBOX_RULE = 'prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -147,7 +149,7 @@ class CodexRulesTest(unittest.TestCase):
         self.ensure()
         text = self.rules.read_text()
         rules = [line for line in text.splitlines() if line and not line.startswith("#")]
-        self.assertEqual(rules, [RULE])
+        self.assertEqual(rules, [RULE, SANDBOX_RULE])
         self.assertEqual(oct(self.rules.stat().st_mode & 0o777), "0o644")
         os.utime(self.rules, (1, 1))
         self.ensure()  # unchanged: not rewritten

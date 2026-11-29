@@ -1,0 +1,470 @@
+#!/usr/bin/python3 -I
+"""ra-repo: ask the owner for a NEW private GitHub repo; the wake-bot Lambda creates it after their tap.
+
+  sudo ra-repo request NAME [--description TEXT]   make (or reuse) the deploy key for <owner>/NAME and show
+                                       the owner a Create / Discard request in Telegram. Nothing is created
+                                       here: prints "NOT created yet: request <id> ..."
+  sudo ra-repo --list-pending          requests waiting for the owner (they expire after 24 h)
+  sudo ra-repo --discard ID            drop a waiting request (its Telegram buttons stop working)
+  ra-repo --created < JSON             after the owner's Create: clone the new repo (the chat bridge runs this)
+
+This host never holds a token that can create, change or delete repos. It only asks: the wake-bot Lambda
+(terraform/modules/wake-bot/src/repo_create.py) stores the request where only it can write, shows it to the
+owner, and on a Create tap re-checks it, refuses a name that already exists, creates the repo private and
+adds this request's public key as a write deploy key, with an admin token only the Lambda can read. Then it
+queues {"repo_created": {"id", "owner", "name"}} for the chat bridge, which runs `ra-repo --created`: if the
+request is one of ours (repo-pending/<id>.json), it clones the repo into ~/workspace/NAME with
+`agentctl clone` and prints the outcome for the owner. Threat model: docs/ARCHITECTURE.md, "New GitHub repos".
+
+`agentctl install` copies this file to /usr/local/bin/ra-repo (root:root, 755) and lets the agent user run
+exactly that path as root (sudoers), next to ra-email and ra-drive. Root because the per-repo deploy keys
+and clones go through `agentctl repo-key` / `agentctl clone` (root, acting as the agent user), and so the
+waiting-request list in /srv/agent/secrets/repo-pending/ (root, 0700) can't be edited by the agent.
+The owner (GitHub account) comes from the bot's chat config in SSM (/<name>/chat "github_owner", set by
+Terraform), the same parameter that names the Lambda.
+
+Each run also appends one metadata-only action event (no repo names or descriptions) to
+/srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
+
+Runs as root: stdlib only (plus the system python3-boto3 for the Lambda call), isolated mode (-I); nothing
+from the bundle or the agent's home is imported in the root process.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+
+SECRETS_DIR = "/srv/agent/secrets"
+PENDING = "repo-pending"
+ENV_FILE = "/etc/remote-agent/env"    # AWS_REGION, RA_NAME (written by agentctl install)
+AGENTCTL = "/opt/remote-agent/bin/agentctl"
+WORKSPACE = "/srv/agent/home/workspace"
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # same rule as NAME_RE in the Lambda's repo_create.py
+OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+REQUEST_ID = re.compile(r"[0-9a-f]{12}")
+DESCRIPTION_MAX = 200
+REQUEST_TTL = 24 * 3600  # the Lambda drops a request after this too
+TRACE_ACTIONS = {"request": "repo.request", "list_pending": "repo.list_pending", "discard": "repo.discard",
+                 "created": "repo.clone"}
+
+
+class Refused(Exception):
+    """A policy refusal (bad input, not allowed, not found): exit 3, nothing done."""
+
+
+class Failed(Exception):
+    """Setup, AWS or git trouble: exit 1."""
+
+
+# ---- trace events (docs/ARCHITECTURE.md "Tracing"): one action event per run, metadata only ------------
+# The same block is in ra-email, ra-mail and ra-drive (tests/test_tracing.py checks): they run as root with
+# `python3 -I`, so they can't import host/lib/tracing.py. Written by root to TRACE_DIR (root:root 0755, files
+# 0644: the agent can read them, not forge or delete them). RA_TRACE_ID comes through sudo (env_keep in
+# agentctl's sudoers) and only correlates (the agent could set any id); missing or malformed -> null.
+# Never content: no bodies, subjects, file names or full addresses. A write failure only warns.
+TRACE_DIR = "/srv/agent/traces/actions"
+TRACE_TZ = "America/Los_Angeles"
+TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
+TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
+# Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
+# and addresses are blanked (so a file or address can't steer the code); first match wins.
+TRACE_REASONS = (("not_root", r"needs root"),
+                 ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner"),
+                 ("not_owner", r"only for the owner"),
+                 ("blocked_file", r"\(executables, scripts\)|an executable or script|looks like a secret|"
+                                  r"files under .* are never|blocked"),
+                 ("rate_limit", r"rate limit|already waiting"),
+                 ("approval", r"signature|expired|already (applied|approved)|isn't pending|doesn't match|\btaps?\b"),
+                 ("attachment", r"\battach"), ("recipient", r"\baddress|recipient|allowlist"),
+                 ("subject", r"\bsubject\b"), ("body", r"\bbody\b"), ("not_verified", r"\bverified\b"),
+                 ("too_large", r"larger than|too long|too large|at most"),
+                 ("not_found", r"not found|no such|isn't a|no file|doesn't exist"),
+                 ("network", r"can't reach|couldn't reach|timed out"), ("api", r"failed \(|refused it|didn't take"))
+TRACE_BLANK = re.compile(r"(?<!\w)'[^'\n]*'(?!\w)|\"[^\"\n]*\"|(?<![\w-])/[^\s:;,)]+|\S+@\S+")
+TRACE_DOMAIN = re.compile(r"(?=.{1,100}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")
+
+
+def trace(action=None, outcome=None, reason=None, **meta):
+    """Note this run's action (later calls refine it); meta: counts, sizes, domains, ids only."""
+    if action:
+        TRACE["action"] = action
+    if outcome:
+        TRACE["outcome"] = outcome
+    if reason:
+        TRACE["reason"] = reason
+    TRACE.setdefault("meta", {}).update(meta)
+
+
+def trace_domains(addrs):
+    """Recipient domains that look like hostnames (anything else, e.g. unvalidated input, is dropped)."""
+    out = {a.rsplit("@", 1)[-1].lower() for a in addrs if isinstance(a, str) and "@" in a}
+    return sorted(d for d in out if TRACE_DOMAIN.fullmatch(d))
+
+
+def trace_ext(name):
+    ext = os.path.splitext(name or "")[1].lower()
+    return ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else None
+
+
+def trace_reason(error):
+    text = TRACE_BLANK.sub(" ", str(error)).lower()
+    return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
+
+
+def trace_write(tool, code, error=None):
+    """Append this run's action event (if one was noted). code: the exit code. Never raises."""
+    try:
+        if not TRACE.get("action"):
+            return
+        outcome = TRACE.get("outcome") or "ok"
+        if code:
+            outcome = "refused" if code == 3 else "error"
+        reason = trace_reason(error) if error is not None else TRACE.get("reason")
+        try:
+            import zoneinfo
+            now = datetime.datetime.now(zoneinfo.ZoneInfo(TRACE_TZ))
+        except Exception:  # noqa: BLE001
+            now = datetime.datetime.now().astimezone()
+        tid = os.environ.get("RA_TRACE_ID") or ""
+        event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
+                 "trace_id": tid if TRACE_ID.fullmatch(tid) else None, "type": "action", "writer": "root",
+                 "tool": tool, "action": TRACE["action"], "outcome": outcome, "reason": reason,
+                 "meta": TRACE.get("meta") or {}}
+        line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()
+        if not os.path.isdir(TRACE_DIR):
+            os.makedirs(TRACE_DIR, 0o755, exist_ok=True)
+            os.chmod(TRACE_DIR, 0o755)
+        fd = os.open(os.path.join(TRACE_DIR, f"{now:%Y-%m-%d}.jsonl"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            os.fchmod(fd, 0o644)  # whatever the caller's umask (sudo merges it in): the agent must read it
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception as e:  # noqa: BLE001 (tracing must never change what the tool did or its exit code)
+        print(f"{tool}: warning: couldn't write the trace event ({e.__class__.__name__}: {e})", file=sys.stderr)
+
+
+def path(name):
+    return os.path.join(SECRETS_DIR, name)
+
+
+def is_root():
+    return os.geteuid() == 0
+
+
+# ---- files (as ra-drive) ------------------------------------------------------------------------
+
+def check_private(p, kind):
+    """The secrets dir and its files must be ours (root), not symlinks, not group/other-writable."""
+    st = os.lstat(p)
+    ok_type = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+    if not ok_type or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise Failed(f"{p}: must be a {kind} owned by root and not writable by others; not using it")
+
+
+def ensure_dir(p):
+    if not os.path.lexists(p):
+        os.makedirs(p, mode=0o700)
+    check_private(p, "dir")
+    os.chmod(p, 0o700)
+    return p
+
+
+def pending_dir():
+    ensure_dir(SECRETS_DIR)
+    return ensure_dir(path(PENDING))
+
+
+def request_file(rid):
+    return os.path.join(pending_dir(), f"{rid}.json")
+
+
+def write_request(meta):
+    p = request_file(meta["id"])
+    tmp = f"{p}.tmp{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(meta, f, ensure_ascii=False)
+    os.replace(tmp, p)
+
+
+def read_request(rid):
+    p = request_file(rid)
+    if not os.path.lexists(p):
+        return None
+    check_private(p, "file")
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def pending_requests(now=None):
+    """Waiting requests, oldest first; expired ones are removed on the way."""
+    now = time.time() if now is None else now
+    out = []
+    for n in sorted(os.listdir(pending_dir())):
+        if not re.fullmatch(r"[0-9a-f]{12}\.json", n):
+            continue
+        try:
+            meta = read_request(n[:-5])
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict) or meta.get("expires", 0) <= now:
+            os.unlink(request_file(n[:-5]))
+            continue
+        out.append(meta)
+    return sorted(out, key=lambda m: m.get("created", 0))
+
+
+# ---- input ------------------------------------------------------------------------------------------
+
+def check_name(name):
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or name.lower().endswith(".git"):
+        raise Refused(f"{name!r} isn't a repo name: 1-64 letters, digits, '.', '_' or '-', starting with a letter "
+                      "or digit, not ending in .git")
+    return name
+
+
+def check_description(text):
+    if not text:
+        return ""
+    if len(text) > DESCRIPTION_MAX:
+        raise Refused(f"the description is too long (at most {DESCRIPTION_MAX} characters)")
+    if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in text):
+        raise Refused("the description must be one line without control or invisible characters")
+    return " ".join(text.split())
+
+
+def utc(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+# ---- AWS: the bot's chat config and the Lambda ---------------------------------------------------------
+
+def read_env_file():
+    env = {}
+    try:
+        with open(ENV_FILE, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k and v:
+                    env[k] = v
+    except OSError:
+        pass
+    return env
+
+
+def root_aws_environment():
+    """As ra-drive: none of the caller's AWS settings may reach boto3 running as root. Instance role only."""
+    for k in list(os.environ):
+        if k.startswith(("AWS_", "BOTO")):
+            del os.environ[k]
+    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
+                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
+
+
+def aws():
+    env = read_env_file()
+    root_aws_environment()
+    try:
+        import boto3
+    except ImportError:
+        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
+    return boto3, env.get("AWS_REGION"), env.get("RA_NAME", "remote-agent")
+
+
+def chat_config():
+    """The bot's /<name>/chat parameter (function_name, github_owner). Tests replace this."""
+    boto3, region, name = aws()
+    try:
+        v = boto3.client("ssm", region_name=region).get_parameter(Name=f"/{name}/chat")["Parameter"]["Value"]
+        cfg = json.loads(v)
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't read the Telegram bot's config ({e.__class__.__name__}: {e})") from None
+    if not isinstance(cfg, dict) or not cfg.get("function_name"):
+        raise Failed("the Telegram bot isn't set up (no /<name>/chat config)")
+    return cfg
+
+
+def invoke_bot(cfg, payload):
+    """Direct-invoke the wake-bot Lambda with the instance role. Tests replace this. Returns its reply."""
+    boto3, region, _ = aws()
+    try:
+        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
+                                                               Payload=json.dumps(payload).encode())
+        out = json.loads(r["Payload"].read() or b"null")
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
+    if not isinstance(out, dict) or not out.get("ok"):
+        raise Refused(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
+    return out
+
+
+def github_owner(cfg):
+    owner = (cfg.get("github_owner") or "").strip()
+    if not OWNER_RE.fullmatch(owner):
+        raise Refused("new repos aren't set up: the owner sets github_owner (or github_repo) in Terraform "
+                      "(README: New GitHub repos)")
+    return owner
+
+
+# ---- agentctl (deploy keys and clones, as the agent user) ----------------------------------------------
+
+def agentctl(*args, timeout=300):
+    """-> (exit code, combined output). Tests replace this."""
+    try:
+        p = subprocess.run([AGENTCTL, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, f"{e.__class__.__name__}: {e}"
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def workspace_taken(name):
+    return os.path.lexists(os.path.join(WORKSPACE, name))
+
+
+# ---- commands ---------------------------------------------------------------------------------------
+
+def cmd_request(name, description=None):
+    name, description = check_name(name), check_description(description)
+    if workspace_taken(name):
+        raise Refused(f"~/workspace/{name} already exists; pick another name")
+    if any(m["name"].lower() == name.lower() for m in pending_requests()):
+        raise Refused(f"a request for {name} is already waiting for the owner (--list-pending)")
+    cfg = chat_config()
+    owner = github_owner(cfg)
+    code, out = agentctl("repo-key", f"{owner}/{name}", timeout=60)
+    keys = [line.strip() for line in out.splitlines() if line.startswith("ssh-ed25519 ")]
+    if code != 0 or len(keys) != 1:
+        raise Failed(f"agentctl repo-key failed (exit {code}): {out.strip()[-300:]}")
+    r = invoke_bot(cfg, {"repo_proposal": {"name": name, "description": description, "pubkey": keys[0]}})
+    rid, expires = r.get("id"), r.get("expires")
+    if not REQUEST_ID.fullmatch(str(rid)) or r.get("owner") != owner or not isinstance(expires, int):
+        raise Failed(f"unexpected answer from the Telegram bot: {r}")
+    write_request({"id": rid, "owner": owner, "name": name, "description": description,
+                   "created": int(time.time()), "expires": expires})
+    text = (f"NOT created yet: request {rid} waiting for the owner's approval in Telegram "
+            f"(new private repo {owner}/{name}, expires {utc(expires)}). Once they tap Create, the host clones "
+            f"it into ~/workspace/{name} and tells them.")
+    return text, {"request": rid}
+
+
+def cmd_list_pending():
+    reqs = pending_requests()
+    if not reqs:
+        return "(no repo requests waiting)", {"count": 0}
+    lines = [f"{m['id']}  {m['owner']}/{m['name']}  {m.get('description') or ''}  expires {utc(m['expires'])}"
+             for m in reqs]
+    return "\n".join(lines), {"count": len(reqs)}
+
+
+def cmd_discard(rid):
+    if not REQUEST_ID.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} isn't a request id (12 hex digits; see --list-pending)")
+    if not any(m["id"] == rid for m in pending_requests()):
+        raise Refused(f"request {rid} isn't pending")
+    try:
+        invoke_bot(chat_config(), {"repo_discard": {"id": rid}})
+    finally:
+        os.unlink(request_file(rid))  # either way ours is gone; the Lambda's expires within 24 h
+    return f"Discarded repo request {rid} (its Telegram buttons no longer work).", {"request": rid}
+
+
+def cmd_created(stdin):
+    """The bridge's hand-over after the owner's Create: clone it. Prints one JSON line {"text", "ok", "notified"}
+    (the bridge sends "text" to the owner)."""
+    try:
+        msg = json.loads(stdin.read(4096) or b"null")
+    except ValueError:
+        msg = None
+    rid = msg.get("id") if isinstance(msg, dict) else None
+    if not REQUEST_ID.fullmatch(str(rid)):
+        raise Refused("expected {\"id\", \"owner\", \"name\"} on stdin")
+    meta = read_request(rid)
+    if not meta or meta.get("owner") != msg.get("owner") or meta.get("name") != msg.get("name"):
+        raise Refused(f"request {rid} isn't one of this host's waiting requests")
+    os.unlink(request_file(rid))
+    repo = f"{meta['owner']}/{meta['name']}"
+    if workspace_taken(meta["name"]):
+        code, out = 1, f"~/workspace/{meta['name']} appeared meanwhile; not cloning over it"
+    else:
+        code, out = agentctl("clone", repo, timeout=240)  # inside the bridge's 300 s
+    tail = "\n".join(out.strip().splitlines()[-3:])
+    text = (f"📦 {repo}: cloned into ~/workspace/{meta['name']}.\n{tail}" if code == 0 else
+            f"📦 {repo} was created, but cloning it failed (exit {code}):\n{tail}\n"
+            f"Retry from an SSM shell: sudo agentctl clone {repo}")
+    print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+    trace(outcome="ok" if code == 0 else "error", request_id=rid)
+    return 0 if code == 0 else 1
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="ra-repo", description="Ask the owner (Telegram) for a new private GitHub repo.")
+    p.add_argument("--list-pending", action="store_true", help="requests waiting for the owner")
+    p.add_argument("--discard", metavar="ID", help="drop a waiting request")
+    p.add_argument("--created", action="store_true", help=argparse.SUPPRESS)
+    sub = p.add_subparsers(dest="cmd")
+    r = sub.add_parser("request", help="ask for a new private repo NAME")
+    r.add_argument("name")
+    r.add_argument("--description", default="")
+    return p
+
+
+def run(argv, stdin=None):
+    p = parser()
+    args = p.parse_args(argv)
+    top = [k for k in ("list_pending", "discard", "created") if getattr(args, k) not in (None, False)]
+    if len(top) + bool(args.cmd) != 1:
+        p.error("give one of: request NAME, --list-pending, --discard ID")
+    if not is_root():
+        raise Failed("needs root; run: sudo ra-repo " + " ".join(argv))
+    command = args.cmd or top[0]
+    trace(TRACE_ACTIONS[command])
+    if args.created:
+        return cmd_created(sys.stdin.buffer if stdin is None else stdin)
+    if args.list_pending:
+        text, details = cmd_list_pending()
+    elif args.discard is not None:
+        text, details = cmd_discard(args.discard)
+    else:
+        text, details = cmd_request(args.name, args.description)
+    trace(**({"request_id": details["request"]} if "request" in details else {}),
+          **({"count": details["count"]} if "count" in details else {}))
+    if command == "request":
+        trace(outcome="pending_approval")
+    print(text)
+    return 0
+
+
+def main(argv=None):
+    TRACE.clear()
+    code, error = 1, None
+    try:
+        code = run(sys.argv[1:] if argv is None else argv) or 0
+    except Refused as e:
+        print(f"ra-repo: refused: {e}", file=sys.stderr)
+        code, error = 3, e
+    except Failed as e:
+        print(f"ra-repo: {e}", file=sys.stderr)
+        code, error = 1, e
+    except (KeyboardInterrupt, EOFError) as e:
+        print("\nra-repo: cancelled", file=sys.stderr)
+        code, error = 1, e
+    except BaseException as e:  # a crash (or argparse's exit) still gets its event, then goes on as before
+        trace_write("ra-repo", e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else 1, e)
+        raise
+    trace_write("ra-repo", code, error)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

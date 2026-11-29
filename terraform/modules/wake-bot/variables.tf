@@ -71,6 +71,17 @@ variable "permissions_boundary" {
   default     = null
 }
 
+variable "github_owner" {
+  description = "GitHub account new private repos are created in when the owner taps Create on the agent's ra-repo request (src/repo_create.py). Needs the Lambda-only admin token (make github-repo-admin-token). \"\" = off."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = can(regex("^([A-Za-z0-9][A-Za-z0-9-]{0,38})?$", var.github_owner))
+    error_message = "A GitHub user name: letters, digits and -."
+  }
+}
+
 variable "deploy" {
   description = "Telegram /deploy: the deployer's CodeBuild project and SSM path (envs/deployer), owner/repo for review links, and the SSM parameter holding a GitHub token (the host's PR token) used to look up main for the one-tap deploy buttons (\"\" = no buttons). null = off."
   type = object({
