@@ -33,6 +33,7 @@ import time
 from datetime import datetime
 
 import host_config  # same directory
+from telegram_format import BUTTON, notice  # same directory
 
 CONV_KEYS = ("conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
              "history", "stalled", "ctx")
@@ -44,7 +45,7 @@ UNTITLED = "earlier conversation"
 # ID", codex: "no rollout found"); only checked on error replies.
 RESUME_ERROR = re.compile(r"no conversation found|no rollout found|session[^\n]{0,40}(?:not found|expired)|"
                           r"could not (?:find|resume)|thread[^\n]{0,40}not found", re.I)
-STAY_LABEL = "留在原对话"
+STAY_LABEL = BUTTON["stay"]
 
 
 def now():
@@ -186,14 +187,14 @@ def route(chat, reply, here, agents, check=None):
     target = chat["convs"][cid]
     agent = target.get("agent")
     if agent not in agents:
-        return "fallback", cid, f"它的 agent {agent} 在这里不可用"
+        return "fallback", cid, f"its agent {agent} isn't available here"
     if not target.get("session"):
-        return "fallback", cid, "那个对话没有可恢复的会话"
+        return "fallback", cid, "it has no session to resume"
     if check:
         try:
             check(agent, target.get("account"))
         except ValueError as e:
-            return "fallback", cid, f"{label(target)} 现在用不了（{e}）"
+            return "fallback", cid, f"{label(target)} can't be used now ({e})"
     return "switch", cid, None
 
 
@@ -206,23 +207,40 @@ def resume_failed(agent, reply):
 def switch_notice(target, prev, tz=None):
     """The notice sent before a switched turn runs (with the STAY_LABEL button)."""
     when = stamp(target.get("last_active") or target.get("created"), tz)
-    head = f"↩️ 已切回对话「{title(target)}」· {when} · {label(target)}"
-    if prev and (prev.get("agent"), prev.get("account") or "main") != \
-            (target.get("agent"), target.get("account") or "main"):
-        head += f"（agent/账号从 {label(prev)} 换成 {label(target)}）"
-    if prev and nonempty(prev):
-        return head + f"\n刚才的对话「{title(prev)}」还在，回复它的任一消息即可切回。"
-    return head
+    changed = prev and (prev.get("agent"), prev.get("account") or "main") != \
+        (target.get("agent"), target.get("account") or "main")
+    return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
+                  ("Agent", label(target) + (f" (was {label(prev)})" if changed else "")),
+                  prev and nonempty(prev) and (f"Your previous conversation {quoted(title(prev))} is kept: "
+                                               "reply to any of its messages to go back."))
 
 
 def fallback_notice(target, current_conv, why):
-    return (f"↪️ 没有切换到「{title(target)}」：{why}。在当前对话「{title(current_conv)}」里回答，"
-            "引用的消息作为上下文。")
+    return notice("↪️ Not switched", ("Conversation", quoted(title(target))), ("Reason", why),
+                  f"Answering in {quoted(title(current_conv))}, with the quoted message as context.")
+
+
+def stay_notice(back, rerun=True, later=False):
+    """After a stay tap (or a turn that couldn't run where it switched to): back = the title now current.
+    rerun: the message is answered there again; later: once it's ready (its file is still downloading)."""
+    what = ("I'll answer your message there once it's ready." if later else
+            "Answering your message here." if rerun else None)
+    return notice("↩️ Back to previous conversation", ("Conversation", quoted(back)), what)
+
+
+def went_back_notice(left, back, why):
+    """The switched-to conversation couldn't take the turn (usage limit, session gone): back in `back`."""
+    return notice("↪️ Back to previous conversation", ("Conversation", quoted(back)),
+                  ("Reason", f"{quoted(left)}: {why}"), "Answering your message here.")
+
+
+def quoted(text):
+    return f'"{text}"'
 
 
 def where_report(chat, tz=None, default_agent=None):
     conv = current(chat)
-    lines = [f"Current conversation: 「{title(conv)}」", f"Agent: {label(conv, default_agent)}",
+    lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Agent: {label(conv, default_agent)}",
              f"Started: {stamp(conv.get('created'), tz)}" if conv.get("created") else "Started: -",
              f"Last active: {stamp(conv.get('last_active'), tz)}" if conv.get("last_active") else "Last active: -"]
     others = len(chat.get("convs") or {})

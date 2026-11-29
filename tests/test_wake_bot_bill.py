@@ -77,21 +77,21 @@ class BillTest(unittest.TestCase):
         self.assertNotIn("Filter", call)  # whole account, not just this project
         self.assertEqual(ce.forecast_calls[0]["TimePeriod"], {"Start": "2026-11-25", "End": "2026-12-01"})
         lines = text.splitlines()
-        self.assertEqual(lines[0], "AWS bill, Nov 1–24 (month to date, whole account): $11.40")
-        self.assertEqual(lines[1:6], [
+        self.assertEqual(lines[:2], ["💵 AWS bill: $11.40", "Period: Nov 1–24 (month to date, whole account)"])
+        self.assertEqual(lines[2:7], [
             "  $6.25  Elastic Compute Cloud - Compute", "  $2.50  EC2 - Other",
             "  $1.75  Virtual Private Cloud", "  $0.40  Simple Storage Service", "  $0.30  Lambda"])
-        self.assertEqual(lines[6], "  $0.20  1 other service")  # $0.00 lines (KMS, Tax) are left out
-        self.assertIn("End of November forecast: ≈ $23.90", text)  # 11.40 so far + 12.50 from today
+        self.assertEqual(lines[7], "  $0.20  1 other service")  # $0.00 lines (KMS, Tax) are left out
+        self.assertIn("Forecast (end of November): ≈ $23.90", text)  # 11.40 so far + 12.50 from today
         self.assertIn("lags ~24h", text)
 
     def test_first_of_month_shows_last_month(self):
         ce = self.use(FakeCE(pages=[[group("EC2 - Other", 3)]], forecast=20))
         text = bill.report(date(2026, 12, 1))
         self.assertEqual(ce.usage_calls[0]["TimePeriod"], {"Start": "2026-11-01", "End": "2026-12-01"})
-        self.assertTrue(text.startswith("AWS bill, Nov 1–30 (last month, whole account): $3.00"))
+        self.assertTrue(text.startswith("💵 AWS bill: $3.00\nPeriod: Nov 1–30 (last month, whole account)"))
         self.assertEqual(ce.forecast_calls[0]["TimePeriod"], {"Start": "2026-12-01", "End": "2027-01-01"})
-        self.assertIn("End of December forecast: ≈ $20.00", text)  # nothing so far this month
+        self.assertIn("Forecast (end of December): ≈ $20.00", text)  # nothing so far this month
 
     def test_first_of_january(self):
         ce = self.use(FakeCE())
@@ -100,19 +100,19 @@ class BillTest(unittest.TestCase):
 
     def test_second_of_month_is_one_day(self):
         self.use(FakeCE())
-        self.assertIn("AWS bill, Nov 1 (month to date", bill.report(date(2026, 11, 2)))
+        self.assertIn("Period: Nov 1 (month to date", bill.report(date(2026, 11, 2)))
 
     def test_forecast_error_is_skipped(self):
         self.use(FakeCE(forecast_error=CEError("DataUnavailableException")))
         text = bill.report(date(2026, 11, 3))
         self.assertIn("$11.40", text)
-        self.assertIn("Forecast not available yet (DataUnavailableException).", text)
-        self.assertNotIn("forecast: ≈", text)
+        self.assertIn("Forecast: not available yet (DataUnavailableException)", text)
+        self.assertNotIn("): ≈", text)
 
     def test_usage_error(self):
         ce = self.use(FakeCE(usage_error=CEError("AccessDeniedException")))
         text = bill.report(date(2026, 11, 25))
-        self.assertIn("Couldn't read Cost Explorer (AccessDeniedException)", text)
+        self.assertIn("❌ Couldn't read Cost Explorer\nReason: AccessDeniedException", text)
         self.assertEqual(ce.forecast_calls, [])
 
     def test_pages_are_summed(self):

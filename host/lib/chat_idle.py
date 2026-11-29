@@ -4,7 +4,7 @@ A conversation's every turn re-reads all of its context, and after a long pause 
 prompt cache has expired, so a new topic sent into an old conversation costs the most. When the
 chat's current conversation has had no new owner message for chat_idle_notice_minutes (agent_settings,
 default 30, 0 = off) after the agent's last reply, the bridge sends ONE silent message per idle
-period: "idle 35 min (context ~170k tokens, last reply $0.62)" with a "New conversation" button
+period ("💤 Conversation idle", idle 35 min, context ~170k tokens, last reply $0.62) with a "New Conversation" button
 (chat:idlenew:<at>, same as /new <same agent> <same account>).
 
 Skipped: no session yet, a turn running or waiting for that chat, or the last turn's context
@@ -19,11 +19,12 @@ lib/tracing.py); unknown ones are left out. State in the chat (survives a restar
 """
 
 import host_config  # same directory
+from telegram_format import BUTTON as BUTTONS, notice  # same directory
 
 DEFAULT_MINUTES = 30
 MIN_CONTEXT_TOKENS = 50_000
 START_GRACE = 90  # s after the bridge starts: a message that woke the host arrives first
-BUTTON = "New conversation"
+BUTTON = BUTTONS["new_conversation"]
 
 
 def minutes(cfg=None):
@@ -76,11 +77,10 @@ def due(chat, t, limit_minutes):
     tokens, cost = ctx.get("tokens"), ctx.get("cost")
     if tokens is not None and tokens < MIN_CONTEXT_TOKENS:
         return None
-    facts = [f"context ~{round(tokens / 1000)}k tokens" if tokens else None,
-             f"last reply ${cost:.2f}" if cost else None]
-    facts = ", ".join(f for f in facts if f)
-    return (f"This conversation has been idle {int(idle // 60)} min{f' ({facts})' if facts else ''}. "
-            "The next message re-reads all of it: reply to keep going, or start fresh.")
+    return notice("💤 Conversation idle", ("Idle", f"{int(idle // 60)} min"),
+                  ("Context", f"~{round(tokens / 1000)}k tokens" if tokens else None),
+                  ("Last reply", f"${cost:.2f}" if cost else None),
+                  "The next message re-reads all of it: reply to keep going, or start fresh.")
 
 
 def mark(chat, t):

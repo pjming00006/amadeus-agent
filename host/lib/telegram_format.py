@@ -28,7 +28,7 @@ LINK_SCHEMES = ("http://", "https://", "mailto:", "tg:")
 # outside (so snake_case, a/_b_/c and 2*3*4 stay literal) and a non-space one inside (lone * bullets).
 EMPHASIS = [
     # ** never touches a path separator, nor sits between two ASCII alphanumerics (src/**/*.ts, x**2);
-    # CJK neighbours are fine (这是**重点**内容).
+    # CJK neighbours are fine (bold between two CJK characters, see tests/test_telegram_format.py).
     ("b", re.compile(r"(?<![*/\\])(?:(?<![A-Za-z0-9])\*\*|\*\*(?![A-Za-z0-9]))(?=[^\s/\\])(.+?)"
                      r"(?<=[^\s/\\])(?:\*\*(?![A-Za-z0-9])|(?<![A-Za-z0-9])\*\*)(?![*/\\])")),
     ("b", re.compile(r"(?<![\w/\\])__(?=\S)(.+?)(?<=\S)__(?![\w/\\]|\.\w)")),
@@ -360,3 +360,49 @@ def chunks(text, limit=4000):
 def to_html(text):
     """The whole reply as one HTML string (no length limit)."""
     return "\n\n".join(h for h, _ in chunks(text, limit=1 << 30))
+
+
+# --- System messages --------------------------------------------------------------
+# Everything the system itself sends (not the agents' replies) follows one format:
+#   <emoji> <Short title>          first line, bold (a "bold" message entity: nothing to escape)
+#   Label: value                   details, one per line, the same label names everywhere
+#   Free text                      (optional) one short sentence per line
+# Buttons are short English Title Case verbs without emoji (BUTTON); after a tap the message gets
+# "<emoji> <Result>" appended (✅ Confirmed, 🗑 Discarded...). The wake-bot Lambda can't import host
+# code: terraform/modules/wake-bot/src/tgfmt.py mirrors this section (keep the two in step).
+
+BUTTON = {
+    "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
+    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation",
+}
+
+
+def continue_button(who):
+    """The usage-limit fallback offer's button (who: an agent label, kept as written)."""
+    return f"Continue with {who}"
+
+
+def notice(head, *lines):
+    """head ("<emoji> <Title>") + detail lines: strings, or (label, value) pairs shown as "Label: value".
+    None, "" and pairs whose value is None or "" are left out."""
+    out = [head]
+    for line in lines:
+        if isinstance(line, tuple):
+            label, value = line
+            if value not in (None, ""):
+                out.append(f"{label}: {value}")
+        elif line:
+            out.append(line)
+    return "\n".join(out)
+
+
+def title_entities(text):
+    """A bold entity over the message's first line (its title), for sendMessage's "entities"."""
+    first = (text or "").split("\n", 1)[0].rstrip()
+    n = size(first)
+    return [{"type": "bold", "offset": 0, "length": n}] if n else []
+
+
+def md_escape(text):
+    """Literal text inside Markdown sent with markdown=True (e.g. a task's summary in a title)."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|~>])", r"\\\1", str(text))

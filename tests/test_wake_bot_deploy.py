@@ -108,12 +108,15 @@ class DeployTest(unittest.TestCase):
         r = self.reply()
         self.assertEqual(r["parse_mode"], "HTML")
         text = r["text"]
-        self.assertIn("main is at <b>aaaaaaa</b>: Add &lt;deploy&gt; buttons &amp; docs", text)
+        self.assertTrue(text.startswith("🚀 <b>Deploy main</b>\nMain: <b>aaaaaaa</b> Add &lt;deploy&gt; buttons &amp; docs"),
+                        text)
+        self.assertIn("Last deploy: bbbbbbb", text)
         self.assertIn(f"<code>{HEAD}</code>", text)
         self.assertLess(text.index("• second"), text.index("• first"))  # newest first
         self.assertIn(f"compare/{LAST}...{HEAD}", text)
         row = r["reply_markup"]["inline_keyboard"][0]
         self.assertEqual([b["callback_data"] for b in row], [f"deploy:{HEAD}", f"deploy:{HEAD}:now"])
+        self.assertEqual([b["text"] for b in row], ["Deploy aaaaaaa", "Deploy aaaaaaa Now"])
         for b in row:
             self.assertLessEqual(len(b["callback_data"].encode()), 64)
         self.assertEqual(self.gh.calls[0][1], "tok")
@@ -121,7 +124,7 @@ class DeployTest(unittest.TestCase):
     def test_overview_nothing_new(self):
         SSM.params["/agent-deploy/last-sha"] = HEAD
         text = self.reply()["text"]
-        self.assertIn("Nothing new since aaaaaaa", text)
+        self.assertIn("Nothing new since the last deploy.", text)
         self.assertEqual(len(self.gh.calls), 1)  # no compare call
 
     def test_overview_caps_subjects(self):
@@ -144,7 +147,8 @@ class DeployTest(unittest.TestCase):
         r = self.reply()
         self.assertNotIn("reply_markup", r)
         self.assertNotIn("parse_mode", r)
-        self.assertIn("Last Telegram deploy: bbbbbbb", r["text"])
+        self.assertTrue(r["text"].startswith("🚀 Deploy\nLast deploy: bbbbbbb\n"), r["text"])
+        self.assertEqual(r["entities"], [{"type": "bold", "offset": 0, "length": 9}])
         self.assertIn("no GitHub token", r["text"])
 
     def test_falls_back_when_github_fails(self):
@@ -158,8 +162,8 @@ class DeployTest(unittest.TestCase):
         self.assertIn("Deploying abcdef1", r["text"])
         env = {e["name"]: e["value"] for e in CODEBUILD.builds[0]["environmentVariablesOverride"]}
         self.assertEqual(env, {"SHA": "abcdef1", "NOW": "1", "CHAT_ID": "7"})
-        self.assertEqual(self.reply("/deploy xyz")["text"], deploy.USAGE)
-        self.assertEqual(self.reply("/deploy abcdef1 later")["text"], deploy.USAGE)
+        self.assertEqual(self.reply("/deploy xyz")["text"], f"ℹ️ /deploy\n{deploy.USAGE}")
+        self.assertEqual(self.reply("/deploy abcdef1 later")["text"], f"ℹ️ /deploy\n{deploy.USAGE}")
 
     # --- button taps ---
 

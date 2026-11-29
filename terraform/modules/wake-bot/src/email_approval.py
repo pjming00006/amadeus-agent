@@ -50,6 +50,7 @@ import time
 import unicodedata
 
 import handler as h
+from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
 CALLBACK_RE = re.compile(r"email:([sad]):([0-9a-f]{12}):([0-9a-f]{32})")
@@ -175,7 +176,8 @@ def handle_notice(req):
     chat = owner_chat()
     if not isinstance(text, str) or not text.strip() or not chat:
         return {"ok": False, "error": "bad notice"}
-    r = h.telegram_api("sendMessage", chat_id=chat, text=text[:TG_MAX], disable_web_page_preview=True)
+    text = text[:TG_MAX]
+    r = h.telegram_api("sendMessage", chat_id=chat, text=text, disable_web_page_preview=True, **h.titled(text, {}))
     return {"ok": bool((r or {}).get("ok"))}
 
 
@@ -205,7 +207,7 @@ def handle_callback(cq, headers, kind="email"):
         print(f"{kind} callback on a message that can't be a preview")
         return answer(cq, k["not_preview"])
     if not h.CHAT_QUEUE_URL:
-        return answer(cq, "Telegram chat isn't set up, so the host can't get the approval.")
+        return answer(cq, "⚠️ Telegram chat isn't set up, so the host can't get the approval.")
     key = approval_key()
     if not key:
         return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
@@ -235,12 +237,12 @@ def handle_app_callback(cq, headers):
 
 KINDS = {
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
-              "buttons": [[("s", "✅ Send"), ("d", "🗑 Discard")], [("a", "✅ Send + allow these recipients 7 days")]],
+              "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow Recipients 7 Days")]],
               "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
                           "discard": "Discarding…"},
               "not_preview": "This message can't approve an email."},
     "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "sign": sign_drive, "queue": "drive_approval",
-              "buttons": [[("s", "✅ Share"), ("d", "🗑 Discard")]],
+              "buttons": [[("s", BUTTON["share"]), ("d", BUTTON["discard"])]],
               "results": {"share": "Approved: sharing…", "discard": "Discarding…"},
               "not_preview": "This message can't approve a Drive share."},
     "app": {"re": APP_CALLBACK_RE, "actions": APP_ACTIONS, "sign": sign_app, "queue": "app_approval",
@@ -254,7 +256,9 @@ KINDS = {
 
 SENDAS_RE = re.compile(r"sendas:(bot|me)")
 SENDAS_TITLE = "✉️ Send external email as…"
-SENDAS_LABELS = {"bot": "🤖 Bot", "me": "👤 Me (my address)"}
+SENDAS_LABELS = {"bot": "Bot", "me": "Me (My Address)"}
+# Labels of /sendas menus sent before the buttons lost their emoji: still accepted for the same mode.
+SENDAS_OLD_LABELS = {"bot": "🤖 Bot", "me": "👤 Me (my address)"}
 
 
 def sendas_text(status):
@@ -270,7 +274,7 @@ def sendas_text(status):
 def cmd_sendas(text, chat_id, user_id):
     """/sendas: the two buttons; the host's bridge reports the current setting below if the host runs."""
     if not h.CHAT_QUEUE_URL:
-        return h.telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't get the choice.")
+        return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get the choice."))
     state = h.instance()["State"]["Name"]
     if state == "running":
         h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, MessageBody=json.dumps(
@@ -279,7 +283,8 @@ def cmd_sendas(text, chat_id, user_id):
     else:
         status = f"unknown ({h.HOST_LABEL} is {state}). A tap wakes it, applies your choice and confirms."
     buttons = [[{"text": SENDAS_LABELS[m], "callback_data": f"sendas:{m}"} for m in ("bot", "me")]]
-    return h.telegram_reply(chat_id, sendas_text(status), reply_markup={"inline_keyboard": buttons})
+    # Not bolded: a tap is only honoured on a menu without formatting entities (handle_sendas_callback).
+    return h.telegram_reply(chat_id, sendas_text(status), reply_markup={"inline_keyboard": buttons}, title=False)
 
 
 def tapped_labels(msg, data):
@@ -306,7 +311,7 @@ def handle_sendas_callback(cq, headers):
     text = msg.get("text")
     labels = tapped_labels(msg, data)
     if (not isinstance(text, str) or not text.startswith(SENDAS_TITLE) or not labels
-            or any(label != SENDAS_LABELS[mode] for label in labels)
+            or any(label not in (SENDAS_LABELS[mode], SENDAS_OLD_LABELS[mode]) for label in labels)
             or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
         print("sendas callback on a message that isn't the /sendas menu")
         return answer(cq, "This message can't change the sender. Send /sendas.")

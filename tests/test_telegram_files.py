@@ -317,8 +317,8 @@ class BridgeFileTest(unittest.TestCase):
         saved = list((self.tmp / "files").glob("*/*.jpg"))
         self.assertEqual(len(saved), 1, "the file is saved anyway")
         reply, = self.tg.sent
-        self.assertIn(f"Saved to {saved[0]}", reply)
-        self.assertIn("codex can't read images", reply)
+        self.assertTrue(reply.startswith(f"📎 File saved, not read\nSaved to: {saved[0]}\n"), reply)
+        self.assertIn("Agent: codex can't read images.", reply)
         self.assertIn("/new claude", reply)
 
     def test_stalled_photo_keeps_its_image_for_the_fallback(self):
@@ -355,7 +355,7 @@ class BridgeFileTest(unittest.TestCase):
     def test_download_failure_is_reported(self):
         self.say("hi", file={"kind": "document", "file_id": "missing", "name": "a.txt"})
         self.assertEqual(self.calls, [])
-        self.assertIn("Couldn't save your file", self.tg.sent[0])
+        self.assertTrue(self.tg.sent[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.sent[0])
 
     def test_caption_slash_goes_to_the_worker_not_the_command_table(self):
         bridge = tb.Bridge(self.tg, None, "q", {USER}, self.state)
@@ -463,7 +463,7 @@ class AlbumTest(unittest.TestCase):
         self.run_next()
         (_, text, images), = self.calls
         self.assertEqual(len(images), 1)
-        self.assertIn("Couldn't save your file", self.tg.sent[0])
+        self.assertTrue(self.tg.sent[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.sent[0])
         self.assertIn(f"[owner sent a photo: {self.saved()[0]} ", text)
 
     def test_lambda_passes_the_media_group_id(self):
@@ -507,7 +507,7 @@ class FeatureTest(unittest.TestCase):
         text = tb.agent_report({"agent": "claude", "session": None}, ["claude", "codex"],
                                {"claude": {"images", "documents", "usage"}, "codex": {"documents"}},
                                checker=lambda agent, account: account == "main")
-        self.assertEqual(text, "This chat: claude (main) · conversation: new\n"
+        self.assertEqual(text, "🤖 Agents\nAgent: claude (main)\nConversation: new\n"
                                "Fallback: codex (same account when it has one)\n"
                                "\n"
                                "Accounts (▶ = this chat):\n"
@@ -523,7 +523,7 @@ class FeatureTest(unittest.TestCase):
         self.assertNotIn("memory", text)
         text = tb.agent_report({"agent": "codex", "session": "abc"}, ["claude", "codex"], {},
                                checker=lambda agent, account: True)
-        self.assertIn("conversation: ongoing", text)
+        self.assertIn("\nConversation: ongoing\n", text)
         self.assertIn("codex ← current", text)
 
     def test_unsupported_reply_without_alternative(self):

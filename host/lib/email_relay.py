@@ -27,7 +27,7 @@ RA_APP = "/usr/local/bin/ra-app"
 
 
 def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
-                       failed="✉️ Email approval failed", flag="--approval", timeout=300):
+                       failed="❌ Email approval failed", flag="--approval", timeout=300):
     """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
     owner if the tool couldn't, or what it reports when it doesn't notify them itself."""
     chat_id = body.get("chat_id")
@@ -44,11 +44,11 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         log(f"{key.replace('_', ' ')}: exit {p.returncode}, notified {result.get('notified')}")
         if result.get("notified"):
             return
-        text = result.get("text") or (f"{failed}: "
+        text = result.get("text") or (f"{failed}\nReason: "
                                       + (p.stderr.decode("utf-8", "replace").strip()[-500:] or f"exit {p.returncode}"))
     except Exception as e:  # noqa: BLE001
         log(f"{key.replace('_', ' ')} error: {e!r}")
-        text = f"{failed} on the host: {e}"
+        text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
         tg.send(chat_id, text)
 
@@ -59,28 +59,28 @@ def run_sendas_status(tg, body, runner=subprocess.run):
     try:
         p = runner(["sudo", "-n", RA_EMAIL, "--sendas-status"], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
-        text = (f"Current setting (reported by the host):\n{out}" if p.returncode == 0 and out else
-                "Couldn't read the current setting: "
+        text = (f"✉️ Sender setting\n{out}" if p.returncode == 0 and out else
+                "❌ Couldn't read the sender setting\nReason: "
                 + (p.stderr.decode("utf-8", "replace").strip()[-300:] or f"exit {p.returncode}"))
     except Exception as e:  # noqa: BLE001
-        text = f"Couldn't read the current setting: {e}"
+        text = f"❌ Couldn't read the sender setting\nReason: {e}"
     if chat_id:
         tg.send(chat_id, text)
 
 
 def run_drive_approval(tg, body, runner=subprocess.run):
     """Pass a signed Drive share approval to root-run ra-drive."""
-    run_email_approval(tg, body, runner, RA_DRIVE, "drive_approval", "📁 Drive share approval failed")
+    run_email_approval(tg, body, runner, RA_DRIVE, "drive_approval", "❌ Drive share approval failed")
 
 
 def run_app_approval(tg, body, runner=subprocess.run):
     """Pass a signed app request approval to root-run ra-app (venv build / apply can take a while)."""
-    run_email_approval(tg, body, runner, RA_APP, "app_approval", "🧾 App request failed", timeout=3600)
+    run_email_approval(tg, body, runner, RA_APP, "app_approval", "❌ App request failed", timeout=3600)
 
 
 def run_repo_created(tg, body, runner=subprocess.run):
     """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
-    run_email_approval(tg, body, runner, RA_REPO, "repo_created", "📦 Cloning the new repo failed", "--created")
+    run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
 
 
 def wanted(body):
