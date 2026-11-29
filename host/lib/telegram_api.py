@@ -37,13 +37,16 @@ class Telegram:
             log(f"telegram {method} failed: {e}")
             return None
 
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part.
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
         blocks (lib/telegram_format.py); a part Telegram refuses goes again as its plain Markdown.
-        silent=True: disable_notification (no sound/alert). -> the sent parts' message_ids
+        silent=True: disable_notification (no sound/alert). title (default: not markdown): the first
+        line is the system message's title, sent bold (telegram_format "System messages").
+        -> the sent parts' message_ids
         (the bridge indexes them, lib/conversations.py); [] when nothing got through."""
         text = text.strip() or "(empty reply)"
+        title = not markdown if title is None else title
         if markdown:
             parts = telegram_format.chunks(text, TG_LIMIT)
         else:
@@ -69,8 +72,10 @@ class Telegram:
                 log(f"telegram refused the HTML ({answer.get('description')}); sending that part as plain text")
             pieces = [plain[i:i + TG_LIMIT] for i in range(0, len(plain), TG_LIMIT)] or ["(empty reply)"]
             for k, piece in enumerate(pieces):
+                bold = title and html is None and first and k == 0 and telegram_format.title_entities(piece)
                 call(self._message(chat_id, piece, reply_to if first and k == 0 else None,
-                                   buttons if last and k == len(pieces) - 1 else None))
+                                   buttons if last and k == len(pieces) - 1 else None),
+                     **({"entities": bold} if bold else {}))
         return ids
 
     @staticmethod

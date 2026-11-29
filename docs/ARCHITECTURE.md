@@ -978,8 +978,9 @@ flowchart LR
   bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
   sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
   messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
-  message; the old conversation is parked, reachable by reply) and replies "New conversation with X"
-  ("回复旧消息可切回。" when the old one had anything, "Stopped the unfinished reply." if one was killed). A
+  message; the old conversation is parked, reachable by reply) and replies "🆕 New conversation" + "Agent: X"
+  ("Reply to an old message to go back to it." when the old one had anything, "Stopped the unfinished reply."
+  if one was killed). A
   message after `/new` becomes the next turn. The chat queue is a standard SQS queue (no ordering), so
   `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
   chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
@@ -1097,7 +1098,7 @@ flowchart TD
   idx -->|"none, current conversation, or /here"| cur["run in current conversation,<br/>quote as context"]
   idx -->|"another conversation"| ok{"agent installed, account usable,<br/>session known?"}
   ok -->|no| fb["notice: why not; run in current"]
-  ok -->|yes| sw["make it current; notice ↩️ + 留在原对话 button<br/>(sent before the turn); run there"]
+  ok -->|yes| sw["make it current; notice ↩️ + Stay in Previous button<br/>(sent before the turn); run there"]
   sw -->|"resume error / usage limit"| back["switch back, say why, run in previous"]
   sw -.->|"tap chat:stay:&lt;id&gt; (Lambda → SQS)"| stay["main thread: abort the switched turn (like /new),<br/>switch back, queue the same prompt there"]
 ```
@@ -1139,8 +1140,27 @@ columns, a `─` rule under the header; wide tables scroll sideways instead of w
 escaped, so the HTML is always balanced. Long replies are split between blocks (a block over the limit is
 split by lines with its tags closed and reopened), under 4000 UTF-16 units per message. If Telegram still
 refuses a part (`ok: false`, e.g. "can't parse entities"), that part goes again as its original Markdown in
-plain text. Status messages, dev-job progress, approvals and buttons stay plain text; buttons go on the last
-message either way.
+plain text. Buttons go on the last message either way.
+
+### How system messages look
+
+Everything the system itself sends (command answers, notices, approvals, task/deploy/dev-job updates, button
+results; not the agents' replies) is English and has one shape, defined in `telegram_format.py` ("System
+messages") and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/src/tgfmt.py`:
+
+- first line `<emoji> <Short title>` (e.g. `✅ Email sent`, `⏰ Follow-up set`, `❌ Deploy failed`), sent bold
+  through a `bold` message entity (plain text otherwise, so nothing needs escaping);
+- then details as `Label: value` lines with the same label names everywhere (From, To, Subject, Next run,
+  Agent, Conversation, Reason...), never tables;
+- buttons are short Title Case words without emoji (`BUTTON`: Confirm, Cancel, Send, Discard, Share, Wait,
+  Stay in Previous, New Conversation, "Continue with X", "Deploy abc1234"); callback data never changed;
+- after a tap the message gets `<emoji> <Result>` appended (`✅ Confirmed: ...`, `🗑 Cancelled`), keeping the
+  title bold.
+
+Two kinds of message stay unformatted on purpose: the ra-email/ra-drive approval previews and the /sendas
+menu, because their taps are only honoured on a message without formatting entities (and a preview is
+re-rendered and compared byte for byte). `tests/test_system_messages.py` keeps CJK text out of every
+Telegram-facing module.
 
 ### Usage-limit fallback
 
@@ -1158,7 +1178,7 @@ sequenceDiagram
   B->>C: provider_chat
   C-->>B: {"error", "limited": true, "resets": "9pm (UTC)"}
   Note over B: keeps the unanswered message;<br/>chat_fallback codex is logged in?
-  B-->>U: "claude hit its usage limit (resets 9pm (UTC))."<br/>[Continue with codex] [Wait]
+  B-->>U: "⏳ Usage limit reached" (Agent: claude, Resets: 9pm (UTC))<br/>[Continue with codex] [Wait]
   U->>L: taps "Continue with codex" (callback chat:fallback:codex)
   L->>Q: {"command": "fallback", "agent": "codex"} (allowlisted user only)
   L-->>U: edits the message: "Continuing with codex…"
@@ -1210,7 +1230,7 @@ sequenceDiagram
   Note over B: agent reads lib/agent-tasks.md (time zone, now, rules)
   B->>L: agent-tasks create --schedule cron(0 9 ? * MON-FRI *) --until 2026-12-25 ...
   L->>S: CreateSchedule, State DISABLED, agent "auto"
-  L->>U: "New task (needs your OK)", "Next run: Wed Nov 25 09:00 PST (in 14h 32m)", Confirm / Cancel
+  L->>U: "⏰ New task: confirm?", "Next run: Wed Nov 25 09:00 PST (in 14h 32m)", Confirm / Cancel
   L-->>B: {"ok", "id", "next_run", "warning"?}
   Note over B: agent checks next_run against what the owner meant
   B-->>U: "Created, tap Confirm to activate"
@@ -1233,7 +1253,7 @@ it, so it's bounded instead, all in `tasks.py` (`create_followup`):
 - **Owner's private chat only:** `chat_id` and `user_id` must both be allowlisted (a private chat's ID is
   the user's), so the FYI, the Cancel button and the run's reply can't go to a chat the host names.
 - **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
-  "⏰ Follow-up set for <local time> (in …): <reason>" plus the **whole** prompt, with a Cancel button
+  "⏰ Follow-up set" (Task, Next run: <local time> (in …), Reason) plus the **whole** prompt, with a Cancel button
   (`task:del:f…`; `task:on:f…` is refused). If that message fails (Telegram error, timeout, `ok: false`),
   the schedule is deleted again and the agent gets an error: a follow-up never runs unannounced.
   `agent-tasks list` shows `kind: followup`.
@@ -1396,13 +1416,13 @@ staying up). If it fails, the host puts the
 previous `host/` bundle back and reinstalls it, so a broken change can't take the agent offline. Terraform changes
 (including the config in SSM) are not rolled back. The failed bundle stays in `/opt/remote-agent.bad`.
 
-`make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a 🚀 Deploy button,
+`make deploy` runs this from the laptop. Telegram `/deploy <commit> [now]`, or a tap on a Deploy button,
 runs the same steps in CodeBuild:
 
 ```mermaid
 flowchart LR
   ask["you: /deploy"] --> gh["Lambda reads main's head + commits since<br/>last-sha from GitHub (PR token)"]
-  gh --> btn["reply: main is at &lt;sha&gt;, subjects,<br/>🚀 buttons bound to that SHA"]
+  gh --> btn["reply: 🚀 Deploy main: &lt;sha&gt;, subjects,<br/>buttons bound to that SHA"]
   btn -->|tap| lam
   you["you: /deploy &lt;sha&gt; [now]"] --> lam["wake-bot Lambda<br/>(allowlisted user only)"]
   lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]

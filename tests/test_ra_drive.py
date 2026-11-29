@@ -705,7 +705,7 @@ class ShareTest(ShareBase):
         rid, rh, text = self.propose("share", "Plan", "--to", FRIEND)
         code, result, _ = self.approve(self.token(rid, rh, text, action="discard"))
         self.assertEqual(code, 0)
-        self.assertIn("Discarded", result["text"])
+        self.assertTrue(result["text"].startswith("🗑 Share discarded\nRequest: "), result["text"])
         self.assertEqual(self.drive.permissions, [])
 
     def test_bad_input_and_limits(self):

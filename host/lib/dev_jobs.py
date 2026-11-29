@@ -55,6 +55,7 @@ import accounts  # same directory
 import cli_guard  # same directory
 import host_config  # same directory
 import tracing  # same directory
+from telegram_format import notice  # same directory
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
                         has_pr_sections, parse_review, pr_body)
@@ -118,15 +119,15 @@ def list_jobs():
 def request_cancel(job_id):
     job = load_job(job_id)
     if job["status"] in ("done", "failed", "cancelled"):
-        return f"Job {job_id} already {job['status']}."
+        return f"ℹ️ Job {job_id} already {job['status']}"
     (JOBS_DIR / f"{job_id}.cancel").touch()
     if job["status"] == "queued":
         # The marker stays: if the worker picked the job up just now, it stops at its first step.
         job["status"] = "cancelled"
         job["finished"] = now_iso()
         save_job(job)
-        return f"Job {job_id} cancelled (it hadn't started)."
-    return f"Job {job_id}: stopping after the current step."
+        return f"🚫 Job {job_id} cancelled\nIt hadn't started."
+    return f"🚫 Job {job_id} stopping\nIt stops after the current step."
 
 
 def cancelled(job_id):
@@ -167,22 +168,22 @@ def telegram_command(text):
         if cmd == "/jobs":
             return jobs_summary()
         if len(parts) < 2:
-            return f"Usage: {cmd} <job id> (see /jobs)"
+            return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
-            return describe(load_job(parts[1]), verbose=True)
+            return "🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True)
         return request_cancel(parts[1])
     except (ValueError, FileNotFoundError):
-        return f"No job '{parts[1]}'. See /jobs."
+        return f"❓ Job not found\nJob: {parts[1]}\nSee /jobs."
 
 
 def jobs_summary():
     jobs = list_jobs()
     if not jobs:
-        return "No dev jobs yet."
+        return "🛠 Dev jobs\nNo jobs yet."
     active = [j for j in jobs if j["status"] in ("queued", "running")]
     recent = [j for j in jobs if j not in active][-5:]
     parts = [describe(j) for j in active + recent]
-    return "\n\n".join(parts)
+    return "🛠 Dev jobs\n\n" + "\n\n".join(parts)
 
 
 # --- Shell helpers -----------------------------------------------------------
@@ -444,10 +445,12 @@ class Runner:
         self.logf.flush()
         log(f"job {self.job['id']}: {msg.splitlines()[0] if msg else ''}")
 
-    def tell(self, msg):
+    def tell(self, title, *lines, emoji="🛠"):
+        """A job update for the owner: "<emoji> Job <id> <title>" + "Label: value" lines (telegram_format)."""
+        msg = notice(f"Job {self.job['id']} {title}", *lines)
         self.note(msg)
         if self.tg and self.chat_id:
-            self.tg.send(self.chat_id, f"🛠 Job {self.job['id']} · {msg}")
+            self.tg.send(self.chat_id, f"{emoji} {msg}")
 
     def update(self, **kw):
         self.job.update(kw)
@@ -552,7 +555,7 @@ class Runner:
                 self.note(f"commits as {identity[0]}")
             except JobError as e:
                 self.note(f"couldn't set the commit identity ({e}); commits keep the default identity")
-        self.tell(f"started on {job['repo']} ({branch})")
+        self.tell("started", ("Repo", job["repo"]), ("Branch", branch))
 
         dev_rules = DEV_RULES.format(branch=branch, repo=gh_repo)
         try:
@@ -578,7 +581,7 @@ class Runner:
             self.update(pr_url=pr["html_url"], pr_number=pr_number)
         else:
             self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
-        self.tell(f"pushed; reviewing\n{job.get('pr_url') or job.get('compare_url')}")
+        self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
 
         review_session, verdict = None, None
         review_rules = REVIEW_RULES.format(branch=branch, repo=gh_repo, base_ref=base_ref)
@@ -602,14 +605,15 @@ class Runner:
             if gh:
                 gh.comment(pr_number, format_review(rnd, result))
             if verdict == "approve":
-                self.tell(f"review {rnd}: approved ✅")
+                self.tell(f"review {rnd} approved", emoji="✅")
                 break
             if verdict != "changes":
                 raise JobError(f"couldn't read the reviewer's verdict in round {rnd}")
             if rnd == MAX_ROUNDS:
-                self.tell(f"review {rnd}: still has findings; stopping after {MAX_ROUNDS} rounds")
+                self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
                 break
-            self.tell(f"review {rnd}: {len(result['findings'])} finding(s); dev agent fixing")
+            self.tell(f"review {rnd} has findings", ("Findings", len(result["findings"])), "The dev agent is fixing them.",
+                      emoji="🔁")
             head = git(dev_dir, "rev-parse", "HEAD")
             # A fresh dev session per fix round (module docstring, step 5): the prompt carries everything.
             ask = self.fix_prompt(rnd, dev_dir, base_ref, branch, summary, result)
@@ -717,19 +721,20 @@ def run_job(job, tg, default_chat):
         verdict, result = runner.run()
         status = "done"
         target = job.get("pr_url") or job.get("compare_url")
-        if verdict == "approve":
-            msg = f"✅ done: reviewer approved after {job['round']} round(s). Merge, then /deploy.\n{target}"
-        else:
-            msg = (f"⚠️ done, but the reviewer still has findings after {MAX_ROUNDS} rounds:\n"
-                   f"{format_findings(result)[:2500]}\n\nYour call: {target}")
         runner.update(status=status, finished=now_iso())
-        runner.tell(msg)
+        if verdict == "approve":
+            runner.tell("done", ("Review", f"approved after {job['round']} round(s)"), ("Link", target),
+                        "Merge, then /deploy.", emoji="✅")
+        else:
+            runner.tell("done with findings", ("Review", f"still has findings after {MAX_ROUNDS} rounds"),
+                        ("Link", target), f"{format_findings(result)[:2500]}", emoji="⚠️")
     except Cancelled:
         runner.update(status="cancelled", finished=now_iso())
-        runner.tell("cancelled" + (f"; the branch {job['branch']} stays on GitHub" if job.get("branch") else ""))
+        runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
+                    emoji="🚫")
     except Exception as e:  # noqa: BLE001
         runner.update(status="failed", error=str(e)[:2000], finished=now_iso())
-        runner.tell(f"❌ failed: {str(e)[:1500]}")
+        runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:
         runner.cleanup()
         ACTIVE_FILE.unlink(missing_ok=True)

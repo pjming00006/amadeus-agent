@@ -234,7 +234,7 @@ change needs a restart; without `now`, the restart waits until the agent is idle
 
 `/deploy` alone is the one-tap path: it shows where `main` is (short SHA, commit subject, and the full SHA in
 monospace, tap to copy), up to 10 commit subjects since the last Telegram deploy (or "nothing new"), a GitHub review
-link, and two buttons: **🚀 Deploy `<short>`** and **🚀 Deploy `<short>` now**. Each button carries the exact SHA
+link, and two buttons: **Deploy `<short>`** and **Deploy `<short>` Now**. Each button carries the exact SHA
 that was shown, so a commit pushed to `main` after the message can't slip in. A tap starts the build and removes the
 buttons, so it can't be tapped twice. Tapping an older message deploys that older commit (a rollback); the
 confirmation then says it's older than `main`.
@@ -405,11 +405,14 @@ A chat keeps all its conversations, one of them current. Agent replies (every pa
 results and your own messages remember which conversation they belong to (for 30 days, a few hundred messages per
 chat). **Reply to any of them to continue that conversation**: the bot first says so, e.g.
 
-> ↩️ 已切回对话「plan the Kyoto trip」· 11/27 18:02 · claude
-> 刚才的对话「fix the tests」还在，回复它的任一消息即可切回。  [留在原对话]
+> **↩️ Switched conversation**
+> Conversation: "plan the Kyoto trip"
+> Last active: 11/27 18:02
+> Agent: claude
+> Your previous conversation "fix the tests" is kept: reply to any of its messages to go back.  [Stay in Previous]
 
 and then answers there (on that conversation's agent and account, which the notice mentions when they differ).
-**留在原对话** (stay) stops that answer, goes back and answers the same text in the conversation you were in, with
+**Stay in Previous** stops that answer, goes back and answers the same text in the conversation you were in, with
 the quote as context (tapped while a file you sent is still downloading, it answers there once the file is in);
 it's out of date once you've sent anything else. Replying to a message of the current
 conversation, or to one that isn't part of any (commands' answers, deploy/dev-job notices, buttons, the idle
@@ -470,8 +473,8 @@ It prints a link and a code. Tip: open the link in a **private browser window**,
 ChatGPT account you mean (and not whatever OpenAI login your browser already has); enter the code there.
 `make status` shows `chat fallback codex: Logged in using ChatGPT`. The login lives on the persistent volume.
 
-When Claude answers with its 5-hour or weekly limit, the bot replies *"claude hit its usage limit (resets
-9pm (UTC))."* with two buttons:
+When Claude answers with its 5-hour or weekly limit, the bot replies *"⏳ Usage limit reached"* (Agent:
+claude, Resets: 9pm (UTC)) with two buttons:
 
 - **Continue with codex** starts a new Codex conversation, gives it your last ~10 messages as labeled context,
   re-sends the message Claude couldn't answer, and replies. Further messages go to Codex.
@@ -519,8 +522,8 @@ Any agent with a `provider_chat` adapter can run tasks, and any that can run she
 them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
 
 **Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
-replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set for Wed Nov 25 09:00
-PST (in 14h 32m): reason** with a **Cancel** button. They're bounded instead: one time only, 15 minutes to
+replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25
+09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. They're bounded instead: one time only, 15 minutes to
 7 days ahead, at most 5 waiting and 10 a day; the run may only read/check and report (no email, Drive
 shares, dev jobs or new tasks: it suggests those to you), and it can't set another follow-up (no chains).
 Over a limit the agent falls back to a normal task you confirm. Follow-ups show in `/tasks` as
@@ -836,10 +839,10 @@ address. To be able to send it from your main address instead:
    `--forget-from` unregisters it. Only the owner's SSM shell can register or change the address.
    Only external mail (approved drafts and temporarily allowed recipients) uses it; mail to the allowlist
    always comes from the bot. If the alias isn't verified, Gmail silently uses the bot's own address.
-4. From then on, **`/sendas`** in Telegram toggles between **🤖 Bot** and **👤 Me**. A tap is signed by the
+4. From then on, **`/sendas`** in Telegram toggles between **Bot** and **Me (My Address)**. A tap is signed by the
    Lambda with the approval key, like an email approval (its own signing domain, single use, 1 h, and never
-   older than the last change), and root on the host applies it and confirms ("Now sending external mail as:
-   …"). The current setting under the buttons is reported by the host (only while it runs). "Me" without a
+   older than the last change), and root on the host applies it and confirms ("✅ Sender changed", From:
+   …). The current setting under the buttons is reported by the host (only while it runs). "Me" without a
    registered alias is refused. Telegram can only switch between the two; the agent can't switch at all.
    Every draft freezes its From when proposed: if you switch while a draft waits, that draft is refused
    on Send (propose it again), so nothing goes out from an address other than the one you saw.

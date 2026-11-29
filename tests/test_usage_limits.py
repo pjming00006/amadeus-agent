@@ -101,6 +101,7 @@ class UsageTest(unittest.TestCase):
         fetch = FakeFetch({"anthropic.com": (200, CLAUDE_OK), "chatgpt.com": (200, CODEX_OK)})
         text = self.report(fetch)
         self.assertEqual(text, "\n".join([
+            "📊 Usage",
             "Claude (max plan, current chat agent)",
             "5-hour: 65% used, resets 8:29 PM (in 2h 10m)",
             "7-day: 6% used, resets Tue Dec 1 12:59 PM (in 5d 18h)",

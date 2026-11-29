@@ -90,10 +90,11 @@ def report(today=None):
     try:
         services, unit = costs_by_service(start, end)
     except Exception as e:  # noqa: BLE001
-        return f"Couldn't read Cost Explorer ({error_text(e)}). Is ce:GetCostAndUsage allowed for the bot's role?"
+        return (f"❌ Couldn't read Cost Explorer\nReason: {error_text(e)}\n"
+                "Is ce:GetCostAndUsage allowed for the bot's role?")
 
     total = sum(services.values())
-    lines = [f"AWS bill, {period_label(start, end)} ({what}, whole account): {money(total, unit)}"]
+    lines = [f"💵 AWS bill: {money(total, unit)}", f"Period: {period_label(start, end)} ({what}, whole account)"]
     top = sorted(((a, n) for n, a in services.items() if round(a, 2) != 0), reverse=True)
     for amount, name in top[:TOP_N]:
         lines.append(f"  {money(amount, unit)}  {short_service(name)}")
@@ -106,9 +107,9 @@ def report(today=None):
     try:
         rest_of_month, f_unit = forecast(today, next_month(today))
         so_far = total if what == "month to date" else 0.0
-        lines.append(f"End of {today:%B} forecast: ≈ {money(so_far + rest_of_month, f_unit)}")
+        lines.append(f"Forecast (end of {today:%B}): ≈ {money(so_far + rest_of_month, f_unit)}")
     except Exception as e:  # noqa: BLE001
-        lines.append(f"Forecast not available yet ({error_text(e)}).")
+        lines.append(f"Forecast: not available yet ({error_text(e)})")
 
     lines.append("Cost Explorer data lags ~24h; today isn't included. Each /bill costs $0.02 (2 API calls).")
     return "\n".join(lines)

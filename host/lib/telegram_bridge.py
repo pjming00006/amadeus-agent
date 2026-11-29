@@ -94,6 +94,7 @@ import host_config  # same directory
 import idle_stop  # same directory
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
 import tracing  # same directory
+from telegram_format import BUTTON, continue_button, md_escape, notice  # same directory
 from bridge_controls import Controls  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
@@ -267,7 +268,7 @@ def labeled(agent, reply, account=None):
 
 # --- Messages ----------------------------------------------------------------
 
-UNKNOWN = "Unknown command, send /help."
+UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 
 
 def chat_account(chat):
@@ -332,7 +333,7 @@ def handle(tg, allowed, state, msg, turn=None):
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
     if agent not in agents:
-        tg.send(chat_id, f"Agent '{agent}' can't chat. Use /new with one of: {', '.join(agents)}")
+        tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), f"Use /new with one of: {', '.join(agents)}"))
         return
     chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
 
@@ -364,7 +365,7 @@ def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need):
         sel = current_selection(state, key) if back else None
         save_state(state)
     if back:
-        tg.send(msg["chat_id"], f"好的，留在「{back[1]}」，在这里回答。" if text is not None else f"好的，回到「{back[1]}」。")
+        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None))
     return sel
 
 
@@ -382,8 +383,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
                 save_state(state)
                 sel = current_selection(state, key)
         if back:
-            why = limit_note(agent, limit) if limit is not None else f"{agent} 的会话已无法恢复"
-            tg.send(msg["chat_id"], f"↪️ 「{back[0]}」{why}，已回到「{back[1]}」在这里回答。")
+            why = limit_note(agent, limit) if limit is not None else f"the {agent} session can't be resumed"
+            tg.send(msg["chat_id"], conversations.went_back_notice(back[0], back[1], why))
             chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, None, attachments)
             return
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
@@ -456,14 +457,14 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
     offer to continue with fb (pick_fallback's (agent, account), or (None, None)). The button
     carries only the agent (the tap re-picks the account from the chat's when it's handled);
     its text names the account when it isn't the chat's own, so leaving it is a visible choice."""
-    head = limit_note(agent, limit) + "."
+    head = notice("⏳ Usage limit reached", ("Agent", agent), ("Resets", (limit or {}).get("resets")))
     fb, fb_account = fb
     if fb:
-        text = f"Continue with {fb}" if fb_account == account else f"Continue with {accounts.label(fb, fb_account)}"
+        text = continue_button(fb if fb_account == account else accounts.label(fb, fb_account))
         tg.send(msg["chat_id"], head, reply_to=msg.get("message_id"),
-                buttons=[(text, f"chat:fallback:{fb}"), ("Wait", "chat:wait")])
+                buttons=[(text, f"chat:fallback:{fb}"), (BUTTON["wait"], "chat:wait")])
         return
-    tg.send(msg["chat_id"], f"{head} {no_fallback_reason(agent)}", reply_to=msg.get("message_id"))
+    tg.send(msg["chat_id"], notice(head, no_fallback_reason(agent)), reply_to=msg.get("message_id"))
 
 
 def switch_agent(tg, state, key, msg, agents, turn=None):
@@ -473,7 +474,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     turn = turn or Turn(key)
     chat_id, agent = msg["chat_id"], msg.get("agent") or ""
     if agent not in agents:
-        tg.send(chat_id, f"Agent '{agent}' can't chat here ({', '.join(agents)}).")
+        tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), ("Chat agents", ", ".join(agents))))
         return
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
@@ -495,23 +496,25 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                                     history=list(history))
             save_state(state)
     if refused:
-        tg.send(chat_id, f"{agent} can't read {refused}, so it can't answer that file. Still chatting with "
-                         f"{current}; the file stays in ~/files.")
+        tg.send(chat_id, notice("❌ Not switched", ("Agent", agent),
+                                f"{agent} can't read {refused}, so it can't answer that file.",
+                                f"Still chatting with {current}; the file stays in ~/files."))
         return
     if not stalled:
-        tg.send(chat_id, "Nothing is waiting for an answer, so that button is out of date. "
-                         f"Still chatting with {current}; /new <agent> switches.")
+        tg.send(chat_id, notice("⚠️ Button out of date", "Nothing is waiting for an answer.",
+                                f"Still chatting with {current}; /new <agent> switches."))
         return
     resets = stalled.get("resets")
-    back = f"{prev} resets {resets}; " if resets else ""
+    back = f"{prev} resets {resets}. " if resets else ""
     # The chat now runs on `account`, so going back names the old one too (else /new prev
     # would keep the fallback's account).
     back_cmd = f"/new {prev}" + (f" {old_account}" if old_account != account else "")
-    moved = "" if same else f" {agent} has no {old_account} account, so this runs on {account}."
+    moved = None if same else f"{agent} has no {old_account} account, so this runs on {account}."
     if turn.aborted:  # a /new came in since: don't announce a switch it already undid
         return
-    tg.send(chat_id, f"Switched to {agent}, with the last {len(history)} messages as context.{moved} "
-                     f"{back}{back_cmd} switches back.")
+    tg.send(chat_id, notice("🔀 Switched agent", ("Agent", accounts.label(agent, account)),
+                            ("Context", f"the last {len(history)} messages"), moved,
+                            f"{back}{back_cmd} switches back."))
     images = stalled.get("images") or []
     trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "fallback": True,
              "attachments": 1 if stalled.get("need") or images else 0}
@@ -630,7 +633,8 @@ def run_task(tg, agents, msg, task, state=None, lock=None):
     pinned = task.get("agent")
     agent = default_agent() if pinned in (None, "", "auto") else pinned
     if agent not in agents:
-        tg.send(chat_id, f"{label}\n\nCan't run: agent '{agent}' isn't available here ({', '.join(agents)}).")
+        tg.send(chat_id, notice(label, "❌ Not run", ("Reason", f"agent {agent} isn't available here"),
+                                ("Chat agents", ", ".join(agents))))
         return
     account = accounts.pick(agent, task.get("account"))
     log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
@@ -646,20 +650,21 @@ def run_task(tg, agents, msg, task, state=None, lock=None):
         if not fb:
             why = (no_fallback_reason(agent) if account == accounts.DEFAULT else
                    f"No fallback is logged in on the {account} account.")
-            tg.send(chat_id, f"{label}\n\nDidn't run: {hit}. {why}")
+            tg.send(chat_id, notice(label, "❌ Not run", ("Reason", hit), why))
             return
         log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
         account = fb_account
         session, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
                                           trace=dict(trace, fallback=True), task_kind=kind)
         if limit is not None:
-            tg.send(chat_id, f"{label}\n\nDidn't run: {hit}, and {limit_note(fb, limit)} too.")
+            tg.send(chat_id, notice(label, "❌ Not run", ("Reason", f"{hit}, and {limit_note(fb, limit)} too")))
             return
-        note, agent = f" ({agent} hit its limit, ran on {fb})", fb
+        note, agent = f"Ran on {fb}: {agent} hit its usage limit.", fb
     if no_update(reply):
         log(f"task {task.get('id')}: {NO_UPDATE}, nothing sent")
         return
-    ids = tg.send(chat_id, f"{label}{note}\n\n{labeled(agent, reply, account)}", markdown=True) or []
+    head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
+    ids = tg.send(chat_id, f"{head}\n\n{labeled(agent, reply, account)}", markdown=True) or []
     if session and ids and state is not None:
         with lock:
             conversations.add_task(state.setdefault(str(chat_id), {}), task, agent, account, session, prompt, reply,

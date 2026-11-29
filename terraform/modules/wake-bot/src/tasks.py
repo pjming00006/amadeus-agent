@@ -42,6 +42,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 import handler as h
+from tgfmt import BUTTON, kept_bold, notice, title_entities
 
 GROUP = os.environ.get("TASK_GROUP", "")
 SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
@@ -486,11 +487,13 @@ def create_followup(req):
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
-    text = f"⏰ Follow-up set for {shown}: {reason}\n\nIt will check:\n{prompt}"
+    text = notice("⏰ Follow-up set", ("Task", task_id), ("Next run", shown), ("Reason", reason),
+                  f"\nIt will check:\n{prompt}")
     try:
         r = h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True, text=text,
+                           entities=title_entities(text),
                            reply_markup={"inline_keyboard": [[
-                               {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
+                               {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
         if not (isinstance(r, dict) and r.get("ok")):
             raise RuntimeError(f"Telegram said {r!r}"[:200])
     except Exception as e:  # noqa: BLE001 - any failure: the owner wasn't told, so it must not run
@@ -553,13 +556,14 @@ def handle_request(req):
                              account=req.get("account") or None)
             d = as_dict(*get(task_id))
             warning = mismatch_warning(d["summary"], d["schedule"])
-            head = "\n".join(x for x in (d["next_run"] and f"Next run: {d['next_run']}", warning) if x)
-            parts = ["⏰ New task (needs your OK)", head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
+            head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
+            parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
+            text = "\n\n".join(x for x in parts if x)
             h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True,
-                           text="\n\n".join(x for x in parts if x),
+                           text=text, entities=title_entities(text),
                            reply_markup={"inline_keyboard": [[
-                               {"text": "✅ Confirm", "callback_data": f"task:on:{task_id}"},
-                               {"text": "❌ Cancel", "callback_data": f"task:del:{task_id}"}]]})
+                               {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
+                               {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
             out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
                    "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
                    "agent": d["agent"], "account": d["account"]}
@@ -593,17 +597,17 @@ def handle_callback(cq):
     try:
         if action == "on":
             set_state(task_id, "ENABLED")
-            result = f"✅ Active. /cancel {task_id} to stop it."
+            result = f"✅ Confirmed: /cancel {task_id} stops it"
         else:
-            result = "❌ Cancelled." if cancel(task_id) else "Already gone."
+            result = "🗑 Cancelled" if cancel(task_id) else "ℹ️ Already gone"
     except sched.exceptions.ResourceNotFoundException:
-        result = "This task no longer exists."
+        result = "ℹ️ This task no longer exists"
     h.answer_callback(cq, result)
     chat_id = (msg.get("chat") or {}).get("id")
     if not chat_id:
         return h.http(200, "ok")
     return h.http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"),
+                                   "message_id": msg.get("message_id"), "entities": kept_bold(msg),
                                    "text": f"{msg.get('text', '')}\n\n{result}"}), "application/json")
 
 
@@ -674,16 +678,17 @@ def handle_command(cmd, text, chat_id, user_id):
         if cmd == "tasks":
             items = [as_dict(s, t) for s, t in live(prune(list_all()))]
             if not items:
-                return "No scheduled tasks. Ask the agent in plain words, or use /at and /every."
-            return f"Tasks ({TZ_NAME}):\n\n" + "\n\n".join(describe(d) for d in items)
+                return notice("⏰ Tasks", "No scheduled tasks. Ask the agent in plain words, or use /at and /every.")
+            return notice("⏰ Tasks", ("Time zone", TZ_NAME)) + "\n\n" + "\n\n".join(describe(d) for d in items)
         if cmd == "cancel":
             parts = text.split()
             if len(parts) < 2:
-                return "Usage: /cancel <task id> (see /tasks)"
-            return f"Cancelled {parts[1]}." if cancel(parts[1]) else f"No task {parts[1]}."
+                return notice("ℹ️ /cancel", "Usage: /cancel <task id> (see /tasks)")
+            return (notice("🗑 Task cancelled", ("Task", parts[1])) if cancel(parts[1]) else
+                    notice("❓ Task not found", ("Task", parts[1])))
         m = re.match(r"^/\w+(@\w+)?\s+(.+?):\s+(.+)$", text, re.S)
         if not m:
-            return ("Usage:\n/at in 2h: <prompt>\n/at tomorrow 18:00: <prompt>\n"
+            return ("ℹ️ Usage\n/at in 2h: <prompt>\n/at tomorrow 18:00: <prompt>\n"
                     "/every weekday 09:00 until 2026-12-31: <prompt>")
         spec, prompt = m[2], m[3]
         if cmd == "at":
@@ -693,9 +698,9 @@ def handle_command(cmd, text, chat_id, user_id):
             expr, summary, until = parse_every(spec)
         task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True)
         nxt = next_run_text(expr, end=end_of_day_utc(until) if until else None)
-        return (f"⏰ Scheduled {task_id}: {summary} ({TZ_NAME}).\n"
-                + (f"Next run: {nxt}\n" if nxt else "") + f"/cancel {task_id} to stop it.")
+        return notice("⏰ Task scheduled", ("Task", task_id), ("Schedule", f"{summary} ({TZ_NAME})"),
+                      ("Next run", nxt), f"/cancel {task_id} stops it.")
     except ValueError as e:
-        return str(e)
+        return notice("❌ Not scheduled", ("Reason", str(e)))
     except sched.exceptions.ValidationException as e:
-        return f"Scheduler rejected it: {e}"
+        return notice("❌ Not scheduled", ("Reason", f"Scheduler rejected it: {e}"))

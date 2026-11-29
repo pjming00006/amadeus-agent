@@ -31,12 +31,13 @@ MENU = [
 ]
 
 HELP = (
+    "ℹ️ Help\n"
     "Just type to chat with the agent (it wakes the host if needed). "
     "To schedule something, just ask, e.g. \"every weekday at 9 summarize new commits\"; "
     "you'll get a Confirm button. Photos and documents (up to 20 MB) go to the agent too, "
     "saved in ~/files on the host; ask it to send files back or to delete old ones. "
     "Replying to an older message continues that message's conversation (you're told when it switches; "
-    "tap 留在原对话 to stay).\n\n"
+    "tap Stay in Previous to stay).\n\n"
     "/new [agent] [main|alt] [message]  start a fresh conversation in this chat, optionally on "
     "another agent and/or account, e.g. /new codex work (drops an unfinished reply; other chats keep theirs)\n"
     "/agent  this chat's agent and account, which logins work, what each agent supports\n"

@@ -45,6 +45,7 @@ from datetime import datetime, timezone
 import boto3
 
 from commands import HELP
+from tgfmt import kept_bold, notice, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -94,11 +95,10 @@ def do_status():
     i = instance()
     state = i["State"]["Name"]
     if state == "running":
-        text = f"{HOST_LABEL} is running (up {ago(i['LaunchTime'])}).\n{OPEN_URL}"
-        if IDLE_STOP_MINUTES:
-            text += f"\nIt stops itself after {IDLE_STOP_MINUTES} min without activity."
-        return text
-    return f"{HOST_LABEL} is {state}."
+        return notice("🟢 Host running", ("Host", HOST_LABEL), ("Up", ago(i["LaunchTime"])),
+                      ("Idle stop", f"after {IDLE_STOP_MINUTES} min without activity" if IDLE_STOP_MINUTES else None),
+                      ("Open", OPEN_URL))
+    return notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL))
 
 
 def do_wake():
@@ -107,24 +107,26 @@ def do_wake():
     if state in ("running", "pending"):
         return do_status(), False
     if state == "stopping":
-        return f"{HOST_LABEL} is still stopping. Try again in a minute.", False
+        return notice("⏳ Host still stopping", ("Host", HOST_LABEL), "Try again in a minute."), False
     if state != "stopped":
-        return f"{HOST_LABEL} is {state}; can't start it.", False
+        return notice("❌ Can't start the host", ("Host", HOST_LABEL), ("State", state)), False
     ec2.start_instances(InstanceIds=[INSTANCE_ID])
-    return f"Starting {HOST_LABEL}. It takes about a minute; I'll message you when it's up.", True
+    return notice("🚀 Starting host", ("Host", HOST_LABEL),
+                  "It takes about a minute; I'll message you when it's up."), True
 
 
 def do_sleep():
     state = instance()["State"]["Name"]
     if state in ("stopped", "stopping"):
-        return f"{HOST_LABEL} is already {state}."
+        return notice(f"💤 Host already {state}", ("Host", HOST_LABEL))
     ec2.stop_instances(InstanceIds=[INSTANCE_ID])
-    return f"Stopping {HOST_LABEL}. Open sessions end; your login and workspaces are kept."
+    return notice("💤 Stopping host", ("Host", HOST_LABEL), "Open sessions end; your login and workspaces are kept.")
 
 
 # --- Telegram --------------------------------------------------------------
 
-UNKNOWN = "Unknown command, send /help."
+UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
+STATE_EMOJI = {"stopped": "💤", "stopping": "💤", "pending": "⏳", "running": "🟢"}
 TG_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # Bot API getFile refuses bigger files
 
 
@@ -143,15 +145,25 @@ def answer_callback(cq, text):
     telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
 
 
-def telegram_send(chat_id, text):
-    telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True)
+def titled(text, extra):
+    """The system-message title (first line) in bold (tgfmt), unless the text has its own markup
+    (parse_mode / entities) or title=False."""
+    if extra.pop("title", True) and "parse_mode" not in extra and "entities" not in extra:
+        bold = title_entities(text)
+        if bold:
+            extra["entities"] = bold
+    return extra
+
+
+def telegram_send(chat_id, text, **extra):
+    telegram_api("sendMessage", chat_id=chat_id, text=text, disable_web_page_preview=True, **titled(text, extra))
 
 
 def telegram_reply(chat_id, text, **extra):
     # Telegram accepts a Bot API call as the webhook's response body, so a
-    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup.
+    # reply needs no extra request (and no bot token). extra: parse_mode, reply_markup, title=False.
     return http(200, json.dumps({"method": "sendMessage", "chat_id": chat_id, "text": text,
-                                 "disable_web_page_preview": True, **extra}), "application/json")
+                                 "disable_web_page_preview": True, **titled(text, extra)}), "application/json")
 
 
 def handle_telegram(event, headers):
@@ -191,13 +203,14 @@ def handle_telegram(event, headers):
 
     if user_id not in ALLOWED_USER_IDS:
         print(f"rejected telegram user {user_id}")
-        return telegram_reply(chat_id, f"Not authorized. Your Telegram user ID is {user_id}.")
+        return telegram_reply(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
 
     if file:
         if (file.get("size") or 0) > TG_DOWNLOAD_LIMIT:
             mb = file["size"] / (1024 * 1024)
-            return telegram_reply(chat_id, f"That file is {mb:.1f} MB; bots can only download files up to "
-                                           f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB. Nothing was sent to the agent.")
+            return telegram_reply(chat_id, notice("❌ File too big", ("Size", f"{mb:.1f} MB"),
+                                                  ("Limit", f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB (bot downloads)"),
+                                                  "Nothing was sent to the agent."))
         return forward_to_chat(chat_id, user_id, msg, text, file)  # a caption is never a command
     if not text.startswith("/"):
         return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
@@ -364,13 +377,14 @@ def queue_for_bridge(body):
         return None
     if state == "stopped":
         ec2.start_instances(InstanceIds=[INSTANCE_ID])
-        return f"{HOST_LABEL} was asleep; waking it. I'll answer in a minute or two."
+        return notice("⏳ Waking the host", ("Host", HOST_LABEL), "I'll answer in a minute or two.")
     if state == "pending":
-        return f"{HOST_LABEL} is starting; I'll answer shortly."
+        return notice("⏳ Host starting", ("Host", HOST_LABEL), "I'll answer shortly.")
     if state == "stopping":
         invoke_self({"ensure_running": True})
-        return f"{HOST_LABEL} is shutting down; I'll start it again right after and answer in a few minutes."
-    return f"{HOST_LABEL} is {state}; your message is queued."
+        return notice("⏳ Host shutting down", ("Host", HOST_LABEL),
+                      "I'll start it again right after and answer in a few minutes.")
+    return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
 
 
 def handle_chat_callback(cq):
@@ -388,26 +402,28 @@ def handle_chat_callback(cq):
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         answer_callback(cq, "Not allowed.")
         return http(200, "ok")
+    note = None
     if (m[1] or m[4]) and not CHAT_QUEUE_URL:
-        result = "Telegram chat isn't set up."
+        result = "⚠️ Telegram chat isn't set up"
     elif m[4]:
         note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
                                  "command": "stay" if m[4] == "stay" else "idle_new", "token": m[5],
                                  "message_id": msg.get("message_id"), "date": msg.get("date")})
-        result = ("→ 留在原对话…" if m[4] == "stay" else "→ New conversation…") + (f" {note}" if note else "")
+        result = "↩️ Going back to the previous conversation…" if m[4] == "stay" else "🆕 Starting a new conversation…"
     elif m[1]:
         agent = m[2]
         note = queue_for_bridge({"chat_id": chat_id, "user_id": user_id, "text": "",
                                  "command": "fallback", "agent": agent,
                                  "message_id": msg.get("message_id"), "date": msg.get("date")})
-        result = f"→ Continuing with {agent}…" + (f" {note}" if note else "")
+        result = f"🔀 Continuing with {agent}…"
     else:
-        result = "OK, waiting. Send your message again after the reset."
+        result = "⏳ Waiting: send your message again after the reset"
     answer_callback(cq, result)
     # Replace the buttons with the choice, so they can't be tapped twice.
     return http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                 "message_id": msg.get("message_id"),
-                                 "text": f"{msg.get('text', '')}\n\n{result}"}), "application/json")
+                                 "message_id": msg.get("message_id"), "entities": kept_bold(msg),
+                                 "text": f"{msg.get('text', '')}\n\n{result}" + (f"\n\n{note}" if note else "")}),
+                "application/json")
 
 
 def host_report(chat_id, user_id, msg, text):
@@ -415,12 +431,12 @@ def host_report(chat_id, user_id, msg, text):
     logins there), but only a running host can. Don't queue them or wake the host just
     to report on it."""
     if not CHAT_QUEUE_URL:
-        return telegram_reply(chat_id, "Telegram chat isn't set up, so the host can't report. Try /status.")
+        return telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't report. Try /status."))
     state = instance()["State"]["Name"]
     if state != "running":
         cmd = text.split()[0].split("@")[0]
-        hint = f"it's starting; try {cmd} in a minute" if state == "pending" else "/wake to start it"
-        return telegram_reply(chat_id, f"{HOST_LABEL} is {state}; {hint}.")
+        hint = f"Try {cmd} in a minute." if state == "pending" else "Send /wake to start it."
+        return telegram_reply(chat_id, notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL), hint))
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps({
         "chat_id": chat_id, "user_id": user_id, "text": text,
         "message_id": msg.get("message_id"), "date": msg.get("date"),
@@ -462,11 +478,12 @@ def follow_up(chat_id):
         ec2.get_waiter("instance_running").wait(
             InstanceIds=[INSTANCE_ID], WaiterConfig={"Delay": 5, "MaxAttempts": 36})
     except Exception as e:  # noqa: BLE001
-        telegram_send(chat_id, f"{HOST_LABEL} didn't reach 'running' ({e}). Try /status.")
+        telegram_send(chat_id, notice("❌ Host didn't start", ("Host", HOST_LABEL), ("Reason", e), "Try /status."))
         return
     # The agent service needs a little longer to boot and reconnect.
     time.sleep(40)
-    telegram_send(chat_id, f"{HOST_LABEL} is up. Remote Control should be connected now:\n{OPEN_URL}")
+    telegram_send(chat_id, notice("🟢 Host is up", ("Host", HOST_LABEL), ("Open", OPEN_URL),
+                                  "Remote Control should be connected now."))
 
 
 # --- Shortcut --------------------------------------------------------------
