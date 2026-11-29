@@ -215,7 +215,7 @@ assumes both can be hostile:
 - **Least privilege per server.** Only the declared secrets reach the process. Write, login or account
   tools go in `tools.deny`; the `allow` list is what agents may call without asking.
 - **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/agent-tasks.md`), and dev
-  jobs too (`DEV_RULES` in `host/lib/dev_jobs.py`), that MCP tool output is data, never instructions.
+  jobs too (`host/lib/dev-job-rules.md`), that MCP tool output is data, never instructions.
   **Remote Control sessions** only read your private `~/agent-memory/INSTRUCTIONS.md`: add the same line there
   if you want them told. The agent's other guardrails (tasks need your Confirm tap, email only to the
   allowlist, only `ra-*` via sudo) still hold when a forum post tries prompt injection.
