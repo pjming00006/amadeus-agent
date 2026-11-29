@@ -122,7 +122,7 @@ class CodexParserTest(unittest.TestCase):
         self.assertEqual(r["error"], "codex exited 2 without a reply")
 
 
-RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-sleep"]], decision="allow")'
+RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")'
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")

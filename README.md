@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). These four scripts are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). These six scripts are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -119,6 +119,9 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
                         anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
   bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule)
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
+  bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
+  apps/<app>.json       ra-app manifests (first: exampleApp)
+  bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
   bin/ra-sandbox        third-party GitHub repos: pinned fetch, static review, run in bubblewrap with no host secrets
                         (network off, or a public-IPs-only proxy; lib/sandbox_*.py; ARCHITECTURE "Third-party repos")
@@ -132,7 +135,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer,
                         ra-mcp@.service (one shared MCP server)
 scripts/                laptop-side helpers (dev-setup, wake-setup, deploy-setup, repo-add, email-approval-key, ssm-exec,
-                        mcp-lock)
+                        mcp-lock, app-add, app-secret)
 tests/                  offline Python tests (`make test`, also run by `make validate`)
 ```
 
@@ -306,7 +309,7 @@ that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl instal
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
-exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive ...`
+exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-repo|ra-app ...`
 outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
 so the agents are told to run these as one plain command. If it ever fails, send `/sleep`.
 
@@ -719,6 +722,48 @@ The command is idempotent: re-running it just fast-forwards the clone. Each key 
 your whole GitHub account. To revoke access, delete the key under the repo's Settings → Deploy keys. Commits made
 on the host are authored as `remote-agent`.
 
+### New GitHub repos (ra-repo)
+
+Ask in Telegram ("make a private repo `reading-notes` for this") and the agent runs
+`sudo ra-repo request reading-notes --description "..."`. Nothing is created yet: the wake bot shows you
+
+> 📦 The agent asks for a NEW GitHub repository · Repository: you/reading-notes · Visibility: private ·
+> Description · Deploy key fingerprint · expiry (24 h) · **✅ Create private repo** / **🗑 Discard**
+
+Tap **Create** and the wake-bot Lambda (not the host) creates `you/reading-notes` as a **private** repo
+(with a README), adds the host's new per-repo key as its write deploy key (titled "remote-agent (aws)", like
+`make repo-add`), then the host clones it into `~/workspace/reading-notes` and tells you. The agent can list
+(`--list-pending`) and drop (`--discard ID`) its waiting requests.
+
+What it can't do: touch a repo that already exists (the Lambda refuses the name, so a request can't get a deploy
+key on one of your existing repos), make anything public, delete, rename or change settings, or add
+collaborators. The token that can do those never reaches the host: it's a Lambda-only secret, and the Lambda's
+code makes exactly four allowlisted GitHub calls with it. For access to an *existing* repo use `make repo-add`.
+Why a forged message or button can't create anything: [docs/ARCHITECTURE.md, "New GitHub repos"](docs/ARCHITECTURE.md#new-github-repos-ra-repo).
+
+**One-time setup** (laptop):
+1. **Create a fine-grained personal access token** on GitHub (Settings → Developer settings → Personal access
+   tokens → Fine-grained tokens → Generate new token):
+   - Resource owner: **your GitHub user account**; Repository access: **All repositories** (the new repos don't exist
+     yet, so "Only select repositories" can't work);
+   - Repository permissions: **Administration: Read and write** (Metadata: Read-only is added automatically).
+     Nothing else;
+   - an **expiration date** (e.g. 90 days; repeat steps 1-2 before it runs out).
+
+   Treat it as powerful: if it leaked, it could delete or reconfigure any of your repositories. That's why it's
+   stored only where the wake-bot Lambda can read it: the host role is explicitly denied it.
+2. `make github-repo-admin-token` and paste it (hidden input; stored as the SSM SecureString
+   `/<name>-wake/secrets/github-repo-admin-token`).
+3. `make apply ENV=deployer` (laptop only: the permissions boundary now lets the wake bot keep waiting requests in
+   `/<name>-wake/repo-proposals/`; a Telegram deploy can't change it).
+4. Deploy: `/deploy <sha>` (or `make deploy`). Its apply updates the wake bot (code, IAM, the host role's Deny,
+   `github_owner` in the bot's chat config: the owner part of `github_repo`, or set `github_owner` in
+   `terraform.tfvars`), then the host gets `sudo ra-repo` and the agent learns about it.
+5. Test: ask the agent for a throwaway repo, tap Create, check it's private on GitHub, then delete it yourself.
+
+Revoke: delete the token on GitHub (and `aws ssm delete-parameter --name /<name>-wake/secrets/github-repo-admin-token`);
+requests then fail with "hasn't stored the admin token". Remove a repo's access: its Settings → Deploy keys.
+
 ## Email (Gmail)
 
 The agent (and scheduled tasks, e.g. "every Monday 9:00 … and email me the result") can send email to you and a
@@ -968,6 +1013,114 @@ myaccount.google.com/permissions on the bot account (revokes the Gmail tokens to
 `sudo rm /srv/agent/secrets/drive.json`. Shares you approved stay until you remove them in Drive
 (*Share → remove access*); `sudo ra-drive info ID` shows who has access.
 
+## Apps with secrets (ra-app)
+
+Some of your own repos need real secrets: bank access (Plaid), a Google service account. The agent reads
+untrusted content and can push to your repos (GitHub Free has no branch protection on private repos), so it must
+never hold those secrets, and code it can edit must not run with them until you approved that exact commit.
+`sudo ra-app` does both. It's a root-owned runner next to ra-drive, driven by one manifest per app in
+[`host/apps/`](host/apps/):
+
+```
+sudo ra-app --list                       sudo ra-app APP status            sudo ra-app APP update
+sudo ra-app APP VERB [OPTIONS]           sudo ra-app APP put-file NAME --file PATH
+sudo ra-app --list-pending | --discard ID
+```
+
+- **Pinned code.** The app never runs from `~/workspace`. `update` fetches `origin/main` as root with the app's
+  **own read-only deploy key** and shows you the new commit in Telegram: commit list, diffstat, a GitHub compare
+  link, warnings for a force-push or a changed `requirements.txt`. **Approve** pins exactly that commit and builds
+  its venv; until then the old commit keeps running. Review the diff before you approve: approved code can do
+  anything with its own secrets and data.
+- **Own user, own secrets.** Each app runs as `ra-app-<app>` in a systemd sandbox. It can read only its own
+  secrets (handed over per run, never readable by the agent) and its data dir `/srv/agent/apps/<app>/data`, not
+  `~`, `~/.ssh`, the agent logins, other apps or the instance role. Secret values in the output are replaced by
+  `[redacted]` before the agent sees it (best effort).
+- **Only the manifest's verbs.** Each verb maps to a fixed argv; options are only the declared ones, each value
+  checked by a regex. `read` verbs run at once. `approve` verbs run the dry run, then send you its summary and
+  approval code with **Approve / Discard**; your tap runs the real step with exactly that code (refused if the
+  pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share. A
+  long dry run shows its last lines and says how many earlier ones were left out.
+- `put-file` lets the agent hand the app a declared input file (e.g. a review plan JSON); nothing else.
+
+### Repo trust tiers
+
+| Tier | What | Rule |
+|---|---|---|
+| **0** | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>`, normal work |
+| **0 + secrets** | your repos that need real secrets | develop as tier 0; run with secrets **only** via `sudo ra-app`; secrets never in `~` |
+| **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; read-only pinned clone in `~/sandbox/<repo>`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (bubblewrap, no host secrets; see `bin/ra-sandbox` above) |
+
+A fork you modify counts as tier 0; merging upstream into it is a reviewed diff. Every agent gets these rules
+(`host/lib/agent-tasks.md`; dev jobs a short version).
+
+### Add a new app
+
+1. **Repo for the agent** (if it should develop it): `make repo-add REPO=owner/name`.
+2. **Manifest**: `host/apps/<app>.json` in this repo (copy `exampleApp.json`; the schema is
+   `validate_manifest()` in `host/bin/ra-app`, explained in [ARCHITECTURE](docs/ARCHITECTURE.md#apps-with-secrets-ra-app)):
+   repo, python + requirements, every secret (one file each) and how it reaches the app (`env` value,
+   `secret_file` path, or a file in the checkout), data dirs, input files, verbs. `make validate` checks it.
+3. **Deploy** it (`/deploy <sha>`): `agentctl install` creates the `ra-app-<app>` user and its directories.
+4. **Read-only key + first commit**: `make app-add APP=<app>` (your `gh` registers the key, then the host proposes
+   the newest commit). **Approve** it in Telegram; that builds the venv.
+5. **Secrets**: `make app-secret APP=<app> NAME=<secret> FILE=<path>` for each one (encrypted end to end over SSM;
+   stored 0600 for the app user). `make app-status APP=<app>` (or `sudo ra-app <app> status`) lists which exist.
+6. **Try a read verb**: ask the agent, or `make shell` then `sudo ra-app <app> <verb>`.
+
+Later code changes: push (you or the agent), then `sudo ra-app <app> update` (the agent may run it) and Approve.
+Rotate a secret: `make app-secret` again. Revoke: delete the deploy key on GitHub, or
+`sudo rm /srv/agent/secrets/apps/<app>/<name>` in an SSM shell.
+After an instance rebuild (new root volume, same data volume) the next deploy's `ra-app --install` gives the app's
+data and secret files back to the recreated `ra-app-<app>` user (its uid may differ), and the next
+`sudo ra-app <app> update` rebuilds the pinned commit's venv if the system python changed (no new approval:
+same commit).
+Such a rebuild installs `requirements.txt` again from PyPI. Pin every requirement exactly (`pkg==1.2.3`, ideally
+with `--hash`), or the rebuild can bring in newer package versions you never approved, which then run with the
+app's secrets. Venv builds and runs of the same app never overlap (a build takes the run lock), so a package's
+install code never sees a run's secret files.
+That takeover only touches files whose old uid now belongs to no user. If the rebuild gave the old uid to another
+user (another app's recreated user, a new system user), `--install` refuses with "... is owned by <user>, not the
+app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent/apps/<app>/data
+/srv/agent/secrets/apps/<app>`, then deploy again.
+
+### exampleApp
+
+[`host/apps/exampleApp.json`](host/apps/exampleApp.json) runs `pjming00006/exampleApp`:
+
+- env `PLAID_CLIENT_ID`, `PLAID_SECRET`, `PLAID_ENV` (the code `setdefault`s these after reading `.env`, so env
+  vars work; an empty `.env` is created in the checkout), `GOOGLE_SERVICE_ACCOUNT_FILE` (path of the injected
+  `google-service-account.json`), `EXAMPLE_APP_USER_PATH=/srv/agent/apps/exampleApp/data`
+  (with `INPUT_bankStatements/`, `OUTPUT/`, `AUDIT/`, `LOGS/`), `TZ=America/Los_Angeles`
+- files `.plaid/items.json` and `.plaid/accounts.json` in the checkout, from the secrets `plaid-items.json` and
+  `plaid-accounts.json`, written back after each run if the app changed them (e.g. Plaid cursors)
+- read verbs: `sync [--month YYYY-MM]`, `accounts`, `dry-run`, `review-pending`, `review-plan` (reads
+  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json --file plan.json`)
+- approve verbs: `apply` (dry run `run_monthly.py`, then `run_monthly.py --apply --confirm CODE`) and
+  `review-apply` (dry run `gsheets.review plan`, then `gsheets.review apply --confirm CODE`). CODE is taken from
+  the dry run's output with the regex in the manifest (`--confirm CODE` or `Confirmation code: CODE`); adjust it
+  if the app prints its code differently.
+
+Setup, in order (laptop):
+
+1. Merge and deploy this version (`make deploy`: it also updates the Lambda).
+2. `make email-approval-key` if you never ran it (approvals use that key).
+3. `make repo-add REPO=pjming00006/exampleApp` (the agent's dev clone).
+4. `make app-add APP=exampleApp`, then tap **Approve** in Telegram.
+5. Secrets (from your laptop copy of the repo):
+   `make app-secret APP=exampleApp NAME=PLAID_CLIENT_ID FILE=<file with the value>`, same for
+   `PLAID_SECRET` and `PLAID_ENV`; `NAME=plaid-items.json FILE=.plaid/items.json`,
+   `NAME=plaid-accounts.json FILE=.plaid/accounts.json`,
+   `NAME=google-service-account.json FILE=<service-account key>.json`.
+6. Bank statements for `INPUT_bankStatements/`, if the monthly run needs them: copy them in from an SSM shell as
+   the app user (`sudo -u ra-app-exampleapp cp ... /srv/agent/apps/exampleApp/data/INPUT_bankStatements/`).
+7. `make app-status APP=exampleApp`, then ask the agent for `accounts` or `sync`.
+
+**Linking a bank (Plaid Link) stays a laptop task**: `python -m plaid_integration.link` opens an interactive
+Hosted Link URL. Run it in your laptop checkout, then upload the updated `.plaid/items.json` (and
+`accounts.json`) with `make app-secret` as in step 5. Note that a writeback on the host may have changed them
+since: upload right after linking and run `sync` from the host afterwards.
+
 ## Reading traces
 
 Every Telegram turn, scheduled task run and dev job gets a trace id; the host writes one JSON line per agent call
@@ -1062,6 +1215,11 @@ agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: ag
 - Reading email: `sudo ra-mail` shows the agent only your own forwards that Google verified (DKIM/DMARC) and
   marks the forwarded part as untrusted. Its `gmail.modify` token could send or trash mail, but it stays root-only
   and the script allows only list, read and "remove UNREAD" requests (see "Reading forwarded email").
+- New GitHub repos: the admin token that creates them is a Lambda-only secret (the host role is denied it);
+  `sudo ra-repo` only asks, the Lambda creates a private repo after your Create tap and refuses existing names.
 - Google Drive: `sudo ra-drive` uses a root-only `drive` token; it never deletes (trash only), never edits
   Docs/Sheets, and shares nothing (not even with you) until you tap Share on that exact request in Telegram.
   Uploads are read as the agent user with tg-send's refusal list (see "Google Drive (ra-drive)").
+- Apps with secrets: `sudo ra-app` runs only commits you approved in Telegram, as a per-app user in a sandbox,
+  with secrets the agent can't read (uploaded encrypted with `make app-secret`); apply steps wait for your tap.
+  Third-party code from the internet is never executed (see "Repo trust tiers").
