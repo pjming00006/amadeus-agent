@@ -5,7 +5,9 @@
 - /etc/remote-agent/env (AWS_REGION, RA_NAME; cloud-init): env_file_defaults() for tools
   started outside the bridge (e.g. from a Remote Control session), which don't inherit them;
   ra_name() for the /<name>/... SSM paths
-- aws_client(), chat_config(): boto3 clients in AWS_REGION and the /<name>/chat config (SSM)
+- aws_client(), chat_config(): boto3 clients in AWS_REGION and the /<name>/chat config (SSM);
+  secure_parameter(), bot_token(), chat_users(): an SSM SecureString, the bot token and the
+  allowlisted Telegram user IDs from that config (bridge, dev jobs, tg-send, agent-tasks)
 - write_json(): atomic JSON state-file write (temp file + rename)
 - zone(): the owner's time zone (chat config "timezone"), UTC when unknown
 - log(): one flushed line on stdout (the journal, for the systemd services)
@@ -117,6 +119,23 @@ def chat_config(ssm=None):
     ParameterNotFound when the wake bot isn't deployed)."""
     ssm = ssm or aws_client("ssm")
     return json.loads(ssm.get_parameter(Name=f"/{ra_name()}/chat")["Parameter"]["Value"])
+
+
+def secure_parameter(name, ssm=None):
+    """An SSM SecureString's value. Raises what boto3 raises (ParameterNotFound, no access)."""
+    ssm = ssm or aws_client("ssm")
+    return ssm.get_parameter(Name=name, WithDecryption=True)["Parameter"]["Value"]
+
+
+def bot_token(cfg, ssm=None):
+    """The Telegram bot token named by the chat config's bot_token_parameter (never log it)."""
+    return secure_parameter(cfg["bot_token_parameter"], ssm)
+
+
+def chat_users(cfg):
+    """The chat config's telegram_user_ids as strings, in order (the first is the owner; in a
+    private chat the chat ID is the user's ID)."""
+    return [str(u) for u in (cfg or {}).get("telegram_user_ids") or []]
 
 
 def zone(tz_name):

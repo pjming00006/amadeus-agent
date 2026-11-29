@@ -26,6 +26,11 @@ RA_REPO = "/usr/local/bin/ra-repo"
 RA_APP = "/usr/local/bin/ra-app"
 
 
+def stderr_tail(p, chars):
+    """The end of a finished root-run tool's stderr for the owner, else its exit status."""
+    return p.stderr.decode("utf-8", "replace").strip()[-chars:] or f"exit {p.returncode}"
+
+
 def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="email_approval",
                        failed="❌ Email approval failed", flag="--approval", timeout=300):
     """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
@@ -44,8 +49,7 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         log(f"{key.replace('_', ' ')}: exit {p.returncode}, notified {result.get('notified')}")
         if result.get("notified"):
             return
-        text = result.get("text") or (f"{failed}\nReason: "
-                                      + (p.stderr.decode("utf-8", "replace").strip()[-500:] or f"exit {p.returncode}"))
+        text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
     except Exception as e:  # noqa: BLE001
         log(f"{key.replace('_', ' ')} error: {e!r}")
         text = f"{failed}\nReason: on the host: {e}"
@@ -60,8 +64,7 @@ def run_sendas_status(tg, body, runner=subprocess.run):
         p = runner(["sudo", "-n", RA_EMAIL, "--sendas-status"], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
         text = (f"✉️ Sender setting\n{out}" if p.returncode == 0 and out else
-                "❌ Couldn't read the sender setting\nReason: "
-                + (p.stderr.decode("utf-8", "replace").strip()[-300:] or f"exit {p.returncode}"))
+                f"❌ Couldn't read the sender setting\nReason: {stderr_tail(p, 300)}")
     except Exception as e:  # noqa: BLE001
         text = f"❌ Couldn't read the sender setting\nReason: {e}"
     if chat_id:

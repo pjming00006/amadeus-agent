@@ -23,7 +23,7 @@ import urllib.request
 import boto3
 
 import handler as h
-from tgfmt import kept_bold, notice
+from tgfmt import notice
 
 DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
 DEPLOY_PARAMETERS = os.environ.get("DEPLOY_PARAMETERS", "")
@@ -49,11 +49,10 @@ def github_token():
     if "v" not in _token:
         if not GITHUB_TOKEN_PARAMETER:
             return None
-        try:
-            r = h.ssm.get_parameter(Name=GITHUB_TOKEN_PARAMETER, WithDecryption=True)
-        except h.ssm.exceptions.ParameterNotFound:
+        value = h.ssm_value(GITHUB_TOKEN_PARAMETER)
+        if value is None:
             return None
-        _token["v"] = r["Parameter"]["Value"]
+        _token["v"] = value
     return _token["v"]
 
 
@@ -79,10 +78,7 @@ def subject(commit):
 # --- /deploy ---------------------------------------------------------------
 
 def last_deployed():
-    try:
-        return h.ssm.get_parameter(Name=f"{DEPLOY_PARAMETERS}/last-sha")["Parameter"]["Value"]
-    except h.ssm.exceptions.ParameterNotFound:
-        return None
+    return h.ssm_value(f"{DEPLOY_PARAMETERS}/last-sha", decrypt=False)
 
 
 def review_link(last, head=BRANCH):
@@ -190,17 +186,13 @@ def start_build(sha, now, chat_id):
 
 def handle_callback(cq):
     """🚀 Deploy buttons: deploy exactly the SHA the button was made for."""
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
+    user_id, msg, chat_id = h.callback_parts(cq)
     m = CALLBACK_RE.fullmatch(cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id:
         print(f"rejected deploy callback from {user_id}")
-        h.answer_callback(cq, "Not allowed.")
-        return h.http(200, "ok")
+        return h.answer_ok(cq, "Not allowed.")
     if not DEPLOY_PROJECT:
-        h.answer_callback(cq, "⚠️ Telegram deploys are off")
-        return h.http(200, "ok")
+        return h.answer_ok(cq, "⚠️ Telegram deploys are off")
     sha, now = m[1], bool(m[2])
     started, result = start_build(sha, now, chat_id)
     if started and not is_main_head(sha):
@@ -209,10 +201,7 @@ def handle_callback(cq):
     if not started:
         return h.http(200, "ok")  # keep the buttons for a retry
     # Editing without reply_markup removes the buttons, so the message can't be tapped twice.
-    return h.http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"), "disable_web_page_preview": True,
-                                   "entities": kept_bold(msg),
-                                   "text": f"{msg.get('text', '')}\n\n{result}"[:4096]}), "application/json")
+    return h.append_result(chat_id, msg, result, disable_web_page_preview=True)
 
 
 def is_main_head(sha):

@@ -493,7 +493,7 @@ class BridgeAccountTest(TempHome):
 
         self.addCleanup(setattr, tb, "run_agent", tb.run_agent)
         tb.run_agent = self.real_run_agent
-        with mock.patch.object(tb.subprocess, "Popen", FakePopen), \
+        with mock.patch.object(accounts.subprocess, "Popen", FakePopen), \
                 mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/leak"}):
             tb.run_agent("claude", None, "hi", account="main")
             self.assertNotIn("CLAUDE_CONFIG_DIR", seen)

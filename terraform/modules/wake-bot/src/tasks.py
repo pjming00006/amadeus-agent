@@ -42,7 +42,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 import handler as h
-from tgfmt import BUTTON, kept_bold, notice, title_entities
+from tgfmt import BUTTON, notice, title_entities
 
 GROUP = os.environ.get("TASK_GROUP", "")
 SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
@@ -558,12 +558,10 @@ def handle_request(req):
             warning = mismatch_warning(d["summary"], d["schedule"])
             head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
             parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
-            text = "\n\n".join(x for x in parts if x)
-            h.telegram_api("sendMessage", chat_id=chat_id, disable_web_page_preview=True,
-                           text=text, entities=title_entities(text),
-                           reply_markup={"inline_keyboard": [[
-                               {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
-                               {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
+            h.telegram_send(chat_id, "\n\n".join(x for x in parts if x),
+                            reply_markup={"inline_keyboard": [[
+                                {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
+                                {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
             out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
                    "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
                    "agent": d["agent"], "account": d["account"]}
@@ -587,12 +585,10 @@ def handle_request(req):
 
 def handle_callback(cq):
     """Confirm/Cancel buttons on a pending task, Cancel on a follow-up (f<hex>: never "on")."""
-    user_id = str((cq.get("from") or {}).get("id", ""))
-    msg = cq.get("message") or {}
+    user_id, msg, chat_id = h.callback_parts(cq)
     m = re.fullmatch(r"task:(on|del):([tf][0-9a-f]{4})", cq.get("data") or "")
     if user_id not in h.ALLOWED_USER_IDS or not m or (m[1] == "on" and is_followup_id(m[2])):
-        h.answer_callback(cq, "Not allowed.")
-        return h.http(200, "ok")
+        return h.answer_ok(cq, "Not allowed.")
     action, task_id = m[1], m[2]
     try:
         if action == "on":
@@ -603,12 +599,9 @@ def handle_callback(cq):
     except sched.exceptions.ResourceNotFoundException:
         result = "ℹ️ This task no longer exists"
     h.answer_callback(cq, result)
-    chat_id = (msg.get("chat") or {}).get("id")
     if not chat_id:
         return h.http(200, "ok")
-    return h.http(200, json.dumps({"method": "editMessageText", "chat_id": chat_id,
-                                   "message_id": msg.get("message_id"), "entities": kept_bold(msg),
-                                   "text": f"{msg.get('text', '')}\n\n{result}"}), "application/json")
+    return h.append_result(chat_id, msg, result)
 
 
 UNITS = {"m": "minute", "h": "hour", "d": "day"}

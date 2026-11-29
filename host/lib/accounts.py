@@ -153,15 +153,42 @@ def login_hint(provider, account):
 
 # --- Login state -----------------------------------------------------------------
 
+def provider_script(provider, call, root=RA_ROOT, strict=False, cd_home=True, optional=False):
+    """The `bash -c` script that runs `call` with lib/common.sh and providers/<provider>/provider.sh
+    loaded: the one way the Python side calls a provider function (provider_chat, provider_status,
+    provider_features, provider_last_activity; agentctl has its own). strict: `set -euo pipefail`
+    first. cd_home: `cd ~` before the call. optional: `call` is the name of a function provider.sh
+    may leave out (then the script just exits non-zero)."""
+    if optional:
+        call = f"declare -F {call} >/dev/null && {call}"
+    return (("set -euo pipefail; " if strict else "")
+            + f". '{root}/lib/common.sh'; . '{root}/providers/{provider}/provider.sh'; "
+            + ("cd ~; " if cd_home else "") + call)
+
+
+def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
+    """provider_chat [session] for (provider, account) in its own process group (so the caller can
+    kill all of it), stdin/stdout/stderr piped as text -> the Popen. extra_env goes on top of
+    env() (a None value unsets that variable). Raises ValueError (the provider lacks the account) or OSError (couldn't start).
+    Shared by the chat bridge's turns and dev jobs."""
+    e = env(provider, account, root=root)
+    for k, v in extra_env.items():
+        if v is None:
+            e.pop(k, None)
+        else:
+            e[k] = v
+    return subprocess.Popen(["bash", "-c", provider_script(provider, 'provider_chat "$1"', root, strict=True),
+                             "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=e, start_new_session=True, **popen_kw)
+
+
 def logged_in(provider, account, root=RA_ROOT, timeout=30):
     """provider_status exits 0 for this account. A alt account whose dir doesn't exist isn't."""
     d = config_dir(provider, account, root=root)
     if account != DEFAULT and (d is None or not d.is_dir()):
         return False
-    script = (f". '{root}/lib/common.sh'; . '{root}/providers/{provider}/provider.sh'; "
-              "cd ~; provider_status")
     try:
-        return subprocess.run(["bash", "-c", script], capture_output=True, timeout=timeout,
+        return subprocess.run(["bash", "-c", provider_script(provider, "provider_status", root)], capture_output=True, timeout=timeout,
                               env=env(provider, account, root=root)).returncode == 0
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False

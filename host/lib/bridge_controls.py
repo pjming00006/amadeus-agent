@@ -56,11 +56,14 @@ class Controls:
         args = (chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
         threading.Thread(target=self.answer_fast, args=args, daemon=True).start()
 
+    def add_pending(self, mid, receipt, sent, body):
+        """Hand a message to the worker (it runs pending messages oldest first)."""
+        with self.cond:
+            self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
+            self.cond.notify()
+
     def answer_fast(self, chat_id, text, note, chat):
-        try:
-            self.tg.send(chat_id, self.tb.fast_reply(text, note, chat))
-        except Exception as e:  # noqa: BLE001
-            log(f"error answering {text.split()[0]}: {e!r}")
+        self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
 
     def cmd_where(self, chat_id, text):
         self.tg.send(chat_id, conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE,
@@ -75,9 +78,7 @@ class Controls:
                                                  "Answers in the current conversation (the quote as context), "
                                                  "never switches."))
             return
-        with self.cond:
-            self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest, here=True)}
-            self.cond.notify()
+        self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
 
     def cmd_new(self, body, text, mid, receipt, sent):
         """/new [agent] [account] [message]: a new conversation, made current, so this throws away
@@ -99,9 +100,7 @@ class Controls:
                 # Checked before the account: a replay was valid when it was applied.
                 rest = rest if sent == new_at else ""
                 if rest:
-                    with self.cond:
-                        self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
-                        self.cond.notify()
+                    self.add_pending(mid, receipt, sent, dict(body, text=rest))
                 else:
                     self.delete(receipt)
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
@@ -133,9 +132,7 @@ class Controls:
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
             want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked)
             if rest:  # the message after /new is the conversation's first turn
-                with self.cond:
-                    self.pending[mid] = {"handle": receipt, "sent": sent, "body": dict(body, text=rest)}
-                    self.cond.notify()
+                self.add_pending(mid, receipt, sent, dict(body, text=rest))
         for h in dropped:
             if h:  # None: an in-memory re-run (see above), nothing in SQS
                 self.delete(h)
