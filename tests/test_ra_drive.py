@@ -88,9 +88,15 @@ class FakeDrive:
                            "capabilities": {"canEdit": mine, "canShare": mine, "canTrash": mine, "canCopy": True,
                                             "canDownload": True}}
         if data is not None:
-            self.content[fid] = data
-            self.files[fid]["size"] = str(len(data))
+            self.set_content(fid, data)
         return fid
+
+    def set_content(self, fid, data):
+        """Bytes + what Drive reports for them (a new head revision each time)."""
+        self.content[fid] = data
+        self.n += 1
+        self.files[fid].update(size=str(len(data)), md5Checksum=hashlib.md5(data).hexdigest(),
+                               headRevisionId=f"rev{self.n}")
 
     def get(self, fid):
         if fid == "root":
@@ -145,8 +151,7 @@ class FakeDrive:
             assert method == "PUT", method
             rest, meta, _ = self.sessions[q["upload_id"]]
             if rest:
-                self.content[rest] = data
-                self.files[rest]["size"] = str(len(data))
+                self.set_content(rest, data)
                 return self.reply(200, self.get(rest))
             fid = self.add(meta["name"], meta.get("mimeType", headers["Content-Type"]), meta["parents"][0], data)
             return self.reply(200, self.get(fid))
@@ -559,6 +564,27 @@ class OrganiseTest(Base):
         self.assertEqual(copy["parents"], ["folderReports01Xx0123456789abcd"])
         self.assertEqual(self.main("copy", "Reports")[0], 3)
 
+    def test_nothing_written_where_others_see_it(self):
+        """A file or folder that is shared, someone else's or on a shared drive gets no new version, name or
+        content from the agent: that would reach people without a share approval."""
+        reports, q3 = "folderReports01Xx0123456789abcd", "fileQ3pdf0001Xx0123456789abcd"
+        self.drive.files[reports]["shared"] = True
+        self.drive.files[q3]["shared"] = True
+        self.drive.add("Team", rd.FOLDER, None, fid="teamDrive00001Xx0123456789abcd")
+        self.drive.files["teamDrive00001Xx0123456789abcd"]["driveId"] = "0AteamDriveXx"
+        p = self.file("new.txt", b"hello")
+        for argv in (["put", p, "--to", "Reports"], ["put", p, "--replace", q3],
+                     ["put", p, "--to", "teamDrive00001Xx0123456789abcd"],
+                     ["mv", "Plan", "Reports"], ["mv", "Reports/q3.pdf", "/q3 old.pdf"],
+                     ["mv", "sharedFile0001Xx0123456789abcd", "/x.txt"],  # someone else's: no rename
+                     ["copy", "Plan", "--to", "Reports"], ["mkdir", "Reports/New"]):
+            code, _, err = self.main(*argv)
+            self.assertEqual(code, 3, argv)
+            self.assertIn("visible to others", err)
+        self.assertEqual(self.drive.mutations(), [])
+        self.ok("put", p)  # My Drive's root and the bot's own folders still work
+        self.ok("copy", "sharedFile0001Xx0123456789abcd")  # copying someone else's file into the bot's Drive too
+
     def test_trash_only_never_delete(self):
         out = self.ok("trash", "Reports/q3.pdf")
         self.assertIn("trash", out)
@@ -632,9 +658,10 @@ class ShareBase(Base):
         prop = [c["drive_proposal"] for c in self.bot.calls if "drive_proposal" in c][-1]
         return prop["id"], prop["hash"], prop["text"]
 
-    def tap(self, data, text, user=42, secret="s"):
+    def tap(self, data, text, user=42, secret="s", markup=None):
         cq = {"id": "q1", "from": {"id": user}, "data": data,
-              "message": {"message_id": 5, "chat": {"id": 42}, "text": text}}
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
+                          "reply_markup": support.approval_markup(data) if markup is None else markup}}
         h._secrets["telegram-webhook-secret"] = "s"
         return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                  {"x-telegram-bot-api-secret-token": secret})
@@ -685,6 +712,26 @@ class ShareTest(ShareBase):
         self.assertEqual(self.approve(self.token(rid, rh, text))[0], 0)
         self.assertEqual(self.drive.permissions,
                          [("docPlan0000001Xx0123456789abcd", {"type": "anyone", "role": "reader", "allowFileDiscovery": False}, None)])
+
+    def test_request_records_the_content(self):
+        rid, _, _ = self.propose("share", "Reports/q3.pdf", "--to", FRIEND)
+        meta = json.loads(rd.read_private(rd.request_file(rid)))
+        f = self.drive.files["fileQ3pdf0001Xx0123456789abcd"]
+        self.assertEqual(meta["file"]["content"], {"name": "q3.pdf", "size": f["size"],
+                                                   "md5Checksum": f["md5Checksum"], "headRevisionId": f["headRevisionId"]})
+
+    def test_changed_file_refused(self):
+        q3 = "fileQ3pdf0001Xx0123456789abcd"
+        for change in (lambda: self.ok("put", self.file("q3.pdf", b"%PDF-1.4 other"), "--replace", q3),
+                       lambda: self.ok("mv", "Reports/q3.pdf", "Reports/q4.pdf")):
+            rid, rh, text = self.propose("share", q3, "--to", FRIEND)
+            change()
+            code, result, _ = self.approve(self.token(rid, rh, text))
+            self.assertEqual(code, 3)
+            self.assertIn("file changed since the request: propose it again", result["text"])
+        self.assertEqual(self.drive.permissions, [])
+        rid, rh, text = self.propose("share", q3, "--to", FRIEND)  # proposed again: fine
+        self.assertEqual(self.approve(self.token(rid, rh, text))[0], 0)
 
     def test_refusals(self):
         rid, rh, text = self.propose("share", "Plan", "--to", FRIEND)
@@ -741,6 +788,14 @@ class LambdaTest(ShareBase):
         rd.check_token(tok, bytes.fromhex(KEY), int(time.time()))
         self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))  # not an email approval
         self.assertEqual(ea.drive_signing_input(tok), rd.signing_input(tok))
+
+    def test_relabelled_or_foreign_button_refused(self):
+        data = f"drive:s:{'a' * 12}:{'b' * 32}"
+        for markup in (support.approval_markup(data, "Discard"), {},
+                       support.approval_markup(f"drive:d:{'a' * 12}:{'b' * 32}")):
+            self.tap(data, "the preview", markup=markup)
+            self.assertEqual(self.tg[-1][1]["text"], "This message can't approve a Drive share.")
+        self.assertEqual(self.queued, [])
 
     def test_non_owner_and_bad_data_rejected(self):
         for data, user in [(f"drive:s:{'a' * 12}:{'b' * 32}", 99), (f"drive:a:{'a' * 12}:{'b' * 32}", 42)]:

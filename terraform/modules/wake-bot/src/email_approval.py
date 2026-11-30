@@ -6,9 +6,11 @@ The host's root-only `ra-email` freezes such an email as a draft and asks this f
                                                Discard buttons ("email:<s|a|d>:<id>:<hash>")
   {"email_notice": {"text"}}                   direct invoke: the outcome after a send, for the owner
 
-A tap (handle_callback; the webhook secret and the user ID are already checked) is signed here with the
-approval key, an SSM SecureString under SECRETS_PREFIX that only this function's role can read (the host
-role is denied it explicitly, see chat.tf), and queued for the host like a chat message (waking it):
+A tap (handle_callback; the webhook secret and the user ID are already checked) on a button whose label is
+the one handle_proposal gives that action (KINDS "buttons"; the agent, with the bot token, could relabel
+buttons or put them under its own messages) is signed here with the approval key, an SSM SecureString under
+SECRETS_PREFIX that only this function's role can read (the host role is denied it explicitly, see chat.tf),
+and queued for the host like a chat message (waking it):
   {"email_approval": {"v": 1, "id", "h", "a": send|allow|discard, "exp", "p", "u", "sig"}}
 `p` is the sha256 of the text of the message the owner tapped under, as Telegram reports it, so the host
 can check the owner saw exactly this draft's preview. The agent can invoke this function and use the bot
@@ -204,7 +206,11 @@ def handle_callback(cq, headers, kind="email"):
         return answer(cq, "Not allowed.")
     text = msg.get("text")
     entities = msg.get("entities") or []
-    if not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities):
+    # The tapped button must carry the label handle_proposal gives that action: with the bot token the agent
+    # could put "Discard" on a send/share/approve button, or a button on a message of its own.
+    labels = tapped_labels(msg, cq.get("data"))
+    if (not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities)
+            or not labels or any(label != k["labels"][m[1]] for label in labels)):
         print(f"{kind} callback on a message that can't be a preview")
         return answer(cq, k["not_preview"])
     if not h.CHAT_QUEUE_URL:
@@ -244,6 +250,10 @@ KINDS = {
             "results": {"approve": "Approved: running…", "discard": "Discarding…"},
             "not_preview": "This message can't approve an app request."},
 }
+
+for _k in KINDS.values():
+    # One source for the buttons: handle_proposal draws them, handle_callback checks the tapped one's label.
+    _k["labels"] = {letter: label for row in _k["buttons"] for letter, label in row}
 
 
 # --- /sendas -----------------------------------------------------------------------------------------
