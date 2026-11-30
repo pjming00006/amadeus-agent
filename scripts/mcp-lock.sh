@@ -3,8 +3,9 @@
 #   scripts/mcp-lock.sh NAME    node: host/mcp/servers/NAME/package-lock.json (npm, no install
 #                               scripts run, nothing is installed), plus python-requirements.txt
 #                               if server.json has "python" (its sidecar env); python:
-#                               requirements.txt. Python locks have --hash for every package and
-#                               every platform's wheels of it (pip-compile from .venv)
+#                               requirements.txt (package[extras]==version, minus "omit").
+#                               Python locks have --hash for every package and every
+#                               platform's wheels of it (pip-compile from .venv)
 #   scripts/mcp-lock.sh bridge  host/mcp/bridge-requirements.txt (the stdio bridge in runtimes.json)
 # Then prints the integrity to put in server.json and runs the registry check.
 # Runs on the laptop or the agent host (in your clone, after `make dev`). npm comes from PATH or
@@ -37,7 +38,7 @@ fi
 
 dir=host/mcp/servers/$name
 [ -f "$dir/server.json" ] || { echo "no $dir/server.json" >&2; exit 1; }
-read -r runtime package version < <(python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["runtime"], s.get("package", "-"), s.get("version", "-"))' "$dir/server.json")
+read -r runtime package < <(python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1])); print(s["runtime"], s.get("package", "-"))' "$dir/server.json")
 case "$runtime" in
   node)
     if ! command -v npm >/dev/null; then
@@ -64,7 +65,11 @@ EOF
       echo "note: $dir/python-requirements.txt is unused (no \"python\" in server.json): delete it"
     fi
     ;;
-  python) pip_lock "$package==$version" "$dir/requirements.txt" ;;
+  python)
+    # with its "extras" (flights[mcp]==0.11.1), minus its "omit" packages (declared, never imported)
+    pip_lock "$(python3 -I host/lib/mcp_registry.py requirement "$name")" "$dir/requirements.txt"
+    python3 -I host/lib/mcp_registry.py omit "$name" "$dir/requirements.txt"
+    ;;
   remote) echo "$name is a remote server: nothing to pin" ;;
   *) echo "unknown runtime $runtime" >&2; exit 1 ;;
 esac

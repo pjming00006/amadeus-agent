@@ -28,6 +28,11 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
                 own (e.g. a helper the server spawns), built from python-requirements.txt (every
                 requirement == and --hash, from scripts/mcp-lock.sh); {python} in args is its
                 interpreter. (A python server's {python} is its own venv's.)
+  extras        python servers only: the package's extras to lock with it (["mcp"] locks
+                package[mcp]==version)
+  omit          python servers only: dependencies the package declares but never imports, left out
+                of requirements.txt (e.g. sdist-only ones, which a wheels-only install can't take;
+                the install is --no-deps, so nothing pulls them back in)
   -- remote servers (hosted MCPs: nothing runs here) --
   url           https://... streamable-HTTP endpoint;  headers  non-secret HTTP headers
   -- all --
@@ -69,11 +74,12 @@ DEFAULT_MEMORY = "300M"
 PYTHON_REQUIREMENTS = "python-requirements.txt"
 SYSTEM_PYTHON = "/usr/bin/python3"  # what every venv here is made with (mcp_runtime.pip_install)
 PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)$")
+PROJECT_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
 
 COMMON_KEYS = {"name", "description", "enabled", "runtime", "tools", "providers", "accounts",
                "startup_timeout_sec", "source", "notes", "_comment"}
 LOCAL_KEYS = {"package", "version", "integrity", "bin", "args", "transport", "port", "env",
-              "secrets", "executables", "memory_max", "state", "python"}
+              "secrets", "executables", "memory_max", "state", "python", "extras", "omit"}
 REMOTE_KEYS = {"url", "headers"}
 
 
@@ -177,6 +183,7 @@ def validate(entry, directory, root=RA_ROOT):
             errs.append("state: true or false")
         if "python" in entry:
             errs += python_errors(entry, directory)
+        errs += lock_option_errors(entry)
         errs += _check_pins(entry, directory)
 
     tools = entry.get("tools", {})
@@ -224,8 +231,62 @@ def _check_pins(entry, directory):
         if unpinned:
             errs.append(f"package-lock.json entries without integrity: {unpinned[:3]}")
     else:
-        errs += requirements_errors(directory / "requirements.txt", entry.get("package"), entry.get("version"))
+        req = directory / "requirements.txt"
+        errs += requirements_errors(req, entry.get("package"), entry.get("version"))
+        if not errs and _strings(entry.get("omit", [])):
+            pinned = set(requirement_names(req.read_text()))
+            left = sorted(o for o in entry.get("omit", []) if canonical(o) in pinned)
+            if left:
+                errs.append(f"requirements.txt still pins omitted {left}: run scripts/mcp-lock.sh {directory.name}")
     return errs
+
+
+def lock_option_errors(entry):
+    """extras / omit: python servers only, plain project names."""
+    errs = []
+    for key in ("extras", "omit"):
+        if key not in entry:
+            continue
+        v = entry[key]
+        if entry.get("runtime") != "python":
+            errs.append(f"{key}: only for python servers")
+        elif not _strings(v) or not v or not all(PROJECT_RE.match(x) for x in v):
+            errs.append(f"{key}: a non-empty list of names")
+        elif key == "omit" and isinstance(entry.get("package"), str) and \
+                canonical(entry["package"]) in {canonical(x) for x in v}:
+            errs.append("omit: can't omit the package itself")
+    return errs
+
+
+def requirement_names(text):
+    """PEP 503 names of the requirements in a pip requirements file."""
+    out = []
+    for chunk in re.sub(r"\\\n", " ", text).splitlines():
+        line = chunk.split("#", 1)[0].strip()
+        if line and not line.startswith("-"):
+            out.append(canonical(re.split(r"[=<>!~\[;\s]", line, maxsplit=1)[0]))
+    return out
+
+
+def omit_requirements(text, omit, package):
+    """A pip-compile output without the omitted requirements (each one's line, hashes and
+    "# via" comments), each replaced by a one-line comment saying why it's missing."""
+    drop = {canonical(o) for o in omit}
+    out, skipping = [], False
+    for line in text.splitlines(keepends=True):
+        if line[:1] not in ("", " ", "\t", "#", "\n"):
+            name = canonical(re.split(r"[=<>!~\[;\s]", line, maxsplit=1)[0])
+            skipping = name in drop
+            if skipping:
+                pin = line.split()[0]
+                out.append(f"# {pin} omitted (server.json \"omit\"): declared by {package} but never imported\n")
+                continue
+        elif skipping and line[:1] in (" ", "\t"):
+            continue
+        else:
+            skipping = False
+        out.append(line)
+    return "".join(out)
 
 
 def python_packages(entry):
@@ -309,6 +370,20 @@ def lock_input(name, root=RA_ROOT):
     if not isinstance(version, str) or not EXACT_VERSION_RE.match(version):
         raise RegistryError(f"{name}: version {version!r}: an exact version (no ranges, no latest)")
     return entry["runtime"], package, version
+
+
+def lock_requirement(name, root=RA_ROOT):
+    """A python server's top-level requirement for scripts/mcp-lock.sh, with its extras
+    ("flights[mcp]==0.11.1"), and its "omit" list; from its server.json alone, like lock_input()."""
+    runtime, package, version = lock_input(name, root)
+    if runtime != "python":
+        raise RegistryError(f"{name}: runtime {runtime!r} isn't python")
+    entry = json.loads((servers_dir(root) / name / "server.json").read_text())
+    errs = lock_option_errors(entry)
+    if errs:
+        raise RegistryError(f"{name}: {'; '.join(errs)}")
+    extras = entry.get("extras", [])
+    return f"{package}[{','.join(extras)}]=={version}" if extras else f"{package}=={version}", entry.get("omit", [])
 
 
 def lock_python_input(name, root=RA_ROOT):
@@ -414,14 +489,25 @@ def has_venv(server):
 
 def main(argv):
     """mcp_registry.py check [ROOT]: validate the registry (exit 1 with the problems).
-    mcp_registry.py python-packages NAME: a server's "python" packages, one per line (mcp-lock.sh)."""
-    if argv[:1] == ["python-packages"] and len(argv) == 2:
-        try:
+    mcp_registry.py python-packages NAME: a server's "python" packages, one per line (mcp-lock.sh).
+    mcp_registry.py requirement NAME: a python server's requirement, with extras (mcp-lock.sh).
+    mcp_registry.py omit NAME FILE: drop the server's "omit" packages from a lock file (mcp-lock.sh)."""
+    try:
+        if argv[:1] == ["python-packages"] and len(argv) == 2:
             print("\n".join(lock_python_input(argv[1])))
-        except RegistryError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
-        return 0
+            return 0
+        if argv[:1] == ["requirement"] and len(argv) == 2:
+            print(lock_requirement(argv[1])[0])
+            return 0
+        if argv[:1] == ["omit"] and len(argv) == 3:
+            omit = lock_requirement(argv[1])[1]
+            if omit:
+                path = pathlib.Path(argv[2])
+                path.write_text(omit_requirements(path.read_text(), omit, lock_input(argv[1])[1]))
+            return 0
+    except RegistryError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     if not argv or argv[0] != "check" or len(argv) > 2:
         print(main.__doc__, file=sys.stderr)
         return 2
