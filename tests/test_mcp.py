@@ -7,6 +7,7 @@ Run: make test   (or: python -m unittest discover -s tests)
 """
 
 import contextlib
+import datetime
 import io
 import json
 import os
@@ -143,6 +144,22 @@ class RealRegistryTest(unittest.TestCase):
         self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex"], ["main", "alt"]))
         self.assertNotIn(s, reg.local(reg.load(HOST)))  # nothing to install or run here
 
+    def test_google_flights_is_pinned_read_only_and_omits_ratelimit(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "google-flights")
+        self.assertEqual((s["runtime"], s["package"], s["version"], s["extras"]), ("python", "flights", "0.11.1", ["mcp"]))
+        self.assertEqual((s["bin"], s["transport"], s["args"], s["secrets"], s["env"]), ("fli-mcp", "stdio", [], [], {}))
+        self.assertFalse(s["state"])
+        self.assertEqual(sorted(s["tools"]["allow"]), ["find_airports", "search_dates", "search_explore", "search_flights"])
+        self.assertIn("get_booking_options", s["tools"]["deny"])  # broken upstream (fli#223)
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex"], ["main", "alt"]))
+        self.assertEqual(s["source"]["commit"], "f43a92d85fcab34d80ea822c6cb0870aaeb33d90")
+        req = HOST / "mcp/servers/google-flights/requirements.txt"
+        names = reg.requirement_names(req.read_text())
+        for pkg in ("flights", "fastmcp", "mcp", "curl-cffi"):
+            self.assertIn(pkg, names)
+        self.assertNotIn("ratelimit", names)  # sdist-only, never imported
+        self.assertEqual(reg.lock_requirement("google-flights", HOST), ("flights[mcp]==0.11.1", ["ratelimit"]))
+
     def test_bridge_requirements_are_hashed_and_pinned(self):
         b = reg.runtimes(HOST)["bridge"]
         self.assertEqual(reg.requirements_errors(HOST / "mcp" / b["requirements"], b["package"], b["version"]), [])
@@ -261,6 +278,42 @@ class ValidationTest(TempRoot):
         self.assertEqual(reg.validate(py, d, self.root), [])  # a python server's {python}: its venv
         py["python"] = {"packages": ["x==1"]}
         self.assertTrue(any("only for node" in e for e in reg.validate(py, d, self.root)))
+
+    def py_server(self, req="demo-mcp==0.1.0", **extra):
+        s = {"name": "py", "description": "x", "enabled": True, "runtime": "python", "package": "demo-mcp",
+             "version": "0.1.0", "bin": "demo-mcp", "transport": "stdio", "port": 39160}
+        s.update(extra)
+        d = self.add(s, files=())
+        (d / "requirements.txt").write_text(py_lock(*req.split()))
+        return s, d
+
+    def test_extras_and_omit(self):
+        s, d = self.py_server(extras=["mcp"], omit=["ratelimit"])
+        self.assertEqual(reg.validate(s, d, self.root), [])
+        self.assertEqual(reg.lock_requirement("py", self.root), ("demo-mcp[mcp]==0.1.0", ["ratelimit"]))
+        s, d = self.py_server("demo-mcp==0.1.0 ratelimit==2.2.1", omit=["ratelimit"])
+        self.assertTrue(any("still pins omitted" in e for e in reg.validate(s, d, self.root)))
+        for bad in ({"extras": []}, {"extras": "mcp"}, {"extras": ["m cp"]}, {"omit": ["demo_mcp"]},
+                    {"omit": [""]}):
+            s, d = self.py_server(**bad)
+            self.assertTrue(any(e.startswith(("extras", "omit")) for e in reg.validate(s, d, self.root)), bad)
+        s, d = self.py_server()
+        self.assertEqual(reg.lock_requirement("py", self.root), ("demo-mcp==0.1.0", []))
+        errs = self.errors(node_server(extras=["mcp"], omit=["x"]))
+        self.assertTrue(any("extras: only for python" in e for e in errs), errs)
+        self.assertTrue(any("omit: only for python" in e for e in errs), errs)
+
+    def test_omit_requirements_drops_the_whole_entry(self):
+        text = ("# header\n"
+                "plotext==5.3.2 \\\n    --hash=sha256:aa \\\n    --hash=sha256:bb\n    # via flights\n"
+                "ratelimit==2.2.1 \\\n    --hash=sha256:cc\n    # via flights\n"
+                "Rich==15.0.0 \\\n    --hash=sha256:dd\n    # via\n    #   flights\n    #   typer\n")
+        out = reg.omit_requirements(text, ["RateLimit"], "flights")
+        self.assertNotIn("sha256:cc", out)
+        self.assertIn("# ratelimit==2.2.1 omitted", out)
+        self.assertEqual(reg.requirement_names(out), ["plotext", "rich"])
+        self.assertIn("#   typer", out)
+        self.assertEqual(reg.omit_requirements(text, [], "flights"), text)
 
     def test_lock_python_input(self):
         self.add(node_server(), lock=False)
@@ -811,3 +864,26 @@ class WiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(os.environ.get("RA_MCP_LIVE") == "1", "live: set RA_MCP_LIVE=1 on the host (network)")
+class GoogleFlightsLiveTest(unittest.TestCase):
+    """One real search through the running ra-mcp@google-flights (docs/MCP.md, Google Flights).
+    Skipped in `make validate` and CI; on the host after a deploy: RA_MCP_LIVE=1 make test."""
+
+    def test_search_flights(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "google-flights")
+        url = reg.url(s)
+        sid, init = rt._post(url, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": rt.PROTOCOL, "capabilities": {}, "clientInfo": {"name": "ra-live-test", "version": "1"}}})
+        self.assertIn("result", init)
+        rt._post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+        day = (datetime.date.today() + datetime.timedelta(days=45)).isoformat()
+        _, r = rt._post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "search_flights", "arguments": {"origin": "SFO", "destination": "JFK", "departure_date": day}}},
+            sid, timeout=120)
+        res = r["result"]
+        out = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+        self.assertTrue(out.get("success"), out.get("error"))
+        self.assertTrue(out["flights"])
+        self.assertTrue(out["booking_url"].startswith("https://www.google.com/travel/flights"))
