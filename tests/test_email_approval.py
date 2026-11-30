@@ -119,8 +119,9 @@ class EmailBase(Base):
         code, out, err = self.main("--approval", stdin=json.dumps(token).encode())
         return code, json.loads(out.strip().splitlines()[-1]), err
 
-    def tap(self, data, text, user=42, entities=None, secret="s"):
-        msg = {"message_id": 5, "chat": {"id": 42}, "text": text}
+    def tap(self, data, text, user=42, entities=None, secret="s", markup=None):
+        msg = {"message_id": 5, "chat": {"id": 42}, "text": text,
+               "reply_markup": support.approval_markup(data) if markup is None else markup}
         if entities is not None:
             msg["entities"] = entities
         cq = {"id": "q1", "from": {"id": user}, "data": data, "message": msg}
@@ -793,6 +794,25 @@ class LambdaTest(EmailBase):
         self.assertEqual(self.queued, [])
         self.assertTrue(all(p["text"] == "Not allowed." for _, p in self.tg))
 
+    def test_tap_needs_the_actions_own_label(self):
+        """With the bot token the agent can relabel buttons (editMessageReplyMarkup): a "Discard" label on a
+        send/allow button, a button under a message without that keyboard, or a mixed keyboard signs nothing."""
+        did, dh = "a" * 12, "b" * 32
+        for data, markup in [
+                (f"email:s:{did}:{dh}", support.approval_markup(f"email:s:{did}:{dh}", "Discard")),
+                (f"email:a:{did}:{dh}", support.approval_markup(f"email:a:{did}:{dh}", "Send")),
+                (f"email:s:{did}:{dh}", {}),
+                (f"email:s:{did}:{dh}", support.approval_markup(f"email:d:{did}:{dh}")),
+                (f"email:s:{did}:{dh}", {"inline_keyboard": [
+                    [{"text": "Send", "callback_data": f"email:s:{did}:{dh}"}],
+                    [{"text": "Discard", "callback_data": f"email:s:{did}:{dh}"}]]})]:
+            r = self.tap(data, "the preview", markup=markup)
+            self.assertEqual(r["body"], "ok")
+            self.assertEqual(self.tg[-1][1]["text"], "This message can't approve an email.")
+        self.assertEqual(self.queued, [])
+        self.tap(f"email:d:{did}:{dh}", "the preview")  # the real Discard button still works
+        self.assertEqual(self.queued[0]["email_approval"]["a"], "discard")
+
     def test_stale_cached_webhook_secret_cant_sign(self):
         """After rotation a warm environment still caches the old secret (which the host could read before
         the IAM Deny): an email tap is checked against SSM itself."""
@@ -803,7 +823,8 @@ class LambdaTest(EmailBase):
         h._secrets["telegram-webhook-secret"] = "rotated"
         h.handle_telegram({"body": json.dumps({"callback_query": {
             "id": "q", "from": {"id": 42}, "data": f"email:s:{'a' * 12}:{'b' * 32}",
-            "message": {"message_id": 5, "chat": {"id": 42}, "text": "t"}}})},
+            "message": {"message_id": 5, "chat": {"id": 42}, "text": "t",
+                        "reply_markup": support.approval_markup(f"email:s:{'a' * 12}:{'b' * 32}")}}})},
             {"x-telegram-bot-api-secret-token": "rotated"})
         self.assertEqual(len(self.queued), 1)
 

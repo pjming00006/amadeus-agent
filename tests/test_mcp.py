@@ -773,6 +773,7 @@ class RuntimeTest(TempRoot):
         text = (HOST / "systemd/ra-mcp@.service").read_text()
         for line in ("User=ra-mcp", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
                      "PrivateTmp=yes", "MemoryMax=", "Restart=on-failure", "CapabilityBoundingSet=",
+                     "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
                      "ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i"):
             self.assertIn(line, text)
         self.assertRegex(text, r"InaccessiblePaths=.*/srv/agent")

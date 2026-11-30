@@ -1034,9 +1034,22 @@ class LambdaTest(unittest.TestCase):
         self.assertEqual(sorted(data), [f"app:a:{'a' * 12}:{'b' * 32}", f"app:d:{'a' * 12}:{'b' * 32}"])
         self.assertTrue(h.handler({"app_notice": {"text": "done"}}, None)["ok"])
 
+    def test_tap_on_a_relabelled_button_refused(self):
+        data = f"app:a:{'a' * 12}:{'b' * 32}"
+        h._secrets["telegram-webhook-secret"] = "s"
+        for markup in (support.approval_markup(data, "🗑 Discard"), None):
+            msg = {"message_id": 5, "chat": {"id": 42}, "text": "the preview"}
+            if markup:
+                msg["reply_markup"] = markup
+            cq = {"id": "q1", "from": {"id": 42}, "data": data, "message": msg}
+            h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
+            self.assertEqual(self.tg[-1][1]["text"], "This message can't approve an app request.")
+        self.assertEqual(self.queued, [])
+
     def test_tap_signed_in_the_app_domain(self):
         cq = {"id": "q1", "from": {"id": 42}, "data": f"app:a:{'a' * 12}:{'b' * 32}",
-              "message": {"message_id": 5, "chat": {"id": 42}, "text": "the preview"}}
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": "the preview",
+                          "reply_markup": support.approval_markup(f"app:a:{'a' * 12}:{'b' * 32}")}}
         h._secrets["telegram-webhook-secret"] = "s"
         h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
         body, = self.queued
