@@ -61,6 +61,8 @@ CHAT_UNIT=remote-agent-chat.service
 # Background dev/review jobs (lib/dev_jobs.py). The worker keeps this file while a job runs.
 JOBS_UNIT=remote-agent-jobs.service
 JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
+# Weekly scheduled-task health report by email (lib/task_report.py, as the agent user, no LLM).
+REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
 # The chat bridge's "last turn" marker (lib/idle_stop.py): lets idle-check stop sooner
 # (task_idle_stop_minutes) when a scheduled task was the last thing that happened.
 LAST_TURN=$AGENT_HOME/.local/state/remote-agent/last-turn.json
@@ -348,6 +350,17 @@ install_unit() {
   else
     systemctl restart "$JOBS_UNIT"
   fi
+  install_report_timer
+}
+
+# Mondays 08:00 America/Los_Angeles, Persistent (a missed run happens at the next boot).
+install_report_timer() {
+  local u
+  for u in "${REPORT_UNITS[@]}"; do
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g" "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
+  done
+  systemctl daemon-reload
+  systemctl enable --now remote-agent-task-report.timer >/dev/null
 }
 
 # Two agent sessions (chat + a dev job) don't fit in t4g.small's 2 GB RAM without swap.
