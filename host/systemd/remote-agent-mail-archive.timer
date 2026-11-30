@@ -1,0 +1,12 @@
+[Unit]
+Description=Archive forwarded email every 15 min while the host is up
+
+[Timer]
+# Monotonic timers only run while the host is up: they never wake it. Mail that arrived while it
+# was stopped is caught up 2 min after the next boot.
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

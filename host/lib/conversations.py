@@ -66,9 +66,10 @@ def title_for(text):
 
 
 def task_title(task, t=None, tz=None):
-    """"⏰ <task summary> <MM/DD>" for a scheduled run's conversation."""
+    """"⏰ <task summary> <MM/DD>" for a scheduled run's conversation (task "icon" instead of ⏰: 📨 for a
+    forwarded-email turn)."""
     what = " ".join(str(task.get("summary") or task.get("id") or "task").split())[:TITLE_CHARS]
-    return f"⏰ {what} {stamp(t, tz, '%m/%d')}"
+    return f"{task.get('icon') or '⏰'} {what} {stamp(t, tz, '%m/%d')}"
 
 
 def stamp(t, tz=None, fmt="%m/%d %H:%M"):

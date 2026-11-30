@@ -125,7 +125,7 @@ class Controls:
                         self.cond.notify()
                 for other, item in list(self.pending.items()):
                     b = item["body"]
-                    if str(b.get("chat_id")) == key and not b.get("task") and item["sent"] <= sent:
+                    if str(b.get("chat_id")) == key and tb.turn_kind(b) == "chat" and item["sent"] <= sent:
                         del self.pending[other]
                         self.done.append(other)
                         dropped.append(item["handle"])
@@ -153,7 +153,7 @@ class Controls:
         cur = self.current
         if cur and cur.key == key and cur.kind == "chat" and (after is None or (cur.sent or 0) > after):
             return True
-        return any(str(i["body"].get("chat_id")) == key and not i["body"].get("task")
+        return any(str(i["body"].get("chat_id")) == key and self.tb.turn_kind(i["body"]) == "chat"
                    and (after is None or (i["sent"] or 0) > after) for i in self.pending.values())
 
     def button(self, body, mid, receipt, sent):
