@@ -578,6 +578,53 @@ A prompt-injected agent can at worst read the owner's verified forwards (which t
 mark them read. It can't read other mail in the bot's inbox, send, trash or relabel anything, or get the token.
 A third party can reach the agent only through what the owner chose to forward, and then only inside the banner.
 
+#### Archive and owner's notes (`ra-mail archive`)
+
+```mermaid
+flowchart LR
+  timer["remote-agent-mail-archive.timer<br/>2 min after boot, then every 15 min"] --> svc["ra-mail archive<br/>(root, no LLM)"]
+  svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)"| gm["gmail.googleapis.com"]
+  svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
+  wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
+  svc -->|"noted forwards, one file per run"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
+  spool -->|"mail_turns.tick after each SQS poll"| bridge["chat bridge<br/>one task-like turn"]
+  bridge --> tg["owner's Telegram chat<br/>📨 Forwarded email"]
+```
+
+- **Same code paths, no new access.** `archive` is a fourth command of the same root script: the same
+  `fetch_verified()` (metadata and raw headers both verified), `render()` (note + UNTRUSTED banner),
+  `plan_saves()` (attachment names and blocked types) and `api()` allowlist; no second Gmail client, same
+  `gmail.modify` token. It refuses when `SUDO_USER` is `agent` (the agent reads the archive, it doesn't run it)
+  and exits quietly before `--setup`.
+- **Written as the agent user.** Like `--attachments`, a child forked before the token is loaded drops to
+  user `agent` (from passwd, not `SUDO_UID`) and writes what the parent streams: `<home>/mail/archive/` and the
+  month dir (0700, `O_NOFOLLOW` on every level), the message into `.ID.tmp/` (files 0600, `O_EXCL`), renamed
+  to `ID/` when complete, then one line appended to `index.jsonl` (0600). An `ID/` that is already there is
+  left alone (its index line is added if missing).
+- **Idempotent.** Root's `mail-archive.json` (in `/srv/agent/secrets`) records every id archived, or ignored
+  as not verified, so each message is fetched and archived once; a message is marked read only after its
+  directory is complete. Gmail trouble mid-run keeps what was done and retries the rest next run; at most 25
+  messages per run, oldest first.
+- **Owner's note → one turn.** Only the note ra-mail trusts (`find_forward`: text above a recognised boundary
+  that doesn't look like forwarded content) counts; with none it is archive-only. Noted forwards of one run go
+  into one spool file in `/srv/agent/mail-turns/` (root-owned, group `agent` read-only: the agent can't forge
+  an "owner's note"). The bridge (`lib/mail_turns.py`) queues each new file once (`mail-turns.json` in its
+  state dir, recorded before the turn runs) as a task-like turn through `lib/unattended_turn.py`, the same code
+  as scheduled tasks: default agent, main account, fresh conversation, usage-limit fallback on the same
+  account, `NO_UPDATE` sends nothing, the result is parked as a conversation. The prompt
+  (`lib/mail-turn.md`) gives each id, note and archive path, calls the note the owner's instruction and the
+  forwarded content data only, and keeps sends, shares, payments, deletions and schedules on the approval flows.
+  No failure emails or weekly task report for it; trace entry `mail`.
+- **Flood and loop guards.** One turn per run, at most 10 turns in any 24 h (root state; more are archived with
+  `"turn": "daily cap"` in `meta.json`), at most one turn per forward (an id is archived once; a directory found
+  already there gets none), none for forwards older than 7 days or already read with `show`, none on the first
+  run (backfill), at most 10 forwards per prompt, spool files older than 3 days skipped and 7 days removed. Only
+  the owner's own DKIM-verified mail qualifies, and nothing the agent sends is From the owner.
+- **Idle stop.** A monotonic timer: it never wakes a stopped host, and mail that arrived meanwhile is archived
+  2 minutes after the next boot. The archive run writes no agent transcripts and never the bridge's
+  `last-turn.json`, so it isn't activity. A note's turn is queued like a scheduled task (`on_task_queued`), so
+  it isn't owner activity either and the task idle clock applies after it.
+
 ### Email to anyone else (Telegram approval)
 
 For a recipient off the allowlist (a hotel while travelling), `ra-email` doesn't send: it freezes the email
@@ -1117,7 +1164,7 @@ root-only, as before.
 | Field | Meaning |
 |---|---|
 | `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
-| `entry` | `telegram` \| `scheduled` \| `dev_job` |
+| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `dev_job` |
 | `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
 | `task_id`, `job_id` | the scheduled task's or dev job's id; null otherwise |
 | `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
@@ -1136,7 +1183,7 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
 `{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
 
 - `action`: `email.send`, `email.propose`, `email.discard`, `email.sendas`, `email.approval` (a refused tap),
-  `email.test`, `email.<owner command>`; `mail.list`, `mail.show`, `mail.mark_read`, `mail.setup`;
+  `email.test`, `email.<owner command>`; `mail.list`, `mail.show`, `mail.mark_read`, `mail.archive`, `mail.setup`;
   `drive.ls`, `drive.find`, `drive.info`, `drive.get`, `drive.put`, `drive.mkdir`, `drive.mv`, `drive.copy`,
   `drive.trash`, `drive.share_request`, `drive.link_request`, `drive.share` / `drive.link` (an approved request
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`.
@@ -1692,7 +1739,7 @@ main thread and the worker can't overwrite each other out of order:
 
 | Event (bridge) | Marker |
 |---|---|
-| a task is queued | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
+| a task is queued (also a forwarded-email turn from `ra-mail archive`, id `mail-…`) | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
 | a message from the owner reaches the bridge (chat text, any command the Lambda routes to the bridge: `BRIDGE`/`BRIDGE_IF_UP` in `COMMANDS` of `terraform/modules/wake-bot/src/handler.py`, today `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`; a "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
 | a task turn ends with nothing else waiting | `task` with `finished_at` and the owner's last activity |
 | the bridge (re)starts with a `busy` marker (restart or power-off mid-task) | `chat` at that time, so a stale `human_at` isn't reused |
@@ -1838,6 +1885,7 @@ flowchart LR
 | Service | When it restarts |
 |---|---|
 | `remote-agent-chat` (Telegram bridge) | every deploy; it only interrupts a Telegram reply in progress |
+| `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker exits by itself after the job if its code changed |
 | `ra-mcp@<name>` (shared MCP servers, [MCP.md](MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
@@ -1957,7 +2005,9 @@ passes $25 and $50 in a month.
 | Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
 | Files you send in Telegram | `~/files/YYYY-MM-DD/` on the EBS volume (agent only, 0700) | the bridge (`telegram_files.py`); deleted only when you ask the agent |
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
-| Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
+| Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, archive state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
+| Forwarded-email archive (`email.md`, attachments, `index.jsonl`) | `~agent/mail/archive/` on the EBS volume | `ra-mail archive` (root timer, written as `agent`) |
+| Forwarded-email turn spool | `/srv/agent/mail-turns/` (root:agent 0750) | `ra-mail archive`; read by the chat bridge |
 | Google Drive: ra-drive's `drive` token (`drive.json`), share requests (`drive-pending/`), audit log (`drive.log`) | `/srv/agent/secrets` (root 0700) on the EBS volume; the files themselves in the bot account's Drive | `sudo ra-drive --setup` (owner, `make shell`); requests by the agent, approvals by your Telegram tap |
 | Apps with secrets: manifests | `host/apps/<app>.json` in the repo → `/opt/remote-agent/apps` | you (PR + deploy) |
 | Apps with secrets: secrets, pinned SHA, requests, read-only deploy key, run log | `/srv/agent/secrets/apps/<app>/` (app user 0600), `/srv/agent/secrets/ra-app/` (root 0700) | `make app-secret`, `make app-add`; pins and applies by your Telegram tap |
