@@ -203,7 +203,7 @@ the interactive Codex tmux session currently gets only the shared instructions s
 
 ```mermaid
 flowchart LR
-  subgraph mem["~/agent-memory/ (private, never in the repo)"]
+  subgraph mem["~/agent-memory/ (private; only the nightly backup commits it)"]
     idx["MEMORY.md<br/>one line per memory"]
     facts["&lt;name&gt;.md<br/>one fact each, frontmatter"]
     instr["INSTRUCTIONS.md<br/>owner's instructions"]
@@ -212,6 +212,9 @@ flowchart LR
   claude -.->|"~/.claude/CLAUDE.md (symlink)"| instr
   codex["codex & other providers<br/>(provider_chat)"] -->|"RA_INSTRUCTIONS + lib/agent-memory.md<br/>+ current MEMORY.md; --add-dir"| mem
   codex -.->|"~/.codex/AGENTS.md (symlink)"| instr
+  timer["remote-agent-memory-backup.timer<br/>23:30 America/Los_Angeles, Persistent"] -->|"lib/memory-backup.sh: rsync"| clone["~/workspace/remote-agent-memory<br/>(clone, write deploy key)"]
+  mem -.-> timer
+  clone -->|"git push main (ff only)"| gh["GitHub: private remote-agent-memory"]
 ```
 
 - `agentctl install` runs `lib/shared-memory.sh` as the agent user (idempotent): creates the folder, sets
@@ -229,6 +232,25 @@ flowchart LR
   for the dev agent of a job (`lib/agent_memory.py`). A provider opts out by defining
   `provider_native_memory` in its `provider.sh` (claude does). A sandboxed CLI must make `$(memory_dir)`
   writable: codex adds `--add-dir ~/agent-memory` in `workspace-write`; read-only reviewers can only read it.
+- **Boundary:** memory is the owner's preferences and working context (how they like agents to work,
+  corrections, standing decisions, ongoing projects with agents, pointers). Diaries, learning and reading
+  notes, reflections belong in the `my-vault` vault; memory holds only pointers to them. The rule is in
+  `lib/agent-memory.md` and the folder's `README.md`.
+- **Nightly backup** (`lib/memory-backup.sh`, `systemd/remote-agent-memory-backup.{service,timer}`, as the
+  agent user, no LLM): at 23:30 America/Los_Angeles (`Persistent=true`: a run missed while the host was
+  stopped runs at the next boot) it creates `README.md` in the folder if absent (`lib/agent-memory-readme.md`:
+  format, boundary, how any agent CLI consumes it; never overwritten), fast-forwards the clone
+  `~/workspace/remote-agent-memory` (made by `ra-repo`, write deploy key in `core.sshCommand`), rsyncs the folder
+  into it (`--delete`; `.git`, `.gitignore`, `.migration/` excluded), writes `.gitignore` (`.migration/`,
+  editor/tmp files), stages, unstages files matching simple secret patterns (logged by name), commits
+  `sync YYYY-MM-DD: N changed` when something changed and pushes `main` when ahead. Never force-pushes: a
+  diverged clone fails and waits for a hand fix. Missing clone: logs "remote not set up", exits 0. The last
+  result is in `~/.local/state/remote-agent/memory-backup.status` (`agentctl status`; `agentctl memory-backup`
+  runs it now). Idle auto-stop: it writes no transcripts and takes seconds, so it never counts as activity.
+- **Why a separate clone, not `git init` in `~/agent-memory`:** the live folder stays a plain folder, so agents
+  (whose rules say never commit memory) can't commit or push it by accident, Codex's sandbox rule for a
+  writable root's `.git` doesn't apply, and the clone is the standard `ra-repo`/`agentctl clone` layout with
+  its deploy key. The cost is a second copy of a few KB. Backup is one way: the live folder always wins.
 
 ### Shared MCP servers (extra tools for every agent)
 
@@ -1782,7 +1804,8 @@ flowchart LR
 
 The build steps live in `terraform/modules/deployer/deploy.sh`, embedded in the CodeBuild project, not in the
 commit being deployed. The deploy role can only touch this project's resources. Every prod IAM role carries the
-`remote-agent-boundary` permissions boundary, which the deployer can't change.
+`remote-agent-boundary` permissions boundary, which the deployer can't change, except the DLM snapshot role:
+without the boundary the deployer can't edit it at all, and the boundary needs no snapshot rights.
 
 cloud-init only runs on an instance's first boot (packages, mount the data volume, fetch the bundle).
 Everything after that goes through `make deploy`.
@@ -1803,7 +1826,8 @@ Everything after that goes through `make deploy`.
 | Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
 | Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
-| Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything |
+| Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host, read the DLM snapshot policy | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything, create or change the snapshot policy |
+| DLM role (`remote-agent-dlm`, AWS managed `AWSDataLifecycleManagerServiceRole`, assumed only by `dlm.amazonaws.com`) | create, tag and delete EBS snapshots for the daily policy on the `Backup`-tagged data volume | be assumed by the host or anyone else; it has no permissions boundary, so a Telegram deploy can't edit it |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
 need your Confirm tap (the one exception, follow-ups, is bounded and announced instead: a prompt-injected
@@ -1828,6 +1852,7 @@ us-west-2, on-demand prices, November 2026.
 | EventBridge Scheduler | free tier: 14M invocations/month | — |
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
+| EBS snapshots of the data volume (DLM daily, keep 7) | $0.05/GB-month of stored, changed blocks (incremental) ≈ **$0.25–0.75/mo** | always (once applied) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
@@ -1855,6 +1880,8 @@ passes $25 and $50 in a month.
 |---|---|---|
 | Terraform state | S3 `remote-agent-tfstate-<account>` | `make bootstrap` |
 | Instance, VPC, IAM, EBS, S3 bundle, SSM config | `terraform/modules/agent-host` | `make apply` |
+| Daily data volume snapshots (DLM policy + role) | `terraform/modules/agent-host/snapshots.tf` | `make apply` (laptop) |
+| Memory backup clone / repo | `~/workspace/remote-agent-memory` → GitHub private `remote-agent-memory` | `ra-repo` + Create tap; pushed by `remote-agent-memory-backup.timer` |
 | Lambda, Function URL, SQS, Scheduler group + role | `terraform/modules/wake-bot` | `make apply` |
 | Bot token, webhook secret, Shortcut token | SSM `/remote-agent-wake/secrets/*` (SecureString) | `make telegram-setup`, `make wake-shortcut` |
 | Email approval key (Lambda-only in SSM + root copy on the host) | SSM `/remote-agent-wake/secrets/email-approval-key`, `/srv/agent/secrets/approval.key` | `make email-approval-key` |
