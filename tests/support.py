@@ -31,6 +31,13 @@ WAKE_BOT_SRC = ROOT / "terraform/modules/wake-bot/src"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
+# The root ra-* tools' shared code (host/rootlib/ra_common), imported from the repo before any tool is loaded:
+# a tool's loader then uses it as it is instead of checking and importing /usr/local/lib/remote-agent.
+ROOTLIB = ROOT / "host/rootlib"
+if str(ROOTLIB) not in sys.path:
+    sys.path.insert(0, str(ROOTLIB))
+import ra_common.trace  # noqa: E402
+
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID"):
     os.environ.pop(_var, None)
 
@@ -45,6 +52,7 @@ if _guard:
 TRACES = tempfile.mkdtemp(prefix="ra-traces-")
 atexit.register(shutil.rmtree, TRACES, True)
 os.environ["RA_TRACES"] = TRACES
+ra_common.trace.TRACE_DIR = os.path.join(TRACES, "actions")  # the root tools' action events
 
 
 # Scheduled-task failure alerts (lib/task_alerts.py): any test that runs a failing task through the
@@ -91,10 +99,20 @@ _isolate_mail_turns()
 
 
 def point_traces(mod):
-    """A loaded root tool (ra-email, ra-mail, ra-drive) writes its action events under TRACES."""
-    if hasattr(mod, "TRACE_DIR"):
-        mod.TRACE_DIR = os.path.join(TRACES, "actions")
+    """A loaded root tool writes its action events under TRACES (ra_common.trace.TRACE_DIR, set above)."""
+    assert ra_common.trace.TRACE_DIR == os.path.join(TRACES, "actions")
     return mod
+
+
+# Runs a root tool's file as `python3 -I <tool> ARGS...` would, with host/rootlib's ra_common imported first
+# (the loader then skips /usr/local/lib/remote-agent, which a dev machine or CI doesn't have).
+TOOL_BOOT = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); import ra_common; sys.argv = sys.argv[2:]; "
+             "runpy.run_path(sys.argv[0], run_name='__main__')")
+
+
+def tool_argv(script, *args):
+    """argv for subprocess: the root tool `script` with `args`, isolated (-I) like under sudo."""
+    return [sys.executable, "-I", "-c", TOOL_BOOT, str(ROOTLIB), str(script), *args]
 
 
 def add_wake_bot_src():

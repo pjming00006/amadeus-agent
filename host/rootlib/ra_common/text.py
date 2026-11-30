@@ -1,0 +1,29 @@
+"""Untrusted text the owner reads (previews, names, app output) and sizes, shared by the root ra-* tools."""
+
+import unicodedata
+
+BIDI_CONTROLS = frozenset("؜‎‏‪‫‬‭‮⁦⁧⁨⁩")
+INVISIBLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2060, 0x206F),
+                    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+                    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+
+
+def hidden_char(c, lines=False):
+    """True for characters the owner can't see: controls, format characters (zero-width space/joiners,
+    U+FEFF, soft hyphen, tag characters, bidi controls), variation selectors and other default-ignorables,
+    separators, surrogates, private-use and unassigned. lines=True (email bodies): newline and tab are fine;
+    otherwise (one-line names) they count as hidden too."""
+    if lines and c in "\n\t":
+        return False
+    if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or c in BIDI_CONTROLS:
+        return True
+    o = ord(c)
+    return any(lo <= o <= hi for lo, hi in INVISIBLE_RANGES)
+
+
+def size_text(n):
+    """1234 -> "1 KB"; None -> "-"."""
+    if n is None:
+        return "-"
+    n = int(n)
+    return f"{n} B" if n < 1024 else f"{n / 1024:.0f} KB" if n < 1024 * 1024 else f"{n / (1024 * 1024):.1f} MB"
