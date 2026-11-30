@@ -66,7 +66,7 @@ class GitHubAuth:
     """Who a job talks to GitHub as: the GitHub App bot, else the owner's PAT, else nobody (links only).
 
     One per job. App installation tokens are minted per job and re-minted when older than
-    APP_TOKEN_MAX_AGE, so a 60-min job never uses an expired one."""
+    APP_TOKEN_MAX_AGE, so a long job never uses an expired one."""
 
     def __init__(self, repo, note=log):
         self.repo, self.note = repo, note
@@ -135,7 +135,7 @@ class GitHubAuth:
 
 
 class GitHub:
-    """PR calls for one repo (open, update the description, post the review), with a GitHubAuth's token."""
+    """PR calls for one repo (open, look up, update the description, post the review), with a GitHubAuth's token."""
 
     def __init__(self, auth, repo):
         self.auth, self.repo = auth, repo
@@ -153,3 +153,24 @@ class GitHub:
         # A COMMENT review: GitHub doesn't let a PR's author approve or block their own PR, and the
         # identity posting the review (the App bot, or the owner with the PAT fallback) also opened it.
         return self.call("POST", f"/pulls/{number}/reviews", {"event": "COMMENT", "body": body})
+
+    def get_pr(self, number):
+        return self.call("GET", f"/pulls/{int(number)}")
+
+    def open_pr_for(self, branch):
+        """The open PR whose head is `branch` of this repo (not a fork), or None."""
+        owner = self.repo.split("/", 1)[0]
+        query = urllib.parse.urlencode({"head": f"{owner}:{branch}", "state": "open"})
+        prs = self.call("GET", f"/pulls?{query}") or []
+        return prs[0] if prs else None
+
+    def last_comment(self, number):
+        """Body of the newest non-empty review or conversation comment on PR `number`, or None.
+        The newest 100 of each (GitHub lists them oldest first; the last page is enough for a job's PR)."""
+        found = []
+        for path, stamp in ((f"/pulls/{int(number)}/reviews?per_page=100", "submitted_at"),
+                            (f"/issues/{int(number)}/comments?per_page=100", "created_at")):
+            for c in self.call("GET", path) or []:
+                if (c.get("body") or "").strip():
+                    found.append((c.get(stamp) or "", c["body"].strip()))
+        return max(found)[1] if found else None

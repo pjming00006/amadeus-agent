@@ -61,5 +61,34 @@ class GitHubAuthTest(unittest.TestCase):
                 self.assertEqual(auth.token(), "t2")
 
 
+class GitHubPrLookupTest(unittest.TestCase):
+    """GitHub.open_pr_for / last_comment (continued dev jobs) against a fake github_request."""
+
+    def gh(self, answers):
+        self.paths = []
+
+        def request(method, url, token, body=None):
+            self.paths.append((method, url))
+            return answers.get(url.split("?")[0].removeprefix("/repos/owner/repo"))
+        auth = mock.Mock(token=lambda: "t")
+        p = mock.patch.object(github_auth, "github_request", request)
+        p.start()
+        self.addCleanup(p.stop)
+        return github_auth.GitHub(auth, "owner/repo")
+
+    def test_open_pr_for_looks_up_the_head_branch_of_this_repo(self):
+        gh = self.gh({"/pulls": [{"number": 49}]})
+        self.assertEqual(gh.open_pr_for("agent/x-abc123"), {"number": 49})
+        self.assertEqual(self.paths, [("GET", "/repos/owner/repo/pulls?head=owner%3Aagent%2Fx-abc123&state=open")])
+        self.assertIsNone(self.gh({"/pulls": []}).open_pr_for("agent/x-abc123"))
+
+    def test_last_comment_is_the_newest_review_or_comment(self):
+        gh = self.gh({"/pulls/49/reviews": [{"body": "old review", "submitted_at": "2026-11-28T10:00:00Z"},
+                                            {"body": "", "submitted_at": "2026-11-30T10:00:00Z"}],
+                      "/issues/49/comments": [{"body": "newer note", "created_at": "2026-11-29T10:00:00Z"}]})
+        self.assertEqual(gh.last_comment(49), "newer note")
+        self.assertIsNone(self.gh({}).last_comment(49))
+
+
 if __name__ == "__main__":
     unittest.main()

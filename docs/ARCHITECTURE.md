@@ -451,6 +451,27 @@ AGENTS.md / CLAUDE.md / README and follow (or, for the reviewer, check against) 
 such as remote-agent's deploy/restart notes for the PR description, live there ("Dev jobs on this repo" in
 remote-agent's AGENTS.md).
 
+**Deadline and salvage.** `JOB_TIMEOUT` (120 min) covers the whole job: the first dev turn and every
+review and fix round. A big change can need most of it (PR #49: dev 28 min, review/fix round 1 24 min,
+review 2 until minute 57). When a dev or fix turn hits the deadline, or the usage limit, `run_job` calls
+`Runner.salvage()` before cleanup: commits since the last push go to the job branch (deploy key, as after
+a fix round); uncommitted files are only counted ("N uncommitted file(s) discarded"), never committed for
+the agent. If there's a PR, it gets a comment (where it stopped, what was pushed, the last review findings,
+the `agent-dev --continue` command) and, after a fix push, a description with a note on top that it
+predates those commits. A review turn that times out only gets the comment. The Telegram failure message
+adds `Salvaged:` and the link. Salvage errors go to the job log and never replace the job's own error.
+`/stopjob` (cancel) doesn't salvage: it stops at once, as before.
+
+**Continuing a PR.** `agent-dev start --continue PR_OR_BRANCH` queues a job with `continues` set. The
+worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
+branch that is on origin (never the default branch), checks the branch out in the job's worktree (a local
+branch left by an earlier job is kept if it's ahead, and pushed), and reuses the branch's open PR (looked
+up by head branch; with none, a compare link: it never opens a new PR). There's no first dev turn: review
+round 1 looks at the branch tip, told it's a continued PR, with the PR's last review or comment (cut at
+3,000 characters) and its current description. `git merge-tree` checks for conflicts with the default
+branch; if any, the review prompt and a PR comment list the files (the job doesn't rebase). From there it's
+the usual fix/review loop. `--task` defaults to the task of the newest job on that PR or branch.
+
 **Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
 commits that aren't on origin (a failed push), so no work is lost. The remote branch, and its PR, always stay.

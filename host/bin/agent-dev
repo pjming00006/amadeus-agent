@@ -2,6 +2,7 @@
 """agent-dev: hand a code change to a background dev job (lib/dev_jobs.py).
 
   agent-dev start --repo NAME --task TEXT [--title TEXT] [--agent NAME] [--account main|alt]
+  agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT] [--title TEXT] [...]
   agent-dev list
   agent-dev show ID
   agent-dev cancel ID
@@ -10,6 +11,10 @@ NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
 opens a PR, and a reviewer agent reviews it (up to 3 rounds). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
+
+--continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
+timed out: the job works on that branch and PR and starts with a review of the branch tip. --task
+defaults to the task of the earlier job on that PR/branch (required when there's none).
 
 --account picks the login the job runs on (lib/accounts.py); default: the account of the
 Telegram chat that queues it (RA_ACCOUNT), when the agent has it, else personal. It's stored in
@@ -42,15 +47,34 @@ def cmd_start(a):
         accounts.require_logged_in(agent, account)
     except ValueError as e:
         sys.exit(f"error: {e}")
+    task, title, cont = (a.task or "").strip(), (a.title or "").strip(), None
+    if a.continue_ref:
+        try:
+            cont = dj.parse_continue_ref(a.continue_ref)
+        except ValueError as e:
+            sys.exit(f"error: {e}")
+        earlier = dj.find_earlier_job(dj.list_jobs(), a.repo, cont)
+        if earlier:
+            # A PR number known from an earlier job: check its branch now rather than in the worker.
+            if cont.get("pr") and earlier.get("branch"):
+                cont["branch"] = earlier["branch"]
+            task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
+        if not task:
+            sys.exit(f"error: no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
+    elif not task:
+        sys.exit("error: --task is required (or --continue an existing PR or branch)")
     alphabet = string.ascii_lowercase + string.digits
     job_id = "".join(secrets.choice(alphabet) for _ in range(6))
-    job = {"id": job_id, "repo": a.repo, "task": a.task.strip(), "title": (a.title or "").strip()[:70],
+    job = {"id": job_id, "repo": a.repo, "task": task, "title": title[:70],
            "agent": agent, "account": account, "chat_id": os.environ.get("RA_CHAT_ID") or None,
            "status": "queued", "created": dj.now_iso()}
+    if cont:
+        job["continues"] = cont
     dj.save_job(job)
     ahead = [j for j in dj.list_jobs() if j["status"] in ("queued", "running") and j["id"] != job_id]
     where = f"{len(ahead)} job(s) ahead" if ahead else "starts within seconds"
-    print(f"queued job {job_id} on {accounts.label(agent, account)} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
+    what = f" continuing {dj.continues_label(cont)}" if cont else ""
+    print(f"queued job {job_id}{what} on {accounts.label(agent, account)} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
 
 
 def main():
@@ -58,7 +82,10 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start", help="queue a dev job")
     s.add_argument("--repo", required=True, help="clone name under ~/workspace")
-    s.add_argument("--task", required=True, help="self-contained description of the change")
+    s.add_argument("--task", help="self-contained description of the change (with --continue: default "
+                                   "the earlier job's task)")
+    s.add_argument("--continue", dest="continue_ref", metavar="PR_OR_BRANCH",
+                   help="continue an existing PR (number) or agent/* branch instead of starting a new one")
     s.add_argument("--title", help="short PR title")
     s.add_argument("--agent", help="provider to use (default: the host's provider)")
     s.add_argument("--account", choices=accounts.ACCOUNTS,

@@ -97,6 +97,13 @@ class PrBodyTest(unittest.TestCase):
         r.refresh_pr_body(None, None, GOOD)  # no GitHub access: nothing to do
 
 
+    def test_note_on_top_and_body_read_back_from_github(self):
+        full = dj.pr_body(GOOD, JOB, note="⚠️ Timed out.")
+        self.assertTrue(full.startswith("> ⚠️ Timed out.\n\n## Why"))
+        # A body read back from the PR (a continued job) loses the note, task block and footer again.
+        self.assertEqual(dj.extract_pr_body(full), GOOD)
+        self.assertEqual(dj.pr_body(full, JOB).count(dj.PR_FOOTER), 1)
+
 class FixRoundTest(unittest.TestCase):
     """Runner.publish_fix: push only new commits, update the PR description either way."""
 
