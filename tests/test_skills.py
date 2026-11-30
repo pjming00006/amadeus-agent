@@ -1,7 +1,8 @@
 """lib/skills.py: repo skills (host/skills/<name>/) installed into every provider's skills dir,
 idempotent, replacing a hand-made copy/symlink safely (backup when it differs), never touching
 other skills (claude.ai's synced/, codex's .system/). Plus the repo's own skills: valid and
-executable scripts, and award-trip-search's rank_trips.py ranking and output formats.
+executable scripts, award-trip-search's rank_trips.py ranking and output formats, and
+flight-price-baseline's summarize_fares.py summary.
 """
 
 import os
@@ -206,7 +207,7 @@ class StatusAndCliTest(TempRoot):
         p = subprocess.run([sys.executable, "-I", str(LIB / "skills.py"), "status", "claude", "codex"],
                            capture_output=True, text=True, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(p.stdout.count(" ok\n"), 2, p.stdout)
+        self.assertEqual(p.stdout.count(" ok\n"), 2 * len(skills.repo_skills()), p.stdout)
 
 
 class WiringTest(unittest.TestCase):
@@ -307,3 +308,41 @@ class RankTripsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+SUMMARIZE = ROOT / "host/skills/flight-price-baseline/scripts/summarize_fares.py"
+
+
+class SummarizeFaresTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tsv = pathlib.Path(tmp.name) / "fares.tsv"
+
+    def run_it(self, rows, *args):
+        self.tsv.write_text("route\tdepart\treturn\tprice\n" + rows)
+        p = subprocess.run([sys.executable, "-I", str(SUMMARIZE), str(self.tsv), "--asof", "2026-11-29 23:10 PT",
+                            *args], capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout
+
+    def test_months_gaps_rule_of_thumb_and_raw_rows(self):
+        rows = ("HNL\t2026-12-02\t2026-12-08\t667\n"
+                "HNL\t2026-12-30\t2027-01-05\t491\n"
+                "HNL\t2026-12-30\t2027-01-05\t520\n"      # duplicate: lowest kept
+                "HNL\t2027-02-10\t2027-02-16\t317\n"
+                "DEN\t2027-01-19\t2027-01-23\t122\n")
+        out = self.run_it(rows, "--start", "2026-12-01", "--end", "2027-02-28",
+                          "--label", "HNL=Honolulu (HNL), 6-night round trip")
+        self.assertIn("## Honolulu (HNL), 6-night round trip (as of 2026-11-29 23:10 PT)", out)
+        self.assertIn("- **Dec 2026:** $491–667, typical $579 (2 dates). Cheapest: 12/30–1/5 $491, 12/2–12/8 $667",
+                      out)
+        self.assertIn("**No data for:** Jan 2027", out)
+        self.assertIn("**Cheapest overall:** 2/10–2/16 **$317**", out)
+        self.assertIn("> 2026-12-30 2027-01-05 491", out)
+        self.assertNotIn(" 520", out)
+        self.assertLess(out.index("## Honolulu"), out.index("## DEN"), "routes in input order")
+        self.assertIn("**No data for:** Dec 2026, Feb 2027", out.split("## DEN")[1])
+
+    def test_no_rows(self):
+        self.assertIn("NO_RESULTS", self.run_it(""))
