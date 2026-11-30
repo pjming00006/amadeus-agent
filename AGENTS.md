@@ -16,7 +16,7 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
 terraform/bootstrap/        state bucket (local state, run once)
 terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs.tf, files split by concern
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
-                            prod = agent host + wake bot; account = account-wide guardrails (budget alerts);
+                            prod = agent host (+ daily DLM snapshots of the data volume) + wake bot; account = account-wide guardrails (budget alerts);
                             deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
@@ -46,6 +46,9 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
+host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspace/remote-agent-memory (push, never
+                            force; secret-looking files held back); systemd/remote-agent-memory-backup.timer, no LLM;
+                            seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
 host/lib/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
 host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);

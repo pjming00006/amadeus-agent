@@ -89,3 +89,25 @@ variable "permissions_boundary" {
   type        = string
   default     = null
 }
+
+variable "data_snapshot_keep" {
+  description = "Daily EBS snapshots of the data volume to keep (AWS Data Lifecycle Manager). 0 = no snapshots."
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.data_snapshot_keep >= 0 && var.data_snapshot_keep <= 1000 && floor(var.data_snapshot_keep) == var.data_snapshot_keep
+    error_message = "data_snapshot_keep must be a whole number from 0 to 1000."
+  }
+}
+
+variable "data_snapshot_time_utc" {
+  description = "Time of day (UTC, HH:MM) DLM starts the daily data volume snapshot. 10:00 UTC = 2-3 am Pacific."
+  type        = string
+  default     = "10:00"
+
+  validation {
+    condition     = can(regex("^([01][0-9]|2[0-3]):[0-5][0-9]$", var.data_snapshot_time_utc))
+    error_message = "data_snapshot_time_utc must be HH:MM (UTC)."
+  }
+}
