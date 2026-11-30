@@ -1513,6 +1513,9 @@ plain text. Buttons go on the last message either way.
 
 ### How system messages look
 
+The rules (titles, labels, emoji meanings, buttons, times) are in [STYLE.md](STYLE.md); this is how the code
+implements them.
+
 Everything the system itself sends (command answers, notices, approvals, task/deploy/dev-job updates, button
 results; not the agents' replies) is English and has one shape, defined in `telegram_format.py` ("System
 messages") and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/src/tgfmt.py`:
