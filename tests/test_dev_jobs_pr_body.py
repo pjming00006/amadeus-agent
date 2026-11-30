@@ -3,22 +3,13 @@
 import unittest
 
 import support  # noqa: F401  (sys.path, no __pycache__ in host/)
+from support import FakeGitHub
 import dev_jobs as dj  # noqa: E402
 
 JOB = {"id": "abc123", "task": "Make the thing do X."}
 GOOD = ("## Why\nX was missing.\n\n## What\n- host/lib/x.py: does X\n\n"
         "## Validation\n- `make validate`: passed\n- not run against real AWS\n\n"
         "## Deployment\n`/deploy <merge sha>` after merge; restarts the chat bridge only.")
-
-
-class FakeGitHub:
-    def __init__(self, fail=False):
-        self.patched, self.fail = [], fail
-
-    def update_pr_body(self, number, body):
-        if self.fail:
-            raise dj.JobError("GitHub PATCH /pulls/7: 500")
-        self.patched.append((number, body))
 
 
 class FakeRunner:
@@ -84,15 +75,15 @@ class PrBodyTest(unittest.TestCase):
     def test_refresh_patches_pr(self):
         r, gh = FakeRunner(), FakeGitHub()
         r.refresh_pr_body(gh, 7, "Fixed it.\n\n" + GOOD)
-        self.assertEqual(len(gh.patched), 1)
-        self.assertEqual(gh.patched[0][0], 7)
-        self.assertTrue(gh.patched[0][1].startswith("## Why"))
+        self.assertEqual(len(gh.bodies()), 1)
+        self.assertEqual(gh.bodies()[0][0], 7)
+        self.assertTrue(gh.bodies()[0][1].startswith("## Why"))
 
     def test_refresh_keeps_body_without_format_or_on_error(self):
         r, gh = FakeRunner(), FakeGitHub()
         r.refresh_pr_body(gh, 7, "Fixed it.")
-        self.assertEqual(gh.patched, [])
-        r.refresh_pr_body(FakeGitHub(fail=True), 7, GOOD)  # must not raise
+        self.assertEqual(gh.bodies(), [])
+        r.refresh_pr_body(FakeGitHub(fail_body=dj.JobError("GitHub PATCH /pulls/7: 500")), 7, GOOD)  # must not raise
         self.assertIn("couldn't update the PR description", r.notes[-1])
         r.refresh_pr_body(None, None, GOOD)  # no GitHub access: nothing to do
 
@@ -119,7 +110,7 @@ class FixRoundTest(unittest.TestCase):
             r.publish_fix("/wt", "agent/b", "old", gh, 7, reply)
         finally:
             dj.git = orig
-        return [c for c in calls if c[0] == "push"], gh.patched
+        return [c for c in calls if c[0] == "push"], gh.bodies()
 
     def test_description_only_fix(self):
         pushes, patched = self.run_fix("old", "Fixed the Deployment section.\n\n" + GOOD)

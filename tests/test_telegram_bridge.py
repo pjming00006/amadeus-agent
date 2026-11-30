@@ -12,6 +12,7 @@ import time
 import unittest
 
 import support
+from support import FakeTelegram
 
 # The bridge creates boto3 clients at import time; a stub keeps the test offline.
 support.stub_boto3()
@@ -62,21 +63,6 @@ class FakeSQS:
     def delete_message(self, QueueUrl, ReceiptHandle):
         with self.lock:
             self.messages.pop(self.handles[ReceiptHandle], None)
-
-
-class FakeTelegram:
-    def __init__(self):
-        self.sent = []  # (monotonic time, chat_id, text)
-
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
-        self.sent.append((time.monotonic(), chat_id, text))
-        self.buttons = buttons
-
-    def typing_while(self, chat_id, stop):
-        stop.wait()
-
-    def texts(self):
-        return [t for _, _, t in self.sent]
 
 
 class BridgeTest(unittest.TestCase):

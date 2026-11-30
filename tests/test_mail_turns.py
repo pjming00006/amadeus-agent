@@ -16,7 +16,7 @@ support.stub_boto3()
 import idle_stop  # noqa: E402
 import mail_turns  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
-from test_conversations import FakeTelegram  # noqa: E402
+from support import FakeTelegram  # noqa: E402
 
 OWNER = "42"
 NOW = 1795000000
@@ -86,7 +86,7 @@ class BridgeTest(Base):
                      "logged_in": lambda agent, account="main": True, "run_agent": self.fake_agent}.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
-        self.tg = FakeTelegram()
+        self.tg = FakeTelegram(ids=True)
         self.marker = support.MAIL_TURNS / "last-turn.json"
         idle_stop.write_marker(self.marker, {"kind": "chat", "at": NOW - 600})
         self.bridge = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,

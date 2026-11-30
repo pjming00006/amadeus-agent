@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 
 import support
+from support import FakeSSM
 from test_ra_email import OWNER, Base, ra
 
 REAL_INVOKE_BOT = ra.invoke_bot  # Base replaces it with FakeBot
@@ -44,22 +45,6 @@ def lambda_modules():
 HOTEL = "reservations@hotel.example"
 KEY = "ab" * 32
 OWNER_TG = "42"
-
-
-class ParameterNotFound(Exception):
-    pass
-
-
-class FakeSSM:
-    exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound)
-
-    def __init__(self, params=None):
-        self.params = dict(params or {})
-
-    def get_parameter(self, Name, WithDecryption=False):
-        if Name not in self.params:
-            raise ParameterNotFound(Name)
-        return {"Parameter": {"Value": self.params[Name]}}
 
 
 class EmailBase(Base):

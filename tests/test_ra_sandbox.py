@@ -10,8 +10,6 @@ it can't create namespaces (e.g. GitHub's runners); on the agent host they all r
 The proxy's allow path (a public address) is tested in-process with a stub resolver.
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import os
 import pathlib
@@ -23,20 +21,12 @@ import tempfile
 import threading
 import unittest
 
-from support import ROOT
+from support import ROOT, load_tool
 
 import sandbox_net
 import sandbox_review
 
 SCRIPT = ROOT / "host/bin/ra-sandbox"
-
-
-def load_tool():
-    loader = importlib.machinery.SourceFileLoader("ra_sandbox", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("ra_sandbox", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
 def bwrap_works():
@@ -237,7 +227,7 @@ class FakeRepoMixin:
 class CliTest(FakeRepoMixin, unittest.TestCase):
     def setUp(self):
         self.make_root()
-        self.mod = load_tool()
+        self.mod = load_tool("ra-sandbox")
 
     def test_github_urls(self):
         p = self.mod.parse_github

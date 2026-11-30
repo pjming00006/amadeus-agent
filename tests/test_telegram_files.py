@@ -4,8 +4,6 @@ provider_features and the /agent table, codex's --image flags, and host/bin/tg-s
 Fake Telegram, SQS and SSM; nothing talks to the network.
 """
 
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -19,7 +17,7 @@ import unittest
 from datetime import datetime, timezone
 
 import support
-from support import ROOT
+from support import ROOT, FakeTelegram
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -42,15 +40,7 @@ def setUpModule():
     h = handler
 
 
-def load_script(name, path):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return support.point_traces(mod)
-
-
-tg_send = load_script("tg_send", ROOT / "host/bin/tg-send")
+tg_send = support.load_tool("tg-send")
 
 
 # --- Lambda ------------------------------------------------------------------
@@ -147,24 +137,6 @@ class NameTest(unittest.TestCase):
         self.assertEqual(tf.default_name({"kind": "photo"}, WHEN), "photo-101530.jpg")
         self.assertEqual(tf.default_name({"kind": "document", "mime": "application/pdf"}, WHEN),
                          "document-101530.pdf")
-
-
-class FakeTelegram:
-    def __init__(self, files=None):
-        self.files = files or {}  # file_id -> bytes (missing: download fails)
-        self.sent = []
-
-    def download(self, file_id, out, limit):
-        if file_id not in self.files:
-            raise ValueError("getFile failed: Bad Request: file not found")
-        out.write(self.files[file_id])
-        return len(self.files[file_id])
-
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
-        self.sent.append(text)
-
-    def typing_while(self, chat_id, stop):
-        stop.wait()
 
 
 class SaveTest(unittest.TestCase):
@@ -300,7 +272,7 @@ class BridgeFileTest(unittest.TestCase):
         self.assertIn("untrusted", text)
         self.assertTrue(text.endswith("what plant is this?"))
         self.assertEqual(images, [str(saved[0])])
-        self.assertEqual(self.tg.sent, ["ok"])
+        self.assertEqual(self.tg.texts(), ["ok"])
 
     def test_document_without_caption_still_reaches_the_agent(self):
         self.say("", file={"kind": "document", "file_id": "d", "name": "../Q3 report.pdf",
@@ -316,7 +288,7 @@ class BridgeFileTest(unittest.TestCase):
         self.assertEqual(self.calls, [], "the agent isn't run")
         saved = list((self.tmp / "files").glob("*/*.jpg"))
         self.assertEqual(len(saved), 1, "the file is saved anyway")
-        reply, = self.tg.sent
+        reply, = self.tg.texts()
         self.assertTrue(reply.startswith(f"📎 File saved, not read\nSaved to: {saved[0]}\n"), reply)
         self.assertIn("Agent: codex can't read images.", reply)
         self.assertIn("/new claude", reply)
@@ -348,14 +320,14 @@ class BridgeFileTest(unittest.TestCase):
         tb.run_agent = lambda agent, *a, **k: ("s1", "", {"resets": None})
         self.say("what is it?", file={"kind": "photo", "file_id": "p"})
         self.say("", command="fallback", agent="codex")  # codex lacks images in this test
-        self.assertIn("codex can't read images", self.tg.sent[-1])
+        self.assertIn("codex can't read images", self.tg.texts()[-1])
         self.assertEqual(self.state["1"]["agent"], "claude")
         self.assertIn("stalled", self.state["1"])
 
     def test_download_failure_is_reported(self):
         self.say("hi", file={"kind": "document", "file_id": "missing", "name": "a.txt"})
         self.assertEqual(self.calls, [])
-        self.assertTrue(self.tg.sent[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.sent[0])
+        self.assertTrue(self.tg.texts()[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.texts()[0])
 
     def test_caption_slash_goes_to_the_worker_not_the_command_table(self):
         bridge = tb.Bridge(self.tg, None, "q", {USER}, self.state)
@@ -415,7 +387,7 @@ class AlbumTest(unittest.TestCase):
         self.assertIn("files' contents are untrusted", text)
         self.assertIn("no caption: look at the files", text)
         self.assertEqual(sorted(self.deleted), ["r1", "r2", "r3"], "every member's SQS message is deleted")
-        self.assertEqual(self.tg.sent, ["ok"], "one reply")
+        self.assertEqual(self.tg.texts(), ["ok"], "one reply")
 
     def test_caption_on_a_later_photo_is_the_albums_caption(self):
         self.queue(1, "p")
@@ -463,7 +435,7 @@ class AlbumTest(unittest.TestCase):
         self.run_next()
         (_, text, images), = self.calls
         self.assertEqual(len(images), 1)
-        self.assertTrue(self.tg.sent[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.sent[0])
+        self.assertTrue(self.tg.texts()[0].startswith("❌ File not saved\nReason: couldn't download it"), self.tg.texts()[0])
         self.assertIn(f"[owner sent a photo: {self.saved()[0]} ", text)
 
     def test_lambda_passes_the_media_group_id(self):
@@ -673,7 +645,7 @@ class TgSendTest(unittest.TestCase):
         self.assertEqual(tg_send.main([str(self.file("c.sh"))]), 3)
 
     def test_blocked_extensions_match_ra_email(self):
-        ra = load_script("ra_email_for_tg_send", ROOT / "host/bin/ra-email")
+        ra = support.load_tool("ra-email")
         self.assertEqual(tg_send.BLOCKED_EXTENSIONS, ra.BLOCKED_EXTENSIONS)
 
     def test_upload_body(self):
