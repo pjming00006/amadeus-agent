@@ -1,0 +1,43 @@
+{
+  "name": "google-flights",
+  "description": "Google Flights cash fares and schedules (unofficial, read-only): flight search, cheapest dates, explore destinations, airport lookup.",
+  "enabled": true,
+  "runtime": "python",
+  "package": "flights",
+  "version": "0.11.1",
+  "extras": ["mcp"],
+  "omit": ["ratelimit"],
+  "source": {
+    "repo": "https://github.com/punitarani/fli",
+    "commit": "f43a92d85fcab34d80ea822c6cb0870aaeb33d90",
+    "license": "MIT",
+    "verified": "2026-11-30: PyPI wheel flights-0.11.1-py3-none-any.whl (sha256 22761c1b...) unpacked: its fli/ is identical to tag v0.11.1 = commit f43a92d; console script fli-mcp = fli.mcp._entry:run (stdio). Source review: talks only to www.google.com; reads FLI_TIMEOUT, FLI_SOCS_COOKIE (built-in consent cookie default), CA bundle variables, and HOST/PORT for its HTTP mode only; no subprocess or eval. Every tool is annotated readOnlyHint=true."
+  },
+  "bin": "fli-mcp",
+  "transport": "stdio",
+  "args": [],
+  "port": 39102,
+  "env": {},
+  "secrets": [],
+  "memory_max": "400M",
+  "tools": {
+    "allow": [
+      "search_flights",
+      "search_dates",
+      "search_explore",
+      "find_airports"
+    ],
+    "deny": [
+      "get_booking_options"
+    ]
+  },
+  "providers": [
+    "claude",
+    "codex"
+  ],
+  "accounts": [
+    "main",
+    "alt"
+  ],
+  "notes": "Unofficial: scrapes Google Flights' own web endpoints (no API key, no login, no Google account). Approved by the owner on 2026-11-29 for low-volume, read-only personal use. get_booking_options is denied: broken upstream (Google now needs a browser-signed x-goog-batchexecute-bgr header, punitarani/fli#223). ratelimit is omitted: flights declares it but never imports it, and it is sdist-only (the install takes wheels only). Prices are cash fares as Google showed them at search time; each result carries a Google Flights booking_url (see docs/MCP.md, Google Flights)."
+}

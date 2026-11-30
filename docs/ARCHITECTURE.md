@@ -255,7 +255,7 @@ flowchart LR
 ### Shared MCP servers (extra tools for every agent)
 
 MCP servers give agents extra tools (read-only search of the uscardforum.com forum; seats.aero's hosted
-award search). They
+award search; Google Flights cash fares). They
 are declared once in `host/mcp/servers/<name>/server.json` and shared by every provider, account and
 context. Full guide, including how to add one: [MCP.md](MCP.md).
 
@@ -273,7 +273,8 @@ flowchart LR
   Stdio-only servers run behind the pinned stdio-to-HTTP bridge [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy):
   one child process, many clients. Hosted (`remote`) servers are only registered.
 - Pinned: Node (sha256, `host/mcp/runtimes.json`), each package (exact version + integrity +
-  `package-lock.json`, `npm ci --ignore-scripts` as `ra-mcp`), the bridge (`pip --require-hashes`). Builds go to
+  `package-lock.json`, `npm ci --ignore-scripts` as `ra-mcp`; Python servers and envs: `requirements.txt`,
+  `pip --require-hashes`, wheels only), the bridge (`pip --require-hashes`). Builds go to
   `/opt/ra-mcp/`, root-owned.
 - Registration is idempotent and removes only what it added; hand-added servers, tables and rules stay
   (a alt account sharing the main `config.toml` gets the union of both accounts' servers). It runs at
@@ -1967,7 +1968,7 @@ us-west-2, on-demand prices, November 2026.
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
-Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (about 140 MB of RAM for the first one). Monthly AWS total by how much the host is on:
+Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (RAM: about 140 MB for Nitan, 230 MB for Google Flights). Monthly AWS total by how much the host is on:
 
 | Usage pattern | Hours on / month | AWS / month | With Claude Pro |
 |---|---|---|---|
