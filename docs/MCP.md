@@ -17,6 +17,7 @@ work) and every context (Telegram chats, scheduled tasks, dev jobs, Remote Contr
 - [Troubleshooting](#troubleshooting)
 - [Nitan (uscardforum.com)](#nitan-uscardforumcom), the first server
 - [seats.aero (hosted)](#seatsaero-hosted), the first hosted server, with its OAuth login runbook
+- [Google Flights](#google-flights), the first Python server (cash fares, unofficial)
 
 ## How it works
 
@@ -121,7 +122,11 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
    `package` and `version`, so a placeholder integrity is fine until then; the registry check it runs at
    the end fails until you paste the value in). It needs
    `npm` (on the laptop, or on the host after a deploy with any node server: run it in your clone there).
-   Python servers: `"runtime": "python"`, and the script writes a hashed `requirements.txt`.
+   Python servers: `"runtime": "python"`, and the script writes a hashed `requirements.txt`. Extras go
+   in `"extras": ["mcp"]` (locked as `package[mcp]==version`). A dependency the package declares but never
+   imports, and that has no wheel, goes in `"omit"`: the script leaves it out of the lock (the install is
+   `--no-deps`, so nothing pulls it back in). pip-compile still builds an sdist's metadata, which runs its
+   `setup.py`: read it first, or run the resolve in `ra-sandbox` as for [Google Flights](#google-flights).
 
    **A node server that needs Python packages** (e.g. a helper script it spawns, like Nitan's Cloudflare
    bypass) gets its **own Python env**: add `"python": {"packages": ["curl_cffi==0.17.0"]}` (top-level
@@ -171,6 +176,8 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `executables` | no | files of this directory to mark executable in the install (the bundle zip drops modes) |
 | `memory_max` | no | systemd `MemoryMax`, default `300M` (it covers the bridge, the server and anything it spawns) |
 | `python` | no | node only: `{"packages": ["name==1.2.3", ...]}`, the server's own Python env (`{python}`), locked in `python-requirements.txt` |
+| `extras` | no | python only: the package's extras to lock with it (`["mcp"]` → `package[mcp]==version`) |
+| `omit` | no | python only: declared dependencies it never imports, left out of `requirements.txt` (e.g. sdist-only ones) |
 | `state` | no | `true`: a writable `/var/lib/ra-mcp/<name>` as `HOME` and `{state}`. Default: read-only, nothing saved |
 | `url`, `headers` | remote | the hosted server's `https://` endpoint, non-secret headers |
 | `tools.allow` | no | only these tools are auto-approved (Codex loads only these). Without it, all are |
@@ -451,3 +458,54 @@ if you can't find it), or change your password. seats.aero has an OAuth revocati
 
 Until then, prefer Codex chats (read-only scopes, Pro tools not loaded) for Pro searches, or log in only
 Codex first.
+
+## Google Flights
+
+[Fli](https://github.com/punitarani/fli) (MIT, Python, PyPI project `flights`) searches **Google Flights**
+for **cash fares** and schedules. Google has no public Flights API: Fli calls the same web endpoints the
+Google Flights page uses (scraping), with Chrome TLS impersonation (curl_cffi). **Unofficial**, approved by
+the owner on **2026-11-29** for low-volume, read-only personal use. No API key, no login, no Google account.
+
+- **Package**: `flights` **0.11.1** with its `mcp` extra (`"extras": ["mcp"]`; fastmcp 4.2.6, mcp 2.3.0,
+  curl_cffi 0.17.0), the whole tree (72 packages) hash-locked in `requirements.txt`. Checked 2026-11-30: the PyPI
+  wheel (`sha256 22761c1b…`) has a `fli/` identical to tag `v0.11.1` = commit `f43a92d`. Source review: it
+  talks only to `www.google.com`, reads only `FLI_TIMEOUT`, `FLI_SOCS_COOKIE` (Google's consent cookie; a
+  built-in default) and CA-bundle variables (plus `HOST`/`PORT` in its HTTP mode, unused here), and has no
+  subprocess or `eval`.
+- **`ratelimit` is omitted** (`"omit"`): `flights` declares it but never imports it, and it is sdist-only,
+  which the wheels-only install refuses.
+- **Transport**: stdio (`fli-mcp`) behind the bridge.
+- **Tools**: every one is annotated `readOnlyHint: true`. Allowed: `search_flights` (one-way or round trip;
+  cabin, stops, airlines, times), `search_dates` (cheapest dates in a range), `search_explore` (cheap
+  destinations from an airport), `find_airports` (local airport lookup, no network). **Denied:
+  `get_booking_options`**: broken upstream (Google now requires a browser-signed `x-goog-batchexecute-bgr`
+  header, [punitarani/fli#223](https://github.com/punitarani/fli/issues/223)). Allow it again only after an
+  upgrade that fixes it.
+- **Results** carry a Google Flights `booking_url` (per flight and per search). Agents are told to give that
+  link, say when they searched, note that prices change, use `seats-aero` for award prices, and group
+  round-trip results by outbound (each outbound repeats once per return).
+- **Live check, 2026-11-30**, in `ra-sandbox` from this host's IP, installed exactly like the host does
+  (`pip --require-hashes --no-deps --only-binary=:all:` on arm64 Python 3.12) and run behind the pinned
+  `mcp-proxy`: `search_flights` SFO→JFK one-way (22 results, 1.3 s), SJC→HNL round trip (14), SFO→NRT
+  business (8), OAK→LAS Southwest only (11); `search_dates` SFO→SEA January 2027 (30 of 31 dates priced);
+  `find_airports`. `search_explore` was refused by Google (error 13, `retryable: true`); upstream says
+  Google refuses about 40% of explore requests, so agents retry once. Only `www.google.com` was contacted.
+- **Risk**: Google can change its pages or block the host's IP at any time; then searches fail with a tool
+  error and agents fall back to web search. Upgrade Fli first (below).
+- **Cost**: ~230 MB RAM (bridge ~55 MB + server ~140-175 MB), `memory_max` 400M; ~260 MB of disk for the
+  envs; no AWS cost.
+
+### Upgrade Fli
+
+1. Check the [releases](https://github.com/punitarani/fli/releases) and the diff for new tools or env
+   variables; check whether `get_booking_options` works again (#223).
+2. Set `version`, then resolve the lock. pip-compile builds `ratelimit`'s metadata from its sdist (runs its
+   `setup.py`), so on the host run the resolve in the sandbox (`ra-sandbox fetch --ref <tag>
+   https://github.com/punitarani/fli`, then `ra-sandbox run --net on` with a venv holding the repo's
+   `pip-tools` version and `pip-compile --generate-hashes --strip-extras --allow-unsafe` on
+   `flights[mcp]==<version>`); on a laptop `scripts/mcp-lock.sh google-flights` does it directly. Either way
+   `ratelimit` must end up only as the `# ... omitted` comment (`python3 host/lib/mcp_registry.py omit
+   google-flights host/mcp/servers/google-flights/requirements.txt`).
+3. Redo the wheel-vs-tag check and update `source.commit` / `source.verified` and this section.
+4. `make validate`, merge, `/deploy <sha>`; then on the host `sudo agentctl mcp status` and the live
+   smoke test: `RA_MCP_LIVE=1 make test` (it runs one `search_flights` through the running server).
