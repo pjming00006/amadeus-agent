@@ -64,9 +64,9 @@ host/lib/conversations.py   each chat's conversations (current inline + parked) 
 host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) + its "New conversation" tap check
 host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
 host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
-                            events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with their own
-                            inline copy of the writer; tool events -> tools/ (tool_event, shell_programs), built by
-                            providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json);
+                            events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with
+                            host/rootlib/ra_common/trace.py; tool events -> tools/ (tool_event, shell_programs),
+                            built by providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json);
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
 host/lib/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
@@ -125,6 +125,12 @@ host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it
                             commit (root bare repo + own read-only deploy key); approve verbs and new commits only via
                             a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
                             redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
+host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trace.py (action events), files.py
+                            (root-only files, sudo caller, drop privileges, audit log), text.py (hidden chars,
+                            sizes). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
+                            swapped in whole) before the tools; each tool's loader block checks that path up to /
+                            (root-owned, no symlinks, not group/other-writable) before importing it.
+                            ARCHITECTURE "Root tools' shared code"
 host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in host/bin/ra-app); first: personalAccounting
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
@@ -180,6 +186,9 @@ a helper (or a near-copy with a tweak) into a new file.
 - `host/lib/tracing.py`: trace ids and events. `host/lib/github_auth.py`: GitHub identity and PR calls.
 - `host/lib/common.sh`: shell helpers for provider.sh.
 - Prompts and agent rules are Markdown files next to the code that loads them (`host/lib/*.md`), not Python strings.
+- Root tools (`ra-email`, `ra-mail`, `ra-drive`, `ra-app`, `ra-repo`) can't import `host/lib`: they share code
+  only through `host/rootlib/ra_common/` (stdlib only, imported by their loader block). Put a helper two of them
+  need there, not a copy in each tool; tool-specific wording stays in the tool as arguments.
 A new module gets a line in the Layout above (tests/test_repo_tidy.py checks host/bin; keep host/lib listed too).
 
 ## Dev jobs on this repo

@@ -25,7 +25,7 @@ import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from support import ROOT, point_traces
+from support import ROOT, point_traces, tool_argv
 
 SCRIPT = ROOT / "host/bin/ra-email"
 
@@ -713,7 +713,7 @@ class ScriptTest(unittest.TestCase):
     """The real executable: help works and it refuses without root."""
 
     def run_it(self, *args):
-        return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True,
+        return subprocess.run(tool_argv(SCRIPT, *args), capture_output=True, text=True,
                               stdin=subprocess.DEVNULL)
 
     def test_help(self):

@@ -18,6 +18,8 @@ python3 -I - "$here" "$aws" "$region" "$id" "$app" "$name" "$file" <<'PY'
 import importlib.machinery, importlib.util, secrets, subprocess, sys
 
 here, aws, region, iid, app, name, file = sys.argv[1:]
+sys.path.insert(0, f"{here}/../host/rootlib")
+import ra_common  # noqa: E402,F401 (the repo's copy: the tool's loader uses it, not /usr/local/lib)
 loader = importlib.machinery.SourceFileLoader("ra_app", f"{here}/../host/bin/ra-app")
 spec = importlib.util.spec_from_loader("ra_app", loader)
 ra = importlib.util.module_from_spec(spec)
