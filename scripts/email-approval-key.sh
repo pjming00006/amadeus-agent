@@ -24,6 +24,8 @@ python3 -I - "$here" "$aws" "$region" "$id" "$prefix/email-approval-key" "$tmp" 
 import importlib.machinery, importlib.util, json, subprocess, sys
 
 here, aws, region, iid, name, out = sys.argv[1:]
+sys.path.insert(0, f"{here}/../host/rootlib")
+import ra_common  # noqa: E402,F401 (the repo's copy: the tool's loader uses it, not /usr/local/lib)
 loader = importlib.machinery.SourceFileLoader("ra_email", f"{here}/../host/bin/ra-email")
 spec = importlib.util.spec_from_loader("ra_email", loader)
 ra = importlib.util.module_from_spec(spec)

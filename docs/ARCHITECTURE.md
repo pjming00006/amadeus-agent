@@ -500,7 +500,8 @@ flowchart LR
   is in the repo, Terraform state or SSM. `ra-email` refuses to use the directory or a file that isn't
   root-owned or is group/other-writable, or is a symlink.
 - **Enforced in the sudo'd script.** `agentctl install` copies `host/bin/ra-email` to `/usr/local/bin`
-  (root:root 755) and adds it to the agent's sudoers line next to `ra-sleep`. It runs as `python3 -I`, stdlib only.
+  (root:root 755) and adds it to the agent's sudoers line next to `ra-sleep`. It runs as `python3 -I`, stdlib only
+  (plus the root tools' [shared code](#root-tools-shared-code-ra_common), never anything from the bundle).
   Every recipient must be on the allowlist (case-insensitive, exact; default: the first entry, the owner), max 10
   per email, no Cc/Bcc; subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
   subject, addresses or attachment names, non-UTF-8 bytes and `=?` encoded words in the subject are refused (header
@@ -1041,6 +1042,36 @@ anything with its own secrets and data), and no apply step runs without your tap
 the secrets, the deploy key, the data dir or another app's anything, and can't change a manifest except through
 a remote-agent PR you merge and deploy.
 
+### Root tools' shared code (ra_common)
+
+`ra-email`, `ra-mail`, `ra-drive`, `ra-app` and `ra-repo` run as root through sudo with `python3 -I`, so they
+never import `host/lib` or anything else from the bundle or the agent's home. What they share lives in
+`host/rootlib/ra_common/` (stdlib only), and nowhere else:
+
+- `trace.py`: the action event of each run ([Tracing](#tracing)).
+- `files.py`: root-only files under `/srv/agent/secrets` (owner and mode checks, atomic writes), the sudo
+  caller (`SUDO_UID`/`SUDO_GID`), dropping to it for good, owner-only commands, the audit log lines.
+- `text.py`: hidden characters in untrusted text, sizes.
+
+How root gets it:
+
+- **Install.** `agentctl install` copies the package to `/usr/local/lib/remote-agent/ra_common` (root:root,
+  dirs 0755, files 0644) before it copies the tools to `/usr/local/bin`. A new copy is staged next to the old
+  one and swapped in with one `renameat2(RENAME_EXCHANGE)`, so a tool never sees a missing or half-copied
+  package.
+- **Load.** Each tool starts with the same small loader block (`tests/test_rootlib.py` keeps them equal). Before
+  importing, it checks `/usr/local/lib/remote-agent`, every directory above it up to `/`, and everything in the
+  package: owned by root, not a symlink, not group/other-writable (the same rules as the secrets files), and
+  only regular files and directories. Then it puts that one fixed path first on `sys.path`. If a check fails, the
+  tool stops with exit 1 and says what's wrong. No environment variable changes the path, and `-I` ignores
+  `PYTHONPATH`.
+- **Trust.** This doesn't move the trust boundary: whoever can write `/usr/local/lib` as root can already
+  replace `/usr/local/bin/ra-*`.
+- **Tests and the laptop.** Tests (`tests/support.py`) and the laptop scripts that load a tool
+  (`scripts/email-approval-key.sh`, `scripts/app-secret.sh`) import the repo's `host/rootlib` copy first. The
+  loader then uses the module that's already imported and checks nothing. Under sudo nothing can be imported
+  before the tool runs.
+
 ### Repo trust tiers
 
 | Tier | What | Access | Runs how |
@@ -1141,8 +1172,8 @@ project, role (no permissions beyond logs) and source upload. That's a new deplo
 
 Who asked for what, what it cost and what the agent did with the root tools, as JSON lines on the data volume.
 This is the one place the schema is written down (`v: 1` on every event); `host/lib/tracing.py` writes the
-agent-side events, the root tools carry their own small copy of the writer (they run as `python3 -I`, stdlib
-only, nothing imported from the bundle; `tests/test_tracing.py` checks the copies match).
+agent-side events, the root tools write theirs with `ra_common.trace` (their [shared
+code](#root-tools-shared-code-ra_common); they run as `python3 -I`, so they can't import `host/lib/tracing.py`).
 
 ```mermaid
 flowchart LR
@@ -2044,6 +2075,7 @@ passes $25 and $50 in a month.
 | Dev job PR token (fallback without the App; posts as you) | SSM `/remote-agent/secrets/github-pr-token` (SecureString) | `make github-pr-token` |
 | Shared agent memory + owner instructions (`INSTRUCTIONS.md`) | `~/agent-memory` on the EBS volume | the agents; `agentctl install` (migration, links) |
 | Files you send in Telegram | `~/files/YYYY-MM-DD/` on the EBS volume (agent only, 0700) | the bridge (`telegram_files.py`); deleted only when you ask the agent |
+| Root tools' shared code (`ra_common`) | `/usr/local/lib/remote-agent/ra_common` (root:root 0755/0644; root volume) | `agentctl install`, from `host/rootlib` |
 | Email: Gmail OAuth token, recipient allowlist (+ temporary entries), From alias, drafts, send log + rate-limit state | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-email --setup` / `--add-recipient` (owner, `make shell`); dir by `agentctl install` |
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, archive state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
 | Forwarded-email archive (`email.md`, attachments, `index.jsonl`) | `~agent/mail/archive/` on the EBS volume | `ra-mail archive` (root timer, written as `agent`) |
