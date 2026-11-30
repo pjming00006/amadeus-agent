@@ -8,6 +8,9 @@
 - RA_CLI_GUARD (a dev job's stub dir, also taken off PATH) removed
 - RA_ACCOUNT and the CLIs' config-dir variables (set when the tests run from a alt-account chat
   turn on the host) are removed, so account defaults are the same everywhere
+- lib/task_alerts.py: state files -> a temporary dir; send_email/list_tasks never run the real
+  `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
+  bridge test used to email the owner from every `make validate` on the host)
 """
 
 import atexit
@@ -41,6 +44,36 @@ if _guard:
 TRACES = tempfile.mkdtemp(prefix="ra-traces-")
 atexit.register(shutil.rmtree, TRACES, True)
 os.environ["RA_TRACES"] = TRACES
+
+
+# Scheduled-task failure alerts (lib/task_alerts.py): any test that runs a failing task through the
+# bridge (run_task) reaches Run.failed(). Without this it wrote the real
+# ~/.local/state/remote-agent/task-alerts.json and emailed the owner via the real ra-email.
+TASK_STATE = pathlib.Path(tempfile.mkdtemp(prefix="ra-task-state-"))
+atexit.register(shutil.rmtree, TASK_STATE, True)
+TASK_EMAILS = []  # (subject, body) of failure emails code under test tried to send
+
+
+def _isolate_task_alerts():
+    import task_alerts  # host/lib, stdlib + host_config only
+
+    task_alerts.STATE_DIR = TASK_STATE
+    task_alerts.ALERTS = TASK_STATE / "task-alerts.json"
+    task_alerts.REGISTRY = TASK_STATE / "tasks-seen.json"
+    real_send, real_list = task_alerts.send_email, task_alerts.list_tasks
+
+    def send_email(subject, body, runner=None):
+        if runner is None:
+            return TASK_EMAILS.append((subject, body))
+        return real_send(subject, body, runner=runner)
+
+    def list_tasks(runner=None):
+        return [] if runner is None else real_list(runner=runner)
+
+    task_alerts.send_email, task_alerts.list_tasks = send_email, list_tasks
+
+
+_isolate_task_alerts()
 
 
 def point_traces(mod):
