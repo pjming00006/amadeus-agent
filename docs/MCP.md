@@ -214,7 +214,8 @@ assumes both can be hostile:
 - **Separate, unprivileged user.** `ra-mcp` is a system user, not `agent`. The unit
   (`host/systemd/ra-mcp@.service`) adds `NoNewPrivileges`, `ProtectSystem=strict` (no writable disk),
   `ProtectHome`, `InaccessiblePaths=/srv/agent /etc/remote-agent` (no agent home, logins, repos or
-  secrets), `PrivateTmp`, `PrivateDevices`, no capabilities, a syscall filter, `MemoryMax` and restart limits.
+  secrets), `PrivateTmp`, `PrivateDevices`, no capabilities, a syscall filter, `MemoryMax` and restart limits,
+  and `IPAddressDeny` for the instance metadata endpoint (no host-role credentials).
 - **Localhost only.** Every server listens on 127.0.0.1 (the bridge's `--host`; Node servers also get
   `host/mcp/localhost.mjs` preloaded, which forces 127.0.0.1 on any `listen()`). The host has no inbound ports
   anyway; `agentctl mcp status` warns if a port is open beyond localhost. Any local process can call the

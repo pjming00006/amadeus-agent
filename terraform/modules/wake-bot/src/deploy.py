@@ -4,16 +4,27 @@ which reports the result in this chat.
   /deploy               shows main's head and what's new since the last Telegram deploy,
                         with "🚀 Deploy <short>" / "… now" buttons bound to that exact SHA
   /deploy <sha> [now]   deploys that commit directly
-  button tap            callback_data "deploy:<40-hex sha>[:now]" (64-byte limit: fits)
+  button tap            callback_data "deploy:<40-hex sha>[:now]:<mac>" (64-byte limit: exactly fits)
 
 Only allowlisted Telegram users get here (handler checks messages; handle_callback
 checks taps). The host can invoke this Lambda, but not with the webhook secret.
+
+The agent holds the bot token, so it could put a deploy button for any SHA under any bot message
+(editMessageReplyMarkup), labelled anything. So the Lambda binds its buttons to itself: <mac> is
+an HMAC-SHA256 of "<sha>[:now]" under the webhook secret (Lambda-only: the host role is denied it,
+chat.tf), base64url, cut to 12 characters (72 bits; every guess costs the owner a tap). A tap is
+accepted only with a valid MAC, a label that is exactly that button's ("Deploy <short>" / "… Now")
+and a message that is a /deploy overview for that SHA. Buttons from before a webhook secret
+rotation stop working: send /deploy again.
 
 GitHub access (main's head, the compare list) uses the host's fine-grained PR token
 from SSM (GITHUB_TOKEN_PARAMETER), read-only use. Without it, or if GitHub fails,
 /deploy falls back to the plain reply (last deploy + review link, no buttons).
 """
 
+import base64
+import hashlib
+import hmac
 import html
 import json
 import os
@@ -23,6 +34,7 @@ import urllib.request
 import boto3
 
 import handler as h
+from email_approval import tapped_labels
 from tgfmt import notice
 
 DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
@@ -36,7 +48,8 @@ USAGE = (
     "/deploy <commit>  apply it; if the agent must restart, that waits until it's idle\n"
     "/deploy <commit> now  restart right away if the change needs it"
 )
-CALLBACK_RE = re.compile(r"deploy:([0-9a-f]{40})(:now)?")
+CALLBACK_RE = re.compile(r"deploy:([0-9a-f]{40})(:now)?:([A-Za-z0-9_-]{12})")
+OVERVIEW_TITLE = "🚀 Deploy main"
 
 _token = {}
 
@@ -93,20 +106,31 @@ def plain_reply(last, reason=None):
                   reason and f"No deploy buttons: {reason}.")
 
 
-def buttons(sha):
-    short = sha[:7]
+def button_mac(key, sha, now):
+    """The deploy button's MAC (module docstring): only this Lambda has the key."""
+    digest = hmac.new(key.encode(), f"ra-deploy-button/v1\n{sha}{':now' if now else ''}".encode(),
+                      hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode()[:12]
+
+
+def label(sha, now):
+    return f"Deploy {sha[:7]}{' Now' if now else ''}"
+
+
+def buttons(sha, key):
     return {"inline_keyboard": [[
-        {"text": f"Deploy {short}", "callback_data": f"deploy:{sha}"},
-        {"text": f"Deploy {short} Now", "callback_data": f"deploy:{sha}:now"},
+        {"text": label(sha, now), "callback_data": f"deploy:{sha}{':now' if now else ''}:{button_mac(key, sha, now)}"}
+        for now in (False, True)
     ]]}
 
 
-def main_reply(last, token):
-    """(html_text, reply_markup) for main's head. Raises on any GitHub error."""
+def main_reply(last, token, key):
+    """(html_text, reply_markup) for main's head, buttons signed with key. Raises on any GitHub error."""
     sha, subj = main_head(token)
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("unexpected SHA from GitHub")
     e = html.escape
+    # Telegram reports the title as OVERVIEW_TITLE (is_own_button).
     lines = ["🚀 <b>Deploy main</b>", f"Main: <b>{sha[:7]}</b> {e(subj)}", f"Commit: <code>{sha}</code>",
              f"Last deploy: {e(last[:7]) if last else 'none yet'}", ""]
     if not last:
@@ -126,7 +150,7 @@ def main_reply(last, token):
         if n > MAX_SUBJECTS:
             lines.append(f"…and {n - MAX_SUBJECTS} more")
     lines.append(f"Review: {e(review_link(last, sha))}")
-    return "\n".join(lines), buttons(sha)
+    return "\n".join(lines), buttons(sha, key)
 
 
 def do_deploy(text, chat_id):
@@ -158,8 +182,11 @@ def deploy_overview():
         reason = "no GitHub token (make github-pr-token)"
     if not token:
         return {"text": plain_reply(last, reason)}
+    key = h.secret("telegram-webhook-secret")
+    if not key:
+        return {"text": plain_reply(last, "no webhook secret to sign the buttons (make telegram-setup)")}
     try:
-        text, markup = main_reply(last, token)
+        text, markup = main_reply(last, token, key)
     except Exception as e:  # noqa: BLE001
         print(f"github lookup: {e!r}")
         return {"text": plain_reply(last, f"GitHub lookup failed ({type(e).__name__})")}
@@ -187,13 +214,17 @@ def start_build(sha, now, chat_id):
 def handle_callback(cq):
     """🚀 Deploy buttons: deploy exactly the SHA the button was made for."""
     user_id, msg, chat_id = h.callback_parts(cq)
-    m = CALLBACK_RE.fullmatch(cq.get("data") or "")
+    data = cq.get("data") or ""
+    m = CALLBACK_RE.fullmatch(data)
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id:
         print(f"rejected deploy callback from {user_id}")
         return h.answer_ok(cq, "Not allowed.")
     if not DEPLOY_PROJECT:
         return h.answer_ok(cq, "⚠️ Telegram deploys are off")
     sha, now = m[1], bool(m[2])
+    if not is_own_button(msg, data, sha, now, m[3]):
+        print(f"deploy callback for {sha[:7]} on a message that isn't a /deploy overview")
+        return h.answer_ok(cq, "This message can't deploy. Send /deploy.")
     started, result = start_build(sha, now, chat_id)
     if started and not is_main_head(sha):
         result = f"{result}\n⚠️ {sha[:7]} is older than main's head: this rolls back to it."
@@ -202,6 +233,17 @@ def handle_callback(cq):
         return h.http(200, "ok")  # keep the buttons for a retry
     # Editing without reply_markup removes the buttons, so the message can't be tapped twice.
     return h.append_result(chat_id, msg, result, disable_web_page_preview=True)
+
+
+def is_own_button(msg, data, sha, now, mac):
+    """The tapped button is one main_reply made: its MAC, its exact label, under an overview for that SHA."""
+    key = h.secret("telegram-webhook-secret")
+    if not key or not hmac.compare_digest(mac, button_mac(key, sha, now)):
+        return False
+    labels = tapped_labels(msg, data)
+    text = msg.get("text")
+    return (bool(labels) and all(x == label(sha, now) for x in labels) and isinstance(text, str)
+            and text.startswith(OVERVIEW_TITLE + "\n") and f"\nCommit: {sha}\n" in text)
 
 
 def is_main_head(sha):

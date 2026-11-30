@@ -19,7 +19,10 @@ Ways to create a task:
     the allowlisted user typed it.
   - The host's `agent-tasks` tool (the agent turning plain language into a
     schedule): created DISABLED, and a Confirm/Cancel message goes to Telegram.
-    Only a Confirm tap from an allowlisted user enables it.
+    Only a Confirm tap from an allowlisted user enables it, and only under that message as
+    this Lambda rendered it (confirm_text, re-rendered from the schedule at the message's
+    date) with the Confirm label: the agent holds the bot token, so it could otherwise put
+    a task:on button under any message or label it anything.
   - `agent-tasks followup` (a one-time check-back the agent sets for itself, e.g. "see
     tomorrow whether the hotel replied"): bounded instead of confirmed. One at() only,
     15 min..7 days ahead, at most FOLLOWUP_MAX_PENDING waiting and FOLLOWUP_MAX_PER_DAY
@@ -42,6 +45,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 import handler as h
+from email_approval import AUTO_ENTITIES, normalize, tapped_labels
 from tgfmt import BUTTON, notice, title_entities
 
 GROUP = os.environ.get("TASK_GROUP", "")
@@ -525,7 +529,7 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
-def as_dict(s, t):
+def as_dict(s, t, now=None):
     followup = is_followup(s, t)
     prompt = t.get("prompt") or ""
     return {
@@ -536,7 +540,7 @@ def as_dict(s, t):
         "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT,
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
         "account": t.get("account") or "main",
-        "next_run": next_run_text(s["ScheduleExpression"], end=s.get("EndDate")),
+        "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
         "active_since": active_since(s),
     }
 
@@ -577,9 +581,7 @@ def handle_request(req):
                              account=req.get("account") or None)
             d = as_dict(*get(task_id))
             warning = mismatch_warning(d["summary"], d["schedule"])
-            head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
-            parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
-            h.telegram_send(chat_id, "\n\n".join(x for x in parts if x),
+            h.telegram_send(chat_id, confirm_text(d, warning),
                             reply_markup={"inline_keyboard": [[
                                 {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
                                 {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
@@ -602,7 +604,38 @@ def handle_request(req):
         return {"ok": False, "error": f"Scheduler rejected it: {e}"}
 
 
+def confirm_text(d, warning):
+    """The Confirm/Cancel message for a pending task (as_dict) and its mismatch_warning."""
+    head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
+    parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
+    return "\n\n".join(x for x in parts if x)
+
+
 # --- Telegram ----------------------------------------------------------------
+
+def is_confirm_message(msg, data, task_id):
+    """msg is the confirmation handle_request sent for task_id, tapped on its Confirm button: the text
+    re-rendered from the schedule as of the message's date (Telegram's, so the agent can't set it; 30 s back
+    to 1 s ahead, for the "in 1h 2m" rendered just before sending), only the bold title as formatting.
+    Raises ResourceNotFoundException for a task that's gone."""
+    text, date = msg.get("text"), msg.get("date")
+    labels = tapped_labels(msg, data)
+    if not isinstance(text, str) or not isinstance(date, int) or not labels:
+        return False
+    title = title_entities(text)
+    if (any(label != BUTTON["confirm"] for label in labels)
+            or any(e not in title and (e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
+        return False
+    s, t = get(task_id)
+    if s.get("State") != "DISABLED":
+        return False
+    for delta in (1, 0, -30):
+        now = datetime.fromtimestamp(date + delta, tz())
+        d = as_dict(s, t, now)
+        if normalize(text) == normalize(confirm_text(d, mismatch_warning(d["summary"], d["schedule"], now))):
+            return True
+    return False
+
 
 def handle_callback(cq):
     """Confirm/Cancel buttons on a pending task, Cancel on a follow-up (f<hex>: never "on")."""
@@ -612,6 +645,9 @@ def handle_callback(cq):
         return h.answer_ok(cq, "Not allowed.")
     action, task_id = m[1], m[2]
     try:
+        if action == "on" and not is_confirm_message(msg, cq.get("data"), task_id):
+            print(f"task callback for {task_id} on a message that isn't its confirmation")
+            return h.answer_ok(cq, "This message can't confirm a task.")
         if action == "on":
             set_state(task_id, "ENABLED")
             result = f"✅ Confirmed: /cancel {task_id} stops it"
