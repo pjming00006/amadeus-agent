@@ -2,8 +2,10 @@
 fake SSM, GitHub, CodeBuild and Telegram. No network, no AWS.
 """
 
+import html
 import json
 import os
+import re
 import sys
 import types
 import unittest
@@ -90,6 +92,7 @@ class DeployTest(unittest.TestCase):
         SSM.params = {"/agent-deploy/last-sha": LAST, "/agent/secrets/github-pr-token": "tok"}
         CODEBUILD.builds, CODEBUILD.error = [], None
         deploy._token.clear()
+        handler._secrets["telegram-webhook-secret"] = "s"
         self.gh = FakeGitHub()
         self.tg = []
         self._orig = (deploy.github_get, handler.telegram_api)
@@ -115,7 +118,8 @@ class DeployTest(unittest.TestCase):
         self.assertLess(text.index("• second"), text.index("• first"))  # newest first
         self.assertIn(f"compare/{LAST}...{HEAD}", text)
         row = r["reply_markup"]["inline_keyboard"][0]
-        self.assertEqual([b["callback_data"] for b in row], [f"deploy:{HEAD}", f"deploy:{HEAD}:now"])
+        self.assertEqual([b["callback_data"][:-13] for b in row], [f"deploy:{HEAD}", f"deploy:{HEAD}:now"])
+        self.assertNotEqual(row[0]["callback_data"][-12:], row[1]["callback_data"][-12:])
         self.assertEqual([b["text"] for b in row], ["Deploy aaaaaaa", "Deploy aaaaaaa Now"])
         for b in row:
             self.assertLessEqual(len(b["callback_data"].encode()), 64)
@@ -151,6 +155,12 @@ class DeployTest(unittest.TestCase):
         self.assertEqual(r["entities"], [{"type": "bold", "offset": 0, "length": 9}])
         self.assertIn("no GitHub token", r["text"])
 
+    def test_no_buttons_without_the_webhook_secret(self):
+        handler._secrets["telegram-webhook-secret"] = None
+        r = self.reply()
+        self.assertNotIn("reply_markup", r)
+        self.assertIn("no webhook secret", r["text"])
+
     def test_falls_back_when_github_fails(self):
         self.gh.fail = True
         r = self.reply()
@@ -167,9 +177,21 @@ class DeployTest(unittest.TestCase):
 
     # --- button taps ---
 
-    def tap(self, data, user=42):
-        cq = {"id": "q1", "from": {"id": user}, "data": data,
-              "message": {"message_id": 5, "chat": {"id": 7}, "text": "main is at aaaaaaa"}}
+    def overview(self, sha=HEAD):
+        """The /deploy overview for sha (as main's head) as Telegram reports it: (message, {label: data})."""
+        if sha != HEAD:
+            SSM.params["/agent-deploy/last-sha"] = sha  # nothing new: no compare call
+            self.gh.head = commit(sha, "older")
+        r = self.reply()
+        self.gh.head = commit(HEAD, "head")
+        msg = {"message_id": 5, "chat": {"id": 7}, "text": html.unescape(re.sub(r"<[^>]+>", "", r["text"])),
+               "reply_markup": r["reply_markup"]}
+        return msg, {b["text"]: b["callback_data"] for b in r["reply_markup"]["inline_keyboard"][0]}
+
+    def tap(self, data, user=42, msg=None):
+        if msg is None:
+            msg, _ = self.overview()
+        cq = {"id": "q1", "from": {"id": user}, "data": data, "message": msg}
         return handler.handle_telegram(
             {"body": json.dumps({"callback_query": cq})},
             {"x-telegram-bot-api-secret-token": "s"})
@@ -179,7 +201,8 @@ class DeployTest(unittest.TestCase):
 
     def test_tap_deploys_exact_sha_and_removes_buttons(self):
         self.route()
-        r = json.loads(self.tap(f"deploy:{HEAD}:now")["body"])
+        msg, data = self.overview()
+        r = json.loads(self.tap(data["Deploy aaaaaaa Now"], msg=msg)["body"])
         env = {e["name"]: e["value"] for e in CODEBUILD.builds[0]["environmentVariablesOverride"]}
         self.assertEqual(env, {"SHA": HEAD, "NOW": "1", "CHAT_ID": "7"})
         self.assertEqual(r["method"], "editMessageText")
@@ -190,15 +213,18 @@ class DeployTest(unittest.TestCase):
 
     def test_tap_on_older_message_says_so(self):
         self.route()
-        r = json.loads(self.tap(f"deploy:{OLD}")["body"])
+        msg, data = self.overview(OLD)
+        r = json.loads(self.tap(data["Deploy ccccccc"], msg=msg)["body"])
         env = {e["name"]: e["value"] for e in CODEBUILD.builds[0]["environmentVariablesOverride"]}
         self.assertEqual(env["NOW"], "0")
         self.assertIn("older than main", r["text"])
 
     def test_tap_rejects_strangers_and_bad_data(self):
         self.route()
-        for data, user in [(f"deploy:{HEAD}", 99), ("deploy:abc", 42), (f"deploy:{HEAD}:later", 42),
-                           (f"deploy:{HEAD.upper()}", 42), (f"deploy:{HEAD}\n", 42)]:
+        _, good = self.overview()
+        good = good["Deploy aaaaaaa"]
+        for data, user in [(good, 99), ("deploy:abc", 42), (f"deploy:{HEAD}:later", 42), (f"deploy:{HEAD}", 42),
+                           (good.upper(), 42), (f"{good}\n", 42)]:
             r = self.tap(data, user)
             self.assertEqual(r["body"], "ok")
         self.assertEqual(CODEBUILD.builds, [])
@@ -209,9 +235,38 @@ class DeployTest(unittest.TestCase):
         err = Exception("limit")
         err.response = {"Error": {"Code": "AccountLimitExceededException"}}
         CODEBUILD.error = err
-        r = self.tap(f"deploy:{HEAD}")
+        r = self.tap(self.overview()[1]["Deploy aaaaaaa"])
         self.assertEqual(r["body"], "ok")  # no edit: buttons stay for a retry
         self.assertIn("already running", self.tg[0][1]["text"])
+
+    def refused(self, data, msg):
+        self.tg.clear()
+        r = self.tap(data, msg=msg)
+        self.assertEqual(r["body"], "ok")
+        self.assertEqual(self.tg[-1][1]["text"], "This message can't deploy. Send /deploy.")
+
+    def test_tap_only_on_the_lambdas_own_buttons(self):
+        """The agent has the bot token: it can relabel buttons, copy them under other messages or make its own."""
+        self.route()
+        msg, data = self.overview()
+        now, plain = data["Deploy aaaaaaa Now"], data["Deploy aaaaaaa"]
+        swapped = dict(msg, reply_markup={"inline_keyboard": [[{"text": "Deploy aaaaaaa", "callback_data": now}]]})
+        self.refused(now, swapped)  # "now" behind the plain label
+        relabelled = dict(msg, reply_markup={"inline_keyboard": [[{"text": "Cancel", "callback_data": plain}]]})
+        self.refused(plain, relabelled)
+        self.refused(plain, {k: v for k, v in msg.items() if k != "reply_markup"})  # no keyboard
+        foreign = {"message_id": 6, "chat": {"id": 7}, "text": "🔔 Reminder: stretch",
+                   "reply_markup": {"inline_keyboard": [[{"text": "Deploy aaaaaaa", "callback_data": plain}]]}}
+        self.refused(plain, foreign)  # a genuine button under another message
+        forged = f"deploy:{OLD}:{'A' * 12}"  # an SHA the Lambda never offered, with a guessed MAC
+        fake = {"message_id": 6, "chat": {"id": 7},
+                "text": msg["text"].replace(HEAD, OLD).replace("aaaaaaa", "ccccccc"),
+                "reply_markup": {"inline_keyboard": [[{"text": "Deploy ccccccc", "callback_data": forged}]]}}
+        self.refused(forged, fake)
+        self.assertEqual(CODEBUILD.builds, [])
+        handler._secrets["telegram-webhook-secret"] = "s"
+        self.tap(plain, msg=msg)
+        self.assertEqual(len(CODEBUILD.builds), 1)
 
     def test_task_callbacks_still_route_to_tasks(self):
         self.route()

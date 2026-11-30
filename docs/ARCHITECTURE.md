@@ -665,7 +665,7 @@ sequenceDiagram
   R->>L: invoke {"email_proposal": id, hash, preview text}
   L->>T: preview + Send / Send + allow 7 days / Discard
   R-->>A: "NOT sent yet: draft ID waiting for approval"
-  T->>L: tap (webhook secret, your user ID)
+  T->>L: tap (webhook secret, your user ID, the button's label is that action's own)
   L->>L: HMAC(approval key, id, hash, action, exp, sha256(text you saw), user)
   L->>Q: {"email_approval": signed token} (wakes the host)
   L->>T: remove the buttons
@@ -816,13 +816,21 @@ flowchart LR
   link, reader, not discoverable) freeze `{file id, name, type, size, owner, recipient, role, notify}` in
   `drive-pending/<id>.json` (12 hex id, 128-bit hash of the canonical JSON) and invoke the Lambda with
   `{"drive_proposal": {id, hash, text}}`; the Lambda posts it with **Share / Discard** (`drive:<s|d>:<id>:<hash>`).
-  There is no allowlist: every share, including to the owner, waits. A tap is checked like an email tap
-  (webhook secret re-read from SSM, your user ID, no hidden formatting), signed with the email approval key over
+  The request also records the file's content: name, size, md5 and head revision (blobs; Google-native files and
+  folders have only the name), covered by the hash. There is no allowlist: every share, including to the owner,
+  waits. A tap is checked like an email tap (webhook secret re-read from SSM, your user ID, no hidden formatting,
+  the tapped button's label is that action's own), signed with the email approval key over
   `ra-drive-share/v1\nid\nh\na\nexp\np\nu` (a different first line than `ra-email-approval/v1`, so neither
   signature passes for the other) and queued as `{"drive_approval": …}`; the bridge (`email_relay.py`) runs
   `sudo -n ra-drive --approval`. Root checks shape, signature, expiry (≤ 1 h), that the request is pending,
   unchanged and unexpired (24 h), and that the text you saw is its own preview; renames it to `<id>.used.json`
-  (single use), creates the permission and reports through `{"drive_notice"}`. At most 10 requests wait, 30 a day.
+  (single use), re-reads the file and refuses if its name, size, md5 or head revision changed ("file changed
+  since the request: propose it again"), creates the permission and reports through `{"drive_notice"}`. At most
+  10 requests wait, 30 a day.
+- **Nothing written where others see it.** `put --to`, `put --replace`, `mv` (move or rename), `copy --to` and
+  `mkdir` refuse a target file or folder that is shared, not owned by the bot or on a shared drive. So the agent
+  can't swap the content of a file after you approved its share, add files to a folder you shared, or write into
+  folders others shared with the bot; you do those in Drive.
 - **Audit.** `drive.log` (opened `O_APPEND`, fsynced): a `request` line (command, arguments, caller) before any
   work (no line, nothing done), then `ok` (file IDs, names, sizes, SHA-256 of uploads/downloads, folder, request
   id) / `refused` / `failed`, plus `proposed`, `approved`, `shared`, `discarded`, `approval-refused`, `expired`.
@@ -832,7 +840,8 @@ use the bot token, but can't make the signature, so it can't share anything you 
 token out of reach and the gate above, its worst case is to download what the account can see, upload clutter
 or move files to the trash (restorable for 30 days, logged). It could upload a secret under an innocent name
 (the refusal list is a guardrail against mistakes and injected instructions, not a sandbox), but only into the
-bot's own Drive, which no one else sees without an approved share.
+bot's own unshared files and folders, which no one else sees without an approved share (and an approved share
+covers the file as you saw it; a gap remains only in the moment between `--approval`'s re-read and the share).
 
 ### New GitHub repos (ra-repo)
 
@@ -1676,6 +1685,7 @@ sequenceDiagram
   Note over B: agent checks next_run against what the owner meant
   B-->>U: "Created, tap Confirm to activate"
   U->>L: taps Confirm (callback_query, allowlisted user)
+  Note over L: label is Confirm, text equals the confirmation re-rendered from the schedule at the message's date
   L->>S: UpdateSchedule, State ENABLED
   L-->>U: message edited: "Active"
 ```
@@ -1923,7 +1933,7 @@ runs the same steps in CodeBuild:
 ```mermaid
 flowchart LR
   ask["you: /deploy"] --> gh["Lambda reads main's head + commits since<br/>last-sha from GitHub (PR token)"]
-  gh --> btn["reply: 🚀 Deploy main: &lt;sha&gt;, subjects,<br/>buttons bound to that SHA"]
+  gh --> btn["reply: 🚀 Deploy main: &lt;sha&gt;, subjects,<br/>buttons bound to that SHA (HMAC, webhook secret)"]
   btn -->|tap| lam
   you["you: /deploy &lt;sha&gt; [now]"] --> lam["wake-bot Lambda<br/>(allowlisted user only)"]
   lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]
@@ -1933,6 +1943,12 @@ flowchart LR
   ap --> host["start host if stopped,<br/>SSM: agentctl update [--now]"]
   host --> tg["result to Telegram,<br/>last-sha to SSM"]
 ```
+
+A Deploy button's `callback_data` is `deploy:<sha>[:now]:<mac>`: a 72-bit HMAC of the SHA and mode under the
+webhook secret (Lambda-only), so only the Lambda makes working buttons. A tap also needs the button's exact
+label (`Deploy <short>` / `… Now`) under a `/deploy` overview for that SHA. The agent, with the bot token, can
+relabel buttons or move them under other messages, but can't offer an SHA the Lambda didn't. Buttons from
+before a webhook secret rotation stop working: send `/deploy` again.
 
 The build steps live in `terraform/modules/deployer/deploy.sh`, embedded in the CodeBuild project, not in the
 commit being deployed. The deploy role can only touch this project's resources. Every prod IAM role carries the
@@ -1964,7 +1980,9 @@ Everything after that goes through `make deploy`.
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
 need your Confirm tap (the one exception, follow-ups, is bounded and announced instead: a prompt-injected
 agent can still schedule a later unattended run within those limits, and the follow-up's read-only rule
-is only a prompt policy; risky external actions still need your tap through ra-email/ra-drive), and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook;
+is only a prompt policy; risky external actions still need your tap through ra-email/ra-drive), and why email goes only to an allowlist it can't change ([Email](#email-gmail-send-only)). The worst it can do with the bot token is send you messages or break the webhook (buttons it makes, relabels
+or moves approve nothing: every approval, deploy and Confirm tap is checked against the label and message the
+Lambda made);
 recover with BotFather `/revoke` and `make telegram-setup FLAGS=--new-token`.
 The GitHub App private key is readable the same way, so the App gets only Pull requests write and
 Contents/Metadata read, and is installed only on the agent's repos. If it leaks, generate a new key on
