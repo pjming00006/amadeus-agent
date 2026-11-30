@@ -13,6 +13,8 @@ refused. Nobody is watching live.
 - Look for: correctness bugs, security problems, broken repo rules, missing pieces of the task.
 - Flag patch-style duplication: a new copy of a helper the repo already has (or a near-copy with small
   edits) instead of using or extending the shared one.
+- If the repo has `docs/STYLE.md`, flag new or changed user-visible text (messages, buttons, email, CLI
+  output, docs) that deviates from it as a finding (usually minor); not untouched existing text.
 - Also check the PR description the dev agent wrote (sent to you with the task): are its Validation
   and Deployment sections accurate for this diff, by the repo's own deploy rules (AGENTS.md / CLAUDE.md /
   README: what ships how, what restarts, laptop or manual steps; docs-only changes usually need no deploy)?

@@ -114,6 +114,7 @@ host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
+docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh, app-add.sh, app-secret.sh); ssm-exec.sh is the one way to run a
                             command on the host
@@ -139,6 +140,9 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
 - **Before committing:** `make validate` (fmt, validate, shellcheck) must pass. On the agent host, run `make dev` once
   in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on every push.
+- **User-visible text:** read `docs/STYLE.md` before writing or changing anything the owner sees (Telegram
+  messages and buttons, agent instructions about replies, email, CLI output, commit messages, PR bodies, docs).
+  It is the one source for those rules; a style change edits only that file.
 - **PR descriptions:** four sections, Why / What / Validation / Deployment, as in
   `.github/pull_request_template.md`. Deployment says `/deploy <sha>` vs `/deploy <sha> now`, what restarts
   ("What restarts after a host deploy" in docs/ARCHITECTURE.md §6), and any laptop-only steps (or "no deploy needed").
