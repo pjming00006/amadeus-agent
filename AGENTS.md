@@ -71,6 +71,12 @@ host/analytics/             dbt project over the trace JSONL: staging (stg_turns
                             fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
+host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Telegram notice first, then `sudo ra-email`
+                            on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
+host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firings, next run, plain words); the
+                            Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
+host/lib/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
+                            expected runs vs the trace files -> ok / failed / missing per task
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
 host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ package-lock.json / requirements.txt
