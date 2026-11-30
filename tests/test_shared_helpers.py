@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 import support
-from support import LIB, ROOT
+from support import LIB, ROOT, FakeSSM, ParameterNotFound
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -37,23 +37,6 @@ def setUpModule():
     global h
     import handler
     h = handler
-
-
-class ParameterNotFound(Exception):
-    pass
-
-
-class FakeSSM:
-    exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound)
-
-    def __init__(self, params):
-        self.params, self.calls = dict(params), []
-
-    def get_parameter(self, Name, **kw):
-        self.calls.append((Name, kw))
-        if Name not in self.params:
-            raise ParameterNotFound(Name)
-        return {"Parameter": {"Value": self.params[Name]}}
 
 
 # --- Host --------------------------------------------------------------------

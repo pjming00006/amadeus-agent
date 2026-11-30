@@ -8,8 +8,6 @@ replaced by FakeGmail, which also asserts that every request it sees passes ra-m
 import datetime
 import email.message
 import email.policy
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -23,21 +21,12 @@ import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from support import ROOT, point_traces, tool_argv
+from support import ROOT, load_tool, tool_argv
 
 SCRIPT = ROOT / "host/bin/ra-mail"
 
 
-def load():
-    loader = importlib.machinery.SourceFileLoader("ra_mail", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("ra_mail", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    point_traces(mod)
-    return mod
-
-
-rm = load()
+rm = load_tool("ra-mail")
 REAL_CALLER_IDENTITY = rm.caller_identity  # Base replaces it
 
 OWNER = "owner@example.com"

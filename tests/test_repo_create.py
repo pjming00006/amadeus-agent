@@ -8,8 +8,6 @@ queued {"repo_created"} goes back into `ra-repo --created` through the bridge's 
 """
 
 import base64
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -25,21 +23,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import support
-from support import ROOT, point_traces
-
-SCRIPT = ROOT / "host/bin/ra-repo"
+from support import FakeSSM, ROOT, load_tool
 
 
-def load():
-    loader = importlib.machinery.SourceFileLoader("ra_repo", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("ra_repo", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    point_traces(mod)
-    return mod
-
-
-rr = load()
+rr = load_tool("ra-repo")
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -68,52 +55,14 @@ def pubkey(seed=1):
     return "ssh-ed25519 " + base64.b64encode(blob).decode()
 
 
-class ParameterNotFound(Exception):
-    pass
-
-
-class ParameterAlreadyExists(Exception):
-    pass
-
-
-class FakeSSM:
-    exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound)
-
-    def __init__(self, params=None):
-        self.params = dict(params or {})
-
-    def get_parameter(self, Name, WithDecryption=False):
-        if Name not in self.params:
-            raise ParameterNotFound(Name)
-        return {"Parameter": {"Name": Name, "Value": self.params[Name]}}
-
-    def put_parameter(self, Name, Value, Type, Overwrite=False):
-        if Name in self.params and not Overwrite:
-            raise ParameterAlreadyExists(Name)
-        self.params[Name] = Value
-
-    def delete_parameter(self, Name):
-        if Name not in self.params:
-            raise ParameterNotFound(Name)
-        del self.params[Name]
-
-    def get_parameters_by_path(self, Path, MaxResults=10, NextToken=None):
-        names = sorted(n for n in self.params if n.startswith(Path + "/"))
-        start = int(NextToken or 0)
-        page = names[start:start + MaxResults]
-        out = {"Parameters": [{"Name": n, "Value": self.params[n]} for n in page]}
-        if start + MaxResults < len(names):
-            out["NextToken"] = str(start + MaxResults)
-        return out
-
-    def proposals(self):
-        return {n: json.loads(v) for n, v in self.params.items() if n.startswith(PROPOSALS + "/")}
-
-
 class Resp(io.BytesIO):
     def __init__(self, status, body):
         super().__init__(json.dumps(body).encode() if body is not None else b"")
         self.status = status
+
+
+def proposals(ssm):
+    return {n: json.loads(v) for n, v in ssm.params.items() if n.startswith(PROPOSALS + "/")}
 
 
 class FakeGitHub:
@@ -249,7 +198,7 @@ class NameTest(Base):
         for name in ("x.git", "../etc", "a" * 65):
             self.assertFalse(self.propose(name=name)["ok"])
         self.assertEqual(self.tg, [])
-        self.assertEqual(self.ssm.proposals(), {})
+        self.assertEqual(proposals(self.ssm), {})
 
 
 class ProposalTest(Base):
@@ -257,7 +206,7 @@ class ProposalTest(Base):
         r = self.propose()
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["owner"], OWNER)
-        (stored,) = self.ssm.proposals().values()
+        (stored,) = proposals(self.ssm).values()
         self.assertEqual((stored["name"], stored["description"], stored["pubkey"], stored["owner"]),
                          ("notes", "Reading notes", pubkey(), OWNER))
         self.assertAlmostEqual(stored["exp"], time.time() + 24 * 3600, delta=5)
@@ -297,12 +246,12 @@ class ProposalTest(Base):
         self.ssm.params[f"{PROPOSALS}/aaaaaaaaaaaa"] = json.dumps({"name": "old", "exp": 1})
         self.ssm.params[f"{PROPOSALS}/bbbbbbbbbbbb"] = "not json"
         self.assertTrue(self.propose(name="old")["ok"])
-        self.assertEqual([p["name"] for p in self.ssm.proposals().values()], ["old"])
+        self.assertEqual([p["name"] for p in proposals(self.ssm).values()], ["old"])
 
     def test_discard_from_the_host(self):
         r = self.propose()
         self.assertTrue(h.handler({"repo_discard": {"id": r["id"]}}, None)["ok"])
-        self.assertEqual(self.ssm.proposals(), {})
+        self.assertEqual(proposals(self.ssm), {})
         self.assertIn("Discarded", self.tg[-1][1]["text"])
         self.assertFalse(h.handler({"repo_discard": {"id": r["id"]}}, None)["ok"])
         self.assertFalse(h.handler({"repo_discard": {"id": "../x"}}, None)["ok"])
@@ -326,7 +275,7 @@ class TapTest(Base):
         self.assertNotIn("reply_markup", out)  # buttons gone
         self.assertEqual(self.queued, [{"repo_created": {"id": self.r["id"], "owner": OWNER, "name": "notes"},
                                         "chat_id": 42, "user_id": OWNER_TG, "text": ""}])
-        self.assertEqual(self.ssm.proposals(), {})
+        self.assertEqual(proposals(self.ssm), {})
 
     def test_replay_is_refused(self):
         self.tap("c")
@@ -384,7 +333,7 @@ class TapTest(Base):
     def test_discard(self):
         out = self.tap("d")
         self.assertIn("Discarded", out["text"])
-        self.assertEqual((self.gh.calls, self.queued, self.ssm.proposals()), ([], [], {}))
+        self.assertEqual((self.gh.calls, self.queued, proposals(self.ssm)), ([], [], {}))
         self.tap("c")  # the Create button of the same message: gone
         self.assertEqual(self.gh.calls, [])
 
@@ -396,7 +345,7 @@ class TapTest(Base):
                    {"data": f"repo:c:{self.r['id']}:{'0' * 32}"}):
             self.tap("c", **kw)
         self.assertEqual(self.gh.calls, [])
-        self.assertEqual(len(self.ssm.proposals()), 1)  # a bogus tap doesn't use it up
+        self.assertEqual(len(proposals(self.ssm)), 1)  # a bogus tap doesn't use it up
         self.tap("c")
         self.assertEqual(len(self.creates()), 1)
 
@@ -408,7 +357,7 @@ class TapTest(Base):
         self.assertEqual(self.gh.calls, [])
 
     def test_expired(self):
-        (name, p), = self.ssm.proposals().items()
+        (name, p), = proposals(self.ssm).items()
         p["exp"] = int(time.time()) - 1
         self.ssm.params[name] = json.dumps(p)
         # The message shows the old expiry; re-render so only the time check differs.
@@ -510,7 +459,7 @@ class HostTest(Base):
         rid = re.search(r"NOT created yet: request ([0-9a-f]{12}) waiting for the owner's approval in Telegram",
                         out).group(1)
         self.assertEqual(self.agentctl_calls, [("repo-key", f"{OWNER}/notes")])
-        (stored,) = self.ssm.proposals().values()
+        (stored,) = proposals(self.ssm).values()
         self.assertEqual(stored["pubkey"], pubkey(3))  # comment dropped
         self.assertIn(rid, self.main("--list-pending")[1])
         self.tap("c")
@@ -545,7 +494,7 @@ class HostTest(Base):
         with self.assertRaises(rr.Refused):
             self.main("--created", stdin=json.dumps({"id": "abcdefabcdef", "owner": OWNER, "name": "x"}).encode())
         self.main("request", "notes")
-        rid = next(iter(self.ssm.proposals().values()))["id"]
+        rid = next(iter(proposals(self.ssm).values()))["id"]
         with self.assertRaises(rr.Refused):
             self.main("--created", stdin=json.dumps({"id": rid, "owner": OWNER, "name": "other"}).encode())
         self.assertNotIn(("clone", f"{OWNER}/other"), self.agentctl_calls)
@@ -565,10 +514,10 @@ class HostTest(Base):
 
     def test_discard(self):
         self.main("request", "notes")
-        rid = next(iter(self.ssm.proposals().values()))["id"]
+        rid = next(iter(proposals(self.ssm).values()))["id"]
         code, out, _ = self.main("--discard", rid)
         self.assertEqual(code, 0)
-        self.assertEqual(self.ssm.proposals(), {})
+        self.assertEqual(proposals(self.ssm), {})
         self.assertEqual(self.main("--discard", rid)[0], 3)
         self.tap("c")
         self.assertEqual(self.gh.calls, [])

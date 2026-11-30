@@ -7,8 +7,6 @@ env, the /agent and /usage labels, tg-send's refusal of work dirs. Fake CLIs in 
 network, no AWS.
 """
 
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -21,7 +19,7 @@ import unittest
 from unittest import mock
 
 import support
-from support import LIB, ROOT
+from support import LIB, ROOT, FakeTelegram
 
 support.stub_boto3()
 import accounts  # noqa: E402
@@ -29,16 +27,6 @@ import dev_jobs  # noqa: E402
 import chat_selection as cs  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
-
-
-def load_script(name):
-    """A host/bin tool (no .py suffix) as a module."""
-    path = ROOT / "host/bin" / name
-    loader = importlib.machinery.SourceFileLoader(f"bin_{name.replace('-', '_')}", str(path))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return support.point_traces(mod)
 
 
 class TempHome(unittest.TestCase):
@@ -313,17 +301,6 @@ class ChatSelectionTest(TempHome):
         self.assertNotIn("account", tb.COMMANDS)
 
 
-class FakeTelegram:
-    def __init__(self):
-        self.sent = []
-
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
-        self.sent.append(text)
-
-    def typing_while(self, chat_id, stop):
-        stop.wait()
-
-
 class BridgeAccountTest(TempHome):
     def setUp(self):
         super().setUp()
@@ -359,8 +336,8 @@ class BridgeAccountTest(TempHome):
         self.say("four", chat=2)
         self.assertEqual(self.calls, [("claude", None, "main"), ("claude", None, "alt"),
                                       ("claude", "claude-main-s", "main"), ("claude", "claude-alt-s", "alt")])
-        self.assertEqual(self.tg.sent[-1], "[claude (alt)] hi from work")
-        self.assertEqual(self.tg.sent[-2], "hi from personal")
+        self.assertEqual(self.tg.texts()[-1], "[claude (alt)] hi from work")
+        self.assertEqual(self.tg.texts()[-2], "hi from personal")
 
     def test_new_switches_account_and_keeps_it(self):
         self.say("personal secret")
@@ -389,7 +366,7 @@ class BridgeAccountTest(TempHome):
         self.say("work q")
         self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
         tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
-        self.assertIn("last 2 messages", self.tg.sent[-2])
+        self.assertIn("last 2 messages", self.tg.texts()[-2])
         self.assertEqual(self.calls[-1][::2], ("codex", "alt"))
         self.assertEqual(self.state["1"]["account"], "alt")
 
@@ -401,7 +378,7 @@ class BridgeAccountTest(TempHome):
         with mock.patch.object(accounts, "accounts_of",
                                lambda p, root=accounts.RA_ROOT: ("main",) if p == "codex" else real(p, root)):
             tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
-        self.assertIn("last 0 messages", self.tg.sent[-2])
+        self.assertIn("last 0 messages", self.tg.texts()[-2])
         self.assertEqual(self.calls[-1][::2], ("codex", "main"))
 
     def test_fallback_offer_uses_the_chats_account(self):
@@ -416,7 +393,7 @@ class BridgeAccountTest(TempHome):
         tb.run_task(self.tg, ["claude", "codex"], {"chat_id": 1, "user_id": "42", "text": "go"},
                     {"id": "t2", "summary": "s", "agent": "auto"})
         self.assertEqual(self.calls, [("claude", None, "alt"), ("claude", None, "main")])
-        self.assertIn("[claude (alt)] hi from work", self.tg.sent[0])
+        self.assertIn("[claude (alt)] hi from work", self.tg.texts()[0])
 
     def codex_personal_only(self):
         real = accounts.accounts_of
@@ -436,10 +413,10 @@ class BridgeAccountTest(TempHome):
         with self.codex_personal_only():
             tb.run_task(self.tg, ["claude", "codex"], msg, task)
         self.assertEqual(self.calls, [("claude", None, "alt")], "a work task doesn't run on codex personal")
-        self.assertIn("No fallback is logged in on the alt account", self.tg.sent[-1])
+        self.assertIn("No fallback is logged in on the alt account", self.tg.texts()[-1])
         tb.run_task(self.tg, ["claude", "codex"], msg, task)  # codex has work too
         self.assertEqual(self.calls[-1], ("codex", None, "alt"))
-        self.assertIn("Ran on codex", self.tg.sent[-1])
+        self.assertIn("Ran on codex", self.tg.texts()[-1])
 
     def test_fallback_button_names_another_account(self):
         tb.run_agent = self.limited_claude
@@ -458,13 +435,13 @@ class BridgeAccountTest(TempHome):
         self.state["1"]["stalled"] = {"text": "q", "agent": "claude"}
         with self.codex_personal_only():
             tb.switch_agent(self.tg, self.state, "1", {"chat_id": 1, "agent": "codex"}, ["claude", "codex"])
-        note = self.tg.sent[-2]
+        note = self.tg.texts()[-2]
         self.assertIn("codex has no alt account, so this runs on personal", note)
         self.assertIn("/new claude work switches back", note)
         self.assertNotIn("work secret", self.calls[-1])
 
     def test_agent_tasks_account_default(self):
-        agent_tasks = load_script("agent-tasks")
+        agent_tasks = support.load_tool("agent-tasks")
         work = {"RA_ACCOUNT": "alt"}
         self.assertEqual(agent_tasks.task_account("auto", None, {}), "main")
         self.assertEqual(agent_tasks.task_account("auto", None, work), "alt")
@@ -509,7 +486,7 @@ class BridgeAccountTest(TempHome):
             self.assertNotIn("RA_TASK_KIND", seen)
 
     def test_agent_tasks_followup_request_and_no_chains(self):
-        agent_tasks = load_script("agent-tasks")
+        agent_tasks = support.load_tool("agent-tasks")
         calls = []
 
         class Lam:
@@ -581,7 +558,7 @@ class DevJobAccountTest(TempHome):
         dev_jobs.JOBS_DIR.mkdir()
         dev_jobs.WORKSPACE = self.home / "workspace"
         (dev_jobs.WORKSPACE / "repo/.git").mkdir(parents=True)
-        self.agent_dev = load_script("agent-dev")
+        self.agent_dev = support.load_tool("agent-dev")
         self.logins = {("claude", "main")}
         p = mock.patch.object(accounts, "logged_in", lambda agent, account, root=None: (agent, account) in self.logins)
         p.start()
@@ -641,7 +618,7 @@ class DevJobAccountTest(TempHome):
 
 class TgSendTest(unittest.TestCase):
     def test_work_dirs_are_secret(self):
-        tg_send = load_script("tg-send")
+        tg_send = support.load_tool("tg-send")
         home = pathlib.Path.home()
         for p in (home / ".claude-alt", home / ".codex-alt", home / ".claude/.credentials.json",
                   home / ".codex/auth.json"):

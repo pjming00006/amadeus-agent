@@ -20,7 +20,7 @@ support.stub_boto3()
 import telegram_bridge as tb  # noqa: E402
 import telegram_files as tf  # noqa: E402
 import telegram_reply as tr  # noqa: E402
-from test_telegram_files import FakeTelegram  # noqa: E402
+from support import FakeTelegram  # noqa: E402
 
 USER = "42"
 BOT = {"id": 999, "is_bot": True, "first_name": "Bot"}
