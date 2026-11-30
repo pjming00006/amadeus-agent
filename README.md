@@ -108,6 +108,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/task_alerts.py    emails you when a scheduled task fails (rate-limited); lib/task_schedule.py expands schedules
+  lib/unattended_turn.py  one agent turn nobody watches (scheduled task, forwarded-email note): fallback, reply
   lib/task_report.py    weekly scheduled-task health email (systemd remote-agent-task-report.timer, no LLM)
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
@@ -120,7 +121,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
   bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only);
                         anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
-  bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule)
+  bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule); its root timer
+                        archives them to ~/mail/archive/ and starts one turn when you wrote a note (lib/mail_turns.py)
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
   apps/<app>.json       ra-app manifests (first: exampleApp)
@@ -137,7 +139,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   skills/<name>/        agent skills (SKILL.md + scripts/), copied into every agent's skills dir (lib/skills.py)
   providers/<name>/     one provider.sh per agent (claude, codex), optional usage.py for /usage, mcp.py for MCP
   systemd/              remote-agent.service (agentctl serve in tmux), -chat.service, -jobs.service, -idle.timer,
-                        -memory-backup.timer (nightly memory backup), ra-mcp@.service (one shared MCP server)
+                        -memory-backup.timer (nightly memory backup), -mail-archive.timer (forwarded-email
+                        archive), ra-mcp@.service (one shared MCP server)
 scripts/                laptop-side helpers (dev-setup, wake-setup, deploy-setup, repo-add, email-approval-key, ssm-exec,
                         mcp-lock, app-add, app-secret)
 tests/                  offline Python tests (`make test`, also run by `make validate`)
@@ -1037,6 +1040,30 @@ Locked down like ra-email:
 - Reads are logged to `/srv/agent/secrets/mail.log` and `journalctl -t ra-mail`; `mail-seen.json` remembers which
   forwards were shown so `list` defaults to new ones.
 
+### Archive and notes (automatic)
+
+You don't have to ask. Every 15 minutes while the host is up, and 2 minutes after it boots,
+`remote-agent-mail-archive.timer` runs `ra-mail archive` (as root, no LLM, no Telegram message):
+
+- **Every verified forward is archived** in `~agent/mail/archive/YYYY-MM/<ID>/`: `email.md` (what `show`
+  prints: your note, the forwarded email inside the UNTRUSTED banner), `files/` (attachments, same rules as
+  `--attachments`) and `meta.json`. One line per forward goes to `~agent/mail/archive/index.jsonl` (ID, date,
+  subject, original sender, your note, attachment names, path). Written as user `agent`, 0700/0600, each ID
+  once; then the message is marked read. Ask later ("the hotel booking I forwarded") and the agent searches
+  the archive first.
+- **No note: that's all.** Forward without writing anything above the forward and it is only archived.
+- **A note is an instruction.** Write what you want above the forward ("add this flight to my calendar",
+  "pay this by Friday, remind me Thursday") and the agent gets one turn in your Telegram chat to follow it,
+  labeled `📨 Forwarded email`. Sending, sharing, paying, deleting and scheduling still wait for your tap
+  (ra-email drafts, agent-tasks Confirm, Drive shares). Reply to that message to go on with it.
+- **Limits:** several noted forwards found in one run share one turn; at most 10 turns a day (more are only
+  archived); each forward gets at most one turn; one older than 7 days gets none. The very first run after
+  deploying this only archives what is already in the inbox, without turns.
+- **Idle stop:** the timer never wakes the host, and archiving isn't activity, so it doesn't keep the host up.
+  Mail that arrives while the host is stopped waits in Gmail and is archived after the next start. A note's
+  turn counts like a scheduled task (the shorter `task_idle_stop_minutes` applies after it).
+- Not set up yet (no `sudo ra-mail --setup`): the timer does nothing.
+
 ### One-time setup (after [Email (Gmail)](#email-gmail) is set up and this change is deployed)
 
 1. **Publishing status.** Google Cloud Console (signed in as the bot account) → *Google Auth Platform →
@@ -1050,7 +1077,8 @@ Locked down like ra-email:
    access, and paste back the whole `http://127.0.0.1:8765/?...` URL from the address bar. It refuses a token
    whose granted scopes aren't exactly `gmail.modify`, and doesn't touch ra-email's token.
 4. **Test:** forward any email from your own address to the bot's address, then `sudo ra-mail list` and
-   `sudo ra-mail show ID`.
+   `sudo ra-mail show ID`. Within 15 minutes the timer archives it (`ls ~agent/mail/archive/`;
+   `sudo systemctl start remote-agent-mail-archive.service` runs it now).
 
 If it fails with `invalid_grant`, the token was revoked or expired (often: the app was still in *Testing*):
 fix the publishing status, then run `sudo ra-mail --setup` again. **Revoke:** myaccount.google.com/permissions on

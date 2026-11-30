@@ -11,6 +11,7 @@
 - lib/task_alerts.py: state files -> a temporary dir; send_email/list_tasks never run the real
   `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
   bridge test used to email the owner from every `make validate` on the host)
+- lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 """
 
 import atexit
@@ -74,6 +75,19 @@ def _isolate_task_alerts():
 
 
 _isolate_task_alerts()
+
+MAIL_TURNS = pathlib.Path(tempfile.mkdtemp(prefix="ra-mail-turns-"))
+atexit.register(shutil.rmtree, MAIL_TURNS, True)
+
+
+def _isolate_mail_turns():
+    import mail_turns  # host/lib
+
+    mail_turns.SPOOL = MAIL_TURNS / "spool"
+    mail_turns.DONE = MAIL_TURNS / "mail-turns.json"
+
+
+_isolate_mail_turns()
 
 
 def point_traces(mod):
