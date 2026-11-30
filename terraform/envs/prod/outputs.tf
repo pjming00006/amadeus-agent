@@ -2,6 +2,11 @@ output "instance_id" {
   value = module.agent_host.instance_id
 }
 
+output "data_snapshot_policy_id" {
+  description = "DLM policy for the daily data volume snapshots (README: Data volume snapshots)."
+  value       = module.agent_host.data_snapshot_policy_id
+}
+
 output "region" {
   value = var.region
 }

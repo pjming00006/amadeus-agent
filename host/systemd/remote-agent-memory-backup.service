@@ -1,0 +1,14 @@
+[Unit]
+Description=Back up ~/agent-memory to its private git repo (lib/memory-backup.sh)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@AGENT_USER@
+ExecStart=/bin/bash @RA_ROOT@/lib/memory-backup.sh
+# Light and low-priority: a few seconds of git + rsync. Not activity for idle-check
+# (it writes no agent transcripts and finishes long before the 5-min load average moves).
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=10min

@@ -3,6 +3,9 @@
 # Telegram deploy puts on them: the deployer may only edit roles that carry
 # this boundary, and can't remove or change it.
 #
+# Exception: the DLM snapshot role (modules/agent-host/snapshots.tf) has no boundary on purpose,
+# so the deployer can't edit it at all and this boundary never needs EC2 snapshot rights.
+#
 # It lists what the prod roles use today. If a new feature needs another
 # action, add it here and apply envs/deployer from the laptop first.
 # Size: ~5.5k of IAM's 6,144-character policy limit; keep additions small.

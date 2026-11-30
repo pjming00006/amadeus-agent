@@ -58,6 +58,9 @@ UNIT=remote-agent.service
 TMUX_SOCKET=agent
 IDLE_UNITS=(remote-agent-idle.service remote-agent-idle.timer)
 CHAT_UNIT=remote-agent-chat.service
+# Nightly git backup of ~/agent-memory (lib/memory-backup.sh, as the agent user, no LLM).
+BACKUP_UNITS=(remote-agent-memory-backup.service remote-agent-memory-backup.timer)
+BACKUP_STATUS=$AGENT_HOME/.local/state/remote-agent/memory-backup.status
 # Background dev/review jobs (lib/dev_jobs.py). The worker keeps this file while a job runs.
 JOBS_UNIT=remote-agent-jobs.service
 JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
@@ -329,7 +332,7 @@ cmd_mcp() {
 
 install_unit() {
   local u
-  for u in "$UNIT" "${IDLE_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT"; do
+  for u in "$UNIT" "${IDLE_UNITS[@]}" "${BACKUP_UNITS[@]}" "$CHAT_UNIT" "$JOBS_UNIT"; do
     sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g; s#@TMUX_SOCKET@#$TMUX_SOCKET#g" \
       "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
   done
@@ -337,6 +340,9 @@ install_unit() {
   systemctl enable "$UNIT" >/dev/null
   # The timer always runs; idle-check itself does nothing when idle_stop_minutes is 0.
   systemctl enable --now remote-agent-idle.timer >/dev/null
+  # 23:30 America/Los_Angeles, Persistent (a missed run happens at the next boot).
+  # Skips itself (exit 0) until ~/workspace/remote-agent-memory is cloned.
+  systemctl enable --now remote-agent-memory-backup.timer >/dev/null
   # The chat bridge idles by itself when the wake bot isn't deployed. Restarting
   # it picks up new bridge code; it only interrupts a Telegram reply in progress.
   systemctl enable "$CHAT_UNIT" >/dev/null
@@ -580,7 +586,8 @@ cmd_install() {
   dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
     apt-get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
-  dpkg -s make python3-venv >/dev/null 2>&1 || apt-get install -y -q make python3-venv >/dev/null
+  # rsync: the memory backup (lib/memory-backup.sh).
+  dpkg -s make python3-venv rsync >/dev/null 2>&1 || apt-get install -y -q make python3-venv rsync >/dev/null
   ensure_bwrap
   ensure_sandbox
   # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ROOT_TOOLS
@@ -733,6 +740,7 @@ cmd_status() {
     provider_check_status "$fb"
   done
   python3 -I "$RA_ROOT/lib/mcp_runtime.py" brief 2>/dev/null || true
+  memory_backup_status
   echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
   for p in $(provider_name) $(fallback_providers); do
@@ -740,6 +748,13 @@ cmd_status() {
       account_status "$p" "$a"
     done
   done
+}
+
+# "memory backup: <time> ok: sync 2026-11-30: 3 changed, pushed abc1234" (last run, from the status file).
+memory_backup_status() {
+  local last="never run"
+  [ -r "$BACKUP_STATUS" ] && last=$(head -1 "$BACKUP_STATUS")
+  echo "memory backup: $last (next: $(systemctl show -P NextElapseUSecRealtime remote-agent-memory-backup.timer 2>/dev/null || echo '?'))"
 }
 
 # "  claude alt: logged in" / "  claude alt: not logged in (sudo agentctl login claude --account alt)"
@@ -918,9 +933,15 @@ case "${1:-}" in
   mcp) cmd_mcp "${@:2}" ;;
   skills) cmd_skills "${@:2}" ;;
   traces) cmd_traces "${@:2}" ;;
+  # Runs the nightly memory backup now (as the agent user, via its unit) and prints the result.
+  memory-backup)
+    need_root memory-backup
+    systemctl start remote-agent-memory-backup.service || true
+    memory_backup_status
+    ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|memory-backup|restart|logs}" >&2
     exit 2
     ;;
 esac
