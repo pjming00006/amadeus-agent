@@ -10,8 +10,6 @@ signatures and single use.
 
 import base64
 import fnmatch
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -27,21 +25,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import support
-from support import ROOT, point_traces
-
-SCRIPT = ROOT / "host/bin/ra-app"
+from support import ROOT, load_tool
 
 
-def load():
-    loader = importlib.machinery.SourceFileLoader("ra_app", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("ra_app", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    point_traces(mod)
-    return mod
-
-
-ra = load()
+ra = load_tool("ra-app")
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():

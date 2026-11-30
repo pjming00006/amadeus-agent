@@ -8,8 +8,6 @@ lib/file_policy.py (POLICY_LIB = host/lib).
 """
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -25,21 +23,10 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 import support
-from support import ROOT, point_traces
-
-SCRIPT = ROOT / "host/bin/ra-drive"
+from support import FakeSSM, ROOT, load_tool
 
 
-def load():
-    loader = importlib.machinery.SourceFileLoader("ra_drive", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("ra_drive", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    point_traces(mod)
-    return mod
-
-
-rd = load()
+rd = load_tool("ra-drive")
 
 support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
@@ -527,10 +514,7 @@ class PutTest(Base):
 
     def test_policy_is_the_shared_one(self):
         self.assertIs(file_policy.BLOCKED_EXTENSIONS, sys.modules["file_policy"].BLOCKED_EXTENSIONS)
-        tg_send = importlib.machinery.SourceFileLoader("tg_send_for_ra_drive", str(ROOT / "host/bin/tg-send"))
-        spec = importlib.util.spec_from_loader("tg_send_for_ra_drive", tg_send)
-        mod = importlib.util.module_from_spec(spec)
-        tg_send.exec_module(mod)
+        mod = load_tool("tg-send")
         self.assertIs(mod.Refused, file_policy.Refused)
 
     def test_missing_policy_fails_closed(self):
@@ -604,21 +588,6 @@ def lambda_modules():
     import email_approval
     import handler
     ea, h = email_approval, handler
-
-
-class FakeSSM:
-    class ParameterNotFound(Exception):
-        pass
-
-    exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound)
-
-    def __init__(self, params):
-        self.params = params
-
-    def get_parameter(self, Name, WithDecryption=False):
-        if Name not in self.params:
-            raise self.ParameterNotFound(Name)
-        return {"Parameter": {"Value": self.params[Name]}}
 
 
 class ShareBase(Base):

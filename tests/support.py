@@ -12,9 +12,12 @@
   `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
   bridge test used to email the owner from every `make validate` on the host)
 - lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
+- load_tool(): a host/bin tool as a module; FakeTelegram, FakeSSM, FakeGitHub: the shared test doubles
 """
 
 import atexit
+import importlib.machinery
+import importlib.util
 import os
 import pathlib
 import shutil
@@ -104,6 +107,15 @@ def point_traces(mod):
     return mod
 
 
+def load_tool(name):
+    """host/bin/<name> (no .py suffix) as a fresh module, its action events under TRACES. A root tool's loader
+    finds ra_common already imported from host/rootlib (above)."""
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), str(ROOT / "host/bin" / name))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return point_traces(mod)
+
+
 # Runs a root tool's file as `python3 -I <tool> ARGS...` would, with host/rootlib's ra_common imported first
 # (the loader then skips /usr/local/lib/remote-agent, which a dev machine or CI doesn't have).
 TOOL_BOOT = ("import runpy, sys; sys.path.insert(0, sys.argv[1]); import ra_common; sys.argv = sys.argv[2:]; "
@@ -141,3 +153,131 @@ def write_provider(ra_root, name, body=""):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body)
     return path
+
+
+class FakeTelegram:
+    """telegram_api.Telegram: every send() recorded in .sent as a dict of its arguments. With ids=True it
+    answers with message ids like the real one (.parts per send: a split reply), so the bridge indexes its
+    replies as conversations; by default None (nothing indexed). download() serves `files`
+    (file_id -> bytes; a missing id fails like getFile)."""
+
+    def __init__(self, files=None, ids=False):
+        self.files, self.ids = files or {}, ids
+        self.sent = []  # {"chat_id", "text", "reply_to", "buttons", "markdown", "silent", "title", "ids"}
+        self.next_id = 1000
+        self.parts = 1
+
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None):
+        ids = list(range(self.next_id, self.next_id + self.parts))
+        self.next_id += self.parts
+        self.sent.append({"chat_id": chat_id, "text": text, "reply_to": reply_to, "buttons": buttons,
+                          "markdown": markdown, "silent": silent, "title": title, "ids": ids})
+        return ids if self.ids else None
+
+    def texts(self):
+        return [s["text"] for s in self.sent]
+
+    def last(self):
+        """(text, buttons) of the newest message."""
+        return self.sent[-1]["text"], self.sent[-1]["buttons"]
+
+    def typing_while(self, chat_id, stop):
+        stop.wait()
+
+    def download(self, file_id, out, limit):
+        if file_id not in self.files:
+            raise ValueError("getFile failed: Bad Request: file not found")
+        out.write(self.files[file_id])
+        return len(self.files[file_id])
+
+
+class ParameterNotFound(Exception):
+    pass
+
+
+class ParameterAlreadyExists(Exception):
+    pass
+
+
+class FakeSSM:
+    """A boto3 SSM client over a dict of parameters. get_parameter calls are recorded in .calls as
+    (Name, kwargs); a missing name raises ssm.exceptions.ParameterNotFound, as boto3 does."""
+
+    ParameterNotFound = ParameterNotFound
+    exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound,
+                                       ParameterAlreadyExists=ParameterAlreadyExists)
+
+    def __init__(self, params=None):
+        self.params, self.calls = dict(params or {}), []
+
+    def get_parameter(self, Name, **kw):
+        self.calls.append((Name, kw))
+        if Name not in self.params:
+            raise ParameterNotFound(Name)
+        return {"Parameter": {"Name": Name, "Value": self.params[Name]}}
+
+    def put_parameter(self, Name, Value, Type, Overwrite=False):
+        if Name in self.params and not Overwrite:
+            raise ParameterAlreadyExists(Name)
+        self.params[Name] = Value
+
+    def delete_parameter(self, Name):
+        if Name not in self.params:
+            raise ParameterNotFound(Name)
+        del self.params[Name]
+
+    def get_parameters_by_path(self, Path, MaxResults=10, NextToken=None):
+        names = sorted(n for n in self.params if n.startswith(Path + "/"))
+        start = int(NextToken or 0)
+        page = names[start:start + MaxResults]
+        out = {"Parameters": [{"Name": n, "Value": self.params[n]} for n in page]}
+        if start + MaxResults < len(names):
+            out["NextToken"] = str(start + MaxResults)
+        return out
+
+
+class FakeGitHub:
+    """github_auth.GitHub, the dev jobs' PR client: records every call in .calls, the newest instance in
+    FakeGitHub.last. get_pr / open_pr_for / last_comment answer from the class attributes (patch them per
+    test); fail_comments makes the salvage comment fail, fail_body (an exception) every update_pr_body."""
+
+    prs = {}  # number -> PR json
+    by_head = {}  # branch -> PR json
+    comment_text = None
+    fail_comments = False
+    last = None
+
+    def __init__(self, auth=None, repo="owner/repo", fail_body=None):
+        self.repo, self.calls, self.fail_body = repo, [], fail_body
+        FakeGitHub.last = self
+
+    def open_pr(self, head, base, title, body):
+        self.calls.append(("open_pr", head, base, title, body))
+        return {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7"}
+
+    def update_pr_body(self, number, body):
+        if self.fail_body:
+            raise self.fail_body
+        self.calls.append(("update_pr_body", number, body))
+
+    def comment(self, number, body):
+        if self.fail_comments and body.startswith("**Dev job"):  # the salvage comment, not the reviews
+            raise RuntimeError("GitHub POST /pulls/7/reviews: 502")
+        self.calls.append(("comment", number, body))
+
+    def get_pr(self, number):
+        return self.prs[number]
+
+    def open_pr_for(self, branch):
+        self.calls.append(("open_pr_for", branch))
+        return self.by_head.get(branch)
+
+    def last_comment(self, number):
+        return self.comment_text
+
+    def comments(self):
+        return [c[2] for c in self.calls if c[0] == "comment"]
+
+    def bodies(self):
+        """(number, body) of every PR description update."""
+        return [c[1:] for c in self.calls if c[0] == "update_pr_body"]

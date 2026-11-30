@@ -17,6 +17,7 @@ import unittest
 from unittest import mock
 
 import support  # (sys.path, env scrub)
+from support import FakeGitHub
 
 support.stub_boto3()
 import dev_jobs  # noqa: E402
@@ -26,22 +27,6 @@ from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES, Fake
 class PatAuth(FakeAuth):
     def __init__(self, repo, note):
         self.mode = "pat"
-
-
-class FakeGitHub:
-    def __init__(self, auth, repo):
-        self.repo, self.calls = repo, []
-        FakeGitHub.last = self
-
-    def open_pr(self, head, base, title, body):
-        self.calls.append(("open_pr", head, base, title, body))
-        return {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7"}
-
-    def update_pr_body(self, number, body):
-        self.calls.append(("update_pr_body", number, body))
-
-    def comment(self, number, body):
-        self.calls.append(("comment", number, body))
 
 
 def no_commits(fake_git):

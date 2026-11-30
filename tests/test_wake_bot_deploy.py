@@ -11,24 +11,9 @@ import types
 import unittest
 
 import support
+from support import FakeSSM
 
 support.add_wake_bot_src()
-
-
-class ParameterNotFound(Exception):
-    pass
-
-
-class FakeSSM:
-    exceptions = types.SimpleNamespace(ParameterNotFound=ParameterNotFound)
-
-    def __init__(self):
-        self.params = {}
-
-    def get_parameter(self, Name, WithDecryption=False):
-        if Name not in self.params:
-            raise ParameterNotFound(Name)
-        return {"Parameter": {"Value": self.params[Name]}}
 
 
 class FakeCodeBuild:

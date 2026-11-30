@@ -13,7 +13,7 @@ import types
 import unittest
 
 import support
-from support import ROOT
+from support import ROOT, FakeTelegram
 
 support.stub_boto3()
 import bridge_controls  # noqa: E402
@@ -25,27 +25,6 @@ import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
 DAY = 86400
-
-
-class FakeTelegram:
-    """send() answers with message ids, like telegram_api.Telegram.send; a reply can be split in parts."""
-
-    def __init__(self):
-        self.sent = []  # {"chat_id", "text", "buttons", "silent", "ids"}
-        self.next_id = 1000
-        self.parts = 1  # message parts per send (a split reply)
-
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False):
-        ids = list(range(self.next_id, self.next_id + self.parts))
-        self.next_id += self.parts
-        self.sent.append({"chat_id": chat_id, "text": text, "buttons": buttons, "silent": silent, "ids": ids})
-        return ids
-
-    def typing_while(self, chat_id, stop):
-        stop.wait()
-
-    def texts(self):
-        return [s["text"] for s in self.sent]
 
 
 class ConversationTestBase(unittest.TestCase):
@@ -67,7 +46,7 @@ class ConversationTestBase(unittest.TestCase):
         for k, v in patches.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
-        self.tg = FakeTelegram()
+        self.tg = FakeTelegram(ids=True)
         self.state = {}
         self.seq = 0
 
