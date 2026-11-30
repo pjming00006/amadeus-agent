@@ -66,6 +66,10 @@ JOBS_UNIT=remote-agent-jobs.service
 JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
 # Weekly scheduled-task health report by email (lib/task_report.py, as the agent user, no LLM).
 REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
+# Forwarded-email archive (root: `ra-mail archive` every 15 min + after boot, no LLM). Noted forwards
+# go to MAIL_TURNS (root:agent 0750) for the chat bridge (lib/mail_turns.py).
+MAIL_UNITS=(remote-agent-mail-archive.service remote-agent-mail-archive.timer)
+MAIL_TURNS=/srv/agent/mail-turns
 # The chat bridge's "last turn" marker (lib/idle_stop.py): lets idle-check stop sooner
 # (task_idle_stop_minutes) when a scheduled task was the last thing that happened.
 LAST_TURN=$AGENT_HOME/.local/state/remote-agent/last-turn.json
@@ -357,6 +361,20 @@ install_unit() {
     systemctl restart "$JOBS_UNIT"
   fi
   install_report_timer
+  install_mail_archive_timer
+}
+
+# Every 15 min while up and 2 min after boot (monotonic: never wakes the host). Exits quietly
+# until the owner runs `sudo ra-mail --setup`.
+install_mail_archive_timer() {
+  local u
+  install -d -m 750 -o root -g "$AGENT_USER" "$MAIL_TURNS"
+  chown root:"$AGENT_USER" "$MAIL_TURNS" && chmod 750 "$MAIL_TURNS"
+  for u in "${MAIL_UNITS[@]}"; do
+    sed "s#@RA_ROOT@#$RA_ROOT#g; s#@AGENT_USER@#$AGENT_USER#g" "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
+  done
+  systemctl daemon-reload
+  systemctl enable --now remote-agent-mail-archive.timer >/dev/null
 }
 
 # Mondays 08:00 America/Los_Angeles, Persistent (a missed run happens at the next boot).

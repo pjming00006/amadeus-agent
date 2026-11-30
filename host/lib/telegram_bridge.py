@@ -22,6 +22,8 @@ The run gets RA_TASK_KIND (task | followup: agent-tasks refuses a follow-up from
 run, so they can't chain). A run whose whole reply is NO_UPDATE sends nothing (logged only):
 "nothing changed" for follow-ups and tasks that report only changes.
 
+Forwarded email with an owner's note: lib/mail_turns.py queues ra-mail's spool files as task-like turns.
+
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
 queued/finished, the owner active), so `agentctl idle-check` can stop the host after
 task_idle_stop_minutes when a scheduled task was the last thing that happened.
@@ -91,10 +93,11 @@ from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
-import idle_stop, task_alerts  # noqa: E401  (same directory)
+import idle_stop, mail_turns, task_alerts  # noqa: E401  (same directory)
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
 import tracing  # same directory
-from telegram_format import BUTTON, continue_button, md_escape, notice  # same directory
+import unattended_turn  # same directory
+from telegram_format import BUTTON, continue_button, notice  # same directory
 from bridge_controls import Controls  # same directory
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
@@ -279,13 +282,15 @@ def handle(tg, allowed, state, msg, turn=None):
         log(f"ignored message from user {msg.get('user_id')}")
         return
     key = str(chat_id)
-    turn = turn or Turn(key, "task" if msg.get("task") else "chat")
+    turn = turn or Turn(key, turn_kind(msg))
     agents = chat_agents()
 
     task = msg.get("task")
     if task:
         run_task(tg, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
         return
+    if msg.get("mail"):
+        return mail_turns.run(sys.modules[__name__], tg, agents, msg, state, turn.lock)
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
         return
@@ -326,6 +331,12 @@ def handle(tg, allowed, state, msg, turn=None):
         tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), f"Use /new with one of: {', '.join(agents)}"))
         return
     chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
+
+
+def turn_kind(body):
+    """"task" for scheduled runs and forwarded-email turns (never aborted by /new; the task idle clock),
+    else "chat"."""
+    return "task" if body.get("task") or body.get("mail") else "chat"
 
 
 def current_selection(state, key):
@@ -640,42 +651,15 @@ def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
     log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
     trace = {"trace_id": tracing.new_trace_id(), "entry": "scheduled", "task_id": str(task.get("id") or ""),
              "attachments": 0}
-    session, reply, limit = run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                      trace=trace, task_kind=kind)
-    note = ""
-    if limit is not None:
-        hit = limit_note(agent, limit)
-        # Unattended, so never onto another account (an alt task stays on alt logins).
-        fb, fb_account = pick_fallback(agent, agents, account, same_account=True)
-        if not fb:
-            run.fallback_note = why = (no_fallback_reason(agent) if account == accounts.DEFAULT else
-                                       f"No fallback is logged in on the {account} account.")
-            return run.not_run(tg, chat_id, label, hit, why, trace=trace)
-        log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
-        account, trace = fb_account, run.use_fallback(fb, fb_account, trace)
-        session, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                          trace=trace, task_kind=kind)
-        if limit is not None:
-            return run.not_run(tg, chat_id, label, f"{hit}, and {limit_note(fb, limit)} too", trace=trace)
-        note, agent = f"Ran on {fb}: {agent} hit its usage limit.", fb
-    if no_update(reply):
-        log(f"task {task.get('id')}: {NO_UPDATE}, nothing sent")
-        return
-    head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
-    ids = tg.send(chat_id, f"{head}\n\n{labeled(agent, reply, account)}", markdown=True) or []
-    run.finished(trace)  # a failed turn (start_failed, timeout, provider error) emails the owner
-    if session and ids and state is not None:
-        with lock:
-            conversations.add_task(state.setdefault(str(chat_id), {}), task, agent, account, session, prompt, reply,
-                                   ids, TIMEZONE)
-            save_state(state)
+    unattended_turn.run(sys.modules[__name__], tg, agents, msg, run, label, prompt, agent, account, trace, task, kind,
+                        state, lock)
 
 
 # --- Main loop -----------------------------------------------------------------
 # Two threads, so a long agent turn doesn't hold up commands like /host or /new:
 #   main loop (Bridge.poll)  long-polls SQS. Slash commands (COMMANDS) are answered right
 #                            away; chat text, "Continue with" taps and scheduled tasks are
-#                            added to `pending`.
+#                            added to `pending` (and forwarded-email turns: lib/mail_turns.py).
 #   worker (Bridge.work)     runs pending messages one at a time, oldest first (by
 #                            SQS SentTimestamp). One worker = one agent turn at a time:
 #                            chat order is kept and the small host never runs two
@@ -704,8 +688,9 @@ def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
 class Bridge(Controls):
     tb = sys.modules[__name__]  # bridge_controls reaches this module's functions through it
 
-    def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None):
+    def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None):
         self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
+        self.owner = owner              # the owner's chat (= user) id for forwarded-email turns; None: off
         # idle_stop marker (None: don't keep one, e.g. tests); activity() -> the default
         # agent's last transcript write (epoch), snapshotted when a task is queued.
         self.marker_path, self.activity = marker_path, activity or (lambda: 0)
@@ -747,6 +732,7 @@ class Bridge(Controls):
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
+                mail_turns.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001
                 log(f"poll error (retrying in {backoff} s): {e!r}")
@@ -853,8 +839,7 @@ class Bridge(Controls):
             item = self.pending.pop(mid)
             self.done.append(mid)
             body = item["body"]
-            self.current = Turn(str(body.get("chat_id")), "task" if body.get("task") else "chat", self.lock,
-                                item["sent"], body)
+            self.current = Turn(str(body.get("chat_id")), turn_kind(body), self.lock, item["sent"], body)
             self.busy_since = time.monotonic()
             if chat_album.key(body):  # one photo of an album: wait for the rest, run them as one turn
                 item = chat_album.gather(self, item, mid, self.current)
@@ -868,6 +853,7 @@ class Bridge(Controls):
             for h in item.get("handles") or [item["handle"]]:
                 if h:
                     self.delete(h)
+            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn runs at most once
             try:
                 handle(self.tg, self.allowed, self.state, item["body"], turn)
             except Exception as e:  # noqa: BLE001
@@ -876,7 +862,8 @@ class Bridge(Controls):
                 with self.cond:
                     self.current = None
                     self.busy_since = None
-                    task = item["body"].get("task") or {}
+                    body = item["body"]
+                    task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else {})
                     self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
                                                      not self.pending, int(time.time())))
 
@@ -891,7 +878,8 @@ def main():
     TIMEZONE = cfg.get("timezone") or "UTC"
     bridge = Bridge(Telegram(host_config.bot_token(cfg, ssm)), sqs, cfg["queue_url"],
                     set(host_config.chat_users(cfg)), load_state(),
-                    marker_path=idle_stop.MARKER, activity=agent_activity)
+                    marker_path=idle_stop.MARKER, activity=agent_activity,
+                    owner=next(iter(host_config.chat_users(cfg)), None))
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
 

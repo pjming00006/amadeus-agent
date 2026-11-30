@@ -127,6 +127,7 @@ Features:
   turn elsewhere ("Not switched", sent back after a failure)
 - 📎 file from the owner saved
 - 📧 email approval preview, ✉️ email sender setting (`/sendas`)
+- 📨 a turn started by a forwarded email with the owner's note (its reply and conversation title)
 - 📁 Google Drive share request
 - 📦 new GitHub repo request; 🧾 ra-app request (approve a verb)
 - 💡 the "why" line of a ranked card; 🥇 🥈 🥉 ranks (award-trip-search)

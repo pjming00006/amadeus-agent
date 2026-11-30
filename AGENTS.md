@@ -76,6 +76,10 @@ host/analytics/             dbt project over the trace JSONL: staging (stg_turns
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Telegram notice first, then `sudo ra-email`
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
+host/lib/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
+                            fallback on the same account, NO_UPDATE, labeled reply, parked conversation
+host/lib/mail_turns.py      forwarded email with an owner's note -> one task-like bridge turn: reads ra-mail's spool
+                            (/srv/agent/mail-turns, root:agent), done-state, prompt from lib/mail-turn.md
 host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firings, next run, plain words); the
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
 host/lib/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
@@ -108,7 +112,9 @@ host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it
                             approval key, drafts in /srv/agent/secrets, root 0700)
 host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it (read the owner's DKIM-verified
                             forwards from the bot Gmail, mark them read; own gmail.modify token, one allowlisted
-                            request function; attachments written as the caller to ~/mail/<id>/)
+                            request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
+                            (root only, systemd/remote-agent-mail-archive.timer: every 15 min + after boot) archives
+                            them as the agent to ~/mail/archive/ and spools noted ones for lib/mail_turns.py
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
