@@ -49,8 +49,11 @@ request but the ones listed in check_request(). Shares: `share`/`link` freeze th
 recipient or "anyone with the link", role, notification) and show it to the owner through the wake-bot Lambda
 with Share / Discard buttons; the Lambda signs the tap (ra-email's approval key, domain "ra-drive-share/v1",
 the sha256 of the message the owner saw) and queues it for the host; --approval checks the signature, expiry,
-single use and that the owner saw exactly this request's preview, then creates the permission. The agent
-can't read approval.key, so nothing it writes can approve a share.
+single use and that the owner saw exactly this request's preview, then re-reads the file and refuses if its
+name, size, md5 or head revision changed since the request (recorded in it), then creates the permission.
+The agent can't read approval.key, so nothing it writes can approve a share. Nothing is written where others
+can see it without a share: put --to, put --replace, mv (move or rename), copy --to and mkdir refuse a target
+file or folder that is shared, not owned by the bot or on a shared drive (visible_to_others).
 
 Files of the caller (put) and downloads (get) are never opened as root: a forked child drops to the sudo
 caller (SUDO_UID/SUDO_GID + groups) before the OAuth token is loaded. For put it checks the file with the
@@ -137,9 +140,12 @@ CONVERT = {  # put --convert: local extension -> Google-native type
 ROLES = ("reader", "commenter", "writer")
 ROLE_LABEL = {"reader": "can VIEW", "commenter": "can COMMENT", "writer": "can EDIT"}
 
-FILE_FIELDS = ("id,name,mimeType,size,modifiedTime,parents,trashed,ownedByMe,shared,webViewLink,"
+FILE_FIELDS = ("id,name,mimeType,size,modifiedTime,parents,trashed,ownedByMe,shared,driveId,webViewLink,"
                "owners(emailAddress),shortcutDetails(targetId,targetMimeType),"
                "capabilities(canEdit,canShare,canTrash,canCopy,canDownload,canMoveItemWithinDrive)")
+# What a share request is bound to (propose records it, --approval compares it again before sharing).
+CONTENT_FIELDS = ("name", "size", "md5Checksum", "headRevisionId")
+SHARE_FIELDS = FILE_FIELDS + ",md5Checksum,headRevisionId"
 INFO_FIELDS = FILE_FIELDS + ",md5Checksum,createdTime,sharingUser(emailAddress),permissions(type,role,emailAddress,domain)"
 LIST_FIELDS = "nextPageToken,files(id,name,mimeType,size,modifiedTime,ownedByMe,shared)"
 
@@ -1050,6 +1056,19 @@ def resolve_folder(drive, ref):
     return f
 
 
+def visible_to_others(f):
+    """Shared, someone else's, or on a shared drive: anything written there (a new version, a name, a file
+    put or moved into it) reaches people other than the bot without a share approval."""
+    return bool(f.get("shared")) or f.get("ownedByMe") is not True or bool(f.get("driveId"))
+
+
+def need_private(f, what):
+    if visible_to_others(f):
+        raise Refused(f"{describe(f)} is visible to others (shared, someone else's or on a shared drive): "
+                      f"{what} only works on the bot's own unshared files and folders. Ask the owner to do it "
+                      "in Drive, or put it somewhere private and request a share.")
+
+
 def kind_of(f):
     m = f.get("mimeType") or ""
     return KINDS.get(m, "google" if m.startswith(GOOGLE) else "file")
@@ -1224,12 +1243,14 @@ def cmd_put(local, to=None, replace=None, convert=False, name=None, cfg=None):
                           "uploaded files (editing Docs/Sheets isn't supported)")
         if not (f.get("capabilities") or {}).get("canEdit"):
             raise Refused(f"{describe(f)}: this account can't edit it")
+        need_private(f, "--replace")
         out = drive.upload(f"{UPLOAD}/{f['id']}?" + qs(uploadType="resumable", supportsAllDrives="true",
                                                        fields="id,name,mimeType,size,webViewLink"),
                            "PATCH", {}, data, mime)
         text = f"Uploaded a new version of {describe(out)} ({size_text(len(data))}); same ID and link."
         return text, {"file": out["id"], "replace": True, "local": local, "size": len(data), "sha256": sha}
     folder = resolve_folder(drive, to)
+    need_private(folder, "put")
     meta = {"name": upload_name, "parents": [folder["id"]]}
     if convert:
         stem, ext = os.path.splitext(upload_name)
@@ -1265,6 +1286,7 @@ def cmd_mkdir(drive, ref):
             if current.get("mimeType") != FOLDER:
                 raise Refused(f"{name} exists and is not a folder")
             continue
+        need_private(current, "mkdir")
         current = drive.call("POST", f"{API}/files?" + qs(fields=FILE_FIELDS, supportsAllDrives="true"),
                              {"name": name, "mimeType": FOLDER, "parents": [current["id"]]})
         created.append(current["id"])
@@ -1289,6 +1311,8 @@ def cmd_mv(drive, ref, dest):
     target = follow_shortcut(drive, target)
     if target.get("mimeType") != FOLDER:
         raise Refused(f"{dest}: exists and is not a folder")
+    need_private(f, "mv (move or rename)")
+    need_private(target, "mv")
     if target["id"] == f["id"]:
         raise Refused("can't move a folder into itself")
     params = {"fields": FILE_FIELDS, "supportsAllDrives": "true"}
@@ -1307,6 +1331,7 @@ def cmd_copy(drive, ref, to=None, name=None):
     if f.get("mimeType") == FOLDER:
         raise Refused(f"{describe(f)} is a folder; Drive copies files only")
     folder = resolve_folder(drive, to)
+    need_private(folder, "copy")
     body = {"parents": [folder["id"]]}
     if name:
         body["name"] = check_upload_name(name)
@@ -1472,7 +1497,7 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
         to = clean_address(to or "")
         if role not in ROLES:
             raise Refused(f"--role must be one of {', '.join(ROLES)}")
-    f = follow_shortcut(drive, resolve(drive, ref))
+    f = follow_shortcut(drive, resolve(drive, ref, SHARE_FIELDS), SHARE_FIELDS)
     if not (f.get("capabilities") or {}).get("canShare"):
         raise Refused(f"{describe(f)}: this account can't share it")
     owner = ", ".join(o.get("emailAddress", "") for o in f.get("owners") or [] if isinstance(o, dict))
@@ -1490,7 +1515,7 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
                 break
         meta = {"v": 1, "id": rid, "created": now, "expires": now + REQUEST_TTL, "action": action,
                 "file": {"id": f["id"], "name": f.get("name") or "", "kind": kind_of(f), "size": f.get("size"),
-                         "owner": owner},
+                         "owner": owner, "content": content_of(f)},
                 "to": to if action == "share" else None, "role": role if action == "share" else "reader",
                 "notify": bool(notify) if action == "share" else False}
         h = request_hash(meta)
@@ -1511,6 +1536,12 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
             "Telegram; you can't approve it yourself.")
     trace(outcome="pending_approval", request_id=rid)
     return text, {"request": rid, "hash": h, "file": f["id"], "action": action, "to": meta["to"]}
+
+
+def content_of(f):
+    """What a share request is bound to: the file's name, size, md5 and head revision (blobs; Google-native
+    files and folders have only the name)."""
+    return {k: f.get(k) for k in CONTENT_FIELDS}
 
 
 def load_approval_key():
@@ -1604,6 +1635,12 @@ def apply_approval(token, now=None, cfg=None):
               to=meta["to"], role=meta["role"])
     body, notify = permission_body(meta)
     drive = Drive(load_config() if cfg is None else cfg)
+    # The request was used up above; a file that changed since it was proposed (a new version put in its place,
+    # renamed) is not what the owner approved. A change in the moment between this read and the share can't be
+    # excluded (Drive has no conditional share), but the agent can't --replace a file once it's shared.
+    if "content" not in f or content_of(drive.file(f["id"], SHARE_FIELDS)) != f["content"]:
+        outcome("share-refused", request=rid, file=f["id"], reason="file changed")
+        raise Refused(f"file changed since the request: propose it again (request {rid})")
     _share_approved = (f["id"], body, notify)
     try:
         params = {"fields": "id", "supportsAllDrives": "true"}
