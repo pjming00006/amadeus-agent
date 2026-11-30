@@ -4,7 +4,8 @@
 - turn events from a sample `claude -p --output-format json` result and a sample `codex exec --json` stream
   (the real provider.sh jq mappings)
 - action events of the root tools (ra-email send/propose/refuse, ra-drive put, tg-send) carry metadata only,
-  a failing trace write never changes the exit code, and the inline writer is the same in all three tools
+  a failing trace write never changes the exit code, and every root tool uses the one writer in
+  host/rootlib/ra_common/trace.py
 - the sudoers file agentctl writes keeps RA_TRACE_ID for the ra-* tools and still passes visudo
 - 90-day retention
 """
@@ -26,10 +27,13 @@ from support import ROOT
 support.stub_boto3()
 import dev_jobs  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
+import test_ra_app as tra  # noqa: E402
 import test_ra_drive as trd  # noqa: E402  (module, not names: its tests aren't collected twice)
 import test_ra_email as tre  # noqa: E402
 import test_ra_mail as trm  # noqa: E402
+import test_repo_create as trc  # noqa: E402
 import tracing  # noqa: E402
+from ra_common import trace as rt  # noqa: E402  (host/rootlib, put on sys.path by support)
 
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
 TID = "t_0123456789abcdef"
@@ -232,18 +236,52 @@ class PropagationTest(unittest.TestCase):
         self.assertEqual((e["outcome"], e["reason"], e["session_id"]), ("limited", None, "s"))
 
 
-class ActionBlockTest(unittest.TestCase):
-    def block(self, tool):
-        text = (ROOT / "host/bin" / tool).read_text()
-        start = text.index("# ---- trace events")
-        return text[start:text.index("\n\n\n", text.index("def trace_write("))]
+class ActionWriterTest(unittest.TestCase):
+    """host/rootlib/ra_common/trace.py: the one action-event writer of the root tools."""
 
-    def test_same_writer_in_every_root_tool(self):
-        email = self.block("ra-email")
-        self.assertIn('TRACE_DIR = "/srv/agent/traces/actions"', email)
-        self.assertNotIn("RA_TRACES", email)  # root never takes its log location from the environment
-        for tool in ("ra-mail", "ra-drive", "ra-repo", "ra-app"):
-            self.assertEqual(self.block(tool), email, f"{tool}'s trace block differs from ra-email's")
+    def setUp(self):
+        clear_traces()
+        rt.TRACE.clear()
+        self.addCleanup(rt.TRACE.clear)
+
+    def test_every_root_tool_uses_it(self):
+        self.assertEqual(rt.TRACE_DIR, os.path.join(support.TRACES, "actions"))  # support points it there
+        text = (ROOT / "host/rootlib/ra_common/trace.py").read_text()
+        self.assertIn('TRACE_DIR = "/srv/agent/traces/actions"', text)
+        self.assertNotIn("environ.get(\"RA_TRACES", text)  # root never takes its log location from the environment
+        for mod in (tre.ra, trm.rm, trd.rd, trc.rr, tra.ra):
+            self.assertIs(mod.trace_write, rt.trace_write)
+            self.assertIs(mod.TRACE, rt.TRACE)
+        for tool in ("ra-email", "ra-mail", "ra-drive", "ra-repo", "ra-app"):
+            src = (ROOT / "host/bin" / tool).read_text()
+            self.assertNotIn("def trace_write(", src)
+            self.assertNotIn("TRACE_REASONS", src)
+
+    def test_event(self):
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": TID}):
+            rt.trace("x.do", n=2)
+            rt.trace(outcome="pending_approval")
+            rt.trace_write("ra-x", 0)
+        (e,) = events("actions")
+        self.assertEqual((e["v"], e["type"], e["writer"], e["tool"], e["trace_id"]), (1, "action", "root", "ra-x", TID))
+        self.assertEqual((e["action"], e["outcome"], e["reason"], e["meta"]), ("x.do", "pending_approval", None, {"n": 2}))
+
+    def test_no_action_no_event_and_bad_trace_id(self):
+        rt.trace_write("ra-x", 0)
+        self.assertEqual(events("actions"), [])
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_not hex"}):
+            rt.trace("x.do")
+            rt.trace_write("ra-x", 3, Exception("rate limit: 30 per day already"))
+        (e,) = events("actions")
+        self.assertEqual((e["trace_id"], e["outcome"], e["reason"]), (None, "refused", "rate_limit"))
+
+    def test_reason_and_meta_helpers(self):
+        # paths, quoted values and addresses are blanked first: they can't steer the code
+        self.assertEqual(rt.trace_reason(Exception("'/x/rate limit' not found")), "not_found")
+        self.assertEqual(rt.trace_reason(ValueError("something else")), "valueerror")
+        self.assertEqual(rt.trace_domains(["a@Example.com", "b@example.com", "x", "c@bad domain"]), ["example.com"])
+        self.assertEqual((rt.trace_ext("r.PDF"), rt.trace_ext("noext"), rt.trace_ext("a.toolongext")),
+                         (".pdf", None, None))
 
 
 class EmailActionTest(tre.Base):
@@ -315,9 +353,8 @@ class EmailActionTest(tre.Base):
             "the /sendas tap's times don't add up": "approval",
             "message m3 isn't a verified forward from the owner; it's not shown": "not_verified",
         }
-        for tool in (tre.ra, trm.rm, trd.rd):
-            for msg, want in cases.items():
-                self.assertEqual(tool.trace_reason(tool.Refused(msg)), want, (tool.__name__, msg))
+        for msg, want in cases.items():
+            self.assertEqual(rt.trace_reason(tre.ra.Refused(msg)), want, msg)
 
     def test_domains_only_when_they_look_like_hostnames(self):
         self.assertEqual(tre.ra.trace_domains(["a@Example.COM", "x@evil text here", "b@" + "a" * 120 + ".com",
@@ -338,7 +375,7 @@ class EmailActionTest(tre.Base):
     def test_failing_trace_write_keeps_the_exit_code(self):
         blocker = pathlib.Path(self.files) / "not-a-dir"
         blocker.write_text("")
-        with mock.patch.object(tre.ra, "TRACE_DIR", str(blocker / "actions")):
+        with mock.patch.object(rt, "TRACE_DIR", str(blocker / "actions")):
             code, out, err = self.main("--subject", "x", "--body", "y")
             self.assertEqual(code, 0, err)
             self.assertIn("Sent to", out)
@@ -426,19 +463,19 @@ class SudoersTest(unittest.TestCase):
     def run_ensure(self, visudo=None):
         agentctl = (ROOT / "host/bin/agentctl").read_text()
         fns = ""
-        for name in ("ensure_traces", "ensure_sudoers"):
+        for name in ("ensure_traces", "ensure_rootlib", "ensure_sudoers"):
             body = agentctl[agentctl.index(f"{name}() {{"):]
             fns += body[:body.index("\n}\n") + 3]
         roots = re.search(r"^ROOT_TOOLS=\(.*\)$", agentctl, re.M).group(0)
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
-        for d in ("sudoers.d", "secrets", "traces/actions", "traces/turns"):  # what the stubbed install would make
+        for d in ("sudoers.d", "secrets", "traces/actions", "traces/turns", "lib"):  # what the stubbed install would make
             (tmp / d).mkdir(parents=True)
         check = visudo or ("/usr/sbin/visudo" if os.path.exists("/usr/sbin/visudo") else None)
         stub_visudo = "" if check == "/usr/sbin/visudo" else f"visudo() {{ {check or 'return 0'}; }}\n"
         script = (f"set -euo pipefail\ninstall() {{ :; }}\nchown() {{ :; }}\nlog() {{ echo \"$*\" >&2; }}\n"
                   f"{stub_visudo}{roots}\nAGENT_USER=agent RA_ROOT='{ROOT / 'host'}' SECRETS_DIR='{tmp}/secrets'\n"
-                  f"TRACES_DIR='{tmp}/traces' SUDOERS='{tmp}/sudoers.d/remote-agent'\n"
+                  f"TRACES_DIR='{tmp}/traces' SUDOERS='{tmp}/sudoers.d/remote-agent' ROOT_LIB='{tmp}/lib'\n"
                   f"PATH=/usr/sbin:$PATH\n{fns}\nensure_sudoers\n")
         p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
         return p, tmp / "sudoers.d/remote-agent"

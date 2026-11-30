@@ -221,8 +221,37 @@ ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-repo ra-app)
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
 SECRETS_DIR=/srv/agent/secrets
+# The root tools' shared code (host/rootlib/ra_common; they run with python3 -I and never import the
+# bundle): root:root, dirs 0755, files 0644, which each tool checks (with every directory up to /)
+# before it imports it. Laid down before the tools, and swapped in whole (renameat2 RENAME_EXCHANGE),
+# so a tool never sees a missing or half-copied package. Older tools don't import it at all.
+ROOT_LIB=/usr/local/lib/remote-agent
+ensure_rootlib() {
+  install -d -m 755 -o root -g root "$ROOT_LIB"
+  chown root:root "$ROOT_LIB" && chmod 755 "$ROOT_LIB" # install -d leaves an existing dir as it was
+  rm -rf "$ROOT_LIB"/.ra_common.* # left over from an interrupted install
+  local new
+  new=$(mktemp -d "$ROOT_LIB/.ra_common.XXXXXX")
+  chmod 755 "$new"
+  install -m 644 -o root -g root "$RA_ROOT"/rootlib/ra_common/*.py "$new/"
+  if [ -d "$ROOT_LIB/ra_common" ] && [ ! -L "$ROOT_LIB/ra_common" ]; then
+    python3 -I - "$new" "$ROOT_LIB/ra_common" <<'EOF'
+import ctypes, os, sys
+libc = ctypes.CDLL(None, use_errno=True)
+src, dst = (os.fsencode(p) for p in sys.argv[1:])
+if libc.renameat2(-100, src, -100, dst, 2) != 0:  # AT_FDCWD, RENAME_EXCHANGE
+    err = ctypes.get_errno()
+    sys.exit(f"can't swap in {sys.argv[2]}: {os.strerror(err)}")
+EOF
+    rm -rf "$new" # the old copy now
+  else
+    rm -rf "$ROOT_LIB/ra_common"
+    mv -T "$new" "$ROOT_LIB/ra_common"
+  fi
+}
 ensure_sudoers() {
   local t paths=()
+  ensure_rootlib
   for t in "${ROOT_TOOLS[@]}"; do
     install -m 755 -o root -g root "$RA_ROOT/bin/$t" "/usr/local/bin/$t"
     paths+=("/usr/local/bin/$t")
