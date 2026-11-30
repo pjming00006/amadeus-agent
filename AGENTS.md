@@ -100,10 +100,12 @@ host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-
 host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
-host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job); lib/dev_jobs.py runs them (a new dev
+host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch);
+                            lib/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
                             session per fix round; generic job rules in lib/dev-job-rules.md + lib/review-rules.md,
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client
-                            in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; lib/cli_guard.py:
+                            in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
+                            continue texts in dev_job_recovery.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)

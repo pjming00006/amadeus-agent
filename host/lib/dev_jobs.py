@@ -30,6 +30,10 @@ Deployment, see lib/dev-job-rules.md); a reply without it is wrapped, never a re
 It never merges, never pushes the default branch and never deploys: the owner
 merges the PR and runs /deploy.
 
+Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). A timeout or usage limit in
+an agent turn is salvaged before cleanup (Runner.salvage()), and agent-dev --continue starts a job on
+an existing agent/* branch and PR at review round 1; both are described in lib/dev_job_recovery.py.
+
 Account (lib/accounts.py): job["account"] (main | alt) is fixed when the job is queued
 (agent-dev --account, else the account of the chat that queued it); the dev and reviewer
 sessions both run on it. Jobs from before accounts existed have none: main.
@@ -58,6 +62,11 @@ from telegram_format import notice  # same directory
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
                         has_pr_sections, parse_review, pr_body)
+# Salvage/continue helpers; re-exported for bin/agent-dev and tests (dev_jobs.parse_continue_ref, ...).
+from dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, check_job_branch,  # noqa: F401
+                              continue_hint, continued_comment, continued_review_prompt, continues_label,
+                              find_earlier_job, is_ancestor, merge_conflicts, parse_continue_ref,
+                              salvage_comment, uncommitted_files)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOME = pathlib.Path.home()
@@ -67,7 +76,7 @@ ACTIVE_FILE = JOBS_DIR / "ACTIVE"
 WORKTREES = HOME / ".local/state/remote-agent/worktrees"
 WORKSPACE = HOME / "workspace"
 MAX_ROUNDS = 3
-JOB_TIMEOUT = 60 * 60
+JOB_TIMEOUT = 120 * 60  # whole job: dev + all review/fix rounds
 ID_RE = re.compile(r"^[a-z0-9]{6}$")
 # Stubs that stand in for the other agent CLIs in dev-job sessions (RA_CLI_GUARD, lib/cli_guard.py).
 CLI_GUARD_DIR = HOME / ".local/state/remote-agent/cli-guard"
@@ -136,6 +145,8 @@ def describe(job, verbose=False):
         line += f" · review round {job['round']}/{MAX_ROUNDS}"
     if job.get("verdict"):
         line += f" · {job['verdict']}"
+    if job.get("continues"):
+        line += f" · continues {continues_label(job['continues'])}"
     line += f"\n  {job.get('title') or job['task'][:80]}"
     if job.get("pr_url"):
         line += f"\n  {job['pr_url']}"
@@ -181,7 +192,11 @@ def jobs_summary():
 # --- Shell helpers -----------------------------------------------------------
 
 class JobError(Exception):
-    pass
+    """A job failure; reason "timeout" (JOB_TIMEOUT) or "limited" (usage limit) lets run_job salvage."""
+
+    def __init__(self, msg, reason=None):
+        super().__init__(msg)
+        self.reason = reason
 
 
 class Cancelled(Exception):
@@ -287,6 +302,9 @@ class Runner:
         self.job, self.tg, self.chat_id = job, tg, chat_id
         self.deadline = time.monotonic() + JOB_TIMEOUT
         self.logf = (JOBS_DIR / f"{job['id']}.log").open("a")
+        # Where the job is, for salvage(): phase ("dev" | "review" | "fix", round), the dev worktree,
+        # the PR client, the last PR description and review result.
+        self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
 
     def note(self, msg):
         self.logf.write(f"[{now_iso()}] {msg}\n")
@@ -357,7 +375,7 @@ class Runner:
                     p.communicate()
                 self.check_cancel()
                 state["reason"] = "timeout"
-                raise JobError(f"job took longer than {JOB_TIMEOUT // 60} min")
+                raise JobError(f"job took longer than {JOB_TIMEOUT // 60} min", reason="timeout")
         state["out"] = out_s
         lines = [ln for ln in out_s.strip().splitlines() if ln.startswith("{")]
         if not lines:
@@ -367,7 +385,7 @@ class Runner:
         state["session"] = out.get("session_id")
         if out.get("error"):  # provider_chat's "limited" flag: the usage limit (as the bridge's reply_outcome)
             state.update({"outcome": "limited"} if out.get("limited") else {"reason": "provider_error"})
-            raise JobError(f"{agent} error: {out['error']}")
+            raise JobError(f"{agent} error: {out['error']}", reason="limited" if out.get("limited") else None)
         return out.get("session_id"), out.get("text") or ""
 
     def run(self):
@@ -379,14 +397,20 @@ class Runner:
         base = default_branch(repo_dir)
         base_ref = f"origin/{base}"
         gh_repo = github_repo(repo_dir)
-        branch = f"agent/{slugify(job.get('title') or job['task'])}-{job['id']}"
         root = WORKTREES / job["id"]
         dev_dir, review_dir = root / "dev", root / "review"
         root.mkdir(parents=True, exist_ok=True)
-        git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
+        auth = GitHubAuth(gh_repo, self.note)
+        gh = GitHub(auth, gh_repo) if auth.mode else None
+        cont, pr = job.get("continues"), None
+        if cont:
+            branch, pr = self.checkout_continued(repo_dir, gh, base, dev_dir)
+        else:
+            branch = f"agent/{slugify(job.get('title') or job['task'])}-{job['id']}"
+            git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
         share_venv(repo_dir, dev_dir)
         self.update(branch=branch, base=base)
-        auth = GitHubAuth(gh_repo, self.note)
+        self.dev_dir, self.base_ref, self.gh = dev_dir, base_ref, gh
         identity = auth.git_identity()
         if identity:
             try:
@@ -395,7 +419,8 @@ class Runner:
                 self.note(f"commits as {identity[0]}")
             except JobError as e:
                 self.note(f"couldn't set the commit identity ({e}); commits keep the default identity")
-        self.tell("started", ("Repo", job["repo"]), ("Branch", branch))
+        self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
+                  ("Continues", continues_label(cont) if cont else None))
 
         dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
         try:
@@ -403,24 +428,38 @@ class Runner:
             dev_rules = agent_memory.with_memory(job["agent"], dev_rules)
         except Exception as e:  # noqa: BLE001
             self.note(f"shared memory section skipped: {e}")
-        dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, dev_rules)
-        # dev_session: the first round's; dev_sessions: one per dev turn (round 0, then each fix round).
-        self.update(dev_session=dev_session, dev_sessions=[dev_session])
-        self.note(f"dev:\n{summary}")
-        if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
-            raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
-
-        git(dev_dir, "push", "--quiet", "-u", "origin", branch)
-        gh = GitHub(auth, gh_repo) if auth.mode else None
-        pr_number = None
-        if gh:
-            if extract_pr_body(summary) is None:
-                self.note("dev reply lacks the PR body headings; wrapping it under ## What")
-            pr = gh.open_pr(branch, base, job.get("title") or job["task"][:70], pr_body(summary, job))
-            pr_number = pr["number"]
-            self.update(pr_url=pr["html_url"], pr_number=pr_number)
+        pr_number, conflicts, last_comment = None, None, None
+        if cont:
+            # Continued PR: no first dev round; review the branch as it stands (module docstring).
+            conflicts = merge_conflicts(dev_dir, base_ref)
+            if pr:
+                pr_number, summary = pr["number"], pr.get("body") or ""
+                self.update(pr_url=pr["html_url"], pr_number=pr_number)
+                last_comment = self.pr_last_comment(gh, pr_number)
+                self.pr_comment(pr_number, continued_comment(job, base, conflicts))
+            else:
+                summary = ""
+                self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
+            self.summary = summary
         else:
-            self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
+            self.phase = ("dev", 0)
+            dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, dev_rules)
+            # dev_session: the first round's; dev_sessions: one per dev turn (round 0, then each fix round).
+            self.update(dev_session=dev_session, dev_sessions=[dev_session])
+            self.note(f"dev:\n{summary}")
+            self.summary = summary
+            if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
+                raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
+
+            git(dev_dir, "push", "--quiet", "-u", "origin", branch)
+            if gh:
+                if extract_pr_body(summary) is None:
+                    self.note("dev reply lacks the PR body headings; wrapping it under ## What")
+                pr = gh.open_pr(branch, base, job.get("title") or job["task"][:70], pr_body(summary, job))
+                pr_number = pr["number"]
+                self.update(pr_url=pr["html_url"], pr_number=pr_number)
+            else:
+                self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
         self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
 
         review_session, verdict = None, None
@@ -431,18 +470,24 @@ class Runner:
             git(repo_dir, "worktree", "remove", "--force", str(review_dir), check=False)
             git(repo_dir, "worktree", "add", "--quiet", "--detach", str(review_dir), branch)
             share_venv(repo_dir, review_dir)
-            ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
-                   f"PR description by the dev agent:\n{summary}"
-                   if rnd == 1 else
-                   f"Review round {rnd} of {MAX_ROUNDS}: the dev agent pushed fixes for your findings. "
-                   f"Review the whole change again (git diff {base_ref}...HEAD). Dev agent says:\n{summary}")
+            if rnd == 1 and cont:
+                ask = continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, conflicts,
+                                              MAX_ROUNDS)
+            elif rnd == 1:
+                ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
+                       f"PR description by the dev agent:\n{summary}")
+            else:
+                ask = (f"Review round {rnd} of {MAX_ROUNDS}: the dev agent pushed fixes for your findings. "
+                       f"Review the whole change again (git diff {base_ref}...HEAD). Dev agent says:\n{summary}")
+            self.phase = ("review", rnd)
             review_session, review = self.agent_turn(review_session, ask, review_dir, review_rules, readonly=True)
             self.update(review_session=review_session)
             self.note(f"review {rnd}:\n{review}")
             result = parse_review(review)
+            self.result = result
             verdict = result["verdict"]
             self.update(verdict=verdict)
-            if gh:
+            if gh and pr_number:
                 gh.comment(pr_number, format_review(rnd, result))
             if verdict == "approve":
                 self.tell(f"review {rnd} approved", emoji="✅")
@@ -457,11 +502,79 @@ class Runner:
             head = git(dev_dir, "rev-parse", "HEAD")
             # A fresh dev session per fix round (module docstring, step 5): the prompt carries everything.
             ask = self.fix_prompt(rnd, dev_dir, base_ref, branch, summary, result)
+            self.phase = ("fix", rnd)
             fix_session, summary = self.agent_turn(None, ask, dev_dir, dev_rules)
             self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
             self.note(f"dev fix {rnd}:\n{summary}")
             self.publish_fix(dev_dir, branch, head, gh, pr_number, summary)
+            self.summary = summary
+        self.phase = None
         return verdict, result
+
+    def checkout_continued(self, repo_dir, gh, base, dev_dir):
+        """A continued job's worktree on the existing branch (job["continues"]); returns (branch, open PR or None).
+        Refuses anything but an agent/* branch of this repo that is on origin."""
+        cont = dict(self.job["continues"])
+        pr = None
+        if cont.get("pr"):
+            if not gh:
+                raise JobError(f"can't look up PR #{cont['pr']} without a GitHub identity; "
+                               "continue it by branch name instead")
+            pr = gh.get_pr(cont["pr"])
+            if pr.get("state") != "open":
+                raise JobError(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
+            if (pr.get("head", {}).get("repo") or {}).get("full_name") != gh.repo:
+                raise JobError(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
+            cont["branch"] = pr["head"]["ref"]
+        branch = cont["branch"]
+        try:
+            check_job_branch(branch, base)
+        except ValueError as e:
+            raise JobError(str(e)) from None
+        if pr is None and gh:
+            pr = gh.open_pr_for(branch)
+            if pr:
+                cont["pr"] = pr["number"]
+        self.update(continues=cont)
+        remote = f"refs/remotes/origin/{branch}"
+        if not git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False):
+            raise JobError(f"branch {branch} isn't on origin")
+        local = f"refs/heads/{branch}"
+        if git(repo_dir, "rev-parse", "--verify", "--quiet", local, check=False):
+            # A local branch left by an earlier job (e.g. a failed push): keep its extra commits, never drop them.
+            if is_ancestor(repo_dir, local, remote):  # behind (or equal): move it up to origin's tip
+                git(repo_dir, "branch", "--force", branch, remote)
+            elif not is_ancestor(repo_dir, remote, local):
+                raise JobError(f"local branch {branch} and origin/{branch} have diverged; sort it out by hand first")
+            git(repo_dir, "worktree", "add", "--quiet", str(dev_dir), branch)
+            if git(repo_dir, "rev-parse", local) != git(repo_dir, "rev-parse", remote):
+                git(dev_dir, "push", "--quiet", "origin", branch)  # ahead: the review and PR should see it
+                self.note(f"pushed the commits local branch {branch} had that origin didn't")
+        else:
+            git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), remote)
+        self.note(f"continuing {branch}" + (f" (PR #{pr['number']})" if pr else " (no open PR)"))
+        return branch, pr
+
+    def pr_last_comment(self, gh, number):
+        try:
+            text = gh.last_comment(number)
+        except Exception as e:  # noqa: BLE001  (a missing comment mustn't stop the review)
+            self.note(f"couldn't read the PR's comments: {str(e)[:300]}")
+            return None
+        if text and len(text) > LAST_COMMENT_CHARS:
+            text = text[:LAST_COMMENT_CHARS].rstrip() + "\n… (cut; the full comment is on the PR)"
+        return text
+
+    def pr_comment(self, number, body):
+        """A comment on the job's PR that isn't a review (continue/salvage notes). Never fails the job."""
+        if not (self.gh and number):
+            return False
+        try:
+            self.gh.comment(number, body)
+            return True
+        except Exception as e:  # noqa: BLE001
+            self.note(f"couldn't comment on the PR: {str(e)[:300]}")
+            return False
 
     def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
         """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
@@ -511,6 +624,68 @@ class Runner:
             self.note("PR description updated")
         except Exception as e:  # noqa: BLE001
             self.note(f"couldn't update the PR description: {str(e)[:300]}")
+
+    # --- Salvage after a timeout / usage limit (module docstring) ---
+
+    def salvage(self, err):
+        """After a timeout or usage limit (err.reason) in an agent turn: push what the dev agent committed
+        since the last push (never its uncommitted files), and tell the PR. Returns what was done, for the
+        failure message, or None when there was nothing to salvage. Never raises."""
+        if getattr(err, "reason", None) not in ("timeout", "limited") or not self.phase:
+            return None
+        phase, rnd = self.phase
+        job, facts, pushed = self.job, [], 0
+        try:
+            if phase != "review" and self.dev_dir:
+                pushed = self.push_unpushed()
+                facts.append(f"Pushed {pushed} commit(s) to {job['branch']}." if pushed else "Nothing new to push.")
+        except Exception as e:  # noqa: BLE001
+            self.note(f"salvage push failed: {str(e)[:300]}")
+            facts.append("Couldn't push the unpushed commits; the local branch is kept on the host.")
+        try:
+            if phase != "review" and self.dev_dir:
+                dirty = uncommitted_files(self.dev_dir)
+                if dirty:
+                    facts.append(f"{dirty} uncommitted file(s) discarded.")
+        except Exception as e:  # noqa: BLE001
+            self.note(f"salvage status failed: {str(e)[:300]}")
+        try:
+            if pushed and not job.get("pr_url") and not job.get("compare_url"):
+                self.update(compare_url=f"https://github.com/{self.gh_repo()}/compare/{job['base']}...{job['branch']}")
+            pr_number = job.get("pr_number")
+            if pr_number:
+                why = "timed out" if err.reason == "timeout" else "stopped at the usage limit"
+                if pushed and phase == "fix":
+                    note = (f"⚠️ Dev job {job['id']} {why} during fix round {rnd}: {pushed} commit(s) from that "
+                            "round were pushed, but this description is from before them. See the last comment.")
+                    try:
+                        self.gh.update_pr_body(pr_number, pr_body(self.summary, job, note=note))
+                        self.note("PR description refreshed with the salvage note")
+                    except Exception as e:  # noqa: BLE001
+                        self.note(f"couldn't update the PR description: {str(e)[:300]}")
+                result_round = rnd if phase == "fix" else rnd - 1
+                if self.pr_comment(pr_number, salvage_comment(job, err.reason, phase, rnd, facts,
+                                                              self.result if result_round else None, result_round)):
+                    facts.append("Comment posted on the PR.")
+        except Exception as e:  # noqa: BLE001
+            self.note(f"salvage: {str(e)[:300]}")
+        summary = " ".join(facts) or None
+        if summary:
+            self.note(f"salvage: {summary}")
+        return summary
+
+    def push_unpushed(self):
+        """Push the job branch if it has commits that aren't on origin yet; returns how many."""
+        branch = self.job["branch"]
+        remote = f"refs/remotes/origin/{branch}"
+        since = remote if git(self.dev_dir, "rev-parse", "--verify", "--quiet", remote, check=False) else self.base_ref
+        count = int(git(self.dev_dir, "rev-list", "--count", f"{since}..refs/heads/{branch}") or 0)
+        if count:
+            git(self.dev_dir, "push", "--quiet", "-u", "origin", branch)
+        return count
+
+    def gh_repo(self):
+        return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
 
     def cleanup(self):
         remove_checkouts(self.job, self.note)
@@ -563,8 +738,18 @@ def run_job(job, tg, default_chat):
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
                     emoji="🚫")
     except Exception as e:  # noqa: BLE001
+        try:
+            salvaged = runner.salvage(e)  # before cleanup removes the worktree (module docstring)
+        except Exception as e2:  # noqa: BLE001  (salvage never masks the job's own error)
+            runner.note(f"salvage failed: {str(e2)[:300]}")
+            salvaged = None
         runner.update(status="failed", error=str(e)[:2000], finished=now_iso())
-        runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
+        if salvaged:
+            runner.tell("failed", ("Reason", str(e)[:1500]), ("Salvaged", salvaged),
+                        ("Link", job.get("pr_url") or job.get("compare_url")),
+                        f"To finish it, ask for a dev job that continues it ({continue_hint(job)}).", emoji="❌")
+        else:
+            runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:
         runner.cleanup()
         ACTIVE_FILE.unlink(missing_ok=True)
