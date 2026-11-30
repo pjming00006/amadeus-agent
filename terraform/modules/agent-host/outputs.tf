@@ -20,3 +20,8 @@ output "host_artifact" {
   description = "S3 URI of the current host/ bundle."
   value       = "s3://${aws_s3_bucket.artifacts.id}/${aws_s3_object.host.key}"
 }
+
+output "data_snapshot_policy_id" {
+  description = "DLM policy that snapshots the data volume daily (null when data_snapshot_keep = 0)."
+  value       = one(aws_dlm_lifecycle_policy.data[*].id)
+}

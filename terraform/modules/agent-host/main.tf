@@ -10,7 +10,8 @@ resource "aws_ebs_volume" "data" {
   type              = "gp3"
   encrypted         = true
 
-  tags = { Name = "${var.name}-data" }
+  # Backup: the tag the daily DLM snapshot policy targets (snapshots.tf).
+  tags = merge({ Name = "${var.name}-data" }, local.backup_tags)
 
   lifecycle {
     prevent_destroy = true

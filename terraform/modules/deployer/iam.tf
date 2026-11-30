@@ -6,7 +6,7 @@
 #   editing the boundary, touching this deployer, new instances, VPCs, subnets,
 #   security groups or volumes, terminating instances, deleting volumes, opening
 #   inbound ports, IMDS changes, and any EC2 change to resources not tagged
-#   Project=<project>.
+#   Project=<project>. The data volume's snapshot policy (DLM) is read-only here.
 # - The boundary (boundary.tf) lets only the wake bot start builds, with no
 #   overrides beyond SHA/NOW/CHAT_ID.
 # - deploy.sh also refuses any plan that destroys or replaces a resource.
@@ -225,6 +225,14 @@ data "aws_iam_policy_document" "deploy" {
     sid       = "ProjectResourceGroup"
     actions   = ["resource-groups:*"]
     resources = ["arn:aws:resource-groups:${local.region}:${local.account}:group/${local.p}"]
+  }
+
+  # The data volume's daily snapshot policy (modules/agent-host/snapshots.tf): read only, so a
+  # deploy can refresh it. Creating or changing it (which passes the DLM role) is laptop-only.
+  statement {
+    sid       = "ReadSnapshotPolicies"
+    actions   = ["dlm:GetLifecyclePolicy", "dlm:GetLifecyclePolicies", "dlm:ListTagsForResource"]
+    resources = ["*"]
   }
 
   # --- IAM: read, and edit policies only on roles that carry the boundary ------

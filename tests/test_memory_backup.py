@@ -1,0 +1,223 @@
+"""Offline tests for the nightly memory backup: host/lib/memory-backup.sh run against a temporary
+HOME, with a local bare repo as "origin" (no GitHub, no network), plus its systemd units and the
+README template.
+
+Run: make test   (or: python -m unittest discover -s tests)
+"""
+
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import unittest
+
+from support import LIB, ROOT
+
+SCRIPT = LIB / "memory-backup.sh"
+SYSTEMD = ROOT / "host/systemd"
+
+
+def git(*args, cwd=None, check=True):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    p = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True)
+    if check:
+        assert p.returncode == 0, p.stderr
+    return p.stdout.strip()
+
+
+class MemoryBackup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self.tmp.name)
+        self.mem = self.home / "agent-memory"
+        self.mem.mkdir()
+        (self.mem / "MEMORY.md").write_text("- [A](a.md) — a\n")
+        (self.mem / "a.md").write_text("A\n")
+        (self.mem / "INSTRUCTIONS.md").write_text("be nice\n")
+        self.repo = self.home / "workspace/remote-agent-memory"
+        self.origin = self.home / "origin.git"
+        self.status = self.home / ".local/state/remote-agent/memory-backup.status"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def setup_remote(self, initial_commit=True):
+        """Like GitHub's auto_init repo + `agentctl clone`: a bare origin with one README commit."""
+        git("init", "-q", "--bare", "-b", "main", str(self.origin))
+        if initial_commit:
+            seed = self.home / "seed"
+            git("clone", "-q", str(self.origin), str(seed))
+            (seed / "README.md").write_text("# remote-agent-memory\n")
+            git("add", "-A", cwd=seed)
+            git("commit", "-q", "-m", "Initial commit", cwd=seed)
+            git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.repo.parent.mkdir(parents=True, exist_ok=True)
+        git("clone", "-q", str(self.origin), str(self.repo))
+
+    def run_backup(self, code=0):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("RA_MEMORY", "GIT_"))}
+        env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        p = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, code, p.stderr)
+        return p.stderr
+
+    def origin_log(self):
+        return git("--git-dir", str(self.origin), "log", "--format=%s", "main").splitlines()
+
+    def origin_files(self):
+        return sorted(git("--git-dir", str(self.origin), "ls-tree", "-r", "--name-only", "main").splitlines())
+
+    def test_remote_not_set_up_exits_zero(self):
+        err = self.run_backup(0)
+        self.assertIn("remote not set up", err)
+        self.assertIn("skipped: remote not set up", self.status.read_text())
+        # The README is still created in the live folder.
+        self.assertTrue((self.mem / "README.md").exists())
+
+    def test_first_sync_commits_and_pushes(self):
+        self.setup_remote()
+        (self.mem / ".migration").mkdir()
+        (self.mem / ".migration/x.MEMORY.md").write_text("old\n")
+        (self.mem / "a.md.swp").write_text("tmp")
+        self.run_backup()
+        log = self.origin_log()
+        self.assertRegex(log[0], r"^sync \d{4}-\d{2}-\d{2}: 5 changed$")  # 4 memory files + .gitignore
+        self.assertEqual(self.origin_files(),
+                         [".gitignore", "INSTRUCTIONS.md", "MEMORY.md", "README.md", "a.md"])
+        # The live README (from the template) replaced GitHub's auto-init one.
+        self.assertIn("Agent memory", git("--git-dir", str(self.origin), "show", "main:README.md"))
+        self.assertIn("ok: sync", self.status.read_text())
+        self.assertIn("pushed", self.status.read_text())
+        # The live folder is not a git tree.
+        self.assertFalse((self.mem / ".git").exists())
+
+    def test_no_change_no_commit_then_counts_changes(self):
+        self.setup_remote()
+        self.run_backup()
+        n = len(self.origin_log())
+        self.run_backup()
+        self.assertEqual(len(self.origin_log()), n)
+        self.assertIn("ok: no changes", self.status.read_text())
+
+        (self.mem / "a.md").write_text("A2\n")
+        (self.mem / "b.md").write_text("B\n")
+        (self.mem / "INSTRUCTIONS.md").unlink()
+        self.run_backup()
+        self.assertRegex(self.origin_log()[0], r": 3 changed$")
+        self.assertNotIn("INSTRUCTIONS.md", self.origin_files())
+
+    def test_readme_never_overwritten(self):
+        (self.mem / "README.md").write_text("mine\n")
+        self.run_backup()
+        self.assertEqual((self.mem / "README.md").read_text(), "mine\n")
+
+    def test_secret_files_held_back(self):
+        self.setup_remote()
+        self.run_backup()
+        (self.mem / "leak.md").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")
+        (self.mem / "a.md").write_text("token ghp_" + "x" * 36 + "\n")
+        (self.mem / "ok.md").write_text("fine\n")
+        err = self.run_backup(1)
+        self.assertIn("refused to commit secret-looking file(s)", err)
+        self.assertIn("leak.md", err)
+        self.assertNotIn("abc", err)  # names only, never content
+        files = self.origin_files()
+        self.assertIn("ok.md", files)
+        self.assertNotIn("leak.md", files)
+        self.assertEqual(git("--git-dir", str(self.origin), "show", "main:a.md"), "A")
+        self.assertIn("warning:", self.status.read_text())
+
+    def test_empty_remote(self):
+        self.setup_remote(initial_commit=False)
+        self.run_backup()
+        self.assertEqual(len(self.origin_log()), 1)
+        self.assertIn("a.md", self.origin_files())
+
+    def test_remote_ahead_fast_forwards_live_copy_wins(self):
+        self.setup_remote()
+        self.run_backup()
+        other = self.home / "other"
+        git("clone", "-q", str(self.origin), str(other))
+        (other / "a.md").write_text("edited on github\n")
+        git("commit", "-q", "-am", "web edit", cwd=other)
+        git("push", "-q", "origin", "HEAD:main", cwd=other)
+        self.run_backup()
+        self.assertEqual(git("--git-dir", str(self.origin), "show", "main:a.md"), "A")
+        self.assertEqual(self.origin_log()[1], "web edit")
+
+    def test_diverged_fails_without_force(self):
+        self.setup_remote()
+        self.run_backup()
+        other = self.home / "other"
+        git("clone", "-q", str(self.origin), str(other))
+        (other / "x.md").write_text("x\n")
+        git("add", "-A", cwd=other)
+        git("commit", "-q", "-m", "remote side", cwd=other)
+        git("push", "-q", "origin", "HEAD:main", cwd=other)
+        (self.repo / "y.md").write_text("y\n")
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", "local side", cwd=self.repo)
+        err = self.run_backup(1)
+        self.assertIn("diverged", err)
+        self.assertEqual(self.origin_log()[0], "remote side")
+
+    def test_failed_push_is_retried(self):
+        self.setup_remote()
+        self.run_backup()
+        good = git("remote", "get-url", "origin", cwd=self.repo)
+        git("remote", "set-url", "--push", "origin", str(self.home / "missing.git"), cwd=self.repo)
+        (self.mem / "b.md").write_text("B\n")
+        self.run_backup(1)
+        self.assertIn("push failed", self.status.read_text())
+        git("remote", "set-url", "--push", "origin", good, cwd=self.repo)
+        self.run_backup()
+        self.assertIn("b.md", self.origin_files())
+        self.assertIn("ok: no changes, pushed", self.status.read_text())
+
+    def test_never_force_pushes(self):
+        pushes = [ln for ln in SCRIPT.read_text().splitlines() if " push " in ln and not ln.lstrip().startswith("#")]
+        self.assertTrue(pushes)
+        for ln in pushes:
+            self.assertNotRegex(ln, r"--force|\s-f\b|\+HEAD|\+refs")
+
+
+class Units(unittest.TestCase):
+    def test_timer_is_nightly_persistent(self):
+        timer = (SYSTEMD / "remote-agent-memory-backup.timer").read_text()
+        self.assertIn("OnCalendar=*-*-* 23:30:00 America/Los_Angeles", timer)
+        self.assertIn("Persistent=true", timer)
+
+    def test_service_runs_as_agent_without_llm(self):
+        svc = (SYSTEMD / "remote-agent-memory-backup.service").read_text()
+        self.assertIn("User=@AGENT_USER@", svc)
+        self.assertIn("lib/memory-backup.sh", svc)
+        self.assertNotRegex(SCRIPT.read_text(), r"\b(claude|codex|agent-tasks|provider_chat)\b")
+
+    def test_agentctl_installs_units(self):
+        agentctl = (ROOT / "host/bin/agentctl").read_text()
+        self.assertIn('"${BACKUP_UNITS[@]}"', agentctl)
+        self.assertIn("enable --now remote-agent-memory-backup.timer", agentctl)
+
+
+class ReadmeTemplate(unittest.TestCase):
+    def test_format_matches_agent_memory_rules(self):
+        """The README's file format is the one lib/agent-memory.md teaches (copied, provider-neutral)."""
+        block = re.compile(r"```markdown\n.*?```", re.S)
+        readme = (LIB / "agent-memory-readme.md").read_text()
+        rules = (LIB / "agent-memory.md").read_text()
+        self.assertEqual(block.search(readme).group(0), block.search(rules).group(0))
+        self.assertNotIn("{MEMORY_DIR}", readme)
+        for word in ("INSTRUCTIONS.md", "MEMORY.md", "my-vault", "nightly"):
+            self.assertIn(word, readme)
+
+    def test_boundary_in_agent_rules(self):
+        rules = (LIB / "agent-memory.md").read_text()
+        self.assertIn("my-vault", rules)
+        self.assertIn("nightly backup", rules)
+        self.assertNotIn("or commit it to a repo.", rules)
+
+
+if __name__ == "__main__":
+    unittest.main()

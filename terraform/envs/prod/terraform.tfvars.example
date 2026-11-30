@@ -44,6 +44,10 @@ idle_stop_minutes = 60
 # Shorter idle stop when a scheduled task was the last thing that happened (0 = off).
 task_idle_stop_minutes = 10
 
+# Daily EBS snapshots of the data volume (AWS DLM), keep this many (0 = off). ~<$1/mo.
+# Creating or changing it is laptop-only (make apply), not a Telegram /deploy.
+# data_snapshot_keep = 7
+
 # Telegram user IDs allowed to use the wake bot. Message the bot once to learn yours.
 telegram_user_ids = []
 

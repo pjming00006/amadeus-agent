@@ -37,6 +37,12 @@ variable "task_idle_stop_minutes" {
   default     = 10
 }
 
+variable "data_snapshot_keep" {
+  description = "Daily EBS snapshots of the data volume to keep (DLM, ~<$1/mo). 0 = off. Changing it is laptop-only."
+  type        = number
+  default     = 7
+}
+
 variable "telegram_user_ids" {
   description = "Telegram user IDs allowed to use the wake bot (not secret). Send the bot any message to learn yours."
   type        = list(string)
