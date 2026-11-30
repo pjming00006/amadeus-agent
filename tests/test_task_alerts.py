@@ -1,0 +1,282 @@
+"""Scheduled-task failure emails (host/lib/task_alerts.py) from the bridge's run_task: every failure kind
+sends one email with all fields, the Telegram notice goes out even when email fails, and the rate limits.
+No AWS, no sudo: agent-tasks list and ra-email are fakes.
+"""
+
+import datetime
+import pathlib
+import subprocess
+import tempfile
+import threading
+import types
+import unittest
+
+import support
+
+support.stub_boto3()
+import task_alerts  # noqa: E402
+import telegram_bridge as tb  # noqa: E402
+
+USER = "42"
+LABELS = ["Task", "Summary", "Kind", "Schedule", "Scheduled for", "Started", "Agent", "Account", "Fallback",
+          "Reason", "Next run", "Trace ID", "Host"]
+LISTED = [{"id": "t1", "kind": "task", "state": "active", "schedule": "cron(0 9 * * ? *)",
+           "timezone": "America/Los_Angeles", "until": None, "summary": "Daily digest", "agent": "auto",
+           "account": "main", "prompt": "SECRET PROMPT", "active_since": "2026-11-01T10:00:00-07:00"}]
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
+        self.sent.append(text)
+        return [len(self.sent)]
+
+
+class AlertTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = pathlib.Path(tmp.name)
+        self.emails, self.limited, self.errors = [], set(), {}  # errors: agent -> (reason, text)
+        self.listed = LISTED
+        patches = [
+            (tb, "STATE_FILE", d / "chats.json"), (tb, "chat_agents", lambda: ["claude", "codex"]),
+            (tb, "default_agent", lambda: "claude"), (tb, "fallback_agents", lambda: ["codex"]),
+            (tb, "logged_in", lambda agent, account="main": True), (tb, "run_agent", self.fake_agent),
+            (tb, "TIMEZONE", "America/Los_Angeles"),
+            (task_alerts, "RUN_ASYNC", False), (task_alerts, "STATE_DIR", d),
+            (task_alerts, "ALERTS", d / "task-alerts.json"), (task_alerts, "REGISTRY", d / "tasks-seen.json"),
+            (task_alerts, "send_email", lambda s, b: self.emails.append((s, b))),
+            (task_alerts, "list_tasks", lambda: self.listed),
+        ]
+        for mod, k, v in patches:
+            self.addCleanup(setattr, mod, k, getattr(mod, k))
+            setattr(mod, k, v)
+        self.tg = FakeTelegram()
+
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
+                   task_kind=None):
+        """Like run_agent: fills in the caller's trace (trace_id, outcome, reason, error)."""
+        trace.setdefault("trace_id", "t_00000000000000aa")
+        if agent in self.limited:
+            trace.update(outcome="limited", reason=None, error=None)
+            return "s", f"{agent} error: limit", {"resets": "9pm"}
+        if agent in self.errors:
+            reason, err = self.errors[agent]
+            trace.update(outcome="error", reason=reason, error=err)
+            return None, err, None
+        trace.update(outcome="ok", reason=None, error=None)
+        return "s", "NO_UPDATE" if text == "quiet" else "all good", None
+
+    def task(self, text="run it", **task):
+        task = dict({"id": "t1", "summary": "Daily digest"}, **task)
+        tb.handle(self.tg, {USER}, {}, {"chat_id": 1, "user_id": USER, "text": text, "task": task})
+
+    def body(self, i=-1):
+        subject, body = self.emails[i]
+        fields = dict(line.split(": ", 1) for line in body.strip().splitlines())
+        return subject, fields
+
+    def assert_one_email(self, reason_part):
+        self.assertEqual(len(self.emails), 1, self.emails)
+        subject, fields = self.body()
+        self.assertEqual(subject, "[remote-agent] ❌ Task t1 failed: Daily digest")
+        self.assertEqual(list(fields), LABELS)
+        self.assertIn(reason_part, fields["Reason"])
+        self.assertNotIn("SECRET PROMPT", self.emails[0][1])
+        self.assertNotIn("run it", self.emails[0][1])
+        return fields
+
+    # --- each failure kind: one email, all fields ---
+
+    def test_agent_not_available(self):
+        self.task(agent="gemini")
+        self.assertTrue(self.tg.sent[-1].startswith("⏰ t1 · Daily digest\n❌ Not run\nReason: agent gemini"))
+        f = self.assert_one_email("agent gemini isn't available here")
+        self.assertEqual(f["Trace ID"], "none (the agent didn't start)")
+        self.assertEqual(f["Agent"], "gemini")
+        self.assertEqual(f["Kind"], "task")
+        self.assertEqual(f["Schedule"], "cron(0 9 * * ? *) (every day at 09:00, America/Los_Angeles)")
+        self.assertRegex(f["Scheduled for"], r"^\w{3} \d{4}-\d{2}-\d{2} 09:00 P[SD]T$")
+        self.assertRegex(f["Next run"], r"09:00 P[SD]T$")
+        self.assertTrue(f["Host"].startswith("remote-agent ("))
+
+    def test_usage_limit_without_fallback(self):
+        self.limited = {"claude"}
+        tb.fallback_agents = lambda: []
+        self.task()
+        self.assertIn("❌ Not run", self.tg.sent[-1])
+        f = self.assert_one_email("claude hit its usage limit (resets 9pm)")
+        self.assertEqual(f["Fallback"], "not tried (No fallback agent is set up (agent_settings.chat_fallback).)")
+        self.assertRegex(f["Trace ID"], r"^t_[0-9a-f]{16}$")
+        self.assertEqual(f["Agent"], "claude (auto: the default agent)")
+
+    def test_fallback_limited_too(self):
+        self.limited = {"claude", "codex"}
+        self.task()
+        self.assertIn("and codex hit its usage limit (resets 9pm) too", self.tg.sent[-1])
+        f = self.assert_one_email("too")
+        self.assertEqual(f["Fallback"], "tried codex (main): limited")
+
+    def test_start_failure_timeout_and_provider_error(self):
+        for reason, err in (("start_failed", "claude couldn't start: [Errno 2] no such file"),
+                            ("timeout", "claude took longer than 30 min and was stopped."),
+                            ("provider_error", "claude error: Not logged in · Please run /login\nmore")):
+            with self.subTest(reason=reason):
+                self.emails.clear()
+                task_alerts.ALERTS.unlink(missing_ok=True)
+                self.errors = {"claude": (reason, err)}
+                self.task()
+                self.assertTrue(self.tg.sent[-1].endswith(err), "the error reply still goes to Telegram")
+                f = self.assert_one_email(f"{reason}: {err.splitlines()[0]}")
+                self.assertNotIn("more", f["Reason"], "only the first line")
+                self.assertEqual(f["Fallback"], "not tried (only after a usage limit)")
+
+    def test_fallback_error_is_emailed(self):
+        self.limited, self.errors = {"claude"}, {"codex": ("provider_error", "codex error: not logged in")}
+        self.task()
+        f = self.assert_one_email("provider_error: codex error: not logged in")
+        self.assertEqual(f["Fallback"], "tried codex (main): error")
+
+    def test_success_and_no_update_send_no_email(self):
+        self.task()
+        self.task("quiet")
+        self.limited = {"claude"}
+        self.task()  # the fallback answered
+        self.assertEqual(self.emails, [])
+        self.assertEqual(task_alerts.load(task_alerts.ALERTS), {})
+
+    def test_followup_kind_and_unlisted_schedule(self):
+        self.listed = []  # follow-ups that fired aren't listed any more
+        self.errors = {"claude": ("timeout", "claude took longer than 30 min and was stopped.")}
+        tb.run_task(self.tg, ["claude"], {"chat_id": 1, "user_id": USER, "text": "x"},
+                    {"id": "fab12", "summary": "Follow-up: hotel " + "x" * 300, "kind": "followup"},
+                    queued=1764522000000)
+        subject, f = self.body()
+        self.assertEqual(f["Kind"], "followup")
+        self.assertTrue(f["Schedule"].startswith("unknown"))
+        self.assertIn("(queued by the wake bot)", f["Scheduled for"])
+        self.assertLessEqual(len(subject), task_alerts.SUBJECT_CHARS)
+        self.assertTrue(subject.endswith("…"), subject)
+
+    # --- email trouble never touches the Telegram notice ---
+
+    def test_email_failure_keeps_the_telegram_notice(self):
+        def boom(subject, body):
+            raise RuntimeError("ra-email exit 1")
+        task_alerts.send_email = boom
+        self.task(agent="gemini")
+        self.assertIn("❌ Not run", self.tg.sent[-1])
+        self.assertEqual(task_alerts.load(task_alerts.ALERTS)["failures"][0]["emailed"], True)
+
+    def test_list_failure_still_emails_from_the_registry(self):
+        task_alerts.remember(LISTED)
+        def broken():
+            raise RuntimeError("lambda down")
+        task_alerts.list_tasks = broken
+        self.task(agent="gemini")
+        _, f = self.body()
+        self.assertTrue(f["Schedule"].startswith("cron(0 9 * * ? *)"))
+        self.assertNotIn("prompt", task_alerts.REGISTRY.read_text(), "the registry keeps no prompts")
+
+    def test_email_runs_after_the_notice_on_its_own_thread(self):
+        task_alerts.RUN_ASYNC = True
+        started, release = threading.Event(), threading.Event()
+
+        def slow(subject, body):
+            started.set()
+            release.wait(5)
+            self.emails.append((subject, body))
+        task_alerts.send_email = slow
+        self.task(agent="gemini")
+        self.assertIn("❌ Not run", self.tg.sent[-1], "the notice didn't wait for the email")
+        self.assertTrue(started.wait(5))
+        self.assertEqual(self.emails, [])
+        release.set()
+        for t in threading.enumerate():
+            if t.name == "task-alert":
+                t.join(5)
+        self.assertEqual(len(self.emails), 1)
+
+    # --- rate limits ---
+
+    def test_one_email_per_task_per_hour(self):
+        clock = [datetime.datetime(2026, 11, 30, 17, 0, tzinfo=datetime.timezone.utc)]
+        self.addCleanup(setattr, task_alerts, "now_utc", task_alerts.now_utc)
+        task_alerts.now_utc = lambda: clock[0]
+        self.task(agent="gemini")
+        clock[0] += datetime.timedelta(minutes=59)
+        self.task(agent="gemini")
+        self.assertEqual(len(self.emails), 1)
+        self.assertEqual([f["emailed"] for f in task_alerts.load(task_alerts.ALERTS)["failures"]], [True, "suppressed"])
+        clock[0] += datetime.timedelta(minutes=2)
+        self.task(agent="gemini")
+        self.assertEqual(len(self.emails), 2)
+        self.assertEqual(len(self.tg.sent), 3, "every failure still gets its Telegram notice")
+
+    def test_at_most_five_a_day(self):
+        clock = [datetime.datetime(2026, 11, 30, 0, 0, tzinfo=datetime.timezone.utc)]
+        self.addCleanup(setattr, task_alerts, "now_utc", task_alerts.now_utc)
+        task_alerts.now_utc = lambda: clock[0]
+        for i in range(7):
+            clock[0] += datetime.timedelta(minutes=10)
+            self.task(id=f"t{i}", agent="gemini")
+        self.assertEqual(len(self.emails), task_alerts.MAX_PER_DAY)
+        emailed = [f["emailed"] for f in task_alerts.load(task_alerts.ALERTS)["failures"]]
+        self.assertEqual(emailed, [True] * 5 + ["suppressed"] * 2)
+        clock[0] += datetime.timedelta(hours=24)
+        self.task(id="t9", agent="gemini")
+        self.assertEqual(len(self.emails), 6)
+
+
+class RunAgentWriteBackTest(unittest.TestCase):
+    def test_real_run_agent_reports_start_failure_to_the_caller(self):
+        def cant_start(*a, **k):
+            raise OSError("no provider.sh")
+        self.addCleanup(setattr, tb.accounts, "start_chat", tb.accounts.start_chat)
+        tb.accounts.start_chat = cant_start
+        trace = {"entry": "scheduled", "task_id": "t1"}
+        _, reply, limit = tb.run_agent("claude", None, "x", trace=trace)
+        self.assertEqual((trace["outcome"], trace["reason"]), ("error", "start_failed"))
+        self.assertEqual(trace["error"], reply)
+        self.assertTrue(trace["trace_id"].startswith("t_"))
+
+
+class SendEmailTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(setattr, task_alerts, "STATE_DIR", task_alerts.STATE_DIR)
+        task_alerts.STATE_DIR = pathlib.Path(tmp.name)
+
+    def test_one_plain_sudo_command_with_a_body_file(self):
+        calls = []
+
+        def runner(cmd, **kw):
+            calls.append((cmd, pathlib.Path(cmd[-1]).read_text()))
+            return types.SimpleNamespace(returncode=0, stderr="")
+        task_alerts.send_email("[remote-agent] x", "Task: t1\n", runner=runner)
+        cmd, body = calls[0]
+        self.assertEqual(cmd[:6], ["sudo", "-n", "/usr/local/bin/ra-email", "--subject", "[remote-agent] x",
+                                   "--body-file"])
+        self.assertEqual(body, "Task: t1\n")
+        self.assertFalse(pathlib.Path(cmd[-1]).exists(), "temp body file removed")
+
+    def test_failure_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "ra-email exit 1"):
+            task_alerts.send_email("s", "b", runner=lambda cmd, **kw: types.SimpleNamespace(returncode=1,
+                                                                                         stderr="limit"))
+
+    def test_list_tasks_parses_agent_tasks_json(self):
+        out = '{"ok": true, "timezone": "UTC", "tasks": [{"id": "t1"}, {"x": 1}]}'
+        ok = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
+        self.assertEqual(task_alerts.list_tasks(runner=ok), [{"id": "t1"}])
+        bad = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, '{"ok": false, "error": "nope"}', "")  # noqa: E731
+        with self.assertRaisesRegex(RuntimeError, "nope"):
+            task_alerts.list_tasks(runner=bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

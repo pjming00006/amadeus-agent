@@ -537,7 +537,16 @@ def as_dict(s, t):
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
         "account": t.get("account") or "main",
         "next_run": next_run_text(s["ScheduleExpression"], end=s.get("EndDate")),
+        "active_since": active_since(s),
     }
+
+
+def active_since(s):
+    """When an enabled task was switched on (ISO, local): its last change, i.e. the Confirm tap (an
+    agent-tasks task: only Confirm changes it), else its creation (/at, /every, follow-ups). The host's
+    weekly report (lib/task_report.py) counts expected runs from here. None while pending/cancelled."""
+    when = s.get("LastModificationDate") or s.get("CreationDate")
+    return when.astimezone(tz()).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
 
 
 def agent_label(agent, account="main"):

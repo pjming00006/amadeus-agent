@@ -107,6 +107,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
+  lib/task_alerts.py    emails you when a scheduled task fails (rate-limited); lib/task_schedule.py expands schedules
+  lib/task_report.py    weekly scheduled-task health email (systemd remote-agent-task-report.timer, no LLM)
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
   lib/shared-memory.sh  one ~/agent-memory + instructions file for all agents (run by agentctl install)
@@ -587,6 +589,23 @@ Over a limit the agent falls back to a normal task you confirm. Follow-ups show 
 **NO_UPDATE.** A scheduled run (follow-up or task) whose whole reply is `NO_UPDATE` sends nothing (the
 bridge logs it), so "tell me only if something changed" stays quiet. Follow-ups are told to use it; for a
 task, ask for it in plain words (*"…only message me if the price dropped"*).
+
+**Failure emails.** When a scheduled task or follow-up doesn't succeed (any **❌ Not run**: agent not
+available, usage limit with no fallback, fallback limited too; or the agent couldn't start, timed out, or
+returned an error such as a logged-out account), you also get an email after the Telegram message:
+*[remote-agent] ❌ Task t1a2b failed: Daily digest*, one `Label: value` line each for Task, Summary, Kind,
+Schedule (raw + plain words + time zone), Scheduled for, Started, Agent, Account, Fallback, Reason, Next run,
+Trace ID and Host. No prompt or reply text. At most one email per task per hour and five a day (the rest are
+counted in the weekly report); the Telegram message always goes out, even when email fails. Needs
+[Email (Gmail)](#email-gmail) set up; it goes to the first allowlisted address.
+
+**Weekly report.** Mondays at 08:00 America/Los_Angeles (or at the next boot, after 10 minutes of uptime,
+if the host was stopped) `remote-agent-task-report.timer` emails *Scheduled tasks weekly: all OK* or
+*⚠️ N issue(s)*: for last Monday–Sunday, one block per task (issues first) with its schedule, agent/account,
+`expected 7 · ok 6 · failed 1 · missing 0` and the date and reason of each run that failed or never happened.
+It's plain Python over the trace files and `agent-tasks list` (no agent turn). Preview it any time:
+`python3 /opt/remote-agent/lib/task_report.py --dry-run --no-wait` (as the agent user), or send it now with
+`sudo systemctl start remote-agent-task-report.service`. Logs: `journalctl -u remote-agent-task-report`.
 
 ### Dev jobs (background dev ⇄ review loop)
 
