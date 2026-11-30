@@ -627,11 +627,21 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    and pushes, and the reviewer (resuming its own conversation) looks again. A fresh session is cheaper than
    resuming the first one, whose whole context would be re-read on every step.
    After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
-   At most **3 review rounds** and **60 minutes** per job.
+   At most **3 review rounds** and **120 minutes** per job.
+   If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
+   agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
+   PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
    Job sessions can't call other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl`); their own
    subagents work ([how](docs/ARCHITECTURE.md#background-dev-jobs)).
 5. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left). You merge
    the PR and `/deploy`. Jobs never merge, push the default branch, or deploy.
+
+**Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
+it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
+branch and its open PR (no new branch or PR) and starts with a review of the branch as it is, then the usual
+fix and review rounds. `--task` defaults to the earlier job's task. Only `agent/*` branches of the repo
+itself can be continued, never the default branch. If the branch conflicts with the default branch, the
+review and a PR comment say so; the job doesn't rebase. `/jobs` shows such a job as `continues #49`.
 
 | Command | Does |
 |---|---|

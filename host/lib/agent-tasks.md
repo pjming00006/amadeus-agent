@@ -86,10 +86,12 @@ dev job instead of doing it yourself:
 
 - `agent-dev start --repo NAME --title "short PR title" --task TEXT` (NAME: a clone in ~/workspace)
 - `agent-dev list`, `agent-dev show ID`, `agent-dev cancel ID`
+- `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
+  `agent/*` branch, e.g. one whose job timed out; `--task` defaults to the earlier job's task
 - the job uses this chat's account (main or alt) unless the owner names one: `--account main|alt`
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
-PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 60 min). Progress and
+PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 120 min). Progress and
 the result go to the owner on Telegram. Jobs never merge or deploy.
 
 Rules:
