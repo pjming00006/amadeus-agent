@@ -12,6 +12,7 @@ import types
 import unittest
 
 import support
+from support import FakeTelegram
 
 support.stub_boto3()
 import task_alerts  # noqa: E402
@@ -23,15 +24,6 @@ LABELS = ["Task", "Summary", "Kind", "Schedule", "Scheduled for", "Started", "Ag
 LISTED = [{"id": "t1", "kind": "task", "state": "active", "schedule": "cron(0 9 * * ? *)",
            "timezone": "America/Los_Angeles", "until": None, "summary": "Daily digest", "agent": "auto",
            "account": "main", "prompt": "SECRET PROMPT", "active_since": "2026-11-01T10:00:00-07:00"}]
-
-
-class FakeTelegram:
-    def __init__(self):
-        self.sent = []
-
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False):
-        self.sent.append(text)
-        return [len(self.sent)]
 
 
 class AlertTest(unittest.TestCase):
@@ -54,7 +46,7 @@ class AlertTest(unittest.TestCase):
         for mod, k, v in patches:
             self.addCleanup(setattr, mod, k, getattr(mod, k))
             setattr(mod, k, v)
-        self.tg = FakeTelegram()
+        self.tg = FakeTelegram(ids=True)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
                    task_kind=None):
@@ -93,7 +85,7 @@ class AlertTest(unittest.TestCase):
 
     def test_agent_not_available(self):
         self.task(agent="gemini")
-        self.assertTrue(self.tg.sent[-1].startswith("⏰ t1 · Daily digest\n❌ Not run\nReason: agent gemini"))
+        self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n❌ Not run\nReason: agent gemini"))
         f = self.assert_one_email("agent gemini isn't available here")
         self.assertEqual(f["Trace ID"], "none (the agent didn't start)")
         self.assertEqual(f["Agent"], "gemini")
@@ -107,7 +99,7 @@ class AlertTest(unittest.TestCase):
         self.limited = {"claude"}
         tb.fallback_agents = lambda: []
         self.task()
-        self.assertIn("❌ Not run", self.tg.sent[-1])
+        self.assertIn("❌ Not run", self.tg.texts()[-1])
         f = self.assert_one_email("claude hit its usage limit (resets 9pm)")
         self.assertEqual(f["Fallback"], "not tried (No fallback agent is set up (agent_settings.chat_fallback).)")
         self.assertRegex(f["Trace ID"], r"^t_[0-9a-f]{16}$")
@@ -116,7 +108,7 @@ class AlertTest(unittest.TestCase):
     def test_fallback_limited_too(self):
         self.limited = {"claude", "codex"}
         self.task()
-        self.assertIn("and codex hit its usage limit (resets 9pm) too", self.tg.sent[-1])
+        self.assertIn("and codex hit its usage limit (resets 9pm) too", self.tg.texts()[-1])
         f = self.assert_one_email("too")
         self.assertEqual(f["Fallback"], "tried codex (main): limited")
 
@@ -129,7 +121,7 @@ class AlertTest(unittest.TestCase):
                 task_alerts.ALERTS.unlink(missing_ok=True)
                 self.errors = {"claude": (reason, err)}
                 self.task()
-                self.assertTrue(self.tg.sent[-1].endswith(err), "the error reply still goes to Telegram")
+                self.assertTrue(self.tg.texts()[-1].endswith(err), "the error reply still goes to Telegram")
                 f = self.assert_one_email(f"{reason}: {err.splitlines()[0]}")
                 self.assertNotIn("more", f["Reason"], "only the first line")
                 self.assertEqual(f["Fallback"], "not tried (only after a usage limit)")
@@ -168,7 +160,7 @@ class AlertTest(unittest.TestCase):
             raise RuntimeError("ra-email exit 1")
         task_alerts.send_email = boom
         self.task(agent="gemini")
-        self.assertIn("❌ Not run", self.tg.sent[-1])
+        self.assertIn("❌ Not run", self.tg.texts()[-1])
         self.assertEqual(task_alerts.load(task_alerts.ALERTS)["failures"][0]["emailed"], True)
 
     def test_list_failure_still_emails_from_the_registry(self):
@@ -191,7 +183,7 @@ class AlertTest(unittest.TestCase):
             self.emails.append((subject, body))
         task_alerts.send_email = slow
         self.task(agent="gemini")
-        self.assertIn("❌ Not run", self.tg.sent[-1], "the notice didn't wait for the email")
+        self.assertIn("❌ Not run", self.tg.texts()[-1], "the notice didn't wait for the email")
         self.assertTrue(started.wait(5))
         self.assertEqual(self.emails, [])
         release.set()
@@ -214,7 +206,7 @@ class AlertTest(unittest.TestCase):
         clock[0] += datetime.timedelta(minutes=2)
         self.task(agent="gemini")
         self.assertEqual(len(self.emails), 2)
-        self.assertEqual(len(self.tg.sent), 3, "every failure still gets its Telegram notice")
+        self.assertEqual(len(self.tg.texts()), 3, "every failure still gets its Telegram notice")
 
     def test_at_most_five_a_day(self):
         clock = [datetime.datetime(2026, 11, 30, 0, 0, tzinfo=datetime.timezone.utc)]

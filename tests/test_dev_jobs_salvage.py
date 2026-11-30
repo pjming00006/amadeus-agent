@@ -22,10 +22,10 @@ import unittest
 from unittest import mock
 
 import support  # (sys.path, env scrub)
+from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
 import dev_jobs  # noqa: E402
-from test_accounts import load_script  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 
 TIMEOUT, LIMITED = "timeout", "limited"
@@ -37,51 +37,6 @@ class PatAuth:
 
     def git_identity(self):
         return None
-
-
-class FakeGitHub:
-    """Records every call; get_pr / open_pr_for / last_comment answer from class attributes."""
-    prs = {}  # number -> PR json
-    by_head = {}  # branch -> PR json
-    comment_text = None
-    fail_comments = False
-
-    def __init__(self, auth, repo):
-        self.repo, self.calls = repo, []
-        FakeGitHub.last = self
-
-    def open_pr(self, head, base, title, body):
-        self.calls.append(("open_pr", head))
-        return {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7"}
-
-    def update_pr_body(self, number, body):
-        self.calls.append(("update_pr_body", number, body))
-
-    def comment(self, number, body):
-        if self.fail_comments and body.startswith("**Dev job"):  # the salvage comment, not the reviews
-            raise RuntimeError("GitHub POST /pulls/7/reviews: 502")
-        self.calls.append(("comment", number, body))
-
-    def get_pr(self, number):
-        return self.prs[number]
-
-    def open_pr_for(self, branch):
-        self.calls.append(("open_pr_for", branch))
-        return self.by_head.get(branch)
-
-    def last_comment(self, number):
-        return self.comment_text
-
-    def comments(self):
-        return [c[2] for c in self.calls if c[0] == "comment"]
-
-
-class FakeTelegram:
-    def __init__(self):
-        self.sent = []
-
-    def send(self, chat_id, text, **k):
-        self.sent.append(text)
 
 
 class GitJobTest(unittest.TestCase):
@@ -184,7 +139,7 @@ class GitJobTest(unittest.TestCase):
         return json.loads((self.tmp / "jobs/abcdef.json").read_text())
 
     def telegram_failure(self):
-        (msg,) = [m for m in self.tg.sent if "failed" in m.splitlines()[0]]
+        (msg,) = [m for m in self.tg.texts() if "failed" in m.splitlines()[0]]
         return msg
 
 
@@ -324,7 +279,7 @@ class ContinueTest(GitJobTest):
         comments = self.gh.comments()
         self.assertIn("Dev job abcdef continues this PR", comments[0])
         self.assertIn("round 1/3: ✅ Approve", comments[1])
-        self.assertIn("Continues: #49", self.tg.sent[0])
+        self.assertIn("Continues: #49", self.tg.texts()[0])
         self.assertIn("· continues #49", dev_jobs.describe(job))
         self.assertIn("continues #49", dev_jobs.jobs_summary())
 
@@ -417,7 +372,7 @@ class ContinueCliTest(unittest.TestCase):
             self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()
         (self.tmp / "workspace/r/.git").mkdir(parents=True)
-        self.agent_dev = load_script("agent-dev")
+        self.agent_dev = support.load_tool("agent-dev")
         p = mock.patch.object(self.agent_dev.accounts, "logged_in", lambda agent, account, root=None: True)
         p.start()
         self.addCleanup(p.stop)

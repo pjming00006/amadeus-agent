@@ -9,8 +9,6 @@ can't be attached needs root and is skipped otherwise.
 import base64
 import email
 import email.policy
-import importlib.machinery
-import importlib.util
 import io
 import hashlib
 import json
@@ -25,21 +23,12 @@ import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from support import ROOT, point_traces, tool_argv
+from support import ROOT, load_tool, tool_argv
 
 SCRIPT = ROOT / "host/bin/ra-email"
 
 
-def load():
-    loader = importlib.machinery.SourceFileLoader("ra_email", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("ra_email", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    point_traces(mod)
-    return mod
-
-
-ra = load()
+ra = load_tool("ra-email")
 REAL_HTTP_POST = ra.http_post  # Base replaces it with FakeGoogle
 
 OWNER = "owner@example.com"

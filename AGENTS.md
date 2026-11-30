@@ -136,6 +136,7 @@ host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
+                            (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
