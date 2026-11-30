@@ -91,7 +91,7 @@ from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
-import idle_stop  # same directory
+import idle_stop, task_alerts  # noqa: E401  (same directory)
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
 import tracing  # same directory
 from telegram_format import BUTTON, continue_button, md_escape, notice  # same directory
@@ -212,14 +212,17 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     account: lib/accounts.py account (default main).
     trace: {"trace_id", "entry" (telegram | scheduled), "fallback", "attachments", "task_id"}; the
     trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written.
-    task_kind: RA_TASK_KIND for a scheduled-task run (task | followup); unset for chat turns."""
-    trace = dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
+    task_kind: RA_TASK_KIND for a scheduled-task run (task | followup); unset for chat turns. The caller's
+    trace dict gets "trace_id", "outcome", "reason" and "error" (the reply, on outcome "error")."""
+    caller, trace = trace, dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     started = time.monotonic()
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
+    (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
+                                                        error=result[1] if outcome == "error" else None)
     if turn is not None:
         turn.metrics = tracing.metrics_from_reply(out)  # context size for the idle notice (lib/chat_idle.py)
     return result
@@ -281,7 +284,7 @@ def handle(tg, allowed, state, msg, turn=None):
 
     task = msg.get("task")
     if task:
-        run_task(tg, agents, msg, task, state, turn.lock)
+        run_task(tg, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
         return
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
@@ -619,23 +622,21 @@ def job_command(text):
     return dev_jobs.telegram_command(text)
 
 
-def run_task(tg, agents, msg, task, state=None, lock=None):
+def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
     """A scheduled task fired: fresh conversation, labeled reply. Agent "auto" (or none) is
     the default agent now, not when the task was created. It runs on the task's account
     (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
     hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
-    to tap them). A follow-up's run gets RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing.
-    The result's conversation is registered (parked) in the chat state: replying to it continues it."""
+    to tap them). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
+    conversation is parked in the chat state; a failed run emails the owner (lib/task_alerts.py)."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
     kind = "followup" if task.get("kind") == "followup" else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
-    pinned = task.get("agent")
-    agent = default_agent() if pinned in (None, "", "auto") else pinned
+    agent = default_agent() if task.get("agent") in (None, "", "auto") else task["agent"]
+    run = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, TIMEZONE, queued)
     if agent not in agents:
-        tg.send(chat_id, notice(label, "❌ Not run", ("Reason", f"agent {agent} isn't available here"),
-                                ("Chat agents", ", ".join(agents))))
-        return
-    account = accounts.pick(agent, task.get("account"))
+        return run.not_run(tg, chat_id, label, f"agent {agent} isn't available here", ("Chat agents", ", ".join(agents)))
+    account = run.account = accounts.pick(agent, task.get("account"))
     log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
     trace = {"trace_id": tracing.new_trace_id(), "entry": "scheduled", "task_id": str(task.get("id") or ""),
              "attachments": 0}
@@ -647,23 +648,22 @@ def run_task(tg, agents, msg, task, state=None, lock=None):
         # Unattended, so never onto another account (an alt task stays on alt logins).
         fb, fb_account = pick_fallback(agent, agents, account, same_account=True)
         if not fb:
-            why = (no_fallback_reason(agent) if account == accounts.DEFAULT else
-                   f"No fallback is logged in on the {account} account.")
-            tg.send(chat_id, notice(label, "❌ Not run", ("Reason", hit), why))
-            return
+            run.fallback_note = why = (no_fallback_reason(agent) if account == accounts.DEFAULT else
+                                       f"No fallback is logged in on the {account} account.")
+            return run.not_run(tg, chat_id, label, hit, why, trace=trace)
         log(f"task {task.get('id')}: {agent} hit its limit, running on {fb}")
-        account = fb_account
+        account, trace = fb_account, run.use_fallback(fb, fb_account, trace)
         session, reply, limit = run_agent(fb, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                          trace=dict(trace, fallback=True), task_kind=kind)
+                                          trace=trace, task_kind=kind)
         if limit is not None:
-            tg.send(chat_id, notice(label, "❌ Not run", ("Reason", f"{hit}, and {limit_note(fb, limit)} too")))
-            return
+            return run.not_run(tg, chat_id, label, f"{hit}, and {limit_note(fb, limit)} too", trace=trace)
         note, agent = f"Ran on {fb}: {agent} hit its usage limit.", fb
     if no_update(reply):
         log(f"task {task.get('id')}: {NO_UPDATE}, nothing sent")
         return
     head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
     ids = tg.send(chat_id, f"{head}\n\n{labeled(agent, reply, account)}", markdown=True) or []
+    run.finished(trace)  # a failed turn (start_failed, timeout, provider error) emails the owner
     if session and ids and state is not None:
         with lock:
             conversations.add_task(state.setdefault(str(chat_id), {}), task, agent, account, session, prompt, reply,

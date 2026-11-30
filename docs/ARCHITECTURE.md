@@ -1677,6 +1677,9 @@ sequenceDiagram
     B->>A: same prompt on the chat_fallback agent (no buttons)
   end
   B->>U: "⏰ t1a2b · Weekdays 09:00" + result (nothing if the reply is NO_UPDATE)
+  opt run failed (❌ Not run, start_failed, timeout, provider error)
+    B--)U: email via sudo ra-email, after the Telegram message (lib/task_alerts.py, own thread, rate-limited)
+  end
   Note over B: last-turn marker: task t1a2b finished at T
   Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
 ```
@@ -1720,6 +1723,62 @@ back the same way. `/new` never stops a task run.
 
 Guardrails: at most 20 tasks (`max_tasks`), at least 15 minutes between runs, prompts up to 4,000
 characters, one-time tasks delete themselves after running, and messages wait in the queue for up to a day.
+
+### Failure emails and the weekly report
+
+Both are plain Python on the host (no agent turn), send with one `sudo -n ra-email --subject S --body-file F`
+(to the owner, the first allowlisted address) and carry metadata only, like the traces: never a prompt or
+reply (Reason holds at most the first line of an error message, 160 characters).
+
+```mermaid
+flowchart LR
+  rt["bridge run_task"] -->|"❌ Not run / trace outcome error"| run["lib/task_alerts.py Run<br/>(thread, after the Telegram message)"]
+  run -->|"schedule, next run"| list["agent-tasks list<br/>(Lambda; else tasks-seen.json)"]
+  run -->|"≤1/task/h, ≤5/24 h"| mail["sudo ra-email → owner"]
+  run --> st["task-alerts.json<br/>failures (emailed / suppressed)"]
+  timer["remote-agent-task-report.timer<br/>Mon 08:00 America/Los_Angeles, Persistent"] --> rep["lib/task_report.py"]
+  list --> rep
+  tr["traces/turns/*.jsonl<br/>entry scheduled"] --> rep
+  st --> rep
+  rep --> mail
+```
+
+- **Failure email** (`lib/task_alerts.py`): `run_task` makes a `Run` per task/follow-up run. Every "❌ Not run"
+  path sends its Telegram notice, then calls `Run.failed()`; a turn whose trace outcome is `error`
+  (`start_failed`, `timeout`, `provider_error`, e.g. a logged-out account; `run_agent` copies the outcome into
+  the caller's trace dict) calls it after the error reply went to Telegram. The email goes out on a daemon
+  thread, so it never delays or breaks the notice; every exception is caught and logged. Body: Task, Summary,
+  Kind (task / followup), Schedule (raw expression, plain words, time zone), Scheduled for (the last firing at
+  or before the SQS send time; for unlisted one-time tasks the queue time), Started, Agent, Account, Fallback
+  (tried? which, result), Reason, Next run, Trace ID, Host. The schedule comes from `agent-tasks list`, which also
+  refreshes the registry; when that fails, from the registry.
+- **Rate limits** (`~/.local/state/remote-agent/task-alerts.json`): one email per task per rolling hour and five
+  failure emails per rolling 24 h (ra-email's own cap is 20/day for all mail). A suppressed email is recorded
+  (`"emailed": "suppressed"`) and shown in the weekly report. The send time is recorded before ra-email runs,
+  so a hanging send can't turn into a burst.
+- **Registry** (`tasks-seen.json`): id, kind, summary, schedule, time zone, until, agent, account, `active_since`,
+  first/last seen, for every task seen in a run or a list (no prompts; dropped after 60 days unseen). One-time
+  tasks are deleted by the Scheduler after they fire and finished follow-ups are hidden from the list, so this
+  is how the report still knows them.
+- **Schedules** (`lib/task_schedule.py`): the host's only expander for `at()`, `rate()` and AWS `cron()`. The
+  Lambda's `tasks.py` lives in a different zip (the host bundle is `host/` only), so the host can't import it;
+  `tests/test_task_report.py` checks both give the same next run.
+- **Weekly report** (`lib/task_report.py`, `systemd/remote-agent-task-report.{service,timer}`, agent user):
+  Mondays 08:00 America/Los_Angeles, `Persistent=true`; right after a boot it first waits until 10 minutes of
+  uptime so tasks queued while the host was off run before it counts. Week = last Monday 00:00 to Sunday 24:00
+  in the owner's time zone. Expected runs per task: firings between `active_since` (the Lambda's
+  `LastModificationDate` of an enabled schedule, i.e. the Confirm tap, else creation; without it, the first
+  time the host saw the task) and the end of its `--until` day; a recurring task no longer listed only up to
+  when the host last saw it (cancelled); pending tasks none; `rate()` = whole intervals (shown as ≈). Runs: one
+  per trace id of `entry: scheduled` turn events (a fallback turn shares it; the last turn's outcome counts),
+  plus failure records without a trace (the agent never started). Each expected time takes the first run from
+  10 minutes before it until the next expected time (at most 24 h, the queue's retention), so a late run still
+  counts; unmatched expected times are missing. Subject `Scheduled tasks weekly: all OK` or `⚠️ N issue(s)`
+  (failed + missing); tasks with issues first. Gaps: a one-time task created and cancelled (or deleted after
+  firing without reaching the host) before the host ever listed it is invisible; a missing one-time task that
+  is no longer listed says "cancelled?" because the host can't tell.
+- Installed by `agentctl install` (`install_report_timer`, after the other units). The timer's few seconds of work
+  write no agent transcripts, so they never count as activity for idle stop.
 
 ## 5. Power: idle stop and wake
 
