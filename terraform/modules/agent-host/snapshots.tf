@@ -44,7 +44,7 @@ resource "aws_iam_role_policy_attachment" "dlm" {
 
 resource "aws_dlm_lifecycle_policy" "data" {
   count              = local.snapshots ? 1 : 0
-  description        = "${var.name} data volume: daily, keep ${var.data_snapshot_keep}"
+  description        = "${var.name} data volume daily keep ${var.data_snapshot_keep}" # DLM allows only [0-9A-Za-z _-]
   execution_role_arn = aws_iam_role.dlm[0].arn
   state              = "ENABLED"
 
