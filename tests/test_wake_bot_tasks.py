@@ -233,6 +233,50 @@ class TasksTest(unittest.TestCase):
         self.assertTrue(tasks.handle_request({"action": "cancel", "id": out["id"]})["ok"])
         self.assertEqual(self.sched.schedules, {}, "a task is deleted on cancel")
 
+    def confirmation(self, out):
+        """The Confirm/Cancel message handle_request sent, as Telegram reports it (dated when it was sent)."""
+        p = self.sent[-1][1]
+        return {"chat": {"id": 7}, "message_id": 5, "date": int(self.now.timestamp()), "text": p["text"],
+                "entities": p.get("entities", []), "reply_markup": p["reply_markup"]}
+
+    def confirm(self, task_id, msg):
+        return tasks.handle_callback({"id": "cq", "from": {"id": 42}, "data": f"task:on:{task_id}", "message": msg})
+
+    def test_confirm_tap_enables_the_task(self):
+        out = self.create(at="2026-11-24 20:30", summary="Tonight 20:30")
+        msg = self.confirmation(out)
+        self.now += timedelta(seconds=20)  # Telegram dated it a little after the Lambda rendered it
+        msg["date"] += 20
+        self.now += timedelta(hours=1)  # tapped later: the text still matches as of its date
+        body = json.loads(self.confirm(out["id"], msg)["body"])
+        self.assertIn("✅ Confirmed", body["text"])
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+
+    def test_confirm_only_on_the_lambdas_own_message(self):
+        """The agent has the bot token: it can relabel buttons, move them under other messages or edit the text."""
+        other = self.create(at="2026-11-25 09:00", summary="Tomorrow 09:00")
+        other_msg = self.confirmation(other)
+        out = self.create(schedule="cron(0 9 ? * MON-FRI *)", summary="Weekdays 09:00")
+        real = self.confirmation(out)
+        on = f"task:on:{out['id']}"
+        confirm_only = {"inline_keyboard": [[{"text": "Confirm", "callback_data": on}]]}
+        cases = {
+            "another task's confirmation": dict(other_msg, reply_markup=confirm_only),
+            "a foreign message": dict(real, text="🔔 Reminder: stretch", entities=[], reply_markup=confirm_only),
+            "no keyboard": {k: v for k, v in real.items() if k != "reply_markup"},
+            "relabelled": dict(real, reply_markup={"inline_keyboard": [[{"text": "Cancel", "callback_data": on}]]}),
+            "edited text": dict(real, text=real["text"].replace("Remind the owner to call mom", "Say hi")),
+            "hidden formatting": dict(real, entities=[{"type": "spoiler", "offset": 0, "length": 5}]),
+        }
+        for why, m in cases.items():
+            self.sent.clear()
+            r = self.confirm(out["id"], m)
+            self.assertEqual(r["body"], "ok", why)
+            self.assertEqual(self.sent[-1][1]["text"], "This message can't confirm a task.", why)
+            self.assertEqual(self.sched.schedules[out["id"]]["State"], "DISABLED", why)
+        self.confirm(out["id"], real)
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+
     def test_cancel_says_why_it_failed(self):
         out = tasks.handle_request({"action": "cancel", "id": "t9999"})
         self.assertEqual(out, {"ok": False, "id": "t9999", "not_found": True, "error":

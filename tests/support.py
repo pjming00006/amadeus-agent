@@ -102,6 +102,16 @@ def add_wake_bot_src():
     sys.path.insert(0, str(WAKE_BOT_SRC))
 
 
+def approval_markup(data, label=None):
+    """The reply_markup a tapped email/drive/app approval message carries: one button with `data`, labelled
+    as the Lambda's handle_proposal labels that action (or `label`)."""
+    import email_approval
+    kind, letter = data.split(":")[:2]
+    if label is None:
+        label = email_approval.KINDS[kind]["labels"].get(letter, "?")
+    return {"inline_keyboard": [[{"text": label, "callback_data": data}]]}
+
+
 def stub_boto3():
     """A boto3 whose client() returns None, unless a real or fake one is already imported."""
     sys.modules.setdefault("boto3", types.SimpleNamespace(client=lambda *a, **k: None))

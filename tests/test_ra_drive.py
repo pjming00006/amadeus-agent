@@ -632,9 +632,10 @@ class ShareBase(Base):
         prop = [c["drive_proposal"] for c in self.bot.calls if "drive_proposal" in c][-1]
         return prop["id"], prop["hash"], prop["text"]
 
-    def tap(self, data, text, user=42, secret="s"):
+    def tap(self, data, text, user=42, secret="s", markup=None):
         cq = {"id": "q1", "from": {"id": user}, "data": data,
-              "message": {"message_id": 5, "chat": {"id": 42}, "text": text}}
+              "message": {"message_id": 5, "chat": {"id": 42}, "text": text,
+                          "reply_markup": support.approval_markup(data) if markup is None else markup}}
         h._secrets["telegram-webhook-secret"] = "s"
         return h.handle_telegram({"body": json.dumps({"callback_query": cq})},
                                  {"x-telegram-bot-api-secret-token": secret})
@@ -741,6 +742,14 @@ class LambdaTest(ShareBase):
         rd.check_token(tok, bytes.fromhex(KEY), int(time.time()))
         self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))  # not an email approval
         self.assertEqual(ea.drive_signing_input(tok), rd.signing_input(tok))
+
+    def test_relabelled_or_foreign_button_refused(self):
+        data = f"drive:s:{'a' * 12}:{'b' * 32}"
+        for markup in (support.approval_markup(data, "Discard"), {},
+                       support.approval_markup(f"drive:d:{'a' * 12}:{'b' * 32}")):
+            self.tap(data, "the preview", markup=markup)
+            self.assertEqual(self.tg[-1][1]["text"], "This message can't approve a Drive share.")
+        self.assertEqual(self.queued, [])
 
     def test_non_owner_and_bad_data_rejected(self):
         for data, user in [(f"drive:s:{'a' * 12}:{'b' * 32}", 99), (f"drive:a:{'a' * 12}:{'b' * 32}", 42)]:
