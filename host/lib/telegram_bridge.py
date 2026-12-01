@@ -604,9 +604,11 @@ def agent_report(chat, agents, features=None, checker=None):
 #   report  local reads, well under a second: answered inline
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
 #   here    queues its text as a chat message that never switches conversations; where: inline
+#   chats   the recent conversations (lib/conversations.py), or switches to one: inline
 # (Their handlers and the conversation buttons: lib/bridge_controls.py.)
 COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
-            "stopjob": "report", "usage": "slow", "here": "here", "where": "where"}
+            "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
+            "chats": "chats"}
 
 
 def command_name(text):
@@ -765,7 +767,7 @@ class Bridge(Controls):
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if body.get("command") in ("stay", "idle_new"):  # conversation buttons: answered now
+        if body.get("command") in ("stay", "idle_new", "go"):  # conversation buttons: answered now
             self.button(body, mid, receipt, sent)
             return
         if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption

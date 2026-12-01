@@ -425,12 +425,13 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | a reply to a message (or a selected quote) | your text, with the quoted message in front of it (`[Replying to the bot's message:]` + `> ` lines, up to 2000 characters); commands are read only from your own text |
 | `/here <text>` (as a reply) | answers in the current conversation with the quote as context, never switches |
 | `/where` | the current conversation: title, agent/account, started and last active |
+| `/chats [n]` | the 5 most recent conversations (first message, last active), numbered with a button each; tap one or send `/chats 2` to switch (not while a reply is running) |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
 | `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
-Every command (`/new`, `/agent`, `/where`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
+Every command (`/new`, `/agent`, `/where`, `/chats`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
 seconds even while the agent is busy with a long reply; normal messages (and `/here`) still run one at a time, in
 order. There's one current conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat
 (nothing from it is sent or saved), drops your messages still waiting for it, and starts over. Scheduled task runs and dev jobs keep
