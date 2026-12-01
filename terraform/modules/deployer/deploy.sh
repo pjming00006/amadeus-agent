@@ -65,6 +65,25 @@ else
   commits=$(git log -1 --oneline --no-decorate)
 fi
 
+# Only commits you merged on GitHub (check-commits.sh says which and why). ALLOWED: the full SHAs you let
+# through from the laptop (make deploy-allow); Telegram and the Lambda can't set it.
+stage="checking it was merged on GitHub"
+ALLOWED=$(param "$PARAM_PREFIX/allow-unsigned" 2>/dev/null) || ALLOWED=""
+rc=0
+check=$(ALLOWED="$ALLOWED" bash /tmp/check-commits.sh /tmp/web-flow.gpg "$full" "$last") || rc=$?
+echo "$check"
+if [ "$rc" -eq 1 ]; then
+  n=$(wc -l <<<"$check")
+  detail="Not merged on GitHub (pushed straight to main):
+$(head -5 <<<"$check")$([ "$n" -le 5 ] || echo "
+…and $((n - 5)) more")
+Review them, then from the laptop: make deploy-allow SHA=\"$(cut -d' ' -f1 <<<"$check" | paste -sd' ')\""
+  exit 1
+elif [ "$rc" -ne 0 ]; then
+  detail="Can't check the commits: ${check:-see the log}"
+  exit 1
+fi
+
 # --- Terraform -----------------------------------------------------------------
 stage="installing terraform"
 v=$(tr -d '[:space:]' <.terraform-version)

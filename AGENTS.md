@@ -17,7 +17,9 @@ terraform/bootstrap/        state bucket (local state, run once)
 terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs.tf, files split by concern
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
                             prod = agent host (+ daily DLM snapshots of the data volume) + wake bot; account = account-wide guardrails (budget alerts);
-                            deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only
+                            deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only;
+                            modules/deployer/check-commits.sh + web-flow.gpg: deploys only commits GitHub made
+                            (web merges), `make deploy-allow` lets others through (ARCHITECTURE §6)
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
