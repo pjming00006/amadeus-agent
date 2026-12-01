@@ -426,6 +426,23 @@ class GetTest(Base):
         self.assertIn(".exe", err)
         self.assertEqual(os.listdir(self.out), [])
 
+    def test_executable_refused_even_when_the_writer_exits_first(self):
+        # The child refuses an .exe name and exits; if that happens before the parent's first data frame,
+        # the parent gets a broken pipe. It must still report the child's reason (CI flake, PR #66).
+        start = rd.CallerWriter.start
+
+        def start_then_wait(writer, *a):
+            start(writer, *a)
+            time.sleep(0.3)  # the child reads the header, refuses and exits
+
+        self.addCleanup(setattr, rd.CallerWriter, "start", start)
+        rd.CallerWriter.start = start_then_wait
+        self.drive.add("tool.exe", "application/octet-stream", "rootid0000Xx0123456789abcd", b"MZ..", fid="exeFile0000002Xx0123456789abcd")
+        code, _, err = self.main("get", "exeFile0000002Xx0123456789abcd", "-o", self.out)
+        self.assertEqual(code, 1)
+        self.assertIn(".exe", err)
+        self.assertEqual(os.listdir(self.out), [])
+
     def test_missing_file_creates_nothing(self):
         self.assertEqual(self.main("get", "id:doesNotExist01Xx0123456789abcd", "-o", self.out)[0], 3)
         self.assertEqual(os.listdir(self.out), [])

@@ -551,8 +551,15 @@ class CallerWriter:
         write_all(self.to_w, b"G" + len(h).to_bytes(4, "big") + h)
 
     def write(self, chunk):
-        if chunk:
+        if not chunk:
+            return
+        try:
             write_all(self.to_w, len(chunk).to_bytes(4, "big") + chunk)
+        except BrokenPipeError:
+            # The child refused the file (e.g. an .exe name) and exited before this frame: report its
+            # reason, not a broken pipe. Without the race the same error comes from finish().
+            result = self.finish(commit=False)
+            raise Failed(f"saving the download failed: {result.get('error', 'the writer exited early')}") from None
 
     def finish(self, commit=True):
         """commit: the end-of-file frame, then the child's result. Otherwise the child drops the partial file."""

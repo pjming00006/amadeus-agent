@@ -345,6 +345,47 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"text": "/where"}, 902)
         self.assertIn("Conversation: \"topic B: taxes\"", self.tg.texts()[-1])
 
+    def test_chats_lists_and_switches(self):
+        self.say("topic A: gardening in a small backyard")
+        self.new("/new codex")
+        self.say("topic B: taxes")
+        self.dispatch({"text": "/chats"}, 10 ** 6)
+        sent = self.tg.sent[-1]
+        lines = sent["text"].splitlines()
+        self.assertEqual(lines[0], "💬 Recent conversations")
+        self.assertTrue(lines[1].startswith("1. topic B: taxes · ") and lines[1].endswith(" · codex ← current"), lines)
+        self.assertTrue(lines[2].startswith("2. topic A: garden… · "), lines)
+        a_id = self.chat()["recent"][1]
+        self.assertEqual([b[0] for b in sent["buttons"]], ["1", "2"])
+        self.assertEqual(sent["buttons"][1][1], f"chat:go:{a_id}")
+        self.dispatch({"text": "/chats 2"}, 10 ** 6 + 1)
+        self.assertTrue(self.tg.texts()[-1].startswith("↩️ Switched conversation\nConversation: \"topic A"))
+        self.assertEqual(self.chat()["conv_id"], a_id)
+        self.say("more")
+        self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"), "continues A's session")
+        # The numbers are the ones last shown: 1 is still B.
+        self.dispatch({"command": "go", "token": sent["buttons"][0][1].split(":")[2], "text": ""}, 10 ** 6 + 2)
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+        self.dispatch({"command": "go", "token": self.chat()["conv_id"], "text": ""}, 10 ** 6 + 3)
+        self.assertIn("Already here", self.tg.texts()[-1])
+        self.dispatch({"text": "/chats 9"}, 10 ** 6 + 4)
+        self.assertIn("no conversation number 9", self.tg.texts()[-1])
+
+    def test_chats_refuses_while_a_reply_runs(self):
+        self.say("topic A")
+        self.new()
+        self.say("topic B")
+        self.dispatch({"text": "/chats"}, 10 ** 6)
+        self.dispatch({"text": "next question"}, 10 ** 6 + 1)  # waiting for the worker
+        before = self.chat()["conv_id"]
+        self.dispatch({"text": "/chats 2"}, 10 ** 6 + 2)
+        self.assertIn("a reply is still running", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], before)
+
+    def test_chats_empty(self):
+        self.dispatch({"text": "/chats"}, 10 ** 6)
+        self.assertIn("None yet", self.tg.texts()[-1])
+
     def test_new_says_old_is_reachable(self):
         self.say("hello")
         self.dispatch({"text": "/new"}, 10 ** 6)
@@ -613,14 +654,15 @@ class LambdaButtonsTest(unittest.TestCase):
     def test_stay_and_idle_new_are_queued(self):
         self.tap("chat:stay:1795954437")
         self.tap("chat:idlenew:1795954437")
+        self.tap("chat:go:a1b2c3d4")
         self.assertEqual([(q["command"], q["token"]) for q in self.queued],
-                         [("stay", "1795954437"), ("idle_new", "1795954437")])
+                         [("stay", "1795954437"), ("idle_new", "1795954437"), ("go", "a1b2c3d4")])
         for data in ("chat:stay:", "chat:stay:../x", "chat:idlenew:1;rm"):
             self.tap(data)
             self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.tap("chat:stay:12", user="999")
         self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
-        self.assertEqual(len(self.queued), 2)
+        self.assertEqual(len(self.queued), 3)
 
     def test_here_and_where_go_to_the_bridge(self):
         self.assertEqual(self.h.COMMANDS["here"][0], self.h.BRIDGE)
