@@ -4,7 +4,9 @@
 #                       registered with your `gh`, private half stored in SSM only
 #   sync [--if-enabled] copy terraform/envs/prod/terraform.tfvars to SSM so
 #                       Telegram deploys use the same settings as the laptop
-# Usage: deploy-setup.sh <aws-cli> <region> <ssm-prefix> key|sync [flag]
+#   allow [<sha>...]    let these commits through Telegram /deploy's merged-on-GitHub check
+#                       (deployer/check-commits.sh); replaces the list, no SHA clears it
+# Usage: deploy-setup.sh <aws-cli> <region> <ssm-prefix> key|sync|allow [flag|sha...]
 set -euo pipefail
 
 aws=$1 region=$2 prefix=$3 cmd=${4:-} flag=${5:-}
@@ -56,8 +58,30 @@ sync_tfvars() {
   put_secure prod-tfvars <"$prod_tfvars"
 }
 
+# Only from the laptop: no role the agent, the Lambda or the deployer runs as may write this parameter.
+allow_commits() {
+  local sha full shas=()
+  if [ "$#" -eq 0 ]; then
+    "$aws" --region "$region" ssm delete-parameter --name "$prefix/allow-unsigned" 2>/dev/null || true
+    echo "cleared: Telegram /deploy takes only commits merged on GitHub"
+    return
+  fi
+  git fetch --quiet origin main
+  for sha in "$@"; do
+    [[ "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]] || { echo "error: not a commit hash: $sha" >&2; exit 1; }
+    full=$(git rev-parse --verify --quiet "$sha^{commit}") || { echo "error: $sha not found (or ambiguous) after git fetch" >&2; exit 1; }
+    git merge-base --is-ancestor "$full" origin/main || { echo "error: $sha is not on origin/main" >&2; exit 1; }
+    git log -1 --format='allow: %h %an: %s' "$full"
+    shas+=("$full")
+  done
+  "$aws" --region "$region" ssm put-parameter --name "$prefix/allow-unsigned" --type String --overwrite \
+    --value "${shas[*]}" >/dev/null
+  echo "stored $prefix/allow-unsigned (${#shas[@]} commit(s)); this replaces any earlier list"
+}
+
 case "$cmd" in
   key) setup_key ;;
   sync) sync_tfvars ;;
-  *) echo "usage: deploy-setup.sh <aws> <region> <prefix> key [--rotate] | sync [--if-enabled]" >&2; exit 2 ;;
+  allow) shift 4; allow_commits "$@" ;;
+  *) echo "usage: deploy-setup.sh <aws> <region> <prefix> key [--rotate] | sync [--if-enabled] | allow [<sha>...]" >&2; exit 2 ;;
 esac

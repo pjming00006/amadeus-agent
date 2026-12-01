@@ -170,6 +170,10 @@ deploy-key: host-ids ## Read-only GitHub deploy key for CodeBuild, stored in SSM
 deploy-sync: host-ids ## Copy prod terraform.tfvars to SSM for Telegram deploys (make apply does this too)
 	$(DEPLOY_SETUP) sync
 
+# Telegram /deploy takes only commits merged on GitHub (terraform/modules/deployer/check-commits.sh).
+deploy-allow: host-ids ## Let commits not merged on GitHub through Telegram /deploy (SHA="<sha> ..."; no SHA clears)
+	$(DEPLOY_SETUP) allow $(SHA)
+
 ##@ Quality
 LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
 
@@ -195,4 +199,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync lock fmt validate test help
+.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync deploy-allow lock fmt validate test help

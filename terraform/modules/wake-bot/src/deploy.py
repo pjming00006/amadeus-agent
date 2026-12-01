@@ -17,6 +17,9 @@ accepted only with a valid MAC, a label that is exactly that button's ("Deploy <
 and a message that is a /deploy overview for that SHA. Buttons from before a webhook secret
 rotation stop working: send /deploy again.
 
+The overview warns about commits on main's first-parent line that GitHub didn't make (pushed, not
+merged): the deployer refuses them (terraform/modules/deployer/check-commits.sh decides; this is a hint).
+
 GitHub access (main's head, the compare list) uses the host's fine-grained PR token
 from SSM (GITHUB_TOKEN_PARAMETER), read-only use. Without it, or if GitHub fails,
 /deploy falls back to the plain reply (last deploy + review link, no buttons).
@@ -149,8 +152,29 @@ def main_reply(last, token, key):
             lines.append(f"• {e(subject(c))}")
         if n > MAX_SUBJECTS:
             lines.append(f"…and {n - MAX_SUBJECTS} more")
+        unmerged = not_merged_on_github(commits, sha)
+        if unmerged:
+            lines.append(f"⚠️ Not merged on GitHub: {', '.join(c[:7] for c in unmerged[:5])}"
+                         f"{'…' if len(unmerged) > 5 else ''}. The deploy will refuse "
+                         f"{'it' if len(unmerged) == 1 else 'them'}.")
     lines.append(f"Review: {e(review_link(last, sha))}")
     return "\n".join(lines), buttons(sha, key)
+
+
+def not_merged_on_github(commits, head):
+    """SHAs on head's first-parent line (within the compare list) that GitHub didn't make: committer
+    not noreply@github.com or no verified signature. A hint only; the deployer's check-commits.sh
+    decides, offline against the pinned web-flow keys."""
+    by_sha = {c.get("sha"): c for c in commits}
+    out, sha = [], head
+    while sha in by_sha:
+        c = by_sha.pop(sha)
+        info = c.get("commit") or {}
+        if not ((info.get("verification") or {}).get("verified")
+                and (info.get("committer") or {}).get("email") == "noreply@github.com"):
+            out.append(sha)
+        sha = ((c.get("parents") or [{}])[0]).get("sha")
+    return out
 
 
 def do_deploy(text, chat_id):

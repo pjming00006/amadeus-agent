@@ -4,8 +4,9 @@
 # reports back in Telegram.
 #
 # This module is applied from the laptop only (envs/deployer). The build steps
-# (deploy.sh) are embedded here, not read from the commit being deployed, so a
-# commit can't change how it is deployed or what the deployer may do.
+# (deploy.sh, check-commits.sh and GitHub's web-flow keys) are embedded here, not
+# read from the commit being deployed, so a commit can't change how it is deployed,
+# what the deployer may do, or which commits count as merged on GitHub.
 
 data "aws_region" "current" {}
 data "aws_caller_identity" "current" {}
@@ -71,7 +72,9 @@ resource "aws_codebuild_project" "deploy" {
   source {
     type = "NO_SOURCE"
     buildspec = templatefile("${path.module}/buildspec.yml.tftpl", {
-      script = file("${path.module}/deploy.sh")
+      script        = file("${path.module}/deploy.sh")
+      check_commits = file("${path.module}/check-commits.sh")
+      web_flow_keys = file("${path.module}/web-flow.gpg")
     })
   }
 
