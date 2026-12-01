@@ -27,3 +27,10 @@ def size_text(n):
         return "-"
     n = int(n)
     return f"{n} B" if n < 1024 else f"{n / 1024:.0f} KB" if n < 1024 * 1024 else f"{n / (1024 * 1024):.1f} MB"
+
+
+def one_line(text, limit=300):
+    """Untrusted text as one display-safe line: hidden characters (newlines and tabs too) become U+FFFD, cut
+    to `limit` characters."""
+    text = "".join("\N{REPLACEMENT CHARACTER}" if hidden_char(c) else c for c in str(text or ""))
+    return text if len(text) <= limit else text[:limit - 3] + "..."

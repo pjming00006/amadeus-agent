@@ -40,6 +40,14 @@ own signing domain:
   {"app_notice": {"text"}}                     direct invoke: the outcome, for the owner
   tap -> {"app_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
   which runs `ra-app --approval`.
+
+Google Calendar changes (host/bin/ra-calendar: add, move or delete one event) the same way, in their own signing
+domain:
+  {"calendar_proposal": {"id", "hash", "text"}}  direct invoke: show the request with Approve / Discard
+                                                 ("calendar:<a|d>:<id>:<hash>")
+  {"calendar_notice": {"text"}}                  direct invoke: the outcome, for the owner
+  tap -> {"calendar_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
+  which runs `ra-calendar --approval`.
 """
 
 import hashlib
@@ -61,6 +69,8 @@ DRIVE_CALLBACK_RE = re.compile(r"drive:([sd]):([0-9a-f]{12}):([0-9a-f]{32})")
 DRIVE_ACTIONS = {"s": "share", "d": "discard"}
 APP_CALLBACK_RE = re.compile(r"app:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 APP_ACTIONS = {"a": "approve", "d": "discard"}
+CALENDAR_CALLBACK_RE = re.compile(r"calendar:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
+CALENDAR_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
 # expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
@@ -105,6 +115,15 @@ def sign_app(key, token):
     return hmac.new(key, app_signing_input(token), hashlib.sha256).hexdigest()
 
 
+def calendar_signing_input(t):
+    """Same as signing_input() in host/bin/ra-calendar (ra_common.approval, domain "ra-calendar-event/v1")."""
+    return "\n".join(["ra-calendar-event/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def sign_calendar(key, token):
+    return hmac.new(key, calendar_signing_input(token), hashlib.sha256).hexdigest()
+
+
 def sendas_signing_input(t):
     """Same as sendas_signing_input() in host/bin/ra-email: its own first line (domain separation)."""
     return "\n".join(["ra-email-sendas/v1", t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]),
@@ -144,8 +163,8 @@ def utf16_len(text):
 
 
 def handle_proposal(req, kind="email"):
-    """Direct invoke from the host: show a draft (email), share request (drive) or app request (app) to the owner
-    with its buttons."""
+    """Direct invoke from the host: show a draft (email), share request (drive), app request (app) or calendar
+    change (calendar) to the owner with its buttons."""
     k = KINDS[kind]
     req = req if isinstance(req, dict) else {}
     did, dh, text = req.get("id"), req.get("hash"), req.get("text")
@@ -166,7 +185,8 @@ def handle_proposal(req, kind="email"):
 
 
 def handle_notice(req):
-    """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice / app_notice)."""
+    """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice / app_notice /
+    calendar_notice)."""
     text = (req or {}).get("text") if isinstance(req, dict) else None
     chat = owner_chat()
     if not isinstance(text, str) or not text.strip() or not chat:
@@ -235,6 +255,10 @@ def handle_app_callback(cq, headers):
     return handle_callback(cq, headers, "app")
 
 
+def handle_calendar_callback(cq, headers):
+    return handle_callback(cq, headers, "calendar")
+
+
 KINDS = {
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
               "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow Recipients 7 Days")]],
@@ -249,6 +273,11 @@ KINDS = {
             "buttons": [[("a", "✅ Approve"), ("d", "🗑 Discard")]],
             "results": {"approve": "Approved: running…", "discard": "Discarding…"},
             "not_preview": "This message can't approve an app request."},
+    "calendar": {"re": CALENDAR_CALLBACK_RE, "actions": CALENDAR_ACTIONS, "sign": sign_calendar,
+                 "queue": "calendar_approval",
+                 "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
+                 "results": {"approve": "Approved: changing the calendar…", "discard": "Discarding…"},
+                 "not_preview": "This message can't approve a calendar change."},
 }
 
 for _k in KINDS.values():

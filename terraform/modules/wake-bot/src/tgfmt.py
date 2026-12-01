@@ -9,6 +9,7 @@ Buttons: short English Title Case words without emoji. After a tap the message g
 
 BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
+    "approve": "Approve",
 }
 
 
