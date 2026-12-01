@@ -5,6 +5,7 @@
 set -euo pipefail
 
 aws=$1 region=$2 id=$3; shift 3
+export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
 cmd="$*"
 params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
 

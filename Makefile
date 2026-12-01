@@ -25,6 +25,8 @@ UNLINTED   = $(filter host/bin/%,$(call lint_kind,other))
 # only; the credentials themselves live in ~/.aws/, never in this repo.
 -include .env
 export AWS_PROFILE
+# AWS CLI v2 sends terminal output through a pager (less) by default; make targets just print it.
+export AWS_PAGER :=
 
 ENV    ?= prod
 TF_DIR := terraform/envs/$(ENV)

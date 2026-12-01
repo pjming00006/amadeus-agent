@@ -15,6 +15,7 @@
 set -euo pipefail
 
 aws=$1 region=$2 id=$3 prefix=$4
+export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
 [ -n "$prefix" ] || { echo "error: wake bot not deployed yet (run make apply)" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 
