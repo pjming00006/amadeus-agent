@@ -8,6 +8,7 @@
 set -euo pipefail
 
 aws=$1 region=$2 prefix=$3 cmd=${4:-} flag=${5:-}
+export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
 if [[ ! "$prefix" =~ ^/[A-Za-z0-9_.-]+$ ]]; then
   # sync --if-enabled runs on every prod `make apply`: stay quiet until the deployer exists.
   [ "${5:-}" = --if-enabled ] && exit 0
