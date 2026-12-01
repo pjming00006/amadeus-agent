@@ -167,10 +167,19 @@ Use `t4g.micro` (1 GiB) to save ~$6/mo when always on, if you only run one sessi
 Only `python3` and `curl`. Every other tool is pinned and installed into `.venv/`:
 
 ```bash
-make dev    # Python deps from requirements-dev.txt + Terraform (.terraform-version) + SSM plugin
+make dev    # Python deps from requirements-dev.txt + Terraform (.terraform-version) + AWS CLI v2 + SSM plugin
 ```
 
 Change Python deps in `requirements-dev.in`, then run `make dev-lock` and `make dev`.
+
+- AWS CLI v2 and the Session Manager plugin are pinned in `scripts/dev-setup.sh` (version + sha256 per
+  platform: macOS arm64/x86_64, Linux arm64/x86_64). The CLI is unpacked into `.venv/aws-cli/` and linked as
+  `.venv/bin/aws`; no installer, no sudo.
+- Upgrading from AWS CLI v1 (pip): run `make dev` again. It removes the pip `awscli` and installs v2.
+  `~/.aws/` profiles keep working. Leftover v1 deps stay in `.venv/` until you rebuild it
+  (`rm -rf .venv && make dev`).
+- v2 pages output on a terminal by default. The Makefile and scripts set `AWS_PAGER=""`; for your own
+  `.venv/bin/aws` commands, add `--no-cli-pager` or `export AWS_PAGER=""`.
 
 ### AWS credentials
 
