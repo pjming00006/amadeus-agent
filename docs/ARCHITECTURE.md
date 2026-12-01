@@ -1971,7 +1971,8 @@ flowchart LR
   you["you: /deploy &lt;sha&gt; [now]"] --> lam["wake-bot Lambda<br/>(allowlisted user only)"]
   lam --> cb["CodeBuild remote-agent-deploy<br/>(envs/deployer, laptop-applied)"]
   cb --> co["clone with read-only key,<br/>check out exact SHA on main"]
-  co --> plan["terraform plan<br/>stop if anything is destroyed"]
+  co --> chk["every new first-parent commit<br/>made by GitHub (web-flow signed)?<br/>stop if not"]
+  chk --> plan["terraform plan<br/>stop if anything is destroyed"]
   plan --> ap["terraform apply"]
   ap --> host["start host if stopped,<br/>SSM: agentctl update [--now]"]
   host --> tg["result to Telegram,<br/>last-sha to SSM"]
@@ -1984,7 +1985,35 @@ relabel buttons or move them under other messages, but can't offer an SHA the La
 before a webhook secret rotation stop working: send `/deploy` again.
 
 The build steps live in `terraform/modules/deployer/deploy.sh`, embedded in the CodeBuild project, not in the
-commit being deployed. The deploy role can only touch this project's resources. Every prod IAM role carries the
+commit being deployed.
+
+**Only commits merged on GitHub deploy.** The boundary: agents write code, push `agent/*` branches, open and
+review PRs; only you click Merge on GitHub and `/deploy`. GitHub enforces the first part only through who may
+merge (the App and the PR token have no Contents write, so no API merges), not through branch protection (none on
+a GitHub Free private repo): the host's write deploy key can `git push` to `main`. So before planning, the build
+runs `check-commits.sh` (also embedded, with GitHub's web-flow keys `web-flow.gpg`, fingerprints pinned in its
+header: the 2017 key for old merges and the 2024 key). It accepts a commit only if its committer is
+`GitHub <noreply@github.com>` and `git` verifies its signature against those keys: merge, squash and rebase
+merges and web edits pass, pushed commits don't. Which commits:
+
+- **Forward deploy** (target descends from `last-sha`): every commit on the target's first-parent line since
+  `last-sha`, not just the tip, because a commit pushed to `main` becomes the first parent of the next merge. A
+  merge's second-parent side is the PR you reviewed and isn't checked commit by commit.
+- **Redeploy or rollback** (target is `last-sha` or its ancestor): the target itself. What came before it was
+  checked when `last-sha` was deployed.
+- **`main` rewritten** (neither): every first-parent commit since the merge base.
+- **First deploy, or `last-sha` not in the repo:** the target itself.
+
+The check is offline (git + gpg, no GitHub API, token or rate limit); the API's `verification.verified` would
+mean trusting a token-authenticated answer instead of the pinned keys. A refused build fails at the stage
+"checking it was merged on GitHub" and its ❌ message lists the commits (short SHA + subject, up to 5) and the
+command to allow them. The `/deploy` overview warns ahead of time from the compare API (`verification.verified`
+and the committer of each first-parent commit), as a hint only. The escape hatch is laptop-only:
+`make deploy-allow SHA="<sha> ..."` writes full SHAs to `/<deployer>/allow-unsigned`, which the build reads and
+lets through; no role the agent, the Lambda or the deployer runs as can write it, and the Lambda can't pass
+build variables beyond `SHA`/`NOW`/`CHAT_ID`. `make deploy` from the laptop isn't checked (you run it). The
+check takes effect with `make apply ENV=deployer`. Optional extra layer: on GitHub Pro (or a public repo), a
+ruleset or branch protection on `main` that blocks direct pushes. The deploy role can only touch this project's resources. Every prod IAM role carries the
 `remote-agent-boundary` permissions boundary, which the deployer can't change, except the DLM snapshot role:
 without the boundary the deployer can't edit it at all, and the boundary needs no snapshot rights.
 
@@ -2001,13 +2030,13 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these six scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything |
+| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these six scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day) and Drive shares (made only after your tap); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's token, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
 | Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
-| Deployer (CodeBuild) | apply the prod stack for a commit you picked, update the host, read the DLM snapshot policy | create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything, create or change the snapshot policy |
+| Deployer (CodeBuild) | apply the prod stack for a commit you picked that was merged on GitHub (or you allowed from the laptop), update the host, read the DLM snapshot policy | deploy a commit pushed straight to `main` (web-flow signature check), create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything, create or change the snapshot policy |
 | DLM role (`remote-agent-dlm`, AWS managed `AWSDataLifecycleManagerServiceRole`, assumed only by `dlm.amazonaws.com`) | create, tag and delete EBS snapshots for the daily policy on the `Backup`-tagged data volume | be assumed by the host or anyone else; it has no permissions boundary, so a Telegram deploy can't edit it |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates

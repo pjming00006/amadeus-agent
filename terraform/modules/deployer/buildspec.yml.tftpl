@@ -7,4 +7,10 @@ phases:
         cat >/tmp/deploy.sh <<'DEPLOY_SH_EOF'
         ${indent(8, script)}
         DEPLOY_SH_EOF
+        cat >/tmp/check-commits.sh <<'CHECK_COMMITS_SH_EOF'
+        ${indent(8, check_commits)}
+        CHECK_COMMITS_SH_EOF
+        cat >/tmp/web-flow.gpg <<'WEB_FLOW_GPG_EOF'
+        ${indent(8, web_flow_keys)}
+        WEB_FLOW_GPG_EOF
         bash /tmp/deploy.sh
