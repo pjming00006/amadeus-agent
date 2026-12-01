@@ -9,6 +9,7 @@
 set -euo pipefail
 
 aws=$1 region=$2 id=$3 app=$4 name=$5 file=$6
+export AWS_PAGER=""   # AWS CLI v2 pages terminal output by default; these calls must not wait for less
 [[ "$app" =~ ^[A-Za-z][A-Za-z0-9_-]{0,39}$ ]] || { echo "error: APP must be an app name (host/apps/<app>.json)" >&2; exit 1; }
 [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "error: NAME must be one of the manifest's secrets" >&2; exit 1; }
 [ -f "$file" ] || { echo "error: FILE '$file' doesn't exist" >&2; exit 1; }
