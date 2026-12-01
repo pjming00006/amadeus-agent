@@ -57,7 +57,7 @@ host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
                             (and a Drive share approval to `sudo ra-drive --approval`, an app request to
-                            `sudo ra-app --approval`)
+                            `sudo ra-app --approval`, a calendar change to `sudo ra-calendar --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
@@ -122,6 +122,9 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
+host/bin/ra-calendar        root-owned copy in /usr/local/bin: agent may sudo it (the OWNER's Google Calendar, own
+                            token for their account: calendars/agenda/show/find/free; add/move/delete only via a
+                            Lambda-signed Telegram approval, exact call, sendUpdates=none, no guests; calendar.log)
 host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it (the owner's apps with secrets:
                             manifest-only verbs, run as ra-app-<app> in a systemd-run sandbox from an owner-approved
                             commit (root bare repo + own read-only deploy key); approve verbs and new commits only via
@@ -129,7 +132,9 @@ host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it
                             redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
 host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trace.py (action events), files.py
                             (root-only files, sudo caller, drop privileges, audit log), text.py (hidden chars,
-                            sizes). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
+                            sizes), approval.py (Telegram-approved requests: lock, rate slot, signed tap check,
+                            Lambda invoke), google.py (OAuth setup with exact scopes, HTTP without redirects;
+                            ra-calendar uses both, the older tools still have their own copies). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
                             ARCHITECTURE "Root tools' shared code"
@@ -189,7 +194,7 @@ a helper (or a near-copy with a tweak) into a new file.
 - `host/lib/tracing.py`: trace ids and events. `host/lib/github_auth.py`: GitHub identity and PR calls.
 - `host/lib/common.sh`: shell helpers for provider.sh.
 - Prompts and agent rules are Markdown files next to the code that loads them (`host/lib/*.md`), not Python strings.
-- Root tools (`ra-email`, `ra-mail`, `ra-drive`, `ra-app`, `ra-repo`) can't import `host/lib`: they share code
+- Root tools (`ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-app`, `ra-repo`) can't import `host/lib`: they share code
   only through `host/rootlib/ra_common/` (stdlib only, imported by their loader block). Put a helper two of them
   need there, not a copy in each tool; tool-specific wording stays in the tool as arguments.
 A new module gets a line in the Layout above (tests/test_repo_tidy.py checks host/bin; keep host/lib listed too).

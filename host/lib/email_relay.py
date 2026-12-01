@@ -9,7 +9,8 @@ couldn't. The bridge is just a courier: the signature is the authority (host/bin
 /sendas, host running) asks for the current setting: `sudo -n ra-email --sendas-status`, display only.
 Google Drive share taps ({"drive_approval": {...}}, same key, own signing domain) go to
 `sudo -n ra-drive --approval` the same way, and app request taps ({"app_approval": {...}}, own signing domain)
-to `sudo -n ra-app --approval` (a longer timeout: it may build a venv or run the app's apply step).
+to `sudo -n ra-app --approval` (a longer timeout: it may build a venv or run the app's apply step), and
+Google Calendar change taps ({"calendar_approval": {...}}, own signing domain) to `sudo -n ra-calendar --approval`.
 A new GitHub repo the owner approved ({"repo_created": {"id", "owner", "name"}}, queued by the Lambda after it
 created the repo; nothing to sign: it only names a repo to clone) goes to `sudo -n ra-repo --created`, which
 clones it if it's one of the host's own waiting requests; the bridge sends the owner its outcome line.
@@ -24,6 +25,7 @@ RA_EMAIL = "/usr/local/bin/ra-email"
 RA_DRIVE = "/usr/local/bin/ra-drive"
 RA_REPO = "/usr/local/bin/ra-repo"
 RA_APP = "/usr/local/bin/ra-app"
+RA_CALENDAR = "/usr/local/bin/ra-calendar"
 
 
 def stderr_tail(p, chars):
@@ -81,6 +83,11 @@ def run_app_approval(tg, body, runner=subprocess.run):
     run_email_approval(tg, body, runner, RA_APP, "app_approval", "❌ App request failed", timeout=3600)
 
 
+def run_calendar_approval(tg, body, runner=subprocess.run):
+    """Pass a signed Google Calendar change approval to root-run ra-calendar."""
+    run_email_approval(tg, body, runner, RA_CALENDAR, "calendar_approval", "❌ Calendar approval failed")
+
+
 def run_repo_created(tg, body, runner=subprocess.run):
     """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
     run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
@@ -89,7 +96,8 @@ def run_repo_created(tg, body, runner=subprocess.run):
 def wanted(body):
     """True for the bodies relay() handles (the bridge runs them at once, never queued behind a turn)."""
     return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
-                                       or "app_approval" in body or "repo_created" in body
+                                       or "app_approval" in body or "calendar_approval" in body
+                                       or "repo_created" in body
                                        or bool(body.get("sendas_status")))
 
 
@@ -101,6 +109,8 @@ def relay(tg, body):
         run_drive_approval(tg, body)
     elif "app_approval" in body:
         run_app_approval(tg, body)
+    elif "calendar_approval" in body:
+        run_calendar_approval(tg, body)
     elif "repo_created" in body:
         run_repo_created(tg, body)
     else:

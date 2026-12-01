@@ -14,7 +14,7 @@ CJK = re.compile("[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
 # Everything that writes text the owner sees in Telegram (messages, buttons, toasts).
 TELEGRAM_FACING = [
     *sorted((support.ROOT / "host/lib").glob("*.py")),
-    *(support.ROOT / "host/bin" / n for n in ("tg-send", "ra-email", "ra-drive", "ra-mail", "agent-tasks",
+    *(support.ROOT / "host/bin" / n for n in ("tg-send", "ra-email", "ra-drive", "ra-calendar", "ra-mail", "agent-tasks",
                                              "agent-dev", "deploy-logs")),
     *sorted(support.WAKE_BOT_SRC.glob("*.py")),
     support.ROOT / "terraform/modules/deployer/deploy.sh",

@@ -1,0 +1,160 @@
+"""Requests the owner approves in Telegram, for the root ra-* tools (ra-calendar; ra-drive, ra-email and ra-app
+still carry their own copies of these and can move here).
+
+The flow: the tool freezes a request in a root-only pending dir, renders a deterministic preview and asks the
+wake-bot Lambda (invoke_bot) to show it with buttons. The Lambda signs the owner's tap with the shared approval
+key (an SSM SecureString the host can't read; root keeps a copy in approval.key) in the tool's own signing
+domain, and the chat bridge hands the token to `sudo -n <tool> --approval`. check_token() checks its shape,
+signature and expiry; the tool then checks the request is pending, unchanged (request_hash) and that the owner
+saw exactly its preview (preview_sha of what Telegram reports), uses it up and carries it out.
+
+Stdlib only, except invoke_bot(): it imports the system python3-boto3 lazily, after root_aws_environment().
+The tools pass in their own paths (tests point them elsewhere); nothing here reads one from the environment.
+"""
+
+import datetime
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import unicodedata
+
+from ra_common import Failed, Refused, files
+
+APPROVAL_TTL = 3600  # the Lambda's signature is valid this long (email_approval.APPROVAL_TTL)
+REQUEST_ID = re.compile(r"[0-9a-f]{12}")
+REQUEST_HASH = re.compile(r"[0-9a-f]{32}")
+HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
+USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
+
+
+class Lock:
+    """Exclusive flock on the file p for the with-block (created root-only, never through a symlink)."""
+
+    def __init__(self, p):
+        self.p = p
+
+    def __enter__(self):
+        self.fd = os.open(self.p, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def take_slot(p, parent, now, limit, what):
+    """Rolling 24 h window of requests, kept in the root-only file p: Refused when `limit` were made already,
+    else records `now`. Call with the tool's pending lock held."""
+    try:
+        times = json.loads(files.read_private(p, parent, text=True)) if os.path.lexists(p) else []
+    except ValueError:
+        times = []
+    times = [t for t in times if isinstance(t, (int, float)) and now - t < 86400] if isinstance(times, list) else []
+    if len(times) >= limit:
+        free = datetime.datetime.fromtimestamp(min(times) + 86400).astimezone().strftime("%Y-%m-%d %H:%M")
+        raise Refused(f"rate limit: {limit} {what} per 24 hours already; next one possible after {free}")
+    files.write_private(p, json.dumps(times + [now]))
+
+
+def request_hash(meta):
+    """The first 32 hex digits of the sha256 of the request's canonical JSON: what the buttons carry."""
+    canon = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
+
+
+def normalize_preview(text):
+    """Same as normalize() in the wake bot's email_approval.py: NFC, whitespace runs collapsed (Telegram trims
+    and may rewrite line ends)."""
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def preview_sha(text):
+    return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
+
+
+def load_approval_key(p, parent):
+    if not os.path.lexists(p):
+        raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
+    try:
+        key = bytes.fromhex(files.read_private(p, parent, text=True).strip())
+    except ValueError:
+        raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
+    if len(key) < 32:
+        raise Failed(f"{p}: key too short; rerun `make email-approval-key`")
+    return key
+
+
+def signing_input(domain, t):
+    """What the Lambda signs for a tap: the tool's own first line (domain), so an approval for one tool can
+    never pass for another's."""
+    return "\n".join([domain, t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def check_token(token, key, now, domain, actions, again="ask the agent to make the request again"):
+    """The signed tap {"v", "id", "h", "a", "exp", "p", "u", "sig"} if it is well-formed, signed with key in
+    `domain`, for one of `actions` and not expired; Refused otherwise."""
+    shape = {"v": lambda v: v == 1, "id": REQUEST_ID.fullmatch, "h": REQUEST_HASH.fullmatch,
+             "a": tuple(actions).__contains__, "exp": lambda v: type(v) is int, "p": HEX64, "u": USER_ID,
+             "sig": HEX64}
+    if not (isinstance(token, dict) and set(token) == set(shape) and all(
+            (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in shape.items())):
+        raise Refused("not a well-formed approval")
+    want = hmac.new(key, signing_input(domain, token), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, token["sig"]):
+        raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
+    if token["exp"] <= now:
+        raise Refused(f"the approval expired; {again}")
+    if token["exp"] > now + APPROVAL_TTL + 300:
+        raise Refused("the approval's expiry is too far ahead")
+    return token
+
+
+def read_env_file(p):
+    """KEY=value lines of /etc/remote-agent/env (AWS_REGION, RA_NAME), {} when unreadable."""
+    env = {}
+    try:
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k and v:
+                    env[k] = v
+    except OSError:
+        pass
+    return env
+
+
+def root_aws_environment():
+    """None of the caller's AWS settings may reach boto3 running as root: the instance role only."""
+    for k in list(os.environ):
+        if k.startswith(("AWS_", "BOTO")):
+            del os.environ[k]
+    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
+                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
+
+
+def invoke_bot(payload, env_file):
+    """Direct-invoke the wake-bot Lambda (function name from /<name>/chat) with the instance role. Returns its
+    reply; Failed when it can't be reached or didn't take the payload."""
+    env = read_env_file(env_file)
+    root_aws_environment()
+    try:
+        import boto3
+    except ImportError:
+        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
+    region = env.get("AWS_REGION")
+    try:
+        ssm = boto3.client("ssm", region_name=region)
+        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
+        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
+                                                               Payload=json.dumps(payload).encode())
+        out = json.loads(r["Payload"].read() or b"null")
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
+    if not isinstance(out, dict) or not out.get("ok"):
+        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
+    return out
