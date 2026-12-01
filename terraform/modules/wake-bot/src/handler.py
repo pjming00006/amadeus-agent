@@ -349,7 +349,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -456,15 +456,23 @@ def queue_for_bridge(body):
     return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
 
 
+def msg_button(cq):
+    """The label of the tapped button ("2" on the /chats list), else "it"."""
+    data = cq.get("data")
+    rows = (((cq.get("message") or {}).get("reply_markup") or {}).get("inline_keyboard")) or []
+    return next((f"number {b.get('text')}" for row in rows for b in row if b.get("callback_data") == data), "it")
+
+
 def handle_chat_callback(cq):
     """Buttons the bridge puts under its messages:
     chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
     chat:wait              just acknowledge; the user sends the message again later
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
     chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
-    The bridge checks stay/idlenew taps against its chat state (an out-of-date one changes nothing)."""
+    chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
+    The bridge checks stay/idlenew/go taps against its chat state (an out-of-date one changes nothing)."""
     user_id, msg, chat_id = callback_parts(cq)
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew):([0-9a-f]{1,16}))",
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16}))",
                      cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         return answer_ok(cq, "Not allowed.")
@@ -473,8 +481,9 @@ def handle_chat_callback(cq):
         result = "⚠️ Telegram chat isn't set up"
     elif m[4]:
         note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", token=m[5],
-                                          command="stay" if m[4] == "stay" else "idle_new"))
-        result = "↩️ Going back to the previous conversation…" if m[4] == "stay" else "🆕 Starting a new conversation…"
+                                          command={"idlenew": "idle_new"}.get(m[4], m[4])))
+        result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…"
+                  }.get(m[4], "🆕 Starting a new conversation…")
     elif m[1]:
         agent = m[2]
         note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="fallback", agent=agent))

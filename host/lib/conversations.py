@@ -347,3 +347,84 @@ def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz
     chat.setdefault("convs", {})[conv["conv_id"]] = conv
     index(chat, message_ids, conv["conv_id"], t)
     return conv["conv_id"]
+
+
+# --- /chats: the recent conversations, numbered, and switching by number or tap ------------------
+# "/chats" lists the RECENT_MAX newest conversations (current + parked, empty ones left out) by last
+# activity, each with its first prompt cut to SHORT_CHARS, and a button per number. The numbers are
+# remembered ("recent"), so "/chats 2" means number 2 of the list the owner last saw, even if another
+# conversation was active since. Buttons carry the conversation id itself (chat:go:<conv_id>).
+
+RECENT_MAX = 5
+SHORT_CHARS = 15
+
+
+def recent(chat, n=RECENT_MAX):
+    """The n most recently active non-empty conversations, newest first. -> [conv]."""
+    convs = [current(chat)] + list((chat.get("convs") or {}).values())
+    convs = [c for c in convs if c.get("conv_id") and nonempty(c)]
+    return sorted(convs, key=lambda c: c.get("last_active") or c.get("created") or 0, reverse=True)[:n]
+
+
+def short_title(conv):
+    text = title(conv).rstrip("…")
+    return text if len(text) <= SHORT_CHARS else text[:SHORT_CHARS].rstrip() + "…"
+
+
+def chats_report(chat, tz=None, default_agent=None):
+    """The /chats list. Remembers the numbering in chat["recent"]. -> (text, buttons)."""
+    convs = recent(chat)
+    chat["recent"] = [c["conv_id"] for c in convs]
+    if not convs:
+        return notice("💬 Recent conversations", "None yet: just send a message."), None
+    cur, lines = chat.get("conv_id"), []
+    for i, c in enumerate(convs, 1):
+        who = label(c, default_agent)
+        fields = [f"{i}. {short_title(c)}", stamp(c.get("last_active") or c.get("created"), tz)]
+        if who != (default_agent or who):
+            fields.append(who)
+        lines.append(" · ".join(fields) + (" ← current" if c["conv_id"] == cur else ""))
+    buttons = [(str(i), f"chat:go:{c['conv_id']}") for i, c in enumerate(convs, 1)]
+    return notice("💬 Recent conversations", *lines, "Tap a number (or send /chats 2) to switch."), buttons
+
+
+def pick_recent(chat, number):
+    """"/chats <number>" -> the conv_id it stood for in the last list (a fresh list when none was
+    shown yet), or None."""
+    ids = chat.get("recent") or [c["conv_id"] for c in recent(chat)]
+    return ids[number - 1] if 1 <= number <= len(ids) else None
+
+
+def go_to(chat, conv_id, agents, check=None):
+    """Make conversation conv_id current (/chats). The current one is parked (dropped if empty).
+    check(agent, account) raises ValueError when that account can't be used.
+    -> (target conv, None) when switched or already current, else (target or None, why not)."""
+    if conv_id and conv_id == chat.get("conv_id"):
+        return current(chat), None
+    target = (chat.get("convs") or {}).get(conv_id)
+    if not target:
+        return None, "that conversation is gone (older than 30 days)"
+    agent = target.get("agent")
+    if agent not in agents:
+        return target, f"its agent {agent} isn't available here"
+    if not target.get("session"):
+        return target, "it has no session to resume"
+    if check:
+        try:
+            check(agent, target.get("account"))
+        except ValueError as e:
+            return target, f"{label(target)} can't be used now ({e})"
+    chat["convs"].pop(conv_id)
+    park(chat)
+    chat.update(target)
+    chat.pop("switch", None)  # an older reply-switch's stay button is out of date now
+    return target, None
+
+
+def went_notice(target, prev, tz=None):
+    when = stamp(target.get("last_active") or target.get("created"), tz)
+    changed = prev and (prev.get("agent"), prev.get("account") or "main") != \
+        (target.get("agent"), target.get("account") or "main")
+    return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
+                  ("Agent", label(target) + (f" (was {label(prev)})" if changed else "")),
+                  "Your next message continues it. /chats to go back.")
