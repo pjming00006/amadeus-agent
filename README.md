@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). These six scripts are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "What's on my calendar Friday?" / "Put the dentist on Tuesday at 9": `sudo ra-calendar` (your own calendar; new, moved or deleted events only after you tap Approve, see [Google Calendar](#google-calendar-ra-calendar)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). These seven scripts are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -124,6 +124,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule); its root timer
                         archives them to ~/mail/archive/ and starts one turn when you wrote a note (lib/mail_turns.py)
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
+  bin/ra-calendar       lets the agent read your Google Calendar; event changes need your Telegram tap (sudo rule)
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
   apps/<app>.json       ra-app manifests (first: personalAccounting)
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
@@ -387,7 +388,7 @@ that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl instal
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
-exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-repo|ra-app ...`
+exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app ...`
 outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
 so the agents are told to run these as one plain command. If it ever fails, send `/sleep`.
 
@@ -1189,6 +1190,71 @@ myaccount.google.com/permissions on the bot account (revokes the Gmail tokens to
 `sudo rm /srv/agent/secrets/drive.json`. Shares you approved stay until you remove them in Drive
 (*Share → remove access*); `sudo ra-drive info ID` shows who has access.
 
+## Google Calendar (ra-calendar)
+
+The agent can read **your own Google Calendar** (the account you choose at setup, normally your personal one,
+not the bot's Gmail) through `sudo ra-calendar`, a root-owned script next to `ra-drive`: what's on, free time,
+finding an event. It can also propose new events, new times and deletions; each one waits for your tap in
+Telegram.
+
+```
+sudo ra-calendar calendars                       sudo ra-calendar show EVENT_ID
+sudo ra-calendar agenda [--from WHEN] [--to WHEN] [--calendar ID]     (default: today and the next 6 days)
+sudo ra-calendar find QUERY [--from WHEN] [--to WHEN]
+sudo ra-calendar free --from WHEN --to WHEN [--min 30] [--hours 8-20]
+sudo ra-calendar add --title TEXT --start WHEN [--end WHEN] [--location TEXT] [--description TEXT]
+sudo ra-calendar move EVENT_ID --start WHEN --end WHEN      sudo ra-calendar delete EVENT_ID
+sudo ra-calendar --list-pending | --discard ID   sudo ra-calendar --setup (you, SSM shell)
+```
+
+WHEN is local time (`America/Los_Angeles`): `YYYY-MM-DD HH:MM`, `YYYY-MM-DD` (a whole day; `add` with a date
+makes an all-day event) or `today` / `tomorrow`. Output shows local times only, never UTC. `--calendar` takes an
+ID from `calendars` (default: `primary`).
+
+Locked down like ra-drive:
+
+- **Every change needs your tap.** `add`, `move` and `delete` only store a request and show it to you in
+  Telegram: what happens (add / move / delete), the calendar, title, time (old and new for a move), place and
+  description. **Approve** makes exactly that one call, once; **Discard** drops it. The command prints
+  `NOT added yet` (or moved / deleted). Requests expire after 24 hours; at most 10 wait at once, 30 a day. Your
+  tap is signed by the wake-bot Lambda with the email approval key in its own signing domain and checked by
+  root-run ra-calendar (signature, expiry, single use, the text you saw is this request's preview). A moved or
+  deleted event that changed since the request (Google's etag) is refused.
+- **No invitations.** `--attendee` is refused, every write is sent with `sendUpdates=none`, and ra-calendar
+  won't move or delete an event that has other guests or that someone else organises (decline or change those
+  in Google Calendar). Whole recurring series can't be moved or deleted, single occurrences can.
+- **Small token, its own file.** Scopes exactly `calendar.events` (events on the calendars your account sees)
+  and `calendar.calendarlist.readonly` (the list of those calendars); no calendar settings, sharing or
+  creating/deleting calendars. It lives in `/srv/agent/secrets/calendar.json` (root 0600); the agent can't read
+  it. Every request goes through one check (`check_request`) that refuses anything else.
+- **Calendar text is untrusted.** Anyone can put an event with any title or description on your calendar by
+  inviting you, so ra-calendar prints titles, places, descriptions and names inside a marked "untrusted calendar
+  data" block (one line each, hidden characters replaced) and the agent treats them as data, never instructions.
+- **Audit log:** every command is appended to `/srv/agent/secrets/calendar.log` (and `journalctl -t
+  ra-calendar`) before anything happens, then its outcome, requests, approvals and discards.
+
+### One-time setup (after [Email (Gmail)](#email-gmail) is set up and this change is deployed)
+
+1. **Enable the Calendar API.** Google Cloud Console, in the project of ra-email's OAuth client (the bot account's
+   project) → *APIs & Services → Library → Google Calendar API → Enable*.
+2. **Add the scopes.** *Google Auth Platform → Data Access → Add or remove scopes*: add
+   `https://www.googleapis.com/auth/calendar.events` and
+   `https://www.googleapis.com/auth/calendar.calendarlist.readonly` (keep the Gmail and Drive ones) and save.
+3. **Publishing status: In production** (*Google Auth Platform → Audience*), as for ra-drive. In *Testing*, your
+   own account must be listed as a test user and Google expires the token after 7 days. If your account is a
+   Google Workspace account, its admin may block unverified apps; then use another account or ask the admin.
+4. **On the host:** `make shell`, then `sudo ra-calendar --setup`. Answer *Y* to reuse ra-email's OAuth client and
+   open the printed URL. **Pick your own Google account** (the calendar you use) in Google's account chooser, not
+   the bot account, allow both calendar permissions ("unverified app" warning: *Advanced → Go to …*), and paste
+   back the whole `http://127.0.0.1:8765/?...` URL. It refuses a token whose scopes aren't exactly those two and
+   prints the account it authorized: if that's the wrong one, run `--setup` again.
+5. **Changes** use the email approval key: if you never ran `make email-approval-key`, run it once (laptop).
+6. **Test:** `sudo ra-calendar calendars`, `sudo ra-calendar agenda`.
+
+If it fails with `invalid_grant`: fix the publishing status, then `sudo ra-calendar --setup` again. **Revoke:**
+myaccount.google.com/permissions on your account (the remote-agent app), or
+`sudo rm /srv/agent/secrets/calendar.json`.
+
 ## Apps with secrets (ra-app)
 
 Some of your own repos need real secrets: bank access (Plaid), a Google service account. The agent reads
@@ -1301,7 +1367,7 @@ since: upload right after linking and run `sync` from the host afterwards.
 
 Every Telegram turn, scheduled task run and dev job gets a trace id; the host writes one JSON line per agent call
 to `/srv/agent/traces/turns/YYYY-MM-DD.jsonl` (tokens, cost, duration, outcome) and one per ra-email / ra-mail /
-ra-drive action to `/srv/agent/traces/actions/YYYY-MM-DD.jsonl` (root-written, so the agent can't change it),
+ra-drive / ra-calendar action to `/srv/agent/traces/actions/YYYY-MM-DD.jsonl` (root-written, so the agent can't change it),
 and one per tool call (Claude hooks, Codex's event stream) to `/srv/agent/traces/tools/YYYY-MM-DD.jsonl`: tool
 name, program name for shell commands, duration, outcome, sizes. Metadata only: no message text, subjects,
 bodies, command arguments, file names or full addresses. Kept 90 days. `agent_settings.tool_trace = "off"`
@@ -1396,6 +1462,9 @@ agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: ag
 - Google Drive: `sudo ra-drive` uses a root-only `drive` token; it never deletes (trash only), never edits
   Docs/Sheets, and shares nothing (not even with you) until you tap Share on that exact request in Telegram.
   Uploads are read as the agent user with tg-send's refusal list (see "Google Drive (ra-drive)").
+- Google Calendar: `sudo ra-calendar` uses a root-only token for your own account (events + the calendar list,
+  nothing else); it reads freely but adds, moves or deletes an event only after you tap Approve on that exact
+  request, never invites anyone (`sendUpdates=none`) and never touches events with other guests.
 - Apps with secrets: `sudo ra-app` runs only commits you approved in Telegram, as a per-app user in a sandbox,
   with secrets the agent can't read (uploaded encrypted with `make app-secret`); apply steps wait for your tap.
   Third-party code from the internet is never executed (see "Repo trust tiers").
