@@ -125,6 +125,20 @@ class DeployTest(unittest.TestCase):
         self.assertNotIn("• c14", text)
         self.assertIn("…and 15 more", text)
 
+    def test_overview_warns_about_commits_not_merged_on_github(self):
+        def c(sha, parent, web):
+            info = {"message": sha[:1], "committer": {"email": "noreply@github.com" if web else "a@example.com"},
+                    "verification": {"verified": web}}
+            return {"sha": sha, "commit": info, "parents": [{"sha": parent}]}
+        pushed = "2" * 40
+        merges = [c("1" * 40, LAST, True), c(pushed, "1" * 40, False), c(HEAD, pushed, True)]
+        self.gh.compare = {"status": "ahead", "ahead_by": 3, "commits": merges}
+        self.assertIn("\n⚠️ Not merged on GitHub: 2222222. The deploy will refuse it.\n", self.reply()["text"])
+        merges[1] = c(pushed, "1" * 40, True)
+        self.assertNotIn("Not merged on GitHub", self.reply()["text"])
+        # Only the first-parent line counts: a PR's own commits (second parents) are what you merged.
+        self.assertEqual(deploy.not_merged_on_github([c(HEAD, LAST, True), c("3" * 40, LAST, False)], HEAD), [])
+
     def test_overview_without_previous_deploy(self):
         del SSM.params["/agent-deploy/last-sha"]
         r = self.reply()

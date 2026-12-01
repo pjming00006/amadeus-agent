@@ -288,6 +288,7 @@ Check after a day: `aws ec2 describe-snapshots --owner-ids self --filters Name=t
 | `make shell`   | Root-capable shell (then `sudo -iu agent`)              |
 | `make telegram-setup` / `make wake-shortcut` | Phone wake setup (see below) |
 | `make deploy-key` / `make deploy-sync` | Telegram `/deploy` setup (see below) |
+| `make deploy-allow SHA="<sha> ..."` | Let commits not merged on GitHub through Telegram `/deploy` (see below) |
 
 From your phone you can also start/stop the instance in the AWS Console app.
 
@@ -320,6 +321,16 @@ How it stays safe when the agent writes the code:
   commit shows ✅/❌ on GitHub.
 - **You pick the commit.** Only your allowlisted Telegram account can trigger a deploy, for an exact commit on `main`
   you reviewed. The agent can push code but can't deploy it. GitHub Actions never gets AWS credentials.
+- **Only what you merged on GitHub.** The agent's deploy key can push to `main` (a private repo on GitHub Free has no
+  branch protection), so the build checks every commit the deploy adds: each one on `main`'s first-parent line since
+  the last deploy must be made by GitHub itself (committer `GitHub <noreply@github.com>`, signed with GitHub's
+  web-flow key, kept in `terraform/modules/deployer/web-flow.gpg`). The Merge button does that; a `git push` can't,
+  and the GitHub App and PR token have no Contents write, so the agent can't merge. Not just the tip: a commit
+  pushed to `main` becomes the first parent of your next merge. A rollback or redeploy checks the target commit;
+  the first deploy checks only the target. Refused deploys name the commits (`/deploy` also warns about them).
+  To ship your own direct pushes, review them and run `make deploy-allow SHA="<sha> ..."` (no `SHA` clears the
+  list); `make deploy` from the laptop isn't checked. Optional extra layer on GitHub Pro or a public repo: a
+  ruleset or branch protection on `main` that blocks direct pushes.
 - **The deploy steps aren't in the repo.** A CodeBuild project in a separate stack (`envs/deployer`, applied from
   the laptop only) runs them, so a commit can't change how it's deployed. The permissions boundary lets only the
   bot start builds, and only with a commit, `now` and the chat ID: no overriding the build steps, source or image.
@@ -343,6 +354,9 @@ One-time setup (laptop):
 6. Check the guardrails once: `/deploy <commit>` should work, and the IAM policy simulator
    (`aws iam simulate-principal-policy` on the `remote-agent-wake` role) should deny `codebuild:StartBuild` when
    `codebuild:source.buildspec` is set, and deny it for the `remote-agent-host` role.
+
+Already set up before the merged-on-GitHub check? Run `make apply ENV=deployer` once to turn it on (the check
+lives in the deployer stack, so a commit can't change it).
 
 If a deploy fails, forward the ❌ message to the agent in Telegram: it can read the build log with `deploy-logs`
 (read-only; it can't start or change deploys).
