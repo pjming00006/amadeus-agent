@@ -14,6 +14,7 @@ MENU = [
     ("new", "Fresh conversation (/new [agent] [main|alt])"),
     ("agent", "This chat's agent + account, logins, features"),
     ("where", "Which conversation this chat is in"),
+    ("chats", "Recent 5 conversations; tap one to switch"),
     ("here", "Reply with /here <text>: answer here, don't switch"),
     ("tasks", "Scheduled tasks"),
     ("cancel", "Delete a task: /cancel <id>"),
@@ -42,6 +43,7 @@ HELP = (
     "another agent and/or account, e.g. /new codex work (drops an unfinished reply; other chats keep theirs)\n"
     "/agent  this chat's agent and account, which logins work, what each agent supports\n"
     "/where  the current conversation: title, agent, started, last active\n"
+    "/chats  the 5 most recent conversations with their first message; tap a number (or /chats 2) to switch\n"
     "/here <text>  (sent as a reply) answer in the current conversation, with the quote as context\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/tasks  scheduled tasks\n"

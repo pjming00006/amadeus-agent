@@ -1445,7 +1445,7 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"every /command: /new /agent /where /host /usage /jobs /job /stopjob,<br/>stay / New conversation taps (delete, answer now)"| tg["Telegram reply"]
+  main -->|"every /command: /new /agent /where /chats /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
   pending --> worker["worker thread<br/>one agent turn at a time"]
@@ -1589,7 +1589,9 @@ switched turn's prompt is ready (its file still downloading) sets `stay` on the 
 goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
 file couldn't be received; a later tap on such a switch, `no_turn`, also just goes back). `/here <text>` is
 queued like a chat message flagged `here` (never switches; also as a file's caption, the one caption that is a
-command); `/where` is answered inline.
+command); `/where` is answered inline. `/chats` lists the 5 most recently active conversations
+(current + parked) and remembers the numbering; `/chats <n>` or a number button (`chat:go:<conv_id>`) makes that
+one current, refused while a chat turn of that chat runs or waits.
 
 ### Idle-conversation notice
 

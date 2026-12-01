@@ -1,10 +1,13 @@
 """The chat bridge's main-thread controls (a mixin of lib/telegram_bridge.py's Bridge): slash commands
-answered at once (/new, /agent, /host, /usage, /jobs..., /here, /where), the conversation buttons
-and the idle notice.
+answered at once (/new, /agent, /host, /usage, /jobs..., /here, /where, /chats), the conversation
+buttons and the idle notice.
 
   /here <text>          (sent as a reply) run <text> in the current conversation with the quote as
                         context: queued like a chat message with "here": true, never switches
   /where                the current conversation: title, agent/account, started, last active
+  /chats [n]            the 5 most recent conversations, numbered, with a button each; /chats <n> or a
+                        tap (chat:go:<conv_id>) makes that one current. Refused while a chat turn of
+                        this chat runs or waits: its reply would land in the wrong conversation
   chat:stay:<id>        the reply-switch notice's "stay" button (lib/conversations.py): stops the
                         switched turn (as /new does), goes back to the previous conversation and runs
                         the same text there; out of date once another message or switch followed
@@ -12,7 +15,7 @@ and the idle notice.
                         /new <same agent> <same account>; out of date once anything happened since
   idle_tick()           called by the main loop: sends due idle notices (silent)
 
-The Lambda turns both button taps into {"command": "stay"|"idle_new", "token": ...} queue messages.
+The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go", "token": ...} queue messages.
 Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the bridge module, so
 tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
 """
@@ -68,6 +71,53 @@ class Controls:
     def cmd_where(self, chat_id, text):
         self.tg.send(chat_id, conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE,
                                                          self.tb.default_agent()))
+
+    def cmd_chats(self, chat_id, text):
+        """/chats: the recent list; /chats <n>: switch to number n of it."""
+        arg = text.split()[1] if len(text.split()) > 1 else ""
+        if not arg:
+            with self.lock:
+                chat = self.state.get(str(chat_id))
+                text, buttons = conversations.chats_report(chat if chat is not None else {}, self.tb.TIMEZONE,
+                                                           self.tb.default_agent())
+                if chat is not None:
+                    self.tb.save_state(self.state)
+            self.tg.send(chat_id, text, buttons=buttons)
+            return
+        with self.lock:
+            chat = self.state.get(str(chat_id)) or {}
+            cid = conversations.pick_recent(chat, int(arg)) if arg.isdigit() else None
+        if not cid:
+            self.tg.send(chat_id, notice("❌ Not switched", ("Reason", f"no conversation number {arg}"),
+                                         "Send /chats for the list."))
+            return
+        self.switch_to(chat_id, cid)
+
+    def switch_to(self, chat_id, cid):
+        """Make conversation cid current (/chats <n> or its button)."""
+        tb, key = self.tb, str(chat_id)
+        with self.lock:
+            chat = self.state.get(key) or {}
+            with self.cond:
+                busy = self.waiting(key)
+            prev = conversations.current(chat)
+            if busy and cid != chat.get("conv_id"):
+                target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
+            else:
+                agents = tb.chat_agents()
+                target, why = conversations.go_to(chat, cid, agents, lambda a, acct: chat_selection.choose(
+                    None, agents, a, acct if acct != accounts.DEFAULT else None, tb.default_agent()))
+                if not why and cid != prev.get("conv_id"):
+                    tb.save_state(self.state)
+        if why:
+            self.tg.send(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
+                conversations.title(target))), ("Reason", why)))
+        elif cid == prev.get("conv_id"):
+            self.tg.send(chat_id, notice("💬 Already here", ("Conversation", conversations.quoted(
+                conversations.title(target)))))
+        else:
+            log(f"chat {key}: /chats switched to conversation {cid}")
+            self.tg.send(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
 
     def cmd_here(self, body, text, mid, receipt, sent):
         """/here <text>: a chat message that never switches conversations (queued like one)."""
@@ -146,7 +196,7 @@ class Controls:
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
 
-    # Buttons (from the Lambda: {"command": "stay" | "idle_new", "token"}) -----------------------
+    # Buttons (from the Lambda: {"command": "stay" | "idle_new" | "go", "token"}) -----------------------
 
     def waiting(self, key, after=None):
         """A chat turn of that chat is running or waiting (sent after `after`, when given). With cond held."""
@@ -163,6 +213,8 @@ class Controls:
             return
         if body.get("command") == "stay":
             self.tap_stay(body, mid, sent)
+        elif body.get("command") == "go":
+            self.switch_to(body["chat_id"], str(body.get("token") or ""))
         else:
             self.tap_idle_new(body, mid, receipt, sent)
 
