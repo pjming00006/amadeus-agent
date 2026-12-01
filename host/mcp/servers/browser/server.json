@@ -1,0 +1,65 @@
+{
+  "name": "browser",
+  "description": "Headless Chromium for JS-heavy public pages (read and navigate only): open, read, links, click, type into search boxes, screenshot.",
+  "enabled": true,
+  "runtime": "python",
+  "package": "playwright",
+  "version": "1.65.3",
+  "with": ["mcp==1.30.0"],
+  "source": {
+    "repo": "https://github.com/microsoft/playwright-python",
+    "license": "Apache-2.0 (Playwright); Chrome Headless Shell: BSD-3-Clause + bundled licenses (Chromium)",
+    "verified": "2026-12-01: the server's code is ours (server.py, browser_core.py). playwright 1.65.3 linux aarch64 wheel sha256 ab366138...; its browsers.json pins chromium-headless-shell revision 1255 = Chrome for Testing 159.0.8154.6. The arm64 zip from Google's own Chrome for Testing bucket and from Playwright's CDN (cdn.playwright.dev/builds/cft/...) have the same sha256 (below)."
+  },
+  "bin": "python",
+  "transport": "http",
+  "args": ["{files}/server.py", "--port", "{port}", "--chromium", "{downloads}/chromium/chrome-headless-shell", "--outbox", "{outbox}"],
+  "port": 39103,
+  "env": {},
+  "secrets": [],
+  "host_lib": ["sandbox_net.py"],
+  "downloads": {
+    "chromium": {
+      "arm64": {
+        "url": "https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.6/linux-arm64/chrome-headless-shell-linux-arm64.zip",
+        "sha256": "e1262e9f4f244c441dcb54aa0e9abe4cf7b266ab02dc666fd975bd55aba9b3dc"
+      }
+    }
+  },
+  "apt": [
+    "libasound2t64", "libatk-bridge2.0-0t64", "libatk1.0-0t64", "libatspi2.0-0t64", "libcairo2", "libcups2t64",
+    "libdbus-1-3", "libdrm2", "libgbm1", "libglib2.0-0t64", "libnspr4", "libnss3", "libpango-1.0-0", "libx11-6",
+    "libxcb1", "libxcomposite1", "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2",
+    "libfontconfig1", "libfreetype6", "fonts-liberation", "fonts-noto-color-emoji", "fonts-wqy-zenhei"
+  ],
+  "memory_max": "700M",
+  "unit": {
+    "MemoryHigh": "600M",
+    "CPUQuota": "80%",
+    "TasksMax": "512",
+    "IPAddressDeny": "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10",
+    "SystemCallErrorNumber": "EPERM"
+  },
+  "outbox": true,
+  "tools": {
+    "allow": [
+      "browser_open",
+      "browser_read",
+      "browser_links",
+      "browser_click",
+      "browser_type",
+      "browser_screenshot",
+      "browser_close"
+    ]
+  },
+  "providers": [
+    "claude",
+    "codex"
+  ],
+  "accounts": [
+    "main",
+    "alt"
+  ],
+  "startup_timeout_sec": 30,
+  "notes": "Our own server on Playwright (pinned wheel) + a pinned Chrome Headless Shell zip, unpacked by agentctl install (lib/mcp_runtime.py), never fetched at first call. Chromium's traffic goes only through sandbox_net's filtering proxy (public addresses, ports 80/443); the unit also denies private ranges (unit.IPAddressDeny). Fresh profile per start, no downloads, closes after 5 idle minutes. Chromium runs without its own sandbox (it needs user namespaces, which the unit forbids); the systemd sandbox is the boundary. See docs/MCP.md, Browser."
+}
