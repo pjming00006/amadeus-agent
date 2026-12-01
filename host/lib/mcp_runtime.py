@@ -15,8 +15,10 @@ Layout (MCP_HOME, root-owned, read-only to ra-mcp):
   /opt/ra-mcp/node/<version>/          Node from nodejs.org, sha256-checked (host/mcp/runtimes.json)
   /opt/ra-mcp/bridge/<hash>/venv/      mcp-proxy and its deps, pip --require-hashes, wheels only
   /opt/ra-mcp/servers/<name>/<hash>/   one server: node_modules/ (npm ci --ignore-scripts from the
-                                       committed package-lock.json) or venv/, files/ (its registry dir),
-                                       pyenv/ (a node server's "python" sidecar, its own venv: {python})
+                                       committed package-lock.json) or venv/, files/ (its registry dir
+                                       + its "host_lib" modules), pyenv/ (a node server's "python"
+                                       sidecar, its own venv: {python}), downloads/<name> (links: {downloads})
+  /opt/ra-mcp/downloads/<sha256>/      a server.json "downloads" zip, sha256-checked and unpacked
 <hash> is mcp_registry.install_hash(): a changed pin builds a new dir; old ones are deleted.
 Package managers run as ra-mcp (never root), with install scripts off; the result is then chowned
 to root, so the running server can't modify its own code.
@@ -36,10 +38,12 @@ import pwd
 import shutil
 import subprocess
 import sys
+import stat
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle (root runs install)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -54,6 +58,7 @@ SYSTEMD = pathlib.Path("/etc/systemd/system")
 NODE_URL = "https://nodejs.org/dist/{v}/node-{v}-linux-{arch}.tar.xz"
 PROTOCOL = "2025-06-18"
 COMPLETE = ".complete"
+OUTBOX = pathlib.Path("/run/ra-mcp")
 
 
 def log(msg):
@@ -97,6 +102,23 @@ def complete(d):
     return (d / COMPLETE).is_file()
 
 
+def download_dir(sha256, home=MCP_HOME):
+    return home / "downloads" / sha256[:16]
+
+
+def downloads_for(server, a=None):
+    """{name: (url, sha256)} of a server's downloads for this machine's architecture (a)."""
+    a = a or arch()
+    out = {}
+    for name, spec_arch, url, sha in (reg.download_specs(server) if server.get("downloads") else []):
+        if spec_arch == a:
+            out[name] = (url, sha)
+    missing = sorted(set(server.get("downloads") or {}) - set(out))
+    if missing:
+        raise RuntimeError(f"{server['name']}: downloads {missing} have no pin for {a}")
+    return out
+
+
 # --- exec: what ra-mcp@NAME runs ------------------------------------------------------------
 
 def node_entry(inst, package, bin_name):
@@ -121,8 +143,9 @@ def command(server, environ=None, root=RA_ROOT, home=MCP_HOME):
     rt = reg.runtimes(root)
     state = environ.get("STATE_DIRECTORY", "") if server["state"] else ""
     py = python_bin(server, inst)
+    outbox = (environ.get("RUNTIME_DIRECTORY") or str(OUTBOX / server["name"])) if server["outbox"] else ""
     subst = {"port": str(server["port"]), "files": str(inst / "files"), "state": state,
-             "python": str(py) if py else ""}
+             "python": str(py) if py else "", "downloads": str(inst / "downloads"), "outbox": outbox}
     args = [a.format(**subst) for a in server["args"]]
     path = ["/usr/bin", "/bin"]
     if server["runtime"] == "node":
@@ -258,6 +281,71 @@ def pip_install(d, requirements, venv="venv"):
              "--require-hashes", "--no-deps", "--only-binary=:all:", "-r", str(requirements)], d)
 
 
+def ensure_apt(packages):
+    """Ubuntu packages a server lists in "apt" (root; only the missing ones, one apt-get call;
+    a failure refreshes the package lists once and retries)."""
+    missing = [p for p in packages
+               if subprocess.run(["dpkg", "-s", p], capture_output=True).returncode != 0]
+    if not missing:
+        return
+    log(f"installing Ubuntu packages: {' '.join(missing)}")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    argv = ["apt-get", "install", "-y", "-q", "--no-install-recommends", *missing]
+    if subprocess.run(argv, stdout=subprocess.DEVNULL, env=env).returncode != 0:
+        run(["apt-get", "update", "-q"], stdout=subprocess.DEVNULL, env=env)
+        run(argv, stdout=subprocess.DEVNULL, env=env)
+
+
+def unpack_zip(zip_path, dest):
+    """Unpack a zip into dest, dropping its single top folder (if it has one). Refuses absolute
+    paths, "..", and links; keeps the executable bit, nothing else of the stored modes."""
+    with zipfile.ZipFile(zip_path) as z:
+        infos = [i for i in z.infolist() if i.filename.strip("/")]
+        parts = [pathlib.PurePosixPath(i.filename).parts for i in infos]
+        tops = {p[0] for p in parts}
+        strip = 1 if len(tops) == 1 and all(len(p) > 1 or i.is_dir() for p, i in zip(parts, infos)) else 0
+        for info, p in zip(infos, parts):
+            if info.filename.startswith("/") or ".." in p or "\\" in info.filename:
+                raise RuntimeError(f"{zip_path.name}: unsafe path {info.filename!r}")
+            mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode):
+                raise RuntimeError(f"{zip_path.name}: links aren't allowed ({info.filename!r})")
+            rel = p[strip:]
+            if not rel:
+                continue
+            target = dest.joinpath(*rel)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.chmod(target, 0o755 if mode & 0o111 else 0o644)
+
+
+def ensure_download(url, sha256, home=MCP_HOME):
+    """A pinned zip, downloaded, checked and unpacked once into /opt/ra-mcp/downloads/<sha256>/
+    (as root: it's only unpacked here, never run). Raises RuntimeError on a hash mismatch."""
+    d = download_dir(sha256, home)
+    if complete(d):
+        return d
+    log(f"downloading {url}")
+    (home / "downloads").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=home / "downloads") as tmp:
+        zpath = pathlib.Path(tmp) / "download.zip"
+        with urllib.request.urlopen(url, timeout=300) as r, open(zpath, "wb") as f:  # noqa: S310 (pinned https URL)
+            shutil.copyfileobj(r, f)
+        got = sha256_file(zpath)
+        if got != sha256:
+            raise RuntimeError(f"{url}: sha256 {got} != pinned {sha256}")
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        unpack_zip(zpath, d)
+    run(["chmod", "-R", "u+rwX,go+rX,go-w", str(d)])
+    (d / COMPLETE).write_text(sha256 + "\n")
+    return d
+
+
 def ensure_bridge(root=RA_ROOT, home=MCP_HOME):
     d = bridge_dir(root, home)
     if complete(d):
@@ -293,6 +381,13 @@ def ensure_server(server, rt, root=RA_ROOT, home=MCP_HOME):
     fresh_build_dir(d)
     src = pathlib.Path(server["dir"])
     shutil.copytree(src, d / "files")
+    for f in server.get("host_lib", []):
+        shutil.copy(root / "lib" / f, d / "files" / f)
+    links = {name: ensure_download(url, sha, home) for name, (url, sha) in downloads_for(server).items()}
+    if links:
+        (d / "downloads").mkdir()
+        for name, target in links.items():
+            (d / "downloads" / name).symlink_to(target)
     if server["runtime"] == "node":
         (d / "package.json").write_text(json.dumps(package_json(server), indent=2) + "\n")
         shutil.copy(src / "package-lock.json", d / "package-lock.json")
@@ -335,6 +430,10 @@ def dropin_text(server, root=RA_ROOT):
              f"MemoryMax={server['memory_max']}"]
     if server["state"]:
         lines.append(f"StateDirectory=ra-mcp/{server['name']}")
+    if server.get("outbox"):  # readable by the agent user (e.g. screenshots for tg-send)
+        lines += [f"RuntimeDirectory=ra-mcp/{server['name']}", "RuntimeDirectoryMode=0755"]
+    for k, v in server.get("unit", {}).items():  # only reg.UNIT_SETTINGS, checked by the registry
+        lines.append(f"{k}={v}")
     if server["secrets"]:
         lines.append(f"EnvironmentFile=-{SECRETS}/{server['name']}.env")
     return "\n".join(lines) + "\n"
@@ -387,6 +486,15 @@ def gc(servers, failed=(), root=RA_ROOT, home=MCP_HOME):
     for d in (home / "node").glob("*"):
         if d != current and (complete(current) or not need_node) or (d == current and not need_node):
             shutil.rmtree(d, ignore_errors=True)
+    if not failed:  # a failed server may still run an old download
+        try:
+            used = {download_dir(sha, home) for s in servers for _, sha in downloads_for(s).values()}
+        except RuntimeError:
+            used = None
+        if used is not None:
+            for d in (home / "downloads").glob("*"):
+                if d not in used:
+                    shutil.rmtree(d, ignore_errors=True)
     need_bridge = any(s["transport"] == "stdio" for s in servers)
     current = bridge_dir(root, home)
     for d in (home / "bridge").glob("*"):
@@ -417,10 +525,13 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
                 ensure_node(rt, home)
             if s["transport"] == "stdio":
                 ensure_bridge(root, home)
+            if s["apt"]:
+                ensure_apt(s["apt"])
             _, built = ensure_server(s, rt, root, home)
             changed = write_if_changed(SYSTEMD / f"{unit(s['name'])}.d" / "50-registry.conf", dropin_text(s, root))
             ready.append((s, built or changed))
-        except (OSError, RuntimeError, subprocess.CalledProcessError, urllib.error.URLError, ValueError) as e:
+        except (OSError, RuntimeError, subprocess.CalledProcessError, urllib.error.URLError, ValueError,
+                zipfile.BadZipFile) as e:
             log(f"error: installing {s['name']} failed: {e}")
             failed.append(s["name"])
     if any(s["secrets"] for s in servers):

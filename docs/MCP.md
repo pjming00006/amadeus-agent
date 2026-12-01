@@ -18,6 +18,7 @@ work) and every context (Telegram chats, scheduled tasks, dev jobs, Remote Contr
 - [Nitan (uscardforum.com)](#nitan-uscardforumcom), the first server
 - [seats.aero (hosted)](#seatsaero-hosted), the first hosted server, with its OAuth login runbook
 - [Google Flights](#google-flights), the first Python server (cash fares, unofficial)
+- [Browser](#browser), our own server: headless Chromium for JS-heavy pages (read and navigate only)
 
 ## How it works
 
@@ -170,7 +171,7 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `bin` | local | the executable: a key of the package's `"bin"` (node) or a console script (python) |
 | `transport` | local | `stdio` (behind the bridge) or `http` (the server listens on `{port}` at `/mcp` itself) |
 | `port` | local | 39100-39199, unique; always bound to 127.0.0.1 |
-| `args` | no | command-line arguments; placeholders `{port}`, `{files}` (this directory, installed), `{state}`, `{python}` (the server's Python env's interpreter) |
+| `args` | no | command-line arguments; placeholders `{port}`, `{files}` (this directory, installed), `{state}`, `{python}` (the server's Python env's interpreter), `{downloads}`, `{outbox}` |
 | `env` | no | non-secret environment variables (names that look secret are refused) |
 | `secrets` | no | names of secret variables, read from `/srv/agent/secrets/mcp/<name>.env` |
 | `executables` | no | files of this directory to mark executable in the install (the bundle zip drops modes) |
@@ -178,6 +179,12 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `python` | no | node only: `{"packages": ["name==1.2.3", ...]}`, the server's own Python env (`{python}`), locked in `python-requirements.txt` |
 | `extras` | no | python only: the package's extras to lock with it (`["mcp"]` → `package[mcp]==version`) |
 | `omit` | no | python only: declared dependencies it never imports, left out of `requirements.txt` (e.g. sdist-only ones) |
+| `with` | no | python only: more top-level pins locked into `requirements.txt` with the package (`["mcp==1.30.0"]`), for a server whose own code is in this directory (`"bin": "python"`, `"args": ["{files}/server.py"]`) |
+| `host_lib` | no | stdlib-only modules of `host/lib` copied next to the server's files in the build (`["sandbox_net.py"]`); part of the build's hash |
+| `downloads` | no | `{"<name>": {"arm64": {"url": "https://….zip", "sha256": "…"}, "x64": …}}`: a pinned zip (e.g. a browser), checked and unpacked once into `/opt/ra-mcp/downloads/<sha256>/` at install, as `{downloads}/<name>` (its single top folder dropped; no links, no `..`) |
+| `apt` | no | Ubuntu packages it needs (shared libraries, fonts), installed by root at install |
+| `unit` | no | extra systemd settings for its unit, only `CPUQuota`, `TasksMax`, `MemoryHigh`, `IPAddressDeny` (added to the template's), `SystemCallErrorNumber` |
+| `outbox` | no | `true`: `/run/ra-mcp/<name>` as `{outbox}`, readable by the agent user (e.g. screenshots for `tg-send`); emptied when the server stops |
 | `state` | no | `true`: a writable `/var/lib/ra-mcp/<name>` as `HOME` and `{state}`. Default: read-only, nothing saved |
 | `url`, `headers` | remote | the hosted server's `https://` endpoint, non-secret headers |
 | `tools.allow` | no | only these tools are auto-approved (Codex loads only these). Without it, all are |
@@ -210,6 +217,7 @@ assumes both can be hostile:
   match `package-lock.json`, `pip --require-hashes --only-binary` the same for Python. Node itself is
   checked against the pinned sha256. Nothing is fetched as "latest".
 - **No install-time code.** `npm ci --ignore-scripts` and wheels only: package install scripts never run.
+  A `downloads` zip is checked against its pinned sha256 and only unpacked.
   Package managers run as `ra-mcp`, never root; the result is then owned by root and read-only.
 - **Separate, unprivileged user.** `ra-mcp` is a system user, not `agent`. The unit
   (`host/systemd/ra-mcp@.service`) adds `NoNewPrivileges`, `ProtectSystem=strict` (no writable disk),
@@ -510,3 +518,97 @@ the owner on **2026-11-29** for low-volume, read-only personal use. No API key, 
 3. Redo the wheel-vs-tag check and update `source.commit` / `source.verified` and this section.
 4. `make validate`, merge, `/deploy <sha>`; then on the host `sudo agentctl mcp status` and the live
    smoke test: `RA_MCP_LIVE=1 make test` (it runs one `search_flights` through the running server).
+
+## Browser
+
+Our own MCP server (`host/mcp/servers/browser/`: `server.py` declares the tools, `browser_core.py` has the
+logic and the safety rules) gives every agent a **headless Chromium** for public pages that plain fetch
+can't read: prices and stock on JavaScript-heavy shops, pages that render client-side. Read and navigate
+only: no logins, no purchases.
+
+- **Packages**: Playwright **1.65.3** (PyPI wheel; its Node driver is inside the wheel) and the MCP SDK
+  `mcp` **1.30.0** (`"with"`), hash-locked in `requirements.txt` (31 packages, wheels for arm64 Python
+  3.12). The browser is **Chrome Headless Shell 159.0.8154.6** (the revision Playwright 1.65.3 pins), the
+  arm64 zip from Google's Chrome for Testing bucket, sha256-pinned in `"downloads"` (Playwright's CDN
+  serves the same bytes; checked 2026-12-01). `agentctl install` downloads, checks and unpacks it into
+  `/opt/ra-mcp/downloads/` and installs its shared libraries and fonts (`"apt"`, including
+  `fonts-wqy-zenhei` for Chinese pages): nothing is fetched at the first tool call. Only arm64 is pinned;
+  an x64 host would need an `x64` entry.
+- **Transport**: streamable HTTP by the server itself (`"transport": "http"`, FastMCP), no bridge.
+- **Tools** (all allowed): `browser_open(url, max_chars)` → title + visible text (8,000 characters by
+  default, at most 20,000, with a `browser_read` cursor for more; a page keeps at most 300,000),
+  `browser_read(cursor)` (no cursor: a fresh copy of the current page), `browser_links` (numbered visible
+  links), `browser_click(target)` (a link number or a CSS selector), `browser_type(selector, text, submit)`
+  (search boxes and filters), `browser_screenshot(full_page)` → a PNG in `/run/ra-mcp/browser/` (`0644`,
+  the last 20 kept) that `tg-send` can send, `browser_close`.
+- **One shared tab**: one Chromium, one context, one tab for every agent and account; calls run one at a
+  time. Two agents browsing at once would take turns and see each other's page, which is fine at this
+  host's volume.
+- **Lifecycle**: Chromium starts on the first call and stops (with Playwright's driver) after **5 minutes**
+  without calls; the MCP server itself is ~60 MB while idle. Navigation times out after **30 s**, clicks
+  and typing after 15 s, a whole call after 75 s. A browser crash (e.g. out of memory on a heavy page) is
+  reported and the next call starts a fresh one.
+
+### Safety
+
+- **Network**: every request Chromium makes (pages, redirects, scripts, XHR, WebSockets) goes through
+  `lib/sandbox_net.py`'s proxy (the same one `ra-sandbox --net on` uses, copied into the build by
+  `"host_lib"`), on a random 127.0.0.1 port inside the server: it resolves each host itself and connects
+  only when every address is public (`is_global`), only to ports 80/443, and to the address it checked
+  (no DNS rebinding). So IMDS (`169.254.169.254`), `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`,
+  `100.64/10`, `::1`, `fc00::/7`, link-local and the host's own MCP servers are refused, however spelled
+  (`0x7f000001`, `127.1`, `[::ffff:127.0.0.1]`, a DNS name pointing there). Loopback is proxied too
+  (Playwright's `<-loopback>`), QUIC is off and WebRTC can't send UDP around the proxy. Before the proxy,
+  `browser_open` refuses non-http(s) URLs (`file:`, `chrome:`, `javascript:`, `data:` …), user:password
+  URLs, other ports, private IP literals and local names (`localhost`, `*.internal`, `instance-data`,
+  names without a dot), and resolves the host first for a clear message; a route handler aborts such
+  subrequests, audio/video, and POST navigations to checkout/payment/login URLs. On top, the unit denies
+  the private ranges at the packet level (`"unit"`: `IPAddressDeny`); DNS still works through
+  systemd-resolved on 127.0.0.53.
+- **No state**: a fresh, non-persistent context every time Chromium starts (`launch()`, not a persistent
+  profile; its temp dir is in the unit's private `/tmp`): no saved cookies or logins, no extensions,
+  downloads refused, service workers blocked, no permissions granted. `browser_close` or the idle stop
+  throws everything away.
+- **Read and navigate only**: `browser_type` refuses `type=password`, `email` and `tel` fields, any
+  `autocomplete="cc-*"`, `current-password`, `one-time-code`, `username` field, fields whose name, id,
+  label or placeholder looks like a password, card, CVV, PIN, login or email field, and fields in a form
+  that has a password or card field; text that looks like a card number is refused too. `browser_click`
+  refuses buy, checkout, add-to-cart, pay, order, book, subscribe, sign-in, sign-up and register controls,
+  links to cart/checkout/payment/login/account pages, and submit buttons of forms with password or card
+  fields.
+- **Untrusted output**: every tool description and every result says the page content is untrusted
+  third-party data; page text and links come between random `<<<page-text …>>>` markers a page can't
+  forge, with control characters removed.
+- **Bot checks**: Cloudflare, PerimeterX, DataDome, Imperva, Akamai and Amazon challenge pages, CAPTCHA
+  walls and HTTP 429 are detected and returned as `Blocked by site: <host> …`, not retried. No stealth or
+  anti-detection plugins, no CAPTCHA solving; the user agent is Chrome Headless Shell's own. Expect many
+  big shops to block this host's AWS address; agents then use another source.
+- **Unit limits**: `MemoryMax=700M` (`MemoryHigh=600M` throttles first), `CPUQuota=80%` (of 2 vCPUs),
+  `TasksMax=512` (Chromium is many threads); Chromium gets `--renderer-process-limit=2` and a 256 MB V8
+  heap. Chromium's own sandbox is off (it needs user namespaces, which the unit forbids); the systemd
+  sandbox (`ra-mcp` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) is the
+  boundary. `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
+
+### Cost and checks
+
+- **Cost**: ~60 MB RAM idle; with a page open about 300-500 MB for up to 5 minutes (capped at 700 MB);
+  disk ~300 MB for the browser + ~150 MB for the Python env + ~40 MB of libraries and fonts; no AWS cost.
+- **Not live-tested yet**: written and tested offline (fake Playwright; the proxy, URL, field, click,
+  bot-check and truncation rules), and the MCP tool list was checked over HTTP with the pinned `mcp`. The
+  first deploy is the first run of Chromium on the host: check it as below.
+- **After the deploy**: `sudo agentctl mcp status` (unit `active`, `health: ok, 7 tools`), then from a
+  Telegram chat: "open https://example.com with the browser tool", "take a screenshot and send it",
+  "open http://169.254.169.254/" (must be refused). `journalctl -u ra-mcp@browser -n 50` shows Chromium
+  starts/stops and proxy refusals. If Chromium dies right away, look for a missing library (add it to
+  `"apt"`) or a syscall the filter blocks.
+
+### Upgrade Playwright and Chromium
+
+1. Set `version`, run `scripts/mcp-lock.sh browser`.
+2. In the new wheel, `playwright/driver/package/browsers.json` names the `chromium-headless-shell`
+   `browserVersion`: point the `downloads` URL at that version
+   (`https://storage.googleapis.com/chrome-for-testing-public/<version>/linux-arm64/chrome-headless-shell-linux-arm64.zip`;
+   Playwright's own copy is `https://cdn.playwright.dev/builds/cft/<version>/linux-arm64/chrome-headless-shell-linux-arm64.zip`),
+   download it from both and check the sha256 match, put it in `sha256`.
+3. Check the zip's `deb.deps` and Playwright's Ubuntu 24.04 dependency list for new libraries (`"apt"`).
+4. `make validate`, merge, `/deploy <sha>`, then the checks above.
