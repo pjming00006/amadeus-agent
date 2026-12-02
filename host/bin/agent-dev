@@ -19,19 +19,25 @@ defaults to the task of the earlier job on that PR/branch (required when there's
 --account picks the login the job runs on (lib/accounts.py); default: the account of the
 Telegram chat that queues it (RA_ACCOUNT), when the agent has it, else personal. It's stored in
 the job. Refused when that account isn't logged in.
+
+A job queued in a Telegram chat turn records that conversation (RA_CONV_ID, RA_AGENT, RA_ACCOUNT:
+job["origin"]); if the job fails, the bridge resumes it for one read-only investigation turn
+(lib/job_failures.py). That turn (RA_TASK_KIND=jobfail) can't start or cancel jobs: no chains.
 """
 
 import argparse
 import os
 import pathlib
-import secrets
-import string
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import accounts  # noqa: E402
 import dev_jobs as dj  # noqa: E402
 import host_config  # noqa: E402
+
+
+NO_JOBFAIL = ("error: this turn investigates a failed job: it can't start or cancel jobs. Suggest it to the "
+              "owner instead; the message has a Retry button.")
 
 
 def cmd_start(a):
@@ -63,13 +69,9 @@ def cmd_start(a):
             sys.exit(f"error: no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
     elif not task:
         sys.exit("error: --task is required (or --continue an existing PR or branch)")
-    alphabet = string.ascii_lowercase + string.digits
-    job_id = "".join(secrets.choice(alphabet) for _ in range(6))
-    job = {"id": job_id, "repo": a.repo, "task": task, "title": title[:70],
-           "agent": agent, "account": account, "chat_id": os.environ.get("RA_CHAT_ID") or None,
-           "status": "queued", "created": dj.now_iso()}
-    if cont:
-        job["continues"] = cont
+    job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
+                     continues=cont)
+    job_id = job["id"]
     dj.save_job(job)
     ahead = [j for j in dj.list_jobs() if j["status"] in ("queued", "running") and j["id"] != job_id]
     where = f"{len(ahead)} job(s) ahead" if ahead else "starts within seconds"
@@ -94,6 +96,8 @@ def main():
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")
     a = ap.parse_args()
+    if a.cmd in ("start", "cancel") and os.environ.get("RA_TASK_KIND") == "jobfail":
+        sys.exit(NO_JOBFAIL)
     try:
         if a.cmd == "start":
             cmd_start(a)

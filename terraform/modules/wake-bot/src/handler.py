@@ -14,7 +14,8 @@ Two entry points on one Lambda Function URL:
                    X-Wake-Token header.
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up);
-"chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation": the bridge's);
+"chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation", a failed
+dev job's Retry: the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
 "sendas:..." -> email_approval.handle_sendas_callback (/sendas Bot/Me);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
@@ -476,20 +477,22 @@ def handle_chat_callback(cq):
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
     chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
-    The bridge checks stay/idlenew/go taps against its chat state (an out-of-date one changes nothing)."""
+    chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
+    The bridge checks stay/idlenew/go/retry taps against its state (an out-of-date one changes nothing)."""
     user_id, msg, chat_id = callback_parts(cq)
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16}))",
-                     cq.get("data") or "")
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16})|"
+                     r"(retry):([a-z0-9]{6}))", cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         return answer_ok(cq, "Not allowed.")
     note = None
-    if (m[1] or m[4]) and not CHAT_QUEUE_URL:
+    verb, token = (m[4], m[5]) if m[4] else (m[6], m[7])
+    if (m[1] or verb) and not CHAT_QUEUE_URL:
         result = "⚠️ Telegram chat isn't set up"
-    elif m[4]:
-        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", token=m[5],
-                                          command={"idlenew": "idle_new"}.get(m[4], m[4])))
-        result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…"
-                  }.get(m[4], "🆕 Starting a new conversation…")
+    elif verb:
+        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", token=token,
+                                          command={"idlenew": "idle_new", "retry": "retry_job"}.get(verb, verb)))
+        result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…",
+                  "retry": "🛠 Retrying the job…"}.get(verb, "🆕 Starting a new conversation…")
     elif m[1]:
         agent = m[2]
         note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="fallback", agent=agent))

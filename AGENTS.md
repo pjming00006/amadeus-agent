@@ -84,6 +84,9 @@ host/lib/unattended_turn.py one unattended bridge turn (scheduled task or forwar
                             fallback on the same account, NO_UPDATE, labeled reply, parked conversation
 host/lib/mail_turns.py      forwarded email with an owner's note -> one task-like bridge turn: reads ra-mail's spool
                             (/srv/agent/mail-turns, root:agent), done-state, prompt from lib/mail-turn.md
+host/lib/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
+                            checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
+                            fresh one; prompt lib/job-failure.md; per-job/per-day caps; Retry button re-queues once
 host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firings, next run, plain words); the
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
 host/lib/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
@@ -111,7 +114,7 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             session per fix round; generic job rules in lib/dev-job-rules.md + lib/review-rules.md,
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client
                             in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
-                            continue texts in dev_job_recovery.py; lib/cli_guard.py:
+                            continue texts + new_job/origin in dev_job_recovery.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)

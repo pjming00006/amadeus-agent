@@ -479,6 +479,44 @@ the usual fix/review loop. `--task` defaults to the task of the newest job on th
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
 commits that aren't on origin (a failed push), so no work is lost. The remote branch, and its PR, always stay.
 
+**Failed jobs get an investigation** (`lib/job_failures.py`). Motivation: job r2y3m9 (2026-12-01) failed
+with "the job worker restarted mid-job" (a deploy's apt install ran needrestart) and nobody noticed.
+
+```mermaid
+flowchart LR
+  w["jobs worker: job failed<br/>(error, salvaged timeout / limit,<br/>restart sweep)"] -->|"{v, job id} only"| sp["~/.local/state/remote-agent/job-failures/"]
+  sp -->|"job_failures.tick after each SQS poll"| br["chat bridge: checks the job record<br/>(failed, < 3 days, once, 5 a day)"]
+  br -->|"origin conversation still there,<br/>same agent + account"| res["resume it"]
+  br -->|"else / resume fails"| fresh["fresh conversation<br/>(unattended_turn)"]
+  res --> tg["🛠 Job id failed · title<br/>reply + Retry button"]
+  fresh --> tg
+```
+
+- **Origin.** `agent-dev start` in a chat turn records `job["origin"]` = `{conv_id, agent, account}` from
+  `RA_CONV_ID` (the bridge sets it for chat turns, next to `RA_CHAT_ID`), `RA_AGENT` and `RA_ACCOUNT`. Jobs
+  from scheduled tasks, Remote Control or older jobs have none.
+- **Spool.** When a job ends `failed` (any path; never `cancelled` or `done`), the worker writes
+  `<epoch>-<job id>.json` with only the job id; it never runs an agent itself. The restart sweep also sends
+  the `❌ Job <id> failed` notice it used to skip. The worker runs as the agent user, so the bridge trusts
+  nothing in the entry: the job must exist, be `failed`, have finished less than 3 days ago and not have been
+  investigated, and the prompt (`lib/job-failure.md`) is built from the job record: id, title, repo, branch,
+  link, error, task, the last 40 log lines, and the commands to use (`agent-dev show`, `deploy-logs`, git on
+  `~/workspace/<repo>`).
+- **Turn.** Like a forwarded-email turn: recorded as done before it runs (at most once per job), at most 5
+  in any 24 h (more get a `🛠 Job <id> not investigated` notice with Retry), the task idle clock, trace entry
+  `jobfail`. The origin conversation is resumed when it still exists (current or parked) with a session on
+  the same agent and account; the reply is indexed there. Otherwise, or when the resume errors or hits the
+  usage limit, a fresh conversation runs it through `lib/unattended_turn.py` (fallback on the same account)
+  and is parked like a task result. Either way it is its own labeled message, which conversation is current
+  never changes, and the owner replies to it to go on there.
+- **Read and report only.** The prompt says so; `RA_TASK_KIND=jobfail` makes `agent-dev start|cancel` and
+  `agent-tasks` (except `list`) refuse, so an investigation can't queue a job (no chains), and a job whose
+  origin kind is `jobfail` is never spooled.
+- **Retry.** The reply (and any "not investigated" notice) has a `Retry` button (`chat:retry:<job id>`; the
+  Lambda queues `{"command": "retry_job"}`). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
+  same task, title, repo, agent, account, chat and origin; `--continue` its branch when `git ls-remote` finds
+  it on origin, else a fresh job. Never automatic.
+
 ### Email (Gmail, send-only)
 
 The agent and scheduled tasks email the owner (and a few allowlisted people) from a dedicated Gmail account
@@ -1305,7 +1343,7 @@ root-only, as before.
 | Field | Meaning |
 |---|---|
 | `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
-| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `dev_job` |
+| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `jobfail` (failed dev job's investigation) \| `dev_job` |
 | `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
 | `task_id`, `job_id` | the scheduled task's or dev job's id; null otherwise |
 | `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
@@ -1524,8 +1562,9 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"every /command: /new /agent /where /chats /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number taps (delete, answer now)"| tg["Telegram reply"]
+  main -->|"every /command: /new /agent /where /chats /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
+  main -->|"after each poll: forwarded-email and<br/>failed-job spools (in memory)"| pending
   main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
   pending --> worker["worker thread<br/>one agent turn at a time"]
   worker -->|"delete, then provider_chat<br/>(own process group)"| tg
@@ -1547,6 +1586,13 @@ flowchart LR
   and background dev jobs run in their own service.
 - `/agent` reads the chat state under the same lock as `/new` and the worker, so it's right straight
   after a `/new`.
+- After each poll the main loop also reads two spools: forwarded email with an owner's note
+  (`lib/mail_turns.py`) and failed dev jobs (`lib/job_failures.py`, [Background dev jobs](#background-dev-jobs)).
+  Each becomes one task-like turn (never aborted by `/new`, the task idle clock); a failed job's turn
+  resumes the conversation that queued it when it can. Its `Retry` button (`chat:retry:<job id>`) is answered
+  on its own thread (the branch lookup asks GitHub) and re-queues the job once.
+- Chat turns get `RA_CONV_ID` (the conversation they run in) next to `RA_CHAT_ID`: `agent-dev` stores it as
+  the job's origin.
 - Every message to an agent (chat turns, handoffs, task prompts) starts with a fresh
   `[Now: Tuesday 2026-11-24 18:29 America/Los_Angeles]` line. `RA_INSTRUCTIONS` has the time too, but
   Codex applies its `developer_instructions` only when a conversation starts, so a resumed Codex chat
@@ -1883,7 +1929,7 @@ main thread and the worker can't overwrite each other out of order:
 
 | Event (bridge) | Marker |
 |---|---|
-| a task is queued (also a forwarded-email turn from `ra-mail archive`, id `mail-…`) | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
+| a task is queued (also a forwarded-email turn from `ra-mail archive`, id `mail-…`, or a failed job's investigation, id `jobfail-…`) | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
 | a message from the owner reaches the bridge (chat text, any command the Lambda routes to the bridge: `BRIDGE`/`BRIDGE_IF_UP` in `COMMANDS` of `terraform/modules/wake-bot/src/handler.py`, today `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`; a "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
 | a task turn ends with nothing else waiting | `task` with `finished_at` and the owner's last activity |
 | the bridge (re)starts with a `busy` marker (restart or power-off mid-task) | `chat` at that time, so a stale `human_at` isn't reused |
@@ -2198,6 +2244,7 @@ passes $25 and $50 in a month.
 | Email reading: ra-mail's `gmail.modify` token (`gmail-modify.json`), seen state, archive state, read log | `/srv/agent/secrets` (root 0700) on the EBS volume | `sudo ra-mail --setup` (owner, `make shell`) |
 | Forwarded-email archive (`email.md`, attachments, `index.jsonl`) | `~agent/mail/archive/` on the EBS volume | `ra-mail archive` (root timer, written as `agent`) |
 | Forwarded-email turn spool | `/srv/agent/mail-turns/` (root:agent 0750) | `ra-mail archive`; read by the chat bridge |
+| Failed-job spool + done state | `~/.local/state/remote-agent/job-failures/`, `job-failures.json` | dev job worker; read by the chat bridge |
 | Google Calendar: ra-calendar's token for your own account (`calendar.json`), change requests (`calendar-pending/`), audit log (`calendar.log`) | `/srv/agent/secrets` (root 0700) on the EBS volume; the events in your Google account | `sudo ra-calendar --setup` (owner, `make shell`); requests by the agent, approvals by your Telegram tap |
 | Google Drive: ra-drive's `drive` token (`drive.json`), share requests (`drive-pending/`), audit log (`drive.log`) | `/srv/agent/secrets` (root 0700) on the EBS volume; the files themselves in the bot account's Drive | `sudo ra-drive --setup` (owner, `make shell`); requests by the agent, approvals by your Telegram tap |
 | Apps with secrets: manifests | `host/apps/<app>.json` in the repo → `/opt/remote-agent/apps` | you (PR + deploy) |
