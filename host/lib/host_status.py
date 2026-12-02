@@ -81,6 +81,15 @@ def provider_last_activity(provider):
     return best
 
 
+def default_agent_activity():
+    """The default agent's last activity (provider_last_activity, epoch), or 0. The bridge's idle_stop clock."""
+    try:
+        return provider_last_activity(host_config.default_agent())
+    except Exception as e:  # noqa: BLE001
+        host_config.log(f"agent activity unknown: {e!r}")
+        return 0
+
+
 def activity_providers(cfg):
     """The main provider plus settings.chat_fallback (agentctl all_agents_last_activity)."""
     return [host_config.default_agent(cfg)] + host_config.fallback_providers(cfg, RA_ROOT)
