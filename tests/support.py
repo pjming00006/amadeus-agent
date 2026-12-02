@@ -15,13 +15,17 @@
 - lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - lib/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
+- ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/turn_record.record never runs the real
+  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
 
 import atexit
+import contextlib
 import importlib.machinery
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -69,6 +73,53 @@ ACTIVITY = tempfile.mkdtemp(prefix="ra-activity-")
 atexit.register(shutil.rmtree, ACTIVITY, True)
 ra_common.activity.ACTIVITY_DIR = os.path.join(ACTIVITY, "host")
 ra_common.activity.ACTIVITY_OWNER = os.geteuid()  # the reader trusts files the tests write
+
+# Root's turn records (ra_common.turn): a throwaway dir that doesn't exist yet, so no test sees a live record of
+# the host (e.g. `make validate` from inside a read-only turn). The bridge's `sudo ra-turn begin` is recorded here.
+import ra_common.turn  # noqa: E402
+import turn_record  # noqa: E402
+
+TURNS = tempfile.mkdtemp(prefix="ra-turns-")
+atexit.register(shutil.rmtree, TURNS, True)
+ra_common.turn.TURNS_DIR = os.path.join(TURNS, "turns")
+TURN_RECORDS = []  # (kind, pid) the code under test asked root to record
+_real_record = turn_record.record
+
+
+def _record(kind, pid, run=None):
+    if run is not None:
+        return _real_record(kind, pid, run)
+    TURN_RECORDS.append((kind, pid))
+    return None
+
+
+turn_record.record = _record
+
+
+@contextlib.contextmanager
+def live_turn(kind, pid=None, cgroup=None):
+    """A root record (ra_common.turn) of a live `kind` turn whose provider_chat is process `pid` (default: this test
+    process, so everything it runs is part of that turn), as ra-turn would write it. Files owned by the test user
+    count as root's meanwhile."""
+    t = ra_common.turn
+    pid = pid or os.getpid()
+    start = t.proc_stat(pid)[1]
+    os.makedirs(t.TURNS_DIR, 0o755, exist_ok=True)
+    os.chmod(t.TURNS_DIR, 0o755)
+    p = os.path.join(t.TURNS_DIR, f"{pid}-{start}.json")
+    with open(p, "w") as f:
+        ppid = t.proc_stat(pid)[0]
+        json.dump({"v": 1, "kind": kind, "pid": pid, "start": start, "cgroup": cgroup, "parent": ppid,
+                   "parent_start": t.proc_stat(ppid)[1], "at": 0}, f)
+    os.chmod(p, 0o644)
+    old, t.ROOT_UID = t.ROOT_UID, os.geteuid()
+    try:
+        yield p
+    finally:
+        t.ROOT_UID = old
+        os.unlink(p)
+        if not os.listdir(t.TURNS_DIR):
+            os.rmdir(t.TURNS_DIR)  # back to "no records" (the dir isn't root's)
 
 
 # Scheduled-task failure alerts (lib/task_alerts.py): any test that runs a failing task through the

@@ -22,7 +22,8 @@ TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
 TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
 # Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
 # and addresses are blanked (so a file or address can't steer the code); first match wins.
-TRACE_REASONS = (("not_root", r"needs root"),
+TRACE_REASONS = (("read_only_turn", r"investigates a failed dev job"),  # ra_common.turn
+                 ("not_root", r"needs root"),
                  ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner"),
                  ("not_owner", r"only for the owner"),
                  ("blocked_file", r"\(executables, scripts\)|an executable or script|looks like a secret|"

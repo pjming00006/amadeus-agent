@@ -12,7 +12,10 @@ worker runs as the agent user, so nothing in it is trusted: the job must exist i
 the job record (lib/job-failure.md). Each job is investigated at most once (DONE, recorded when the worker
 takes the turn, before it runs; skipped entries are recorded too) and at most PER_DAY turns run in any 24 h
 (more get a short notice with the Retry button instead). Task idle clock (lib/idle_stop.py), trace entry
-"jobfail", RA_TASK_KIND=jobfail (agent-dev and agent-tasks refuse to queue anything from that turn).
+"jobfail", RA_TASK_KIND=jobfail. Read-only is enforced, not only asked for: the bridge has root record the turn
+(lib/turn_record.py, `ra-turn`) and, during it, the root ra-* tools refuse side effects and agent-dev / agent-tasks
+refuse to queue anything, whatever the environment says (docs/ARCHITECTURE.md "Read-only turns"). The prompt puts
+the job's title, error, task and log tail in an untrusted-data block with a fresh tag per run.
 
 The turn (run): job["origin"] (agent-dev: RA_CONV_ID, RA_AGENT, RA_ACCOUNT of the chat turn that queued it)
 names a conversation. When it still exists in the chat state (current or parked) with a session on the same
@@ -31,6 +34,7 @@ the job again, once, as a new job with the same task, title, repo, agent, accoun
 import json
 import pathlib
 import re
+import secrets
 import threading
 import time
 from datetime import datetime, timezone
@@ -248,20 +252,29 @@ def tail(job):
     return text[-LOG_CHARS:] or "(empty)"
 
 
-def prompt(job, resumed=False):
-    """The agent's prompt (lib/job-failure.md filled in from the job record)."""
+def untrusted(text):
+    """Text for the untrusted block. Lines starting with <<< or >>> get a "| " prefix, so nothing in the data looks
+    like a marker line (the tag is fresh each run anyway)."""
+    return "\n".join(("| " + line) if line.lstrip().startswith(("<<<", ">>>")) else line
+                     for line in str(text).splitlines()) or "-"
+
+
+def prompt(job, resumed=False, tag=None):
+    """The agent's prompt (lib/job-failure.md filled in from the job record). Title, error, task and log tail go
+    into an untrusted-data block with a fresh random tag (like ra-calendar's): they hold the dev and review
+    agents' output, which can quote PR comments or CI output."""
+    tag = tag or secrets.token_hex(4)
     values = {"CONTEXT": "You queued this job earlier in this conversation.\n\n" if resumed else "",
-              "JOB": job["id"], "TITLE": job.get("title") or "-", "REPO": job.get("repo") or "-",
+              "JOB": job["id"], "TITLE": untrusted(job.get("title") or "-"), "REPO": job.get("repo") or "-",
               "BRANCH": job.get("branch") or "- (none yet)",
               "LINK": job.get("pr_url") or job.get("compare_url") or "-",
               "AGENT": accounts.label(job.get("agent") or "?", job.get("account") or accounts.DEFAULT),
               "CREATED": job.get("created") or "-", "FINISHED": job.get("finished") or "-",
-              "ERROR": str(job.get("error") or "-")[:ERROR_CHARS], "TASK": str(job.get("task") or "")[:TASK_CHARS],
-              "LOG": tail(job)}
-    text = PROMPT.read_text()
-    for k, v in values.items():
-        text = text.replace("{" + k + "}", v)
-    return text
+              "ERROR": untrusted(str(job.get("error") or "-")[:ERROR_CHARS]),
+              "TASK": untrusted(str(job.get("task") or "")[:TASK_CHARS]), "LOG": untrusted(tail(job)),
+              "TAG": tag}
+    # One pass over the template: a value with "{TAG}" (or any placeholder) in it stays as it is.
+    return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), PROMPT.read_text())
 
 
 class Run:

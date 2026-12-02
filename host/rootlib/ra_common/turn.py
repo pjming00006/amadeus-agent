@@ -1,0 +1,229 @@
+"""Turn kinds the agent can't change: which bridge turn a process belongs to, recorded by root.
+
+The chat bridge runs as the agent user, so anything it puts in the turn's environment (RA_TASK_KIND) or in a
+file it owns, the agent can change too. For the turn kinds in KINDS the bridge instead asks root to record
+the turn (`sudo ra-turn begin KIND PID`, right after starting provider_chat and before it sends the prompt):
+TURNS_DIR/<pid>-<start>.json, root:root 0644 in a root 0755 dir on /run (tmpfs: gone after a reboot).
+
+kind_of(pid) answers "which recorded turn is this process part of?" from what root sees in /proc, never from
+the environment:
+  - ancestry: the process, or one of its ancestors, is a recorded turn's provider_chat process (same pid and
+    start time, so a reused pid doesn't match);
+  - cgroup: for a read-only kind, the process is in the same systemd service as that turn (the chat bridge
+    runs one turn at a time), so a child that detached itself (setsid, nohup) still counts. Except the bridge's
+    own calls (the turn's parent is an ancestor, the turn isn't): its owner-tap relays and task-failure emails.
+A record counts only while its process lives: nobody ends it, so the agent can't either. ra-turn has no
+verb that removes a live one.
+
+Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/job_failures.py): the root tools refuse
+anything with a side effect (refuse_side_effect()), and agent-dev / agent-tasks refuse to queue. Follow-up
+runs ("followup") are recorded too, so agent-tasks' "no follow-up from a follow-up" rule doesn't rest on the
+environment either; they keep every other tool.
+
+Limits (docs/ARCHITECTURE.md "Read-only turns"): a process that leaves the service's cgroup (e.g.
+`systemd-run --user`) or waits until the turn is over isn't covered; git push uses the agent's own keys and
+isn't gated. This is a second layer under the prompt, not a sandbox.
+
+Stdlib only; used by the root tools (from /usr/local/lib/remote-agent) and by host/lib/turn_record.py (the
+bundle's copy, as the agent user: reading only).
+"""
+
+import json
+import os
+import re
+import stat
+import time
+
+from ra_common import Failed, Refused
+
+TURNS_DIR = "/run/remote-agent/turns"
+PROC = "/proc"
+ROOT_UID = 0
+KINDS = ("jobfail", "followup")
+READ_ONLY = ("jobfail",)
+NAME = re.compile(r"([0-9]{1,10})-([0-9]{1,20})\.json")
+MAX_FILE = 4096
+MAX_DEPTH = 64
+WHY = {"jobfail": "this turn investigates a failed dev job and is read-only"}
+
+
+# ---- /proc ----------------------------------------------------------------------------------------------
+
+def proc_stat(pid, proc=None):
+    """(ppid, start time in clock ticks) of a live process, or None."""
+    try:
+        with open(os.path.join(proc or PROC, str(int(pid)), "stat"), encoding="ascii", errors="replace") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_uid(pid, proc=None):
+    try:
+        return os.stat(os.path.join(proc or PROC, str(int(pid)))).st_uid
+    except (OSError, ValueError):
+        return None
+
+
+def proc_cgroup(pid, proc=None):
+    """The process's cgroup v2 path ("/system.slice/x.service"), or None."""
+    try:
+        with open(os.path.join(proc or PROC, str(int(pid)), "cgroup"), encoding="utf-8", errors="replace") as f:
+            for line in f.read(MAX_FILE).splitlines():
+                if line.startswith("0::"):
+                    return line[3:].strip() or None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def ancestry(pid, proc=None):
+    """[(pid, start)] from pid up to (not including) pid 1."""
+    out, seen = [], set()
+    while pid and pid > 1 and pid not in seen and len(out) < MAX_DEPTH:
+        seen.add(pid)
+        st = proc_stat(pid, proc)
+        if st is None:
+            break
+        out.append((pid, st[1]))
+        pid = st[0]
+    return out
+
+
+def service_cgroup(cg):
+    """Only a system service's cgroup is specific enough to stand for one turn."""
+    return isinstance(cg, str) and cg.startswith("/system.slice/") and cg.endswith(".service")
+
+
+# ---- records ----------------------------------------------------------------------------------------------
+
+def _check(p, kind):
+    """p is root's `kind` ("dir"/"file"), not a symlink, not group/other-writable. Failed otherwise: someone
+    else could have put it there, so nothing in it counts and nothing is done."""
+    st = os.lstat(p)
+    ok = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
+    if not ok or st.st_uid != ROOT_UID or st.st_mode & 0o022:
+        raise Failed(f"{p}: must be a {kind} owned by root and not writable by others; not using it")
+
+
+def records(turns_dir=None, proc=None):
+    """The live records: [{"kind", "pid", "start", "cgroup", "parent", "parent_start", "at"}]. A missing TURNS_DIR: none (only root can
+    make it). A bad dir or file: Failed (fail closed)."""
+    d = turns_dir or TURNS_DIR
+    try:
+        _check(d, "dir")
+        names = sorted(os.listdir(d))
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise Failed(f"can't read {d} ({e.strerror or e}); not using it") from None
+    out = []
+    for name in names:
+        m = NAME.fullmatch(name)
+        if not m:
+            continue
+        p = os.path.join(d, name)
+        try:
+            _check(p, "file")
+            with open(p, encoding="utf-8") as f:
+                r = json.loads(f.read(MAX_FILE))
+        except FileNotFoundError:
+            continue  # pruned meanwhile
+        except (OSError, ValueError) as e:
+            raise Failed(f"can't read {p} ({e}); not using it") from None
+        pid, start = int(m.group(1)), int(m.group(2))
+        if not isinstance(r, dict) or r.get("kind") not in KINDS or r.get("pid") != pid or r.get("start") != start:
+            continue
+        st = proc_stat(pid, proc)
+        if st is None or st[1] != start:
+            continue  # that turn is over
+        out.append(r)
+    return out
+
+
+def kind_of(pid=None, turns_dir=None, proc=None):
+    """The recorded kind of the turn process `pid` (default: this one) belongs to, or None. A read-only kind
+    wins when two match. Failed when the records can't be trusted."""
+    live = records(turns_dir, proc)
+    if not live:
+        return None
+    pid = os.getpid() if pid is None else pid
+    chain = set(ancestry(pid, proc))
+    found = [r["kind"] for r in live if (r["pid"], r["start"]) in chain]
+    cg = proc_cgroup(pid, proc)
+    found += [r["kind"] for r in live if r["kind"] in READ_ONLY and service_cgroup(r.get("cgroup"))
+              and r.get("cgroup") == cg and (r.get("parent"), r.get("parent_start")) not in chain]
+    for k in READ_ONLY:
+        if k in found:
+            return k
+    return found[0] if found else None
+
+
+def read_only(pid=None, turns_dir=None, proc=None):
+    """The read-only kind this process runs in, or None."""
+    k = kind_of(pid, turns_dir, proc)
+    return k if k in READ_ONLY else None
+
+
+def refuse_side_effect(what, pid=None, turns_dir=None, proc=None):
+    """Refused when the caller is part of a read-only turn. what: e.g. "sending email"."""
+    k = read_only(pid, turns_dir, proc)
+    if k:
+        raise Refused(f"{WHY[k]}: {what} is not allowed here. Suggest it to the owner instead")
+
+
+def begin(kind, pid, caller_uid, turns_dir=None, proc=None, now=None):
+    """Root: record `pid` (a child of the process that ran sudo, owned by caller_uid) as a turn of `kind`.
+    -> the record. Prunes records of turns that are over."""
+    if kind not in KINDS:
+        raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        raise Refused(f"not a process id: {pid!r}") from None
+    st = proc_stat(pid, proc)
+    if pid <= 1 or st is None:
+        raise Refused(f"no such process: {pid}")
+    if proc_uid(pid, proc) != caller_uid:
+        raise Refused(f"process {pid} isn't the caller's")
+    mine = {p for p, _ in ancestry(os.getpid(), proc)}
+    if st[0] not in mine:
+        raise Refused(f"process {pid} isn't a child of the caller")
+    d = turns_dir or TURNS_DIR
+    parent = os.path.dirname(d)
+    for p in (parent, d):
+        if not os.path.lexists(p):
+            os.mkdir(p, 0o755)
+        _check(p, "dir")
+        os.chmod(p, 0o755)
+    prune(d, proc)
+    parent = proc_stat(st[0], proc)
+    r = {"v": 1, "kind": kind, "pid": pid, "start": st[1], "cgroup": proc_cgroup(pid, proc),
+         "parent": st[0], "parent_start": parent[1] if parent else None, "at": int(now or time.time())}
+    p = os.path.join(d, f"{pid}-{st[1]}.json")
+    tmp = f"{p}.tmp{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(r, sort_keys=True))
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    os.replace(tmp, p)
+    return r
+
+
+def prune(turns_dir=None, proc=None):
+    """Remove the records of turns that are over (and stray files). Root only."""
+    d = turns_dir or TURNS_DIR
+    for name in os.listdir(d):
+        m = NAME.fullmatch(name)
+        st = proc_stat(int(m.group(1)), proc) if m else None
+        if m and st is not None and st[1] == int(m.group(2)):
+            continue
+        try:
+            os.unlink(os.path.join(d, name))
+        except OSError:
+            pass  # gone meanwhile, or a directory (left alone; never a match)
