@@ -473,7 +473,10 @@ past the stubs; Codex's sandbox then only limits what that CLI can write. Telegr
 get the rule only (`lib/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
 One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
-swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
+swapfile `agentctl install` creates. Queue order (`dev_jobs.next_job`): sync jobs (`job["sync"]`, from the
+conflicts card's Sync tap) run before every other queued job, then the rest; oldest first within each. A
+running job is never interrupted, so a PR waiting to be synced waits only for the running job. `/jobs`
+lists the queue in that order and marks queued sync jobs `priority`. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
 worker's restart on deploy ([what restarts](#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
@@ -557,6 +560,7 @@ flowchart LR
   is only printed to CloudWatch). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
   agent and account, runs only the sync turn, a merge-only review and the final check, and ends
   `✅ PR #N synced` + "Ready to merge." (or `merges cleanly` when there was nothing to do).
+  Sync jobs jump the queue: they run right after the running job, ahead of queued normal jobs.
 
 **Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has

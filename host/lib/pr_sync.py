@@ -26,8 +26,9 @@ newest first-parent commit on the default branch since the PR's merge-base that 
 Taps (the wake-bot Lambda's chat callbacks: owner check, activity record; the bridge checks the user again):
   chat:sync:<card>:<N|all>  -> {"command": "sync_pr", "token": "<card>:<N|all>"} -> tap(): one sync job per PR
                                (dev_job_sync.py run_sync_job: the sync turn, a review of only the merge
-                               resolution, done "PR #N synced" / "needs attention"), queued behind any other
-                               job (one job at a time); a PR that already has a job queued or running is skipped
+                               resolution, done "PR #N synced" / "needs attention"); sync jobs run before
+                               other queued jobs, so they wait only for the running one (dev_jobs.next_job;
+                               still one job at a time); a PR that already has a job queued or running is skipped
   chat:syncignore:<card>    the Lambda only: the card says Ignored; the same PR and base aren't sent again
 State: STATE (cards and what was sent), under a file lock: the worker and the bridge both scan.
 """
@@ -245,7 +246,7 @@ def tap(token, chat_id=None):
             queued += 1
     head = f"🛠 Sync job{'s' if queued > 1 else ''} queued" if queued else "⚠️ Nothing queued"
     return notice(head, ("Repo", card["repo"]), *lines,
-                  "Jobs run one at a time; /jobs lists them." if queued else None)
+                  "Sync jobs run next, ahead of other queued jobs; /jobs lists them." if queued else None)
 
 
 def queue_sync(card, pr, chat_id):

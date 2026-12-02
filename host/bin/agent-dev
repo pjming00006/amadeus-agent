@@ -73,7 +73,7 @@ def cmd_start(a):
                      continues=cont)
     job_id = job["id"]
     dj.save_job(job)
-    ahead = [j for j in dj.list_jobs() if j["status"] in ("queued", "running") and j["id"] != job_id]
+    ahead = dj.jobs_ahead(dj.list_jobs(), job_id)  # the running job + those before it in the queue order
     where = f"{len(ahead)} job(s) ahead" if ahead else "starts within seconds"
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
     print(f"queued job {job_id}{what} on {accounts.label(agent, account)} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
