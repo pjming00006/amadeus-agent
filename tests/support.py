@@ -299,13 +299,14 @@ class FakeSSM:
 
 class FakeGitHub:
     """github_auth.GitHub, the dev jobs' PR client: records every call in .calls, the newest instance in
-    FakeGitHub.last. get_pr / open_pr_for / last_comment answer from the class attributes (patch them per
+    FakeGitHub.last. get_pr / open_pr_for / last_comment / open_prs answer from the class attributes (patch them per
     test); fail_comments makes the salvage comment fail, fail_body (an exception) every update_pr_body."""
 
     prs = {}  # number -> PR json
     by_head = {}  # branch -> PR json
     comment_text = None
     fail_comments = False
+    open_list = []  # open_prs() (lib/pr_sync.py)
     last = None
 
     def __init__(self, auth=None, repo="owner/repo", fail_body=None):
@@ -335,6 +336,10 @@ class FakeGitHub:
 
     def last_comment(self, number):
         return self.comment_text
+
+    def open_prs(self):
+        self.calls.append(("open_prs",))
+        return list(self.open_list)
 
     def comments(self):
         return [c[2] for c in self.calls if c[0] == "comment"]

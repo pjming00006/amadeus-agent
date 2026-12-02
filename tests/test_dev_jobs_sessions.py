@@ -23,6 +23,7 @@ import support  # (sys.path, env scrub)
 support.stub_boto3()
 import cli_guard  # noqa: E402
 import dev_jobs  # noqa: E402
+import dev_job_sync  # noqa: E402
 
 ROOT = support.ROOT
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
@@ -56,6 +57,10 @@ class JobHarness(unittest.TestCase):
             p = mock.patch.object(dev_jobs, name, value)
             p.start()
             self.addCleanup(p.stop)
+        # No real git here: the branch always merges cleanly (lib/dev_job_sync.py; real git in test_dev_jobs_sync).
+        p = mock.patch.object(dev_job_sync, "merge_conflicts", lambda cwd, base_ref, head="HEAD": [])
+        p.start()
+        self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()
         self.heads = iter(["h1", "h2", "h3", "h4"])
         self.calls = []  # (session arg, stdin text, env)

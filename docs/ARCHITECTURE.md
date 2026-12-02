@@ -402,6 +402,7 @@ sequenceDiagram
   Dev-->>W: commits on agent/<topic>-<id>
   W->>GH: push (deploy key), open PR (App bot token, else PR token)
   loop up to 3 rounds
+    W->>GH: fetch; conflicts with the fresh base? sync turn first (merge commit)
     W->>Rev: review git diff base...HEAD
     Rev-->>W: JSON verdict + findings
     W->>GH: comment review on the PR
@@ -472,8 +473,55 @@ branch left by an earlier job is kept if it's ahead, and pushed), and reuses the
 up by head branch; with none, a compare link: it never opens a new PR). There's no first dev turn: review
 round 1 looks at the branch tip, told it's a continued PR, with the PR's last review or comment (cut at
 3,000 characters) and its current description. `git merge-tree` checks for conflicts with the default
-branch; if any, the review prompt and a PR comment list the files (the job doesn't rebase). From there it's
-the usual fix/review loop. `--task` defaults to the task of the newest job on that PR or branch.
+branch; if any, a PR comment lists the files and the sync turn (below) runs before review round 1. From
+there it's the usual fix/review loop. `--task` defaults to the task of the newest job on that PR or branch.
+
+**Staying mergeable** (`lib/dev_job_sync.py`, a Runner mixin). Motivation: job fjwzoj (2026-12-01) fetched
+`origin/main` once at 18:06; PR #75 merged at 18:14; dev, review and the "Merge, then /deploy" message all
+used the stale base, so the reviewer approved a PR that already conflicted in 6 files.
+- **Fresh base.** Before every review round and before reporting done, the runner fetches `origin` and runs
+  `git merge-tree` of the branch into `origin/<default>` as it is now (`job["base_sha"]`: the base it last
+  checked). Every review prompt ends with a `Merge check:` line.
+- **Sync turn.** On a conflict: a fresh dev session with `lib/dev-job-sync.md`: `git merge <base_ref>` (a
+  merge commit; never rebase, reset or force-push), resolve keeping both sides' intent, run the repo's check,
+  commit. It's the only turn allowed to merge (`lib/dev-job-rules.md`). The runner checks the result itself
+  (base is an ancestor of HEAD, nothing conflicts, no half-done merge: aborted) and pushes it; on failure it
+  resets the branch to before the turn, so nothing half-done reaches the PR. A reply starting
+  `NEEDS DECISION:` stops for the owner. The next review prompt names the merge commit to check.
+- **Reviewers** (`lib/review-rules.md`): the diff is against the fresh base; a conflict is a blocker, never
+  approved.
+- **Final check.** If the base moved again after the last review and conflicts: one more sync turn and a
+  review of only the merge resolution (`lib/review-merge.md`: `git show --cc`, the diff against each parent,
+  `make validate`). Still not clean, or findings on the merge: the job ends `done` with verdict
+  `needs attention`, the conflicting files and the reason (`⚠️ Job <id> needs attention`), never
+  "Merge, then /deploy".
+
+**PR conflicts card** (`lib/pr_sync.py`): for PRs that wait for the owner after their job.
+
+```mermaid
+flowchart LR
+  ev["job ends (any outcome)<br/>or bridge starts (wake)"] --> scan["fetch + git merge-tree<br/>open agent/* PRs vs origin/main"]
+  scan -->|"new: PR + base commit not sent yet,<br/>no job queued/running on it"| card["⚠️ one card: PR, files,<br/>likely cause · Sync #N / Sync All / Ignore"]
+  card -->|"tap (Lambda: owner check,<br/>activity log)"| br["bridge: pr_sync.tap"]
+  br --> job["sync job per PR (queue):<br/>sync turn + merge-only review"]
+  job --> done["✅ PR #N synced / ⚠️ needs attention"]
+```
+
+- **When.** Only on events while the host is up anyway: `dev_jobs.run_job` after every job, and the chat
+  bridge's start. No timer, no wake, and it never touches the idle marker (`lib/idle_stop.py`).
+- **Check.** A local `git merge-tree` after a fetch, not GitHub's `mergeable` (computed lazily, often
+  `null` right after a push). The likely cause is the newest first-parent commit on the default branch since
+  the PR's merge-base that touches a conflicting file (`#75 <title>` for a GitHub merge).
+- **Dedup.** `~/.local/state/remote-agent/pr-sync.json` (file lock: worker and bridge both scan) keeps the
+  base commit each PR was sent for; the same PR and base never twice; a PR that is clean, merged or closed
+  again is forgotten.
+- **Taps.** `chat:sync:<card>:<N|all>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
+  (allowlisted user, strict pattern). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
+  user again) and keeps the other PRs' buttons; Ignore queues nothing. Both are recorded with
+  `record_activity` (the activity log of PR #76; until its `activity.py` is in the Lambda's `src/` the event
+  is only printed to CloudWatch). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
+  agent and account, runs only the sync turn, a merge-only review and the final check, and ends
+  `✅ PR #N synced` + "Ready to merge." (or `merges cleanly` when there was nothing to do).
 
 **Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has

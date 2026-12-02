@@ -10,6 +10,9 @@ questions: make sensible choices and say what you chose in your final reply.
   describe its deployment. Your CLI may load one of them on its own; read the others yourself.
 - Commit your work on this branch with clear messages. Don't push, switch branches, merge, rebase onto
   other branches, or touch the default branch: the job runner pushes and opens the PR.
+- One exception: a sync turn. When the runner's prompt says it is a sync turn, `git merge` of the default
+  branch it names is allowed in that turn only, as a merge commit (never a rebase, reset or force-push),
+  and its reply follows that prompt instead of the PR description format. Every other rule still applies.
 - Never deploy, apply Terraform, start/stop infrastructure, or change scheduled tasks.
 - Don't call other agent CLIs such as codex or claude; your own subagents are fine. (agent-dev and
   agentctl count too; in this job they're all blocked anyway.)

@@ -7,7 +7,7 @@ host/bin/agent-dev). Real git against a local bare "origin"; fake GitHub, Telegr
   replaces the job's own error
 - --continue: the existing agent/* branch is checked out (no new branch, no first dev round), its open
   PR is reused (by number or by head branch; never a new PR), review round 1 says it's a continued PR
-  with the PR's last comment and any conflict with the default branch; non-agent/* branches, the
+  with the PR's last comment (a conflicting branch: test_dev_jobs_sync); non-agent/* branches, the
   default branch, forks and closed PRs are refused; agent-dev defaults --task to the earlier job's
 """
 
@@ -69,6 +69,11 @@ class GitJobTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         p = mock.patch.object(dev_jobs.os, "killpg", lambda pid, sig: None)
+        p.start()
+        self.addCleanup(p.stop)
+        # The PR conflicts check after every job (lib/pr_sync.py) has its own tests: here, only that it ran.
+        self.scans = []
+        p = mock.patch.object(dev_jobs, "check_open_prs", lambda job, tg, chat: self.scans.append(job["id"]))
         p.start()
         self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()
@@ -309,21 +314,6 @@ class ContinueTest(GitJobTest):
         self.assertEqual(job["compare_url"], f"https://github.com/owner/repo/compare/main...{self.BRANCH}")
         self.assertEqual(self.gh.calls, [("open_pr_for", self.BRANCH)])  # no PR opened, no comments
         self.assertIn("There's no PR description yet.", self.calls[0][0])
-
-    def test_conflicts_with_the_default_branch_are_reported_not_fatal(self):
-        self.sh(self.clone, "switch", "--quiet", "-c", "tmp", f"origin/{self.BRANCH}")
-        (self.clone / "f.txt").write_text("branch version\n")
-        self.sh(self.clone, "commit", "--quiet", "-am", "edit f on the branch")
-        self.sh(self.clone, "push", "--quiet", "origin", f"tmp:{self.BRANCH}")
-        self.sh(self.clone, "switch", "--quiet", "main")
-        (self.clone / "f.txt").write_text("main version\n")
-        self.sh(self.clone, "commit", "--quiet", "-am", "edit f on main")
-        self.sh(self.clone, "push", "--quiet", "origin", "main")
-        self.steps = [REVIEW_APPROVE]
-        job = self.run_job(continues={"pr": 49})
-        self.assertEqual(job["status"], "done")
-        self.assertIn("The branch conflicts with origin/main in: f.txt", self.calls[0][0])
-        self.assertIn("conflicts with `main` in: `f.txt`", self.gh.comments()[0])
 
     def test_a_local_branch_ahead_of_origin_is_kept_and_pushed(self):
         self.sh(self.clone, "branch", self.BRANCH, f"origin/{self.BRANCH}")

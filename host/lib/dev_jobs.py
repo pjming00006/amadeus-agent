@@ -30,6 +30,9 @@ Deployment, see lib/dev-job-rules.md); a reply without it is wrapped, never a re
 It never merges, never pushes the default branch and never deploys: the owner
 merges the PR and runs /deploy.
 
+Mergeable: lib/dev_job_sync.py (sync turns against the fresh default branch, "needs attention"); after every
+job, lib/pr_sync.py checks the repo's open agent/* PRs for new conflicts.
+
 Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). A timeout or usage limit in
 an agent turn is salvaged before cleanup (Runner.salvage()), and agent-dev --continue starts a job on
 an existing agent/* branch and PR at review round 1; both are described in lib/dev_job_recovery.py.
@@ -67,10 +70,12 @@ from telegram_format import notice  # same directory
 from dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
                         has_pr_sections, parse_review, pr_body)
 # Salvage/continue helpers; re-exported for bin/agent-dev and tests (dev_jobs.parse_continue_ref, ...).
-from dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, check_job_branch,  # noqa: F401
-                              continue_hint, continued_comment, continued_review_prompt, continues_label,
-                              find_earlier_job, is_ancestor, merge_conflicts, new_job, origin_from_env,
-                              parse_continue_ref, salvage_comment, uncommitted_files)
+from dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, SalvageSteps,  # noqa: F401
+                              check_job_branch, continue_hint, continued_comment, continued_review_prompt,
+                              continues_label, find_earlier_job, is_ancestor, merge_conflicts, new_job,
+                              origin_from_env, parse_continue_ref, salvage_comment, uncommitted_files)
+# Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
+from dev_job_sync import NeedsAttention, SyncSteps, files_line
 import job_failures  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -292,6 +297,8 @@ def remove_checkouts(job, note=log):
 # both agents to read.
 DEV_RULES_FILE = RA_ROOT / "lib/dev-job-rules.md"
 REVIEW_RULES_FILE = RA_ROOT / "lib/review-rules.md"
+# Prompts of the sync steps (lib/dev_job_sync.py): the sync turn and the review of a merge resolution.
+PROMPT_FILES = {"sync": RA_ROOT / "lib/dev-job-sync.md", "review_merge": RA_ROOT / "lib/review-merge.md"}
 
 
 def load_rules(path, **values):
@@ -302,23 +309,31 @@ def load_rules(path, **values):
     return text
 
 
-class Runner:
+class Runner(SalvageSteps, SyncSteps):
     def __init__(self, job, tg, chat_id):
         self.job, self.tg, self.chat_id = job, tg, chat_id
         self.deadline = time.monotonic() + JOB_TIMEOUT
         self.logf = (JOBS_DIR / f"{job['id']}.log").open("a")
-        # Where the job is, for salvage(): phase ("dev" | "review" | "fix", round), the dev worktree,
+        # Where the job is, for salvage(): phase ("dev" | "review" | "fix" | "sync", round), the dev worktree,
         # the PR client, the last PR description and review result.
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
+        self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
+        self.dev_rules = self.review_rules = self.review_session = None
+
+    def _git(self, cwd, *args, check=True):
+        return git(cwd, *args, check=check)
+
+    def load(self, name, **values):
+        return load_rules(PROMPT_FILES[name], **values)
 
     def note(self, msg):
         self.logf.write(f"[{now_iso()}] {msg}\n")
         self.logf.flush()
         log(f"job {self.job['id']}: {msg.splitlines()[0] if msg else ''}")
 
-    def tell(self, title, *lines, emoji="🛠"):
-        """A job update for the owner: "<emoji> Job <id> <title>" + "Label: value" lines (telegram_format)."""
-        msg = notice(f"Job {self.job['id']} {title}", *lines)
+    def tell(self, title, *lines, emoji="🛠", head=None):
+        """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (telegram_format)."""
+        msg = notice(head or f"Job {self.job['id']} {title}", *lines)
         self.note(msg)
         if self.tg and self.chat_id:
             self.tg.send(self.chat_id, f"{emoji} {msg}")
@@ -414,8 +429,9 @@ class Runner:
             branch = f"agent/{slugify(job.get('title') or job['task'])}-{job['id']}"
             git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
         share_venv(repo_dir, dev_dir)
-        self.update(branch=branch, base=base)
+        self.update(branch=branch, base=base, base_sha=git(repo_dir, "rev-parse", base_ref))
         self.dev_dir, self.base_ref, self.gh = dev_dir, base_ref, gh
+        self.repo_dir, self.review_dir, self.base, self.branch = repo_dir, review_dir, base, branch
         identity = auth.git_identity()
         if identity:
             try:
@@ -433,15 +449,19 @@ class Runner:
             dev_rules = agent_memory.with_memory(job["agent"], dev_rules)
         except Exception as e:  # noqa: BLE001
             self.note(f"shared memory section skipped: {e}")
-        pr_number, conflicts, last_comment = None, None, None
+        self.dev_rules = dev_rules
+        self.review_rules = load_rules(REVIEW_RULES_FILE, branch=branch, repo=gh_repo, base_ref=base_ref)
+        pr_number, last_comment = None, None
         if cont:
-            # Continued PR: no first dev round; review the branch as it stands (module docstring).
-            conflicts = merge_conflicts(dev_dir, base_ref)
+            # Continued PR: no first dev round; review the branch as it stands (module docstring), after a sync
+            # turn if it conflicts with the default branch (ensure_synced before round 1).
             if pr:
                 pr_number, summary = pr["number"], pr.get("body") or ""
                 self.update(pr_url=pr["html_url"], pr_number=pr_number)
-                last_comment = self.pr_last_comment(gh, pr_number)
-                self.pr_comment(pr_number, continued_comment(job, base, conflicts))
+                self.pr_number = pr_number
+                if not job.get("sync"):
+                    last_comment = self.pr_last_comment(gh, pr_number)
+                    self.pr_comment(pr_number, continued_comment(job, base, merge_conflicts(dev_dir, base_ref)))
             else:
                 summary = ""
                 self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
@@ -461,39 +481,37 @@ class Runner:
                 if extract_pr_body(summary) is None:
                     self.note("dev reply lacks the PR body headings; wrapping it under ## What")
                 pr = gh.open_pr(branch, base, job.get("title") or job["task"][:70], pr_body(summary, job))
-                pr_number = pr["number"]
+                pr_number = self.pr_number = pr["number"]
                 self.update(pr_url=pr["html_url"], pr_number=pr_number)
             else:
                 self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
+        if job.get("sync"):
+            return self.run_sync_job()
         self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
 
-        review_session, verdict = None, None
-        review_rules = load_rules(REVIEW_RULES_FILE, branch=branch, repo=gh_repo, base_ref=base_ref)
+        verdict = None
         for rnd in range(1, MAX_ROUNDS + 1):
             self.update(round=rnd)
-            # Fresh checkout of the branch tip for the reviewer, so it can't see or keep dev leftovers.
-            git(repo_dir, "worktree", "remove", "--force", str(review_dir), check=False)
-            git(repo_dir, "worktree", "add", "--quiet", "--detach", str(review_dir), branch)
-            share_venv(repo_dir, review_dir)
+            # The fresh default branch: a sync turn first when the branch conflicts with it (lib/dev_job_sync.py).
+            sync = self.ensure_synced(rnd)
+            self.review_checkout()
             if rnd == 1 and cont:
-                ask = continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, conflicts,
-                                              MAX_ROUNDS)
+                ask = continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, MAX_ROUNDS)
             elif rnd == 1:
                 ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
                        f"PR description by the dev agent:\n{summary}")
             else:
                 ask = (f"Review round {rnd} of {MAX_ROUNDS}: the dev agent pushed fixes for your findings. "
                        f"Review the whole change again (git diff {base_ref}...HEAD). Dev agent says:\n{summary}")
+            ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
             self.phase = ("review", rnd)
-            review_session, review = self.agent_turn(review_session, ask, review_dir, review_rules, readonly=True)
-            self.update(review_session=review_session)
+            self.review_session, review = self.agent_turn(self.review_session, ask, review_dir, self.review_rules,
+                                                          readonly=True)
+            self.update(review_session=self.review_session)
             self.note(f"review {rnd}:\n{review}")
-            result = parse_review(review)
-            self.result = result
+            result = self.post_review(rnd, review)
             verdict = result["verdict"]
             self.update(verdict=verdict)
-            if gh and pr_number:
-                gh.comment(pr_number, format_review(rnd, result))
             if verdict == "approve":
                 self.tell(f"review {rnd} approved", emoji="✅")
                 break
@@ -513,8 +531,24 @@ class Runner:
             self.note(f"dev fix {rnd}:\n{summary}")
             self.publish_fix(dev_dir, branch, head, gh, pr_number, summary)
             self.summary = summary
+        if verdict == "approve":
+            self.final_check()  # the default branch may have moved since the last round (lib/dev_job_sync.py)
         self.phase = None
         return verdict, result
+
+    def review_checkout(self):
+        """A fresh checkout of the branch tip for the reviewer, so it can't see or keep dev leftovers."""
+        git(self.repo_dir, "worktree", "remove", "--force", str(self.review_dir), check=False)
+        git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
+        share_venv(self.repo_dir, self.review_dir)
+
+    def post_review(self, rnd, review):
+        """Parse a review reply, keep it for salvage() and post it on the PR. -> the parsed review."""
+        result = parse_review(review)
+        self.result = result
+        if self.gh and self.pr_number:
+            self.gh.comment(self.pr_number, format_review(rnd, result))
+        return result
 
     def checkout_continued(self, repo_dir, gh, base, dev_dir):
         """A continued job's worktree on the existing branch (job["continues"]); returns (branch, open PR or None).
@@ -630,65 +664,6 @@ class Runner:
         except Exception as e:  # noqa: BLE001
             self.note(f"couldn't update the PR description: {str(e)[:300]}")
 
-    # --- Salvage after a timeout / usage limit (module docstring) ---
-
-    def salvage(self, err):
-        """After a timeout or usage limit (err.reason) in an agent turn: push what the dev agent committed
-        since the last push (never its uncommitted files), and tell the PR. Returns what was done, for the
-        failure message, or None when there was nothing to salvage. Never raises."""
-        if getattr(err, "reason", None) not in ("timeout", "limited") or not self.phase:
-            return None
-        phase, rnd = self.phase
-        job, facts, pushed = self.job, [], 0
-        try:
-            if phase != "review" and self.dev_dir:
-                pushed = self.push_unpushed()
-                facts.append(f"Pushed {pushed} commit(s) to {job['branch']}." if pushed else "Nothing new to push.")
-        except Exception as e:  # noqa: BLE001
-            self.note(f"salvage push failed: {str(e)[:300]}")
-            facts.append("Couldn't push the unpushed commits; the local branch is kept on the host.")
-        try:
-            if phase != "review" and self.dev_dir:
-                dirty = uncommitted_files(self.dev_dir)
-                if dirty:
-                    facts.append(f"{dirty} uncommitted file(s) discarded.")
-        except Exception as e:  # noqa: BLE001
-            self.note(f"salvage status failed: {str(e)[:300]}")
-        try:
-            if pushed and not job.get("pr_url") and not job.get("compare_url"):
-                self.update(compare_url=f"https://github.com/{self.gh_repo()}/compare/{job['base']}...{job['branch']}")
-            pr_number = job.get("pr_number")
-            if pr_number:
-                why = "timed out" if err.reason == "timeout" else "stopped at the usage limit"
-                if pushed and phase == "fix":
-                    note = (f"⚠️ Dev job {job['id']} {why} during fix round {rnd}: {pushed} commit(s) from that "
-                            "round were pushed, but this description is from before them. See the last comment.")
-                    try:
-                        self.gh.update_pr_body(pr_number, pr_body(self.summary, job, note=note))
-                        self.note("PR description refreshed with the salvage note")
-                    except Exception as e:  # noqa: BLE001
-                        self.note(f"couldn't update the PR description: {str(e)[:300]}")
-                result_round = rnd if phase == "fix" else rnd - 1
-                if self.pr_comment(pr_number, salvage_comment(job, err.reason, phase, rnd, facts,
-                                                              self.result if result_round else None, result_round)):
-                    facts.append("Comment posted on the PR.")
-        except Exception as e:  # noqa: BLE001
-            self.note(f"salvage: {str(e)[:300]}")
-        summary = " ".join(facts) or None
-        if summary:
-            self.note(f"salvage: {summary}")
-        return summary
-
-    def push_unpushed(self):
-        """Push the job branch if it has commits that aren't on origin yet; returns how many."""
-        branch = self.job["branch"]
-        remote = f"refs/remotes/origin/{branch}"
-        since = remote if git(self.dev_dir, "rev-parse", "--verify", "--quiet", remote, check=False) else self.base_ref
-        count = int(git(self.dev_dir, "rev-list", "--count", f"{since}..refs/heads/{branch}") or 0)
-        if count:
-            git(self.dev_dir, "push", "--quiet", "-u", "origin", branch)
-        return count
-
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
 
@@ -700,8 +675,10 @@ class Runner:
 # --- Reviews on the PR (PR bodies and verdict parsing: lib/dev_job_pr.py) --------
 
 def format_review(rnd, result):
+    """rnd: the review round, or "merge" for a review of a merge resolution (lib/dev_job_sync.py)."""
     head = {"approve": "✅ Approve", "changes": "🔁 Changes requested"}.get(result["verdict"], "❓ No verdict")
-    return f"**Reviewer agent, round {rnd}/{MAX_ROUNDS}: {head}**\n\n" + format_findings(result)
+    where = "merge resolution" if rnd == "merge" else f"round {rnd}/{MAX_ROUNDS}"
+    return f"**Reviewer agent, {where}: {head}**\n\n" + format_findings(result)
 
 
 # --- Worker ------------------------------------------------------------------
@@ -732,12 +709,24 @@ def run_job(job, tg, default_chat):
         status = "done"
         target = job.get("pr_url") or job.get("compare_url")
         runner.update(status=status, finished=now_iso())
-        if verdict == "approve":
+        pr = f"PR #{job['pr_number']}" if job.get("pr_number") else "The branch"
+        if job.get("sync"):  # lib/pr_sync.py's sync job
+            clean = verdict == "clean"
+            runner.tell(None, ("Job", job["id"]), ("Link", target), "Nothing to sync. " * clean + "Ready to merge.",
+                        emoji="✅", head=f"{pr} merges cleanly" if clean else f"{pr} synced")
+        elif verdict == "approve":
             runner.tell("done", ("Review", f"approved after {job['round']} round(s)"), ("Link", target),
                         "Merge, then /deploy.", emoji="✅")
         else:
             runner.tell("done with findings", ("Review", f"still has findings after {MAX_ROUNDS} rounds"),
                         ("Link", target), f"{format_findings(result)[:2500]}", emoji="⚠️")
+    except NeedsAttention as e:
+        # Done, but not mergeable without the owner (lib/dev_job_sync.py): never "Merge, then /deploy".
+        runner.update(status="done", verdict="needs attention", attention=str(e), conflicts=e.files,
+                      finished=now_iso())
+        runner.tell("needs attention", ("Reason", str(e)), ("Conflicts", files_line(e.files) if e.files else None),
+                    ("Link", job.get("pr_url") or job.get("compare_url")),
+                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️")
     except Cancelled:
         runner.update(status="cancelled", finished=now_iso())
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
@@ -760,6 +749,16 @@ def run_job(job, tg, default_chat):
         runner.cleanup()
         ACTIVE_FILE.unlink(missing_ok=True)
         (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
+    check_open_prs(job, tg, default_chat)
+
+
+def check_open_prs(job, tg, default_chat):
+    """After every job, any outcome: the repo's open agent/* PRs that newly conflict (lib/pr_sync.py). Never raises."""
+    try:
+        import pr_sync  # same directory; lazily, so a bug there can't stop the worker
+        pr_sync.scan(job["repo"], tg, job.get("chat_id") or default_chat)
+    except Exception as e:  # noqa: BLE001
+        log(f"PR conflict check after job {job.get('id')}: {e!r}")
 
 
 def code_hash():

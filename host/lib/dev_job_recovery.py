@@ -12,15 +12,16 @@ lib/dev_jobs.py the job checks out that existing agent/* branch (never the defau
 is looked up on GitHub, same repo only, open only), reuses its open PR (looked up by head branch;
 none open: a compare link, never a new PR) and starts at review round 1 of the branch tip. The first
 review prompt says it's a continued PR and carries the PR's last comment; if the branch conflicts
-with the default branch (git merge-tree), the prompt and a PR comment say so (no rebase, no failure).
+with the default branch (git merge-tree), a PR comment says so and the job's sync turn
+(lib/dev_job_sync.py) merges the default branch in before that review.
 
 Retry (lib/job_failures.py, the owner's Retry tap on a failed job): the same task again as a new job,
 continuing the failed job's branch when it is on origin (branch_on_origin), else from scratch.
 
 Here: the --continue ref checks, the git queries (ancestry, conflicts, uncommitted files, a branch on
-origin), the PR comments and prompts for both, and new_job() (the one place a job record is made:
-agent-dev start and retry; origin_from_env() for the queuing chat conversation). The Runner steps that use
-them (salvage, push_unpushed, checkout_continued) stay in dev_jobs.py.
+origin), the PR comments and prompts for both, new_job() (the one place a job record is made:
+agent-dev start and retry; origin_from_env() for the queuing chat conversation), and SalvageSteps, the
+Runner's salvage() and push_unpushed() (a mixin; checkout_continued stays in dev_jobs.py).
 """
 
 import os
@@ -30,7 +31,7 @@ import string
 import subprocess
 from datetime import datetime, timezone
 
-from dev_job_pr import extract_pr_body, format_findings  # same directory
+from dev_job_pr import extract_pr_body, format_findings, pr_body  # same directory
 
 # Branches a job may work on (new ones are named agent/<slug>-<id>; --continue takes only these).
 JOB_BRANCH_PREFIX = "agent/"
@@ -120,11 +121,14 @@ def is_ancestor(cwd, older, newer):
     return p.returncode == 0
 
 
-def merge_conflicts(cwd, base_ref):
-    """Files that conflict when HEAD is merged into base_ref ([] if none), or None when git can't tell
+def merge_conflicts(cwd, base_ref, head="HEAD"):
+    """Files that conflict when `head` is merged into base_ref ([] if none), or None when git can't tell
     (git merge-tree --write-tree needs git >= 2.38). Changes nothing: no worktree, no refs."""
-    p = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", base_ref, "HEAD"],
-                       cwd=cwd, capture_output=True, text=True, timeout=300)
+    try:
+        p = subprocess.run(["git", "merge-tree", "--write-tree", "--name-only", "--no-messages", base_ref, head],
+                           cwd=cwd, capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if p.returncode not in (0, 1):
         return None
     files = []
@@ -133,6 +137,13 @@ def merge_conflicts(cwd, base_ref):
             break
         files.append(line.strip())
     return files if p.returncode == 1 else []
+
+
+def merge_in_progress(cwd):
+    """True while a `git merge` in `cwd` waits for its conflicts to be resolved (MERGE_HEAD exists)."""
+    p = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"], cwd=cwd, capture_output=True,
+                       text=True, timeout=300)
+    return p.returncode == 0
 
 
 def uncommitted_files(cwd):
@@ -152,7 +163,9 @@ def salvage_comment(job, reason, phase, rnd, facts, result, result_round):
     """PR comment after a timeout / usage limit: where it stopped, what was pushed, the last findings."""
     why = "Timed out" if reason == "timeout" else "Stopped at the usage limit"
     where = {"dev": "the first dev round", "fix": f"fix round {rnd} after review round {rnd}",
-             "review": f"review round {rnd}"}[phase]
+             "review": f"review round {rnd}",
+             "sync": "the final merge of the default branch" if rnd == "final" else
+             f"the merge of the default branch before review round {rnd}"}[phase]
     out = [f"**Dev job {job['id']}: {why} during {where}**", "", *facts]
     if continue_hint(job):
         out += ["", f"To finish it, a new job can continue this PR: `{continue_hint(job)}`"]
@@ -167,22 +180,81 @@ def continued_comment(job, base, conflicts):
            "Review round 1 looks at the branch as it is now, then the usual fix and review rounds."]
     if conflicts:
         out += ["", f"⚠️ The branch conflicts with `{base}` in: " + ", ".join(f"`{f}`" for f in conflicts[:20])
-                + ". The job doesn't rebase; resolve it before merging."]
+                + f". The job merges `{base}` into it first (a merge commit, no rebase), then reviews."]
     return "\n".join(out)
 
 
-def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, conflicts, rounds):
+def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, rounds):
     """The first review prompt of a continued job: no dev round ran, so it says where the work came from."""
     where = f"branch `{branch}`" + (f" (PR #{pr_number})" if pr_number else "")
     parts = [f"Task the change is for:\n{job['task']}",
              f"Review round 1 of {rounds}. This is a continued PR: {where} already has work from an earlier "
              "job (which may have stopped mid-fix) or by hand. Review the whole change as it stands now "
              f"(git diff {base_ref}...HEAD), including whether it does the whole task."]
-    if conflicts:
-        parts.append(f"The branch conflicts with {base_ref} in: {', '.join(conflicts)}. The job doesn't rebase; "
-                     "mention it in your summary, but it isn't a finding by itself.")
     if pr_number:
         parts.append(f"Last comment on the PR:\n{last_comment}" if last_comment else "The PR has no comments yet.")
     body = extract_pr_body(summary) or (summary or "").strip()
     parts.append(f"Current PR description:\n{body}" if body else "There's no PR description yet.")
     return "\n\n".join(parts)
+
+
+class SalvageSteps:
+    """The Runner's salvage after a timeout / usage limit (module docstring). Needs from the Runner: job, phase,
+    dev_dir, base_ref, gh, summary, result, _git(), note(), update(), gh_repo(), pr_comment()."""
+
+    def salvage(self, err):
+        """After a timeout or usage limit (err.reason) in an agent turn: push what the dev agent committed
+        since the last push (never its uncommitted files), and tell the PR. Returns what was done, for the
+        failure message, or None when there was nothing to salvage. Never raises."""
+        if getattr(err, "reason", None) not in ("timeout", "limited") or not self.phase:
+            return None
+        phase, rnd = self.phase
+        job, facts, pushed = self.job, [], 0
+        try:
+            if phase != "review" and self.dev_dir:
+                pushed = self.push_unpushed()
+                facts.append(f"Pushed {pushed} commit(s) to {job['branch']}." if pushed else "Nothing new to push.")
+        except Exception as e:  # noqa: BLE001
+            self.note(f"salvage push failed: {str(e)[:300]}")
+            facts.append("Couldn't push the unpushed commits; the local branch is kept on the host.")
+        try:
+            if phase != "review" and self.dev_dir:
+                dirty = uncommitted_files(self.dev_dir)
+                if dirty:
+                    facts.append(f"{dirty} uncommitted file(s) discarded.")
+        except Exception as e:  # noqa: BLE001
+            self.note(f"salvage status failed: {str(e)[:300]}")
+        try:
+            if pushed and not job.get("pr_url") and not job.get("compare_url"):
+                self.update(compare_url=f"https://github.com/{self.gh_repo()}/compare/{job['base']}...{job['branch']}")
+            pr_number = job.get("pr_number")
+            if pr_number:
+                why = "timed out" if err.reason == "timeout" else "stopped at the usage limit"
+                if pushed and phase == "fix":
+                    note = (f"⚠️ Dev job {job['id']} {why} during fix round {rnd}: {pushed} commit(s) from that "
+                            "round were pushed, but this description is from before them. See the last comment.")
+                    try:
+                        self.gh.update_pr_body(pr_number, pr_body(self.summary, job, note=note))
+                        self.note("PR description refreshed with the salvage note")
+                    except Exception as e:  # noqa: BLE001
+                        self.note(f"couldn't update the PR description: {str(e)[:300]}")
+                result_round = rnd if phase == "fix" else (rnd - 1 if isinstance(rnd, int) else 0)
+                if self.pr_comment(pr_number, salvage_comment(job, err.reason, phase, rnd, facts,
+                                                              self.result if result_round else None, result_round)):
+                    facts.append("Comment posted on the PR.")
+        except Exception as e:  # noqa: BLE001
+            self.note(f"salvage: {str(e)[:300]}")
+        summary = " ".join(facts) or None
+        if summary:
+            self.note(f"salvage: {summary}")
+        return summary
+
+    def push_unpushed(self):
+        """Push the job branch if it has commits that aren't on origin yet; returns how many."""
+        branch = self.job["branch"]
+        remote = f"refs/remotes/origin/{branch}"
+        since = remote if self._git(self.dev_dir, "rev-parse", "--verify", "--quiet", remote, check=False) else self.base_ref
+        count = int(self._git(self.dev_dir, "rev-list", "--count", f"{since}..refs/heads/{branch}") or 0)
+        if count:
+            self._git(self.dev_dir, "push", "--quiet", "-u", "origin", branch)
+        return count
