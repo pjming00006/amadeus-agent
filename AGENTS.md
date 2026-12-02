@@ -32,6 +32,8 @@ host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usag
 host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_sync.py)
 host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir,
                             account_dir, share_into)
+host/lib/needrestart.conf   -> /etc/needrestart/conf.d (agentctl install): needrestart never restarts our units;
+                            host apt-get runs only via agentctl apt_get / mcp_runtime.apt_get (NEEDRESTART_MODE=l)
 host/lib/accounts.py        main/alt accounts: the one (provider, account) -> env resolver (CLAUDE_CONFIG_DIR,
                             CODEX_HOME via provider.sh ACCOUNT_ENV/ACCOUNT_DIR), pick/from_env, logged_in.
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
