@@ -53,11 +53,12 @@ class EmailBase(Base):
     def setUp(self):
         super().setUp()
         lambda_modules()
-        self.tg = []         # (method, params) the Lambda sent to Telegram
+        self.api = support.FakeBotAPI()
+        self.tg = self.api.calls  # (method, params) the Lambda sent to Telegram
         self.queued = []     # bodies the Lambda queued for the bridge
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY,
                             f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
-        patches = [(h, "telegram_api", self.fake_telegram), (h, "ssm", self.ssm),
+        patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
                    (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG})]
         for mod, k, v in patches:
@@ -69,10 +70,6 @@ class EmailBase(Base):
         self.addCleanup(env.stop)
         self.setup_files()
         ra.write_private(ra.path("approval.key"), KEY + "\n")
-
-    def fake_telegram(self, method, **params):
-        self.tg.append((method, params))
-        return {"ok": True, "result": {"message_id": len(self.tg)}}
 
     def wire_lambda(self):
         """ra-email's invoke_bot -> the Lambda's direct-invoke handler (as boto3 would)."""
@@ -241,6 +238,16 @@ class ApprovalTest(EmailBase):
         self.assertTrue(os.path.exists(ra.draft_file(did, "used.json")))
         self.assertFalse(os.path.exists(ra.draft_file(did)))
         self.assertEqual(self.log_events()[-3:], ["approved", "attempt", "sent"])
+
+    def test_request_chat_is_stored_and_the_notice_follows_it(self):
+        with mock.patch.dict(os.environ, {"RA_CHAT_ID": "-1001"}):
+            did, dh, text = self.propose()
+        self.assertEqual(self.bot.proposals()[-1]["chat"], -1001)
+        self.assertEqual(json.loads(pathlib.Path(ra.draft_file(did)).read_text())["chat"], -1001)
+        code, result, err = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 0, err)
+        notice, = [c["email_notice"] for c in self.bot.calls if "email_notice" in c]
+        self.assertEqual(notice["chat"], -1001)
 
     def refused(self, token, want):
         code, result, _ = self.approve(token)

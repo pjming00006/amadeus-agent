@@ -1,10 +1,10 @@
 """Telegram approval for emails to people off the ra-email allowlist (host/bin/ra-email).
 
 The host's root-only `ra-email` freezes such an email as a draft and asks this function to show it:
-  {"email_proposal": {"id", "hash", "text"}}   direct invoke: send `text` (the draft's preview, rendered
+  {"email_proposal": {"id", "hash", "text", "chat"?}}  direct invoke: send `text` (the draft's preview, rendered
                                                on the host) to the owner with Send / Send + allow 7 days /
                                                Discard buttons ("email:<s|a|d>:<id>:<hash>")
-  {"email_notice": {"text"}}                   direct invoke: the outcome after a send, for the owner
+  {"email_notice": {"text", "chat"?}}          direct invoke: the outcome after a send, for the owner
 
 A tap (handle_callback; the webhook secret and the user ID are already checked) on a button whose label is
 the one handle_proposal gives that action (KINDS "buttons"; the agent, with the bot token, could relabel
@@ -43,6 +43,14 @@ own signing domain:
   {"app_notice": {"text"}}                     direct invoke: the outcome, for the owner
   tap -> {"app_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
   which runs `ra-app --approval`.
+
+Which chat (approval_chat): every proposal and notice may carry "chat", the Telegram chat the owner asked from
+(RA_CHAT_ID on the host; the tool stores it with the request so the outcome notice follows). The agent sets its own
+environment, so it's untrusted: the message goes there only if it's an allowlisted user's private chat, or a group
+with an allowlisted member and no one else but the bot (getChatMember, getChatMemberCount). Otherwise, or when a
+check fails, it goes to the owner's private chat (owner_chat); a group with other people in it gets a short notice
+that the approval went there, without any of the request. Taps count in either chat (handle_callback checks the
+tapper, not the chat).
 
 Google Calendar changes (host/bin/ra-calendar: add, move or delete one event) the same way, in their own signing
 domain:
@@ -162,6 +170,61 @@ def owner_chat():
     return int(ids[0]) if ids else None
 
 
+MEMBER_STATUSES = {"creator", "administrator", "member"}
+OWNER_ONLY_GROUP = 2  # the owner and the bot
+
+
+def bot_result(method, **params):
+    """A Bot API call's "result", or None when it failed in any way (a 400 for an unknown chat raises)."""
+    try:
+        r = h.telegram_api(method, **params)
+    except Exception as e:  # noqa: BLE001
+        print(f"{method} failed: {e.__class__.__name__}")
+        return None
+    return r.get("result") if isinstance(r, dict) and r.get("ok") else None
+
+
+def is_member(chat, user_id):
+    m = bot_result("getChatMember", chat_id=chat, user_id=int(user_id))
+    status = m.get("status") if isinstance(m, dict) else None
+    return status in MEMBER_STATUSES or (status == "restricted" and m.get("is_member") is True)
+
+
+def approval_chat(asked):
+    """Where a request from the chat `asked` (from the host: untrusted) is shown -> (chat, moved_from).
+    chat: `asked` if it's an allowlisted user's private chat, or a group holding an allowlisted user and the
+    bot only; else the owner's private chat (owner_chat, None when there is none). moved_from: the group the
+    request came from when it was moved because other people are in it (it gets a content-free notice).
+    The one place that decides the target chat: guests in a group (later) would be decided here too."""
+    owner = owner_chat()
+    chat = asked if type(asked) is int else None
+    if chat is None or chat == owner:
+        return owner, None
+    if chat > 0:  # a private chat: its ID is the user's
+        return (chat, None) if str(chat) in h.ALLOWED_USER_IDS else (owner, None)
+    if not any(is_member(chat, uid) for uid in sorted(h.ALLOWED_USER_IDS) if uid.isdigit()):
+        print(f"chat {chat}: no allowlisted member; using the owner's private chat")
+        return owner, None
+    count = bot_result("getChatMemberCount", chat_id=chat)
+    if type(count) is int and 0 < count <= OWNER_ONLY_GROUP:
+        return chat, None
+    print(f"chat {chat}: {count} members; using the owner's private chat")
+    return owner, (chat if type(count) is int else None)
+
+
+MOVED_NOTICE = notice("↪️ Approval sent to your private chat", ("Reason", "this group has other members."))
+
+
+def tell_moved(group):
+    """The content-free notice in a group whose request went to the private chat (best effort)."""
+    if not group:
+        return
+    try:
+        h.telegram_send(group, MOVED_NOTICE)
+    except Exception as e:  # noqa: BLE001 (the request itself is shown already)
+        print(f"moved notice to {group} failed: {e.__class__.__name__}")
+
+
 def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
@@ -175,7 +238,7 @@ def handle_proposal(req, kind="email"):
     if not (isinstance(did, str) and ID_RE.fullmatch(did) and isinstance(dh, str) and HASH_RE.fullmatch(dh)
             and isinstance(text, str) and text.strip() and utf16_len(text) <= TG_MAX):
         return {"ok": False, "error": f"bad {kind}_proposal"}
-    chat = owner_chat()
+    chat, moved_from = approval_chat(req.get("chat"))
     if not chat:
         return {"ok": False, "error": "no Telegram user is allowlisted"}
     buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
@@ -184,15 +247,16 @@ def handle_proposal(req, kind="email"):
     r = h.telegram_send(chat, text, title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
         return {"ok": False, "error": f"Telegram refused the message: {(r or {}).get('description')}"}
-    print(f"{kind} request {did} shown to the owner")
+    tell_moved(moved_from)
+    print(f"{kind} request {did} shown to the owner in chat {chat}")
     return {"ok": True, "message_id": r["result"].get("message_id")}
 
 
 def handle_notice(req):
     """Direct invoke from the host: the outcome of an approval (email_notice / drive_notice / app_notice /
-    calendar_notice)."""
+    calendar_notice), in the request's chat when approval_chat allows it (no group notice: the proposal gave it)."""
     text = (req or {}).get("text") if isinstance(req, dict) else None
-    chat = owner_chat()
+    chat = approval_chat(req.get("chat"))[0] if isinstance(req, dict) else owner_chat()
     if not isinstance(text, str) or not text.strip() or not chat:
         return {"ok": False, "error": "bad notice"}
     r = h.telegram_send(chat, text[:TG_MAX])

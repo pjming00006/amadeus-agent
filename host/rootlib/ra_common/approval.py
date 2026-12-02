@@ -8,6 +8,10 @@ domain, and the chat bridge hands the token to `sudo -n <tool> --approval`. chec
 signature and expiry; the tool then checks the request is pending, unchanged (request_hash) and that the owner
 saw exactly its preview (preview_sha of what Telegram reports), uses it up and carries it out.
 
+Which chat: request_chat() is the Telegram chat the agent's turn came from (RA_CHAT_ID, kept by sudo). The tool
+stores it in the request and sends it with the proposal and, via stored_chat(), with the outcome notice
+(with_chat). It's only a hint: the Lambda checks it (email_approval.approval_chat) before it sends there.
+
 Stdlib only, except invoke_bot(): it imports the system python3-boto3 lazily, after root_aws_environment().
 The tools pass in their own paths (tests point them elsewhere); nothing here reads one from the environment.
 """
@@ -29,6 +33,7 @@ REQUEST_ID = re.compile(r"[0-9a-f]{12}")
 REQUEST_HASH = re.compile(r"[0-9a-f]{32}")
 HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
 USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
+CHAT_ID = re.compile(r"-?[1-9][0-9]{0,19}").fullmatch
 
 
 class Lock:
@@ -112,6 +117,33 @@ def check_token(token, key, now, domain, actions, again="ask the agent to make t
     if token["exp"] > now + APPROVAL_TTL + 300:
         raise Refused("the approval's expiry is too far ahead")
     return token
+
+
+def request_chat(environ=None):
+    """The Telegram chat the agent's turn came from (RA_CHAT_ID: set by the chat bridge, kept through sudo by
+    env_keep), as an int, or None. Untrusted (the agent sets its own environment): the Lambda checks it."""
+    v = str((os.environ if environ is None else environ).get("RA_CHAT_ID") or "").strip()
+    return int(v) if CHAT_ID(v) else None
+
+
+def with_chat(body, chat):
+    """A proposal / notice body for the Lambda, with the request's chat when there is one."""
+    return dict(body, chat=chat) if chat is not None else body
+
+
+def stored_chat(token, request_file, read):
+    """The chat a pending request was made from ("chat" in its JSON), for the outcome notice after the tap;
+    None when the token names no readable request or it has no chat. Call it before the request is used up.
+    request_file(id) -> path, read(path) -> its text (the tool's own read_private)."""
+    rid = token.get("id") if isinstance(token, dict) else None
+    if not (isinstance(rid, str) and REQUEST_ID.fullmatch(rid)):
+        return None
+    try:
+        meta = json.loads(read(request_file(rid)))
+    except Exception:  # noqa: BLE001 (missing, damaged: the notice goes to the owner's private chat)
+        return None
+    chat = meta.get("chat") if isinstance(meta, dict) else None
+    return chat if type(chat) is int and CHAT_ID(str(chat)) else None
 
 
 def read_env_file(p):

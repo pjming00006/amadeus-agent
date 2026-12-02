@@ -157,7 +157,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, files, history  # noqa: E402
+from ra_common import activity, approval, files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
@@ -1745,12 +1745,15 @@ def propose(meta, ttl):
             fit_summary(meta, meta.pop("output"))
         else:
             fit_update(meta)
+        chat = approval.request_chat()
+        if chat is not None:
+            meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
         h = request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
         outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
-        invoke_bot({"app_proposal": {"id": rid, "hash": h, "text": preview}})
+        invoke_bot({"app_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
     except (OSError, Failed) as e:
         with Lock("pending"):
             if os.path.lexists(request_file(rid)):
@@ -1988,7 +1991,7 @@ def apply_approval(token, now=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed, rid = 0, "🧾 App request not done", None
+    code, failed, rid, chat = 0, "🧾 App request not done", None, None
     try:
         try:
             token = json.loads(stdin.read(4096))
@@ -1996,6 +1999,7 @@ def cmd_approval(stdin):
             raise Refused("not a well-formed approval") from None
         if isinstance(token, dict) and isinstance(token.get("id"), str) and REQUEST_ID.fullmatch(token["id"]):
             rid = token["id"]  # for the log only: which request a refused tap named (--history)
+        chat = approval.stored_chat(token, request_file, read_private)
         text, code = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:
         code, text = 1, f"{failed}: internal error ({e.__class__.__name__}: {e})"
@@ -2008,7 +2012,7 @@ def cmd_approval(stdin):
         outcome("approval-failed", reason=str(e)[:300], **({"request": rid} if rid else {}))
     notified = True
     try:
-        invoke_bot({"app_notice": {"text": text}})
+        invoke_bot({"app_notice": approval.with_chat({"text": text}, chat)})
     except Failed:
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))

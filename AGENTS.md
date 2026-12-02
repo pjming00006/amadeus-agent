@@ -146,7 +146,7 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             its reader), activity_event.py (its schema; byte-identical copy in the wake-bot
                             src/), text.py (hidden chars,
                             sizes), approval.py (Telegram-approved requests: lock, rate slot, signed tap check,
-                            Lambda invoke), google.py (OAuth setup with exact scopes, HTTP without redirects;
+                            Lambda invoke, request chat), google.py (OAuth setup with exact scopes, HTTP without redirects;
                             ra-calendar uses both, the older tools still have their own copies), history.py
                             (read-only --history/--status of approval requests from a tool's audit log). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
