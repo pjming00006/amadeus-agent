@@ -3,7 +3,8 @@ chat bridge's side), and ra-mail's heads-ups about refused mail.
 
 `ra-mail archive` (root, systemd remote-agent-mail-archive.timer) archives each new verified email into
 ~/mail/archive/ and, when one or more of them carry an owner's note (kind "forward": the text above the
-forward; kind "direct": the owner's own email, their text above any quoted reply), writes ONE spool file per run into
+forward; kind "direct": the owner's own email, their text above any quoted reply; kind "bcc": the owner's
+email to someone else with the bot Bcc'd, only their "Bot:" lines), writes ONE spool file per run into
 SPOOL (root:agent 0750, files 0640: the agent can read them but not write one, so it can't forge an
 "owner's note"). The bridge checks SPOOL after every SQS poll (tick) and runs each new file as one agent
 turn in the owner's chat (the first allowlisted Telegram user) through lib/unattended_turn.py, like a
@@ -81,7 +82,7 @@ def parse(text):
         if note:
             forwards.append({"id": f["id"], "note": note, "received": str(f.get("received") or "")[:40],
                              "path": str(f.get("path") or "")[:300],
-                             "kind": "direct" if f.get("kind") == "direct" else "forward"})
+                             "kind": f["kind"] if f.get("kind") in ("direct", "bcc") else "forward"})
     return {"id": str(v.get("id") or "")[:40], "forwards": forwards} if forwards else None
 
 
@@ -156,7 +157,8 @@ def quote(text):
 def prompt(batch):
     """The agent's prompt (lib/mail-turn.md filled in)."""
     fw = batch["forwards"]
-    kinds = {"direct": "the owner's own email to the bot", "forward": "forwarded"}
+    kinds = {"direct": "the owner's own email to the bot", "forward": "forwarded",
+             "bcc": "the owner's email to someone else, the bot Bcc'd; the note is their \"Bot:\" lines"}
     items = "\n\n".join(f"- Email {f['id']} ({kinds[f['kind']]}"
                         + (f", received {f['received']}" if f["received"] else "")
                         + f"), archived at {f['path']}\n  Owner's note:\n{quote(f['note'])}" for f in fw)
@@ -174,7 +176,7 @@ def task(batch):
 
 def label(batch):
     """The turn's title: "📨 Email from you" when every email in it is the owner's own, else forwarded."""
-    return DIRECT_LABEL if all(f["kind"] == "direct" for f in batch["forwards"]) else LABEL
+    return DIRECT_LABEL if all(f["kind"] in ("direct", "bcc") for f in batch["forwards"]) else LABEL
 
 
 # --- In the bridge ------------------------------------------------------------------------------

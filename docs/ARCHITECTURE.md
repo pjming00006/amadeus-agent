@@ -675,7 +675,7 @@ copy in `/usr/local/bin` (`python3 -I`, stdlib only), on the agent's sudoers lin
 flowchart LR
   agent["agent (user agent)"] -->|"sudo ra-mail list / show ID / mark-read ID"| rm["/usr/local/bin/ra-mail<br/>(root)"]
   rm -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail-modify.json · email-allowlist (owner = 1st)<br/>mail-seen.json · mail.log"]
-  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · messages.modify(-UNREAD)<br/>(archive only: labels.list/create · modify ra/ labels)"| gm["oauth2 / gmail.googleapis.com"]
+  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · profile · messages.modify(-UNREAD)<br/>(archive only: labels.list/create · modify ra/ labels)"| gm["oauth2 / gmail.googleapis.com"]
   rm -->|"forked before the token is loaded,<br/>drops to SUDO_UID, writes ~/mail/ID/"| wr["writer child<br/>(user agent)"]
   owner["owner (make shell)"] -->|"sudo ra-mail --setup"| sec
 ```
@@ -686,7 +686,8 @@ flowchart LR
   by: the token file is root 0600 in `/srv/agent/secrets` (the agent can't read it, and ra-mail never prints it or
   passes it to a child); every HTTP request goes through one function, `api()`, whose `check_request()` refuses
   everything except `POST oauth2.googleapis.com/token` (refresh/code grants), `GET users/me/messages` (list:
-  `labelIds`, `q`, `maxResults`, `pageToken`), `GET users/me/messages/<alnum id>` (`format=metadata|raw`) and
+  `labelIds`, `q`, `maxResults`, `pageToken`), `GET users/me/messages/<alnum id>` (`format=metadata|raw`),
+  `GET users/me/profile` (no query: the bot's own address, for `check_scope`'s To/Cc check) and
   `POST users/me/messages/<alnum id>/modify` with a body of exactly `{"removeLabelIds": ["UNREAD"]}`, plus, for
   the archive's labels, `GET users/me/labels`, `POST users/me/labels` creating exactly `ra/archived` or
   `ra/refused`, and modify bodies of exactly `{"addLabelIds": [A], "removeLabelIds": [R]}` or
@@ -715,6 +716,7 @@ flowchart LR
   `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
   `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
+  Verified isn't enough for a turn: see `check_scope` under "Archive and owner's notes" below.
 - **Refusals are visible, never their content.** `list` and `archive` record each refusal in root's
   `mail-refused.json` (Gmail id, Gmail's date, a fixed reason code: `REFUSALS`) and in the run's action event
   (`meta.refused`); `ra-mail refused` prints them for the agent. verify()'s detail, which can echo a token of a
@@ -755,7 +757,7 @@ A third party can reach the agent only through what the owner chose to forward, 
 ```mermaid
 flowchart LR
   timer["remote-agent-mail-archive.timer<br/>2 min after boot, then every 15 min"] --> svc["ra-mail archive<br/>(root, no LLM)"]
-  svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)<br/>labels.list/create · ra/archived · ra/refused"| gm["gmail.googleapis.com"]
+  svc -->|"same api() allowlist:<br/>list · get · profile · modify(-UNREAD)<br/>labels.list/create · ra/archived · ra/refused"| gm["gmail.googleapis.com"]
   svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
   wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
   svc -->|"noted emails, one file per run;<br/>refusal heads-ups (.notice.json)"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
@@ -788,8 +790,23 @@ flowchart LR
   messages per run, oldest first.
 - **Owner's note → one turn.** Only the note ra-mail trusts (`find_forward`: text above a recognised boundary
   that doesn't look like forwarded content, or the owner's own text in a direct email, `"kind": "direct"`)
-  counts; with none it is archive-only. A direct email's note rests on the same Google DKIM/DMARC check of the
-  owner's address as a forward's note. Noted forwards of one run go
+  counts; with none it is archive-only.
+- **Fresh and meant for the bot (`check_scope`).** DKIM proves the owner wrote a message, not that they sent
+  it to the bot or when: anyone who ever got a plain email from the owner could deliver those exact bytes to
+  the bot again, and Gmail's `internalDate` is then the replay's time. So a note counts only if the
+  owner-domain `DKIM-Signature` that Google reported as `dkim=pass` (matched by the `header.b` prefix; exactly
+  one may match) lists `date` in `h=`, the single `Date` header is within 15 minutes of `internalDate`, and
+  either the bot's own address (`users.getProfile`; Gmail's `+tag`/dot rules applied) is in a `To` or `Cc`
+  that `h=` covers and that appears once (DKIM signs only the bottom one, so a second one on top could be
+  added), or the bot is only Bcc'd and the owner's own text has a line starting with `Bot:` (any case):
+  then only those lines (with the lines right below each, up to a blank line) are the note, `"kind": "bcc"`,
+  and the whole own text goes into the banner. A `Bot:` line may name an address (exempt from the
+  `Label: …@domain` heuristic). Anything else (codes `stale`, `date_unsigned` incl. DMARC-only passes,
+  `recipients_unsigned`, `no_marker`) is archived and labeled `ra/archived` as usual, with no note, the owner's
+  text inside the banner, `meta.json` `turn` = the code, a `no-turn` line in `mail.log`, and an entry in
+  `mail-refused.json` that `ra-mail refused` shows as "(archived, no turn)". No heads-up: it is the owner's own
+  mail. An ordinary email to someone else has no `Bot:` line, so replaying it never starts a turn; a replay
+  within the 15 minutes of a Bcc that had one repeats the owner's own instruction. Noted forwards of one run go
   into one spool file in `/srv/agent/mail-turns/` (root-owned, group `agent` read-only: the agent can't forge
   an "owner's note"). The bridge (`lib/mail_turns.py`) queues each new file once (`mail-turns.json` in its
   state dir, recorded before the turn runs) as a task-like turn through `lib/unattended_turn.py`, the same code
