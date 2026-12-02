@@ -746,9 +746,13 @@ sequenceDiagram
   (`credential_process`, `endpoint_url`) can't run code as root or redirect the calls.
 - **Outcome.** Root tells you through the Lambda (`email_notice`) after sending, a failure or a refused
   approval (so a forged one shows up too); the bridge reports only if ra-email couldn't.
-- **Audit.** `email.log` gets `proposed` (draft id, hash, message SHA-256, attachments), `approved` /
-  `discarded` / `approval-refused` / `expired`, `attempt` + `sent`/`failed` (with the draft id and hash) and
-  `temp-allow`.
+- **Audit.** `email.log` gets `proposed` (draft id, hash, message SHA-256, attachments, expiry), `approved` /
+  `discarded` / `approval-refused` (with the draft id the tap named) / `expired` (written when an unapproved
+  draft is pruned), `attempt` + `sent`/`failed` (with the draft id and hash) and `temp-allow`.
+- **Outcome for agents.** `sudo ra-email --history [N]` / `--status ID` print what became of each draft (and
+  direct send) from that log, read-only: id, pending / approved / sent / discarded / expired / failed /
+  refused, times, From mode, recipients, subject, attachment names, Gmail id. No bodies, hashes or tokens. So
+  any conversation or agent can check after the owner's tap, without a message back into one chat.
 
 **Threat model.** The agent user (and anything that prompt-injects it) runs code as `agent` with the
 instance role's AWS credentials and the Telegram bot token. What it can do, and why it isn't enough:
@@ -837,7 +841,9 @@ flowchart LR
   folders others shared with the bot; you do those in Drive.
 - **Audit.** `drive.log` (opened `O_APPEND`, fsynced): a `request` line (command, arguments, caller) before any
   work (no line, nothing done), then `ok` (file IDs, names, sizes, SHA-256 of uploads/downloads, folder, request
-  id) / `refused` / `failed`, plus `proposed`, `approved`, `shared`, `discarded`, `approval-refused`, `expired`.
+  id) / `refused` / `failed`, plus `proposed`, `approved`, `shared`, `discarded` (by tap or `--discard`),
+  `approval-refused`, `expired` (with the request's file, recipient and role). `sudo ra-drive --history [N]` /
+  `--status ID` print each share request's outcome from it (read-only, as ra-email's).
 
 Threat model: as for email, the agent can propose any number of requests, read the queue, invoke the Lambda and
 use the bot token, but can't make the signature, so it can't share anything you didn't see and tap. With the
@@ -1096,7 +1102,9 @@ flowchart LR
   the name is declared, size and JSON, and stores it. The owner-only commands (`--install`, `--key`,
   `--transfer-key`, `--secret-*`) refuse the agent (`SUDO_USER=agent`).
 - **Audit.** `ra-app.log` (append-only, fsynced; never values: args, SHAs, request ids, secret names, exit codes),
-  `<app>/runs.jsonl` (verb, phase, SHA, exit, duration), one action event per run in the traces.
+  `<app>/runs.jsonl` (verb, phase, SHA, exit, duration), one action event per run in the traces. Requests get
+  `proposed`, `approved`, `pinned` / `applied` (exit code), `discarded`, `expired`, `approval-refused` /
+  `approval-failed`; `sudo ra-app --history [N]` / `--status ID` print each request's outcome from it (read-only).
 
 Threat model: a prompt-injected agent can push any code to the app's repo, propose any number of updates and
 dry runs, write the declared input files and read redacted output. It can't make the signature, so nothing it
@@ -1120,6 +1128,9 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   ra-app still have their own copies.
 - `google.py`: Google OAuth setup (PKCE, loopback redirect, exact scope set, reusing ra-email's client) and HTTP
   without redirects. Used by ra-calendar; ra-drive, ra-email and ra-mail still have their own copies.
+- `history.py`: the read-only approval history (`--history [N]`, `--status ID` of ra-email, ra-drive, ra-app):
+  reads the newest 8 MB of the tool's root-only log, folds its lines into one entry per request and keeps the
+  outcome rules (a final outcome sticks; a refused tap only marks a waiting request). Each tool picks the fields.
 
 How root gets it:
 

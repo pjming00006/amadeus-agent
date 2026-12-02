@@ -10,6 +10,7 @@ at the top of every tool). Stdlib only (approval.invoke_bot imports the system b
   text    hidden characters in untrusted text, sizes for people
   approval  requests the owner approves in Telegram: lock, rate slot, signed tap check, Lambda invoke
   google  Google OAuth setup (PKCE, exact scopes) and HTTP without redirects
+  history the read-only approval history (--history) folded from a tool's audit log
 """
 
 

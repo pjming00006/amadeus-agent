@@ -21,6 +21,10 @@ organise); every share waits for the owner's tap in Telegram.
                                        (Share / Discard); nothing is shared until they tap Share
   sudo ra-drive about                  the account and its storage
   sudo ra-drive --list-pending         share requests waiting for the owner;  --discard ID  drops one
+  sudo ra-drive --history [N]          the last N (default 20) share/link requests, newest first, with their
+                                       outcome: pending / approved / shared / discarded / expired / failed /
+                                       refused (the owner's tap was refused; the request still waits);
+                                       --status ID  one request in full. Read-only, from drive.log
   sudo ra-drive --setup                one-time OAuth setup (owner, in an SSM shell)
   ra-drive --approval < TOKEN          apply a signed Telegram approval (the chat bridge runs this)
 
@@ -38,7 +42,9 @@ exactly that path as root (sudoers), next to ra-email and ra-mail. Its files liv
   drive-pending/  share requests: <id>.json; <id>.used.json once approved or discarded (single use)
   drive.log       append-only JSON lines: a "request" line for every command before anything happens (no line,
                   nothing done), then "ok" / "refused" / "failed" with what was done (file IDs, names, sizes,
-                  sha256 of uploads and downloads, share requests and approvals); also journald (-t ra-drive)
+                  sha256 of uploads and downloads, share requests and approvals: "proposed", "approved",
+                  "shared", "discarded", "expired" when an unapproved request is pruned, ...); also journald
+                  (-t ra-drive). --history / --status print what became of each share request from it
 
 Each run also appends one metadata-only action event (no bodies, subjects, names or full addresses) to
 /srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
@@ -152,7 +158,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files  # noqa: E402
+from ra_common import files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, size_text  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason, trace_write  # noqa: E402
@@ -1277,12 +1283,19 @@ def housekeeping(now=None):
             if kind == "json":
                 meta = json.loads(read_private(p))
                 if meta.get("expires", 0) <= now:
-                    outcome("expired", request=rid)
+                    outcome("expired", request=rid, **request_fields(meta))
                     os.unlink(p)
             elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
                 os.unlink(p)
         except (OSError, ValueError, AttributeError, Failed):
             continue
+
+
+def request_fields(meta):
+    """What the log keeps about a share request for --history: action, file, recipient, role."""
+    f = meta.get("file") or {}
+    return {"action": meta.get("action"), "file": f.get("id"), "name": clean(f.get("name"), 200),
+            "to": meta.get("to"), "role": meta.get("role")}
 
 
 def pending_requests():
@@ -1412,7 +1425,7 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
-        outcome("proposed", request=rid, hash=h, action=action, file=f["id"], to=meta["to"], role=meta["role"])
+        outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
         invoke_bot({"drive_proposal": {"id": rid, "hash": h, "text": preview}})
     except (OSError, Failed) as e:
         with Lock("drive-pending"):
@@ -1556,12 +1569,14 @@ def apply_approval(token, now=None, cfg=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed = 0, "❌ Drive share not done"
+    code, failed, rid = 0, "❌ Drive share not done", None
     try:
         try:
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
+        if isinstance(token, dict) and isinstance(token.get("id"), str) and REQUEST_ID.fullmatch(token["id"]):
+            rid = token["id"]  # for the log only: which request a refused tap named (--history)
         text = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:
         code, text = 1, f"{failed}\nReason: internal error ({e.__class__.__name__}: {e})"
@@ -1569,7 +1584,7 @@ def cmd_approval(stdin):
     except Refused as e:
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-        outcome("approval-refused", reason=str(e))
+        outcome("approval-refused", reason=str(e), **({"request": rid} if rid else {}))
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
@@ -1594,6 +1609,7 @@ def cmd_discard(rid):
                                 "at": int(time.time())})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
         os.unlink(request_file(rid))
+    outcome("discarded", request=rid)
     return f"Discarded share request {rid} (its Telegram buttons no longer work).", {"request": rid}
 
 
@@ -1609,6 +1625,76 @@ def cmd_list_pending():
         lines.append(f"{m['id']}  {clean(m['file']['name'], 80)} ({m['file']['id']})  with {who}  "
                      f"expires {utc(m['expires'])}")
     return "\n".join(lines), {"count": len(reqs)}
+
+
+# ---- history (read-only, from drive.log) ----------------------------------------------------------
+
+HISTORY_FIELDS = ("Action", "File", "With", "By", "Reason")
+
+
+def history_entries(events):
+    """drive.log's events folded into one entry per share request, oldest first."""
+    def key(ev):
+        rid = ev.get("request")
+        return rid if isinstance(rid, str) and REQUEST_ID.fullmatch(rid) else None
+
+    def step(e, ev):
+        name = ev["event"]
+        if name in ("proposed", "expired") and "Action" not in e.fields:
+            action = ev.get("action")
+            e.set("Action", action)
+            name_id = f"\"{ev['name']}\" ({ev.get('file')})" if ev.get("name") else ev.get("file")
+            e.set("File", name_id)
+            e.set("With", "anyone with the link (view)" if action == "link"
+                  else f"{ev['to']} ({ev.get('role') or 'reader'})" if ev.get("to") else "")
+        if name == "proposed":
+            e.proposed = history.when(ev)
+            if isinstance(ev.get("expires"), (int, float)):
+                e.set("Expires", utc(ev["expires"]))
+        elif name == "approved":
+            e.settle("approved", ev, final=False)  # sharing: "shared" or a failure follows
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)")
+        elif name == "shared":
+            e.settle("shared", ev)
+        elif name in ("share-failed", "share-refused", "proposal-undelivered"):
+            e.settle("failed", ev)
+            e.set("Reason", "couldn't show it to the owner" if name == "proposal-undelivered"
+                  else ev.get("error") or ev.get("reason"))
+        elif name == "discarded" or (name == "ok" and ev.get("command") == "discard"):  # "ok": older logs
+            e.settle("discarded", ev)
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)" if "by_telegram" in ev else f"{ev.get('by') or 'root'} (--discard)")
+        elif name == "expired":
+            e.settle("expired", ev)
+        elif name == "approval-refused" and e.outcome == "approved" and not e.final:
+            e.settle("failed", ev)  # approved, then refused before it went out (e.g. the daily limit)
+            e.set("Reason", ev.get("reason"))
+        elif name == "approval-refused" and e.outcome in ("pending", "refused"):
+            e.outcome = "refused"  # not final: the request still waits until it expires
+            e.set("Reason", f"the owner's tap was refused: {ev.get('reason')}")
+        if e.final:
+            e.fields.pop("Expires", None)
+
+    return history.fold(events, key, step, ("proposed", "expired"))
+
+
+def load_history():
+    with Lock("drive-pending"):
+        housekeeping()  # requests past their expiry get their "expired" line first
+    return history_entries(history.read_events(path("drive.log")))
+
+
+def cmd_history(n):
+    text = history.report(load_history(), history.count(n), HISTORY_FIELDS, "(no share requests in the log yet)",
+                          "Newest first:")
+    return text, {}
+
+
+def cmd_status(rid):
+    if not REQUEST_ID.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} isn't a request id (12 hex digits; see --history)")
+    return history.status(load_history(), rid, HISTORY_FIELDS + ("Expires",), "request"), {"request": rid}
 
 
 # ---- setup (owner, interactive) ----------------------------------------------------------------
@@ -1719,6 +1805,9 @@ def parser():
     top.add_argument("--setup", action="store_true", help="one-time OAuth setup (owner, interactive)")
     top.add_argument("--list-pending", action="store_true", help="share requests waiting for the owner")
     top.add_argument("--discard", metavar="ID", help="drop a pending share request")
+    top.add_argument("--history", nargs="?", const=str(history.DEFAULT_COUNT), metavar="N",
+                     help="the last N share requests with their outcome (shared, discarded, expired...), newest first")
+    top.add_argument("--status", metavar="ID", help="one share request's outcome")
     top.add_argument("--approval", action="store_true",
                      help="apply a signed Telegram approval read from stdin (the chat bridge runs this)")
     sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
@@ -1823,6 +1912,10 @@ def dispatch(args, stdin):
         return cmd_list_pending()
     if args.discard is not None:
         return cmd_discard(args.discard)
+    if args.history is not None:
+        return cmd_history(args.history)
+    if args.status is not None:
+        return cmd_status(args.status)
     if args.setup:
         cmd_setup()
         return "", {}
@@ -1857,14 +1950,16 @@ def run(argv, stdin=None):
     """Returns the exit code (None: 0)."""
     p = parser()
     args = p.parse_args(argv)
-    top = args.setup or args.list_pending or args.discard is not None or args.approval
+    top = (args.setup or args.list_pending or args.discard is not None or args.approval
+           or args.history is not None or args.status is not None)
     if bool(top) == bool(args.cmd):
         p.error("give one command (ls, find, info, get, put, mkdir, mv, copy, trash, share, link, about) "
-                "or one of --list-pending, --discard, --setup, --approval")
+                "or one of --list-pending, --history, --status, --discard, --setup, --approval")
     if not is_root():
         raise Failed("needs root; run: sudo ra-drive " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
-    command = args.cmd or next(k for k in ("setup", "list_pending", "discard", "approval") if getattr(args, k))
+    command = args.cmd or next(k for k in ("setup", "list_pending", "discard", "approval", "history", "status")
+                               if getattr(args, k) not in (None, False))
     trace(TRACE_ACTIONS.get(command, f"drive.{command}"), **trace_safely(trace_request, args))
     try:
         log_event("request", command=command, args=[a for a in argv if a != "--approval"][:12])
