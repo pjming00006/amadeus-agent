@@ -21,6 +21,14 @@ characters escaped so the sandbox can't forge lines).
 The proxy runs in ra-sandbox's own process, outside the sandbox's cgroup and limits, so it bounds
 what the sandbox can make it hold: at most MAX_CONNECTIONS connections at once (more are closed at
 once and counted as refused), and a request head must arrive within HEAD_TIMEOUT in total.
+ra-sandbox uses those defaults: established tunnels stay open as long as the client keeps them, and
+only the first busy refusal is logged.
+
+The browser MCP server (host/mcp/servers/browser) opts into two more things through the constructor,
+because Chromium keeps idle keep-alive and CONNECT sockets in its pool and an ad-heavy page opens ~40
+hosts: idle_timeout (a relay with no bytes either way for that many seconds is closed, freeing its
+slot) and log_each_busy (the first busy refusal after every freed slot is logged, not just the
+proxy's first one, so the browser can tell the agent its connection limit was reached).
 """
 
 import ipaddress
@@ -123,13 +131,48 @@ def parse_head(head):
     return method, host, port, upstream
 
 
-def _pipe(src, dst):
+class _Idle:
+    """A relay's shared last-activity clock (both directions) for Proxy(idle_timeout=...)."""
+
+    def __init__(self, timeout, socks):
+        self.timeout = timeout
+        self.socks = socks
+        self.last = time.monotonic()
+        self.closed = False
+
+    def touch(self):
+        self.last = time.monotonic()
+
+    def expired(self):
+        """True (and both sockets shut, so the other direction's recv returns) once idle for timeout."""
+        if time.monotonic() - self.last < self.timeout:
+            return False
+        self.closed = True
+        for s in self.socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return True
+
+
+def _pipe(src, dst, idle=None):
+    """Copy src -> dst until EOF. With idle (the sockets' timeout is idle.timeout), a recv that
+    times out ends the relay when neither direction moved for that long; no polling in between:
+    the thread that saw the last bytes wakes about idle.timeout after them."""
     try:
         while True:
-            data = src.recv(65536)
+            try:
+                data = src.recv(65536)
+            except socket.timeout:
+                if idle is not None and not idle.closed and not idle.expired():
+                    continue
+                break
             if not data:
                 break
             dst.sendall(data)
+            if idle is not None:
+                idle.touch()
     except OSError:
         pass
     finally:
@@ -143,9 +186,13 @@ def _pipe(src, dst):
 class Proxy:
     """Serves the proxy on a Unix socket until stop(). log(line) records each connection.
     listener: an already listening socket to serve on instead of path (the browser MCP server
-    gives Chromium a 127.0.0.1 TCP one: host/mcp/servers/browser)."""
+    gives Chromium a 127.0.0.1 TCP one: host/mcp/servers/browser).
+    idle_timeout: seconds without bytes either way after which an established relay is closed
+    (None: never, ra-sandbox's default). log_each_busy: log the first busy refusal after each freed
+    slot instead of only the very first one (still not one line per refused connection)."""
 
-    def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS):
+    def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS,
+                 idle_timeout=None, log_each_busy=False):
         self.path = str(path) if path is not None else None
         self.log = log or (lambda line: None)
         self.resolver = resolver
@@ -153,6 +200,10 @@ class Proxy:
         self.allowed = 0
         self.refused = 0
         self.busy = 0  # connections closed because max_connections were open
+        self.idle_closed = 0  # relays closed by idle_timeout
+        self.idle_timeout = idle_timeout
+        self.log_each_busy = log_each_busy
+        self._busy_logged = False  # with log_each_busy: logged since the last freed slot
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(max_connections)
         if listener is not None:
@@ -184,7 +235,12 @@ class Proxy:
                 with self._lock:
                     self.refused += 1
                     self.busy += 1
-                    if self.busy == 1:  # one line, not one per connection
+                    if self.log_each_busy:
+                        if not self._busy_logged:
+                            self._busy_logged = True
+                            self.log(f"{time.strftime('%H:%M:%S')} REFUSE {self.max_connections} connections already"
+                                     f" open (connection limit reached; {self.busy} refused so far)")
+                    elif self.busy == 1:  # one line, not one per connection
                         self.log(f"{time.strftime('%H:%M:%S')} REFUSE {self.max_connections} connections already open"
                                  " (further ones are closed and only counted)")
                 conn.close()
@@ -195,6 +251,8 @@ class Proxy:
         try:
             self._handle(conn)
         finally:
+            with self._lock:
+                self._busy_logged = False
             self._slots.release()
 
     def _record(self, ok, line):
@@ -256,18 +314,22 @@ class Proxy:
                 conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
             self._record(True, f"{method} {target} ({sockaddr[0]})")
-            conn.settimeout(None)
-            upstream.settimeout(None)
+            conn.settimeout(self.idle_timeout)
+            upstream.settimeout(self.idle_timeout)
             if request is None:
                 conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 if extra:
                     upstream.sendall(extra)
             else:
                 upstream.sendall(request + b"\r\n\r\n" + extra)
-            t = threading.Thread(target=_pipe, args=(upstream, conn), daemon=True)
+            idle = _Idle(self.idle_timeout, (conn, upstream)) if self.idle_timeout else None
+            t = threading.Thread(target=_pipe, args=(upstream, conn, idle), daemon=True)
             t.start()
-            _pipe(conn, upstream)
+            _pipe(conn, upstream, idle)
             t.join()
+            if idle is not None and idle.closed:
+                with self._lock:
+                    self.idle_closed += 1
         except OSError:
             pass
         finally:

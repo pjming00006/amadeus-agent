@@ -558,7 +558,11 @@ only: no logins, no purchases.
   (no DNS rebinding). So IMDS (`169.254.169.254`), `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`,
   `100.64/10`, `::1`, `fc00::/7`, link-local and the host's own MCP servers are refused, however spelled
   (`0x7f000001`, `127.1`, `[::ffff:127.0.0.1]`, a DNS name pointing there). Loopback is proxied too
-  (Playwright's `<-loopback>`), QUIC is off and WebRTC can't send UDP around the proxy. Before the proxy,
+  (Playwright's `<-loopback>`), QUIC is off and WebRTC can't send UDP around the proxy. The proxy holds
+  at most **256** connections and closes a tunnel idle for **60 s** (Chromium keeps keep-alive sockets
+  pooled, and an ad-heavy page opens ~40 hosts); when it's full anyway, the tools say the browser's
+  connection limit was reached (retry, or `browser_close`) instead of a bare connection reset. ra-sandbox
+  keeps its own limits (32, no idle close). Before the proxy,
   `browser_open` refuses non-http(s) URLs (`file:`, `chrome:`, `javascript:`, `data:` …), user:password
   URLs, other ports, private IP literals and local names (`localhost`, `*.internal`, `instance-data`,
   names without a dot), and resolves the host first for a clear message; a route handler aborts such
