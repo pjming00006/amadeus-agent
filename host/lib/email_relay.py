@@ -14,6 +14,9 @@ Google Calendar change taps ({"calendar_approval": {...}}, own signing domain) t
 A new GitHub repo the owner approved ({"repo_created": {"id", "owner", "name"}}, queued by the Lambda after it
 created the repo; nothing to sign: it only names a repo to clone) goes to `sudo -n ra-repo --created`, which
 clones it if it's one of the host's own waiting requests; the bridge sends the owner its outcome line.
+Home-line taps and /homeline on|off ({"homeline_approval": {...}}, signed by the Lambda in their own domains) go to
+`sudo -n ra-homeline --approval`, which replies through the bridge; {"homeline_status": true} (/homeline status,
+host running) to `sudo -n ra-homeline --status`, display only.
 """
 
 import json
@@ -26,6 +29,7 @@ RA_DRIVE = "/usr/local/bin/ra-drive"
 RA_REPO = "/usr/local/bin/ra-repo"
 RA_APP = "/usr/local/bin/ra-app"
 RA_CALENDAR = "/usr/local/bin/ra-calendar"
+RA_HOMELINE = "/usr/local/bin/ra-homeline"
 
 
 def stderr_tail(p, chars):
@@ -88,6 +92,25 @@ def run_calendar_approval(tg, body, runner=subprocess.run):
     run_email_approval(tg, body, runner, RA_CALENDAR, "calendar_approval", "❌ Calendar approval failed")
 
 
+def run_homeline_approval(tg, body, runner=subprocess.run):
+    """Pass a signed /homeline on|off or home-line page approval to root-run ra-homeline."""
+    run_email_approval(tg, body, runner, RA_HOMELINE, "homeline_approval", "❌ Home line change failed")
+
+
+def run_homeline_status(tg, body, runner=subprocess.run):
+    """/homeline status: what root-run ra-homeline reports (read-only)."""
+    chat_id = body.get("chat_id")
+    try:
+        p = runner(["sudo", "-n", RA_HOMELINE, "--status"], input=b"", capture_output=True, timeout=60)
+        out = p.stdout.decode("utf-8", "replace").strip()
+        text = (f"🏠 Home line\n{out}" if p.returncode == 0 and out else
+                f"❌ Couldn't read the home line\nReason: {stderr_tail(p, 300)}")
+    except Exception as e:  # noqa: BLE001
+        text = f"❌ Couldn't read the home line\nReason: {e}"
+    if chat_id:
+        tg.send(chat_id, text)
+
+
 def run_repo_created(tg, body, runner=subprocess.run):
     """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
     run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
@@ -97,8 +120,8 @@ def wanted(body):
     """True for the bodies relay() handles (the bridge runs them at once, never queued behind a turn)."""
     return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
                                        or "app_approval" in body or "calendar_approval" in body
-                                       or "repo_created" in body
-                                       or bool(body.get("sendas_status")))
+                                       or "repo_created" in body or "homeline_approval" in body
+                                       or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
 
 
 def relay(tg, body):
@@ -113,5 +136,9 @@ def relay(tg, body):
         run_calendar_approval(tg, body)
     elif "repo_created" in body:
         run_repo_created(tg, body)
+    elif "homeline_approval" in body:
+        run_homeline_approval(tg, body)
+    elif body.get("homeline_status"):
+        run_homeline_status(tg, body)
     else:
         run_sendas_status(tg, body)
