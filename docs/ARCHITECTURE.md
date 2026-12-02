@@ -943,7 +943,11 @@ flowchart LR
 - **Shared code.** The approval plumbing (lock, rate slot, token check, preview hash, Lambda invoke) is
   `ra_common/approval.py` and the OAuth/HTTP pieces `ra_common/google.py`; ra-calendar is their first user.
 - **Audit.** `calendar.log`: a `request` line before any work (no line, nothing done), then `ok` / `refused` /
-  `failed`, plus `proposed`, `approved`, `changed`, `discarded`, `approval-refused`, `expired`.
+  `failed`, plus `proposed` (action, title, local time, event ID for move/delete, expiry), `approved`, `changed`
+  (the resulting event ID), `change-failed` / `change-refused`, `discarded`, `approval-refused`, `expired`.
+  `sudo ra-calendar --history [N]` / `--status ID` print each request's outcome from it (read-only; expired
+  requests are pruned first, so they show as expired; a refused tap never overwrites a final outcome). The same
+  lines go to the [activity log](#activity-log).
 
 Threat model: the agent (or an injected instruction it follows) can read everything the owner's calendars show,
 which is the point, and can propose any number of changes, but can't make the signature, so nothing changes in
@@ -1003,6 +1007,10 @@ flowchart LR
   waking it.
 - **Clone.** The bridge (`email_relay.py`) runs `sudo -n ra-repo --created`; it clones only a repo that is one of
   its own waiting requests (same id, owner and name), with `agentctl clone`, and the bridge sends the outcome.
+- **History.** ra-repo keeps no audit log of its own: it records the request, `--discard`, expiry and clone in the
+  [activity log](#activity-log), and the Lambda records every tap (create done / failed, discarded, expired,
+  refused). `sudo ra-repo --history [N]` / `--status ID` fold both halves (the last 60 days; the bucket is read
+  with the instance role).
 
 **Threat model.** Assume the agent is prompt-injected. It can run `ra-repo` (so request any name, any number of
 times within the caps), invoke the Lambda directly with any payload, and use the bot token, so it can post any
@@ -1166,9 +1174,13 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   ra-app still have their own copies.
 - `google.py`: Google OAuth setup (PKCE, loopback redirect, exact scope set, reusing ra-email's client) and HTTP
   without redirects. Used by ra-calendar; ra-drive, ra-email and ra-mail still have their own copies.
-- `history.py`: the read-only approval history (`--history [N]`, `--status ID` of ra-email, ra-drive, ra-app):
-  reads the newest 8 MB of the tool's root-only log, folds its lines into one entry per request and keeps the
-  outcome rules (a final outcome sticks; a refused tap only marks a waiting request). Each tool picks the fields.
+- `history.py`: the read-only approval history (`--history [N]`, `--status ID` of ra-email, ra-drive, ra-app,
+  ra-calendar; ra-repo folds activity events with it): reads the newest 8 MB of the tool's root-only log, folds
+  its lines into one entry per request and keeps the outcome rules (a final outcome sticks; a refused tap only
+  marks a waiting request). Each tool picks the fields. Times are the owner's zone, never UTC.
+- `activity.py` + `activity_event.py`: the [activity log](#activity-log)'s host writer (`record()`,
+  `from_audit()` from each tool's `log_event`, a `record` entry point for ra-sleep and agentctl), its reader and
+  its schema (`activity_event.py` is byte-identical with the wake-bot Lambda's copy).
 
 How root gets it:
 
@@ -1188,6 +1200,55 @@ How root gets it:
   (`scripts/email-approval-key.sh`, `scripts/app-secret.sh`) import the repo's `host/rootlib` copy first. The
   loader then uses the module that's already imported and checks nothing. Under sudo nothing can be imported
   before the tool runs.
+
+### Activity log
+
+One read-only record of everything the owner approves, taps or triggers, and what became of it, so the agent can
+check before it tells the owner whether something happened. The agent reads it with `activity` (no sudo); nothing
+the agent runs can add, change or delete a line.
+
+```mermaid
+flowchart LR
+  tools["root tools: ra-email, ra-drive, ra-app,<br/>ra-calendar, ra-repo, ra-sleep;<br/>agentctl update / rollback"] -->|"ra_common.activity.record()"| host["/srv/agent/activity/YYYY-MM-DD.jsonl<br/>(root 0644, dir root:agent 0750)"]
+  tg["Telegram taps + commands"] --> lam["wake-bot Lambda<br/>(src/activity.py)"]
+  lam -->|"s3:PutObject events/*"| s3["S3 remote-agent-wake-activity-&lt;account&gt;<br/>(400-day lifecycle)"]
+  cb["deployer build (deploy.sh)"] -->|"deploy result"| s3
+  host --> reader["activity (agent, no sudo)<br/>ra-repo --history (root)"]
+  s3 -->|"host role: List/Get only"| reader
+```
+
+- **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
+  them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
+  sendas, chat), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
+  at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
+  contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
+- **Host half.** The root tools record through `ra_common.activity`: each tool's `log_event` passes its audit
+  line to `from_audit()`, which maps `proposed`, `approved`, `discarded`, `expired`, `sent`/`shared`/`changed`/
+  `pinned`/`applied`, failures and refused taps (lines about a whole command are left out). ra-repo records its
+  request, discard, expiry and clone; ra-sleep its power-off / cancel / refusal; `agentctl update` the host update
+  and any automatic rollback. One file per UTC day under `/srv/agent/activity` (root-owned, 0644, append-only;
+  the directory is `root:agent 0750`), pruned after 400 days. The per-tool audit logs stay the source of each
+  tool's `--history` (they hold more, e.g. hashes, and older requests); the activity log is the cross-tool index.
+- **Lambda half.** Every button tap goes through `CALLBACKS` in `handler.py`, and each handler records what it
+  did (approved / discarded / confirmed / cancelled / started, or refused with why); a tap whose handler recorded
+  nothing still gets a plain `tap` event, and a test taps every prefix. Commands that change something record too:
+  `/wake`, `/sleep` (and the Shortcut's), `/deploy` (SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,
+  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel (actor `agent`). `/status`, `/bill`,
+  `/tasks` and `/help` change nothing and aren't recorded. One object per event,
+  `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
+- **Deploy results.** The deployer's build writes one `deploy result` event (done, or failed with the stage) with
+  its own role; the host adds `deploy update` / `deploy rollback`.
+- **Who can write.** The Lambda role may only `PutObject` under `events/`. The host role may only `ListBucket`
+  (prefix `events/`) and `GetObject`, with an explicit Deny on every object write and delete; the permissions
+  boundary allows `s3:PutObject` only to the bot role (`aws:PrincipalArn`), so a Telegram deploy can't give the
+  host write access, and the deployer can't put a bucket policy on it. The deployer role may put objects (its
+  deploy results) and manage the bucket's settings, never delete events.
+- **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [-n N]` merges both halves, newest first, one
+  line each in the owner's zone (the chat config's `timezone`): `12/02 09:05 PST · email send · approved · owner ·
+  <id> · to x@example.org: Hi`. A tap carries only the request id; its subject is filled from the request's
+  earlier event. Host files that aren't root-owned and closed to writers are skipped with a warning. It reads with
+  the instance role, so it needs no sudo.
 
 ### Repo trust tiers
 
@@ -2160,16 +2221,16 @@ Everything after that goes through `make deploy`.
 | Anyone on the internet | reach the Function URL (gets 401/404) and message the bot (gets "not authorized") | reach the host (no inbound ports) |
 | Telegram | call `/telegram` with the webhook secret | call `/shortcut` |
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
-| Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
+| Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only), add events to the activity bucket (`s3:PutObject` on `events/*` only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs | read the webhook or Shortcut secrets or the email approval key (explicit Deny), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these seven scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
+| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs, list and read the activity bucket | read the webhook or Shortcut secrets or the email approval key (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
+| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these seven scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
 | Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |
-| Deployer (CodeBuild) | apply the prod stack for a commit you picked that was merged on GitHub (or you allowed from the laptop), update the host, read the DLM snapshot policy | deploy a commit pushed straight to `main` (web-flow signature check), create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything, create or change the snapshot policy |
+| Deployer (CodeBuild) | apply the prod stack for a commit you picked that was merged on GitHub (or you allowed from the laptop), update the host, read the DLM snapshot policy, record each deploy result in the activity bucket | deploy a commit pushed straight to `main` (web-flow signature check), create IAM roles, change trust policies or the boundary, change itself, run/terminate instances, delete volumes, open inbound ports, destroy anything, create or change the snapshot policy |
 | DLM role (`remote-agent-dlm`, AWS managed `AWSDataLifecycleManagerServiceRole`, assumed only by `dlm.amazonaws.com`) | create, tag and delete EBS snapshots for the daily policy on the `Backup`-tagged data volume | be assumed by the host or anyone else; it has no permissions boundary, so a Telegram deploy can't edit it |
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
@@ -2196,6 +2257,7 @@ us-west-2, on-demand prices, November 2026.
 | SQS | free tier: 1M requests/month | — (bridge long-polls ~130k/month if always on) |
 | EventBridge Scheduler | free tier: 14M invocations/month | — |
 | SSM Parameter Store (standard), CloudWatch Logs (14-day retention), S3 bundle, AWS Budgets | free or cents | — |
+| S3 activity bucket (one tiny object per tap/command, 400-day lifecycle; `activity` lists and reads them) | $0.005/1k PUT, $0.0004/1k GET/LIST, KB-sized objects | per tap and per `activity` run (≈ cents/year) |
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | EBS snapshots of the data volume (DLM daily, keep 7) | $0.05/GB-month of stored, changed blocks (incremental) ≈ **$0.25–0.75/mo** | always (once applied) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
@@ -2258,5 +2320,7 @@ passes $25 and $50 in a month.
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Third-party repos (clones, metadata + review, scratch HOME/caches, net log) | `~/sandbox/OWNER__REPO`, `~/sandbox/.meta/`, `~/sandbox/.scratch/` on the EBS volume | `ra-sandbox fetch/review/run` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
+| Activity log, host half (root-written, agent read-only), 400 days | `/srv/agent/activity/YYYY-MM-DD.jsonl` (dir root:agent 0750) on the EBS volume | ra-email/ra-drive/ra-app/ra-calendar/ra-repo/ra-sleep, `agentctl update`; dir by `agentctl install` |
+| Activity log, Lambda half (Lambda + deployer write, host read-only), 400 days | S3 `remote-agent-wake-activity-<account>`, `events/YYYY/MM/DD/` | `terraform/modules/wake-bot/activity.tf`; events by the Lambda and the deploy build |
 | Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
 | Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

@@ -23,6 +23,9 @@ merged): the deployer refuses them (terraform/modules/deployer/check-commits.sh 
 GitHub access (main's head, the compare list) uses the host's fine-grained PR token
 from SSM (GITHUB_TOKEN_PARAMETER), read-only use. Without it, or if GitHub fails,
 /deploy falls back to the plain reply (last deploy + review link, no buttons).
+
+Activity log: every start (command or tap, with the SHA and whether it rolls back) and every refused tap is
+recorded here; the deployer's build records the result (deploy.sh), and the host its own update/rollback.
 """
 
 import base64
@@ -36,6 +39,7 @@ import urllib.request
 
 import boto3
 
+import activity
 import handler as h
 from email_approval import tapped_labels
 from tgfmt import notice
@@ -188,7 +192,7 @@ def do_deploy(text, chat_id):
     now = args[1:] == ["now"]
     if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
         return h.telegram_reply(chat_id, notice("ℹ️ /deploy", USAGE))
-    _, reply = start_build(sha, now, chat_id)
+    _, reply = start_build(sha, now, chat_id, via="command")
     return h.telegram_reply(chat_id, reply)
 
 
@@ -217,7 +221,12 @@ def deploy_overview():
     return {"text": text, "parse_mode": "HTML", "reply_markup": markup}
 
 
-def start_build(sha, now, chat_id):
+def record(sha, now, outcome, via, **details):
+    activity.record("deploy", "deploy", outcome, sha, subject=f"{sha[:7]}{' now' if now else ''}",
+                    details={"now": now, "via": via, **details})
+
+
+def start_build(sha, now, chat_id, via="button", rollback=None):
     """Start the deploy build. Returns (started, reply)."""
     try:
         boto3.client("codebuild").start_build(projectName=DEPLOY_PROJECT, environmentVariablesOverride=[
@@ -227,8 +236,11 @@ def start_build(sha, now, chat_id):
         ])
     except Exception as e:  # botocore ClientError; not imported so tests run without botocore
         if (getattr(e, "response", None) or {}).get("Error", {}).get("Code") == "AccountLimitExceededException":
+            record(sha, now, "refused", via, reason="a deploy is already running")
             return False, notice("⏳ A deploy is already running", "Wait for its result.")
+        record(sha, now, "failed", via, reason=e.__class__.__name__)
         raise
+    record(sha, now, "started", via, rollback=rollback)
     when = "Restarts right away if needed." if now else "If the agent must restart, that waits until it's idle."
     return True, notice(f"🚀 Deploying {sha[:7]}", "Plan, apply, update the host.", when, "Result here in ~3-5 min.")
 
@@ -242,15 +254,19 @@ def handle_callback(cq):
     m = CALLBACK_RE.fullmatch(data)
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id:
         print(f"rejected deploy callback from {user_id}")
+        activity.record("deploy", "deploy", "refused", m[1] if m else None, h.who(user_id), "Not allowed")
         return h.answer_ok(cq, "Not allowed.")
-    if not DEPLOY_PROJECT:
-        return h.answer_ok(cq, "⚠️ Telegram deploys are off")
     sha, now = m[1], bool(m[2])
+    if not DEPLOY_PROJECT:
+        record(sha, now, "refused", "button", reason="Telegram deploys are off")
+        return h.answer_ok(cq, "⚠️ Telegram deploys are off")
     if not is_own_button(msg, data, sha, now, m[3]):
         print(f"deploy callback for {sha[:7]} on a message that isn't a /deploy overview")
+        record(sha, now, "refused", "button", reason="not a /deploy overview button")
         return h.answer_ok(cq, "This message can't deploy. Send /deploy.")
-    started, result = start_build(sha, now, chat_id)
-    if started and not is_main_head(sha):
+    older = not is_main_head(sha)
+    started, result = start_build(sha, now, chat_id, rollback=older or None)
+    if started and older:
         result = f"{result}\n⚠️ {sha[:7]} is older than main's head: this rolls back to it."
     h.answer_callback(cq, result.split("\n")[0])
     if not started:

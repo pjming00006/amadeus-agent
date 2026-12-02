@@ -329,7 +329,9 @@ class HistoryTest(unittest.TestCase):
             history.read_events(self.log)
 
     def test_times_counts_and_outcomes(self):
-        self.assertEqual(history.when({"time": "2026-12-01T10:00:00-08:00"}), "2026-12-01 18:00 UTC")
+        self.assertEqual(history.when({"time": "2026-12-01T10:00:00-08:00"}), "2026-12-01 10:00 PST")  # local, never UTC
+        self.assertEqual(history.when({"time": "2026-07-01T17:00:00+00:00"}), "2026-07-01 10:00 PDT")
+        self.assertEqual(history.local(1764612000), "2025-12-01 10:00 PST")
         self.assertEqual(history.when({"time": "garbage"}), "")
         self.assertEqual(history.count(None), history.DEFAULT_COUNT)
         self.assertEqual(history.count("5"), 5)
@@ -350,12 +352,12 @@ class HistoryTest(unittest.TestCase):
             else:
                 e.settle("refused", ev)  # a final outcome sticks
         (e,) = history.fold(evs, lambda ev: ev.get("id"), step, ("proposed",))
-        self.assertEqual((e.outcome, e.decided), ("sent", "2026-12-01 11:00 UTC"))
+        self.assertEqual((e.outcome, e.decided), ("sent", "2026-12-01 03:00 PST"))
         self.assertEqual(len(e.fields["Name"]), 200)
         self.assertNotIn("\u200b", e.fields["Name"])
         self.assertTrue(history.line(e, ("Name",)).startswith(
-            "a · sent · requested 2026-12-01 10:00 UTC · decided 2026-12-01 11:00 UTC · name x\ufffdy"))
-        self.assertIn("Status: sent\nRequested: 2026-12-01 10:00 UTC", history.status([e], "a", (), "request"))
+            "a · sent · requested 2026-12-01 02:00 PST · decided 2026-12-01 03:00 PST · name x\ufffdy"))
+        self.assertIn("Status: sent\nRequested: 2026-12-01 02:00 PST", history.status([e], "a", (), "request"))
         with self.assertRaises(Refused):
             history.status([e], "b", (), "request")
 

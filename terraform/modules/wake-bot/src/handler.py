@@ -40,6 +40,10 @@ Direct invocations (no URL):
   {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
+Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
+/sleep, /deploy, /sendas, /cancel, /at, /every; the Shortcut's wake/sleep too) records one event in the
+activity bucket, which the host can read but not write.
+
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 `make telegram-setup` / `make wake-shortcut`, never by Terraform.
 """
@@ -54,6 +58,7 @@ from datetime import datetime, timezone
 
 import boto3
 
+import activity
 from commands import HELP
 from tgfmt import kept_bold, notice, title_entities
 
@@ -134,9 +139,11 @@ def do_status():
     return notice(f"{STATE_EMOJI.get(state, '⚪')} Host {state}", ("Host", HOST_LABEL))
 
 
-def do_wake():
+def do_wake(via="telegram"):
     """Returns (reply, started). started=True means a follow-up should report readiness."""
     state = instance()["State"]["Name"]
+    outcome = "started" if state == "stopped" else "noop" if state in ("running", "pending") else "refused"
+    activity.record("power", "wake", outcome, subject=f"host was {state}", details={"via": via})
     if state in ("running", "pending"):
         return do_status(), False
     if state == "stopping":
@@ -148,8 +155,10 @@ def do_wake():
                   "It takes about a minute; I'll message you when it's up."), True
 
 
-def do_sleep():
+def do_sleep(via="telegram"):
     state = instance()["State"]["Name"]
+    activity.record("power", "sleep", "noop" if state in ("stopped", "stopping") else "started",
+                    subject=f"host was {state}", details={"via": via})
     if state in ("stopped", "stopping"):
         return notice(f"💤 Host already {state}", ("Host", HOST_LABEL))
     ec2.stop_instances(InstanceIds=[INSTANCE_ID])
@@ -212,6 +221,12 @@ def callback_parts(cq):
     return str((cq.get("from") or {}).get("id", "")), msg, (msg.get("chat") or {}).get("id")
 
 
+def who(user_id):
+    """The activity actor of a tap or command: "owner" for an allowlisted Telegram user, else "system" (someone
+    else's tap, refused)."""
+    return "owner" if str(user_id) in ALLOWED_USER_IDS else "system"
+
+
 def answer_ok(cq, text):
     """Acknowledge a tap with a toast and nothing else (the message and its buttons stay)."""
     answer_callback(cq, text)
@@ -236,38 +251,50 @@ def send_to_bridge(body):
     sqs.send_message(QueueUrl=CHAT_QUEUE_URL, MessageBody=json.dumps(body))
 
 
+def callback_handler(module, name, with_headers=True):
+    """A CALLBACKS entry: module.name(cq[, headers]), imported on first use."""
+    def run(cq, headers):
+        fn = globals()[name] if module is None else getattr(__import__(module), name)
+        return fn(cq, headers) if with_headers else fn(cq)
+    return run
+
+
+# Every button prefix ("<prefix>:..." callback data), its handler and its activity source. Anything else goes
+# to tasks.handle_callback (it refuses what isn't "task:"). tests/test_activity.py taps each prefix and checks
+# it records its own activity events.
+CALLBACKS = {
+    "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
+    "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
+    "email": (callback_handler("email_approval", "handle_callback"), "email"),
+    "sendas": (callback_handler("email_approval", "handle_sendas_callback"), "sendas"),
+    "drive": (callback_handler("email_approval", "handle_drive_callback"), "drive"),
+    "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
+    "calendar": (callback_handler("email_approval", "handle_calendar_callback"), "calendar"),
+    "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
+    "task": (callback_handler("tasks", "handle_callback", False), "task"),
+}
+
+
+def handle_callback_query(cq, headers):
+    """Route a button tap by its prefix; a handler that recorded no activity gets a plain "tap" event."""
+    data = cq.get("data") or ""
+    prefix = data.split(":", 1)[0]
+    run, source = CALLBACKS.get(prefix, CALLBACKS["task"])
+    activity.begin()
+    try:
+        return run(cq, headers)
+    finally:
+        if not activity.RECORDED:
+            activity.record(source, "tap", "noop", actor=who((cq.get("from") or {}).get("id", "")),
+                            subject="button tap (no detail recorded)", details={"prefix": prefix[:32]})
+
+
 def handle_telegram(event, headers):
     if not matches_secret(headers.get("x-telegram-bot-api-secret-token"), "telegram-webhook-secret"):
         return http(401, "unauthorized")
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
-        cq = update["callback_query"]
-        data = cq.get("data") or ""
-        if data.startswith("chat:"):
-            return handle_chat_callback(cq)
-        if data.startswith("deploy:"):
-            import deploy
-            return deploy.handle_callback(cq)
-        if data.startswith("email:"):
-            import email_approval
-            return email_approval.handle_callback(cq, headers)
-        if data.startswith("sendas:"):
-            import email_approval
-            return email_approval.handle_sendas_callback(cq, headers)
-        if data.startswith("drive:"):
-            import email_approval
-            return email_approval.handle_drive_callback(cq, headers)
-        if data.startswith("app:"):
-            import email_approval
-            return email_approval.handle_app_callback(cq, headers)
-        if data.startswith("calendar:"):
-            import email_approval
-            return email_approval.handle_calendar_callback(cq, headers)
-        if data.startswith("repo:"):
-            import repo_create
-            return repo_create.handle_callback(cq, headers)
-        import tasks
-        return tasks.handle_callback(cq)
+        return handle_callback_query(update["callback_query"], headers)
     msg = update.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = str((msg.get("from") or {}).get("id", ""))
@@ -313,6 +340,10 @@ def cmd_wake(text, chat_id, user_id):
     return telegram_reply(chat_id, reply)
 
 
+def cmd_sleep(text, chat_id, user_id):
+    return telegram_reply(chat_id, do_sleep())
+
+
 def cmd_task(text, chat_id, user_id):
     import tasks
     return telegram_reply(chat_id, tasks.handle_command(command_name(text), text, chat_id, user_id))
@@ -350,7 +381,7 @@ LAMBDA, BRIDGE, BRIDGE_IF_UP = "lambda", "bridge", "bridge-if-up"
 COMMANDS = {
     **dict.fromkeys(("wake", "up", "on"), (LAMBDA, cmd_wake)),
     **dict.fromkeys(("status", "state"), (LAMBDA, cmd_reply(lambda: do_status()))),
-    **dict.fromkeys(("sleep", "stop", "off"), (LAMBDA, cmd_reply(lambda: do_sleep()))),
+    **dict.fromkeys(("sleep", "stop", "off"), (LAMBDA, cmd_sleep)),
     **dict.fromkeys(("help", "start"), (LAMBDA, cmd_reply(lambda: HELP))),
     "deploy": (LAMBDA, cmd_deploy),
     "bill": (LAMBDA, cmd_bill),
@@ -483,9 +514,15 @@ def handle_chat_callback(cq):
     m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16})|"
                      r"(retry):([a-z0-9]{6}))", cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
+        activity.record("chat", "tap", "refused", actor=who(user_id), subject="Not allowed")
         return answer_ok(cq, "Not allowed.")
     note = None
     verb, token = (m[4], m[5]) if m[4] else (m[6], m[7])
+    action = {"idlenew": "new_conversation", "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
+    activity.record("chat", action, "failed" if (m[1] or verb) and not CHAT_QUEUE_URL else "done",
+                    token if verb == "retry" else None,
+                    subject=f"continue with {m[2]}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
+                    details={"agent": m[2], "conversation": token if verb in ("stay", "go") else None})
     if (m[1] or verb) and not CHAT_QUEUE_URL:
         result = "⚠️ Telegram chat isn't set up"
     elif verb:
@@ -567,9 +604,9 @@ def handle_shortcut(event, headers):
         return http(401, "unauthorized")
     action = ((event.get("queryStringParameters") or {}).get("action") or "status").lower()
     if action == "wake":
-        reply, _ = do_wake()
+        reply, _ = do_wake("shortcut")
     elif action == "sleep":
-        reply = do_sleep()
+        reply = do_sleep("shortcut")
     elif action == "status":
         reply = do_status()
     else:

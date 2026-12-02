@@ -26,6 +26,9 @@ signed in its own domain and queued like an approval:
   {"email_approval": {"v": 1, "act": "set_from", "mode", "n", "iat", "exp", "u", "sig"}}
 Root ra-email checks it, uses the nonce once, refuses taps older than the last change, and confirms.
 
+Activity log: every tap here records one event (activity.py): approved / discarded (the host records what
+happened next), or refused / failed with why.
+
 Google Drive shares (host/bin/ra-drive) use the same mechanism and key, in their own signing domain:
   {"drive_proposal": {"id", "hash", "text"}}   direct invoke: show the share request with Share / Discard
                                                ("drive:<s|d>:<id>:<hash>")
@@ -57,6 +60,7 @@ import secrets
 import time
 import unicodedata
 
+import activity
 import handler as h
 from tgfmt import BUTTON, notice
 
@@ -216,13 +220,20 @@ def handle_callback(cq, headers, kind="email"):
     was tapped and queue it for the host. headers: the webhook request's (lower-cased); the secret is checked
     again against SSM itself."""
     k = KINDS[kind]
-    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
-        print(f"{kind} callback with a stale or wrong webhook secret")
-        return h.http(401, "unauthorized")
     user_id, msg, chat_id = h.callback_parts(cq)
     m = k["re"].fullmatch(cq.get("data") or "")
+    action, rid = (k["actions"][m[1]], m[2]) if m else ("approve", None)
+
+    def record(outcome, reason=None):
+        activity.record(kind, action, outcome, rid, h.who(user_id), "", {"reason": reason})
+
+    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+        print(f"{kind} callback with a stale or wrong webhook secret")
+        record("refused", "stale webhook secret")
+        return h.http(401, "unauthorized")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
         print(f"rejected {kind} callback from {user_id}")
+        record("refused", "not allowed")
         return answer(cq, "Not allowed.")
     text = msg.get("text")
     entities = msg.get("entities") or []
@@ -232,13 +243,16 @@ def handle_callback(cq, headers, kind="email"):
     if (not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities)
             or not labels or any(label != k["labels"][m[1]] for label in labels)):
         print(f"{kind} callback on a message that can't be a preview")
+        record("refused", "not the request's own preview")
         return answer(cq, k["not_preview"])
     if not h.CHAT_QUEUE_URL:
+        record("failed", "Telegram chat isn't set up")
         return answer(cq, "⚠️ Telegram chat isn't set up, so the host can't get the approval.")
     key = approval_key()
     if not key:
+        record("failed", "approvals aren't set up")
         return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
-    action = k["actions"][m[1]]
+    record("discarded" if action == "discard" else "approved")
     token = {"v": 1, "id": m[2], "h": m[3], "a": action, "exp": int(time.time()) + APPROVAL_TTL,
              "p": preview_sha(text), "u": user_id}
     token["sig"] = k["sign"](key, token)
@@ -306,6 +320,7 @@ def sendas_text(status):
 
 def cmd_sendas(text, chat_id, user_id):
     """/sendas: the two buttons; the host's bridge reports the current setting below if the host runs."""
+    activity.record("sendas", "menu", "done", None, h.who(user_id), "/sendas menu shown")
     if not h.CHAT_QUEUE_URL:
         return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get the choice."))
     state = h.instance()["State"]["Name"]
@@ -328,14 +343,21 @@ def tapped_labels(msg, data):
 
 def handle_sendas_callback(cq, headers):
     """Bot / Me under /sendas: sign the mode the owner tapped and queue it for the host."""
-    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
-        print("sendas callback with a stale or wrong webhook secret")
-        return h.http(401, "unauthorized")
     user_id, msg, chat_id = h.callback_parts(cq)
     data = cq.get("data") or ""
     m = SENDAS_RE.fullmatch(data)
+
+    def record(outcome, reason=None):
+        activity.record("sendas", m[1] if m else "switch", outcome, None, h.who(user_id),
+                        f"send external email as {SENDAS_LABELS[m[1]]}" if m else "", {"reason": reason})
+
+    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+        print("sendas callback with a stale or wrong webhook secret")
+        record("refused", "stale webhook secret")
+        return h.http(401, "unauthorized")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
         print(f"rejected sendas callback from {user_id}")
+        record("refused", "not allowed")
         return answer(cq, "Not allowed.")
     mode = m[1]
     text = msg.get("text")
@@ -344,10 +366,13 @@ def handle_sendas_callback(cq, headers):
             or any(label not in (SENDAS_LABELS[mode], SENDAS_OLD_LABELS[mode]) for label in labels)
             or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])):
         print("sendas callback on a message that isn't the /sendas menu")
+        record("refused", "not the /sendas menu")
         return answer(cq, "This message can't change the sender. Send /sendas.")
     key = approval_key()
     if not key:
+        record("failed", "approvals aren't set up")
         return answer(cq, "Approvals aren't set up: run `make email-approval-key` on the laptop.")
+    record("approved")
     now = int(time.time())
     token = {"v": 1, "act": "set_from", "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": user_id}

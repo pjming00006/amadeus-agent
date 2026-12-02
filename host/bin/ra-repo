@@ -6,6 +6,9 @@
                                        here: prints "NOT created yet: request <id> ..."
   sudo ra-repo --list-pending          requests waiting for the owner (they expire after 24 h)
   sudo ra-repo --discard ID            drop a waiting request (its Telegram buttons stop working)
+  sudo ra-repo --history [N]           the last N (default 20) requests of the last 60 days, newest first, with
+                                       what became of them (created / discarded / expired / failed / refused)
+  sudo ra-repo --status ID             what became of one request
   ra-repo --created < JSON             after the owner's Create: clone the new repo (the chat bridge runs this)
 
 This host never holds a token that can create, change or delete repos. It only asks: the wake-bot Lambda
@@ -22,6 +25,9 @@ and clones go through `agentctl repo-key` / `agentctl clone` (root, acting as th
 waiting-request list in /srv/agent/secrets/repo-pending/ (root, 0700) can't be edited by the agent.
 The owner (GitHub account) comes from the bot's chat config in SSM (/<name>/chat "github_owner", set by
 Terraform), the same parameter that names the Lambda.
+
+Requests, discards and clones go to the owner's activity log (ra_common.activity); the Lambda records the owner's
+taps in its own half (the activity bucket, which the host role may only read). --history / --status fold both.
 
 Each run also appends one metadata-only action event (no repo names or descriptions) to
 /srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
@@ -106,7 +112,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files  # noqa: E402
+from ra_common import activity, files, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
 
@@ -121,7 +127,7 @@ REQUEST_ID = re.compile(r"[0-9a-f]{12}")
 DESCRIPTION_MAX = 200
 REQUEST_TTL = 24 * 3600  # the Lambda drops a request after this too
 TRACE_ACTIONS = {"request": "repo.request", "list_pending": "repo.list_pending", "discard": "repo.discard",
-                 "created": "repo.clone"}
+                 "created": "repo.clone", "history": "repo.history", "status": "repo.status"}
 
 
 def path(name):
@@ -174,6 +180,9 @@ def pending_requests(now=None):
             continue
         if not isinstance(meta, dict) or meta.get("expires", 0) <= now:
             os.unlink(request_file(n[:-5]))
+            if isinstance(meta, dict):
+                activity.record("repo", "expire", "expired", n[:-5], "system",
+                                f"{meta.get('owner')}/{meta.get('name')}", None, "ra-repo")
             continue
         out.append(meta)
     return sorted(out, key=lambda m: m.get("created", 0))
@@ -307,6 +316,8 @@ def cmd_request(name, description=None):
         raise Failed(f"unexpected answer from the Telegram bot: {r}")
     write_request({"id": rid, "owner": owner, "name": name, "description": description,
                    "created": int(time.time()), "expires": expires})
+    activity.record("repo", "request", "proposed", rid, "agent", f"{owner}/{name}",
+                    {"expires": history.local(expires)}, "ra-repo")
     text = (f"NOT created yet: request {rid} waiting for the owner's approval in Telegram "
             f"(new private repo {owner}/{name}, expires {utc(expires)}). Once they tap Create, the host clones "
             f"it into ~/workspace/{name} and tells them.")
@@ -331,6 +342,7 @@ def cmd_discard(rid):
         invoke_bot(chat_config(), {"repo_discard": {"id": rid}})
     finally:
         os.unlink(request_file(rid))  # either way ours is gone; the Lambda's expires within 24 h
+        activity.record("repo", "discard", "discarded", rid, "agent", "", None, "ra-repo")
     return f"Discarded repo request {rid} (its Telegram buttons no longer work).", {"request": rid}
 
 
@@ -358,14 +370,104 @@ def cmd_created(stdin):
             f"📦 {repo} was created, but cloning it failed (exit {code}):\n{tail}\n"
             f"Retry from an SSM shell: sudo agentctl clone {repo}")
     print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+    activity.record("repo", "clone", "done" if code == 0 else "failed", rid, "system", repo,
+                    {"workspace": f"~/workspace/{meta['name']}"}, "ra-repo")
     trace(outcome="ok" if code == 0 else "error", request_id=rid)
     return 0 if code == 0 else 1
+
+
+# ---- history (read-only, from the activity log: this host's lines + the Lambda's) ------------------------
+
+HISTORY_FIELDS = ("Repo", "Result", "By", "Reason")
+
+
+def s3_client():
+    """(client, bucket) for the Lambda's activity records, with the instance role (read-only). Tests replace this."""
+    cfg = chat_config()
+    bucket = cfg.get("activity_bucket")
+    if not bucket:
+        raise Failed("the Telegram-side activity log isn't set up (no activity_bucket in /<name>/chat)")
+    boto3, region, _ = aws()
+    return boto3.client("s3", region_name=region), bucket
+
+
+def history_entries(events):
+    """Activity events (source repo, oldest first) folded into one entry per request."""
+    def as_line(ev):
+        return {"event": f"{ev['action']}:{ev['outcome']}", "time": ev["ts"].replace("Z", "+00:00"), **ev}
+
+    def step(e, ev):
+        name, who = ev["event"], ev["actor"]
+        if name == "request:proposed":
+            e.proposed = history.when(ev)
+            e.set("Repo", ev["subject"])
+            if not e.final:
+                e.set("Expires", (ev["details"] or {}).get("expires"))
+        elif name == "create:done":
+            e.settle("created", ev)
+            e.set("By", "owner (Telegram)")
+        elif name == "create:failed":
+            e.settle("failed", ev)
+            e.set("By", "owner (Telegram)")
+            e.set("Reason", (ev["details"] or {}).get("reason"))
+        elif ev["outcome"] == "discarded":
+            e.settle("discarded", ev)
+            e.set("By", "owner (Telegram)" if who == "owner" else "agent (--discard)")
+        elif ev["outcome"] == "expired":
+            e.settle("expired", ev)
+        elif ev["outcome"] == "refused" and e.outcome in ("pending", "refused"):
+            e.outcome = "refused"  # not final: the request still waits until it expires
+            e.set("Reason", f"the owner's tap was refused: {(ev['details'] or {}).get('reason') or 'see activity'}")
+        elif ev["action"] == "clone":
+            e.set("Result", f"cloned into {(ev['details'] or {}).get('workspace')}" if ev["outcome"] == "done"
+                  else "created, but cloning failed")
+        if e.final:
+            e.fields.pop("Expires", None)
+
+    return history.fold([as_line(ev) for ev in events if ev["source"] == "repo"],
+                        lambda ev: ev["request_id"] if REQUEST_ID.fullmatch(str(ev["request_id"])) else None,
+                        step, ("request:proposed",))
+
+
+def load_history(days=60):
+    pending_requests()  # requests past their expiry get their "expired" line first
+    since = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    problems = []
+    local = activity.read_local(since, problems=problems)
+    try:
+        s3, bucket = s3_client()
+        remote = activity.read_remote(s3, bucket, since, problems)
+    except (Failed, Refused) as e:
+        remote, problems = [], problems + [str(e)]
+    return history_entries(activity.merge(local, remote)), problems
+
+
+def with_problems(text, problems):
+    return "\n".join([text] + [f"⚠️ {p}" for p in problems])
+
+
+def cmd_history(n):
+    entries, problems = load_history()
+    text = history.report(entries, history.count(n), HISTORY_FIELDS, "(no repo requests in the last 60 days)",
+                          "Newest first:")
+    return with_problems(text, problems), {}
+
+
+def cmd_status(rid):
+    if not REQUEST_ID.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} isn't a request id (12 hex digits; see --history)")
+    entries, problems = load_history()
+    return with_problems(history.status(entries, rid, HISTORY_FIELDS + ("Expires",), "request"), problems), \
+        {"request": rid}
 
 
 def parser():
     p = argparse.ArgumentParser(prog="ra-repo", description="Ask the owner (Telegram) for a new private GitHub repo.")
     p.add_argument("--list-pending", action="store_true", help="requests waiting for the owner")
     p.add_argument("--discard", metavar="ID", help="drop a waiting request")
+    p.add_argument("--history", nargs="?", const=str(history.DEFAULT_COUNT), metavar="N",
+                   help="the last N requests (default 20), newest first, with what became of them")
+    p.add_argument("--status", metavar="ID", help="what became of one request")
     p.add_argument("--created", action="store_true", help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest="cmd")
     r = sub.add_parser("request", help="ask for a new private repo NAME")
@@ -377,9 +479,10 @@ def parser():
 def run(argv, stdin=None):
     p = parser()
     args = p.parse_args(argv)
-    top = [k for k in ("list_pending", "discard", "created") if getattr(args, k) not in (None, False)]
+    top = [k for k in ("list_pending", "discard", "created", "history", "status")
+           if getattr(args, k) not in (None, False)]
     if len(top) + bool(args.cmd) != 1:
-        p.error("give one of: request NAME, --list-pending, --discard ID")
+        p.error("give one of: request NAME, --list-pending, --history [N], --status ID, --discard ID")
     if not is_root():
         raise Failed("needs root; run: sudo ra-repo " + " ".join(argv))
     command = args.cmd or top[0]
@@ -390,6 +493,10 @@ def run(argv, stdin=None):
         text, details = cmd_list_pending()
     elif args.discard is not None:
         text, details = cmd_discard(args.discard)
+    elif args.history is not None:
+        text, details = cmd_history(args.history)
+    elif args.status is not None:
+        text, details = cmd_status(args.status)
     else:
         text, details = cmd_request(args.name, args.description)
     trace(**({"request_id": details["request"]} if "request" in details else {}),

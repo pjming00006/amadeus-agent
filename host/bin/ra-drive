@@ -158,7 +158,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files, history  # noqa: E402
+from ra_common import activity, files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, size_text  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason, trace_write  # noqa: E402
@@ -308,6 +308,16 @@ def log_event(event, **extra):
     journal(line)
     ensure_dir()
     files.append_log(path("drive.log"), line)
+    record_activity(event, extra)
+
+
+def record_activity(event, extra):
+    """The owner's activity log (ra_common.activity): share requests, taps and results (file name/id, who)."""
+    name = extra.get("name") or extra.get("file") or ""
+    who = ("anyone with the link" if extra.get("action") == "link"
+           else f"with {extra['to']}" if extra.get("to") else "")
+    activity.from_audit("drive", event, extra, extra.get("request"), " ".join(x for x in (name, who) if x),
+                        {"file": extra.get("file"), "role": extra.get("role")}, "ra-drive")
 
 
 def outcome(event, **extra):
@@ -1650,7 +1660,7 @@ def history_entries(events):
         if name == "proposed":
             e.proposed = history.when(ev)
             if isinstance(ev.get("expires"), (int, float)):
-                e.set("Expires", utc(ev["expires"]))
+                e.set("Expires", history.local(ev["expires"]))
         elif name == "approved":
             e.settle("approved", ev, final=False)  # sharing: "shared" or a failure follows
             e.fields.pop("Reason", None)
