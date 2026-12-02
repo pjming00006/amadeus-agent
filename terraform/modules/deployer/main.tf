@@ -54,6 +54,11 @@ resource "aws_codebuild_project" "deploy" {
       name  = "BOT_TOKEN_PARAM"
       value = var.bot_token_parameter
     }
+    # deploy.sh records each result in the owner's activity log (modules/wake-bot/activity.tf).
+    environment_variable {
+      name  = "ACTIVITY_BUCKET"
+      value = "${var.project}-wake-activity-${local.account}"
+    }
     # Set per build by the wake bot.
     environment_variable {
       name  = "SHA"

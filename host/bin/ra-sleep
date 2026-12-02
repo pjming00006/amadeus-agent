@@ -12,7 +12,8 @@
 # agent's current reply reach Telegram first.
 #
 # Runs as root: keep it self-contained (no files from the bundle or the agent's home are
-# sourced) and don't read the contents of agent-writable files.
+# sourced) and don't read the contents of agent-writable files. The one import is root's own copy of
+# the shared library (/usr/local/lib/remote-agent, agentctl install), for the owner's activity log.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -22,6 +23,12 @@ SCHEDULED=/run/systemd/shutdown/scheduled # systemd-logind's pending shutdown
 DELAY_MINUTES=1
 
 usage() { sed -n '4,6s/^# \{0,3\}//p' "$0"; }
+
+# One line in the owner's activity log (ra_common.activity: `activity --source power`); never fails ra-sleep.
+activity_record() {
+  python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/remote-agent"); from ra_common import activity; sys.exit(activity.main())' \
+    record power "$@" >/dev/null 2>&1 || true
+}
 
 pending() {
   [ -f "$SCHEDULED" ] || return 1
@@ -44,6 +51,7 @@ esac
 if [ "${1:-}" = --cancel ]; then
   if when=$(pending); then
     shutdown -c "ra-sleep: power-off cancelled"
+    activity_record cancel "done" agent "power-off cancelled (ra-sleep --cancel)"
     echo "Cancelled the power-off planned for $when. The host stays on."
   else
     echo "No power-off is pending; nothing to cancel."
@@ -52,12 +60,14 @@ if [ "${1:-}" = --cancel ]; then
 fi
 
 if [ "$force" -eq 0 ] && [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$JOBS_UNIT"; then
+  activity_record sleep refused agent "power-off refused: a dev job is running"
   echo "Not powering off: a background dev job is running (agent-dev list). It would be cut off and marked failed." >&2
   echo "Wait for it to finish, cancel it (agent-dev cancel ID), or run: sudo ra-sleep --force" >&2
   exit 3
 fi
 
 shutdown -h "+$DELAY_MINUTES" "ra-sleep: powering off (requested through the agent)"
+activity_record sleep started agent "power off in $DELAY_MINUTES min (ra-sleep)" "force=$force"
 when=$(pending || date -d "+$DELAY_MINUTES min" '+%H:%M %Z')
 echo "Powering off at $when (in $DELAY_MINUTES min). The instance stops; disks and logins stay."
 echo "Any Telegram message or /wake starts it again. Undo before then: sudo ra-sleep --cancel"

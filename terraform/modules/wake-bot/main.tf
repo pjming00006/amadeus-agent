@@ -50,6 +50,8 @@ resource "aws_lambda_function" "bot" {
       # New private repos (src/repo_create.py): whose, and where waiting requests are kept (iam.tf).
       GITHUB_OWNER        = var.github_owner
       REPO_PROPOSALS_PATH = local.repo_proposals_path
+      # The owner's activity log (activity.tf, src/activity.py).
+      ACTIVITY_BUCKET = aws_s3_bucket.activity.id
     }
   }
 

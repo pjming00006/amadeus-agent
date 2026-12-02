@@ -157,7 +157,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files, history  # noqa: E402
+from ra_common import activity, files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
@@ -300,6 +300,16 @@ def log_event(event, **extra):
     files.journal("ra-app", line)
     ensure_dir(state_root())
     files.append_log(os.path.join(state_root(), "ra-app.log"), line)
+    record_activity(event, extra)
+
+
+def record_activity(event, extra):
+    """The owner's activity log (ra_common.activity): app requests, taps and results (app, verb, commit)."""
+    app, sha = extra.get("app") or "", str(extra.get("sha") or "")[:12]
+    subject = (f"update {app} to {sha}" if extra.get("type") == "update" or event == "pinned"
+               else " ".join(x for x in (app, extra.get("verb") or "") if x))
+    activity.from_audit("app", event, extra, extra.get("request"), subject,
+                        {"exit": extra.get("exit"), "type": extra.get("type")}, "ra-app")
 
 
 def outcome(event, **extra):
@@ -2054,7 +2064,7 @@ def history_entries(events):
         if name == "proposed":
             e.proposed = history.when(ev)
             if isinstance(ev.get("expires"), (int, float)):
-                e.set("Expires", utc(ev["expires"]))
+                e.set("Expires", history.local(ev["expires"]))
         elif name == "approved":
             e.settle("approved", ev, final=False)  # "pinned" / "applied" follows, or a failure
             e.fields.pop("Reason", None)

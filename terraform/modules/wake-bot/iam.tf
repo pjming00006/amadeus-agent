@@ -12,6 +12,8 @@ locals {
     "arn:aws:ssm:${local.region}:${local.account}:parameter${local.repo_proposals_path}",
     "arn:aws:ssm:${local.region}:${local.account}:parameter${local.repo_proposals_path}/*",
   ]
+  # The activity log (activity.tf). The deployer (modules/deployer) and its boundary use the same name.
+  activity_bucket = "${var.name}-activity-${local.account}"
 }
 
 data "aws_iam_policy_document" "assume_lambda" {
@@ -88,6 +90,13 @@ data "aws_iam_policy_document" "bot" {
     sid       = "KeepRepoProposals"
     actions   = ["ssm:GetParameter", "ssm:GetParametersByPath", "ssm:PutParameter", "ssm:DeleteParameter"]
     resources = local.repo_proposals_arns
+  }
+
+  # The activity log: add events (src/activity.py), nothing else (no reads, no deletes).
+  statement {
+    sid       = "RecordActivity"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.activity.arn}/events/*"]
   }
 
   statement {

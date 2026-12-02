@@ -173,7 +173,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files, history  # noqa: E402
+from ra_common import activity, files, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.text import BIDI_CONTROLS, size_text  # noqa: E402
@@ -611,6 +611,16 @@ def log_event(event, rcpts, subject, **extra):
     journal(line)
     ensure_dir()
     files.append_log(path("email.log"), line)
+    record_activity(event, rcpts, subject, extra)
+
+
+def record_activity(event, rcpts, subject, extra):
+    """The owner's activity log (ra_common.activity): drafts, taps and sends, with recipients and subject only."""
+    rcpts = [r for r in rcpts if isinstance(r, str)] if isinstance(rcpts, list) else []
+    text = (f"to {', '.join(rcpts[:3])}{' +' + str(len(rcpts) - 3) if len(rcpts) > 3 else ''}"
+            + (f": {subject}" if subject else "")) if rcpts else subject
+    details = {"from": extra.get("from")} if event == "sendas" else {"until": extra.get("until")}
+    activity.from_audit("email", event, extra, extra.get("draft"), text, details, "ra-email")
 
 
 def journal(text):
@@ -1366,7 +1376,7 @@ def history_entries(events):
             e.proposed = history.when(ev)
             fields(e, ev)
             if isinstance(ev.get("expires"), (int, float)) and not e.final:
-                e.set("Expires", utc(ev["expires"]))
+                e.set("Expires", history.local(ev["expires"]))
         elif name == "approved":
             e.settle("approved", ev, final=False)  # sending: "sent" or "failed" follows
             e.fields.pop("Reason", None)

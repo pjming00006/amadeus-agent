@@ -1,0 +1,609 @@
+"""Offline tests for the owner's activity log (docs/ARCHITECTURE.md "Activity log").
+
+- one schema: make()/check(), the host's and the Lambda's copies of activity_event.py are the same file
+- both writers (ra_common.activity, the Lambda's activity.py, the deployer's deploy.sh) produce the same shape
+- host writer: root-owned 0644 day files, the root tools' audit lines mapped by from_audit()
+- reader: untrusted files skipped, --since, local time (never UTC), subjects filled from the request, S3 half
+- Lambda: every CALLBACKS prefix records its own events (a new prefix without a sample here fails), the
+  fallback "tap" event, commands that change something (/wake /sleep /deploy /sendas /cancel /at /every)
+- ra-repo --history / --status from the host's lines + the Lambda's
+- the host role can read the activity bucket but never write it (Terraform text checks)
+"""
+
+import datetime
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import tempfile
+import types
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
+
+import support
+from support import ROOT, load_tool
+
+support.add_wake_bot_src()
+for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
+    os.environ.setdefault(k, v)
+support.stub_boto3()
+
+from ra_common import activity, activity_event  # noqa: E402  (host/rootlib)
+
+import activity as lambda_activity  # noqa: E402  (the Lambda's src/activity.py)
+
+h = None  # the Lambda's handler, imported when a test runs (LambdaBase): other test modules import it with
+#           their own fake boto3 at load time, and a module-level import here would get in first
+
+UTC = datetime.timezone.utc
+NOW = datetime.datetime(2026, 12, 2, 17, 5, 9, tzinfo=UTC)  # 09:05 PST
+OWNER = "42"
+
+
+def ev(source="email", action="send", outcome="approved", rid="a1b2c3d4e5f6", actor="owner", subject="", ts=None,
+       **details):
+    return activity_event.make(source, action, outcome, rid, actor, subject, details, ts or "2026-12-02T17:05:09Z")
+
+
+class SchemaTest(unittest.TestCase):
+    def test_copies_are_identical(self):
+        host = (ROOT / "host/rootlib/ra_common/activity_event.py").read_bytes()
+        lam = (ROOT / "terraform/modules/wake-bot/src/activity_event.py").read_bytes()
+        self.assertEqual(host, lam, "keep the two activity_event.py copies byte-identical")
+
+    def test_make_checks_and_cleans(self):
+        e = activity_event.make("drive", "share", "approved", "a" * 12, "owner",
+                                "notes.pdf\nwith‮ x@example.org " + "z" * 300,
+                                {"file": "f1", "token": "secret!", "approval_key": "k", "sig": "s", "body": "b",
+                                 "count": 3, "to": ["a@x", "", None], "nothing": None})
+        self.assertEqual(list(e), list(activity_event.FIELDS))
+        self.assertTrue(re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", e["ts"]))
+        self.assertEqual(len(e["subject"]), activity_event.SUBJECT_MAX)
+        self.assertNotIn("\n", e["subject"])
+        self.assertNotIn("‮", e["subject"])
+        self.assertEqual(e["details"], {"file": "f1", "count": 3, "to": ["a@x"]})  # no secret-sounding keys
+        self.assertIs(activity_event.check(e), e)
+        for bad in [dict(source="nope"), dict(outcome="maybe"), dict(actor="root"), dict(action="Send!"),
+                    dict(request_id="a b")]:
+            args = dict(source="email", action="send", outcome="sent", request_id=None, actor="agent")
+            args.update(bad)
+            with self.assertRaises(ValueError, msg=bad):
+                activity_event.make(**args)
+
+    def test_check_rejects_what_make_wouldnt_write(self):
+        good = ev()
+        self.assertIs(activity_event.check(good), good)
+        for broken in [dict(good, extra=1), dict(good, v=2), dict(good, ts="2026-12-02 17:05"),
+                       dict(good, outcome="hacked"), dict(good, subject="a\nb"),
+                       dict(good, details={"token": "x"}), "not a dict", None]:
+            self.assertIsNone(activity_event.check(broken), broken)
+
+    def test_object_key_sorts_by_time_under_one_day(self):
+        self.assertEqual(activity_event.object_key(ev(), "ab12cd34"),
+                         "events/2026/12/02/170509-email-ab12cd34.json")
+
+
+class WritersTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        p = mock.patch.object(activity, "ACTIVITY_DIR", os.path.join(self.dir, "activity"))
+        p.start()
+        self.addCleanup(p.stop)
+        support.LAMBDA_ACTIVITY.clear()
+
+    def local(self):
+        return activity.read_local(activity.parse_since("1d"))
+
+    def test_host_and_lambda_write_the_same_shape(self):
+        args = ("calendar", "approve", "approved", "0123456789ab", "owner", "add \"Haircut\"", {"event": "e1"})
+        host = activity.record(*args)
+        lam = lambda_activity.record(*args)
+        self.assertEqual({**host, "ts": None}, {**lam, "ts": None})
+        self.assertEqual(self.local(), [host])
+        self.assertEqual(support.LAMBDA_ACTIVITY, [lam])
+
+    def test_host_files_are_root_style_and_append_only(self):
+        e = activity.record("power", "sleep", "started", None, "agent", "power off in 1 min")
+        p = pathlib.Path(activity.ACTIVITY_DIR) / f"{e['ts'][:10]}.jsonl"
+        self.assertEqual(oct(p.stat().st_mode & 0o777), "0o644")
+        self.assertEqual(oct(pathlib.Path(activity.ACTIVITY_DIR).stat().st_mode & 0o777), "0o750")
+        self.assertEqual(json.loads(p.read_text()), e)
+
+    def test_never_raises(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertIsNone(activity.record("nope", "x", "done"))
+            os.chmod(self.dir, 0o500)
+            try:
+                self.assertIsNone(activity.record("power", "sleep", "started"))
+            finally:
+                os.chmod(self.dir, 0o700)
+        self.assertIn("warning", err.getvalue())
+
+    def test_audit_lines_become_activity(self):
+        A = activity.from_audit
+        A("email", "request", {"command": "send"})  # whole-command lines: not activity
+        A("drive", "ok", {"command": "share", "request": "a" * 12})
+        A("drive", "refused", {"command": "share", "reason": "x"})
+        A("email", "attempt", {})
+        A("email", "proposed", {"draft": "a" * 12}, "a" * 12, "to x@example.org: Hi")
+        A("email", "approved", {"draft": "a" * 12, "action": "allow", "by": "42"}, "a" * 12)
+        A("email", "sent", {"draft": "a" * 12}, "a" * 12)
+        A("email", "sent", {}, None, "to friend@example.org: Lunch")  # an allowlisted send, no draft
+        A("drive", "discarded", {"request": "b" * 12, "by_telegram": "42"}, "b" * 12)
+        A("drive", "discarded", {"request": "c" * 12, "by": "agent"}, "c" * 12)
+        A("app", "approval-refused", {"request": "d" * 12, "reason": "forged"}, "d" * 12)
+        A("email", "sendas", {"mode": "me", "by": "42"}, None, "", {"from": "me@example.com"})
+        got = [(e["source"], e["action"], e["outcome"], e["actor"]) for e in self.local()]
+        self.assertEqual(got, [("email", "request", "proposed", "agent"), ("email", "allow", "approved", "owner"),
+                               ("email", "send", "sent", "system"), ("email", "send", "sent", "agent"),
+                               ("drive", "discard", "discarded", "owner"), ("drive", "discard", "discarded", "agent"),
+                               ("app", "approve", "refused", "system"), ("sendas", "me", "done", "owner")])
+
+    def test_shell_helper_records(self):
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(activity.main(["record", "deploy", "rollback", "done", "system", "rolled back",
+                                            "bundle=old"]), 0)
+            self.assertEqual(activity.main(["nope"]), 2)
+        (e,) = self.local()
+        self.assertEqual((e["action"], e["outcome"], e["details"]), ("rollback", "done", {"bundle": "old"}))
+
+    def test_shell_callers_use_valid_names(self):
+        """ra-sleep's and agentctl's helper calls name a known source/action/outcome/actor."""
+        calls = []
+        for tool, prefix in (("ra-sleep", "power"), ("agentctl", None)):
+            for m in re.finditer(r'^\s*activity_record "?(\w+)"? "?(\w+)"?(?: "?(\w+)"?)?(?: "?(\w+)"?)?(?= |$)', (ROOT / "host/bin" / tool)
+                                 .read_text(), re.M):
+                args = (prefix, m[1], m[2], m[3]) if prefix else (m[1], m[2], m[3], m[4])
+                calls.append(args)
+                activity_event.make(args[0], args[1], args[2], None, args[3])
+        self.assertGreaterEqual(len(calls), 6)
+
+    def test_deploy_sh_writes_a_valid_event(self):
+        src = (ROOT / "terraform/modules/deployer/deploy.sh").read_text()
+        code = re.search(r"out=\$\(python3 -c '\n(.*?)\n' \"\$1\"", src, re.S)[1]
+        p = subprocess.run(["python3", "-c", code, "failed", "0" * 40, "abc1234 failed while\tplanning", "planning",
+                            "1"], capture_output=True, text=True, check=True)
+        key, body = p.stdout.splitlines()
+        e = json.loads(body)
+        self.assertIs(activity_event.check(e), e)
+        self.assertEqual((e["source"], e["action"], e["outcome"], e["request_id"], e["details"]),
+                         ("deploy", "result", "failed", "0" * 40, {"now": True, "stage": "planning"}))
+        self.assertRegex(key, r"^events/\d{4}/\d{2}/\d{2}/\d{6}-deploy-[0-9a-f]{8}\.json$")
+
+
+class ReaderTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.base = os.path.join(self.dir, "activity")
+        os.mkdir(self.base, 0o750)
+
+    def write(self, day, *events, mode=0o644):
+        p = os.path.join(self.base, f"{day}.jsonl")
+        with open(p, "a") as f:
+            for e in events:
+                f.write((json.dumps(e) if isinstance(e, dict) else e) + "\n")
+        os.chmod(p, mode)
+        return p
+
+    def test_since(self):
+        self.assertEqual(activity.parse_since("2d", NOW), NOW - datetime.timedelta(days=2))
+        self.assertEqual(activity.parse_since("90m", NOW), NOW - datetime.timedelta(minutes=90))
+        self.assertEqual(activity.parse_since("2026-12-01", NOW), datetime.datetime(2026, 12, 1, 8, tzinfo=UTC))
+        for bad in ("yesterday", "2d4h", "12/01"):
+            with self.assertRaises(ValueError):
+                activity.parse_since(bad, NOW)
+
+    def test_local_time_never_utc(self):
+        self.assertEqual(activity.local_time("2026-12-02T17:05:09Z"), "12/02 09:05 PST")
+        self.assertEqual(activity.local_time("2026-07-01T17:05:09Z"), "07/01 10:05 PDT")
+        line = activity.line(ev(subject="to x@example.org: Hi", reason=None, count=2))
+        self.assertEqual(line, "12/02 09:05 PST · email send · approved · owner · a1b2c3d4e5f6 · "
+                               "to x@example.org: Hi · count 2")
+        self.assertNotIn("UTC", line)
+
+    def test_untrusted_files_are_skipped(self):
+        good = ev(ts="2026-12-02T17:00:00Z")
+        self.write("2026-12-02", good, "garbage", json.dumps(dict(good, outcome="forged")))
+        self.write("2026-12-01", ev(ts="2026-12-01T17:00:00Z"), mode=0o666)  # anyone could have written it
+        problems = []
+        got = activity.read_local(NOW - datetime.timedelta(days=3), self.base, os.geteuid(), problems, NOW)
+        self.assertEqual(got, [good])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("2026-12-01.jsonl", problems[0])
+        problems = []
+        self.assertEqual(activity.read_local(NOW - datetime.timedelta(days=3), self.base, os.geteuid() + 1,
+                                             problems, NOW), [])
+        self.assertIn("root-owned", problems[0])  # a directory someone else owns isn't read at all
+
+    def test_merge_fills_subjects_and_report_is_newest_first(self):
+        host = [ev("calendar", "request", "proposed", "0" * 12, "agent", 'add "Haircut"', "2026-12-02T16:00:00Z"),
+                ev("calendar", "add", "done", "0" * 12, "system", "", "2026-12-02T16:10:00Z")]
+        lam = [ev("calendar", "approve", "approved", "0" * 12, "owner", "", "2026-12-02T16:05:00Z"),
+               ev("power", "wake", "started", None, "owner", "host was stopped", "2026-12-02T15:00:00Z")]
+        merged = activity.merge(host, lam)
+        self.assertEqual([e["ts"][11:16] for e in merged], ["15:00", "16:00", "16:05", "16:10"])
+        self.assertTrue(all(e["subject"] for e in merged))
+        text = activity.report(merged, 2, source=None, problems=["one half missing"])
+        self.assertEqual(text.splitlines()[0][:16], "12/02 08:10 PST ")
+        self.assertIn("(2 older; -n N or --since shows more)", text)
+        self.assertTrue(text.endswith("⚠️ one half missing"))
+        self.assertEqual(len(activity.report(merged, 50, source="power").splitlines()), 1)
+        self.assertIn("nothing in the activity log", activity.report([], 5))
+
+    def test_remote_half(self):
+        s3 = FakeS3()
+        for e in (ev(ts="2026-12-01T10:00:00Z"), ev(ts="2026-12-02T10:00:00Z")):
+            s3.put(e)
+        s3.objects["events/2026/12/02/999999-email-bad.json"] = b"{not json"
+        s3.objects["events/2026/12/02/999998-email-forged.json"] = json.dumps(dict(ev(), v=9)).encode()
+        problems = []
+        got = activity.read_remote(s3, "b", datetime.datetime(2026, 12, 1, 12, tzinfo=UTC), problems, NOW)
+        self.assertEqual([e["ts"] for e in got], ["2026-12-02T10:00:00Z"])
+        self.assertEqual(problems, [])
+        self.assertEqual(activity.read_remote(FakeS3(fail=True), "b", NOW, problems, NOW), [])
+        self.assertIn("couldn't list", problems[0])
+
+    def test_cli_merges_both_halves(self):
+        tool = load_tool("activity")
+        s3 = FakeS3()
+        s3.put(ev("deploy", "deploy", "started", "f" * 40, "owner", "fffffff", "2026-12-02T16:59:00Z", now=False))
+        self.write("2026-12-02", ev("power", "sleep", "started", None, "agent", "power off", "2026-12-02T17:00:00Z"))
+        out = io.StringIO()
+        with mock.patch.object(activity, "ACTIVITY_DIR", self.base), \
+                mock.patch.object(tool.host_config, "aws_client", lambda name: s3), redirect_stdout(out):
+            code = tool.main(["--since", "1d"], cfg={"activity_bucket": "b", "timezone": "America/Los_Angeles"},
+                             now=NOW)
+        self.assertEqual(code, 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(lines[0], "12/02 09:00 PST · power sleep · started · agent · power off")
+        self.assertTrue(lines[1].startswith("12/02 08:59 PST · deploy deploy · started · owner · " + "f" * 40))
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(tool.main(["--since", "soon"], cfg={}, now=NOW), 2)
+            with self.assertRaises(SystemExit):
+                tool.main(["--source", "nope"], cfg={})
+
+
+class FakeS3:
+    def __init__(self, fail=False):
+        self.objects, self.fail, self.puts = {}, fail, []
+
+    def put(self, e):
+        self.objects[activity_event.object_key(e, os.urandom(4).hex())] = json.dumps(e).encode()
+
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+        if self.fail:
+            raise OSError("no network")
+        keys = sorted(k for k in self.objects if k.startswith(Prefix))
+        start = int(ContinuationToken or 0)
+        page = keys[start:start + 2]  # small pages: pagination is exercised
+        more = start + 2 < len(keys)
+        return {"Contents": [{"Key": k} for k in page], "IsTruncated": more,
+                **({"NextContinuationToken": str(start + 2)} if more else {})}
+
+    def get_object(self, Bucket, Key):
+        return {"Body": io.BytesIO(self.objects[Key])}
+
+    def put_object(self, **kw):
+        self.puts.append(kw)
+
+
+# ---- Lambda ---------------------------------------------------------------------------------------
+
+def tap(data, user=99, text="t", markup=None):
+    return {"id": "q", "from": {"id": user}, "data": data,
+            "message": {"message_id": 5, "date": 0, "chat": {"id": 42}, "text": text,
+                        "reply_markup": markup or {"inline_keyboard": [[{"text": "x", "callback_data": data}]]}}}
+
+
+# One sample tap per CALLBACKS prefix (a user who isn't allowlisted: every handler must record its refusal).
+# A new prefix in handler.CALLBACKS fails test_every_prefix_has_a_sample until it gets one here.
+SAMPLES = {
+    "chat": "chat:wait",
+    "deploy": f"deploy:{'a' * 40}:{'A' * 12}",
+    "email": f"email:s:{'a' * 12}:{'b' * 32}",
+    "sendas": "sendas:me",
+    "drive": f"drive:s:{'a' * 12}:{'b' * 32}",
+    "app": f"app:a:{'a' * 12}:{'b' * 32}",
+    "calendar": f"calendar:a:{'a' * 12}:{'b' * 32}",
+    "repo": f"repo:c:{'a' * 12}:{'b' * 32}",
+    "task": "task:on:t1a2b",
+}
+
+
+class LambdaBase(unittest.TestCase):
+    def setUp(self):
+        global h
+        import handler as h
+        import email_approval
+        import repo_create
+        self.tg = []
+        support.LAMBDA_ACTIVITY.clear()
+        patches = [(h, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or {"ok": True}),
+                   (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
+                   (h, "queue_for_bridge", lambda body: None),
+                   (email_approval, "webhook_secret_now", lambda: "s"), (repo_create, "webhook_secret_now", lambda: "s")]
+        for mod, k, v in patches:
+            p = mock.patch.object(mod, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def events(self, source=None):
+        return [e for e in support.LAMBDA_ACTIVITY if source is None or e["source"] == source]
+
+
+class CallbackTest(LambdaBase):
+    def test_every_prefix_has_a_sample(self):
+        self.assertEqual(set(SAMPLES), set(h.CALLBACKS))
+
+    def test_every_prefix_records_its_own_events(self):
+        for prefix, data in SAMPLES.items():
+            support.LAMBDA_ACTIVITY.clear()
+            with self.subTest(prefix=prefix), redirect_stdout(io.StringIO()):
+                h.handle_callback_query(tap(data), {"x-telegram-bot-api-secret-token": "s"})
+                source = h.CALLBACKS[prefix][1]
+                got = self.events()
+                self.assertTrue(got, "no activity recorded")
+                self.assertTrue(all(e["action"] != "tap" or e["outcome"] == "refused" for e in got),
+                                f"only the fallback event: {got}")
+                self.assertEqual({e["source"] for e in got}, {source})
+                self.assertEqual([e["outcome"] for e in got], ["refused"])
+                self.assertEqual([e["actor"] for e in got], ["system"])  # not the owner's tap
+
+    def test_a_handler_that_records_nothing_gets_the_fallback(self):
+        quiet = {"chat": (lambda cq, headers: h.http(200, "ok"), "chat")}
+        with mock.patch.dict(h.CALLBACKS, quiet):
+            h.handle_callback_query(tap("chat:wait", user=42), {})
+        (e,) = self.events()
+        self.assertEqual((e["source"], e["action"], e["outcome"], e["actor"], e["details"]),
+                         ("chat", "tap", "noop", "owner", {"prefix": "chat"}))
+
+    def test_unknown_prefix_goes_to_tasks_and_is_refused(self):
+        with redirect_stdout(io.StringIO()):
+            h.handle_callback_query(tap("weird:1", user=42), {})
+        (e,) = self.events()
+        self.assertEqual((e["source"], e["outcome"]), ("task", "refused"))
+
+    def test_owner_taps(self):
+        import email_approval
+        with mock.patch.object(email_approval, "approval_key", lambda: b"k" * 32), redirect_stdout(io.StringIO()):
+            for data, label in ((f"email:d:{'a' * 12}:{'b' * 32}", "Discard"),
+                                (f"drive:s:{'c' * 12}:{'b' * 32}", "Share")):
+                h.handle_callback_query(tap(data, 42, markup=support.approval_markup(data)),
+                                        {"x-telegram-bot-api-secret-token": "s"})
+            h.handle_callback_query(tap("chat:fallback:codex", 42), {})
+            h.handle_callback_query(tap("chat:retry:ab12cd", 42), {})
+        got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
+        self.assertEqual(got, [("email", "discard", "discarded", "a" * 12, "owner"),
+                               ("drive", "share", "approved", "c" * 12, "owner"),
+                               ("chat", "fallback", "done", None, "owner"),
+                               ("chat", "retry_job", "done", "ab12cd", "owner")])
+
+    def test_handle_telegram_routes_every_tap_through_the_table(self):
+        src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
+        body = src[src.index("def handle_telegram("):src.index("def command_name(")]
+        self.assertIn("handle_callback_query(", body)
+        self.assertNotIn("data.startswith(", body)
+
+
+class CommandTest(LambdaBase):
+    def test_wake_and_sleep(self):
+        state = {"v": "stopped"}
+        ec2 = types.SimpleNamespace(
+            describe_instances=lambda InstanceIds: {"Reservations": [{"Instances": [{"State": {"Name": state["v"]}}]}]},
+            start_instances=lambda InstanceIds: state.update(v="pending"),
+            stop_instances=lambda InstanceIds: state.update(v="stopping"))
+        with mock.patch.object(h, "ec2", ec2), mock.patch.object(h, "invoke_self", lambda payload: None):
+            h.cmd_wake("/wake", 42, OWNER)
+            h.cmd_wake("/wake", 42, OWNER)
+            state["v"] = "running"
+            h.cmd_sleep("/sleep", 42, OWNER)
+            h.do_sleep("shortcut")
+        got = [(e["action"], e["outcome"], e["details"]["via"]) for e in self.events("power")]
+        self.assertEqual(got, [("wake", "started", "telegram"), ("wake", "noop", "telegram"),
+                               ("sleep", "started", "telegram"), ("sleep", "noop", "shortcut")])
+
+    def test_task_commands(self):
+        import tasks
+        import test_wake_bot_tasks as twt
+        sched = twt.FakeScheduler()
+        with mock.patch.object(tasks, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
+                mock.patch.object(tasks, "now_local", lambda: twt.NOW):
+            tasks.handle_command("at", "/at in 2h: check the hotel", 42, OWNER)
+            tid = next(iter(sched.schedules))
+            tasks.handle_command("cancel", f"/cancel {tid}", 42, OWNER)
+            tasks.handle_command("cancel", "/cancel t0000", 42, OWNER)
+            tasks.handle_command("every", "/every day 09:00: summary", 42, OWNER)
+        got = [(e["action"], e["outcome"]) for e in self.events("task")]
+        self.assertEqual(got, [("at", "done"), ("cancel", "cancelled"), ("cancel", "noop"), ("every", "done")])
+        self.assertEqual(self.events("task")[1]["request_id"], tid)
+
+    def test_task_taps_and_agent_requests(self):
+        import tasks
+        import test_wake_bot_tasks as twt
+        sched = twt.FakeScheduler()
+        with mock.patch.object(tasks, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
+                mock.patch.object(tasks, "now_local", lambda: twt.NOW):
+            r = tasks.handle_request({"action": "create", "chat_id": 42, "user_id": OWNER, "prompt": "p",
+                                      "summary": "Daily digest", "schedule": "cron(0 9 * * ? *)"})
+            h.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
+            h.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
+            tasks.handle_request({"action": "cancel", "id": "t0000"})
+        got = [(e["action"], e["outcome"], e["actor"], e["subject"]) for e in self.events("task")]
+        self.assertEqual(got, [("create", "proposed", "agent", "Daily digest"),
+                               ("cancel", "cancelled", "owner", "Daily digest"),
+                               ("cancel", "noop", "owner", ""), ("cancel", "noop", "agent", "")])
+
+    def test_sendas_menu(self):
+        import email_approval
+        with mock.patch.object(h, "CHAT_QUEUE_URL", ""):
+            email_approval.cmd_sendas("/sendas", 42, OWNER)
+        (e,) = self.events("sendas")
+        self.assertEqual((e["action"], e["outcome"], e["actor"]), ("menu", "done", "owner"))
+
+    def test_deploy_start_and_busy(self):
+        import deploy
+
+        class Busy(Exception):
+            response = {"Error": {"Code": "AccountLimitExceededException"}}
+
+        calls = []
+
+        def start_build(**kw):
+            calls.append(kw)
+            if len(calls) > 1:
+                raise Busy()
+
+        cb = types.SimpleNamespace(start_build=start_build)
+        with mock.patch.object(deploy, "DEPLOY_PROJECT", "p"), \
+                mock.patch.object(deploy.boto3, "client", lambda name: cb, create=True):
+            deploy.do_deploy("/deploy abc1234 now", 42)
+            deploy.do_deploy("/deploy abc1234", 42)
+        got = [(e["action"], e["outcome"], e["request_id"], e["details"]) for e in self.events("deploy")]
+        self.assertEqual(got, [("deploy", "started", "abc1234", {"now": True, "via": "command"}),
+                               ("deploy", "refused", "abc1234",
+                                {"now": False, "via": "command", "reason": "a deploy is already running"})])
+
+
+# ---- ra-repo --history ------------------------------------------------------------------------------
+
+class RepoHistoryTest(unittest.TestCase):
+    def setUp(self):
+        self.rr = load_tool("ra-repo")
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.s3 = FakeS3()
+        for target, value in (("SECRETS_DIR", str(self.tmp / "secrets")), ("is_root", lambda: True),
+                              ("s3_client", lambda: (self.s3, "b"))):
+            p = mock.patch.object(self.rr, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = mock.patch.object(activity, "ACTIVITY_DIR", str(self.tmp / "activity"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def run_rr(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = self.rr.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_history_folds_host_and_lambda_events(self):
+        now = datetime.datetime.now(UTC)
+
+        def ts(minutes):
+            return (now - datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        a, b, c, d = "a" * 12, "b" * 12, "c" * 12, "d" * 12
+        for rid, name in ((a, "notes"), (b, "old"), (c, "gone"), (d, "wait")):
+            activity.write_local(activity_event.make("repo", "request", "proposed", rid, "agent", f"me/{name}",
+                                                     {"expires": "2026-12-03 09:00 PST"}, ts(50)))
+        activity.write_local(activity_event.make("repo", "clone", "done", a, "system", "me/notes",
+                                                 {"workspace": "~/workspace/notes"}, ts(10)))
+        activity.write_local(activity_event.make("repo", "discard", "discarded", c, "agent", "", None, ts(30)))
+        for e in (activity_event.make("repo", "create", "done", a, "owner", "me/notes", None, ts(20)),
+                  activity_event.make("repo", "create", "failed", b, "owner", "me/old", {"reason": "name taken"},
+                                      ts(20)),
+                  activity_event.make("repo", "create", "refused", b, "owner", "", {"reason": "already used"},
+                                      ts(15)),
+                  activity_event.make("repo", "create", "refused", d, "owner", "", {"reason": "not its message"},
+                                      ts(15))):
+            self.s3.put(e)
+        code, out, err = self.run_rr("--history")
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertEqual(lines[0], "Newest first:")
+        by_id = {line.split(" · ")[0]: line for line in lines[1:]}
+        self.assertIn(" · created · ", by_id[a])
+        self.assertIn("repo me/notes", by_id[a])
+        self.assertIn("result cloned into ~/workspace/notes", by_id[a])
+        self.assertIn(" · failed · ", by_id[b])  # a later refused tap doesn't overwrite it
+        self.assertIn("reason name taken", by_id[b])
+        self.assertIn(" · discarded · ", by_id[c])
+        self.assertIn("by agent (--discard)", by_id[c])
+        self.assertIn(" · refused · ", by_id[d])
+        self.assertNotIn("UTC", out)
+        code, out, _ = self.run_rr("--status", a)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(f"Request {a}\nStatus: created\n"), out)
+        code, _, err = self.run_rr("--status", "nope")
+        self.assertEqual(code, 3)
+
+    def test_expired_requests_are_recorded(self):
+        os.makedirs(self.tmp / "secrets" / "repo-pending", mode=0o700)
+        rid = "e" * 12
+        self.rr.write_request({"id": rid, "owner": "me", "name": "late", "description": "", "created": 1,
+                               "expires": 2})
+        code, out, err = self.run_rr("--history")
+        self.assertEqual(code, 0, err)
+        self.assertIn("(no repo requests", out)  # its "requested" line predates the log: no entry to fold into
+        (e,) = activity.read_local(activity.parse_since("1h"))
+        self.assertEqual((e["action"], e["outcome"], e["request_id"], e["subject"]), ("expire", "expired", rid, "me/late"))
+
+
+# ---- Terraform: the host can read the activity bucket, never write it ------------------------------------
+
+class PolicyTest(unittest.TestCase):
+    WRITES = ("s3:PutObject", "s3:DeleteObject")
+
+    def statements(self, path):
+        src = (ROOT / path).read_text()
+        return re.findall(r"statement \{(.*?)\n  \}", src, re.S)
+
+    def test_host_role_only_lists_and_reads(self):
+        host = (ROOT / "terraform/modules/wake-bot/activity.tf").read_text()
+        doc = host[host.index('data "aws_iam_policy_document" "host_activity"'):]
+        doc = doc[:doc.index('resource "aws_iam_role_policy" "host_activity"')]
+        for st in re.findall(r"statement \{(.*?)\n  \}", doc, re.S):
+            actions = set(re.findall(r'"(s3:[A-Z][A-Za-z*]*)"', st))
+            if 'effect = "Deny"' in st.replace("  ", " ").replace("effect    =", "effect ="):
+                self.assertTrue(set(self.WRITES) <= actions)
+            else:
+                self.assertTrue(actions <= {"s3:ListBucket", "s3:GetObject"}, actions)
+        self.assertIn('"DenyWritingActivity"', doc)
+        self.assertIn('role   = var.host_role_name', host)
+
+    def test_no_other_host_policy_writes_s3(self):
+        for tf in ("terraform/modules/agent-host/iam.tf", "terraform/modules/wake-bot/chat.tf"):
+            src = (ROOT / tf).read_text()
+            self.assertNotIn("s3:Put", src)
+            self.assertNotIn("s3:Delete", src)
+            self.assertNotIn("s3:*", src)
+
+    def test_bot_puts_events_only(self):
+        iam = (ROOT / "terraform/modules/wake-bot/iam.tf").read_text()
+        st = re.search(r'sid\s+=\s+"RecordActivity"(.*?)\n  \}', iam, re.S)[1]
+        self.assertEqual(re.findall(r'"(s3:[A-Za-z*]+)"', st), ["s3:PutObject"])
+        self.assertIn('/events/*"]', st)
+
+    def test_boundary_lets_only_the_bot_put(self):
+        b = (ROOT / "terraform/modules/deployer/boundary.tf").read_text()
+        puts = [st for st in re.findall(r"statement \{(.*?)\n  \}", b, re.S) if "s3:PutObject" in st]
+        self.assertEqual(len(puts), 1)
+        self.assertIn("aws:PrincipalArn", puts[0])
+        self.assertIn("local.bot_role_arn", puts[0])
+        self.assertIn('-wake-activity-${local.account}/events/*"', puts[0])
+
+    def test_deployer_cant_add_a_bucket_policy(self):
+        iam = (ROOT / "terraform/modules/deployer/iam.tf").read_text()
+        st = re.search(r'sid = "ActivityBucket"(.*?)\n  \}', iam, re.S)[1]
+        self.assertNotIn("PutBucketPolicy", st)
+        self.assertNotIn("s3:Put*", st)
+        self.assertNotIn("DeleteObject", iam[iam.index("ActivityBucket"):iam.index("RecordDeployResult") + 200])
+
+    def test_bucket_has_a_lifecycle_and_no_public_access(self):
+        src = (ROOT / "terraform/modules/wake-bot/activity.tf").read_text()
+        self.assertIn("expiration {", src)
+        self.assertIn("days = var.activity_retention_days", src)
+        self.assertIn("restrict_public_buckets = true", src)
+        self.assertIn("prevent_destroy = true", src)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -20,6 +20,8 @@ locals {
   bot_token   = "${local.arn_ssm}${var.bot_token_parameter}"
   state_arn   = "arn:aws:s3:::${var.state_bucket}"
   state_paths = ["envs/prod/*"]
+  # The owner's activity log (modules/wake-bot/activity.tf: "<project>-wake-activity-<account>").
+  activity_arn = "arn:aws:s3:::${var.project}-wake-activity-${local.account}"
 }
 
 data "aws_iam_policy_document" "assume_codebuild" {
@@ -147,6 +149,24 @@ data "aws_iam_policy_document" "deploy" {
       "arn:aws:s3:::${local.p}-artifacts-*",
       "arn:aws:s3:::${local.p}-artifacts-*/*",
     ]
+  }
+
+  # The activity log's bucket (modules/wake-bot/activity.tf): the settings Terraform manages, never its events
+  # (only the bot and RecordDeployResult below add them; nobody deletes them, the lifecycle expires them) and
+  # no bucket policy (which could let the host write).
+  statement {
+    sid = "ActivityBucket"
+    actions = [
+      "s3:CreateBucket", "s3:Get*", "s3:ListBucket", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock",
+      "s3:PutBucketOwnershipControls", "s3:PutEncryptionConfiguration", "s3:PutLifecycleConfiguration",
+    ]
+    resources = [local.activity_arn]
+  }
+
+  statement {
+    sid       = "RecordDeployResult"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.activity_arn}/events/*"]
   }
 
   statement {

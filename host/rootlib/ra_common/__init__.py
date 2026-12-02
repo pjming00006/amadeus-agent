@@ -11,6 +11,8 @@ at the top of every tool). Stdlib only (approval.invoke_bot imports the system b
   approval  requests the owner approves in Telegram: lock, rate slot, signed tap check, Lambda invoke
   google  Google OAuth setup (PKCE, exact scopes) and HTTP without redirects
   history the read-only approval history (--history) folded from a tool's audit log
+  activity  the owner's activity log: record() for every root tool, its reader (`activity`, ra-repo --history)
+  activity_event  its schema (byte-identical with the wake-bot Lambda's src/activity_event.py)
 """
 
 
