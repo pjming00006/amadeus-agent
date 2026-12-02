@@ -481,9 +481,16 @@ class BridgeAccountTest(TempHome):
             tb.run_agent("claude", None, "hi", task_kind="followup")
             self.assertEqual(seen["RA_TASK_KIND"], "followup")
             seen.clear()
-            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):  # never inherited
+            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup", "RA_CONV_ID": "0bad0bad"}):  # never inherited
                 tb.run_agent("claude", None, "hi")
             self.assertNotIn("RA_TASK_KIND", seen)
+            self.assertNotIn("RA_CONV_ID", seen)
+            turn = tb.Turn("1")
+            turn.conv_id = "a1b2c3d4"  # chat_turn: the conversation the turn runs in
+            tb.run_agent("claude", None, "hi", turn=turn)
+            self.assertEqual(seen["RA_CONV_ID"], "a1b2c3d4")
+            tb.run_agent("claude", "s1", "hi", task_kind="jobfail", conv_id="c0ffee01")  # a resumed investigation
+            self.assertEqual((seen["RA_CONV_ID"], seen["RA_TASK_KIND"]), ("c0ffee01", "jobfail"))
 
     def test_agent_tasks_followup_request_and_no_chains(self):
         agent_tasks = support.load_tool("agent-tasks")
@@ -510,6 +517,10 @@ class BridgeAccountTest(TempHome):
                 self.assertEqual(agent_tasks.main(), 1)
             self.assertEqual(len(calls), 1, "a follow-up's run never reaches the Lambda")
             self.assertIn("no chains", out.getvalue())
+            with mock.patch.dict(os.environ, {"RA_TASK_KIND": "jobfail"}):  # a failed job's investigation
+                self.assertEqual(agent_tasks.main(), 1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("investigates a failed dev job", out.getvalue())
 
     real_run_agent = staticmethod(tb.run_agent)
 

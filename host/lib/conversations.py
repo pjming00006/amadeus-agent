@@ -10,7 +10,8 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         of the last turn, lib/chat_idle.py)
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
                         "Continue with", a reply-switch park the current one here; scheduled task
-                        runs register theirs here (never current until the owner replies to them)
+                        runs register theirs here (never current until the owner replies to them); a
+                        failed job's investigation adds its turn to the queuing one (add_turn)
   "msgs"                message index: {str(telegram message_id): [conv_id, epoch]} for every
                         message that is part of a conversation (the owner's chat messages, agent
                         replies incl. every part of a split one, task results). Not indexed:
@@ -347,6 +348,25 @@ def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz
     chat.setdefault("convs", {})[conv["conv_id"]] = conv
     index(chat, message_ids, conv["conv_id"], t)
     return conv["conv_id"]
+
+
+def add_turn(chat, conv_id, session, prompt, reply, agent, message_ids, t=None):
+    """An unattended turn resumed conversation conv_id (current or parked; lib/job_failures.py): its session,
+    history and last activity, and its messages indexed there. It stays current or parked as it was.
+    -> conv_id, or None when that conversation is gone."""
+    from chat_history import remember  # same directory
+    t = t or now()
+    conv = chat if conv_id and chat.get("conv_id") == conv_id else (chat.get("convs") or {}).get(conv_id)
+    if not conv_id or conv is None:
+        return None
+    if session:
+        conv["session"] = session
+    conv["last_active"] = t
+    conv["last_reply"] = max(round(time.time(), 3), round((conv.get("last_reply") or 0) + 0.001, 3))  # as record()
+    remember(conv, "user", prompt)
+    remember(conv, "assistant", reply, agent)
+    index(chat, message_ids, conv_id, t)
+    return conv_id
 
 
 # --- /chats: the recent conversations, numbered, and switching by number or tap ------------------
