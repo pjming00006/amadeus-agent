@@ -51,7 +51,8 @@ class Telegram:
         if markdown:
             parts = telegram_format.chunks(text, TG_LIMIT)
         else:
-            parts = [(None, text[i:i + TG_LIMIT]) for i in range(0, len(text), TG_LIMIT)]
+            # Between blocks (a list's cards), then lines: a long /jobs list arrives as whole cards.
+            parts = [(None, p) for p in telegram_format.split_messages(text, TG_LIMIT)]
         ids = []
 
         def call(params, **extra):

@@ -38,3 +38,6 @@ questions: make sensible choices and say what you chose in your final reply.
   ## Deployment
   How to ship it, following the repo's AGENTS.md / CLAUDE.md / README: the deploy command or steps,
   what it restarts, manual or one-off steps, new costs. Say "No deploy needed" when nothing has to ship.
+  When something ships, end the section with one plain `Restart:` line (the repo's AGENTS.md says what
+  restarts when): what the deploy restarts, and whether a plain deploy is enough or the immediate one
+  (e.g. "deploy now") is worth it and why, so the owner knows which to use without reading the rules.

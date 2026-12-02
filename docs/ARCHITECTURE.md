@@ -2283,6 +2283,13 @@ flowchart LR
 | `ra-mcp@<name>` (shared MCP servers, [MCP.md](MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
 
+`agentctl install` also prints what it did as `RA_DEPLOY <what> <unit>` lines on stdout (`restarted`,
+`deferred`, `later` for the job worker after its job, `unchanged`, `not-logged-in`, `stopped`;
+`lib/mcp_runtime.py` adds its `ra-mcp@<name>` lines). The Telegram deploy result reads them
+(`modules/deployer/deploy_notice.py`: "Restarted → …", "Later → …"). Before the deploy, the `/deploy` overview
+forecasts the same from the changed files (wake-bot `src/restarts.py`, from GitHub's compare API) and says
+whether `now` is worth it. README "Deploy or deploy now" explains the difference in plain words.
+
 **needrestart never restarts our services.** Ubuntu's needrestart, run after every apt install or upgrade,
 used to restart services that hold old libraries: on 2026-12-01 an MCP package install during a deploy restarted
 `remote-agent-jobs` mid-job, and the worker's startup sweep marked the job failed. Now `agentctl install` first
@@ -2321,7 +2328,10 @@ relabel buttons or move them under other messages, but can't offer an SHA the La
 before a webhook secret rotation stop working: send `/deploy` again.
 
 The build steps live in `terraform/modules/deployer/deploy.sh`, embedded in the CodeBuild project, not in the
-commit being deployed.
+commit being deployed. So does `deploy_notice.py`, which builds the result message for a phone: ✅ with the PR
+titles shipped (from the merge commits), what restarted, what restarts later, infra changes in plain words and
+how long it took; ❌ with where it stopped, one plain reason, the state it leaves (nothing changed, infra
+updated, host rolled back) and the log link. Raw logs stay in the build log (`deploy-logs` on the host).
 
 **Only commits merged on GitHub deploy.** The boundary: agents write code, push `agent/*` branches, open and
 review PRs; only you click Merge on GitHub and `/deploy`. GitHub enforces the first part only through who may
