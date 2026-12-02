@@ -22,6 +22,9 @@ Safety, in layers:
   retried on this host's address; with the home line set up and on (home_line.py), browser_open may load that
   one page once more through the owner's Mac, within its budgets, and says so (_via_home_line). The copy is
   read-only: its text and links are kept, the live page isn't (no clicks on it, no typing, no screenshots).
+  That load stays on the asked site (same_site()): navigations to another host are aborted, and a page whose
+  redirects went elsewhere is dropped, so a site can't steer the owner's home connection to the home's own
+  devices (the Mac's proxy refuses those addresses too, laptop/home-proxy/home_proxy.py).
 
 Stdlib only (Playwright is passed in: BrowserSession(launcher=...)).
 """
@@ -155,7 +158,7 @@ FIELD_JS = """(el) => {
   return {tag: el.tagName.toLowerCase(), type: (attr("type") || (el.tagName === "INPUT" ? "text" : "")).toLowerCase(),
           autocomplete: attr("autocomplete").toLowerCase(), name: attr("name"), id: el.id || "",
           aria_label: attr("aria-label"), placeholder: attr("placeholder"), editable: !!el.isContentEditable,
-          form_sensitive: sensitive(form)};
+          form_sensitive: sensitive(form), field: el.dataset.raField || (el.dataset.raField = Math.random().toString(36).slice(2))};
 }""" % FORM_SENSITIVE_JS
 CLICK_JS = """(el) => {
   const attr = n => el.getAttribute(n) || "";
@@ -175,6 +178,15 @@ CLICK_JS = """(el) => {
 
 class Refused(Exception):
     """A request the server won't do; the message goes back to the agent as is."""
+
+
+def redirect_chain(resp):
+    """The URLs of a Playwright response's redirect chain, first request first (none without a response)."""
+    req, urls = getattr(resp, "request", None) if resp is not None else None, []
+    while req is not None and len(urls) < 30:
+        urls.append(str(req.url))
+        req = getattr(req, "redirected_from", None)
+    return urls[::-1]
 
 
 def log(msg):
@@ -276,16 +288,33 @@ def request_refusal(url, resource_type="document", is_navigation=False, method="
 
 # --- fields and clicks -----------------------------------------------------------------------
 
-def luhn_card(text):
-    """Does text look like a payment card number (13-19 digits passing the Luhn check)?"""
-    digits = re.sub(r"[\s-]", "", text or "")
-    if not re.fullmatch(r"\d{13,19}", digits):
+def luhn_ok(digits):
+    """13-19 digits passing the Luhn check."""
+    if not 13 <= len(digits) <= 19:
         return False
     total = 0
     for i, d in enumerate(reversed(digits)):
         n = int(d) * (2 if i % 2 else 1)
         total += n - 9 if n > 9 else n
     return total % 10 == 0
+
+
+def luhn_card(text):
+    """Does text look like a payment card number? Its digits with everything else stripped (spaces, dashes,
+    dots, slashes, letters...) and each run of digits not broken by a letter, as 13-19 digits passing Luhn."""
+    text = text or ""
+    runs = [re.sub(r"\D", "", run) for run in re.findall(r"\d[\d\W_]*\d", text)]
+    return any(luhn_ok(digits) for digits in [re.sub(r"\D", "", text), *runs])
+
+
+TYPE_HISTORY = 3  # earlier texts per field that split_card() joins with the new one
+
+
+def split_card(earlier, text):
+    """Does text, joined with the last texts typed into the same field (earlier, oldest first), look like a card
+    number? A card split over consecutive browser_type calls ("4111 1111", then "1111 1111")."""
+    earlier = list(earlier)[-TYPE_HISTORY:]
+    return any(luhn_card(" ".join([*earlier[i:], text])) for i in range(len(earlier)))
 
 
 def field_refusal(info, text=""):
@@ -312,6 +341,33 @@ def field_refusal(info, text=""):
     if luhn_card(text):
         return "the text looks like a payment card number"
     return None
+
+
+def site_host(host):
+    """A hostname for same_site(): lower case, no trailing dot, no leading www."""
+    host = (host or "").lower().rstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def same_site(asked, url):
+    """Is url (a navigation or redirect target during a home-line load) on the site asked for? Same host, its
+    www twin, or a subdomain of it; IP literals only as themselves. Non-web URLs (about:, data:, chrome-error:)
+    don't count as leaving."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https", "ws", "wss"):
+        return True
+    a, b = site_host(urllib.parse.urlsplit(asked).hostname), site_host(parts.hostname)
+    if not a or not b:
+        return False
+    return a == b or (b.endswith("." + a) and not (is_ip(a) or is_ip(b)))
+
+
+def is_ip(host):
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
 
 
 def click_refusal(info):
@@ -535,6 +591,7 @@ class BrowserSession:
         self.home_line = home_line  # home_line.HomeLine, or None when it isn't set up
         self.home_proxy_starter = home_proxy_starter
         self.home_links = None  # the current page came via the home line: its kept links (no live page)
+        self.typed = {}  # (page url, field) -> texts typed there, for split_card()
 
     # lifecycle
 
@@ -575,7 +632,7 @@ class BrowserSession:
             shutil.rmtree(self.home, ignore_errors=True)
         was_open = self.browser is not None
         self.pw = self.browser = self.context = self.page = self.proxy = self.home = None
-        self.snap, self.links, self.home_links = None, {}, None
+        self.snap, self.links, self.home_links, self.typed = None, {}, None, {}
         if was_open:
             log("Chromium stopped")
 
@@ -601,6 +658,21 @@ class BrowserSession:
             await route.abort("blockedbyclient")
         else:
             await route.continue_()
+
+    async def _home_route(self, route, asked):
+        """The home-line context's route handler: _route's rules, and no navigation off the asked site
+        (links, scripts, meta refresh, frames). HTTP redirects don't come through here (Playwright routes only
+        a redirect chain's first request): _load_via_home_line checks those afterwards."""
+        req = route.request
+        try:
+            leaves = req.is_navigation_request() and not same_site(asked, req.url)
+        except Exception:  # noqa: BLE001 (a malformed URL: refuse it)
+            leaves = True
+        if leaves:
+            self.refusals.append(f"{req.method} {req.url[:200]}: another host than the page asked for (home line)")
+            await route.abort("blockedbyclient")
+            return
+        await self._route(route)
 
     def _on_page(self, page):
         """A popup or new tab: it becomes the tab during a click, otherwise it's closed."""
@@ -699,7 +771,7 @@ class BrowserSession:
             raise Refused(f"Refused: {why}")
         page = await self.ensure()
         self.refusals.clear()
-        self.home_links = None
+        self.home_links, self.typed = None, {}
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
         except Exception as e:  # noqa: BLE001
@@ -753,7 +825,7 @@ class BrowserSession:
             context = await self.browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
                                                      **CONTEXT_OPTIONS)
             self._limits(context)
-            await context.route("**/*", self._route)
+            await context.route("**/*", lambda route: self._home_route(route, url))
             page = await context.new_page()
             context.on("page", lambda p: p is page or asyncio.get_running_loop().create_task(p.close()))
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
@@ -762,6 +834,11 @@ class BrowserSession:
             except Exception:  # noqa: BLE001 (busy pages never go idle)
                 pass
             snap, markers = await self._snapshot(resp.status if resp is not None else None, page)
+            elsewhere = [u for u in [*redirect_chain(resp), snap.url] if not same_site(url, u)]
+            if elsewhere:
+                host = urllib.parse.urlsplit(elsewhere[0]).hostname or elsewhere[0]
+                raise Refused(f"it redirected to another host ({clean_line(host, 100)}), which the home line "
+                              "doesn't follow; the page was dropped")
             block = detect_block(snap.status, snap.title, snap.text, markers)
             links = [] if block else await page.evaluate(LINKS_JS, MAX_LINKS)
             return snap, links, block
@@ -867,8 +944,12 @@ class BrowserSession:
             raise Refused(f"Nothing on the page matches {clean_line(selector, 100)!r}.")
         info = await loc.evaluate(FIELD_JS)
         why = field_refusal(info, text)
+        field = (page.url, str(info.get("field") or selector))
+        if not why and split_card(self.typed.get(field, ()), text):
+            why = "together with what was typed into this field before, it looks like a payment card number"
         if why:
             raise Refused(f"Not typing there: {why}. This browser only reads and navigates (no logins, no payments).")
+        self.typed[field] = [*self.typed.get(field, ()), text][-TYPE_HISTORY:]
         await loc.fill(text, timeout=ACTION_TIMEOUT_MS)
         if not submit:
             return f"Typed {len(text)} characters into {clean_line(selector, 100)}. Not submitted (submit=true presses Enter)."
