@@ -12,7 +12,8 @@ Files (one JSON object per line, file name = the America/Los_Angeles date):
                                               their own copy of the writer: they run as `python3 -I`)
   /srv/agent/traces/tools/YYYY-MM-DD.jsonl    written as the agent user: one tool event per tool call
                                               (providers/claude/tool_hook.py, providers/codex/tool_trace.py
-                                              build them with tool_event() below)
+                                              build them with tool_event() below), denied and unfinished
+                                              calls included; tools/.pending holds Claude's start markers
 
 Metadata only, never content: no message text, email bodies, subjects, file names or full addresses.
 Writing an event never raises: a failure prints one warning to stderr.
@@ -190,6 +191,12 @@ def write_action(tool, action, outcome, reason=None, **meta):
 # ---- tool events (one per tool call; Claude hooks, Codex exec --json items) --------------------
 
 TOOL_KINDS = ("shell", "file", "mcp", "web", "agent", "other")
+# ok / error: the call ran. denied: it never ran (reason: classifier = auto mode's classifier,
+# permission = a permission prompt nobody approved or Codex's approval policy declined it, blocked = a deny
+# rule or another hook stopped it before any prompt). unfinished: it started and no result ever came
+# (session killed or ended mid-call; reason unfinished).
+TOOL_OUTCOMES = ("ok", "error", "denied", "unfinished")
+TOOL_REASONS = ("interrupted", "classifier", "permission", "blocked", "unfinished")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,39}")
 TOOL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,99}")
 TOOL_USE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
@@ -579,14 +586,16 @@ def mcp_parts(tool_name):
 
 def tool_event(provider, tool_name, kind, outcome, *, session_id=None, tool_use_id=None, duration_ms=None,
                reason=None, input_chars=None, response_chars=None, meta=None, trace_id=None, t=None):
-    """The tool event (schema v1), written once a tool call has finished. meta holds names, counts and
-    sizes only (see shell_programs, path_meta); unknown values stay null."""
+    """The tool event (schema v1), written once a tool call has finished, was denied or was given up on
+    (outcome: TOOL_OUTCOMES). meta holds names, counts and sizes only (see shell_programs, path_meta);
+    unknown values stay null."""
     return {
         "v": V, "ts": stamp(t), "trace_id": valid_trace_id(trace_id if trace_id is not None else current_trace_id()),
         "type": "tool", "provider": provider, "session_id": _str(session_id),
         "tool_use_id": safe_name(tool_use_id, TOOL_USE_ID), "tool_name": safe_name(tool_name, TOOL_NAME) or "(other)",
         "kind": kind if kind in TOOL_KINDS else "other", "duration_ms": _int(duration_ms),
-        "outcome": "ok" if outcome == "ok" else "error", "reason": _str(reason, 40),
+        "outcome": outcome if outcome in TOOL_OUTCOMES else "error",
+        "reason": reason if reason in TOOL_REASONS else None,
         "input_chars": _int(input_chars), "response_chars": _int(response_chars),
         "meta": meta if isinstance(meta, dict) else {},
     }
@@ -604,8 +613,8 @@ def write_tool(*args, **kwargs):
 
 # ---- retention ----------------------------------------------------------------------------------
 
-PENDING = "tools/.pending"  # Claude's PreToolUse start times, one file per tool_use_id (tool_hook.py)
-PENDING_MAX_AGE = 24 * 3600
+PENDING = "tools/.pending"  # Claude's PreToolUse start markers, one file per tool_use_id (tool_markers.py)
+PENDING_MAX_AGE = 24 * 3600  # root's prune deletes markers this old, whatever they hold
 
 
 def _open_dir(name, dir_fd=None):
@@ -632,7 +641,8 @@ def _prune_dir(fd, label, old, removed):
 
 def prune(base=None, keep_days=KEEP_DAYS, today=None):
     """Delete <base>/{turns,actions,tools}/YYYY-MM-DD.jsonl older than keep_days (by the name's date),
-    and start markers in tools/.pending older than a day (calls that never finished, e.g. denied).
+    and start markers in tools/.pending older than a day (`flush-pending`, run as the agent first, has
+    already turned them into "unfinished" events; these are the ones it couldn't).
     Returns the removed paths. Other files, symlinks and anything reached through a symlink are left alone."""
     base = pathlib.Path(base or base_dir())
     today = today or now().date()
@@ -680,9 +690,21 @@ def main(argv=None):
     pr.add_argument("--base", default=str(BASE))
     pr.add_argument("--keep-days", type=int, default=KEEP_DAYS)
     sub.add_parser("new-id", help="print a new trace id")
+    fl = sub.add_parser("flush-pending", help="turn start markers older than --older-than seconds into "
+                                              "\"unfinished\" tool events (as the agent user)")
+    fl.add_argument("--base", default=str(BASE))
+    fl.add_argument("--older-than", type=int, default=6 * 3600)
     args = p.parse_args(argv)
     if args.cmd == "new-id":
         print(new_trace_id())
+        return 0
+    if args.cmd == "flush-pending":
+        os.environ["RA_TRACES"] = args.base  # the events go next to the markers
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # python3 -I leaves it out
+        import tool_markers  # here, not at the top: tool_markers imports this module
+        n = tool_markers.flush_stale(args.base, max(args.older_than, 60))
+        if n:
+            print(f"wrote {n} unfinished tool events")
         return 0
     for path in prune(args.base, max(args.keep_days, 1)):
         print(f"removed {path}")

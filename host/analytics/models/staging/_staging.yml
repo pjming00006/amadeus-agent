@@ -46,7 +46,7 @@ models:
               config: {severity: warn}
 
   - name: stg_tool_calls
-    description: One row per finished tool call (Claude hooks, Codex exec --json); empty without tools/ files.
+    description: One row per tool call that finished, was denied or never finished (Claude hooks, Codex exec --json); empty without tools/ files.
     columns:
       - name: event_date
         data_tests: [not_null]
@@ -63,5 +63,11 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: [ok, error]
+                values: [ok, error, denied, unfinished]
+              config: {severity: warn}
+      - name: reason
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [interrupted, classifier, permission, blocked, unfinished, declined]
               config: {severity: warn}
