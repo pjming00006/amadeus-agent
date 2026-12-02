@@ -16,7 +16,7 @@ resource "aws_ssm_parameter" "chat_config" {
   type = "String"
   value = jsonencode({
     queue_url           = aws_sqs_queue.chat.url
-    bot_token_parameter = "/${var.name}/secrets/telegram-bot-token"
+    bot_token_parameter = local.bot_token_parameter
     telegram_user_ids   = var.telegram_user_ids
     function_name       = var.name
     timezone            = var.timezone
@@ -45,14 +45,15 @@ data "aws_iam_policy_document" "host_chat" {
   statement {
     sid       = "ReadBotToken"
     actions   = ["ssm:GetParameter"]
-    resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter/${var.name}/secrets/telegram-bot-token"]
+    resources = ["arn:aws:ssm:${local.region}:${local.account}:parameter${local.bot_token_parameter}"]
   }
 
   # AmazonSSMManagedInstanceCore (on the host role for SSM) allows ssm:GetParameter(s) on every
-  # parameter in the account, so "Lambda-only" needs an explicit Deny. With the webhook secret the
-  # host could forge the owner's Telegram taps; with the approval key it could approve its own
-  # emails to anyone (ra-email); with the GitHub admin token it could create, change or delete any of
-  # the owner's repos (ra-repo). Add any new Lambda-only secret here.
+  # parameter in the account. The host role's DenyOtherParameters (agent-host/iam.tf) already blocks
+  # everything outside /<host>/* and the bot token; this named Deny stays as defense in depth. With the
+  # webhook secret the host could forge the owner's Telegram taps; with the approval key it could approve
+  # its own emails to anyone (ra-email); with the GitHub admin token it could create, change or delete any
+  # of the owner's repos (ra-repo). List a new Lambda-only secret here too.
   statement {
     sid     = "DenyLambdaOnlySecrets"
     effect  = "Deny"
@@ -75,6 +76,7 @@ data "aws_iam_policy_document" "host_chat" {
 }
 
 locals {
+  bot_token_parameter = "/${var.name}/secrets/telegram-bot-token"
   lambda_only_secrets = ["telegram-webhook-secret", "wake-token", "email-approval-key", "github-repo-admin-token"]
 }
 
