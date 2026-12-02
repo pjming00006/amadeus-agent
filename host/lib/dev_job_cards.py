@@ -81,6 +81,8 @@ def job_card(job, now=None, tz_name=None, position=None):
     if created:
         head.append(f"{created.astimezone(host_config.zone(tz_name or DEFAULT_TZ)):%m/%d %H:%M} ·")
     line = " ".join(head) + f" {job.get('id', '?')} · {job_state(job, now, position)}"
+    if job.get("sync") and job.get("status") == "queued":
+        line += " · priority"  # runs before other queued jobs (dev_jobs.queue_order)
     agent, account = job.get("agent") or host_config.default_agent(), job_account(job)
     if agent != host_config.default_agent() or account != accounts.DEFAULT:  # the default isn't repeated
         line += f" · {accounts.label(agent, account)}"
