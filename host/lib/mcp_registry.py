@@ -8,7 +8,8 @@ Everything else reads it through this module:
 
 server.json keys (unknown keys are an error, so typos fail `make validate`):
   name          [a-z][a-z0-9]* with single "_" or "-" between parts (seats-aero), = the directory
-                name, at most 31 characters. Agents see the tools as mcp__<name>__<tool>
+                name, at most 25 characters (its unit's user is ra-mcp-<name>). Agents see the tools as
+                mcp__<name>__<tool>
   description   one line, for people (docs, `agentctl mcp status`)
   enabled       false: not installed, not registered, removed where it was registered
   runtime       node | python | remote
@@ -76,7 +77,8 @@ PORTS = range(39100, 39200)
 # "-" too: hosted servers keep their vendor's name (seats-aero), which is what their own setup
 # instructions and OAuth logins use. Claude Code and Codex both accept it; no "__" (Claude splits
 # mcp__<name>__<tool> on it) and no leading/trailing separator.
-NAME_RE = re.compile(r"^(?=.{1,31}$)[a-z][a-z0-9]*([_-][a-z0-9]+)*$")
+# At most 25: the server's user is ra-mcp-<name>, and Linux user names stop at 32.
+NAME_RE = re.compile(r"^(?=.{1,25}$)[a-z][a-z0-9]*([_-][a-z0-9]+)*$")
 ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 TOOL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 EXACT_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}([-+][0-9A-Za-z.-]+)?$")
@@ -139,7 +141,8 @@ def validate(entry, directory, root=RA_ROOT):
         return ["server.json must be a JSON object"]
     name = entry.get("name")
     if not isinstance(name, str) or not NAME_RE.match(name):
-        errs.append(f"name {name!r}: [a-z][a-z0-9]* parts joined by one _ or -, max 31 (it becomes mcp__<name>__<tool>)")
+        errs.append(f"name {name!r}: [a-z][a-z0-9]* parts joined by one _ or -, max 25 "
+                    "(it becomes mcp__<name>__<tool> and the user ra-mcp-<name>)")
     elif name != directory.name:
         errs.append(f"name {name!r} must match its directory ({directory.name})")
     if not isinstance(entry.get("description"), str) or not entry["description"].strip():

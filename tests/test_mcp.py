@@ -212,9 +212,10 @@ class ValidationTest(TempRoot):
                                                               "runtime": "remote", "url": "http://x/mcp"})))
 
     def test_names(self):
-        for name in ("seats-aero", "nitan", "a_b", "x1-y2_z3", "a" * 31):
+        for name in ("seats-aero", "nitan", "a_b", "x1-y2_z3", "a" * 25):
             self.assertEqual(self.errors(remote_server(name=name)), [], name)
-        for name in ("-a", "a-", "a__b", "a--b", "a_-b", "Seats", "1a", "a.b", "a" * 32):
+            self.assertLessEqual(len(rt.run_user(name)), 32)  # Linux user names stop at 32
+        for name in ("-a", "a-", "a__b", "a--b", "a_-b", "Seats", "1a", "a.b", "a" * 26):
             errs = reg.validate(remote_server(name=name), self.root / "mcp/servers" / name, self.root)
             self.assertTrue(any("name" in e for e in errs), name)
 
@@ -881,9 +882,60 @@ class RuntimeTest(TempRoot):
         self.assertTrue(used.is_dir())
         self.assertFalse(old.exists())
 
+    def test_install_gives_each_server_its_own_user(self):
+        """Every enabled local server runs as ra-mcp-<name> (the template's User=ra-mcp-%i): install creates them."""
+        self.add(dict(node_server(), name="other", port=39159, state=True))
+        (self.root / "systemd").mkdir()
+        shutil.copy(HOST / "systemd/ra-mcp@.service", self.root / "systemd/ra-mcp@.service")
+        systemd = pathlib.Path(self.tmp.name) / "systemd"
+        created, restarted = [], []
+
+        def run(argv, **kw):
+            if argv[0] == "useradd":
+                created.append(argv)
+
+        def getpwnam(name):
+            if name not in ("ra-mcp", *(c[-1] for c in created)):
+                raise KeyError(name)
+
+        def systemctl(*args, check=False):
+            if args[0] == "restart":
+                restarted.append(args[1])
+            return subprocess.CompletedProcess(args, 3 if args[0] == "is-active" else 0, "", "")
+        with mock.patch.object(rt.os, "geteuid", lambda: 0), mock.patch.object(rt, "SYSTEMD", systemd), \
+                mock.patch.object(rt, "SECRETS", pathlib.Path(self.tmp.name) / "secrets"), \
+                mock.patch.object(rt, "run", run), mock.patch.object(rt.pwd, "getpwnam", getpwnam), \
+                mock.patch.object(rt, "systemctl", systemctl), mock.patch.object(rt, "managed_units", set), \
+                mock.patch.object(rt, "ensure_packages", lambda: None), \
+                mock.patch.object(rt, "ensure_node", lambda *a: None), \
+                mock.patch.object(rt, "ensure_server", lambda *a: (None, True)), \
+                mock.patch.object(rt, "gc", lambda *a: None), contextlib.redirect_stderr(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(rt.cmd_install(self.root, self.mcp_home), 0)
+        users = sorted(c[-1] for c in created)
+        self.assertEqual(users, ["ra-mcp-demo", "ra-mcp-other"])  # ra-mcp (the build user) already existed
+        for c in created:
+            self.assertIn("--system", c)
+            self.assertIn("/usr/sbin/nologin", c)
+        self.assertIn("User=ra-mcp-%i\n", (systemd / rt.UNIT_TEMPLATE).read_text())
+        self.assertEqual(sorted(restarted), ["ra-mcp@demo.service", "ra-mcp@other.service"])
+        # The state dir path stays the same: systemd chowns the old ra-mcp-owned one to the new user on start.
+        self.assertIn("StateDirectory=ra-mcp/other\n", (systemd / "ra-mcp@other.service.d/50-registry.conf").read_text())
+
     def test_unit_is_hardened(self):
         text = (HOST / "systemd/ra-mcp@.service").read_text()
-        for line in ("User=ra-mcp", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
+        # Its own user per server (never the shared ra-mcp, never root by a missing drop-in).
+        self.assertRegex(text, r"(?m)^User=ra-mcp-%i$")
+        self.assertRegex(text, r"(?m)^Group=ra-mcp-%i$")
+        self.assertNotRegex(text, r"(?m)^(User|Group)=ra-mcp$")
+        self.assertNotRegex(text, r"(?m)^DynamicUser=")
+        # No tailnet for any unit; nothing in the template allows an address back (only ra-homeline's drop-in).
+        self.assertIn("IPAddressDeny=100.64.0.0/10 fd7a:115c:a1e0::/48\n", text)
+        self.assertNotRegex(text, r"(?m)^IPAddressAllow=")
+        for s in reg.local(reg.load(HOST)):  # the registry's drop-ins don't allow an address or change the user
+            with self.subTest(server=s["name"]):
+                self.assertNotRegex(rt.dropin_text(s, HOST), r"(?m)^(IPAddressAllow|User|Group|DynamicUser)=")
+        for line in ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
                      "PrivateTmp=yes", "MemoryMax=", "Restart=on-failure", "CapabilityBoundingSet=",
                      "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
                      "ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i"):

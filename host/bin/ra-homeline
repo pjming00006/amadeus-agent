@@ -26,12 +26,14 @@ exactly that path as root (sudoers). Files:
   /var/lib/ra-homeline/ (root 0755, files 0644: the browser reads them, nobody else writes them):
       switch.json {"on", "changed", "by"} (missing = off) and grants.json (approved URLs, single use, 1 hour)
 
-Policy: the browser (host/mcp/servers/browser/home_line.py, as ra-mcp in its sandbox) enforces the budget (2 per
-conversation, 5 per day) and writes one outbox file per use or approval request; it can't write anything here.
+Policy: the browser (host/mcp/servers/browser/home_line.py, as its own ra-mcp-browser user in its sandbox)
+enforces the budget (2 per conversation, 5 per day) and writes one outbox file per use or approval request; it
+can't write anything here.
 Switching on needs the owner's /homeline on (signed by the wake-bot Lambda in domain SWITCH_DOMAIN, newer than
 the last change, nonce used once). Approving an over-budget URL needs the owner's tap (domain OPEN_DOMAIN, exactly
-this request's preview). The proxy token is root-only here and in the browser's credential: the agent can't
-reach the Mac's proxy itself.
+this request's preview). The proxy token is root-only here and in the browser's credential (readable only by
+ra-mcp-browser): neither the agent nor the other MCP servers can reach the Mac's proxy themselves (every ra-mcp@
+unit denies the tailnet; only this drop-in allows the Mac's address, for the browser).
 
 Runs as root: stdlib only, isolated mode (-I). Shared code (ra_common: host/rootlib) comes only from agentctl's
 root-owned copy in /usr/local/lib/remote-agent.
@@ -128,7 +130,7 @@ PUBLIC_DIR = "/var/lib/ra-homeline"
 BROWSER_STATE = "/var/lib/ra-mcp/browser"  # ra-mcp@browser's StateDirectory (host/mcp/servers/browser)
 OUTBOX_NAME = "home-line-outbox"           # home_line.OUTBOX_NAME
 BUDGET_NAME = "home-line.json"             # home_line.STATE_NAME
-BROWSER_USER = "ra-mcp"
+BROWSER_USER = "ra-mcp-browser"            # ra-mcp@browser's own user (mcp_runtime.run_user)
 BROWSER_UNIT = "ra-mcp@browser.service"
 DROPIN = "/etc/systemd/system/ra-mcp@browser.service.d/60-home-line.conf"
 ENV_FILE = "/etc/remote-agent/env"
@@ -729,6 +731,8 @@ def join_tailnet():
 
 
 def dropin_text(cfg):
+    """ra-mcp@browser only: its credential (systemd lets just the unit's own user, ra-mcp-browser, read it) and
+    the one tailnet address the template's IPAddressDeny= lets through (IPAddressAllow= wins)."""
     return (f"# Written by ra-homeline --install (the home line, docs/MCP.md); changes are overwritten.\n"
             f"[Service]\nLoadCredential=home-line:{path('browser.json')}\n"
             f"IPAddressAllow={cfg['address']}/{32 if '.' in cfg['address'] else 128}\n")

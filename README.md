@@ -896,6 +896,8 @@ logins, forms, typing or buying. Off by default. How it works and its limits:
 - **Switch**: `/homeline on`, `/homeline off`, `/homeline status` in Telegram. It stays as set across deploys
   and restarts (a rebuilt host starts off). Quitting Tailscale or `make home-proxy-uninstall` on the Mac also
   turns it off: the host then fails fast (1.5 s) and uses only its AWS address.
+- **Only the browser**: each MCP server runs as its own user, none of them can reach your tailnet, and only
+  the browser gets the Mac's address and token; its local relay to the Mac takes a new password for every page.
 - **Cost**: none beyond Tailscale's free Personal plan.
 
 ### One-time setup (after this change is deployed; on the Mac, from this checkout)
