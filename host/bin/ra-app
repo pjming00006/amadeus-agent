@@ -159,6 +159,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
+from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
@@ -2376,6 +2377,17 @@ def trace_command(argv):
     return {"status": "app.status", "update": "app.update_request", "put-file": "app.put_file"}.get(verb, "app.run")
 
 
+def read_only_call(argv):
+    """What a read-only turn (ra_common.turn: a failed dev job's investigation) may still run: the lists, request
+    status and history, an app's status, and the owner's signed tap (--approval, relayed by the chat bridge). Never
+    an app verb: even a "read" one runs the app with its secrets."""
+    if not argv:
+        return True
+    if argv[0] in ("--list", "--list-pending", "--status", "--history", "--approval"):
+        return True
+    return not argv[0].startswith("-") and argv[1:] in ([], ["status"])
+
+
 NOTIFY = False  # --notify-agent: this run's request asks the bridge for a turn on the decision
 
 
@@ -2396,6 +2408,8 @@ def run(argv, stdin=None):
     except OSError as e:
         raise Failed(f"can't write the ra-app log ({e}); doing nothing without an audit record") from None
     try:
+        if not read_only_call(argv):  # a failed job's investigation turn (ra_common.turn)
+            turn.refuse_side_effect("ra-app " + " ".join(safe_args[:2]))
         result = dispatch(argv, stdin)
     except Refused as e:
         outcome("refused", args=safe_args, reason=str(e)[:300])

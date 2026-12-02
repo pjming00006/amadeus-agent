@@ -97,7 +97,11 @@ host/lib/mail_turns.py      forwarded email with an owner's note (or the owner's
                             lib/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
 host/lib/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
-                            fresh one; prompt lib/job-failure.md; per-job/per-day caps; Retry button re-queues once
+                            fresh one; prompt lib/job-failure.md (job data in an untrusted block, fresh tag per run);
+                            per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py
+host/lib/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
+                            record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
+                            recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND)
 host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firings, next run, plain words); the
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
 host/lib/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
@@ -168,7 +172,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             google.py (OAuth setup with exact scopes, HTTP without redirects;
                             ra-calendar uses both, the older tools still have their own copies), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
-                            (the owner's zone: chat config "timezone", ra-mail). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
+                            (the owner's zone: chat config "timezone", ra-mail), turn.py (root's turn records:
+                            ra-turn writes, kind_of()/refuse_side_effect() read). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
                             ARCHITECTURE "Root tools' shared code"
@@ -176,6 +181,11 @@ host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in hos
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
+host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` records a bridge turn's kind in
+                            /run/remote-agent/turns (lives exactly as long as that process; no end verb), `status`;
+                            ra_common/turn.py matches callers by /proc ancestry + service cgroup. During a jobfail
+                            turn ra-email/ra-drive/ra-calendar/ra-repo/ra-app refuse side effects (ARCHITECTURE
+                            "Read-only turns")
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,

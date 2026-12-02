@@ -1,5 +1,5 @@
 """ra_common: code shared by the root-owned ra-* tools (ra-email, ra-mail, ra-drive, ra-calendar,
-ra-app, ra-repo).
+ra-app, ra-repo, ra-turn).
 
 They run as root through sudo with `python3 -I`, so they never import host/lib. `agentctl install` copies
 this package to /usr/local/lib/remote-agent/ra_common (root:root, dirs 0755, files 0644) before it
@@ -15,6 +15,7 @@ at the top of every tool). Stdlib only (approval.invoke_bot imports the system b
   activity_event  its schema (byte-identical with the wake-bot Lambda's src/activity_event.py)
   owner_tz  the owner's time zone (the chat config's "timezone"; America/Los_Angeles only as a fallback)
   sealed  laptop-to-root secrets over SSM: Diffie-Hellman + an HMAC keystream (ra-homeline --setup)
+  turn    which bridge turn a process is (recorded by ra-turn, read from /proc): read-only turns refuse side effects
 """
 
 
