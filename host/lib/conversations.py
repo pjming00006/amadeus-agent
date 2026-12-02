@@ -12,9 +12,10 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         "Continue with", a reply-switch park the current one here; scheduled task
                         runs register theirs here (never current until the owner replies to them); a
                         failed job's investigation adds its turn to the queuing one (add_turn)
-  "msgs"                message index: {str(telegram message_id): [conv_id, epoch]} for every
+  "msgs"                message index: {str(telegram message_id): [conv_id, epoch(, excerpt)]} for every
                         message that is part of a conversation (the owner's chat messages, agent
-                        replies incl. every part of a split one, task results). Not indexed:
+                        replies incl. every part of a split one, task results). The bot's messages carry
+                        the start of the reply (excerpt) for owner reactions (lib/chat_reactions.py). Not indexed:
                         commands' answers, notices, buttons (fallback offer, idle notice, switch
                         notice), dev-job/deploy/email messages: replying to those stays put
   "switch"              the last reply-switch, for its "stay" button (chat:stay:<id>)
@@ -22,6 +23,7 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         A bare /new or /here sent as a reply keeps it (carry); the next chat message in
                         that conversation gets it as its own reply_to, with "here" so it never switches
                         (take_carry, from switch_for_reply). Used once; any /new (start_new) drops an unused one
+  "reactions"           the owner's emoji reactions waiting for their conversation's next turn (lib/chat_reactions.py)
   "new_at", "owner_sent", "idle"   chat-level watermarks (/new; the owner's latest chat message's
                         SentTimestamp; the idle notice, lib/chat_idle.py)
 
@@ -141,13 +143,32 @@ def activate(chat, conv_id):
     return prev
 
 
-def index(chat, message_ids, conv_id, t=None):
+EXCERPT_CHARS = 60
+
+
+def excerpt(text, limit=EXCERPT_CHARS):
+    """The start of a message on one line, cut to limit chars (with …), or None when empty."""
+    text = " ".join(str(text or "").split())
+    return (text if len(text) <= limit else text[:limit].rstrip() + "…") or None
+
+
+def index(chat, message_ids, conv_id, t=None, text=None):
+    """Index message_ids under conv_id. text: the bot's reply they carry (its excerpt is kept for reactions)."""
     t = t or now()
     msgs = chat.setdefault("msgs", {})
+    short = excerpt(text)
     for mid in message_ids or ():
         if mid:
-            msgs[str(mid)] = [conv_id, t]
+            msgs[str(mid)] = [conv_id, t, short] if short else [conv_id, t]
     prune(chat, t)
+
+
+def entry_of(chat, message_id):
+    """The index entry of message_id -> (conv_id, epoch, excerpt or None), or None."""
+    entry = (chat.get("msgs") or {}).get(str(message_id)) if message_id else None
+    if not isinstance(entry, list) or len(entry) < 2:
+        return None
+    return entry[0], entry[1], entry[2] if len(entry) > 2 else None
 
 
 def conv_of(chat, message_id):
@@ -160,7 +181,7 @@ def prune(chat, t=None):
     conversations nothing points at (except the one a "stay" button would go back to)."""
     t = t or now()
     msgs = {k: v for k, v in (chat.get("msgs") or {}).items()
-            if isinstance(v, list) and len(v) == 2 and t - (v[1] or 0) <= MSG_DAYS * 86400}
+            if isinstance(v, list) and len(v) in (2, 3) and t - (v[1] or 0) <= MSG_DAYS * 86400}
     if len(msgs) > MSG_MAX:
         msgs = dict(sorted(msgs.items(), key=lambda kv: (kv[1][1], int(kv[0]) if kv[0].isdigit() else 0))[-MSG_MAX:])
     chat["msgs"] = msgs
@@ -373,7 +394,7 @@ def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz
     remember(conv, "user", prompt)
     remember(conv, "assistant", reply, agent)
     chat.setdefault("convs", {})[conv["conv_id"]] = conv
-    index(chat, message_ids, conv["conv_id"], t)
+    index(chat, message_ids, conv["conv_id"], t, reply)
     return conv["conv_id"]
 
 
@@ -392,7 +413,7 @@ def add_turn(chat, conv_id, session, prompt, reply, agent, message_ids, t=None):
     conv["last_reply"] = max(round(time.time(), 3), round((conv.get("last_reply") or 0) + 0.001, 3))  # as record()
     remember(conv, "user", prompt)
     remember(conv, "assistant", reply, agent)
-    index(chat, message_ids, conv_id, t)
+    index(chat, message_ids, conv_id, t, reply)
     return conv_id
 
 
