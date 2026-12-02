@@ -2,8 +2,9 @@
 
 The host's root-only `ra-email` freezes such an email as a draft and asks this function to show it:
   {"email_proposal": {"id", "hash", "text", "chat"?}}  direct invoke: send `text` (the draft's preview, rendered
-                                               on the host) to the owner with Send / Send + allow 7 days /
-                                               Discard buttons ("email:<s|a|d>:<id>:<hash>")
+                                               on the host) to the owner with Send / Send + Allow To 7 Days /
+                                               Discard buttons ("email:<s|a|d>:<id>:<hash>"); "allow": false
+                                               (every To address is allowlisted already) leaves out the last one
   {"email_notice": {"text", "chat"?}}          direct invoke: the outcome after a send, for the owner
 
 A tap (handle_callback; the webhook secret and the user ID are already checked) on a button whose label is
@@ -259,8 +260,12 @@ def handle_proposal(req, kind="email"):
     chat, moved_from = approval_chat(req.get("chat"))
     if not chat:
         return {"ok": False, "error": "no Telegram user is allowlisted"}
+    # An email draft whose To addresses are all allowlisted already gets no "Send + Allow To" button
+    # (ra-email says so with "allow": false; the preview names the addresses it would allow).
+    rows = [row for row in k["buttons"] if not (kind == "email" and req.get("allow") is False
+                                                and any(letter == "a" for letter, _ in row))]
     buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
-               for row in k["buttons"]]
+               for row in rows]
     # No bold title: the tap checks the preview has only Telegram's automatic entities.
     r = h.telegram_send(chat, text, title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
@@ -323,7 +328,8 @@ def handle_callback(cq, headers, kind="email"):
     # could put "Discard" on a send/share/approve button, or a button on a message of its own.
     labels = tapped_labels(msg, cq.get("data"))
     if (not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities)
-            or not labels or any(label != k["labels"][m[1]] for label in labels)):
+            or not labels or any(label not in (k["labels"][m[1]], k.get("old_labels", {}).get(m[1]))
+                                 for label in labels)):
         print(f"{kind} callback on a message that can't be a preview")
         record("refused", "not the request's own preview")
         return answer(cq, k["not_preview"])
@@ -361,8 +367,11 @@ def handle_homeline_callback(cq, headers):
 
 KINDS = {
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
-              "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow Recipients 7 Days")]],
-              "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
+              # "a" allows the To addresses only, the ones the preview lists (ra-email; never Cc).
+              "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow To 7 Days")]],
+              # Cards shown before the rename: same action, and the host allows To only for them too.
+              "old_labels": {"a": "Send + Allow Recipients 7 Days"},
+              "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing To for 7 days…",
                           "discard": "Discarding…"},
               "not_preview": "This message can't approve an email."},
     "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "sign": sign_drive, "queue": "drive_approval",

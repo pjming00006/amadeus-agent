@@ -21,7 +21,7 @@ from unittest import mock
 
 import support
 from support import FakeSSM
-from test_ra_email import OWNER, Base, ra
+from test_ra_email import FRIEND, OWNER, Base, ra
 
 REAL_INVOKE_BOT = ra.invoke_bot  # Base replaces it with FakeBot
 
@@ -495,6 +495,37 @@ class TemporaryAllowTest(EmailBase):
             self.assertNotIn(HOTEL, self.main("--list-recipients")[1])
             self.assertEqual(json.loads(pathlib.Path(ra.path("email-allowlist-temp.json")).read_text()), {})
 
+    def test_allow_takes_only_the_to_addresses_the_preview_names(self):
+        """A Cc the agent slipped in (or an allowlisted To) is never allowed; the preview and the agent's
+        line name exactly the addresses the tap allows."""
+        other = "someone@attacker.example"
+        did, dh, text = self.propose("--cc", other, to=(HOTEL, FRIEND))
+        self.assertIn(f"\n{ra.ALLOW_LABEL}: {HOTEL}\n", text)
+        self.assertEqual(json.loads(pathlib.Path(ra.draft_file(did)).read_text())["allow"], [HOTEL])
+        self.assertTrue(self.bot.proposals()[-1]["allow"])
+        code, result, _ = self.approve(self.token(did, dh, text, action="allow"))
+        self.assertEqual(code, 0, result)
+        self.assertEqual(list(ra.load_temp_allowlist()), [HOTEL])
+        self.assertIn(f"Allowed until", result["text"])
+        self.assertNotIn(other, result["text"].split("Allowed until")[1])
+
+    def test_only_cc_external_offers_no_allow(self):
+        did, dh, text = self.propose("--cc", HOTEL, to=(FRIEND,))
+        self.assertNotIn(ra.ALLOW_LABEL, text)
+        self.assertIs(self.bot.proposals()[-1]["allow"], False)
+        self.approve(self.token(did, dh, text, action="allow"))
+        self.assertEqual(ra.load_temp_allowlist(), {})
+
+    def test_draft_from_before_the_allow_line_allows_to_only(self):
+        did, dh, _ = self.propose("--cc", "someone@attacker.example")
+        f = pathlib.Path(ra.draft_file(did))
+        meta = json.loads(f.read_text())
+        del meta["allow"]
+        f.write_text(json.dumps(meta))
+        dh = ra.draft_hash(meta)
+        self.approve(self.token(did, dh, ra.render_preview(meta, dh), action="allow"))
+        self.assertEqual(list(ra.load_temp_allowlist()), [HOTEL])
+
     def test_owner_removes_temporary_entry(self):
         did, dh, text = self.propose()
         self.approve(self.token(did, dh, text, action="allow"))
@@ -891,6 +922,17 @@ class LambdaTest(EmailBase):
         data = [b["callback_data"] for row in p["reply_markup"]["inline_keyboard"] for b in row]
         self.assertEqual(sorted(data), sorted(f"email:{a}:{'a' * 12}:{'b' * 32}" for a in "sad"))
         self.assertTrue(all(len(d.encode()) <= 64 for d in data))
+
+    def test_no_allow_button_when_every_to_is_allowlisted(self):
+        ea.handle_proposal({"id": "a" * 12, "hash": "b" * 32, "text": "preview", "allow": False})
+        data = [b["callback_data"] for row in self.tg[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(sorted(d.split(":")[1] for d in data), ["d", "s"])
+        self.assertEqual(ea.KINDS["email"]["labels"]["a"], "Send + Allow To 7 Days")
+
+    def test_old_allow_label_still_works(self):
+        data = f"email:a:{'a' * 12}:{'b' * 32}"
+        self.tap(data, "the preview", markup=support.approval_markup(data, "Send + Allow Recipients 7 Days"))
+        self.assertEqual(self.queued[-1]["email_approval"]["a"], "allow")
 
     def test_bad_proposals_refused(self):
         for req in ({"id": "x", "hash": "b" * 32, "text": "t"}, {"id": "a" * 12, "hash": "b" * 32, "text": ""},
