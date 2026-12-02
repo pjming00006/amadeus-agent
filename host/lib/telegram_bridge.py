@@ -65,7 +65,9 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in, plus
                       lib/agent-memory.md unless provider.sh defines provider_native_memory);
                       pass them however the CLI supports (system prompt, instructions file)
-    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools
+    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools; RA_CHAT_ID is also kept
+                      by sudo for the ra-* tools, whose approval requests go back to this chat
+                      (scheduled tasks: the task's chat; dev jobs: none)
     RA_TASK_KIND      scheduled-task runs only: "task" or "followup" (agent-tasks: no follow-up chains)
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_TRACE_ID       the request's trace id (lib/tracing.py): inherited by the agent's commands, kept by

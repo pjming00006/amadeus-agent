@@ -666,8 +666,8 @@ sequenceDiagram
   participant B as chat bridge (user agent)
   A->>R: sudo ra-email --to hotel@… --subject … (--body-file or stdin)
   R->>R: build the exact message (Cc + Reply-To you, explicit From: bot or alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
-  R->>L: invoke {"email_proposal": id, hash, preview text}
-  L->>T: preview + Send / Send + allow 7 days / Discard
+  R->>L: invoke {"email_proposal": id, hash, preview text, chat (RA_CHAT_ID)}
+  L->>T: preview + Send / Send + allow 7 days / Discard<br/>(in that chat if approval_chat allows, else your private chat)
   R-->>A: "NOT sent yet: draft ID waiting for approval"
   T->>L: tap (webhook secret, your user ID, the button's label is that action's own)
   L->>L: HMAC(approval key, id, hash, action, exp, sha256(text you saw), user)
@@ -677,9 +677,21 @@ sequenceDiagram
   B->>R: sudo -n ra-email --approval (token on stdin)
   R->>R: check signature, expiry, draft pending + unchanged,<br/>preview == text you saw; use the draft up; limits
   R->>R: send through Gmail (log attempt/sent)
-  R->>L: invoke {"email_notice": "✅ Sent …"}
+  R->>L: invoke {"email_notice": "✅ Sent …", the draft's chat}
   L->>T: the outcome
 ```
+
+- **Which chat.** The request shows up in the chat you asked from, and so does its outcome. The bridge gives the
+  agent the turn's chat as `RA_CHAT_ID` (scheduled tasks: the task's chat; dev jobs: none), sudo keeps it for
+  the root tools (`env_keep`, like `RA_TRACE_ID`), and the tool stores it in the request
+  (`ra_common.approval.request_chat` / `stored_chat`) and sends it as `"chat"` with the proposal and the notice.
+  The agent can set any value, so the Lambda's `email_approval.approval_chat` (the one place that picks the
+  chat) uses it only if it's an allowlisted user's private chat, or a group where an allowlisted user is a member
+  (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else,
+  a missing chat or a failed check means the owner's private chat (the first allowlisted ID). A group with
+  other people in it gets a content-free "↪️ Approval sent to your private chat" notice. Taps count in either
+  chat: the callback checks the tapper's user ID, not the chat. The same goes for Drive shares, calendar
+  changes, app requests and new repos (`ra-repo`: the proposal; its outcome edits that message).
 
 - **The draft is immutable.** At proposal time root builds the final MIME bytes (recipients, Cc/Reply-To the
   owner, the `--set-from` alias, attachments read as the caller) and stores them with the metadata in
@@ -1258,7 +1270,7 @@ code](#root-tools-shared-code-ra_common); they run as `python3 -I`, so they can'
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app (root)"]
   pc --> tg["tg-send (agent)"]
   pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
@@ -1272,7 +1284,8 @@ review turns of the job share one, kept in the job file). The bridge and the dev
 `provider_chat` as `RA_TRACE_ID`; the CLI and its shell tools inherit it (Codex's default environment policy only
 drops `*KEY*`/`*SECRET*`/`*TOKEN*` names, and its exec-policy `sudo ra-*` rule runs the command with that
 environment). sudo resets the environment, so agentctl's sudoers file has
-`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID"`, scoped to the four root tools (checked with
+`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID"` (`RA_CHAT_ID`: the chat an approval goes
+back to, see "Email to anyone else"), scoped to the root tools (checked with
 `visudo -c` before it replaces the old file, as before). The id only correlates: the agent can set any value, so
 the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an
 SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.

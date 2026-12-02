@@ -2,10 +2,11 @@
 
 The host's root-only `ra-repo request NAME` (host/bin/ra-repo) makes the repo's deploy key (agentctl repo-key)
 and asks this function to show the request:
-  {"repo_proposal": {"name", "description", "pubkey"}}   direct invoke: validate, store the proposal (name,
-                                description, key, owner, expiry 24 h) under PROPOSALS_PATH in SSM (only this
+  {"repo_proposal": {"name", "description", "pubkey", "chat"?}}   direct invoke: validate, store the proposal
+                                (name, description, key, owner, expiry 24 h) under PROPOSALS_PATH in SSM (only this
                                 function's role may write there), show it to the owner with Create / Discard
-                                buttons ("repo:<c|d>:<id>:<hash>") -> {"ok", "id", "owner", "expires"}
+                                buttons ("repo:<c|d>:<id>:<hash>") -> {"ok", "id", "owner", "expires"}; in the
+                                chat the owner asked from when email_approval.approval_chat allows it
   {"repo_discard": {"id"}}      direct invoke (ra-repo --discard): drop a waiting proposal, remove its buttons
 
 A tap (handle_callback; the webhook secret, re-read from SSM, and the owner's user ID are checked) is
@@ -36,7 +37,7 @@ import urllib.error
 import urllib.request
 
 import handler as h
-from email_approval import AUTO_ENTITIES, normalize, owner_chat, tapped_labels, webhook_secret_now
+from email_approval import AUTO_ENTITIES, approval_chat, normalize, tapped_labels, tell_moved, webhook_secret_now
 
 TOKEN_NAME = "github-repo-admin-token"
 PROPOSAL_TTL = 24 * 3600
@@ -185,7 +186,7 @@ def handle_proposal(req):
         name = check_name(req.get("name"))
         description = check_description(req.get("description"))
         pubkey = check_pubkey(req.get("pubkey"))
-        chat = owner_chat()
+        chat, moved_from = approval_chat(req.get("chat"))  # the chat the owner asked from, if it's safe
         if not chat:
             raise Refused("no Telegram user is allowlisted")
         if not admin_token():
@@ -213,7 +214,8 @@ def handle_proposal(req):
         h.telegram_api("editMessageReplyMarkup", chat_id=chat, message_id=p["message_id"],
                        reply_markup={"inline_keyboard": []})
         return {"ok": False, "error": "couldn't store the request"}
-    print(f"repo request {p['id']} ({p['owner']}/{name}) shown to the owner")
+    tell_moved(moved_from)
+    print(f"repo request {p['id']} ({p['owner']}/{name}) shown to the owner in chat {chat}")
     return {"ok": True, "id": p["id"], "owner": p["owner"], "expires": p["exp"]}
 
 

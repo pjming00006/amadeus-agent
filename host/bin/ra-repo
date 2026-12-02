@@ -106,7 +106,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files  # noqa: E402
+from ra_common import approval, files  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
 
@@ -301,7 +301,9 @@ def cmd_request(name, description=None):
     keys = [line.strip() for line in out.splitlines() if line.startswith("ssh-ed25519 ")]
     if code != 0 or len(keys) != 1:
         raise Failed(f"agentctl repo-key failed (exit {code}): {out.strip()[-300:]}")
-    r = invoke_bot(cfg, {"repo_proposal": {"name": name, "description": description, "pubkey": keys[0]}})
+    # The chat the owner asked from (only a hint: the Lambda checks it before it shows the request there).
+    r = invoke_bot(cfg, {"repo_proposal": approval.with_chat(
+        {"name": name, "description": description, "pubkey": keys[0]}, approval.request_chat())})
     rid, expires = r.get("id"), r.get("expires")
     if not REQUEST_ID.fullmatch(str(rid)) or r.get("owner") != owner or not isinstance(expires, int):
         raise Failed(f"unexpected answer from the Telegram bot: {r}")

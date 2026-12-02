@@ -611,9 +611,10 @@ class ShareBase(Base):
     def setUp(self):
         super().setUp()
         lambda_modules()
-        self.tg, self.queued = [], []
+        self.api = support.FakeBotAPI()
+        self.tg, self.queued = self.api.calls, []
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY, f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
-        for mod, k, v in [(h, "telegram_api", self.fake_telegram), (h, "ssm", self.ssm),
+        for mod, k, v in [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
                           (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
                           (h, "ALLOWED_USER_IDS", {OWNER_TG})]:
             p = mock.patch.object(mod, k, v)
@@ -622,10 +623,6 @@ class ShareBase(Base):
         env = mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": OWNER_TG})
         env.start()
         self.addCleanup(env.stop)
-
-    def fake_telegram(self, method, **params):
-        self.tg.append((method, params))
-        return {"ok": True, "result": {"message_id": len(self.tg)}}
 
     def wire_lambda(self):
         def invoke(payload):
