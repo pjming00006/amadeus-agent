@@ -6,7 +6,9 @@
 #                       Telegram deploys use the same settings as the laptop
 #   allow [<sha>...]    let these commits through Telegram /deploy's merged-on-GitHub check
 #                       (deployer/check-commits.sh); replaces the list, no SHA clears it
-# Usage: deploy-setup.sh <aws-cli> <region> <ssm-prefix> key|sync|allow [flag|sha...]
+#   mark <sha>          record <sha> as the last deploy, after you deployed a rewritten main from the
+#                       laptop: Telegram /deploy then checks from there (it refuses while main lacks last-sha)
+# Usage: deploy-setup.sh <aws-cli> <region> <ssm-prefix> key|sync|allow|mark [flag|sha...]
 set -euo pipefail
 
 aws=$1 region=$2 prefix=$3 cmd=${4:-} flag=${5:-}
@@ -79,9 +81,23 @@ allow_commits() {
   echo "stored $prefix/allow-unsigned (${#shas[@]} commit(s)); this replaces any earlier list"
 }
 
+# Only from the laptop: the deployer is the only role that may write last-sha otherwise.
+mark_deployed() {
+  local sha=${1:-} full
+  [[ "$sha" =~ ^[0-9a-fA-F]{7,40}$ ]] || { echo "error: usage: make deploy-mark SHA=<commit on main>" >&2; exit 1; }
+  git fetch --quiet origin main
+  full=$(git rev-parse --verify --quiet "$sha^{commit}") || { echo "error: $sha not found (or ambiguous) after git fetch" >&2; exit 1; }
+  git merge-base --is-ancestor "$full" origin/main || { echo "error: $sha is not on origin/main" >&2; exit 1; }
+  git log -1 --format='last deploy: %h %s' "$full"
+  "$aws" --region "$region" ssm put-parameter --name "$prefix/last-sha" --type String --overwrite \
+    --value "$full" >/dev/null
+  echo "stored $prefix/last-sha: Telegram /deploy checks commits from here"
+}
+
 case "$cmd" in
   key) setup_key ;;
   sync) sync_tfvars ;;
   allow) shift 4; allow_commits "$@" ;;
-  *) echo "usage: deploy-setup.sh <aws> <region> <prefix> key [--rotate] | sync [--if-enabled] | allow [<sha>...]" >&2; exit 2 ;;
+  mark) mark_deployed "$flag" ;;
+  *) echo "usage: deploy-setup.sh <aws> <region> <prefix> key [--rotate] | sync [--if-enabled] | allow [<sha>...] | mark <sha>" >&2; exit 2 ;;
 esac
