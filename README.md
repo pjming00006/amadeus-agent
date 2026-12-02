@@ -1153,7 +1153,9 @@ Forward an email (a booking, an invoice, a ticket) from **your own address** to 
 ask in Telegram "read the email I just forwarded". The agent reads it with `sudo ra-mail`, a root-owned script
 next to `ra-email`:
 
-- `sudo ra-mail list [--all] [--limit N]`: new forwards (ID, date, subject, original sender, marked unverified).
+- `sudo ra-mail list [--all] [--limit N]`: new forwards (ID, date and time in your zone, e.g. `20:17 PST`,
+  subject, original sender, marked unverified). Your zone is the chat config's `timezone` (the wake bot's
+  `timezone` variable), America/Los_Angeles only when that can't be read.
 - `sudo ra-mail show ID [--attachments] [--mark-read]`: your note, then the forwarded email as plain text
   (HTML converted) inside an "UNTRUSTED FORWARDED EMAIL" banner, then its attachments; `--attachments` saves
   them to `~agent/mail/ID/` (written as user `agent`, never as root).
@@ -1170,9 +1172,10 @@ Locked down like ra-email:
   servers (`mx.google.com`) add on delivery, says `dkim=pass` for your domain (or `dmarc=pass`). Spoofed mail
   "from you", and everything anyone else sends to the bot, is never printed: `list` only counts it, and
   `refused` lists its ID, date and reason.
-- **Separate token, scope `gmail.modify`.** Marking mail read needs it. It could technically also send or trash
-  mail, so the script only ever makes four kinds of request (token refresh, list, get, and modify with exactly
-  "remove UNREAD"), checked in one place; the token is in `/srv/agent/secrets/gmail-modify.json` (root 0600),
+- **Separate token, scope `gmail.modify`.** Marking mail read and labeling it need it (it covers creating
+  labels too: no new scope, no rerun of `--setup`). It could technically also send or trash mail, so the script
+  only ever makes these requests: token refresh, list, get, list labels, create its two labels, and modify with
+  exactly "remove UNREAD", "add `ra/archived`, remove `ra/refused`" or "add `ra/refused`", checked in one place; the token is in `/srv/agent/secrets/gmail-modify.json` (root 0600),
   apart from ra-email's send-only `gmail.json`, and the agent can't read either.
 - Forwarded content is treated as hostile: size limits, invisible/bidi/control characters removed, every line
   prefixed with `| ` inside the banner, attachment names sanitised (no paths, no executables/scripts saved).
@@ -1197,8 +1200,13 @@ You don't have to ask. Every 15 minutes while the host is up, and 2 minutes afte
   prints: your note, the forwarded email inside the UNTRUSTED banner), `files/` (attachments, same rules as
   `--attachments`) and `meta.json`. One line per forward goes to `~agent/mail/archive/index.jsonl` (ID, date,
   subject, original sender, your note, attachment names, path). Written as user `agent`, 0700/0600, each ID
-  once; then the message is marked read. Ask later ("the hotel booking I forwarded") and the agent searches
+  once; then the message is marked read and gets the Gmail label `ra/archived`. Ask later ("the hotel booking I forwarded") and the agent searches
   the archive first.
+- **Gmail labels show the state.** In the bot's Gmail, `ra/archived` = archived by the host, `ra/refused` =
+  refused as not verified as yours (it stays unread, so a later re-check can still archive it; then
+  `ra/refused` is swapped for `ra/archived`). The archive run creates both labels when they're missing. A
+  labeling problem never stops archiving; it shows up as a `WARNING: … not labeled` line in the run's output.
+  Mail refused before this change has no label.
 - **No note: that's all.** Forward without writing anything above the forward and it is only archived.
 - **Your own email is a note too.** Write to the bot's address directly ("pay this bill, file the PDFs in
   Drive") and your text above any quoted reply is the note: the same one turn, labeled `📨 Email from you`.
@@ -1604,7 +1612,7 @@ agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: ag
   files. Revoke at myaccount.google.com/permissions.
 - Reading email: `sudo ra-mail` shows the agent only your own forwards that Google verified (DKIM/DMARC) and
   marks the forwarded part as untrusted. Its `gmail.modify` token could send or trash mail, but it stays root-only
-  and the script allows only list, read and "remove UNREAD" requests (see "Reading forwarded email").
+  and the script allows only list, read, "remove UNREAD" and its own two labels (see "Reading forwarded email").
 - New GitHub repos: the admin token that creates them is a Lambda-only secret (the host role is denied it);
   `sudo ra-repo` only asks, the Lambda creates a private repo after your Create tap and refuses existing names.
 - Google Drive: `sudo ra-drive` uses a root-only `drive` token; it never deletes (trash only), never edits

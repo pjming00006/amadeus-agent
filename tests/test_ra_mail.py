@@ -79,10 +79,12 @@ def make_raw(from_=OWNER, ar=GOOD_AR, body=GMAIL_FWD, html=None, files=(), below
 
 
 class FakeGmail:
-    """Stands in for http_request: the token endpoint and users.messages list/get/modify."""
+    """Stands in for http_request: the token endpoint, users.messages list/get/modify, users.labels list/create."""
 
     def __init__(self):
         self.calls = []
+        self.labels = [{"id": "INBOX", "name": "INBOX", "type": "system"},
+                       {"id": "Label_7", "name": "Receipts", "type": "user"}]
         self.msgs = {}  # id -> {"raw", "labels", "date"}
         self.token_status, self.token_resp = 200, {"access_token": ACCESS, "scope": rm.SCOPE}
 
@@ -98,6 +100,15 @@ class FakeGmail:
             return self.token_status, self.token_resp
         assert headers.get("Authorization") == f"Bearer {ACCESS}", headers
         base = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        if base == rm.LABELS_URL and method == "GET":
+            return 200, {"labels": list(self.labels)}
+        if base == rm.LABELS_URL:
+            body = json.loads(data)
+            if any(lb["name"] == body["name"] for lb in self.labels):
+                return 409, {"error": {"message": "Label name exists or conflicts"}}
+            new = {"id": f"Label_{100 + len(self.labels)}", "name": body["name"], "type": "user"}
+            self.labels.append(new)
+            return 200, new
         if base == rm.MESSAGES_URL:
             ids = sorted(self.msgs, key=lambda i: -self.msgs[i]["date"])
             return 200, {"messages": [{"id": i, "threadId": i} for i in ids], "resultSizeEstimate": len(ids)}
@@ -106,8 +117,9 @@ class FakeGmail:
         if m is None:
             return 404, {"error": {"message": "Not Found"}}
         if len(rest) == 2:
-            assert json.loads(data) == {"removeLabelIds": ["UNREAD"]}
-            m["labels"] = [lb for lb in m["labels"] if lb != "UNREAD"]
+            body = json.loads(data)
+            m["labels"] = [lb for lb in m["labels"] if lb not in body.get("removeLabelIds", [])]
+            m["labels"] += [lb for lb in body.get("addLabelIds", []) if lb not in m["labels"]]
             return 200, {"id": rest[0], "labelIds": m["labels"]}
         common = {"id": rest[0], "labelIds": m["labels"], "internalDate": str(m["date"]),
                   "sizeEstimate": len(m["raw"]), "snippet": ""}
@@ -120,6 +132,13 @@ class FakeGmail:
 
     def requests(self, kind):
         return [c for c in self.calls if rm.check_request(c[0], c[1], c[2]) == kind]
+
+    def label_id(self, name):
+        return next((lb["id"] for lb in self.labels if lb["name"] == name), None)
+
+    def label_names(self, msg_id):
+        names = {lb["id"]: lb["name"] for lb in self.labels}
+        return {names.get(i, i) for i in self.msgs[msg_id]["labels"]}
 
 
 class Base(unittest.TestCase):
@@ -137,9 +156,10 @@ class Base(unittest.TestCase):
             p = mock.patch.object(rm, target, value)
             p.start()
             self.addCleanup(p.stop)
-        env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})
-        env.start()
-        self.addCleanup(env.stop)
+        for p in (mock.patch.dict(os.environ, {"SUDO_USER": "agent"}), mock.patch.dict(rm.LABEL_IDS, clear=True),
+                  mock.patch.dict(rm.owner_tz._known, {"name": "America/Los_Angeles"})):  # never SSM in tests
+            p.start()
+            self.addCleanup(p.stop)
         rm.ensure_dir()
         rm.write_private(rm.path("email-allowlist"), f"# owner first\n{OWNER.upper()}\nfriend@example.org\n")
         rm.write_private(rm.path(rm.TOKEN_FILE), json.dumps({"client_id": "cid", "client_secret": "csecret",
@@ -423,7 +443,12 @@ class ApiAllowlistTest(unittest.TestCase):
             ("GET", "https://gmail.googleapis.com/gmail/v1/users/me/threads", None),
             ("GET", "https://gmail.googleapis.com/gmail/v1/users/me/settings/forwardingAddresses", None),
             ("POST", "https://gmail.googleapis.com/gmail/v1/users/me/drafts", b"{}"),
-            ("GET", "https://gmail.googleapis.com/gmail/v1/users/me/labels", None),
+            ("GET", f"{rm.LABELS_URL}?includeSpamTrash=true", None),
+            ("GET", f"{rm.LABELS_URL}/Label_1", None),
+            ("DELETE", f"{rm.LABELS_URL}/Label_1", None),
+            ("PATCH", f"{rm.LABELS_URL}/Label_1", b'{"name": "ra/archived"}'),
+            ("POST", rm.LABELS_URL, b'{"name": "Other"}'),
+            ("POST", rm.LABELS_URL, b'{"name": "ra/archived"}'),
             ("GET", "http://gmail.googleapis.com/gmail/v1/users/me/messages", None),
             ("GET", "https://gmail.googleapis.com:443/gmail/v1/users/me/messages", None),
             ("GET", "https://evil.example/gmail/v1/users/me/messages", None),
@@ -434,6 +459,37 @@ class ApiAllowlistTest(unittest.TestCase):
         for method, url, data in bad:
             with self.assertRaises(rm.Refused, msg=(method, url, data)):
                 rm.check_request(method, url, data)
+
+    def test_label_modify_allowlist(self):
+        """Only the two label ids Gmail gave this run, in exactly the archived/refused shapes."""
+        mod = f"{self.M}/abc/modify"
+        archived = {"addLabelIds": ["Label_1"], "removeLabelIds": ["Label_2"]}
+        refused = {"addLabelIds": ["Label_2"]}
+        with mock.patch.dict(rm.LABEL_IDS, clear=True):
+            for body in (archived, refused):  # ids not known yet: refused
+                with self.assertRaises(rm.Refused):
+                    rm.check_request("POST", mod, json.dumps(body).encode())
+            rm.LABEL_IDS.update({rm.ARCHIVED_LABEL: "Label_1", rm.REFUSED_LABEL: "Label_2"})
+            for body in (archived, refused, rm.MODIFY_BODY):
+                self.assertEqual(rm.check_request("POST", mod, json.dumps(body).encode()), "modify")
+            for body in ({"addLabelIds": ["Label_1"]}, {"removeLabelIds": ["Label_2"]},
+                         {"addLabelIds": ["Label_2"], "removeLabelIds": ["UNREAD"]},
+                         {"addLabelIds": ["Label_1"], "removeLabelIds": ["Label_2", "UNREAD"]},
+                         {"addLabelIds": ["Label_1"], "removeLabelIds": ["Label_2", "INBOX"]},
+                         {"addLabelIds": ["Label_1", "TRASH"], "removeLabelIds": ["Label_2"]},
+                         {"addLabelIds": ["Label_2", "Label_7"]}, {"addLabelIds": ["Label_7"]},
+                         {"addLabelIds": ["TRASH"]}, {"addLabelIds": ["SPAM"]}, {"removeLabelIds": ["INBOX"]},
+                         {"addLabelIds": ["Label_2"], "removeLabelIds": ["Label_1"]}, {}):
+                with self.assertRaises(rm.Refused, msg=body):
+                    rm.check_request("POST", mod, json.dumps(body).encode())
+            rm.LABEL_IDS.update({rm.ARCHIVED_LABEL: "TRASH"})  # never a system label, whatever Gmail said
+            with self.assertRaises(rm.Refused):
+                rm.check_request("POST", mod, json.dumps({"addLabelIds": ["TRASH"],
+                                                          "removeLabelIds": ["Label_2"]}).encode())
+        self.assertEqual(rm.check_request("GET", rm.LABELS_URL, None), "labels")
+        for name in (rm.ARCHIVED_LABEL, rm.REFUSED_LABEL):
+            self.assertEqual(rm.check_request("POST", rm.LABELS_URL, json.dumps(rm.label_create_body(name)).encode()),
+                             "label-create")
 
     def test_only_api_calls_http_request(self):
         src = SCRIPT.read_text()
@@ -456,6 +512,7 @@ class CommandTest(Base):
         self.assertIn("Fwd: Your booking", out)
         self.assertIn("original sender: Hotel Desk <res@hotel.example> (unverified)", out)
         self.assertIn("[unread]", out)
+        self.assertIn("m1  2026-11-18 03:06 PST  Fwd: Your booking", out, "the owner's zone, not the host's UTC")
         self.assertIn("2 other messages ignored", out)
         for hidden in ("m2", "m3", "IGNORE", "secret"):
             self.assertNotIn(hidden, out)
@@ -784,7 +841,7 @@ class CommandTest(Base):
         self.main("show", "m1", "--attachments", "--mark-read")
         self.main("mark-read", "m1")
         kinds = [rm.check_request(m, u, d) for m, u, d, h in self.gmail.calls]  # raises on anything else
-        self.assertEqual(set(kinds), {"token", "list", "get", "modify"})
+        self.assertEqual(set(kinds), {"token", "list", "get", "modify"}, "no labels outside the archive pass")
 
     def test_token_never_printed(self):
         self.gmail.add("m1", make_raw())
@@ -1110,6 +1167,75 @@ class ArchiveTest(Base):
         self.assertIn("UNREAD", self.gmail.msgs["m2"]["labels"])
         self.assertEqual(set(rm.load_archive_state()["done"]), {"m2", "m3"}, "not checked again")
 
+    def test_gmail_labels(self):
+        """Archived mail: ra/archived (and read); refused: ra/refused, still unread; both created once."""
+        self.gmail.add("m1", make_raw(), date=(self.NOW - 60) * 1000)
+        self.gmail.add("r1", make_raw(ar="mx.google.com; dkim=fail; dmarc=fail header.from=example.com"),
+                       date=(self.NOW - 50) * 1000)
+        text, ok = self.archive()
+        self.assertTrue(ok, text)
+        self.assertEqual(self.gmail.label_names("m1"), {"INBOX", rm.ARCHIVED_LABEL})
+        self.assertEqual(self.gmail.label_names("r1"), {"INBOX", "UNREAD", rm.REFUSED_LABEL})
+        self.assertEqual(len(self.gmail.requests("label-create")), 2)
+        self.assertNotIn("WARNING", text)
+        self.gmail.add("m2", make_raw(), date=(self.NOW + 60) * 1000)
+        with mock.patch.dict(rm.LABEL_IDS, clear=True):  # a new run looks them up again, doesn't recreate them
+            self.archive(self.NOW + 900)
+        self.assertEqual(len(self.gmail.requests("label-create")), 2)
+        self.assertEqual(self.gmail.label_names("m2"), {"INBOX", rm.ARCHIVED_LABEL})
+        self.assertEqual(len([lb for lb in self.gmail.labels if lb["name"].startswith("ra/")]), 2)
+
+    def test_recheck_swaps_refused_for_archived(self):
+        quoted = GOOD_AR.replace("header.b=abc", 'header.b="Ab+/9x="')
+        self.first_run()
+        self.gmail.add("old", make_raw(ar=quoted), date=(self.NOW - 600) * 1000)
+        with mock.patch.object(rm, "verify", lambda headers, owner: (False, "dkim: no pass")):
+            self.archive()
+        self.assertEqual(self.gmail.label_names("old"), {"INBOX", "UNREAD", rm.REFUSED_LABEL})
+        state = rm.load_archive_state()
+        state["recheck"] = {"v": 0, "ids": []}
+        rm.save_archive_state(state, self.NOW)
+        text, ok = self.archive(self.NOW + 900)
+        self.assertIn("(1 refused before checked again)", text)
+        self.assertEqual(self.gmail.label_names("old"), {"INBOX", rm.ARCHIVED_LABEL})
+
+    def test_label_trouble_never_stops_archiving(self):
+        self.gmail.add("m1", make_raw(), date=(self.NOW - 60) * 1000)
+        self.gmail.add("m2", make_raw(), date=(self.NOW - 50) * 1000)
+        real = self.gmail.__call__
+
+        def no_labels(method, url, data, headers):
+            if url == rm.LABELS_URL:
+                return 403, {"error": {"message": "Insufficient Permission"}}
+            return real(method, url, data, headers)
+        with mock.patch.object(rm, "http_request", no_labels):
+            text, ok = self.archive()
+        self.assertTrue(ok, text)
+        self.assertIn("Archived 2 emails", text)
+        self.assertIn("WARNING: 2 not labeled (ra/archived / ra/refused): Gmail labels list failed (403)", text)
+        self.assertNotIn("UNREAD", self.gmail.msgs["m1"]["labels"], "still marked read")
+
+        self.gmail.add("m3", make_raw(), date=(self.NOW + 60) * 1000)
+        self.gmail.add("m4", make_raw(), date=(self.NOW + 70) * 1000)
+
+        def one_fails(method, url, data, headers):
+            if url.endswith("/m3/modify") and b"addLabelIds" in data:
+                return 500, {"error": {"message": "boom"}}
+            return real(method, url, data, headers)
+        with mock.patch.object(rm, "http_request", one_fails):
+            text, ok = self.archive(self.NOW + 900)
+        self.assertTrue(ok, text)
+        self.assertIn("WARNING: 1 not labeled", text)
+        self.assertEqual(self.gmail.label_names("m4"), {"INBOX", rm.ARCHIVED_LABEL})
+
+    def test_archive_times_in_the_owners_zone(self):
+        self.gmail.add("m1", make_raw(), date=1795000003000)
+        with mock.patch.dict(rm.owner_tz._known, {"name": "Asia/Shanghai"}):
+            self.archive()
+        [rec] = self.index()
+        self.assertEqual(rec["received"], "2026-11-18T19:06:43+08:00")
+        self.assertIn(" CST. The owner's note", pathlib.Path(rec["path"], "email.md").read_text())
+
     def test_crash_after_rename_is_finished_without_a_turn(self):
         self.first_run()
         self.gmail.add("m1", make_raw(), date=(self.NOW - 60) * 1000)
@@ -1284,3 +1410,40 @@ class ScriptTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerZoneTest(unittest.TestCase):
+    """ra_common.owner_tz: the chat config's "timezone", the default only as a last resort."""
+
+    def setUp(self):
+        p = mock.patch.dict(rm.owner_tz._known, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_falls_back_without_the_config(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(rm.owner_tz.name(os.path.join(d, "missing-env")), rm.owner_tz.DEFAULT_TZ)
+        self.assertEqual(rm.owner_tz.cached(), rm.owner_tz.DEFAULT_TZ)
+
+    def test_chat_config_wins_and_is_asked_once(self):
+        with mock.patch.object(rm.owner_tz, "fetch", side_effect=["Europe/Berlin", "Asia/Tokyo"]) as f:
+            self.assertEqual(rm.owner_tz.name(), "Europe/Berlin")
+            self.assertEqual(rm.owner_tz.name(), "Europe/Berlin")
+            self.assertEqual(f.call_count, 1)
+        self.assertEqual(rm.owner_tz.cached(), "Europe/Berlin")
+        self.assertEqual(str(rm.owner_tz.zone()), "Europe/Berlin")
+
+    def test_bad_zone_or_trouble_uses_the_default(self):
+        for result in ("Not/AZone", None, RuntimeError("no SSM")):
+            rm.owner_tz._known.clear()
+            with mock.patch.object(rm.owner_tz, "fetch", side_effect=[result]):
+                self.assertEqual(rm.owner_tz.name(), rm.owner_tz.DEFAULT_TZ)
+
+    def test_one_default_everywhere(self):
+        import host_config
+        import ra_common.trace
+        self.assertEqual(host_config.DEFAULT_TZ, rm.owner_tz.DEFAULT_TZ)
+        self.assertEqual(ra_common.trace.TRACE_TZ, rm.owner_tz.DEFAULT_TZ)
+        with mock.patch.object(host_config, "chat_config", side_effect=RuntimeError("no SSM")):
+            self.assertEqual(host_config.owner_tz_name(), host_config.DEFAULT_TZ)
+        self.assertEqual(host_config.owner_tz_name({"timezone": "Europe/Paris"}), "Europe/Paris")
