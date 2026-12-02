@@ -640,12 +640,12 @@ def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
     (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
     hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
     to tap them). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
-    conversation is parked in the chat state; a failed run emails the owner (lib/task_alerts.py)."""
+    conversation is parked in the chat state; a failed run (or a gone chat: lib/chat_delivery.py) emails the owner."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
     kind = "followup" if task.get("kind") == "followup" else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
     agent = default_agent() if task.get("agent") in (None, "", "auto") else task["agent"]
-    run = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, TIMEZONE, queued)
+    run = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, TIMEZONE, queued, owner=msg.get("user_id"))
     if agent not in agents:
         return run.not_run(tg, chat_id, label, f"agent {agent} isn't available here", ("Chat agents", ", ".join(agents)))
     account = run.account = accounts.pick(agent, task.get("account"))

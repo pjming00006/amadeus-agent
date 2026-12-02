@@ -15,6 +15,7 @@ import support
 from support import FakeTelegram
 
 support.stub_boto3()
+import chat_delivery  # noqa: E402
 import task_alerts  # noqa: E402
 import telegram_bridge as tb  # noqa: E402
 
@@ -42,7 +43,9 @@ class AlertTest(unittest.TestCase):
             (task_alerts, "ALERTS", d / "task-alerts.json"), (task_alerts, "REGISTRY", d / "tasks-seen.json"),
             (task_alerts, "send_email", lambda s, b: self.emails.append((s, b))),
             (task_alerts, "list_tasks", lambda: self.listed),
+            (chat_delivery, "report", lambda what, chat, reason: self.reports.append((what, chat, reason))),
         ]
+        self.reports = []
         for mod, k, v in patches:
             self.addCleanup(setattr, mod, k, getattr(mod, k))
             setattr(mod, k, v)
@@ -62,9 +65,10 @@ class AlertTest(unittest.TestCase):
         trace.update(outcome="ok", reason=None, error=None)
         return "s", "NO_UPDATE" if text == "quiet" else "all good", None
 
-    def task(self, text="run it", **task):
+    def task(self, text="run it", chat_id=1, state=None, **task):
         task = dict({"id": "t1", "summary": "Daily digest"}, **task)
-        tb.handle(self.tg, {USER}, {}, {"chat_id": 1, "user_id": USER, "text": text, "task": task})
+        tb.handle(self.tg, {USER}, {} if state is None else state,
+                  {"chat_id": chat_id, "user_id": USER, "text": text, "task": task})
 
     def body(self, i=-1):
         subject, body = self.emails[i]
@@ -131,6 +135,74 @@ class AlertTest(unittest.TestCase):
         self.task()
         f = self.assert_one_email("provider_error: codex error: not logged in")
         self.assertEqual(f["Fallback"], "tried codex (main): error")
+
+    # --- the task's chat is gone (lib/chat_delivery.py) ---
+
+    KICKED = "Forbidden: bot was kicked from the group chat"
+
+    def test_a_gone_chat_sends_the_result_to_the_owner_and_emails(self):
+        self.tg.refuse["-1009"] = FakeTelegram.GONE
+        state = {}
+        self.task(chat_id=-1009, state=state)
+        self.assertEqual([m["chat_id"] for m in self.tg.sent], [-1009, USER])
+        text = self.tg.sent[-1]["text"]
+        self.assertTrue(text.startswith("**⏰ t1 · Daily digest**\n↪️ Sent here: task t1's chat isn't reachable "
+                                        "\\(Forbidden: bot was kicked from the group chat\\)\\.\n\nall good"), text)
+        self.assertEqual(self.reports, [(("task", "t1"), "-1009", self.KICKED)], "the Lambda records it")
+        self.assertIn(str(self.tg.sent[-1]["ids"][0]), state[USER]["msgs"], "the owner replies to it to go on")
+        self.assertNotIn("-1009", state)
+        self.assertEqual(len(self.emails), 1)
+        subject, f = self.body()
+        self.assertEqual(subject, "[remote-agent] ⚠️ Task t1: chat not reachable: Daily digest")
+        self.assertEqual(f["Reason"], "its chat isn't reachable")
+        self.assertEqual(f["Chat"], f"-1009 isn't reachable: {self.KICKED}")
+        self.assertEqual(f["Delivered to"], "your private chat instead")
+        self.assertEqual(f["What to do"], "/cancel t1 in Telegram, then create it again from another chat. "
+                                          "Until then its results come to your private chat.")
+        self.assertEqual(list(f), LABELS[:10] + ["Chat", "Delivered to", "What to do"] + LABELS[10:])
+
+    def test_a_gone_chat_with_no_update_sends_nothing(self):
+        self.tg.refuse["-1009"] = FakeTelegram.GONE
+        self.task("quiet", chat_id=-1009)
+        self.assertEqual((self.tg.sent, self.emails, self.reports), ([], [], []))
+
+    def test_a_migrated_group_gets_it_without_an_email(self):
+        self.tg.refuse["-1009"] = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1001234},
+                                   "description": "Bad Request: group chat was upgraded to a supergroup chat"}
+        state = {}
+        self.task(chat_id=-1009, state=state)
+        self.assertEqual([m["chat_id"] for m in self.tg.sent], [-1009, "-1001234"])
+        self.assertNotIn("↪️", self.tg.sent[-1]["text"], "the same group: no note")
+        self.assertEqual(self.reports, [(("task", "t1"), "-1009",
+                                         "Bad Request: group chat was upgraded to a supergroup chat")])
+        self.assertEqual(self.emails, [], "the Lambda moves the task to the new id")
+        self.assertIn("-1001234", state)
+
+    def test_not_run_in_a_gone_chat_reaches_the_owner_in_one_email(self):
+        self.tg.refuse["-1009"] = FakeTelegram.GONE
+        self.task(chat_id=-1009, agent="gemini")
+        self.assertEqual(self.tg.sent[-1]["chat_id"], USER)
+        self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n↪️ Sent here: task t1's chat isn't "
+                                                       "reachable (Forbidden: bot was kicked from the group chat).\n"
+                                                       "❌ Not run\nReason: agent gemini"), self.tg.texts()[-1])
+        self.assertEqual(len(self.emails), 1)
+        subject, f = self.body()
+        self.assertEqual(subject, "[remote-agent] ❌ Task t1 failed: Daily digest")
+        self.assertIn("agent gemini isn't available here", f["Reason"])
+        self.assertIn("What to do", f)
+
+    def test_a_chat_the_owner_cannot_be_reached_in_either(self):
+        self.tg.refuse.update({"-1009": FakeTelegram.GONE, USER: {"ok": False, "error_code": 403,
+                                                                  "description": "Forbidden: bot was blocked by the user"}})
+        self.task(chat_id=-1009)
+        _, f = self.body()
+        self.assertEqual(f["Delivered to"], "nowhere")
+        self.assertTrue(self.emails[0][0].startswith("[remote-agent] ❌ Task t1: chat not reachable"))
+
+    def test_other_refusals_are_not_a_gone_chat(self):
+        self.tg.refuse["-1009"] = {"ok": False, "error_code": 400, "description": "Bad Request: message is too long"}
+        self.task(chat_id=-1009)
+        self.assertEqual(([m["chat_id"] for m in self.tg.sent], self.reports, self.emails), ([-1009], [], []))
 
     def test_success_and_no_update_send_no_email(self):
         self.task()

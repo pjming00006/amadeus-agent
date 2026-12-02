@@ -4,9 +4,11 @@
   the Lambda's agent-tasks events the same (tasks.request_origin); --notify-agent on ra-repo
 - passive: a decision becomes one context line in the origin conversation (no turn, no message), merged
   with its result, prepended to that conversation's next turn once; dedupe across reads and restarts;
-  cap and expiry; a gone conversation -> the current one; no origin -> dropped
+  cap and expiry; a gone conversation -> the current one; no origin -> dropped; a known group chat gets its
+  own lines, an unknown chat goes to the owner's
 - the Lambda's half: only the wanted sources are read; a failed deploy wakes the owner's current conversation
-- active: a notify request's final outcome queues one turn that resumes the conversation; the limits
+- active: a notify request's final outcome queues one turn that resumes the conversation; the limits; a group
+  that's gone by then: the reply goes to the owner's private chat (lib/chat_delivery.py)
 """
 
 import io
@@ -34,6 +36,7 @@ import telegram_bridge as tb  # noqa: E402
 from ra_common import activity, activity_event  # noqa: E402
 
 OWNER = "42"
+GROUP = "-1009"
 ORIGIN = {"RA_CONV_ID": "0f1a2b3c", "RA_CHAT_ID": OWNER, "RA_ACCOUNT": "main"}
 
 
@@ -193,12 +196,52 @@ class PassiveTest(Base):
         self.assertIn("Drive share r1", self.lines("cur00001")[0])
         self.assertEqual(self.lines(), [])
 
-    def test_a_chat_that_is_not_allowlisted_goes_to_the_owner_chat(self):
+    def test_an_unknown_chat_goes_to_the_owner_chat(self):
         self.record("calendar", "request", "proposed", "c1", "agent", "add Dentist",
                     env=dict(ORIGIN, RA_CHAT_ID="-1009"))
         self.record("calendar", "add", "approved", "c1")
         self.tick()
         self.assertEqual(len(self.lines()), 1)
+        self.assertNotIn("-1009", self.bridge.state, "nothing made up for a chat the bridge doesn't know")
+
+    def group_chat(self, key=GROUP):
+        group = {"conv_id": "grp00001", "agent": "claude", "account": "main", "session": "s-grp",
+                 "title": "Trip", "convs": {"0a0b0c0d": {"conv_id": "0a0b0c0d", "agent": "claude",
+                                                         "account": "main", "session": "s-grp-old"}}}
+        self.bridge.state[key] = group
+        return group
+
+    def group_lines(self, group, conv):
+        return [r["line"] for r in group.get("reactions") or [] if r.get("conv_id") == conv]
+
+    def test_a_known_group_gets_its_own_decision_lines(self):
+        group = self.group_chat()
+        self.record("calendar", "request", "proposed", "c1", "agent", "add Dentist",
+                    env=dict(ORIGIN, RA_CHAT_ID=GROUP, RA_CONV_ID="0a0b0c0d"))
+        self.record("calendar", "add", "approved", "c1")
+        self.record("drive", "request", "proposed", "r1", "agent", "report.pdf",
+                    env=dict(ORIGIN, RA_CHAT_ID=GROUP, RA_CONV_ID="dead0001"))
+        self.record("drive", "share", "approved", "r1")
+        self.tick()
+        self.assertEqual(len(self.group_lines(group, "0a0b0c0d")), 1, "its own conversation in the group")
+        self.assertIn("calendar change c1", self.group_lines(group, "0a0b0c0d")[0])
+        self.assertIn("Drive share r1", self.group_lines(group, "grp00001")[0], "a gone one: the group's current")
+        self.assertEqual(self.lines() + self.lines("cur00001"), [], "nothing in the owner's chat")
+
+    def test_a_tasks_gone_or_moved_chat_is_no_decision(self):
+        self.record("task", "create", "proposed", "t1a2b", "agent", "Group digest", env=ORIGIN)
+        self.record("task", "deliver", "failed", "t1a2b", "system", "Group digest", {"chat": "-1009"})
+        self.record("task", "move_chat", "done", "t1a2b", "system", "Group digest", {"chat": "-1009"})
+        self.tick()
+        self.assertEqual(self.lines(), [])
+
+    def test_a_group_without_a_conversation_is_unknown(self):
+        self.bridge.state[GROUP] = {"agent": "claude"}  # no conv_id: nobody talked there
+        self.record("calendar", "request", "proposed", "c1", "agent", "add Dentist",
+                    env=dict(ORIGIN, RA_CHAT_ID=GROUP))
+        self.record("calendar", "add", "approved", "c1")
+        self.tick()
+        self.assertEqual(len(self.lines()), 1, "the owner's chat (the origin conversation id is there too)")
 
     def test_cap_and_expiry(self):
         for i in range(cr.PER_CONV + 3):
@@ -290,6 +333,30 @@ class ActiveTest(Base):
         self.work_once()
         self.assertEqual(self.calls, [])
         self.assertEqual(len(self.lines()), 1)
+
+    def test_a_wake_in_a_gone_group_goes_to_the_owner_chat(self):
+        group = {"conv_id": "grp00001", "agent": "claude", "account": "main", "session": "s-grp",
+                 "convs": {"0a0b0c0d": {"conv_id": "0a0b0c0d", "agent": "claude", "account": "main",
+                                        "session": "s-grp-old"}},
+                 "msgs": {"700": ["0a0b0c0d", int(time.time()) - 60]}}
+        self.bridge.state[GROUP] = group
+        self.tg.refuse[GROUP] = FakeTelegram.GONE
+        self.record("repo", "request", "proposed", "aa11bb22cc33", "agent", "owner/demo", {"notify": True},
+                    env=dict(ORIGIN, RA_CHAT_ID=GROUP, RA_CONV_ID="0a0b0c0d"))
+        self.record("repo", "discard", "discarded", "aa11bb22cc33")
+        reports = []
+        with mock.patch("chat_delivery.report", lambda what, chat, reason: reports.append((what, chat, reason))):
+            self.tick()
+            self.work_once()
+        self.assertEqual([s["chat_id"] for s in self.tg.sent], [GROUP, OWNER])
+        text = self.tg.sent[1]["text"]
+        self.assertTrue(text.startswith("**🔔 After your decision**\n↪️ Sent here: conversation 0a0b0c0d's chat "
+                                        "isn't reachable \\(Forbidden: bot was kicked from the group chat\\)\\."), text)
+        self.assertEqual(reports, [(("decision", "0a0b0c0d"), GROUP, "Forbidden: bot was kicked from the group chat")])
+        self.assertEqual(group["convs"]["0a0b0c0d"]["session"], "s-grp-old+", "the group's conversation keeps the session")
+        msgs = self.chat["msgs"]
+        parked = msgs[str(self.tg.sent[1]["ids"][0])][0]
+        self.assertEqual(self.chat["convs"][parked]["session"], "s-grp-old+", "a reply in the owner's chat goes on there")
 
     def test_a_failed_turn_puts_the_lines_back(self):
         self.propose("app", "ab12cd34ef56", "budget apply", notify=True)

@@ -222,7 +222,8 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(cards[1].split("\n")[0], f"⏰ 11/24 18:28 · {f['id']} · follow-up")
         self.assertEqual(cards[1].split("\n")[2], "  Next run: Wed 11/25 18:28 (in 1d)")
         self.assertEqual(cards[2].split("\n"), [f"⏳ 11/24 18:28 · {out['id']} · pending (waiting for Confirm)",
-                                                f"  {long}", "  Next run: Wed 11/25 09:00 (in 14h 32m)"])
+                                                f"  {long}", "  Next run: Wed 11/25 09:00 (in 14h 32m)",
+                                                "  Chat: private"])
         self.assertNotIn("…", reply)
 
     def test_task_card_cuts_only_very_long_summaries_at_a_word(self):
@@ -242,6 +243,102 @@ class TasksTest(unittest.TestCase):
             self.assertLessEqual(len(part), 4000)
             self.assertFalse(part.startswith("  "), "split between cards, not inside one")
         self.assertEqual(sum(p.count("task ") for p in [*sent, r["text"]]), 20)
+
+    # --- which chat a task delivers to; the host's chat_gone report ---
+
+    def bot_api(self, chats):
+        """h.telegram_api with getChat answers: chats = {chat id: the answer}; sendMessage etc. as setUp's."""
+        def api(method, **kw):
+            self.sent.append((method, kw))
+            if method == "getChat":
+                return chats.get(kw["chat_id"]) or {"ok": False, "error_code": 400,
+                                                    "description": "Bad Request: chat not found"}
+            return {"ok": True, "result": {"message_id": len(self.sent)}}
+        self.addCleanup(setattr, h, "telegram_api", h.telegram_api)
+        h.telegram_api = api
+
+    TRIP = {"ok": True, "result": {"id": -1009, "type": "group", "title": "Trip  planning\n"}}
+    MIGRATED = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1001234},
+                "description": "Bad Request: group chat was upgraded to a supergroup chat"}
+    SUPER = {"ok": True, "result": {"id": -1001234, "type": "supergroup", "title": "Trip (super)"}}
+
+    def test_tasks_show_which_chat_they_deliver_to(self):
+        self.bot_api({-1009: self.TRIP})
+        group = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Group digest")
+        mine = self.create(schedule="cron(0 10 ? * MON-FRI *)", summary="Mine")
+        self.assertEqual(json.loads(self.sched.schedules[group["id"]]["Target"]["Input"])["scheduled_task"]
+                         ["chat_title"], "Trip planning")
+        self.assertNotIn("chat_title", json.loads(self.sched.schedules[mine["id"]]["Target"]["Input"])["scheduled_task"])
+        self.assertEqual([m for m, kw in self.sent if m == "getChat"], ["getChat"], "only for the group")
+        reply = tasks.handle_command("tasks", "/tasks", 7, "42")
+        self.assertIn(f"{group['id']} · pending (waiting for Confirm)\n  Group digest\n"
+                      "  Next run: Wed 11/25 09:00 (in 14h 32m)\n  Chat: \"Trip planning\"", reply)
+        self.assertIn("  Mine\n  Next run: Wed 11/25 10:00 (in 15h 32m)\n  Chat: private", reply)
+        listed = {t["id"]: t["chat"] for t in tasks.handle_request({"action": "list"})["tasks"]}
+        self.assertEqual(listed, {group["id"]: '"Trip planning"', mine["id"]: "private"})
+        self.assertEqual(tasks.chat_label({"chat_id": -1005}), "-1005", "no title kept: the id")
+
+    def gone(self, task_id, chat="-1009", kind="task", reason="Forbidden: bot was kicked from the group chat"):
+        h_activity = tasks.activity
+        h_activity.RECORDED.clear()
+        out = tasks.handle_request({"action": "chat_gone", "kind": kind, "id": task_id, "chat_id": chat,
+                                    "reason": reason})
+        return out, list(h_activity.RECORDED)
+
+    def test_a_migrated_groups_task_moves_to_the_new_chat(self):
+        self.bot_api({-1009: self.TRIP})
+        tid = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Group digest")["id"]
+        tasks.set_state(tid, "ENABLED")
+        self.bot_api({-1009: self.MIGRATED, -1001234: self.SUPER})
+        out, events = self.gone(tid, reason="Bad Request: group chat was upgraded to a supergroup chat")
+        self.assertEqual(out, {"ok": True, "id": tid, "moved_to": "-1001234"})
+        s = self.sched.schedules[tid]
+        task = json.loads(s["Target"]["Input"])["scheduled_task"]
+        self.assertEqual((task["chat_id"], task["chat_title"], task["prompt"]),
+                         (-1001234, "Trip (super)", "Remind the owner to call mom"))
+        self.assertEqual((s["State"], s["ScheduleExpression"]), ("ENABLED", "cron(0 9 ? * MON-FRI *)"))
+        ev, = events
+        self.assertEqual((ev["source"], ev["action"], ev["outcome"], ev["actor"], ev["request_id"], ev["subject"]),
+                         ("task", "move_chat", "done", "system", tid, "Group digest"))
+        self.assertEqual((ev["details"]["chat"], ev["details"]["to"]), ("-1009", "-1001234"))
+
+    def test_a_gone_chat_is_recorded_and_nothing_changes(self):
+        self.bot_api({-1009: self.TRIP})
+        tid = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Group digest")["id"]
+        before = dict(self.sched.schedules[tid])
+        self.bot_api({-1009: {"ok": False, "error_code": 403, "description": "Forbidden: bot was kicked"}})
+        out, events = self.gone(tid)
+        self.assertEqual(out, {"ok": True, "id": tid, "confirmed": True})
+        self.assertEqual(self.sched.schedules[tid], before)
+        ev, = events
+        self.assertEqual((ev["action"], ev["outcome"], ev["actor"], ev["details"]["telegram"]),
+                         ("deliver", "failed", "system", "Forbidden: bot was kicked"))
+
+    def test_a_chat_telegram_still_knows_is_only_the_agents_report(self):
+        self.bot_api({-1009: self.TRIP})
+        tid = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Group digest")["id"]
+        out, events = self.gone(tid)
+        self.assertEqual(out["confirmed"], False)
+        self.assertEqual(events[0]["actor"], "agent")
+
+    def test_chat_gone_checks_the_tasks_own_chat(self):
+        self.bot_api({-1009: self.TRIP, -1007: self.MIGRATED})
+        tid = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Group digest")["id"]
+        before = dict(self.sched.schedules[tid])
+        out, events = self.gone(tid, chat="-1007")
+        self.assertFalse(out["ok"])
+        self.assertIn("doesn't deliver to chat -1007", out["error"])
+        self.assertEqual((self.sched.schedules[tid], events), (before, []))
+        for bad in ({"kind": "other"}, {"chat_id": "abc"}, {"id": "../x"}):
+            req = dict({"action": "chat_gone", "kind": "task", "id": tid, "chat_id": "-1009"}, **bad)
+            self.assertFalse(tasks.handle_request(req)["ok"], bad)
+
+    def test_chat_gone_for_a_job_or_a_deleted_one_time_task_is_only_recorded(self):
+        self.bot_api({})
+        out, events = self.gone("ab12cd", kind="jobfail")
+        self.assertEqual((out["ok"], events[0]["source"], events[0]["request_id"]), (True, "chat", "ab12cd"))
+        out, events = self.gone("t9f9f", chat="-1009")  # fired and deleted by the Scheduler
+        self.assertEqual((out["ok"], events[0]["source"], events[0]["action"]), (True, "task", "deliver"))
 
     def test_old_tasks_keep_their_agent(self):
         d = tasks.as_dict({"State": "ENABLED", "ScheduleExpression": "cron(0 9 ? * MON-FRI *)"},

@@ -10,6 +10,25 @@ import telegram_format  # same directory
 from host_config import log  # noqa: F401  (same directory)
 
 TG_LIMIT = 4000  # Telegram caps messages at 4096 characters
+# Refusals that mean the chat itself can't be used any more (not a message problem): lib/chat_delivery.py.
+GONE_TEXT = ("chat not found", "bot was kicked", "bot is not a member", "chat was deleted", "bot was blocked",
+             "user is deactivated", "have no rights to send", "not enough rights to send", "chat_write_forbidden",
+             "upgraded to a supergroup")
+
+
+def chat_gone(answer):
+    """Telegram's refusal of a send -> (reason, new chat id or None) when the chat is gone or unusable (chat not
+    found, bot kicked / not a member / blocked, no right to post, a group migrated to a supergroup: the new id),
+    else None (sent, unreachable, or a problem with the message itself)."""
+    if not isinstance(answer, dict) or answer.get("ok"):
+        return None
+    desc = " ".join(str(answer.get("description") or "").split())[:200]
+    new = (answer.get("parameters") or {}).get("migrate_to_chat_id")
+    if new:
+        return desc or "the group became a supergroup", str(new)
+    if answer.get("error_code") == 403 or any(t in desc.lower() for t in GONE_TEXT):
+        return desc or "forbidden", None
+    return None
 
 
 class Telegram:
@@ -37,13 +56,16 @@ class Telegram:
             log(f"telegram {method} failed: {e}")
             return None
 
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None):
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
+             errors=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
         blocks (lib/telegram_format.py); a part Telegram refuses goes again as its plain Markdown.
         silent=True: disable_notification (no sound/alert). title (default: not markdown): the first
         line is the system message's title, sent bold (telegram_format "System messages").
+        errors: a list that gets each refused or failed call's answer (dict, or None when unreachable); a chat
+        that's gone (chat_gone) stops the send at once.
         -> the sent parts' message_ids
         (the bridge indexes them, lib/conversations.py); [] when nothing got through."""
         text = text.strip() or "(empty reply)"
@@ -55,6 +77,9 @@ class Telegram:
             parts = [(None, p) for p in telegram_format.split_messages(text, TG_LIMIT)]
         ids = []
 
+        class Gone(Exception):
+            pass
+
         def call(params, **extra):
             if silent:
                 params["disable_notification"] = True
@@ -62,8 +87,19 @@ class Telegram:
             mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
             if mid:
                 ids.append(mid)
+            elif errors is not None:
+                errors.append(answer)
+            if chat_gone(answer):
+                raise Gone(answer)
             return answer
 
+        try:
+            self._send_parts(parts, chat_id, reply_to, buttons, title, call)
+        except Gone as e:
+            log(f"telegram: chat {chat_id} can't be used ({chat_gone(e.args[0])[0]}); rest not sent")
+        return ids
+
+    def _send_parts(self, parts, chat_id, reply_to, buttons, title, call):
         for n, (html, plain) in enumerate(parts):
             first, last = n == 0, n == len(parts) - 1
             if html is not None:
@@ -78,7 +114,6 @@ class Telegram:
                 call(self._message(chat_id, piece, reply_to if first and k == 0 else None,
                                    buttons if last and k == len(pieces) - 1 else None),
                      **({"entities": bold} if bold else {}))
-        return ids
 
     @staticmethod
     def _message(chat_id, text, reply_to=None, buttons=None):
