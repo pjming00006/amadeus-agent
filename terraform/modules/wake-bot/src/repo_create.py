@@ -23,6 +23,9 @@ Nothing else: no delete, no settings or visibility changes, no collaborators. On
 queued for the host like a chat message ({"repo_created": {"id", "owner", "name"}}, waking it); the bridge
 runs `sudo ra-repo --created`, which clones it into ~/workspace/<name>. Threat model: docs/ARCHITECTURE.md,
 "New GitHub repos".
+
+Activity log: every tap records one event (activity.py): create done/failed, discarded, expired, or refused;
+`ra-repo --history` folds them with the host's own request and clone lines.
 """
 
 import base64
@@ -36,6 +39,7 @@ import unicodedata
 import urllib.error
 import urllib.request
 
+import activity
 import handler as h
 from email_approval import AUTO_ENTITIES, approval_chat, normalize, tapped_labels, tell_moved, webhook_secret_now
 
@@ -241,20 +245,29 @@ def handle_discard(req):
 
 def handle_callback(cq, headers):
     """Create / Discard under a repo proposal."""
-    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
-        print("repo callback with a stale or wrong webhook secret")
-        return h.http(401, "unauthorized")
     user_id = str((cq.get("from") or {}).get("id", ""))
     msg = cq.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     data = cq.get("data") or ""
     m = CALLBACK_RE.fullmatch(data)
+    p = None
+
+    def record(outcome, reason=None):
+        activity.record("repo", "discard" if m and m[1] == "d" else "create", outcome, m[2] if m else None,
+                        h.who(user_id), f"{p['owner']}/{p['name']}" if p else "", {"reason": reason})
+
+    if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
+        print("repo callback with a stale or wrong webhook secret")
+        record("refused", "stale webhook secret")
+        return h.http(401, "unauthorized")
     if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
         print(f"rejected repo callback from {user_id}")
+        record("refused", "not allowed")
         return answer(cq, "Not allowed.")
     action, pid, hp = m[1], m[2], m[3]
     p = load(pid) if proposals_path() else None
     if not p:
+        record("refused", "expired, already used or discarded")
         return answer(cq, "This request expired, was already used or was discarded.", chat_id, msg)
     text = msg.get("text")
     labels = tapped_labels(msg, data)
@@ -262,24 +275,31 @@ def handle_callback(cq, headers):
             or any((e or {}).get("type") not in AUTO_ENTITIES for e in msg.get("entities") or [])
             or not labels or any(label != LABELS[action] for label in labels)):
         print(f"repo callback for {pid} on a message that isn't its proposal")
+        record("refused", "not the request's own message")
         return answer(cq, "This message can't create a repository.")
     if not take(pid):
+        record("refused", "already used")
         return answer(cq, "This request was already used.", chat_id, msg)
     if p["exp"] <= time.time():
+        record("expired")
         return answer(cq, "This request expired; ask the agent again.", chat_id, msg)
     if action == "d":
         print(f"repo request {pid} discarded by {user_id}")
+        record("discarded")
         return answer(cq, "Discarded.", chat_id, msg, "🗑 Discarded. Nothing was created.")
     h.answer_callback(cq, "Creating…")
     try:
         result = create(p)
     except Refused as e:
         print(f"repo request {pid}: refused: {e}")
+        record("failed", str(e))
         return done(chat_id, msg, f"❌ Not created: {e}")
     except Exception as e:  # noqa: BLE001
         print(f"repo request {pid}: failed: {e!r}")
+        record("failed", e.__class__.__name__)
         return done(chat_id, msg, f"❌ Failed: {e.__class__.__name__}. Nothing more was tried; see `make wake-logs`.")
     print(f"repo request {pid}: created {result}, approved by {user_id}")
+    record("done")
     note = h.queue_for_bridge({"repo_created": {"id": pid, "owner": p["owner"], "name": p["name"]},
                                "chat_id": chat_id, "user_id": user_id, "text": ""})
     return done(chat_id, msg, f"✅ Created private repo {result} with the host's deploy key. "

@@ -20,7 +20,8 @@ How to look into it:
 - `agent-dev show {JOB}` (status, error, log tail); the whole log is
   `~/.local/state/remote-agent/jobs/{JOB}.log`
 - `deploy-logs` for Telegram /deploy builds: a deploy around the failure time may have restarted the
-  job worker ("the job worker restarted mid-job")
+  job worker ("the job worker restarted mid-job"); `activity --source deploy` lists deploys, their results
+  and host rollbacks with times
 - git in `~/workspace/{REPO}`: `git fetch`, `git log`, `git diff`, `git ls-remote origin` to see what the
   branch has and whether it is on GitHub
 

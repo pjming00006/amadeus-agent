@@ -117,6 +117,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/memory-backup.sh  nightly git backup of ~/agent-memory to a private repo (systemd timer, no LLM)
   bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
+  bin/activity          lets the agent read the activity log: what you approved, tapped or triggered (read-only)
   bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
   bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
   bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only);
@@ -885,7 +886,8 @@ Ask in Telegram ("make a private repo `reading-notes` for this") and the agent r
 Tap **Create** and the wake-bot Lambda (not the host) creates `you/reading-notes` as a **private** repo
 (with a README), adds the host's new per-repo key as its write deploy key (titled "remote-agent (aws)", like
 `make repo-add`), then the host clones it into `~/workspace/reading-notes` and tells you. The agent can list
-(`--list-pending`) and drop (`--discard ID`) its waiting requests.
+(`--list-pending`) and drop (`--discard ID`) its waiting requests, and see what became of them with
+`--history [N]` / `--status ID` (from the [activity log](#activity-log)).
 
 What it can't do: touch a repo that already exists (the Lambda refuses the name, so a request can't get a deploy
 key on one of your existing repos), make anything public, delete, rename or change settings, or add
@@ -1213,6 +1215,7 @@ sudo ra-calendar free --from WHEN --to WHEN [--min 30] [--hours 8-20]
 sudo ra-calendar add --title TEXT --start WHEN [--end WHEN] [--location TEXT] [--description TEXT]
 sudo ra-calendar move EVENT_ID --start WHEN --end WHEN      sudo ra-calendar delete EVENT_ID
 sudo ra-calendar --list-pending | --discard ID   sudo ra-calendar --setup (you, SSM shell)
+sudo ra-calendar --history [N] | --status ID     what became of change requests (done, discarded, expired...)
 ```
 
 WHEN is local time (`America/Los_Angeles`): `YYYY-MM-DD HH:MM`, `YYYY-MM-DD` (a whole day; `add` with a date
@@ -1370,6 +1373,26 @@ Setup, in order (laptop):
 Hosted Link URL. Run it in your laptop checkout, then upload the updated `.plaid/items.json` (and
 `accounts.json`) with `make app-secret` as in step 5. Note that a writeback on the host may have changed them
 since: upload right after linking and run `sync` from the host afterwards.
+
+## Activity log
+
+Everything you approve, tap or trigger ends up in one read-only record, so the agent can check what actually
+happened before it tells you: every Telegram button (Send / Discard, Share, Approve, Create, Confirm / Cancel,
+Deploy, Continue / Wait, Bot / Me), the commands that change something (`/wake`, `/sleep`, `/deploy`, `/sendas`,
+`/cancel`, `/at`, `/every`), the outcome on the host (email sent, share made, event changed, repo cloned, request
+expired, power-off), and each Telegram deploy's result, including an automatic rollback on the host.
+
+```
+activity                                   the last 7 days, newest first
+activity --since 2d|12h|2026-12-01 --source deploy -n 100
+```
+
+One line each, in your time zone: `12/02 09:05 PST · email send · approved · owner · a1b2c3d4e5f6 · to
+hotel@example.com: Late check-in`. No sudo: the agent can read it, but neither half can be written by it. The
+host's half (`/srv/agent/activity/`) is written only by the root tools; the wake bot's half is an S3 bucket only
+the Lambda (and the deploy build) can write and the host role can only read. No bodies, tokens or file contents,
+just ids, names and outcomes. Kept 400 days; costs cents a year. Details:
+[docs/ARCHITECTURE.md, "Activity log"](docs/ARCHITECTURE.md#activity-log).
 
 ## Reading traces
 

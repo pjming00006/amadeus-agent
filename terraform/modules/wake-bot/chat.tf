@@ -21,6 +21,7 @@ resource "aws_ssm_parameter" "chat_config" {
     function_name       = var.name
     timezone            = var.timezone
     github_owner        = var.github_owner
+    activity_bucket     = aws_s3_bucket.activity.id
   })
 }
 
