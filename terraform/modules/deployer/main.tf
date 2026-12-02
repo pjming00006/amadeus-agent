@@ -4,7 +4,8 @@
 # reports back in Telegram.
 #
 # This module is applied from the laptop only (envs/deployer). The build steps
-# (deploy.sh, check-commits.sh and GitHub's web-flow keys) are embedded here, not
+# (deploy.sh, check-commits.sh, GitHub's web-flow keys and the result message builder
+# deploy_notice.py) are embedded here, not
 # read from the commit being deployed, so a commit can't change how it is deployed,
 # what the deployer may do, or which commits count as merged on GitHub.
 
@@ -80,6 +81,7 @@ resource "aws_codebuild_project" "deploy" {
       script        = file("${path.module}/deploy.sh")
       check_commits = file("${path.module}/check-commits.sh")
       web_flow_keys = file("${path.module}/web-flow.gpg")
+      deploy_notice = file("${path.module}/deploy_notice.py")
     })
   }
 

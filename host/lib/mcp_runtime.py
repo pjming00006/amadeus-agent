@@ -65,6 +65,11 @@ def log(msg):
     print(f"[mcp] {msg}", file=sys.stderr, flush=True)
 
 
+def deploy_note(what, unit_name):
+    """One line of agentctl install's restart summary on stdout ("RA_DEPLOY <what> <unit>", agentctl deploy_note)."""
+    print(f"RA_DEPLOY {what} {unit_name}", flush=True)
+
+
 def unit(name):
     return f"ra-mcp@{name}.service"
 
@@ -554,6 +559,7 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
         systemctl("disable", "--now", unit(name))
         shutil.rmtree(SYSTEMD / f"{unit(name)}.d", ignore_errors=True)
         log(f"stopped and disabled {unit(name)} (no longer in the registry or disabled)")
+        deploy_note("stopped", unit(name))
     systemctl("daemon-reload", check=True)
     for s, changed in ready:
         u = unit(s["name"])
@@ -564,6 +570,8 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
             log(f"{'re' if active else ''}started {u}" + (f": {r.stderr.strip()}" if r.returncode else ""))
             if r.returncode:
                 failed.append(s["name"])
+            else:
+                deploy_note("restarted", u)
     gc(servers, set(failed), root, home)
     return 1 if failed else 0
 

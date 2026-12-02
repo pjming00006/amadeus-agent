@@ -69,7 +69,7 @@ import boto3
 
 import activity
 from commands import HELP
-from tgfmt import kept_bold, notice, title_entities
+from tgfmt import kept_bold, notice, split_messages, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -420,7 +420,16 @@ def cmd_sleep(text, chat_id, user_id):
 
 def cmd_task(text, chat_id, user_id):
     import tasks
-    return telegram_reply(chat_id, tasks.handle_command(command_name(text), text, chat_id, user_id))
+    return telegram_reply_parts(chat_id, tasks.handle_command(command_name(text), text, chat_id, user_id))
+
+
+def telegram_reply_parts(chat_id, text):
+    """A reply too long for one message (a long /tasks list): the first parts sent now, the last as the webhook
+    response (Telegram runs it after this invocation, so the parts stay in order). Split between cards."""
+    parts = split_messages(text, REPLY_TEXT_MAX) or [text]
+    for n, part in enumerate(parts[:-1]):
+        telegram_send(chat_id, part, title=n == 0)
+    return telegram_reply(chat_id, parts[-1], **({} if len(parts) == 1 else {"title": False}))
 
 
 def cmd_deploy(text, chat_id, user_id):

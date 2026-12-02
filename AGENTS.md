@@ -18,6 +18,8 @@ terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
                             prod = agent host (+ daily DLM snapshots of the data volume) + wake bot; account = account-wide guardrails (budget alerts);
                             deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only;
+                            modules/deployer/deploy_notice.py: the ✅/❌ deploy result message (reads agentctl's
+                            RA_DEPLOY restart lines);
                             modules/deployer/check-commits.sh + web-flow.gpg: deploys only commits GitHub made
                             (web merges), `make deploy-allow` lets others through (ARCHITECTURE §6)
 host/bin/agentctl           provider-agnostic control script (runs on the box)
@@ -40,6 +42,7 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
 host/lib/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
@@ -88,8 +91,9 @@ host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Teleg
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
 host/lib/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
                             fallback on the same account, NO_UPDATE, labeled reply, parked conversation
-host/lib/mail_turns.py      forwarded email with an owner's note -> one task-like bridge turn: reads ra-mail's spool
-                            (/srv/agent/mail-turns, root:agent), done-state, prompt from lib/mail-turn.md
+host/lib/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
+                            turn: reads ra-mail's spool (/srv/agent/mail-turns, root:agent), done-state, prompt from
+                            lib/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
 host/lib/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/job-failure.md; per-job/per-day caps; Retry button re-queues once
@@ -139,7 +143,8 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
                             forwards from the bot Gmail, mark them read; own gmail.modify token, one allowlisted
                             request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
                             (root only, systemd/remote-agent-mail-archive.timer: every 15 min + after boot) archives
-                            them as the agent to ~/mail/archive/ and spools noted ones for lib/mail_turns.py
+                            them as the agent to ~/mail/archive/ and spools noted ones (and refusal heads-ups) for
+                            lib/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
@@ -189,6 +194,7 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
+                            restarts.py: the /deploy overview's restart forecast from the changed files;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             activity.py (+ activity_event.py, the host's schema copy): every tap/command -> S3
                             (activity.tf: the Lambda puts, the host role only lists/reads; CALLBACKS in handler.py)
@@ -257,6 +263,10 @@ this repo's details for them (and for anyone writing a PR here).
     restarts only when the config/hostname, its own unit (`systemd/remote-agent.service`) or the active
     provider's `provider.sh` changed (other units don't), and waits until the agent is idle unless the owner
     uses "`/deploy <merge sha> now`". Say which one fits and why.
+  - End with one `Restart:` line in plain words, from the table in docs/ARCHITECTURE.md §6, e.g.
+    "Restart: chat bridge only, plain /deploy is enough" or "Restart: the agent (remote-agent.service) needs a
+    restart for this to take effect; plain /deploy defers it until the agent is quiet for 10 min; use
+    `/deploy <sha> now` if you want it right away (ends an open Remote Control session)".
   - Laptop-only steps, if any: `make apply ENV=deployer` (changes to `envs/deployer` or `modules/deployer`,
     incl. the permissions boundary for new prod IAM permissions), `make apply ENV=account`,
     `make telegram-setup`, `make github-pr-token`, new SSM secrets, etc.

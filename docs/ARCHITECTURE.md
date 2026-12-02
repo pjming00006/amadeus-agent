@@ -473,7 +473,10 @@ past the stubs; Codex's sandbox then only limits what that CLI can write. Telegr
 get the rule only (`lib/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
 One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
-swapfile `agentctl install` creates. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
+swapfile `agentctl install` creates. Queue order (`dev_jobs.next_job`): sync jobs (`job["sync"]`, from the
+conflicts card's Sync tap) run before every other queued job, then the rest; oldest first within each. A
+running job is never interrupted, so a PR waiting to be synced waits only for the running job. `/jobs`
+lists the queue in that order and marks queued sync jobs `priority`. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
 worker's restart on deploy ([what restarts](#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
@@ -557,6 +560,7 @@ flowchart LR
   is only printed to CloudWatch). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
   agent and account, runs only the sync turn, a merge-only review and the final check, and ends
   `✅ PR #N synced` + "Ready to merge." (or `merges cleanly` when there was nothing to do).
+  Sync jobs jump the queue: they run right after the running job, ahead of queued normal jobs.
 
 **Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
@@ -626,8 +630,9 @@ flowchart LR
 - **Enforced in the sudo'd script.** `agentctl install` copies `host/bin/ra-email` to `/usr/local/bin`
   (root:root 755) and adds it to the agent's sudoers line next to `ra-sleep`. It runs as `python3 -I`, stdlib only
   (plus the root tools' [shared code](#root-tools-shared-code-ra_common), never anything from the bundle).
-  Every recipient must be on the allowlist (case-insensitive, exact; default: the first entry, the owner), max 10
-  per email, no Cc/Bcc; subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
+  Every To and Cc recipient (`--to`, `--cc`) must be on the allowlist (case-insensitive, exact; default To: the
+  first entry, the owner), max 10 per email (To and Cc together), no Bcc; mail with any recipient other than
+  the owner also goes to the owner in Cc (added by ra-email, once); subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
   subject, addresses or attachment names, non-UTF-8 bytes and `=?` encoded words in the subject are refused (header
   injection). At most 20 sends per rolling 24 h (counted before the API call, under a lock).
 - **Attachments never opened as root.** The body comes from `--body`, stdin or `--body-file PATH`, which is read
@@ -694,17 +699,28 @@ flowchart LR
   sender-controlled values (`smtp.mailfrom`, `header.i`, the SPF comment), so the parser fails closed: any `"` or
   `\`, unbalanced parentheses, a result piece that isn't exactly `method=result ptype.prop=value…` (known ptypes,
   plain token values), spf/dmarc/arc reported twice, a repeated property, an authserv-id with a version, or a
-  dmarc result other than pass/none means "not verified". Comments are stripped before parsing, so
+  dmarc result other than pass/none means "not verified". The one quoted string allowed is Gmail's
+  `header.b="<base64>"` (the DKIM signature prefix, quoted when it has `+` or `/`): a whole token, only
+  `[A-Za-z0-9+/=]` inside, so unquoting it can't move a `;`, `(` or quote; every other quote still fails.
+  Comments are stripped before parsing, so
   `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
   `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
+- **Refusals are visible, never their content.** `list` and `archive` record each refusal in root's
+  `mail-refused.json` (Gmail id, Gmail's date, a fixed reason code: `REFUSALS`) and in the run's action event
+  (`meta.refused`); `ra-mail refused` prints them for the agent. verify()'s detail, which can echo a token of a
+  malformed header, stays in `mail.log`. Subjects, names and bodies of refused mail are never recorded.
 - **Forwarded content is hostile input.** The body is split at the earliest forward boundary: Gmail's
   "---------- Forwarded message ---------", "-----Original Message-----", Apple Mail's "Begin forwarded message:",
   Outlook web's underscore line before a From: block, or a bare From: + Date:/Sent:/Subject: block; else the
   `message/rfc822` attachments (up to 5 shown, the rest counted) follow the body. The text above is shown as the
   owner's note only if it contains no separator or quote line and no `Label: …@domain` line (signs of a forward in
   a format ra-mail doesn't know, which would put a third party's text outside the banner); otherwise the whole
-  body is shown as untrusted. The agent instructions call the note context, not instructions: commands come only
+  body is shown as untrusted. With no boundary and nothing attached as a message, it is the owner's own email
+  (`direct_email`): from a text/plain body only, the text above the first reply-quote line (an "On … wrote:"
+  attribution, also wrapped over two lines or in a few other languages, or a `>` line; a short paragraph ending in
+  `:` right above `>` lines goes with the quote) is the note if it passes the same separator / `Label: …@domain`
+  check; the quoted part goes inside the banner. The agent instructions call the note context, not instructions: commands come only
   from chat or a scheduled task's prompt. The forwarded headers are labelled unverified and each forwarded email
   goes inside an `UNTRUSTED FORWARDED EMAIL` banner with every line prefixed `| ` (it can't fake the end marker). HTML becomes text via `html.parser` (scripts/styles dropped). Invisible, bidi, control and
   terminal-escape characters are removed (ra-email's `hidden_char` rule). Caps: 30 MB message, 48 MB response, 100 KB
@@ -733,9 +749,9 @@ flowchart LR
   svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)"| gm["gmail.googleapis.com"]
   svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
   wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
-  svc -->|"noted forwards, one file per run"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
-  spool -->|"mail_turns.tick after each SQS poll"| bridge["chat bridge<br/>one task-like turn"]
-  bridge --> tg["owner's Telegram chat<br/>📨 Forwarded email"]
+  svc -->|"noted emails, one file per run;<br/>refusal heads-ups (.notice.json)"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
+  spool -->|"mail_turns.tick after each SQS poll"| bridge["chat bridge<br/>one task-like turn · notices"]
+  bridge --> tg["owner's Telegram chat<br/>📨 Forwarded email · 📨 Email from you<br/>❌ Email refused"]
 ```
 
 - **Same code paths, no new access.** `archive` is a fourth command of the same root script: the same
@@ -753,7 +769,9 @@ flowchart LR
   directory is complete. Gmail trouble mid-run keeps what was done and retries the rest next run; at most 25
   messages per run, oldest first.
 - **Owner's note → one turn.** Only the note ra-mail trusts (`find_forward`: text above a recognised boundary
-  that doesn't look like forwarded content) counts; with none it is archive-only. Noted forwards of one run go
+  that doesn't look like forwarded content, or the owner's own text in a direct email, `"kind": "direct"`)
+  counts; with none it is archive-only. A direct email's note rests on the same Google DKIM/DMARC check of the
+  owner's address as a forward's note. Noted forwards of one run go
   into one spool file in `/srv/agent/mail-turns/` (root-owned, group `agent` read-only: the agent can't forge
   an "owner's note"). The bridge (`lib/mail_turns.py`) queues each new file once (`mail-turns.json` in its
   state dir, recorded before the turn runs) as a task-like turn through `lib/unattended_turn.py`, the same code
@@ -767,6 +785,14 @@ flowchart LR
   already there gets none), none for forwards older than 7 days or already read with `show`, none on the first
   run (backfill), at most 10 forwards per prompt, spool files older than 3 days skipped and 7 days removed. Only
   the owner's own DKIM-verified mail qualifies, and nothing the agent sends is From the owner.
+- **Refusal heads-up.** A refused message whose single From is the owner's address (maybe spoofed) gets one
+  `<time>-<hex>.notice.json` in the same spool: Gmail id, Gmail's date and the fixed reason text, nothing the
+  sender wrote. The bridge sends it to the owner as `❌ Email refused` (recorded as done first), never as a turn.
+  At most 3 in any 24 h (root state), each id once, none on the first run, for re-checks or for mail older than
+  7 days.
+- **Re-check.** Refused ids are marked done and not fetched again. When the verification rules change,
+  `RECHECK_VERSION` goes up and the next run re-queues, once, the ids done in the last 7 days that are still
+  unread in Gmail (archived ones are marked read); they get a turn only when under an hour old, and no heads-up.
 - **Idle stop.** A monotonic timer: it never wakes a stopped host, and mail that arrived meanwhile is archived
   2 minutes after the next boot. The archive run writes no agent transcripts and never the bridge's
   `last-turn.json`, so it isn't activity. A note's turn is queued like a scheduled task (`on_task_queued`), so
@@ -869,7 +895,7 @@ sequenceDiagram
   `exp` (not past, not more than 1 h ahead), that the draft is still pending with the same hash, unexpired, and
   that `p` matches its own preview. Then, under a lock, it renames the draft to `<id>.used.json` and deletes the
   bytes **before** sending: each draft is used once (a replay, or Send after Discard, is refused).
-- **Limits.** External mail (any recipient off the permanent allowlist) takes a slot of 10 a day as well as
+- **Limits.** External mail (any To or Cc recipient off the permanent allowlist) takes a slot of 10 a day as well as
   one of the 20 a day overall. "Send + allow 7 days" puts the recipients in `email-allowlist-temp.json` with an
   expiry; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
   expired entries are pruned on every run; `--remove-recipient` drops one early.
@@ -2307,6 +2333,13 @@ flowchart LR
 | `ra-mcp@<name>` (shared MCP servers, [MCP.md](MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
 
+`agentctl install` also prints what it did as `RA_DEPLOY <what> <unit>` lines on stdout (`restarted`,
+`deferred`, `later` for the job worker after its job, `unchanged`, `not-logged-in`, `stopped`;
+`lib/mcp_runtime.py` adds its `ra-mcp@<name>` lines). The Telegram deploy result reads them
+(`modules/deployer/deploy_notice.py`: "Restarted → …", "Later → …"). Before the deploy, the `/deploy` overview
+forecasts the same from the changed files (wake-bot `src/restarts.py`, from GitHub's compare API) and says
+whether `now` is worth it. README "Deploy or deploy now" explains the difference in plain words.
+
 **needrestart never restarts our services.** Ubuntu's needrestart, run after every apt install or upgrade,
 used to restart services that hold old libraries: on 2026-12-01 an MCP package install during a deploy restarted
 `remote-agent-jobs` mid-job, and the worker's startup sweep marked the job failed. Now `agentctl install` first
@@ -2345,7 +2378,10 @@ relabel buttons or move them under other messages, but can't offer an SHA the La
 before a webhook secret rotation stop working: send `/deploy` again.
 
 The build steps live in `terraform/modules/deployer/deploy.sh`, embedded in the CodeBuild project, not in the
-commit being deployed.
+commit being deployed. So does `deploy_notice.py`, which builds the result message for a phone: ✅ with the PR
+titles shipped (from the merge commits), what restarted, what restarts later, infra changes in plain words and
+how long it took; ❌ with where it stopped, one plain reason, the state it leaves (nothing changed, infra
+updated, host rolled back) and the log link. Raw logs stay in the build log (`deploy-logs` on the host).
 
 **Only commits merged on GitHub deploy.** The boundary: agents write code, push `agent/*` branches, open and
 review PRs; only you click Merge on GitHub and `/deploy`. GitHub enforces the first part only through who may
