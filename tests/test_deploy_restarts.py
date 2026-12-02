@@ -211,8 +211,22 @@ class BuildTest(unittest.TestCase):
         self.assertIn('record "done" "${short} ${subject}"', sh)
         self.assertNotIn("host_log", sh, "no raw agentctl lines in the message")
         main_tf = (DEPLOYER / "main.tf").read_text()
-        self.assertIn('file("${path.module}/deploy_notice.py")', main_tf)
-        self.assertIn("cat >/tmp/deploy_notice.py", (DEPLOYER / "buildspec.yml.tftpl").read_text())
+        self.assertIn('base64gzip(file("${path.module}/deploy_notice.py"))', main_tf)
+        self.assertIn("gunzip >/tmp/deploy_notice.py", (DEPLOYER / "buildspec.yml.tftpl").read_text())
+
+    def test_rendered_buildspec_fits_codebuild_limit(self):
+        """CodeBuild refuses an inline buildspec over 25600 characters (UpdateProject 400)."""
+        import base64, gzip, re
+        files = {"script": "deploy.sh", "check_commits": "check-commits.sh",
+                 "web_flow_keys": "web-flow.gpg", "deploy_notice": "deploy_notice.py"}
+        tpl = (DEPLOYER / "buildspec.yml.tftpl").read_text()
+        self.assertEqual(set(re.findall(r"\$\{(\w+)\}", tpl)), set(files))
+        spec = tpl
+        for var, name in files.items():
+            blob = base64.b64encode(gzip.compress((DEPLOYER / name).read_bytes(), 6)).decode()
+            spec = spec.replace("${%s}" % var, blob)
+        # Leave room for gzip implementations differing by a few bytes.
+        self.assertLess(len(spec), 25600 - 1024, f"buildspec is {len(spec)} characters")
 
 
 if __name__ == "__main__":
