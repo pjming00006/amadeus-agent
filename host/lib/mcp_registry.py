@@ -33,6 +33,19 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   omit          python servers only: dependencies the package declares but never imports, left out
                 of requirements.txt (e.g. sdist-only ones, which a wheels-only install can't take;
                 the install is --no-deps, so nothing pulls them back in)
+  with          python servers only: more top-level packages locked into requirements.txt with the
+                package (["mcp==1.30.0"]), e.g. for a server whose own code lives in this directory
+                ("bin": "python", "args": ["{files}/server.py"])
+  host_lib      stdlib-only modules of host/lib copied into the build next to the server's files
+                (["sandbox_net.py"]): shared code, frozen with the build (part of its hash)
+  downloads     {"<name>": {"arm64": {"url": "https://...zip", "sha256": "..."}, "x64": {...}}}: a
+                pinned zip (e.g. a browser build), sha256-checked, unpacked once per hash into
+                /opt/ra-mcp/downloads/ and linked as {downloads}/<name> (its single top folder dropped)
+  apt           Ubuntu packages the server needs (shared libraries, fonts), installed by root
+  unit          extra systemd settings for its unit, from a fixed list (UNIT_SETTINGS): limits
+                (CPUQuota, TasksMax, MemoryHigh), more IPAddressDeny ranges, SystemCallErrorNumber
+  outbox        true: /run/ra-mcp/<name> ({outbox}), readable by every local user (e.g. screenshots
+                for the agent's tg-send); tmpfs, emptied when the server stops
   -- remote servers (hosted MCPs: nothing runs here) --
   url           https://... streamable-HTTP endpoint;  headers  non-secret HTTP headers
   -- all --
@@ -49,6 +62,7 @@ Stdlib only.
 """
 
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -69,17 +83,32 @@ EXACT_VERSION_RE = re.compile(r"^\d+(\.\d+){0,3}([-+][0-9A-Za-z.-]+)?$")
 SECRETISH_RE = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|CREDENTIAL|COOKIE", re.I)
 MEMORY_RE = re.compile(r"^\d+[KMG]$")
 PLACEHOLDER_RE = re.compile(r"\{([a-z]+)\}")
-PLACEHOLDERS = {"port", "files", "state", "python"}
+PLACEHOLDERS = {"port", "files", "state", "python", "downloads", "outbox"}
 DEFAULT_MEMORY = "300M"
 PYTHON_REQUIREMENTS = "python-requirements.txt"
 SYSTEM_PYTHON = "/usr/bin/python3"  # what every venv here is made with (mcp_runtime.pip_install)
 PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)$")
 PROJECT_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$")
+ARCHES = ("arm64", "x64")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+DOWNLOAD_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+APT_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}$")
+HOST_LIB_RE = re.compile(r"^[a-z][a-z0-9_]*\.py$")
+# The only systemd settings a server.json may add to its unit, each with the values it accepts:
+# limits and more network denies, nothing that loosens the template's sandbox.
+UNIT_SETTINGS = {
+    "CPUQuota": re.compile(r"^[1-9]\d{0,2}%$"),
+    "TasksMax": re.compile(r"^[1-9]\d{0,4}$"),
+    "MemoryHigh": MEMORY_RE,
+    "IPAddressDeny": None,  # space-separated networks (checked with ipaddress)
+    "SystemCallErrorNumber": re.compile(r"^(EPERM|EACCES|ENOSYS)$"),
+}
 
 COMMON_KEYS = {"name", "description", "enabled", "runtime", "tools", "providers", "accounts",
                "startup_timeout_sec", "source", "notes", "_comment"}
 LOCAL_KEYS = {"package", "version", "integrity", "bin", "args", "transport", "port", "env",
-              "secrets", "executables", "memory_max", "state", "python", "extras", "omit"}
+              "secrets", "executables", "memory_max", "state", "python", "extras", "omit", "with",
+              "host_lib", "downloads", "apt", "unit", "outbox"}
 REMOTE_KEYS = {"url", "headers"}
 
 
@@ -157,6 +186,10 @@ def validate(entry, directory, root=RA_ROOT):
                 errs.append("args use {state}: set \"state\": true")
             if any("{python}" in a for a in args) and runtime == "node" and "python" not in entry:
                 errs.append("args use {python}: add \"python\": {\"packages\": [...]} (a node server has no Python)")
+            if any("{downloads}" in a for a in args) and not entry.get("downloads"):
+                errs.append("args use {downloads}: add \"downloads\"")
+            if any("{outbox}" in a for a in args) and not entry.get("outbox"):
+                errs.append("args use {outbox}: set \"outbox\": true")
         env = entry.get("env", {})
         if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_RE.match(k) and isinstance(v, str)
                                                 for k, v in env.items()):
@@ -181,6 +214,9 @@ def validate(entry, directory, root=RA_ROOT):
             errs.append("memory_max: like 300M or 1G")
         if not isinstance(entry.get("state", False), bool):
             errs.append("state: true or false")
+        if not isinstance(entry.get("outbox", False), bool):
+            errs.append("outbox: true or false")
+        errs += extra_errors(entry, directory, root)
         if "python" in entry:
             errs += python_errors(entry, directory)
         errs += lock_option_errors(entry)
@@ -233,11 +269,90 @@ def _check_pins(entry, directory):
     else:
         req = directory / "requirements.txt"
         errs += requirements_errors(req, entry.get("package"), entry.get("version"))
+        if not errs and _strings(entry.get("with", [])):
+            for p in entry.get("with", []):
+                m = PIN_RE.match(p)
+                if m:
+                    errs += requirements_errors(req, m.group(1), m.group(2))
         if not errs and _strings(entry.get("omit", [])):
             pinned = set(requirement_names(req.read_text()))
             left = sorted(o for o in entry.get("omit", []) if canonical(o) in pinned)
             if left:
                 errs.append(f"requirements.txt still pins omitted {left}: run scripts/mcp-lock.sh {directory.name}")
+    return errs
+
+
+def download_specs(entry):
+    """[(name, arch, url, sha256)] of a server's "downloads"; raises RegistryError."""
+    dl = entry.get("downloads", {})
+    if not isinstance(dl, dict) or not dl:
+        raise RegistryError("downloads: {\"<name>\": {\"arm64\": {\"url\": ..., \"sha256\": ...}}}")
+    out = []
+    for name, per_arch in dl.items():
+        if not DOWNLOAD_NAME_RE.match(name):
+            raise RegistryError(f"downloads: name {name!r}: lowercase letters, digits and -")
+        if not isinstance(per_arch, dict) or not per_arch or set(per_arch) - set(ARCHES):
+            raise RegistryError(f"downloads.{name}: an object keyed by {', '.join(ARCHES)}")
+        for arch, spec in per_arch.items():
+            if not isinstance(spec, dict) or set(spec) != {"url", "sha256"}:
+                raise RegistryError(f"downloads.{name}.{arch}: {{\"url\", \"sha256\"}}")
+            if not isinstance(spec["url"], str) or not re.match(r"^https://[^\s/]+/\S+\.zip$", spec["url"]):
+                raise RegistryError(f"downloads.{name}.{arch}.url: an https:// .zip URL")
+            if not isinstance(spec["sha256"], str) or not SHA256_RE.match(spec["sha256"]):
+                raise RegistryError(f"downloads.{name}.{arch}.sha256: 64 lowercase hex digits")
+            out.append((name, arch, spec["url"], spec["sha256"]))
+    return out
+
+
+def extra_errors(entry, directory, root=RA_ROOT):
+    """with, host_lib, downloads, apt, unit (docstring above)."""
+    errs = []
+    if "with" in entry:
+        if entry.get("runtime") != "python":
+            errs.append("with: only for python servers")
+        elif not _strings(entry["with"]) or not entry["with"]:
+            errs.append("with: a non-empty list of \"name==version\"")
+        else:
+            for p in entry["with"]:
+                m = PIN_RE.match(p)
+                if not m or not EXACT_VERSION_RE.match(m.group(2)):
+                    errs.append(f"with: {p!r} is not name==exact-version")
+    libs = entry.get("host_lib", [])
+    if not _strings(libs):
+        errs.append("host_lib: a list of host/lib file names")
+    else:
+        for f in libs:
+            if not HOST_LIB_RE.match(f) or not (pathlib.Path(root) / "lib" / f).is_file():
+                errs.append(f"host_lib: {f!r} is not a module in host/lib")
+            elif (directory / f).exists():
+                errs.append(f"host_lib: {f!r} would replace {directory.name}/{f}")
+    if "downloads" in entry:
+        try:
+            download_specs(entry)
+        except RegistryError as e:
+            errs.append(str(e))
+    apt = entry.get("apt", [])
+    if not _strings(apt) or not all(APT_RE.match(p) for p in apt):
+        errs.append("apt: a list of Ubuntu package names")
+    unit = entry.get("unit", {})
+    if not isinstance(unit, dict):
+        errs.append("unit: an object of systemd settings")
+    else:
+        for k, v in unit.items():
+            if k not in UNIT_SETTINGS:
+                errs.append(f"unit: {k} is not allowed (only {', '.join(UNIT_SETTINGS)})")
+            elif not isinstance(v, str):
+                errs.append(f"unit.{k}: a string")
+            elif k == "IPAddressDeny":
+                try:
+                    if not v.split():
+                        raise ValueError(v)
+                    for net in v.split():
+                        ipaddress.ip_network(net)
+                except ValueError:
+                    errs.append(f"unit.IPAddressDeny: {v!r} is not a list of networks")
+            elif not UNIT_SETTINGS[k].match(v):
+                errs.append(f"unit.{k}: {v!r} is not allowed")
     return errs
 
 
@@ -373,8 +488,9 @@ def lock_input(name, root=RA_ROOT):
 
 
 def lock_requirement(name, root=RA_ROOT):
-    """A python server's top-level requirement for scripts/mcp-lock.sh, with its extras
-    ("flights[mcp]==0.11.1"), and its "omit" list; from its server.json alone, like lock_input()."""
+    """A python server's top-level requirements for scripts/mcp-lock.sh, one per line: the package
+    with its extras ("flights[mcp]==0.11.1"), then its "with" packages; and its "omit" list. From
+    its server.json alone, like lock_input()."""
     runtime, package, version = lock_input(name, root)
     if runtime != "python":
         raise RegistryError(f"{name}: runtime {runtime!r} isn't python")
@@ -382,8 +498,12 @@ def lock_requirement(name, root=RA_ROOT):
     errs = lock_option_errors(entry)
     if errs:
         raise RegistryError(f"{name}: {'; '.join(errs)}")
+    errs = extra_errors(entry, servers_dir(root) / name, root)
+    if errs:
+        raise RegistryError(f"{name}: {'; '.join(errs)}")
     extras = entry.get("extras", [])
-    return f"{package}[{','.join(extras)}]=={version}" if extras else f"{package}=={version}", entry.get("omit", [])
+    top = f"{package}[{','.join(extras)}]=={version}" if extras else f"{package}=={version}"
+    return "\n".join([top] + list(entry.get("with", []))), entry.get("omit", [])
 
 
 def lock_python_input(name, root=RA_ROOT):
@@ -434,7 +554,8 @@ def normalize(entry, directory, root=RA_ROOT):
     if s["runtime"] != "remote":
         s.setdefault("python", None)
         for k, v in (("args", []), ("env", {}), ("secrets", []), ("executables", []),
-                     ("memory_max", DEFAULT_MEMORY), ("state", False)):
+                     ("memory_max", DEFAULT_MEMORY), ("state", False), ("with", []), ("host_lib", []),
+                     ("downloads", {}), ("apt", []), ("unit", {}), ("outbox", False)):
             s.setdefault(k, v)
     return s
 
@@ -468,6 +589,8 @@ def install_hash(server, root=RA_ROOT):
     d = pathlib.Path(server["dir"])
     for f in sorted(p for p in d.rglob("*") if p.is_file()):
         h.update(str(f.relative_to(d)).encode() + b"\0" + f.read_bytes() + b"\0")
+    for f in server.get("host_lib", []):  # copied into the build
+        h.update(b"host_lib\0" + f.encode() + b"\0" + (pathlib.Path(root) / "lib" / f).read_bytes())
     if server.get("runtime") == "node":  # copied into every node build
         h.update((pathlib.Path(root) / MCP_DIR / "localhost.mjs").read_bytes())
     if server.get("transport") == "stdio":
@@ -490,7 +613,7 @@ def has_venv(server):
 def main(argv):
     """mcp_registry.py check [ROOT]: validate the registry (exit 1 with the problems).
     mcp_registry.py python-packages NAME: a server's "python" packages, one per line (mcp-lock.sh).
-    mcp_registry.py requirement NAME: a python server's requirement, with extras (mcp-lock.sh).
+    mcp_registry.py requirement NAME: a python server's requirements, with extras and "with" (mcp-lock.sh).
     mcp_registry.py omit NAME FILE: drop the server's "omit" packages from a lock file (mcp-lock.sh)."""
     try:
         if argv[:1] == ["python-packages"] and len(argv) == 2:

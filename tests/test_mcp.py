@@ -303,6 +303,43 @@ class ValidationTest(TempRoot):
         self.assertTrue(any("extras: only for python" in e for e in errs), errs)
         self.assertTrue(any("omit: only for python" in e for e in errs), errs)
 
+    def test_own_code_servers(self):
+        """with / host_lib / downloads / apt / unit / outbox (the browser server's keys)."""
+        (self.root / "lib").mkdir()
+        (self.root / "lib/sandbox_net.py").write_text("# shared\n")
+        good = {"with": ["mcp==1.30.0"], "host_lib": ["sandbox_net.py"], "bin": "python",
+                "args": ["{files}/server.py", "--chromium", "{downloads}/chromium/x", "--outbox", "{outbox}"],
+                "downloads": {"chromium": {"arm64": {"url": "https://dl.example.com/c.zip", "sha256": "a" * 64}}},
+                "apt": ["libnss3", "fonts-liberation"], "outbox": True,
+                "unit": {"CPUQuota": "80%", "TasksMax": "512", "MemoryHigh": "600M", "SystemCallErrorNumber": "EPERM",
+                         "IPAddressDeny": "10.0.0.0/8 fc00::/7"}}
+        s, d = self.py_server("demo-mcp==0.1.0 mcp==1.30.0", **good)
+        self.assertEqual(reg.validate(s, d, self.root), [])
+        self.assertEqual(reg.lock_requirement("py", self.root), ("demo-mcp==0.1.0\nmcp==1.30.0", []))
+        s, d = self.py_server(**good)  # the lock lacks mcp
+        self.assertTrue(any("mcp missing" in e for e in reg.validate(s, d, self.root)))
+        bad = [({"with": ["mcp>=1"]}, "with"), ({"host_lib": ["nope.py"]}, "host_lib"),
+               ({"host_lib": ["../x.py"]}, "host_lib"),
+               ({"downloads": {"c": {"arm64": {"url": "http://x.example.com/c.zip", "sha256": "a" * 64}}}}, "downloads"),
+               ({"downloads": {"c": {"arm64": {"url": "https://x.example.com/c.zip", "sha256": "abc"}}}}, "downloads"),
+               ({"downloads": {"c": {"riscv": {"url": "https://x.example.com/c.zip", "sha256": "a" * 64}}}}, "downloads"),
+               ({"apt": ["libnss3; rm -rf /"]}, "apt"), ({"unit": {"User": "root"}}, "unit"),
+               ({"unit": {"ProtectSystem": "no"}}, "unit"), ({"unit": {"CPUQuota": "lots"}}, "unit"),
+               ({"unit": {"IPAddressDeny": "10.0.0.0/33"}}, "unit"), ({"unit": {"IPAddressDeny": ""}}, "unit"),
+               ({"outbox": "yes"}, "outbox"), ({"outbox": False}, "args"), ({"downloads": None}, "args")]
+        for extra, key in bad:
+            with self.subTest(extra=extra):
+                merged = {k: v for k, v in {**good, **extra}.items() if v is not None}
+                s, d = self.py_server("demo-mcp==0.1.0 mcp==1.30.0", **merged)
+                errs = reg.validate(s, d, self.root)
+                self.assertTrue(any(e.startswith(key) for e in errs), errs)
+        s, d = self.py_server("demo-mcp==0.1.0 mcp==1.30.0", **good)
+        h = reg.install_hash(self.load()[0], self.root)
+        (self.root / "lib/sandbox_net.py").write_text("# changed\n")  # shared code is part of the build
+        self.assertNotEqual(h, reg.install_hash(self.load()[0], self.root))
+        errs = self.errors(node_server(**{"with": ["x==1"]}))
+        self.assertTrue(any("with: only for python" in e for e in errs), errs)
+
     def test_omit_requirements_drops_the_whole_entry(self):
         text = ("# header\n"
                 "plotext==5.3.2 \\\n    --hash=sha256:aa \\\n    --hash=sha256:bb\n    # via flights\n"
@@ -768,6 +805,81 @@ class RuntimeTest(TempRoot):
         self.assertIn("StateDirectory=ra-mcp/demo", rt.dropin_text(self.load()[0], self.root))
         self.add(node_server())
         self.assertNotIn("EnvironmentFile", rt.dropin_text(self.load()[0], self.root))
+
+    def own_code_server(self):
+        (self.root / "lib").mkdir(exist_ok=True)
+        (self.root / "lib/sandbox_net.py").write_text("# shared\n")
+        py = {"name": "web", "description": "x", "enabled": True, "runtime": "python", "package": "playwright",
+              "version": "1.0.0", "with": ["mcp==1.30.0"], "bin": "python", "transport": "http", "port": 39161,
+              "host_lib": ["sandbox_net.py"], "outbox": True,
+              "args": ["{files}/server.py", "--chromium", "{downloads}/chromium/shell", "--outbox", "{outbox}"],
+              "downloads": {"chromium": {"arm64": {"url": "https://dl.example.com/c.zip", "sha256": "b" * 64},
+                                         "x64": {"url": "https://dl.example.com/c64.zip", "sha256": "c" * 64}}},
+              "unit": {"CPUQuota": "80%", "IPAddressDeny": "10.0.0.0/8"}, "memory_max": "700M"}
+        d = self.add(py, files=("server.py",))
+        (d / "requirements.txt").write_text(f"playwright==1.0.0{HASH}\nmcp==1.30.0{HASH}\n")
+        return next(x for x in self.load() if x["name"] == "web")
+
+    def test_own_code_server_command_and_dropin(self):
+        s = self.own_code_server()
+        inst = rt.server_dir(s, self.root, self.mcp_home)
+        inst.mkdir(parents=True)
+        (inst / rt.COMPLETE).write_text("x")
+        argv, env = rt.command(s, {"RUNTIME_DIRECTORY": "/run/ra-mcp/web"}, self.root, self.mcp_home)
+        self.assertEqual(argv, [f"{inst}/venv/bin/python", f"{inst}/files/server.py", "--chromium",
+                                f"{inst}/downloads/chromium/shell", "--outbox", "/run/ra-mcp/web"])
+        argv, _ = rt.command(s, {}, self.root, self.mcp_home)
+        self.assertEqual(argv[-1], "/run/ra-mcp/web")
+        text = rt.dropin_text(s, self.root)
+        for line in ("MemoryMax=700M", "RuntimeDirectory=ra-mcp/web", "RuntimeDirectoryMode=0755",
+                     "CPUQuota=80%", "IPAddressDeny=10.0.0.0/8"):
+            self.assertIn(line + "\n", text)
+        self.assertEqual(rt.downloads_for(s, "arm64"), {"chromium": ("https://dl.example.com/c.zip", "b" * 64)})
+        self.assertNotIn("RuntimeDirectory", rt.dropin_text(self.server, self.root))
+
+    def test_download_is_checked_and_unpacked_safely(self):
+        import zipfile
+        src = pathlib.Path(self.tmp.name) / "c.zip"
+        with zipfile.ZipFile(src, "w") as z:
+            z.writestr("chrome-headless-shell-linux-arm64/", "")
+            info = zipfile.ZipInfo("chrome-headless-shell-linux-arm64/chrome-headless-shell")
+            info.external_attr = 0o100755 << 16
+            z.writestr(info, b"ELF")
+            z.writestr("chrome-headless-shell-linux-arm64/res/a.pak", b"data")
+        data = src.read_bytes()
+        sha = __import__("hashlib").sha256(data).hexdigest()
+        opener = lambda url, timeout=None: io.BytesIO(data)  # noqa: E731
+        with mock.patch.object(rt.urllib.request, "urlopen", opener), \
+                mock.patch.object(rt, "run", lambda argv, **kw: None):
+            with self.assertRaisesRegex(RuntimeError, "sha256"):
+                rt.ensure_download("https://dl.example.com/c.zip", "0" * 64, self.mcp_home)
+            d = rt.ensure_download("https://dl.example.com/c.zip", sha, self.mcp_home)
+        self.assertEqual(d, self.mcp_home / "downloads" / sha[:16])
+        exe = d / "chrome-headless-shell"
+        self.assertEqual(exe.read_bytes(), b"ELF")
+        self.assertTrue(os.stat(exe).st_mode & 0o111)
+        self.assertFalse(os.stat(d / "res/a.pak").st_mode & 0o111)
+        self.assertTrue(rt.complete(d))
+        for name, attr in (("../evil", 0o100644), ("/abs", 0o100644), ("top/link", 0o120777)):
+            bad = pathlib.Path(self.tmp.name) / "bad.zip"
+            with zipfile.ZipFile(bad, "w") as z:
+                info = zipfile.ZipInfo(name)
+                info.external_attr = attr << 16
+                z.writestr(info, b"x")
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                rt.unpack_zip(bad, pathlib.Path(self.tmp.name) / "out")
+
+    def test_gc_drops_unused_downloads(self):
+        s = self.own_code_server()
+        sha = rt.downloads_for(s)["chromium"][1]
+        used, old = rt.download_dir(sha, self.mcp_home), self.mcp_home / "downloads/0123456789abcdef"
+        for d in (used, old):
+            d.mkdir(parents=True)
+        rt.gc([s], {"web"}, self.root, self.mcp_home)  # a failed server may still run an old one
+        self.assertTrue(old.is_dir())
+        rt.gc([s], set(), self.root, self.mcp_home)
+        self.assertTrue(used.is_dir())
+        self.assertFalse(old.exists())
 
     def test_unit_is_hardened(self):
         text = (HOST / "systemd/ra-mcp@.service").read_text()
