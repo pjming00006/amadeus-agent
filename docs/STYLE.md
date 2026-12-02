@@ -131,7 +131,7 @@ Features:
 - 🆕 new conversation, 💬 current conversation, 💤 idle conversation
 - ↩️ switched conversation by the owner's reply / back on the owner's tap; ↪️ the system kept or moved the
   turn elsewhere ("Not switched", sent back after a failure, an approval sent to the private chat instead of a
-  group)
+  group, a task result sent there because its chat is gone)
 - 📎 file from the owner saved
 - 📧 email approval preview, ✉️ email sender setting (`/sendas`)
 - 📨 a turn started by a forwarded email with the owner's note, or by the owner's own email to the bot

@@ -252,19 +252,28 @@ class FakeTelegram:
     """telegram_api.Telegram: every send() recorded in .sent as a dict of its arguments. With ids=True it
     answers with message ids like the real one (.parts per send: a split reply), so the bridge indexes its
     replies as conversations; by default None (nothing indexed). download() serves `files`
-    (file_id -> bytes; a missing id fails like getFile)."""
+    (file_id -> bytes; a missing id fails like getFile). refuse: {chat id (str): Telegram's refusal answer}, e.g.
+    GONE: a send there records "ids": [], appends the answer to `errors` and returns []."""
 
-    def __init__(self, files=None, ids=False):
-        self.files, self.ids = files or {}, ids
+    GONE = {"ok": False, "error_code": 403, "description": "Forbidden: bot was kicked from the group chat"}
+
+    def __init__(self, files=None, ids=False, refuse=None):
+        self.files, self.ids, self.refuse = files or {}, ids, refuse or {}
         self.sent = []  # {"chat_id", "text", "reply_to", "buttons", "markdown", "silent", "title", "ids"}
         self.next_id = 1000
         self.parts = 1
 
-    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None):
-        ids = list(range(self.next_id, self.next_id + self.parts))
-        self.next_id += self.parts
+    def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
+             errors=None):
+        refused = self.refuse.get(str(chat_id))
+        ids = [] if refused else list(range(self.next_id, self.next_id + self.parts))
+        self.next_id += len(ids)
         self.sent.append({"chat_id": chat_id, "text": text, "reply_to": reply_to, "buttons": buttons,
                           "markdown": markdown, "silent": silent, "title": title, "ids": ids})
+        if refused:
+            if errors is not None:
+                errors.append(refused)
+            return []
         return ids if self.ids else None
 
     def texts(self):

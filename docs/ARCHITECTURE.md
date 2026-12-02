@@ -1447,7 +1447,8 @@ flowchart LR
   did (approved / discarded / confirmed / cancelled / started, or refused with why); a tap whose handler recorded
   nothing still gets a plain `tap` event, and a test taps every prefix. Commands that change something record too:
   `/wake`, `/sleep` (and the Shortcut's), `/deploy` (SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,
-  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel (actor `agent`). `/status`, `/bill`,
+  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel (actor `agent`). The bridge's
+  `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"). `/status`, `/bill`,
   `/tasks` and `/help` change nothing and aren't recorded. One object per event,
   `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
 - **Deploy results.** The deployer's build writes one `deploy result` event (done, or failed with the stage) with
@@ -2017,15 +2018,20 @@ flowchart LR
   10 per conversation, 7 days), in front of its next turn; a later result replaces the pending line:
   `[19:55 owner approved email draft d1e2f3a4b5c6: 'to hotel@example.com: Late check-in' → sent]`. No turn,
   no message, nothing woken. The subject and result details are the agent's text, so `line_of` drops quotes,
-  turns `[ ]` into `( )` and line breaks or invisible characters into spaces: a subject can't forge a line. A conversation that's gone (or unknown: a scheduled run's request) means the
-  chat's current one; no chat at all: dropped.
+  turns `[ ]` into `( )` and line breaks or invisible characters into spaces: a subject can't forge a line.
+  The line goes to the request's chat when the bridge knows it (it has a conversation there: an allowlisted
+  user talked there, so a group the owner asked from gets its own lines); an unknown chat means the owner's
+  private chat. A conversation that's gone (or unknown: a scheduled run's request) means the chat's current
+  one; no chat at all: dropped. A task's `deliver` / `move_chat` events (below, "When the task's chat is
+  gone") are not decisions and add no line.
 - **Active (opt-in).** `sudo ra-repo request NAME --notify-agent` and `sudo ra-app --notify-agent APP ...`
   record `notify: true`; a failed deploy or a rollback counts as one too. Once the outcome is final (not just
   "approved": the clone, run or send decides), the bridge queues one turn (`RA_TASK_KIND=decision`, task idle
   clock, never aborted by `/new`) that resumes the conversation with its pending lines and
   `lib/decision-wake.md`; the reply comes as "🔔 After your decision" (NO_UPDATE sends nothing). At most 6 a
   day and one per conversation per 10 min; when limited, or the conversation can't be resumed, the line waits
-  for the next turn. That turn approves nothing: approvals stay the owner's taps.
+  for the next turn. That turn approves nothing: approvals stay the owner's taps. A group that's gone by then:
+  the reply goes to the owner's private chat (`lib/chat_delivery.py`, section 4 "When the task's chat is gone").
 
 ### Conversations (reply-to-switch)
 
@@ -2310,6 +2316,46 @@ Control use or a dev job all keep the normal clock. `task_idle_stop_minutes = 0`
 turns it off. Same small race as the normal rule: a message the Lambda queues in the second before the
 poweroff waits in SQS for the next wake.
 
+### When the task's chat is gone
+
+A task delivers to the chat it was created in; `/tasks` shows it on each card (`Chat: private`, the group's
+title in quotes, kept from `getChat` when the task was created, else the id; `agent-tasks list`: `chat`). When
+Telegram refuses a send because that chat is gone or unusable (chat not found, bot kicked, not a member or
+blocked, no right to post, a group migrated to a supergroup: `telegram_api.chat_gone`), `host/lib/chat_delivery.py`
+delivers it anyway. Every unattended sender that targets a stored chat id goes through it: task and follow-up
+results and their "❌ Not run" notices, failed-job investigations (and their notices), decision wake turns.
+
+```mermaid
+flowchart LR
+  send["bridge: result to the stored chat"] -->|"Telegram refuses: chat gone"| kind{"migrate_to_chat_id?"}
+  kind -->|yes| new["same message to the new supergroup"]
+  kind -->|"no (or that fails too)"| owner["owner's private chat,<br/>'↪️ Sent here: task t1a2b's chat isn't reachable (…)'"]
+  owner --> mail["task_alerts: email (⚠️ Task t1a2b: chat not reachable)"]
+  new --> rep["Lambda: task_request chat_gone"]
+  owner --> rep
+  rep -->|"getChat says migrated"| move["schedule target: new chat_id<br/>activity: move_chat done"]
+  rep -->|"getChat refuses too"| gone["activity: deliver failed (system)"]
+  rep -->|"getChat still works"| claim["activity: deliver failed (agent)"]
+```
+
+- **Owner's chat.** The message goes to the private chat of the run's user (`user_id`, an allowlisted user) with
+  one `↪️ Sent here: task t1a2b's chat isn't reachable (<Telegram's reason>).` line under its title; buttons stay.
+  The reply's conversation is parked there, so replying to it goes on as usual. When the stored chat is the
+  owner's own, there's nowhere else to go: logged only.
+- **Failure email** (tasks and follow-ups): `⚠️ Task t1a2b: chat not reachable: <summary>` (❌ when the owner's
+  chat failed too), with `Chat`, `Delivered to` and `What to do` (`/cancel t1a2b`, then create it again from
+  another chat) lines, same rate limits as other failure emails. Nothing changes the task by itself: it keeps
+  running, and its results keep coming to the private chat, until the owner cancels or moves it.
+- **Migrated group.** Telegram's answer names the new supergroup id: the message goes there (no note, no email),
+  and the Lambda rewrites the schedule's target `chat_id` (and title), so later runs go straight there.
+- **The Lambda's part.** The bridge runs as the agent user and can't write the activity log, so it reports every
+  case through the agent-tasks path (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
+  "reason"}}`, `tasks.chat_gone_request`). The host's word is only a claim: a task must deliver to that chat, and
+  Telegram's `getChat` on it decides. Only a `migrate_to_chat_id` from Telegram moves a task; a refusal is
+  recorded as `deliver failed` by `system`, a chat Telegram still knows (e.g. no right to post) as the agent's
+  report. Failed-job and decision cases are recorded under source `chat`. No new AWS permissions (the Lambda
+  already updates schedules for Confirm).
+
 If the agent hits its usage limit, the run retries on the first logged-in `chat_fallback` agent and the
 reply says so: `⏰ t1a2b · Weekdays 09:00 (claude hit its limit, ran on codex)` then `[codex] …`. If there's
 no fallback (or it's limited too), the message says the task didn't run and why. A pinned agent falls
@@ -2340,7 +2386,8 @@ flowchart LR
 - **Failure email** (`lib/task_alerts.py`): `run_task` makes a `Run` per task/follow-up run. Every "❌ Not run"
   path sends its Telegram notice, then calls `Run.failed()`; a turn whose trace outcome is `error`
   (`start_failed`, `timeout`, `provider_error`, e.g. a logged-out account; `run_agent` copies the outcome into
-  the caller's trace dict) calls it after the error reply went to Telegram. The email goes out on a daemon
+  the caller's trace dict) calls it after the error reply went to Telegram; a run whose chat is gone calls it
+  too (`Run.chat_gone`, see "When the task's chat is gone"). The email goes out on a daemon
   thread, so it never delays or breaks the notice; every exception is caught and logged. Body: Task, Summary,
   Kind (task / followup), Schedule (raw expression, plain words, time zone), Scheduled for (the last firing at
   or before the SQS send time; for unlisted one-time tasks the queue time), Started, Agent, Account, Fallback
@@ -2544,7 +2591,7 @@ Everything after that goes through `make deploy`.
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only), add events to the activity bucket (`s3:PutObject` on `events/*` only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs, list and read the activity bucket | read the webhook or Shortcut secrets or the email approval key (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
+| Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, report a task's chat as gone (Telegram's `getChat` decides; only a migrated group moves a task), read `/deploy` build logs, list and read the activity bucket | read the webhook or Shortcut secrets or the email approval key (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
 | Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off`, record its own child as a turn with `sudo ra-turn` (only ever takes rights away) (these nine scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, send, share or request anything through the ra-* tools during a failed job's investigation turn ([Read-only turns](#read-only-turns)), delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN, the home's other devices or the tailnet (the Mac refuses non-public destinations, the home's public IPv4 and its IPv6 prefixes), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
