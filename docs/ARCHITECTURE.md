@@ -1146,7 +1146,7 @@ flowchart LR
   if the event changed in between) and reports through `{"calendar_notice"}`. Description lines longer than the
   preview shows (1000 characters) are refused, so nothing is written that you didn't see. At most 10 wait, 30 a day.
 - **Shared code.** The approval plumbing (lock, rate slot, token check, preview hash, Lambda invoke) is
-  `ra_common/approval.py` and the OAuth/HTTP pieces `ra_common/google.py`; ra-calendar is their first user.
+  `ra_common/approval.py` and the OAuth/HTTP pieces `ra_common/google.py`, the same code as the other tools.
 - **Audit.** `calendar.log`: a `request` line before any work (no line, nothing done), then `ok` / `refused` /
   `failed`, plus `proposed` (action, title, local time, event ID for move/delete, expiry), `approved`, `changed`
   (the resulting event ID), `change-failed` / `change-refused`, `discarded`, `approval-refused`, `expired`.
@@ -1375,10 +1375,16 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   caller (`SUDO_UID`/`SUDO_GID`), dropping to it for good, owner-only commands, the audit log lines.
 - `text.py`: hidden characters in untrusted text, one display-safe line, sizes.
 - `approval.py`: requests the owner approves in Telegram (lock, rolling rate slot, request hash, preview hash,
-  signed-tap check per signing domain, the wake-bot Lambda invoke). Used by ra-calendar; ra-drive, ra-email and
-  ra-app still have their own copies.
-- `google.py`: Google OAuth setup (PKCE, loopback redirect, exact scope set, reusing ra-email's client) and HTTP
-  without redirects. Used by ra-calendar; ra-drive, ra-email and ra-mail still have their own copies.
+  signed-tap check per signing domain, the chat config and the wake-bot Lambda invoke). The only copy: ra-email,
+  ra-drive, ra-app, ra-calendar and ra-homeline check taps with it (each in its own signing domain:
+  `ra-email-approval/v1`, `ra-drive-share/v1`, `ra-app-approval/v1`, `ra-calendar-event/v1`,
+  `ra-homeline-open/v1`), and they and ra-repo call the Lambda through it. A bot that answers but doesn't take
+  a payload is **Refused (exit 3)** in every tool; one that can't be reached is Failed (exit 1). A proposal
+  either way leaves nothing pending. ra-email's `/sendas` taps keep their own check (another token shape).
+  `tests/test_root_approval.py` fails if a tool grows its own copy again.
+- `google.py`: Google OAuth setup (PKCE, loopback redirect, exact scope set with display-safe errors, reusing
+  ra-email's client) for ra-email, ra-mail, ra-drive and ra-calendar, and HTTP without redirects (ra-calendar;
+  ra-drive, ra-email and ra-mail still have their own HTTP helpers).
 - `history.py`: the read-only approval history (`--history [N]`, `--status ID` of ra-email, ra-drive, ra-app,
   ra-calendar; ra-repo folds activity events with it): reads the newest 8 MB of the tool's root-only log, folds
   its lines into one entry per request and keeps the outcome rules (a final outcome sticks; a refused tap only

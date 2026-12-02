@@ -1,5 +1,6 @@
-"""Google OAuth and HTTP pieces for the root ra-* tools that hold a Google token (ra-calendar; ra-drive, ra-email
-and ra-mail still carry their own copies and can move here).
+"""Google OAuth and HTTP pieces for the root ra-* tools that hold a Google token. The OAuth setup (pkce_pair,
+redirect_uri, consent_url, parse_redirect, existing_client) is every tool's only copy (ra-email, ra-mail, ra-drive,
+ra-calendar); the HTTP helpers are ra-calendar's (the older tools still have their own http_open/read_json).
 
 Setup is the owner's, interactive, in an SSM shell: a Desktop-app OAuth client (ra-email's, reused), PKCE, a
 loopback redirect nobody listens on (the owner pastes the URL from the address bar), and an exact scope set:

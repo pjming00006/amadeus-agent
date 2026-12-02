@@ -629,7 +629,7 @@ class ShareBase(Base):
             self.bot.calls.append(payload)
             out = json.loads(json.dumps(h.handler(json.loads(json.dumps(payload)), None)))
             if not out.get("ok"):
-                raise rd.Failed(out.get("error"))
+                raise rd.Refused(f"the Telegram bot didn't take it: {out.get('error')}")  # as approval.invoke_bot
             return out
         p = mock.patch.object(rd, "invoke_bot", invoke)
         p.start()
@@ -651,7 +651,7 @@ class ShareBase(Base):
 
     def token(self, rid, rh, text, action="share", exp=None, sign=None):
         t = {"v": 1, "id": rid, "h": rh, "a": action, "exp": int(time.time()) + 600 if exp is None else exp,
-             "p": rd.preview_sha(text), "u": OWNER_TG}
+             "p": rd.approval.preview_sha(text), "u": OWNER_TG}
         t["sig"] = (sign or ea.sign_drive)(bytes.fromhex(KEY), t)
         return t
 
@@ -748,6 +748,17 @@ class ShareTest(ShareBase):
         self.assertEqual(code, 3)
         self.assertIn("waiting", err)
 
+    def test_bot_refused_or_unreachable_leaves_nothing(self):
+        for error, want in ((rd.Refused("the Telegram bot didn't take it: not the owner's chat"), 3),
+                            (rd.Failed("couldn't reach the Telegram bot"), 1)):
+            def down(payload, error=error):
+                raise error
+            with mock.patch.object(rd, "invoke_bot", down):
+                code, _, err = self.main("share", "Plan", "--to", FRIEND)
+            self.assertEqual(code, want, error)
+            self.assertIn("nothing proposed or shared", err)
+            self.assertIn("no share requests", self.ok("--list-pending"))
+
     def test_expired_requests_pruned(self):
         rid, rh, text = self.propose("share", "Plan", "--to", FRIEND)
         later = time.time() + rd.REQUEST_TTL + 5
@@ -820,10 +831,10 @@ class LambdaTest(ShareBase):
         self.tap(f"drive:s:{'a' * 12}:{'b' * 32}", "the preview")
         body, = self.queued
         tok = body["drive_approval"]
-        self.assertEqual((tok["a"], tok["p"]), ("share", rd.preview_sha("the preview")))
-        rd.check_token(tok, bytes.fromhex(KEY), int(time.time()))
+        self.assertEqual((tok["a"], tok["p"]), ("share", rd.approval.preview_sha("the preview")))
+        rd.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), rd.SIGNING_DOMAIN, rd.ACTIONS)
         self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))  # not an email approval
-        self.assertEqual(ea.drive_signing_input(tok), rd.signing_input(tok))
+        self.assertEqual(ea.drive_signing_input(tok), rd.approval.signing_input(rd.SIGNING_DOMAIN, tok))
 
     def test_relabelled_or_foreign_button_refused(self):
         data = f"drive:s:{'a' * 12}:{'b' * 32}"

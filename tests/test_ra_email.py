@@ -714,10 +714,10 @@ class SetupTest(Base):
         def ask(prompt):
             a = answers.pop(0)
             if a == "REDIRECT":
-                url = next(p for p in printed if p.startswith(ra.AUTH_URL))
+                url = next(p for p in printed if p.startswith(ra.google.AUTH_URL))
                 q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
                 self.consent = q
-                a = mangle(f"{ra.redirect_uri()}/?state={q['state'][0]}&code=4/abc&scope="
+                a = mangle(f"{ra.google.redirect_uri()}/?state={q['state'][0]}&code=4/abc&scope="
                            + urllib.parse.quote(ra.SCOPE))
             return a
 

@@ -69,7 +69,7 @@ class HostSsmBoundaryTest(unittest.TestCase):
                 seen += 1
                 with self.subTest(file=rel, name=name):
                     self.assertTrue(name.startswith("/$RA_NAME/"), name)
-        self.assertGreater(seen, 5)
+        self.assertGreaterEqual(seen, 5)  # the regexes still find the reads (one per tool before ra_common)
         callers = [p for p in (ROOT / "host").rglob("*.py") if "secure_parameter(" in p.read_text()]
         self.assertEqual(sorted(p.name for p in callers), ["github_auth.py", "host_config.py"])
         gh = (ROOT / "host/lib/github_auth.py").read_text()
