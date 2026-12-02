@@ -20,14 +20,16 @@ at most KEEP). Each decision becomes one context line in the conversation's pend
     [19:55 owner approved email draft d1e2f3a4b5c6: 'to hotel@example.com: Late check-in' → sent]
 
 A request's later events (approved, then sent) replace its pending line; an event is handled once (DONE
-"seen", by its fields). No turn, no message, nothing woken: passive by default. An origin conversation
-that's gone (or unknown, e.g. a scheduled run's request) means the chat's current one; no known chat at
-all: dropped quietly.
+"seen", by its fields). No turn, no message, nothing woken: passive by default. The origin chat is used when
+the bridge knows it (target(): it has a conversation there, a group too); an unknown chat means the owner's
+private chat. An origin conversation that's gone (or unknown, e.g. a scheduled run's request) means the chat's
+current one; no known chat at all: dropped quietly.
 
 Opt-in active: a request recorded with "notify": true (`ra-repo request --notify-agent`,
 `ra-app --notify-agent ...`) and a failed deploy or a rollback queue ONE turn (KIND) once the decision is
 final (not just "approved": the result decides). The turn resumes the origin conversation with its
-pending lines and lib/decision-wake.md. At most WAKE_PER_DAY in 24 h and one per conversation per
+pending lines and lib/decision-wake.md (a chat that's gone by then: lib/chat_delivery.py sends the reply to the
+owner's private chat). At most WAKE_PER_DAY in 24 h and one per conversation per
 WAKE_GAP; when limited, or the conversation can't be resumed, the line just waits for the next turn. The
 turn can't approve anything: approvals are only the owner's taps.
 
@@ -64,6 +66,7 @@ OVERLAP = 600              # re-read this much before the last read (late writes
 LOCAL_EVERY, REMOTE_EVERY = 15, 300
 REMOTE_SOURCES = ("task", "followup", "repo", "deploy", "job")  # the Lambda's own decisions (and deploy results)
 DECIDED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed", "started")
+NOT_DECISIONS = ("deliver", "move_chat")  # a task's chat gone or moved (tasks.chat_gone_request): no line
 FINAL = tuple(o for o in DECIDED if o not in ("approved", "started"))
 WAKE_PER_DAY, WAKE_GAP = 6, 600
 SUBJECT_CHARS = 80
@@ -172,7 +175,7 @@ def ingest(st, ev):
             st["reqs"][f"{src}:{rid}"] = dict(o, notify=d.get("notify") is True, subject=ev["subject"], at=at,
                                              source=src, rid=rid, parts=[])
         return []
-    if ev["outcome"] not in DECIDED:
+    if ev["outcome"] not in DECIDED or act in NOT_DECISIONS:
         return []
     if src == "job":  # a PR conflicts card: Sync (started) or Ignore (discarded), for each job's conversation
         if act not in ("sync", "ignore") or not rid:
@@ -248,14 +251,23 @@ def line_of(req, tz=None, now=None):
 
 # --- The bridge ----------------------------------------------------------------------------------------
 
+def known(bridge, key):
+    """The chat's state when the bridge knows it: it has a conversation, so an allowlisted user talked there
+    (handle() ignores everyone else) or a task delivered there. Else None."""
+    chat = bridge.state.get(str(key)) if key else None
+    return chat if isinstance(chat, dict) and chat.get("conv_id") else None
+
+
 def target(bridge, req):
     """(chat key, conversation id) for a request's line, or None (no such chat: dropped). Caller holds the
-    lock. An unknown or gone conversation: the chat's current one."""
+    lock. The request's chat when the bridge knows it (a private chat or a group, known()); an unknown chat:
+    the owner's private chat. An unknown or gone conversation: the chat's current one."""
     key = str(req.get("chat") or "")
-    if key not in bridge.allowed:
+    chat = known(bridge, key)
+    if chat is None:
         key = str(bridge.owner)
-    chat = bridge.state.get(key)
-    if not isinstance(chat, dict) or not chat.get("conv_id"):
+        chat = known(bridge, key)
+    if chat is None:
         return None
     conv = req.get("conv")
     if not conv or (conv != chat.get("conv_id") and conv not in (chat.get("convs") or {})):
@@ -371,7 +383,7 @@ def run(tb, tg, agents, msg, state, lock):
         return log(f"decisions: turn in conversation {cid} didn't run ({'usage limit' if limit else 'error'})")
     if tb.no_update(reply):
         return log(f"decisions: conversation {cid}: {tb.NO_UPDATE}, nothing sent")
-    ids = unattended_turn.send(tb, tg, chat_id, "🔔 After your decision", None, agent, reply, account)
-    with lock:
-        conversations.add_turn(state.setdefault(key, {}), cid, new_session, text, reply, agent, ids)
-        tb.save_state(state)
+    sent = unattended_turn.send(tb, tg, chat_id, "🔔 After your decision", None, agent, reply, account,
+                                owner=msg.get("user_id"), what=(KIND, cid))
+    unattended_turn.park_resumed(tb, state, lock, key, cid, sent, {"id": task_id(cid), "summary": "After your decision",
+                                                                   "icon": "🔔"}, agent, account, new_session, text, reply)

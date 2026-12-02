@@ -32,7 +32,8 @@ the webhook has an older list, so a new update type needs no manual `make telegr
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
-  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel)
+  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel), and the bridge's
+                            chat_gone report (a task's chat is gone or migrated: tasks.chat_gone_request)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
   {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES
@@ -62,6 +63,7 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -192,6 +194,23 @@ def telegram_api(method, **params):
         headers={"Content-Type": "application/json"},
     )
     return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+
+def telegram_answer(method, **params):
+    """telegram_api, but a refusal (HTTP 4xx) comes back as Telegram's JSON answer ({"ok": false, "description",
+    "parameters": {"migrate_to_chat_id"}}) instead of raising. None when Telegram couldn't be reached."""
+    try:
+        return telegram_api(method, **params)
+    except urllib.error.HTTPError as e:
+        try:
+            answer = json.loads(e.read())
+        except Exception:  # noqa: BLE001
+            answer = None
+        return answer if isinstance(answer, dict) else {"ok": False, "error_code": e.code,
+                                                        "description": f"HTTP {e.code}"}
+    except Exception as e:  # noqa: BLE001
+        print(f"{method} failed: {e.__class__.__name__}")
+        return None
 
 
 def answer_callback(cq, text):

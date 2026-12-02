@@ -7,16 +7,37 @@ run() takes it from the first provider_chat call: a usage limit goes to the fall
 otherwise the labeled reply goes out and its conversation is parked in the chat state (the owner replies
 to it to go on). `run` is the caller's bookkeeping: task_alerts.Run (failure emails), mail_turns.Run or
 job_failures.Run. buttons: under the reply (job_failures: Retry).
+A chat that's gone (group deleted, bot removed, group migrated): lib/chat_delivery.py sends the reply to the new
+supergroup or the owner's private chat (msg["user_id"]), the conversation is parked where it went, and
+run.chat_gone(delivery) (task_alerts: the failure email) is told.
 The bridge's functions are reached through `tb` (the bridge module), so tests that patch them still work.
 """
 
+import chat_delivery  # same directory
 from telegram_format import md_escape  # same directory
 
 
-def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None):
-    """The labeled reply: bold label, an optional note line, the agent's reply. -> the sent message ids."""
+def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None, owner=None, what=None):
+    """The labeled reply: bold label, an optional note line, the agent's reply. owner, what: chat_delivery.send's
+    fallback (owner None: none). -> chat_delivery.Delivery (ids: the sent message ids, chat_id: where)."""
     head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
-    return tg.send(chat_id, f"{head}\n\n{tb.labeled(agent, reply, account)}", markdown=True, buttons=buttons) or []
+    return chat_delivery.send(tg, chat_id, f"{head}\n\n{tb.labeled(agent, reply, account)}", owner,
+                              what or ("task", "?"), markdown=True, buttons=buttons)
+
+
+def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session, text, reply):
+    """After an unattended turn resumed conversation cid of chat `key` (job_failures, chat_decisions) and sent
+    its reply (sent: chat_delivery.Delivery): the conversation gets the session and history, and the reply's
+    messages are indexed where they went. A conversation that's gone, or a reply that went to another chat
+    (the chat is gone): a parked conversation for `task` in the chat that got it."""
+    here = sent.chat_id == str(key)
+    with lock:
+        chat = state.setdefault(str(key), {})
+        resumed = tb.conversations.add_turn(chat, cid, session, text, reply, agent, sent.ids if here else [])
+        if sent.ids and (not here or not resumed):
+            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, text,
+                                      reply, sent.ids, tb.TIMEZONE)
+        tb.save_state(state)
 
 
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
@@ -42,10 +63,13 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return
-    ids = send(tb, tg, chat_id, label, note, agent, reply, account, buttons)
+    sent = send(tb, tg, chat_id, label, note, agent, reply, account, buttons, msg.get("user_id"),
+                (task_kind or "mail", task.get("id")))
+    if sent.reason and hasattr(run, "chat_gone"):
+        run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
-    if session and ids and state is not None:
+    if session and sent.ids and state is not None:
         with lock:
-            tb.conversations.add_task(state.setdefault(str(chat_id), {}), task, agent, account, session, prompt,
-                                      reply, ids, tb.TIMEZONE)
+            tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
+                                      reply, sent.ids, tb.TIMEZONE)
             tb.save_state(state)
