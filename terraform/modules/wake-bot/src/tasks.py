@@ -620,8 +620,8 @@ def next_run_short(expr, now=None, end=None):
 
 def card(s, t, now=None):
     """One /tasks card (docs/STYLE.md "Lists"): "<emoji> <since MM/DD HH:MM> · <id> · <state>", the full
-    summary, the next run, the chat it delivers to (chat_label), then until / agent when they aren't the defaults. Not used for Confirm messages
-    (describe(): those are re-rendered and byte-compared on the tap)."""
+    summary, the next run, the chat it delivers to (chat_label), then until / agent when they aren't the
+    defaults. Not used for Confirm messages (describe(): those are re-rendered and byte-compared on the tap)."""
     now = now or now_local()
     d = as_dict(s, t, now)
     since = d["active_since"] and datetime.fromisoformat(d["active_since"])
