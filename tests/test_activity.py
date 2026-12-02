@@ -5,7 +5,10 @@
 - host writer: root-owned 0644 day files, the root tools' audit lines mapped by from_audit()
 - reader: untrusted files skipped, --since, local time (never UTC), subjects filled from the request, S3 half
 - Lambda: every CALLBACKS prefix records its own events (a new prefix without a sample here fails), the
-  fallback "tap" event, commands that change something (/wake /sleep /deploy /sendas /cancel /at /every)
+  fallback "tap" event, commands that change something (/wake /sleep /deploy /sendas /cancel /at /every, the
+  bridge's /new /stopjob /here /chats <n> /agent), chat taps only once queued, the host's repo_discard
+- one request id per deploy: /deploy <short> (resolved), deploy.sh's result and agentctl's update all carry
+  the full SHA
 - ra-repo --history / --status from the host's lines + the Lambda's
 - the host role can read the activity bucket but never write it (Terraform text checks)
 """
@@ -157,24 +160,44 @@ class WritersTest(unittest.TestCase):
         """ra-sleep's and agentctl's helper calls name a known source/action/outcome/actor."""
         calls = []
         for tool, prefix in (("ra-sleep", "power"), ("agentctl", None)):
-            for m in re.finditer(r'^\s*activity_record "?(\w+)"? "?(\w+)"?(?: "?(\w+)"?)?(?: "?(\w+)"?)?(?= |$)', (ROOT / "host/bin" / tool)
-                                 .read_text(), re.M):
+            for m in re.finditer(r'^\s*activity_record (?:--request-id "\$\w+" )?"?(\w+)"? "?(\w+)"?(?: "?(\w+)"?)?'
+                                 r'(?: "?(\w+)"?)?(?= |$)', (ROOT / "host/bin" / tool).read_text(), re.M):
                 args = (prefix, m[1], m[2], m[3]) if prefix else (m[1], m[2], m[3], m[4])
                 calls.append(args)
                 activity_event.make(args[0], args[1], args[2], None, args[3])
         self.assertGreaterEqual(len(calls), 6)
 
-    def test_deploy_sh_writes_a_valid_event(self):
+    def deploy_sh_event(self, *args):
+        """Run deploy.sh's record() Python (as the build does, with the schema from ACTIVITY_LIB)."""
         src = (ROOT / "terraform/modules/deployer/deploy.sh").read_text()
-        code = re.search(r"out=\$\(python3 -c '\n(.*?)\n' \"\$1\"", src, re.S)[1]
-        p = subprocess.run(["python3", "-c", code, "failed", "0" * 40, "abc1234 failed while\tplanning", "planning",
-                            "1"], capture_output=True, text=True, check=True)
+        code = re.search(r"out=\$\(python3 -I -c '\n(.*?)\n' \"\$1\"", src, re.S)[1]
+        self.assertIn("activity_event.make(", code)
+        env = dict(os.environ, ACTIVITY_LIB=str(ROOT / "terraform/modules/wake-bot/src"))
+        p = subprocess.run(["python3", "-I", "-c", code, *args], capture_output=True, text=True, check=True, env=env)
         key, body = p.stdout.splitlines()
-        e = json.loads(body)
+        self.assertRegex(key, r"^events/\d{4}/\d{2}/\d{2}/\d{6}-deploy-[0-9a-f]{8}\.json$")
+        return json.loads(body)
+
+    def test_deploy_sh_writes_a_valid_event(self):
+        e = self.deploy_sh_event("failed", "0" * 40, "abc1234 failed while\tplanning", "planning", "1")
         self.assertIs(activity_event.check(e), e)
         self.assertEqual((e["source"], e["action"], e["outcome"], e["request_id"], e["details"]),
                          ("deploy", "result", "failed", "0" * 40, {"now": True, "stage": "planning"}))
-        self.assertRegex(key, r"^events/\d{4}/\d{2}/\d{2}/\d{6}-deploy-[0-9a-f]{8}\.json$")
+        self.assertEqual(self.deploy_sh_event("done", "0" * 40, "abc1234 Fix", "", "0")["details"], {"now": False})
+
+    def test_deploy_sh_uses_the_embedded_schema(self):
+        """No hand-built event in the build: the buildspec writes activity_event.py where record() imports it."""
+        d = ROOT / "terraform/modules/deployer"
+        self.assertIn("gunzip >/tmp/activity/activity_event.py", (d / "buildspec.yml.tftpl").read_text())
+        self.assertIn('activity_event = base64gzip(file("${path.module}/../wake-bot/src/activity_event.py"))',
+                      (d / "main.tf").read_text())
+        self.assertNotIn('"v": 1', (d / "deploy.sh").read_text())
+
+    def test_cli_request_id(self):
+        with redirect_stderr(io.StringIO()):
+            activity.main(["record", "--request-id", "f" * 40, "deploy", "update", "done", "system", "updated"])
+            activity.main(["record", "--request-id", "", "deploy", "update", "done", "system", "laptop deploy"])
+        self.assertEqual([e["request_id"] for e in self.local()], ["f" * 40, None])
 
 
 class ReaderTest(unittest.TestCase):
@@ -385,8 +408,26 @@ class CallbackTest(LambdaBase):
         got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
         self.assertEqual(got, [("email", "discard", "discarded", "a" * 12, "owner"),
                                ("drive", "share", "approved", "c" * 12, "owner"),
-                               ("chat", "fallback", "done", None, "owner"),
-                               ("chat", "retry_job", "done", "ab12cd", "owner")])
+                               ("chat", "fallback", "started", None, "owner"),
+                               ("chat", "retry_job", "started", "ab12cd", "owner")])
+
+    def test_chat_taps_are_recorded_after_the_queue_has_them(self):
+        """Not "done" before the send: a tap the queue refused is "failed", and its buttons stay."""
+        sent = []
+
+        def broken(body):
+            raise OSError("SQS down")
+
+        data = "chat:retry:ab12cd"
+        card = ("🛠 Job ab12cd failed · Fix it\n\nWhy: …", support.approval_markup(data, "Retry"))
+        with mock.patch.object(h, "queue_for_bridge", broken), redirect_stdout(io.StringIO()):
+            r = h.handle_callback_query(tap(data, 42, *card), {})
+        self.assertEqual(r["body"], "ok")  # a toast only: the card and its Retry stay
+        with mock.patch.object(h, "queue_for_bridge", lambda body: sent.append(body)):
+            h.handle_callback_query(tap(data, 42, *card), {})
+        got = [(e["action"], e["outcome"], e["details"].get("reason")) for e in self.events("chat")]
+        self.assertEqual(got, [("retry_job", "failed", "OSError"), ("retry_job", "started", None)])
+        self.assertEqual(len(sent), 1)
 
     def test_handle_telegram_routes_every_tap_through_the_table(self):
         src = (ROOT / "terraform/modules/wake-bot/src/handler.py").read_text()
@@ -464,14 +505,107 @@ class CommandTest(LambdaBase):
                 raise Busy()
 
         cb = types.SimpleNamespace(start_build=start_build)
-        with mock.patch.object(deploy, "DEPLOY_PROJECT", "p"), \
+        with mock.patch.object(deploy, "DEPLOY_PROJECT", "p"), mock.patch.object(deploy, "DEPLOY_REPO", ""), \
                 mock.patch.object(deploy.boto3, "client", lambda name: cb, create=True):
             deploy.do_deploy("/deploy abc1234 now", 42)
             deploy.do_deploy("/deploy abc1234", 42)
         got = [(e["action"], e["outcome"], e["request_id"], e["details"]) for e in self.events("deploy")]
-        self.assertEqual(got, [("deploy", "started", "abc1234", {"now": True, "via": "command"}),
+        # no GitHub to ask (DEPLOY_REPO unset): the short SHA as typed, and the event says so
+        self.assertEqual(got, [("deploy", "started", "abc1234", {"now": True, "via": "command", "resolved": False}),
                                ("deploy", "refused", "abc1234",
-                                {"now": False, "via": "command", "reason": "a deploy is already running"})])
+                                {"now": False, "via": "command", "reason": "a deploy is already running",
+                                 "resolved": False})])
+
+    def test_one_deploy_one_request_id(self):
+        """/deploy <short> (Lambda), the build's result (deploy.sh) and the host's update (agentctl, via
+        RA_DEPLOY_SHA) all carry the full SHA, so merge() and chat_decisions fold them into one request."""
+        import deploy
+        full = "abc1234" + "e" * 33
+        builds = []
+        cb = types.SimpleNamespace(start_build=lambda **kw: builds.append(kw))
+        with mock.patch.object(deploy, "DEPLOY_PROJECT", "p"), mock.patch.object(deploy, "DEPLOY_REPO", "o/r"), \
+                mock.patch.object(deploy, "github_token", lambda: "tok"), \
+                mock.patch.object(deploy, "github_get", lambda path, token: {"sha": full}), \
+                mock.patch.object(deploy.boto3, "client", lambda name: cb, create=True):
+            deploy.do_deploy("/deploy abc1234", 42)
+        (start,) = self.events("deploy")
+        self.assertEqual(start["request_id"], full)
+        self.assertEqual({v["name"]: v["value"] for v in builds[0]["environmentVariablesOverride"]}["SHA"], full)
+        result = WritersTest.deploy_sh_event(self, "done", full, "abc1234 Fix it", "", "0")
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp)
+        with mock.patch.object(activity, "ACTIVITY_DIR", os.path.join(tmp, "a")), redirect_stderr(io.StringIO()):
+            activity.main(["record", "--request-id", full, "deploy", "update", "done", "system", "host updated"])
+            (update,) = activity.read_local(activity.parse_since("1d"))
+        self.assertEqual({start["request_id"], result["request_id"], update["request_id"]}, {full})
+        # the host passes it on: deploy.sh sets RA_DEPLOY_SHA, agentctl turns it into --request-id
+        self.assertIn('cmd="RA_DEPLOY_SHA=$full agentctl update"', (ROOT / "terraform/modules/deployer/deploy.sh")
+                      .read_text())
+        self.assertEqual(len(re.findall(r'activity_record --request-id "\$rid" deploy ',
+                                        (ROOT / "host/bin/agentctl").read_text())), 3)
+
+
+class BridgeCommandTest(LambdaBase):
+    """The bridge's commands that change something are recorded by the Lambda (the bridge runs as the agent,
+    which may never write the log), once the queue has them; metadata only."""
+
+    def send(self, text, reply=False):
+        msg = {"message_id": 9, "date": 0, "chat": {"id": 42}, "from": {"id": int(OWNER)}, "text": text}
+        if reply:
+            msg["reply_to_message"] = {"message_id": 3, "from": {"id": 1, "is_bot": True}, "text": "earlier"}
+        with mock.patch.object(h, "matches_secret", lambda *a: True), mock.patch.object(h, "check_webhook_once",
+                                                                                         lambda: None):
+            return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+
+    def test_state_changing_commands(self):
+        queued = []
+        with mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)):
+            self.send("/new codex work book the hotel please")
+            self.send("/stopjob AB12CD")
+            self.send("/here what about Friday?", reply=True)
+            self.send("/chats 2")
+            self.send("/agent")
+            for quiet in ("/where", "/jobs", "/job ab12cd", "/chats"):
+                self.send(quiet)
+        self.assertEqual(len(queued), 9, "every command still goes to the bridge")
+        got = [(e["action"], e["outcome"], e["request_id"], e["actor"], e["details"]) for e in self.events()]
+        self.assertEqual(got, [
+            ("new", "started", None, "owner", {"account": "alt", "args": True, "reply": False}),
+            ("stopjob", "started", "ab12cd", "owner", {"args": True}),
+            ("here", "started", None, "owner", {"with_message": True, "reply": True}),
+            ("go", "started", None, "owner", {"pick": "2"}),
+            ("agent", "noop", None, "owner", {}),
+        ])
+        self.assertEqual({e["source"] for e in self.events()}, {"chat"})
+        raw = json.dumps(self.events())
+        for text in ("hotel", "Friday", "codex"):
+            self.assertNotIn(text, raw, "never the message text")
+
+    def test_a_command_the_queue_refused_is_failed(self):
+        def broken(body):
+            raise OSError("SQS down")
+
+        with mock.patch.object(h, "queue_for_bridge", broken), self.assertRaises(OSError):
+            self.send("/new")  # handler() answers Telegram 200 "error"; the log says it failed
+        (e,) = self.events()
+        self.assertEqual((e["action"], e["outcome"], e["details"]["reason"]), ("new", "failed", "OSError"))
+
+
+class RepoDiscardTest(LambdaBase):
+    def test_the_hosts_discard_is_recorded(self):
+        import repo_create
+        store = {"abcdefabcdef": {"id": "abcdefabcdef", "owner": "o", "name": "notes"}}
+        with mock.patch.object(repo_create, "proposals_path", lambda: "p"), \
+                mock.patch.object(repo_create, "load", lambda pid: store.get(pid)), \
+                mock.patch.object(repo_create, "take", lambda pid: store.pop(pid, None) is not None), \
+                redirect_stdout(io.StringIO()):
+            self.assertTrue(repo_create.handle_discard({"id": "abcdefabcdef"})["ok"])
+            self.assertFalse(repo_create.handle_discard({"id": "abcdefabcdef"})["ok"])
+            self.assertFalse(repo_create.handle_discard({"id": "../x"})["ok"])
+        got = [(e["action"], e["outcome"], e["request_id"], e["actor"], e["subject"]) for e in self.events("repo")]
+        self.assertEqual(got, [("discard", "discarded", "abcdefabcdef", "agent", "o/notes"),
+                               ("discard", "noop", "abcdefabcdef", "agent", ""),
+                               ("discard", "refused", None, "agent", "bad repo_discard")])
 
 
 # ---- ra-repo --history ------------------------------------------------------------------------------

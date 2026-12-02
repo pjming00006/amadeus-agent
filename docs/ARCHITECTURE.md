@@ -564,9 +564,9 @@ flowchart LR
 - **Taps.** `chat:sync:<card>:<N|all>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
   (allowlisted user, strict pattern, and `chat_button_ok`: the button's own label under a conflicts card that
   lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
-  user again) and keeps the other PRs' buttons; Ignore queues nothing. Both are recorded with
-  `record_activity` (the activity log of PR #76; until its `activity.py` is in the Lambda's `src/` the event
-  is only printed to CloudWatch). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
+  user again) and keeps the other PRs' buttons; Ignore queues nothing. Both are recorded in the
+  [activity log](#activity-log) (`activity.record` with `who()`; a Sync only once the queue has it, `failed` if
+  it refused, and the buttons then stay). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
   agent and account, runs only the sync turn, a merge-only review and the final check, and ends
   `✅ PR #N synced` + "Ready to merge." (or `merges cleanly` when there was nothing to do).
   Sync jobs jump the queue: they run right after the running job, ahead of queued normal jobs.
@@ -790,7 +790,8 @@ flowchart LR
   failed save or mark-read is a WARNING after the text, exit 1) makes `list` default to new forwards. One forward
   that can't be fetched or parsed shows as "couldn't parse it" in `list` instead of hiding the others;
   `mail.log` + `journalctl -t ra-mail` record list/show/mark-read/saved/refused events (ids, counts, file names
-  and hashes; never content or tokens).
+  and hashes; never content or tokens). Mark-read, refusals, archive runs, labels and queued mail turns also go to
+  the [activity log](#activity-log) (`activity --source mail`: Gmail ids, fixed reason codes, counts only).
 
 A prompt-injected agent can at worst read the owner's verified forwards (which the owner sent it to read) and
 mark them read. It can't read other mail in the bot's inbox, send, trash or relabel anything, or get the token.
@@ -1421,8 +1422,8 @@ the agent runs can add, change or delete a line.
 
 ```mermaid
 flowchart LR
-  tools["root tools: ra-email, ra-drive, ra-app,<br/>ra-calendar, ra-repo, ra-sleep;<br/>agentctl update / rollback"] -->|"ra_common.activity.record()"| host["/srv/agent/activity/YYYY-MM-DD.jsonl<br/>(root 0644, dir root:agent 0750)"]
-  tg["Telegram taps + commands"] --> lam["wake-bot Lambda<br/>(src/activity.py)"]
+  tools["root tools: ra-email, ra-drive, ra-app,<br/>ra-calendar, ra-repo, ra-mail, ra-homeline, ra-sleep;<br/>agentctl update / rollback"] -->|"log_event → from_audit()<br/>activity_record (shell)"| host["/srv/agent/activity/YYYY-MM-DD.jsonl<br/>(root 0644, dir root:agent 0750)"]
+  tg["Telegram taps + commands<br/>(also the bridge's /new, /stopjob, ...)"] --> lam["wake-bot Lambda<br/>(src/activity.py)"]
   lam -->|"s3:PutObject events/*"| s3["S3 remote-agent-wake-activity-&lt;account&gt;<br/>(400-day lifecycle)"]
   cb["deployer build (deploy.sh)"] -->|"deploy result"| s3
   host --> reader["activity (agent, no sudo)<br/>ra-repo --history (root)"]
@@ -1431,27 +1432,56 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat, job), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job, homeline, mail), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
-- **Host half.** The root tools record through `ra_common.activity`: each tool's `log_event` passes its audit
-  line to `from_audit()`, which maps `proposed`, `approved`, `discarded`, `expired`, `sent`/`shared`/`changed`/
-  `pinned`/`applied`, failures and refused taps (lines about a whole command are left out). ra-repo records its
-  request, discard, expiry and clone; ra-sleep its power-off / cancel / refusal; `agentctl update` the host update
+- **Writers.** Every event is built by `activity_event.make()`, through one helper per kind of writer:
+  - root Python tools: the tool's `log_event()` writes its audit line, then `ra_common.activity.from_audit()`
+    maps it (`AUDIT_EVENTS`, or the tool's own table: ra-mail's `MAIL_EVENTS`, ra-repo's `REPO_EVENTS`,
+    ra-homeline's `HOMELINE_EVENTS`; `actor` / `outcome` only when the line decides them);
+  - root shell scripts (ra-sleep, agentctl): `activity_record [--request-id ID] SOURCE ACTION OUTCOME ...`, the
+    CLI form of the same module;
+  - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other
+    wrapper);
+  - the deployer's build: `deploy.sh`'s `record()` imports the embedded copy of `activity_event.py` (the
+    buildspec writes it to `/tmp/activity/`).
+
+  A commit's request id is always its full 40-hex SHA: the Lambda resolves `/deploy <short>` on GitHub before it
+  starts the build (only when GitHub can't be asked, the short SHA goes through, marked `resolved: false`), the
+  build records its result with the full SHA, and passes it to the host as `RA_DEPLOY_SHA`, which `agentctl
+  update` uses for its update / rollback events. So `merge()` and the bridge's decision lines
+  (`host/lib/chat_decisions.py`) fold the owner's `/deploy`, the result and a rollback into one request.
+- **Host half.** The root tools record through `ra_common.activity`: `from_audit()` maps `proposed`, `approved`,
+  `discarded`, `expired`, `sent`/`shared`/`changed`/`pinned`/`applied`, failures and refused taps (lines about a
+  whole command are left out). ra-repo records its request, discard, expiry and clone; ra-mail every mark-read,
+  each refused message (Gmail id + a fixed reason code), the Gmail labels of an archive run, an archive run that
+  did something (counts), and each mail turn it queues (request id `mail-<id>`, the bridge's turn id), never a
+  subject, address or text; ra-homeline the switch (`/homeline`, `--off`), its approval requests and the browser's
+  uses. A use comes from the browser's outbox, so it's logged as `reported_by: browser`, and its "approved" only
+  stands when root's used-request record shows the owner's Approve for that request and site (else
+  `approved-unverified`). ra-sleep records its power-off / cancel / refusal; `agentctl update` the host update
   and any automatic rollback. One file per UTC day under `/srv/agent/activity` (root-owned, 0644, append-only;
   the directory is `root:agent 0750`), pruned after 400 days. The per-tool audit logs stay the source of each
   tool's `--history` (they hold more, e.g. hashes, and older requests); the activity log is the cross-tool index.
 - **Lambda half.** Every button tap goes through `CALLBACKS` in `handler.py`, and each handler records what it
   did (approved / discarded / confirmed / cancelled / started, or refused with why); a tap whose handler recorded
   nothing still gets a plain `tap` event, and a test taps every prefix. Commands that change something record too:
-  `/wake`, `/sleep` (and the Shortcut's), `/deploy` (SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,
-  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel (actor `agent`). The bridge's
+  `/wake`, `/sleep` (and the Shortcut's), `/deploy` (full SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,
+  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel (actor `agent`). The chat bridge runs
+  as the agent's user, which may never write the log, so the Lambda records the bridge's commands that change
+  something when it queues them (`forward_command`, source `chat`, outcome `started`: the bridge may still
+  refuse): `/new` (an account word, whether a message or a quote came along), `/stopjob <id>`, `/here`,
+  `/chats <n>` (action `go`, like the list's buttons) and `/agent` (`noop`: a report). Chat buttons (Continue
+  with, Wait, Stay, New conversation, a `/chats` button, Retry) are recorded only once the queue has them
+  (`failed` with the error if not; the buttons then stay). The host's `repo_discard` (ra-repo dropping its own
+  request) is recorded as the agent's discard. The bridge's
   `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"). `/status`, `/bill`,
-  `/tasks` and `/help` change nothing and aren't recorded. One object per event,
+  `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), `/host` and `/usage` change nothing and aren't
+  recorded. One object per event,
   `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
 - **Deploy results.** The deployer's build writes one `deploy result` event (done, or failed with the stage) with
-  its own role; the host adds `deploy update` / `deploy rollback`.
+  its own role; the host adds `deploy update` / `deploy rollback`; all with the commit's full SHA (Writers above).
 - **Who can write.** The Lambda role may only `PutObject` under `events/`. The host role may only `ListBucket`
   (prefix `events/`) and `GetObject`, with an explicit Deny on every object write and delete; the permissions
   boundary allows `s3:PutObject` only to the bot role (`aws:PrincipalArn`), so a Telegram deploy can't give the
@@ -2721,7 +2751,7 @@ passes $25 and $50 in a month.
 | MCP registration state (which entries the host added) | `~/.local/state/remote-agent/mcp-sync.json` | `lib/mcp_sync.py` |
 | Third-party repos (clones, metadata + review, scratch HOME/caches, net log) | `~/sandbox/OWNER__REPO`, `~/sandbox/.meta/`, `~/sandbox/.scratch/` on the EBS volume | `ra-sandbox fetch/review/run` |
 | Dev jobs (state, logs, worktrees) | `~/.local/state/remote-agent/{jobs,worktrees}` on the EBS volume | `agent-dev`, the jobs worker |
-| Activity log, host half (root-written, agent read-only), 400 days | `/srv/agent/activity/YYYY-MM-DD.jsonl` (dir root:agent 0750) on the EBS volume | ra-email/ra-drive/ra-app/ra-calendar/ra-repo/ra-sleep, `agentctl update`; dir by `agentctl install` |
+| Activity log, host half (root-written, agent read-only), 400 days | `/srv/agent/activity/YYYY-MM-DD.jsonl` (dir root:agent 0750) on the EBS volume | ra-email/ra-drive/ra-app/ra-calendar/ra-repo/ra-mail/ra-homeline/ra-sleep, `agentctl update`; dir by `agentctl install` |
 | Activity log, Lambda half (Lambda + deployer write, host read-only), 400 days | S3 `remote-agent-wake-activity-<account>`, `events/YYYY/MM/DD/` | `terraform/modules/wake-bot/activity.tf`; events by the Lambda and the deploy build |
 | Trace events (turns, tools: agent-writable; actions: root-written, agent read-only), 90 days | `/srv/agent/traces/{turns,actions,tools}/YYYY-MM-DD.jsonl` on the EBS volume | the bridge, task runner and dev jobs (turns), ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app (actions), tg-send, Claude's tool hook and Codex's stream tracer (tools); dirs and pruning by `agentctl` |
 | Trace warehouse (DuckDB file, dbt target/logs) and the dbt-duckdb venv | `/srv/agent/traces/warehouse/`, `~/.local/share/remote-agent/analytics/venv` on the EBS volume; dbt project `host/analytics/` → `/opt/remote-agent/analytics` | `agentctl install` (venv, dir), `agentctl traces build\|report` (warehouse) |

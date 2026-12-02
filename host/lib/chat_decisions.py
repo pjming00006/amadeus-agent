@@ -8,8 +8,8 @@ Source: the owner's activity log (ra_common/activity.py, docs/ARCHITECTURE.md "A
 records every tap and its outcome. The agent's own request event carries where it came from: the root tools
 add origin() from RA_CONV_ID / RA_CHAT_ID / RA_ACCOUNT (kept through sudo) to "proposed"; the Lambda adds
 the same for agent-tasks create/followup (tasks.request_origin). A PR card's taps go to the conversation
-that queued the PR's dev job (pr_sync.card_origins). A deploy result or rollback has no request: it goes to
-the owner's chat's current conversation.
+that queued the PR's dev job (pr_sync.card_origins). A deploy has no agent request: the owner's /deploy, its
+result and any rollback (one request: the commit's full SHA) go to the owner's chat's current conversation.
 
 tick(bridge) (main thread, after every SQS poll): this host's half every LOCAL_EVERY s (local files), the
 Lambda's half every REMOTE_EVERY s, only the REMOTE_SOURCES objects, from the last read on (OVERLAP back,
@@ -187,7 +187,9 @@ def ingest(st, ev):
             reqs.append((key, st["reqs"].setdefault(key, dict(o, notify=False, subject="", at=at, source=src,
                                                               rid=rid, prs=o.get("prs"), parts=[]))))
     elif src == "deploy":
-        if act not in ("result", "rollback"):
+        # The owner's /deploy (Lambda), the build's result and the host's rollback share the commit's full SHA
+        # as request id, so they fold into one line: "owner started deploy abc1234 → done".
+        if act not in ("result", "rollback") and not (act == "deploy" and ev["actor"] == "owner"):
             return []
         key = f"deploy:{rid or act + ':' + ev['ts']}"
         reqs = [(key, st["reqs"].setdefault(key, {"notify": False, "subject": ev["subject"], "at": at,
@@ -203,7 +205,7 @@ def ingest(st, ev):
         req["parts"].append(part)
         req["subject"] = req.get("subject") or ev["subject"]
         req["last"] = at
-        alarm = src == "deploy" and (ev["outcome"] == "failed" or act == "rollback")
+        alarm = src == "deploy" and act != "deploy" and (ev["outcome"] == "failed" or act == "rollback")
         wake = not req.get("woken") and ev["outcome"] in FINAL and (req.get("notify") or alarm)
         if wake:
             req["woken"] = True

@@ -229,14 +229,24 @@ def need_owner(what):
 
 # ---- audit log -----------------------------------------------------------------------------------
 
-def log_event(kind, **extra):
+# The audit-log events that become activity (activity.from_audit): the usual approval ones (an "open" request)
+# plus the switch and the browser's reported uses.
+HOMELINE_EVENTS = dict(activity.AUDIT_EVENTS, switched=(None, "done", None), used=("open", None, "agent"))
+
+
+def log_event(kind, actor=None, ev_outcome=None, subject=None, details=None, **extra):
+    """One audit line (homeline.log + journald) and its activity event. actor/ev_outcome: who and what outcome when
+    the line decides them (the switch's caller, a used page's result); subject/details: the event's, else the
+    request's site."""
     line = files.log_line(kind, {"by": os.environ.get("SUDO_USER") or "root", **extra})
     files.journal("ra-homeline", line)
     ensure_dir()
     files.append_log(path("homeline.log"), line)
-    subject = extra.get("host") or ""
-    activity.from_audit("homeline", kind, dict(extra, action="open"), extra.get("request"), subject,
-                        {"host": extra.get("host")}, "ra-homeline")
+    activity.from_audit("homeline", kind, dict(extra, action=extra.get("action") or "open"),
+                        extra.get("request") or extra.get("id"),
+                        extra.get("host") or "" if subject is None else subject,
+                        {"host": extra.get("host")} if details is None else details, "ra-homeline",
+                        HOMELINE_EVENTS, actor, ev_outcome)
 
 
 def outcome(kind, **extra):
@@ -474,8 +484,8 @@ def apply_switch(token, now):
             raise Refused("a newer change was made since this command; send /homeline again")
         write_private(path("switch-nonces.json"), json.dumps((used + [token["n"]])[-100:]))
         set_switch(on, token["iat"], f"telegram:{token['u']}")
-    activity.record("homeline", token["mode"], "done", None, "owner", f"home line switched {token['mode']}",
-                    {"via": "/homeline"}, "ra-homeline")
+    log_event("switched", action=token["mode"], mode=token["mode"], by_telegram=token["u"],
+              subject=f"home line switched {token['mode']}", details={"via": "/homeline"})
     cfg = load_config()
     lines = [f"🏠 Home line {token['mode']}"]
     if on:
@@ -492,8 +502,8 @@ def apply_switch(token, now):
 def cmd_off():
     with lock():
         set_switch(False, int(time.time()), os.environ.get("SUDO_USER") or "root")
-    activity.record("homeline", "off", "done", None, "agent" if os.environ.get("SUDO_USER") else "owner",
-                    "home line switched off (ra-homeline --off)", None, "ra-homeline")
+    log_event("switched", actor="agent" if os.environ.get("SUDO_USER") else "owner", action="off", mode="off",
+              subject="home line switched off (ra-homeline --off)", details={"via": "cli"})
     trace("homeline.off", via="cli")
     return "Home line off: the browser uses only this host's AWS address. Only the owner can switch it on (/homeline on)."
 
@@ -549,20 +559,34 @@ def read_spooled(dfd, name, uid):
         os.close(fd)
 
 
+def approval_used(req, host):
+    """The owner approved request req for this host: its used record (take_request) says "approve". The
+    browser's outbox is its own word, so its "how": "approved" is only believed with this record."""
+    if not req or not os.path.lexists(request_file(req, "used.json")):
+        return False
+    try:
+        meta = json.loads(read_private(request_file(req, "used.json")))
+    except (OSError, ValueError, Failed):
+        return False
+    used = meta.get("used") if isinstance(meta, dict) else None
+    return isinstance(used, dict) and used.get("action") == "approve" and meta.get("host") == host
+
+
 def record_use(ev, eid):
+    """One use the browser reports (its outbox): the audit line and the activity event say it's the browser's
+    report (reported_by), and a claimed approval that root's records don't back is logged as "unverified"."""
     url = check_url(ev.get("url"))
+    host = host_of(url)
     how = ev.get("how") if ev.get("how") in ("auto", "approved") else "auto"
     result = ev.get("outcome") if ev.get("outcome") in ("opened", "blocked", "failed") else "failed"
     req = ev.get("request") if isinstance(ev.get("request"), str) and approval.REQUEST_ID.fullmatch(ev["request"]) else None
     count = ev.get("day_count") if type(ev.get("day_count")) is int else None
-    line = files.log_line("used", {"by": "browser", "id": eid, "host": host_of(url), "how": how, "result": result,
-                                   "request": req, "day_count": count})
-    files.journal("ra-homeline", line)
-    ensure_dir()
-    files.append_log(path("homeline.log"), line)
-    activity.record("homeline", "open", "done" if result == "opened" else "failed", req or eid, "agent",
-                    f"{host_of(url)} via the home line ({how})",
-                    {"how": how, "result": result, "today": count}, "ra-homeline")
+    if how == "approved" and not approval_used(req, host):
+        how = "approved-unverified"
+    log_event("used", actor="agent", ev_outcome="done" if result == "opened" else "failed",
+              subject=f"{host} via the home line ({how}, reported by the browser)",
+              details={"how": how, "result": result, "today": count, "reported_by": "browser"},
+              by="browser", id=eid, host=host, how=how, result=result, request=req, day_count=count)
 
 
 def cmd_spool(base=None, uid=None):
