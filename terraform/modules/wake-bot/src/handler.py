@@ -674,9 +674,8 @@ def handle_sync_callback(cq):
 
 def record_activity(source, action, outcome, request_id=None, subject="", details=None):
     """One owner tap -> the activity log, so the agent can see it (docs/ARCHITECTURE.md "Activity log").
-    WIRE-UP (PR #76): until its activity.py is in this src/ this only prints to CloudWatch; once it is, the
-    tap is recorded through activity.record() with no change here (add "job" to activity_event.SOURCES there).
-    Never raises."""
+    Source "job" (PR conflicts card): the host's chat bridge tells the dev job's conversation
+    (host/lib/chat_decisions.py). Never raises."""
     try:
         import activity
     except ImportError:

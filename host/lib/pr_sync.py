@@ -249,6 +249,32 @@ def tap(token, chat_id=None):
                   "Sync jobs run next, ahead of other queued jobs; /jobs lists them." if queued else None)
 
 
+def card_origins(card_id, pr=None):
+    """The chat conversations behind card `card_id`'s PRs (or PR #pr only): each PR's earlier dev job's origin
+    (job["origin"], its chat), for the owner's Sync / Ignore tap (lib/chat_decisions.py).
+    -> [{"conv", "chat", "account", "prs": [N, ...]}], one per conversation."""
+    if not CARD_ID.fullmatch(str(card_id or "")):
+        return []
+    with locked_state() as state:
+        card = state["cards"].get(card_id)
+    if not card:
+        return []
+    dj = dev_jobs()
+    jobs, out = dj.list_jobs(), {}
+    for p in card["prs"]:
+        if pr is not None and p["number"] != pr:
+            continue
+        job = dj.find_earlier_job(jobs, card["repo"], {"pr": p["number"], "branch": p["branch"]}) or {}
+        o = job.get("origin") if isinstance(job.get("origin"), dict) else {}
+        chat = str(job.get("chat_id") or "")
+        if not o.get("conv_id") and not chat:
+            continue
+        entry = out.setdefault(o.get("conv_id") or chat, {k: v for k, v in (
+            ("conv", o.get("conv_id")), ("chat", chat), ("account", o.get("account"))) if v})
+        entry.setdefault("prs", []).append(p["number"])
+    return list(out.values())
+
+
 def queue_sync(card, pr, chat_id):
     """Queue one sync job for PR `pr` of the card: the earlier job's task, agent and account when there is one
     (else the host's default agent, personal). ValueError when that account isn't logged in."""

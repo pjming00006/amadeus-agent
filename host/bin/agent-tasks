@@ -119,6 +119,8 @@ def main():
                    **{"in": a.in_})
     elif a.action == "cancel":
         req["id"] = a.id
+    if a.action in ("create", "followup") and os.environ.get("RA_CONV_ID"):
+        req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
 
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())

@@ -1340,7 +1340,7 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
@@ -1478,7 +1478,7 @@ code](#root-tools-shared-code-ra_common); they run as `python3 -I`, so they can'
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app (root)"]
   pc --> tg["tg-send (agent)"]
   pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
@@ -1492,8 +1492,9 @@ review turns of the job share one, kept in the job file). The bridge and the dev
 `provider_chat` as `RA_TRACE_ID`; the CLI and its shell tools inherit it (Codex's default environment policy only
 drops `*KEY*`/`*SECRET*`/`*TOKEN*` names, and its exec-policy `sudo ra-*` rule runs the command with that
 environment). sudo resets the environment, so agentctl's sudoers file has
-`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID"` (`RA_CHAT_ID`: the chat an approval goes
-back to, see "Email to anyone else"), scoped to the root tools (checked with
+`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"` (`RA_CHAT_ID`: the chat
+an approval goes back to, see "Email to anyone else"; `RA_CONV_ID` / `RA_ACCOUNT`: the conversation a request
+came from, see [Owner decisions reach the agent](#owner-decisions-reach-the-agent)), scoped to the root tools (checked with
 `visudo -c` before it replaces the old file, as before). The id only correlates: the agent can set any value, so
 the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an
 SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
@@ -1884,9 +1885,53 @@ same message replaces the pending one; taking the reaction off cancels it (after
 At most 10 per conversation, none older than 7 days. The next chat turn of that conversation gets one line each
 in front of its prompt: `[owner reacted 👍 to your message from 19:24: "Booked the 9:10…"]`.
 
+The same per-conversation list also carries the owner's decisions on the agent's requests ([Owner decisions
+reach the agent](#owner-decisions-reach-the-agent)), with the same cap and expiry.
+
 Existing installs: the Lambda checks the webhook once per cold start (async `{"webhook_check": true}`,
 `getWebhookInfo`) and re-registers it with the same URL and secret when `allowed_updates` lacks a type, so a
 deploy of the Lambda is enough.
+
+### Owner decisions reach the agent
+
+When the owner decides on something the agent asked for (task Confirm/Cancel, follow-up Cancel, email
+Send/Discard, Drive Share/Discard, calendar and ra-app Approve/Discard, repo Create/Discard, PR card
+Sync/Ignore) or a deploy finishes, the conversation that asked learns the outcome (`host/lib/chat_decisions.py`),
+so it doesn't go on from stale state.
+
+```mermaid
+flowchart LR
+  ask["agent's request<br/>(sudo ra-*, agent-tasks)"] -->|"proposed + conv/chat/account"| log["activity log<br/>(host file + Lambda bucket)"]
+  tap["owner's tap / result / deploy"] --> log
+  log -->|"bridge reads: host 15 s, bucket 5 min"| dec["chat_decisions.py"]
+  dec -->|"context line"| conv["origin conversation's next turn"]
+  dec -->|"--notify-agent, failed deploy"| turn["one turn there (rate-limited)"]
+```
+
+- **Origin.** The request's own activity event carries where it came from: the root tools add
+  `ra_common.activity.origin()` (`RA_CONV_ID`, `RA_CHAT_ID`, `RA_ACCOUNT`, kept through sudo; well-formed or
+  left out) to every `proposed` event; `agent-tasks` sends `conv_id` and the Lambda records the same details
+  (`tasks.request_origin`). A PR conflicts card's taps (source `job`) go to the conversation that queued each
+  PR's dev job (`pr_sync.card_origins`). A deploy result or rollback has no request: it goes to the owner's
+  current conversation. Only a routing hint (the agent sets its environment): it decides where a line goes,
+  nothing else.
+- **Reading.** The bridge's main loop reads this host's half every 15 s and the bucket every 5 min (and at
+  start: a deploy restarts the bridge), only the objects of `task`, `followup`, `repo`, `deploy` and `job`
+  (by key name), from its last read on (10 min overlap, at most 7 days back; a first run starts from now).
+  Each event is handled once; state in `~/.local/state/remote-agent/decisions.json`. Cost: a few S3 LIST and
+  GET calls per 5 min while the host runs, well under $0.10 a month.
+- **Passive (default).** One line per request in the conversation's pending lines (`chat_reactions.add_line`:
+  10 per conversation, 7 days), in front of its next turn; a later result replaces the pending line:
+  `[19:55 owner approved email draft d1e2f3a4b5c6: 'to hotel@example.com: Late check-in' → sent]`. No turn,
+  no message, nothing woken. A conversation that's gone (or unknown: a scheduled run's request) means the
+  chat's current one; no chat at all: dropped.
+- **Active (opt-in).** `sudo ra-repo request NAME --notify-agent` and `sudo ra-app --notify-agent APP ...`
+  record `notify: true`; a failed deploy or a rollback counts as one too. Once the outcome is final (not just
+  "approved": the clone, run or send decides), the bridge queues one turn (`RA_TASK_KIND=decision`, task idle
+  clock, never aborted by `/new`) that resumes the conversation with its pending lines and
+  `lib/decision-wake.md`; the reply comes as "🔔 After your decision" (NO_UPDATE sends nothing). At most 6 a
+  day and one per conversation per 10 min; when limited, or the conversation can't be resumed, the line waits
+  for the next turn. That turn approves nothing: approvals stay the owner's taps.
 
 ### Conversations (reply-to-switch)
 
