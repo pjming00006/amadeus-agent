@@ -141,21 +141,27 @@ def _pipe(src, dst):
 
 
 class Proxy:
-    """Serves the proxy on a Unix socket until stop(). log(line) records each connection."""
+    """Serves the proxy on a Unix socket until stop(). log(line) records each connection.
+    listener: an already listening socket to serve on instead of path (the browser MCP server
+    gives Chromium a 127.0.0.1 TCP one: host/mcp/servers/browser)."""
 
-    def __init__(self, path, log=None, resolver=resolve):
-        self.path = str(path)
+    def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS):
+        self.path = str(path) if path is not None else None
         self.log = log or (lambda line: None)
         self.resolver = resolver
+        self.max_connections = max_connections
         self.allowed = 0
         self.refused = 0
-        self.busy = 0  # connections closed because MAX_CONNECTIONS were open
+        self.busy = 0  # connections closed because max_connections were open
         self._lock = threading.Lock()
-        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
-        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.server.bind(self.path)
-        os.chmod(self.path, 0o600)
-        self.server.listen(64)
+        self._slots = threading.BoundedSemaphore(max_connections)
+        if listener is not None:
+            self.server = listener
+        else:
+            self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.server.bind(self.path)
+            os.chmod(self.path, 0o600)
+            self.server.listen(64)
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
     def start(self):
@@ -179,7 +185,7 @@ class Proxy:
                     self.refused += 1
                     self.busy += 1
                     if self.busy == 1:  # one line, not one per connection
-                        self.log(f"{time.strftime('%H:%M:%S')} REFUSE {MAX_CONNECTIONS} connections already open"
+                        self.log(f"{time.strftime('%H:%M:%S')} REFUSE {self.max_connections} connections already open"
                                  " (further ones are closed and only counted)")
                 conn.close()
                 continue

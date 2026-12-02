@@ -91,6 +91,8 @@ host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<
 host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ package-lock.json / requirements.txt
                             from scripts/mcp-lock.sh; a node server's own Python env: "python" +
                             python-requirements.txt -> {python}); runtimes.json pins Node + the stdio bridge. docs/MCP.md
+                            browser/: our own server (server.py + browser_core.py; Playwright + a sha256-pinned
+                            Chrome Headless Shell via "downloads", egress through lib/sandbox_net.py via "host_lib")
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
 host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
