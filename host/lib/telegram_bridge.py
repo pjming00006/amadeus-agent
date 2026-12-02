@@ -55,6 +55,7 @@ a message of another conversation (agent replies, task results, the owner's own 
 message_id) switches to it: a notice with a "stay" button goes out first, then the turn runs there. /here
 never switches; /new or /here sent as a reply hands the quote on (bare: to the next message, chat "carry").
 /where shows the current one. Idle notice: lib/chat_idle.py. Buttons, /new, /here, /where: lib/bridge_controls.py.
+Emoji reactions ("reaction"): stored, then context lines on that conversation's next turn (lib/chat_reactions.py).
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
@@ -89,7 +90,7 @@ import boto3
 
 import accounts  # same directory
 import agent_memory  # same directory
-import chat_album  # same directory
+import chat_album, chat_reactions  # noqa: E401  (same directory)
 import chat_idle, chat_selection, conversations  # noqa: E401  (same directory)
 from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
 from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
@@ -151,16 +152,6 @@ def pick_fallback(current, agents, account=accounts.DEFAULT, same_account=False)
             if logged_in(a, acct):
                 return a, acct
     return None, None
-
-
-def agent_activity():
-    """The default agent's last activity (provider_last_activity, epoch), or 0."""
-    try:
-        import host_status  # same directory
-        return host_status.provider_last_activity(default_agent())
-    except Exception as e:  # noqa: BLE001
-        log(f"agent activity unknown: {e!r}")
-        return 0
 
 
 def chat_agents():
@@ -381,7 +372,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     agent, session, account = sel
     trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": attachments}
     turn.conv_id = (state.get(key) or {}).get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/job_failures.py)
-    session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images, account, trace)
+    prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
+    session, reply, limit = run_with_typing(tg, agent, session, prompt, msg, turn, images, account, trace)
     if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
         with turn.lock:
             back = None if turn.aborted else conversations.go_back(state.get(key) or {}, sw)
@@ -401,7 +393,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     def update(chat):
         nonlocal conv
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
-            chat["stalled"] = {"text": text, "agent": agent, "resets": limit.get("resets"), "images": images,
+            chat["stalled"] = {"text": prompt, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need, "brief": brief}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
@@ -416,7 +408,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         ids = []
     else:
         ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
-    index_messages(state, key, turn.lock, conv, [msg.get("message_id"), *(ids or [])])
+    index_messages(state, key, turn.lock, conv, [msg.get("message_id")])
+    index_messages(state, key, turn.lock, conv, ids or [], reply)
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
@@ -437,13 +430,13 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
     return True
 
 
-def index_messages(state, key, lock, conv, ids):
-    """Index a conversation's Telegram messages (lib/conversations.py)."""
+def index_messages(state, key, lock, conv, ids, reply=None):
+    """Index a conversation's Telegram messages (lib/conversations.py); reply: the bot's text they carry."""
     ids = [i for i in ids if i]
     if ids:
         with lock:
             chat = state.setdefault(key, {})
-            conversations.index(chat, ids, conv)
+            conversations.index(chat, ids, conv, text=reply)
             save_state(state)
 
 
@@ -557,7 +550,8 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                                     if limit is None else None)
     if not commit_turn(state, key, turn, agent, account, session, "handoff", update):
         return
-    index_messages(state, key, turn.lock, conv, tg.send(chat_id, labeled(agent, reply, account), markdown=True) or [])
+    ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True)
+    index_messages(state, key, turn.lock, conv, ids or [], reply)
 
 
 def older_than_new(state, key, turn):
@@ -766,6 +760,9 @@ class Bridge(Controls):
             self.delete(receipt)
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return
+        if "reaction" in body:  # kept for the next turn: never a turn, a reply or owner activity
+            self.delete(receipt)
+            return chat_reactions.receive(self, body, save_state)
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()
         task = body.get("task")
@@ -887,9 +884,10 @@ def main():
         time.sleep(600)
         return 0
     TIMEZONE = cfg.get("timezone") or "UTC"
+    import host_status  # same directory
     bridge = Bridge(Telegram(host_config.bot_token(cfg, ssm)), sqs, cfg["queue_url"],
                     set(host_config.chat_users(cfg)), load_state(),
-                    marker_path=idle_stop.MARKER, activity=agent_activity,
+                    marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None))
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")

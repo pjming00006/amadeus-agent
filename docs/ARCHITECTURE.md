@@ -1806,13 +1806,35 @@ It's context only: the Lambda and the bridge route slash commands from the owner
 the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
 characters, so a usage-limit handoff still shows what the owner asked.
 
+### Emoji reactions
+
+The webhook's `allowed_updates` (`ALLOWED_UPDATES` in the Lambda's `handler.py`, same list in
+`scripts/wake-setup.sh`) includes `message_reaction`. The Lambda's `handle_reaction()` takes only the owner's
+reactions in their private chat (chat type `private`, chat id = an allowlisted user id) and queues
+`{"reaction": {"message_id", "emoji", "old", "date"}}` with plain labels (the emoji, `[custom emoji]`,
+`[paid ⭐]`). It never wakes the host and never answers; while the host is off the update waits in the queue
+(1 day retention). Not in the activity log: a reaction changes nothing.
+
+The bridge's main thread stores it in the chat state (`reactions`, `host/lib/chat_reactions.py`): no turn, no
+reply, not owner activity for the idle clock. The `msgs` index finds the conversation and the reacted message's
+time and excerpt (bot messages keep their reply's first 60 characters). A message whose conversation is gone
+goes to the current one; one that isn't indexed (a notice, a button message) is dropped. A newer update for the
+same message replaces the pending one; taking the reaction off cancels it (after delivery: a "removed" line).
+At most 10 per conversation, none older than 7 days. The next chat turn of that conversation gets one line each
+in front of its prompt: `[owner reacted 👍 to your message from 19:24: "Booked the 9:10…"]`.
+
+Existing installs: the Lambda checks the webhook once per cold start (async `{"webhook_check": true}`,
+`getWebhookInfo`) and re-registers it with the same URL and secret when `allowed_updates` lacks a type, so a
+deploy of the Lambda is enough.
+
 ### Conversations (reply-to-switch)
 
 `reply_to` also carries the replied-to `message_id` (messages in this chat only). The chat state
 (`host/lib/conversations.py`) keeps every conversation of a chat: the current one inline (the `agent`,
 `account`, `session`, `history`, `stalled` keys the bridge has always used, plus `conv_id`, `title`, `created`,
 `last_active`, `last_reply`, `ctx`), the others parked under `convs`, and an index `msgs`
-(`message_id -> [conv_id, time]`). `telegram_api.Telegram.send()` returns the sent message ids, so the bridge
+(`message_id -> [conv_id, time]`, plus the start of the reply for bot messages: [Emoji reactions](#emoji-reactions)).
+`telegram_api.Telegram.send()` returns the sent message ids, so the bridge
 indexes the owner's message and every part of the agent's reply after each turn, and a scheduled run's result
 (its session becomes a parked conversation titled "⏰ <summary> <MM/DD>"; a `NO_UPDATE` run sends and registers
 nothing). Notices, buttons and command answers aren't indexed. Pruning: entries older than 30 days or beyond 400
