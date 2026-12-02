@@ -34,6 +34,10 @@ Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). A ti
 an agent turn is salvaged before cleanup (Runner.salvage()), and agent-dev --continue starts a job on
 an existing agent/* branch and PR at review round 1; both are described in lib/dev_job_recovery.py.
 
+Failure (lib/job_failures.py): a job that ends "failed" (an error, a salvaged timeout or usage limit, or a
+worker restart mid-job) is spooled for one read-only investigation turn in the chat bridge; never cancelled
+or done jobs. job["origin"] (agent-dev) is the chat conversation that queued it, which the bridge resumes.
+
 Account (lib/accounts.py): job["account"] (main | alt) is fixed when the job is queued
 (agent-dev --account, else the account of the chat that queued it); the dev and reviewer
 sessions both run on it. Jobs from before accounts existed have none: main.
@@ -65,8 +69,9 @@ from dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings
 # Salvage/continue helpers; re-exported for bin/agent-dev and tests (dev_jobs.parse_continue_ref, ...).
 from dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, check_job_branch,  # noqa: F401
                               continue_hint, continued_comment, continued_review_prompt, continues_label,
-                              find_earlier_job, is_ancestor, merge_conflicts, parse_continue_ref,
-                              salvage_comment, uncommitted_files)
+                              find_earlier_job, is_ancestor, merge_conflicts, new_job, origin_from_env,
+                              parse_continue_ref, salvage_comment, uncommitted_files)
+import job_failures  # same directory
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 HOME = pathlib.Path.home()
@@ -351,7 +356,7 @@ class Runner:
     def _agent_turn(self, session, text, workdir, rules, readonly, state):
         agent = self.job["agent"]
         extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
-                     RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="",
+                     RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="",
                      RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)))
         try:
             p = accounts.start_chat(agent, job_account(self.job), session, extra, RA_ROOT)
@@ -744,6 +749,7 @@ def run_job(job, tg, default_chat):
             runner.note(f"salvage failed: {str(e2)[:300]}")
             salvaged = None
         runner.update(status="failed", error=str(e)[:2000], finished=now_iso())
+        job_failures.report(job, runner.note)  # the bridge's investigation turn
         if salvaged:
             runner.tell("failed", ("Reason", str(e)[:1500]), ("Salvaged", salvaged),
                         ("Link", job.get("pr_url") or job.get("compare_url")),
@@ -766,14 +772,18 @@ def code_hash():
 def main():
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     started_with = code_hash()
-    # A restart mid-job (reboot, crash) leaves it "running": mark it failed, its checkouts get removed.
+    tg, default_chat = telegram()
+    # A restart mid-job (reboot, crash, a deploy's needrestart) leaves it "running": mark it failed and say so;
+    # its checkouts get removed.
     for j in list_jobs():
         if j["status"] == "running":
             j.update(status="failed", error="the job worker restarted mid-job", finished=now_iso())
             save_job(j)
             remove_checkouts(j)
+            job_failures.report(j)
+            if tg and (j.get("chat_id") or default_chat):
+                tg.send(j.get("chat_id") or default_chat, "❌ " + notice(f"Job {j['id']} failed", ("Reason", j["error"])))
     ACTIVE_FILE.unlink(missing_ok=True)
-    tg, default_chat = telegram()
     log("dev job worker up")
     while True:
         queued = [j for j in list_jobs() if j["status"] == "queued"]

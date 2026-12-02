@@ -13,9 +13,12 @@ buttons and the idle notice.
                         the same text there; out of date once another message or switch followed
   chat:idlenew:<at>     the idle notice's "New conversation" (lib/chat_idle.py): exactly
                         /new <same agent> <same account>; out of date once anything happened since
+  chat:retry:<job id>   a failed dev job's Retry (lib/job_failures.py): re-queues it once, on a thread
+                        (the branch lookup asks GitHub); only ever on this tap
   idle_tick()           called by the main loop: sends due idle notices (silent)
 
-The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go", "token": ...} queue messages.
+The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go"|"retry_job", "token": ...} queue
+messages.
 Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the bridge module, so
 tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
 """
@@ -27,6 +30,7 @@ import accounts  # same directory
 import chat_idle  # same directory
 import chat_selection  # same directory
 import conversations  # same directory
+import job_failures  # same directory
 from host_config import log  # same directory
 from telegram_format import notice  # same directory
 
@@ -196,7 +200,7 @@ class Controls:
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
 
-    # Buttons (from the Lambda: {"command": "stay" | "idle_new" | "go", "token"}) -----------------------
+    # Buttons (from the Lambda: {"command": "stay" | "idle_new" | "go" | "retry_job", "token"}) -----------
 
     def waiting(self, key, after=None):
         """A chat turn of that chat is running or waiting (sent after `after`, when given). With cond held."""
@@ -215,6 +219,9 @@ class Controls:
             self.tap_stay(body, mid, sent)
         elif body.get("command") == "go":
             self.switch_to(body["chat_id"], str(body.get("token") or ""))
+        elif body.get("command") == "retry_job":
+            threading.Thread(target=self.answer, args=(body["chat_id"], "retry", job_failures.retry,
+                                                       str(body.get("token") or "")), daemon=True).start()
         else:
             self.tap_idle_new(body, mid, receipt, sent)
 

@@ -23,6 +23,7 @@ run, so they can't chain). A run whose whole reply is NO_UPDATE sends nothing (l
 "nothing changed" for follow-ups and tasks that report only changes.
 
 Forwarded email with an owner's note: lib/mail_turns.py queues ra-mail's spool files as task-like turns.
+A failed dev job: lib/job_failures.py queues one investigation turn (its Retry button: lib/bridge_controls.py).
 
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
 queued/finished, the owner active), so `agentctl idle-check` can stop the host after
@@ -65,8 +66,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_INSTRUCTIONS   extra instructions for the agent (lib/agent-tasks.md, filled in, plus
                       lib/agent-memory.md unless provider.sh defines provider_native_memory);
                       pass them however the CLI supports (system prompt, instructions file)
-    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools
-    RA_TASK_KIND      scheduled-task runs only: "task" or "followup" (agent-tasks: no follow-up chains)
+    RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools; RA_CONV_ID (chat turns) by agent-dev
+    RA_TASK_KIND      "task" or "followup" (scheduled runs; agent-tasks: no follow-up chains), "jobfail"
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_TRACE_ID       the request's trace id (lib/tracing.py): inherited by the agent's commands, kept by
                       sudo for the ra-* tools (their action events carry it)
@@ -93,7 +94,7 @@ from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
-import idle_stop, mail_turns, task_alerts  # noqa: E401  (same directory)
+import idle_stop, job_failures, mail_turns, task_alerts  # noqa: E401  (same directory)
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
 import tracing  # same directory
 import unattended_turn  # same directory
@@ -208,21 +209,21 @@ def with_now(text):
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
-              task_kind=None):
+              task_kind=None, conv_id=None):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
     account: lib/accounts.py account (default main).
     trace: {"trace_id", "entry" (telegram | scheduled), "fallback", "attachments", "task_id"}; the
     trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written.
-    task_kind: RA_TASK_KIND for a scheduled-task run (task | followup); unset for chat turns. The caller's
+    task_kind: RA_TASK_KIND (task | followup | jobfail); conv_id (else turn.conv_id): RA_CONV_ID. The caller's
     trace dict gets "trace_id", "outcome", "reason" and "error" (the reply, on outcome "error")."""
     caller, trace = trace, dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     started = time.monotonic()
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
-                                              trace["trace_id"], task_kind)
+                                              trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None))
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
                                                         error=result[1] if outcome == "error" else None)
@@ -231,11 +232,11 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     return result
 
 
-def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None):
+def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
-                 RA_TASK_KIND=task_kind or None)  # None: unset, never inherited
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None)  # None: unset, never inherited
     try:
         p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
     except (ValueError, OSError) as e:
@@ -289,8 +290,9 @@ def handle(tg, allowed, state, msg, turn=None):
     if task:
         run_task(tg, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
         return
-    if msg.get("mail"):
-        return mail_turns.run(sys.modules[__name__], tg, agents, msg, state, turn.lock)
+    if msg.get("mail") or msg.get("jobfail"):
+        return (job_failures if msg.get("jobfail") else mail_turns).run(sys.modules[__name__], tg, agents, msg,
+                                                                        state, turn.lock)
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
         return
@@ -334,9 +336,9 @@ def handle(tg, allowed, state, msg, turn=None):
 
 
 def turn_kind(body):
-    """"task" for scheduled runs and forwarded-email turns (never aborted by /new; the task idle clock),
-    else "chat"."""
-    return "task" if body.get("task") or body.get("mail") else "chat"
+    """"task" for scheduled runs, forwarded-email turns and job investigations (never aborted by /new; the
+    task idle clock), else "chat"."""
+    return "task" if body.get("task") or body.get("mail") or body.get("jobfail") else "chat"
 
 
 def current_selection(state, key):
@@ -376,6 +378,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     there can't be resumed or is at its usage limit, it goes back and runs in the previous one."""
     agent, session, account = sel
     trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": attachments}
+    turn.conv_id = (state.get(key) or {}).get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/job_failures.py)
     session, reply, limit = run_with_typing(tg, agent, session, text, msg, turn, images, account, trace)
     if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
         with turn.lock:
@@ -534,6 +537,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     images = stalled.get("images") or []
     trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "fallback": True,
              "attachments": 1 if stalled.get("need") or images else 0}
+    turn.conv_id = (state.get(key) or {}).get("conv_id")
     session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
                                             account, trace)
     conv = None
@@ -735,6 +739,7 @@ class Bridge(Controls):
                     refresh_allowed()
                 self.poll(wait)
                 mail_turns.tick(self)
+                job_failures.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001
                 log(f"poll error (retrying in {backoff} s): {e!r}")
@@ -767,7 +772,7 @@ class Bridge(Controls):
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if body.get("command") in ("stay", "idle_new", "go"):  # conversation buttons: answered now
+        if body.get("command") in ("stay", "idle_new", "go", "retry_job"):  # buttons: answered now
             self.button(body, mid, receipt, sent)
             return
         if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption
@@ -855,7 +860,8 @@ class Bridge(Controls):
             for h in item.get("handles") or [item["handle"]]:
                 if h:
                     self.delete(h)
-            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn runs at most once
+            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn or investigation runs at most once
+            job_failures.taken(item)
             try:
                 handle(self.tg, self.allowed, self.state, item["body"], turn)
             except Exception as e:  # noqa: BLE001
@@ -865,7 +871,8 @@ class Bridge(Controls):
                     self.current = None
                     self.busy_since = None
                     body = item["body"]
-                    task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else {})
+                    task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else
+                                                job_failures.task_of(body))
                     self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
                                                      not self.pending, int(time.time())))
 
