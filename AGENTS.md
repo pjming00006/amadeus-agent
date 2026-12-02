@@ -59,6 +59,9 @@ host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspac
                             seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)
 host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
 host/lib/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
+host/lib/chat_delivery.py   unattended sends to a stored chat id (tasks, follow-ups, job investigations, decision
+                            turns): a gone chat -> the owner's private chat (+ note), a migrated group -> its new
+                            id; reported to the Lambda (tasks.chat_gone_request: activity log, task's new chat id)
 host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`

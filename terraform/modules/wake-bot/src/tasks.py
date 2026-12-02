@@ -30,6 +30,13 @@ Ways to create a task:
     with FOLLOWUP_PREAMBLE (read/check and report only), and a run started by a follow-up
     can't set another one (no chains: the host passes RA_TASK_KIND=followup to that run).
 
+Which chat: chat_id is where the task was created. A group's title is kept with the task (chat_title, from getChat
+at creation) so /tasks can say where each task delivers ("private" or the group's title, else the id). When the
+host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup: host
+lib/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
+(chat_gone_request): Telegram's getChat decides what happened; a migrated group's task gets the new chat id
+(the schedule's target is rewritten), and every report is one activity event.
+
 Follow-ups are named f<hex> (tasks: t<hex>) and carry "kind": "followup". They are kept
 after they ran or were cancelled (ActionAfterCompletion NONE; cancel disables them), so the
 daily limit can count them without any other storage; such finished ones are hidden from
@@ -305,6 +312,9 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
     task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "agent": agent,
             "prompt": prompt, "summary": shorten(summary)}
+    title = chat_title(chat_id)
+    if title:
+        task["chat_title"] = title
     if kind == FOLLOWUP:
         task["kind"] = FOLLOWUP
     if account and account != "main":
@@ -332,13 +342,45 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     return task_id
 
 
-def set_state(task_id, state):
+KEEP_ON_UPDATE = ["Name", "GroupName", "ScheduleExpression", "ScheduleExpressionTimezone", "FlexibleTimeWindow",
+                  "Target", "Description", "StartDate", "EndDate", "ActionAfterCompletion", "KmsKeyArn", "State"]
+
+
+def update(task_id, state=None, task=None):
+    """Rewrite a schedule as it is, with a new State and/or task (the target's input)."""
     s = sched.get_schedule(Name=task_id, GroupName=GROUP)
-    keep = ["Name", "GroupName", "ScheduleExpression", "ScheduleExpressionTimezone", "FlexibleTimeWindow",
-            "Target", "Description", "StartDate", "EndDate", "ActionAfterCompletion", "KmsKeyArn"]
-    params = {k: s[k] for k in keep if s.get(k) is not None}
-    params["State"] = state
+    params = {k: s[k] for k in KEEP_ON_UPDATE if s.get(k) is not None}
+    if state:
+        params["State"] = state
+    if task is not None:
+        params["Target"] = dict(params["Target"], Input=json.dumps({"scheduled_task": task}))
     sched.update_schedule(**params)
+
+
+def set_state(task_id, state):
+    update(task_id, state=state)
+
+
+def chat_title(chat_id):
+    """A group's title (getChat) to keep with its task, for /tasks; None for a private chat or when Telegram
+    doesn't say."""
+    try:
+        if int(chat_id) > 0:
+            return None
+    except (TypeError, ValueError):
+        return None
+    r = h.telegram_answer("getChat", chat_id=int(chat_id))
+    title = ((r or {}).get("result") or {}).get("title") if isinstance(r, dict) and r.get("ok") else None
+    return shorten(" ".join(str(title).split()), 64) if title else None
+
+
+def chat_label(t):
+    """Where a task delivers: "private" (a private chat: its id is the user's), the group's title in quotes,
+    else the group's id."""
+    cid = str(t.get("chat_id") or "")
+    if cid.isdigit():
+        return "private"
+    return f'"{t["chat_title"]}"' if t.get("chat_title") else cid or "unknown"
 
 
 def cancel(task_id):
@@ -540,7 +582,7 @@ def as_dict(s, t, now=None):
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT,
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
-        "account": t.get("account") or "main",
+        "account": t.get("account") or "main", "chat": chat_label(t),
         "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
         "active_since": active_since(s),
     }
@@ -578,7 +620,7 @@ def next_run_short(expr, now=None, end=None):
 
 def card(s, t, now=None):
     """One /tasks card (docs/STYLE.md "Lists"): "<emoji> <since MM/DD HH:MM> · <id> · <state>", the full
-    summary, the next run, then until / agent when they aren't the defaults. Not used for Confirm messages
+    summary, the next run, the chat it delivers to (chat_label), then until / agent when they aren't the defaults. Not used for Confirm messages
     (describe(): those are re-rendered and byte-compared on the tap)."""
     now = now or now_local()
     d = as_dict(s, t, now)
@@ -595,6 +637,7 @@ def card(s, t, now=None):
     nxt = next_run_short(s["ScheduleExpression"], now, end=s.get("EndDate"))
     if nxt:
         lines.append(f"  Next run: {nxt}")
+    lines.append(f"  Chat: {d['chat']}")
     extra = [d["until"] and f"until {d['until']}"]
     if d["agent"] != AUTO_AGENT or d["account"] not in (None, "main"):
         extra.append(agent_label(d["agent"], d["account"]))
@@ -668,11 +711,55 @@ def run_request(req):
             return {"ok": True, "timezone": TZ_NAME, "tasks": [as_dict(s, t) for s, t in live(prune(list_all()))]}
         if action == "cancel":
             return cancel_request(req["id"])
+        if action == "chat_gone":
+            return chat_gone_request(req)
         return {"ok": False, "error": f"unknown action {action!r}"}
     except (ValueError, KeyError) as e:
         return {"ok": False, "error": str(e)}
     except sched.exceptions.ValidationException as e:
         return {"ok": False, "error": f"Scheduler rejected it: {e}"}
+
+
+GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "decision": "chat"}
+
+
+def chat_gone_request(req):
+    """The bridge couldn't use a stored chat and sent to the owner's private chat or a migrated group's new id
+    (host lib/chat_delivery.py). The host's word is only the agent user's claim, so Telegram decides (getChat on
+    that chat): a group that became a supergroup moves the task's schedule to the new id; a chat Telegram can't use
+    either is recorded as gone (actor system); one Telegram still knows (the bot may only have lost the right to
+    post) as the agent's report. One activity event each; nothing else changes."""
+    kind, rid, chat = req.get("kind"), str(req.get("id") or ""), str(req.get("chat_id") or "")
+    if kind not in GONE_SOURCES or not re.fullmatch(r"-?[0-9]{1,20}", chat) or \
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid):
+        raise ValueError("bad chat_gone request")
+    source, s, t = GONE_SOURCES[kind], None, None
+    if source != "chat":
+        if not TASK_ID.fullmatch(rid):
+            raise ValueError(f"bad task id {rid!r}")
+        try:
+            s, t = get(rid)
+        except sched.exceptions.ResourceNotFoundException:
+            pass  # a one-time task the Scheduler deleted after it fired: only recorded
+        if t is not None and str(t.get("chat_id")) != chat:
+            raise ValueError(f"task {rid} doesn't deliver to chat {chat}")
+    answer = h.telegram_answer("getChat", chat_id=int(chat))
+    refused = isinstance(answer, dict) and not answer.get("ok")
+    new = (answer.get("parameters") or {}).get("migrate_to_chat_id") if refused else None
+    details = {"chat": chat, "reason": " ".join(str(req.get("reason") or "").split())[:160] or None,
+               "telegram": answer.get("description") if refused else None}
+    summary = (t or {}).get("summary") or ""
+    if new and t is not None:
+        t = dict(t, chat_id=int(new))
+        t.pop("chat_title", None)
+        title = chat_title(new)
+        if title:
+            t["chat_title"] = title
+        update(rid, task=t)
+        activity.record(source, "move_chat", "done", rid, "system", summary, dict(details, to=str(new)))
+        return {"ok": True, "id": rid, "moved_to": str(new)}
+    activity.record(source, "deliver", "failed", rid, "system" if refused else "agent", summary, details)
+    return {"ok": True, "id": rid, "confirmed": refused}
 
 
 def confirm_text(d, warning):

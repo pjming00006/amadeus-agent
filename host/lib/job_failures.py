@@ -36,6 +36,7 @@ import time
 from datetime import datetime, timezone
 
 import accounts  # same directory
+import chat_delivery  # same directory
 import conversations  # same directory
 import dev_job_recovery  # same directory
 import host_config  # same directory
@@ -198,10 +199,10 @@ def _tick(bridge, now):
         if ran_since(load_done(), now - 86400) + queued >= PER_DAY:
             mark_done(job_id, False, now)
             log(f"job {job_id} failed: {PER_DAY} investigations in 24 h already, not investigated")
-            bridge.tg.send(chat_id, notice(f"🛠 Job {job_id} not investigated", ("Reason", f"{PER_DAY} "
-                                           "investigations in the last 24 h already"),
-                                           "Ask about it in chat (/job for its log), or tap Retry."),
-                           buttons=retry_buttons(job_id))
+            chat_delivery.send(bridge.tg, chat_id, notice(f"🛠 Job {job_id} not investigated", ("Reason", f"{PER_DAY} "
+                               "investigations in the last 24 h already"),
+                               "Ask about it in chat (/job for its log), or tap Retry."),
+                               bridge.owner, (KIND, job_id), buttons=retry_buttons(job_id))
             continue
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
@@ -264,15 +265,16 @@ def prompt(job, resumed=False):
 
 
 class Run:
-    """unattended_turn's bookkeeping: a "❌ Not run" notice with the Retry button, no emails."""
+    """unattended_turn's bookkeeping: a "❌ Not run" notice with the Retry button, no emails. owner: the owner's
+    private chat, for a chat that's gone (lib/chat_delivery.py)."""
 
-    def __init__(self, job):
-        self.job, self.fallback_note = job, None
+    def __init__(self, job, owner=None):
+        self.job, self.fallback_note, self.owner = job, None, owner
 
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
-        tg.send(chat_id, notice(label, "❌ Not investigated", ("Reason", reason), *extra,
-                                "Ask about it in chat (/job for its log), or tap Retry."),
-                buttons=retry_buttons(self.job["id"]))
+        chat_delivery.send(tg, chat_id, notice(label, "❌ Not investigated", ("Reason", reason), *extra,
+                                               "Ask about it in chat (/job for its log), or tap Retry."),
+                           self.owner, (KIND, self.job["id"]), buttons=retry_buttons(self.job["id"]))
 
     def use_fallback(self, agent, account, trace):
         return dict(trace, fallback=True)
@@ -310,12 +312,10 @@ def resume(tb, tg, msg, job, origin, label, trace, state, lock):
     if tb.no_update(reply):
         log(f"job {job['id']}: {tb.NO_UPDATE}, nothing sent")
         return True
-    ids = unattended_turn.send(tb, tg, chat_id, label, None, agent, reply, account, retry_buttons(job["id"]))
-    with lock:
-        chat = state.setdefault(str(chat_id), {})
-        if not conversations.add_turn(chat, cid, new_session, text, reply, agent, ids):
-            conversations.add_task(chat, task(job), agent, account, new_session, text, reply, ids, tb.TIMEZONE)
-        tb.save_state(state)
+    sent = unattended_turn.send(tb, tg, chat_id, label, None, agent, reply, account, retry_buttons(job["id"]),
+                                msg.get("user_id"), (KIND, job["id"]))
+    unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, task(job), agent, account, new_session, text,
+                                 reply)
     return True
 
 
@@ -326,7 +326,7 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     why = why_not(job, int(time.time()))
     if why:
         return log(f"investigation of job {job_id} skipped: {why}")
-    chat_id, t, r = msg["chat_id"], task(job), Run(job)
+    chat_id, t, r = msg["chat_id"], task(job), Run(job, msg.get("user_id"))
     label = f"🛠 Job {job_id} failed" + (f" · {job['title']}" if job.get("title") else "")
     trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": t["id"], "attachments": 0}
     origin = resumable(state, lock, chat_id, job, agents)

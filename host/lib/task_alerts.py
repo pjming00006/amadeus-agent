@@ -3,7 +3,9 @@
 The chat bridge's run_task makes one Run per scheduled task or follow-up run. When the run doesn't
 succeed (every "❌ Not run": agent not available, usage limit with no fallback, fallback limited too; or
 a turn the trace marks "error": start_failed, timeout, provider_error such as a logged-out account), the
-Telegram notice goes out first, then Run.failed() emails the owner on a background thread:
+Telegram notice goes out first, then Run.failed() emails the owner on a background thread. So does a run
+whose chat is gone (group deleted, bot removed: lib/chat_delivery.py sent the result to the owner's private
+chat instead; Run.chat_gone), with what the owner can do about it (/cancel, create it again elsewhere):
 
   sudo -n ra-email --subject "[remote-agent] ❌ Task t1a2b failed: <summary>" --body-file <file>
 
@@ -49,6 +51,7 @@ KEEP_DAYS = 35
 REGISTRY_DAYS = 60
 REASON_CHARS = 160
 SUBJECT_CHARS = 150
+CHAT_GONE = "its chat isn't reachable"  # Run.chat_gone's reason (the run itself went fine)
 RUN_ASYNC = True  # tests set False: failed() then sends before it returns
 LOCK = threading.Lock()  # state files: one alert thread at a time (the worker runs one task at a time anyway)
 log = host_config.log
@@ -176,8 +179,9 @@ class Run:
     """A scheduled task / follow-up run in the bridge (run_task). account and fallback are filled in
     as the run goes; failed() sends the email (or records why not)."""
 
-    def __init__(self, task, kind, agent, account, tz_name, queued_ms=None, sender=None, lister=None):
+    def __init__(self, task, kind, agent, account, tz_name, queued_ms=None, sender=None, lister=None, owner=None):
         self.task, self.kind, self.agent, self.account = task or {}, kind, agent, account
+        self.owner = owner  # the owner's private chat: where messages go when the task's chat is gone
         self.tz = host_config.zone(tz_name)
         self.tz_name = tz_name
         self.started = now_utc()
@@ -202,10 +206,19 @@ class Run:
         return self.fallback[2]
 
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
-        """The "❌ Not run" Telegram notice, then the failure email."""
-        from telegram_format import notice  # same directory; lazy: the report doesn't need it
-        tg.send(chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra))
-        self.failed(reason, trace)
+        """The "❌ Not run" Telegram notice (lib/chat_delivery.py: a gone chat's goes to the owner's), then the
+        failure email."""
+        import chat_delivery  # same directory; lazy: the report doesn't need it
+        from telegram_format import notice  # same directory
+        sent = chat_delivery.send(tg, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
+                                  (self.kind, self.task_id))
+        self.failed(reason, trace, gone=sent if sent.reason and not sent.moved_to else None)
+
+    def chat_gone(self, sent, trace=None):
+        """The task's chat couldn't be used (sent: chat_delivery.Delivery). A migrated group needs nothing (the
+        Lambda moved the task to the new chat id); otherwise the failure email says what to do."""
+        if not sent.moved_to:
+            self.failed(CHAT_GONE, trace, gone=sent)
 
     def finished(self, trace):
         """After the last turn: email when the trace says it failed ("error"; run_agent fills in
@@ -215,9 +228,13 @@ class Run:
             msg = one_line(trace.get("error"), REASON_CHARS)
             self.failed(f"{why}: {msg}" if msg else why, trace)
 
-    def failed(self, reason, trace=None):
+    def failed(self, reason, trace=None, gone=None):
+        """gone: the chat_delivery.Delivery when the task's chat is gone (the email says what to do)."""
         fields = {"ts": stamp(now_utc()), "task_id": self.task_id, "kind": self.kind,
                   "reason": one_line(reason, REASON_CHARS), "trace_id": (trace or {}).get("trace_id")}
+        if gone is not None:
+            fields["chat"] = {"id": gone.asked, "reason": one_line(gone.reason, REASON_CHARS),
+                              "delivered": bool(gone.ids and gone.fell_back)}
         if not RUN_ASYNC:
             return self._alert(fields)
         threading.Thread(target=self._alert, args=(fields,), daemon=True, name="task-alert").start()
@@ -276,12 +293,21 @@ class Run:
             fallback = f"tried {fb} ({fb_account}): {fb_trace.get('outcome') or 'unknown'}"
         else:
             fallback = f"not tried ({self.fallback_note or 'only after a usage limit'})"
+        chat = fields.get("chat")
+        gone = [("Chat", f"{chat['id']} isn't reachable: {chat['reason']}"),
+                ("Delivered to", "your private chat instead" if chat["delivered"] else "nowhere"),
+                ("What to do", f"/cancel {self.task_id} in Telegram, then create it again from another chat. "
+                               "Until then its results come to your private chat.")] if chat else []
         lines = [("Task", self.task_id), ("Summary", one_line(summary, 200) or "-"), ("Kind", self.kind),
                  ("Schedule", schedule), ("Scheduled for", scheduled_for), ("Started", shown(self.started, self.tz)),
                  ("Agent", agent), ("Account", self.account or "main"), ("Fallback", fallback),
-                 ("Reason", fields["reason"]), ("Next run", next_run),
+                 ("Reason", fields["reason"]), *gone, ("Next run", next_run),
                  ("Trace ID", fields.get("trace_id") or "none (the agent didn't start)"),
                  ("Host", f"{host_config.ra_name()} ({socket.gethostname()})")]
         body = "\n".join(f"{k}: {v}" for k, v in lines) + "\n"
-        title = f"❌ Task {self.task_id} failed" + (f": {one_line(summary, 80)}" if summary.strip() else "")
+        if chat and fields["reason"] == CHAT_GONE:
+            title = f"{'⚠️' if chat['delivered'] else '❌'} Task {self.task_id}: chat not reachable"
+        else:
+            title = f"❌ Task {self.task_id} failed"
+        title += f": {one_line(summary, 80)}" if summary.strip() else ""
         return subject_line(host_config.ra_name(), title), body
