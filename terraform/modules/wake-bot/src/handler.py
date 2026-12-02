@@ -21,6 +21,7 @@ dev job's Retry: the bridge's);
 "drive:..." -> email_approval.handle_drive_callback (Share/Discard for a Google Drive share, ra-drive);
 "app:..." -> email_approval.handle_app_callback (Approve/Discard for an app's new commit or apply step, ra-app);
 "calendar:..." -> email_approval.handle_calendar_callback (Approve/Discard for a Google Calendar change, ra-calendar).
+"homeline:..." -> email_approval.handle_homeline_callback (Approve/Discard for a page via the home line, ra-homeline).
 "repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Emoji reactions (message_reaction): the owner's, in their private chat with the bot, are queued for the bridge
@@ -43,12 +44,13 @@ Direct invocations (no URL):
   {"app_notice": ...}       host's ra-app: the outcome of an approved request
   {"calendar_proposal": ...} host's ra-calendar: show an event change for approval (email_approval.py)
   {"calendar_notice": ...}  host's ra-calendar: the outcome of an approved change
+  {"homeline_proposal": ...} host's ra-homeline: show an over-budget home-line page open for approval
   {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
   {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
-/sleep, /deploy, /sendas, /cancel, /at, /every; the Shortcut's wake/sleep too) records one event in the
+/sleep, /deploy, /sendas, /homeline, /cancel, /at, /every; the Shortcut's wake/sleep too) records one event in the
 activity bucket, which the host can read but not write.
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
@@ -280,6 +282,7 @@ CALLBACKS = {
     "drive": (callback_handler("email_approval", "handle_drive_callback"), "drive"),
     "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
     "calendar": (callback_handler("email_approval", "handle_calendar_callback"), "calendar"),
+    "homeline": (callback_handler("email_approval", "handle_homeline_callback"), "homeline"),
     "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
     "task": (callback_handler("tasks", "handle_callback", False), "task"),
 }
@@ -435,6 +438,11 @@ def cmd_sendas(text, chat_id, user_id):
     return email_approval.cmd_sendas(text, chat_id, user_id)
 
 
+def cmd_homeline(text, chat_id, user_id):
+    import homeline
+    return homeline.cmd_homeline(text, chat_id, user_id)
+
+
 def cmd_reply(fn):
     return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
 
@@ -457,6 +465,7 @@ COMMANDS = {
     "deploy": (LAMBDA, cmd_deploy),
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
+    "homeline": (LAMBDA, cmd_homeline),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
@@ -801,6 +810,9 @@ def handler(event, context):
     if "calendar_notice" in event:
         import email_approval
         return email_approval.handle_notice(event["calendar_notice"])
+    if "homeline_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["homeline_proposal"], "homeline")
     if "repo_proposal" in event:
         import repo_create
         return repo_create.handle_proposal(event["repo_proposal"])

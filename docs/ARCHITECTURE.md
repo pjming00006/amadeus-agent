@@ -288,6 +288,41 @@ flowchart LR
   each server is registered in; `agentctl status` and Telegram `/host` show one `MCP:` line. Idle servers don't
   count as activity for the idle auto-stop.
 
+### Browser home line (optional)
+
+Many sites block AWS addresses (Reddit: 403 "blocked by network security"). The home line lets the browser MCP
+server retry such a page once through a small proxy on the owner's Mac, so the site sees the owner's home IP.
+Details and limits: [MCP.md, Home line](MCP.md#home-line-optional); setup: README "Browser home line".
+
+```mermaid
+flowchart LR
+  chromium["Chromium<br/>(fresh context, one page)"] --> front["sandbox_net.Proxy<br/>public addresses only, :80/:443"]
+  front -->|"CONNECT + token"| ts["tailscale0<br/>(host: tag:ra-host, shields up)"]
+  ts -->|"WireGuard"| mac["Mac: home_proxy.py<br/>Tailscale IP only, host IP + token,<br/>session window, caps,<br/>public destinations only"]
+  mac --> site["the site<br/>(sees the home IP)"]
+  budget["home_line.py: switch, budget,<br/>grants, 1.5 s health check"] -.-> front
+  budget -->|"outbox file"| spool["remote-agent-home-line.path<br/>→ root ra-homeline --spool"]
+  spool --> act["activity log"]
+  spool -->|"over budget"| card["Telegram: Open … via the home line?<br/>Approve / Discard"]
+```
+
+- **Direct first, one page**: only a `browser_open` that came back `Blocked by site` is retried, and only that URL;
+  the copy is text and links only (no clicks on it, no typing). Every result that used it says so, and the agent
+  tells the owner.
+- **Who decides**: the switch (`/homeline on|off`, Lambda-signed, root-applied, `/var/lib/ra-homeline/switch.json`,
+  off by default) and approvals (`grants.json`, single use) are root's; the budget (2 per MCP session, 5 per day)
+  is the browser unit's own state, which the agent can't write. The token is root's
+  (`/srv/agent/secrets/home-line/`) and the browser unit's (systemd credential): the agent can reach the Mac's port
+  over the tailnet but can't use the proxy.
+- **Setup over SSM without secrets in the clear**: `make home-line-setup` (laptop) agrees on a key with root by
+  Diffie-Hellman (`ra_common/sealed.py`), both derive the proxy token from it, and the Tailscale auth key travels
+  sealed; the host joins as `tag:ra-host` with `--shields-up`, `--accept-dns=false`, `--accept-routes=false` and
+  deletes the used key. Nothing is put in SSM Parameter Store (which the host role, and so the agent, can read).
+- **Fail fast**: Mac off, asleep, Tailscale or the proxy stopped: a 1.5 s connect fails and the block is returned as
+  before, plus `Home line offline`.
+- **Tailscale ACL** (owner's admin console): only `tag:ra-host` → the Mac's address on the proxy port; no rule
+  with `tag:ra-host` as a destination (the host's shields-up refuses inbound anyway).
+
 ### Skills
 
 Skills (a folder with `SKILL.md` + optional `scripts/`, loaded by the CLI when a request matches the
@@ -2268,6 +2303,7 @@ flowchart LR
 | `remote-agent-chat` (Telegram bridge) | every deploy; it only interrupts a Telegram reply in progress |
 | `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker exits by itself after the job if its code changed |
+| `remote-agent-home-line.path` (browser home line outbox) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-homeline`. `ra-homeline --install` restarts `ra-mcp@browser` only when the home line's drop-in or credential changed |
 | `ra-mcp@<name>` (shared MCP servers, [MCP.md](MCP.md)) | when that server's entry, pins or the unit template changed, or it wasn't running; removed/disabled servers are stopped. New chats, tasks and jobs see a newly registered server right away; an open Remote Control session after you start a new one |
 | `remote-agent` (agent, Remote Control sessions) | if it wasn't running, or when the hostname, the config, its own unit (`systemd/remote-agent.service`) or the active provider's `provider.sh` changed (other units don't count). If the agent was active in the last 10 minutes, the restart is deferred: `/run/remote-agent/restart-pending` (shown by `make status` and `/host`), and the 5-minute idle-check restarts it once the agent has been quiet for 10 minutes. `make deploy NOW=1` / `/deploy <sha> now` restart right away |
 
@@ -2354,8 +2390,9 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only), add events to the activity bucket (`s3:PutObject` on `events/*` only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, read `/deploy` build logs, list and read the activity bucket | read the webhook or Shortcut secrets or the email approval key (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs; these seven scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
+| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off` (these eight scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
+| Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN or the tailnet (the Mac refuses non-public destinations), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
 | MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
 | Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
@@ -2391,6 +2428,7 @@ us-west-2, on-demand prices, November 2026.
 | CodeBuild (Telegram `/deploy`, ARM small) | ≈ $0.003/build-minute, ~5 min per deploy | per deploy (≈ 2¢) |
 | EBS snapshots of the data volume (DLM daily, keep 7) | $0.05/GB-month of stored, changed blocks (incremental) ≈ **$0.25–0.75/mo** | always (once applied) |
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
+| Tailscale (browser home line, optional): free Personal plan; tailscaled on the host ≈ 30 MB RAM; traffic goes out the host's normal egress (direct UDP or Tailscale's DERP relays over 443) | free | — |
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), Calendar API (`ra-calendar`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
@@ -2442,6 +2480,11 @@ passes $25 and $50 in a month.
 | Apps with secrets: manifests | `host/apps/<app>.json` in the repo → `/opt/remote-agent/apps` | you (PR + deploy) |
 | Apps with secrets: secrets, pinned SHA, requests, read-only deploy key, run log | `/srv/agent/secrets/apps/<app>/` (app user 0600), `/srv/agent/secrets/ra-app/` (root 0700) | `make app-secret`, `make app-add`; pins and applies by your Telegram tap |
 | Apps with secrets: bare repo, venvs, data dir | `/srv/agent/apps/<app>/` (`root:ra-app-<app>` 0750; `data/` the app user's) | `ra-app` (`update`, approvals, runs); dirs by `agentctl install` |
+| Browser home line: config, proxy token, DH key, approval requests, audit log | `/srv/agent/secrets/home-line/` (root 0700) on the EBS volume | `make home-line-setup` (`ra-homeline --setup`), `ra-homeline --spool` |
+| Browser home line: switch, approved URLs (root 0644; the browser reads them) | `/var/lib/ra-homeline/` (root volume: a rebuilt host starts with the home line off) | `/homeline on\|off`, Approve taps (`ra-homeline --approval`) |
+| Browser home line: budget, outbox | `/var/lib/ra-mcp/browser/` (the browser unit's state dir) | the browser MCP server |
+| Browser home line: Tailscale node state | `/var/lib/tailscale/` (root volume) | `tailscale up` in `ra-homeline --install` |
+| Home proxy on the Mac: config + token, code copy, log | `~/Library/Application Support/remote-agent-home-proxy/`, `~/Library/Logs/remote-agent-home-proxy.log`, `~/Library/LaunchAgents/com.remote-agent.home-proxy.plist` | `make home-line-setup`, `make home-proxy-install` (on the Mac) |
 | MCP server registry (which servers, pins, tool allow/deny) | `host/mcp/` in the repo → `/opt/remote-agent/mcp` | you ([MCP.md](MCP.md)) |
 | MCP server builds (Node, bridge, packages) | `/opt/ra-mcp/` (root-owned; root volume, rebuilt by `agentctl install` if lost) | `agentctl install` (`lib/mcp_runtime.py`) |
 | MCP server secrets (only servers that list `secrets`) | `/srv/agent/secrets/mcp/<name>.env` (root 600) | you (`make shell`) |

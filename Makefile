@@ -12,7 +12,7 @@ RUFF       := $(VENV)/bin/ruff
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
 # A host/bin file that is neither fails validate instead of going unchecked.
 HASH      := \#
-LINT_FILES = $(wildcard host/bin/* host/lib/* host/rootlib/*/* host/providers/*/* host/mcp/servers/*/* scripts/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
+LINT_FILES = $(wildcard host/bin/* host/lib/* host/rootlib/*/* host/providers/*/* host/mcp/servers/*/* scripts/* laptop/*/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
 lint_kind  = $(shell for f in $(LINT_FILES); do [ -f "$$f" ] || continue; case "$$f" in \
                (*.sh) k=sh ;; (*.py) k=py ;; \
                (*) case "$$(head -n1 "$$f")" in ('$(HASH)!'*python*) k=py ;; ('$(HASH)!'*sh | '$(HASH)!'*sh' '*) k=sh ;; (*) k=other ;; esac ;; esac; \
@@ -159,6 +159,21 @@ wake-logs: host-ids ## Recent wake bot logs
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
 	  | tr '\t' '\n' | grep -vE '^(START|END|REPORT|Duration|Billed|Memory|Max Memory|Init Duration|$$)'
 
+##@ Browser home line (README: "Home line"; run these on the Mac that runs the proxy)
+# Pairs the host with this Mac's proxy over SSM (Diffie-Hellman: the token and the Tailscale auth key never
+# cross in the clear) and joins the host to your tailnet; then writes the Mac proxy's config.
+home-line-setup: host-ids ## Join the host to your tailnet + pair it with this Mac's home-line proxy (asks for an auth key)
+	./scripts/home-line-setup.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID)
+
+home-proxy-install: ## On the Mac: install/update the home-line proxy (launchd agent, starts at login)
+	./laptop/home-proxy/home-proxy.sh install
+
+home-proxy-uninstall: ## On the Mac: stop and remove the home-line proxy (PURGE=1 also deletes its token)
+	PURGE=$(PURGE) ./laptop/home-proxy/home-proxy.sh uninstall
+
+home-proxy-status: ## On the Mac: is the home-line proxy running, its config (no token), last log lines
+	./laptop/home-proxy/home-proxy.sh status
+
 ##@ Telegram /deploy (one-time; README: "Deploying from Telegram")
 # The SSM path comes from envs/deployer, which exists before Telegram deploys are enabled in prod.
 DEPLOY_PREFIX = $(shell $(TF_ENV) $(TERRAFORM) -chdir=terraform/envs/deployer output -raw parameter_prefix 2>/dev/null)
@@ -199,4 +214,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync deploy-allow lock fmt validate test help
+.PHONY: home-line-setup home-proxy-install home-proxy-uninstall home-proxy-status host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync deploy-allow lock fmt validate test help
