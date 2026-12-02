@@ -1,15 +1,25 @@
 #!/usr/bin/env python3
 """Claude Code tool trace hook: one tool event per tool call (lib/tracing.py, docs/ARCHITECTURE.md "Tracing").
 
-  tool_hook.py hook                    PreToolUse / PostToolUse / PostToolUseFailure (JSON on stdin)
-  tool_hook.py install SETTINGS.json   add the three hooks to the account's settings.json (idempotent;
+  tool_hook.py hook                    one of EVENTS below (JSON on stdin)
+  tool_hook.py install SETTINGS.json   add the hooks to the account's settings.json (idempotent;
                                        every other key and hook is kept). provider_install runs it
   tool_hook.py uninstall SETTINGS.json remove them again (agent_settings.tool_trace = "off")
 
-PreToolUse writes the call's start time to <traces>/tools/.pending/<tool_use_id>; PostToolUse (success)
-or PostToolUseFailure (error) writes the event to <traces>/tools/YYYY-MM-DD.jsonl, with duration_ms from
-Claude's own `duration_ms` if it sent one, else from the start marker. Calls that never finish (denied,
-session killed) leave a marker and no event; `tracing.py prune` removes markers after a day.
+PreToolUse writes the call's start marker to <traces>/tools/.pending/<tool_use_id> (start time plus the
+event's metadata: session, tool name, kind, meta); PostToolUse (success) or PostToolUseFailure (error)
+takes it and writes the event to <traces>/tools/YYYY-MM-DD.jsonl, with duration_ms from Claude's own
+`duration_ms` if it sent one, else from the marker. Calls that never get a result are written down too:
+  PermissionDenied     auto mode's classifier refused the call: outcome "denied", reason "classifier", at
+                       once; the marker stays as a "done" stub so a later PostToolUseFailure isn't counted twice
+  PermissionRequest    a permission prompt came up: the marker notes it ("asked")
+  Stop / SubagentStop  the (sub)agent's turn is over, so its calls that still have a marker never ran:
+                       "denied", reason "permission" (a prompt nobody approved) or "blocked" (a deny rule or
+                       another hook stopped it before any prompt)
+  SessionEnd           whatever this session still has: "unfinished"
+Markers of sessions that died without SessionEnd become "unfinished" events after 6 h (`tracing.py
+flush-pending`, from agentctl's idle-check, as the agent); `tracing.py prune` (root) deletes what is left
+after a day.
 
 Metadata only (the privacy rule): tool name, program names for Bash (never arguments), extension and path
 depth for file tools, the MCP server and tool, sizes in characters. RA_TRACE_ID is the request's trace id
@@ -23,26 +33,26 @@ missing for a moment during a deploy). Stdlib only, runs as `python3 -I`.
 import json
 import os
 import pathlib
-import re
 import shlex
 import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
+EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure", "PermissionRequest", "PermissionDenied", "Stop",
+          "SubagentStop", "SessionEnd")
 MARKER = "tool_hook.py hook"  # how install recognises its own handlers
 TIMEOUT_S = 10
 FILE_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS"}
 SHELL_TOOLS = {"Bash", "BashOutput", "KillShell", "KillBash", "PowerShell"}
 WEB_TOOLS = {"WebFetch", "WebSearch"}
 AGENT_TOOLS = {"Task", "Agent"}
-PENDING_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
 
 def _tracing():
     sys.path.insert(0, str(HERE.parent.parent / "lib"))
+    import tool_markers
     import tracing
-    return tracing
+    return tracing, tool_markers
 
 
 def kind_of(tool_name):
@@ -85,45 +95,67 @@ def meta_of(tr, tool_name, tool_input, data):
     return meta
 
 
-def _pending(tr, tool_use_id):
-    if not isinstance(tool_use_id, str) or not PENDING_ID.fullmatch(tool_use_id):
-        return None
-    return tr.base_dir() / tr.PENDING / tool_use_id
+def marker_of(tr, data):
+    """The start marker for this call: metadata only (the same fields the tool event will carry)."""
+    tool_name = data.get("tool_name")
+    return {"ns": time.monotonic_ns(), "at": int(time.time()), "provider": "claude",
+            "session_id": tr.safe_name(data.get("session_id"), tr.TOOL_USE_ID),
+            "agent_id": tr.safe_name(data.get("agent_id"), tr.TOOL_USE_ID),
+            "tool_name": tr.safe_name(tool_name, tr.TOOL_NAME), "kind": kind_of(tool_name),
+            "input_chars": tr.chars(data.get("tool_input")), "trace_id": tr.current_trace_id(),
+            "meta": meta_of(tr, tool_name, data.get("tool_input"), data)}
 
 
-def start(tr, data):
-    p = _pending(tr, data.get("tool_use_id"))
-    if p is None:
+def start(tr, mk, data):
+    mk.write_marker(data.get("tool_use_id"), marker_of(tr, data))
+
+
+def asked(tr, mk, data):
+    """PermissionRequest: note on the marker that a prompt came up (for the verdict at Stop)."""
+    tool_use_id = data.get("tool_use_id")
+    marker = mk.read_marker(tool_use_id)
+    if marker is not None and not marker.get("done"):
+        mk.write_marker(tool_use_id, {**marker, "asked": True})
+
+
+def denied(tr, mk, data):
+    """PermissionDenied (auto mode's classifier): the event now; a "done" stub keeps a later
+    PostToolUseFailure for the same call from writing a second one. The classifier's reason text is
+    content and is never stored."""
+    tool_use_id = data.get("tool_use_id")
+    marker = mk.read_marker(tool_use_id) or marker_of(tr, data)
+    if marker.get("done"):
         return
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.write(fd, str(time.monotonic_ns()).encode())
-    finally:
-        os.close(fd)
+    mk.write_marker_event(tool_use_id, marker, "denied", "classifier")
+    mk.write_marker(tool_use_id, {**marker, "done": True, "at": int(time.time())})
 
 
-def started_ms_ago(tr, tool_use_id):
-    """Milliseconds since PreToolUse for this call (and removes its marker), or None."""
-    p = _pending(tr, tool_use_id)
-    if p is None:
-        return None
-    try:
-        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            raw = os.read(fd, 64)
-        finally:
-            os.close(fd)
-        os.unlink(p)
-        return max(0, (time.monotonic_ns() - int(raw)) // 1_000_000)
-    except (OSError, ValueError):
-        return None
+def same_session(tr, data, *, agent=True):
+    sid = tr.safe_name(data.get("session_id"), tr.TOOL_USE_ID)
+    agent_id = tr.safe_name(data.get("agent_id"), tr.TOOL_USE_ID)
+    return lambda m, _age: bool(sid) and m.get("session_id") == sid and (not agent or m.get("agent_id") == agent_id)
 
 
-def finish(tr, data, failed):
+def stopped(tr, mk, data):
+    """Stop / SubagentStop: this agent's calls that never got a result were never run."""
+    mk.flush_markers(same_session(tr, data),
+                     lambda m: ("denied", "permission" if m.get("asked") else "blocked"))
+
+
+def ended(tr, mk, data):
+    """SessionEnd: anything this session still has is unfinished."""
+    mk.flush_markers(same_session(tr, data, agent=False), lambda _m: ("unfinished", "unfinished"))
+
+
+def finish(tr, mk, data, failed):
     tool_name = data.get("tool_name")
     tool_use_id = data.get("tool_use_id")
-    measured = started_ms_ago(tr, tool_use_id)
+    marker = mk.take_marker(tool_use_id)
+    if marker is not None and marker.get("done"):
+        return  # already written down (PermissionDenied)
+    measured = None
+    if marker is not None and isinstance(marker.get("ns"), int):
+        measured = max(0, (time.monotonic_ns() - marker["ns"]) // 1_000_000)
     duration = data.get("duration_ms")
     if not (isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0):
         duration = measured
@@ -147,12 +179,20 @@ def hook(stdin=None):
         data = json.loads((stdin or sys.stdin).read() or "{}")
         if not isinstance(data, dict):
             return 0
-        tr = _tracing()
+        tr, mk = _tracing()
         event = data.get("hook_event_name")
         if event == "PreToolUse":
-            start(tr, data)
+            start(tr, mk, data)
         elif event in ("PostToolUse", "PostToolUseFailure"):
-            finish(tr, data, event == "PostToolUseFailure")
+            finish(tr, mk, data, event == "PostToolUseFailure")
+        elif event == "PermissionRequest":
+            asked(tr, mk, data)
+        elif event == "PermissionDenied":
+            denied(tr, mk, data)
+        elif event in ("Stop", "SubagentStop"):
+            stopped(tr, mk, data)
+        elif event == "SessionEnd":
+            ended(tr, mk, data)
     except Exception as e:  # noqa: BLE001 (a trace must never break a tool call)
         try:
             print(f"tool_hook: warning: {e.__class__.__name__}: {e}", file=sys.stderr)

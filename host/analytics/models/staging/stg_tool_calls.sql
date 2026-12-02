@@ -1,4 +1,5 @@
--- One row per finished tool call (tools/; Claude hooks, Codex exec --json). Empty while tools/ has
+-- One row per tool call (tools/; Claude hooks, Codex exec --json): outcome ok | error | denied (never
+-- ran: reason classifier | permission | blocked) | unfinished (no result ever came). Empty while tools/ has
 -- no files. trace_id is NULL for Remote Control sessions and SSM shells: they count in the daily
 -- tool numbers but belong to no trace.
 {% set cols = trace_base_columns() -%}
