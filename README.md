@@ -713,8 +713,8 @@ deciding. Taps are owner-only and go to the activity log.
 | `/job ID` | details and the log tail |
 | `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
 
-One job at a time (more queue up), so there are at most two agent sessions: your chat and one job. Jobs run
-at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so both fit in t4g.small's RAM.
+One job at a time (more queue up; Sync jobs for conflicting PRs go first), so there are at most two
+agent sessions: your chat and one job. Jobs run at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so both fit in t4g.small's RAM.
 A deploy doesn't interrupt a running job ([what restarts](docs/ARCHITECTURE.md#6-shipping-changes)). While a job runs, idle
 auto-stop counts the host as busy.
 

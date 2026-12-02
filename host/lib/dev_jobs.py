@@ -4,6 +4,7 @@
 Runs on the host as the agent user, via remote-agent-jobs.service, separate from
 the Telegram chat bridge so chatting isn't blocked while a job runs. One job at a
 time: chat + one job = at most two agent sessions, which is what a t4g.small fits.
+Queue order (next_job): sync jobs (lib/pr_sync.py) first, then the rest, oldest first; never preempts the running job.
 
 A job (queued with bin/agent-dev):
   1. gets its own git worktree on a new agent/<slug>-<id> branch off the default branch;
@@ -129,6 +130,22 @@ def list_jobs():
     return sorted(jobs, key=lambda j: j.get("created", ""))
 
 
+def queue_order(jobs):
+    """Queued jobs in the order main() runs them: sync jobs (lib/pr_sync.py) first, oldest first within each."""
+    return sorted((j for j in jobs if j.get("status") == "queued"), key=lambda j: (not j.get("sync"), j.get("created", "")))
+
+
+def next_job(jobs):  # the job main() runs next, or None
+    return next(iter(queue_order(jobs)), None)
+
+
+def jobs_ahead(jobs, job_id):
+    """The jobs that run before queued job `job_id`: the running one, then the queued ones before it."""
+    queued = queue_order(jobs)
+    cut = next((n for n, j in enumerate(queued) if j.get("id") == job_id), len(queued))
+    return [j for j in jobs if j.get("status") == "running"] + queued[:cut]
+
+
 def request_cancel(job_id):
     job = load_job(job_id)
     if job["status"] in ("done", "failed", "cancelled"):
@@ -170,11 +187,11 @@ def telegram_command(text, tz_name=None):
 
 def jobs_summary(tz_name=None, now=None):
     """/jobs and agent-dev list: running, queued (with their place in line), the last few finished."""
-    jobs = list_jobs()  # oldest first: the queue order (main() runs queued[0])
+    jobs = list_jobs()
     if not jobs:
         return "🛠 Dev jobs\nNo jobs yet."
     running = [j for j in jobs if j.get("status") == "running"]
-    queued = [j for j in jobs if j.get("status") == "queued"]
+    queued = queue_order(jobs)  # the order main() runs them: sync jobs first
     finished = sorted((j for j in jobs if j not in running and j not in queued),
                       key=lambda j: j.get("finished") or j.get("created") or "", reverse=True)[:RECENT_FINISHED]
     cards = [job_card(j, now, tz_name) for j in running]
@@ -769,9 +786,9 @@ def main():
     ACTIVE_FILE.unlink(missing_ok=True)
     log("dev job worker up")
     while True:
-        queued = [j for j in list_jobs() if j["status"] == "queued"]
-        if queued:
-            run_job(queued[0], tg, default_chat)
+        job = next_job(list_jobs())  # only between jobs: a running job is never interrupted
+        if job:
+            run_job(job, tg, default_chat)
             # A deploy doesn't restart this worker mid-job; pick up new code between jobs.
             if code_hash() != started_with:
                 log("new code deployed; exiting so systemd restarts the worker")
