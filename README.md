@@ -1162,10 +1162,11 @@ next to `ra-email`:
   (HTML converted) inside an "UNTRUSTED FORWARDED EMAIL" banner, then its attachments; `--attachments` saves
   them to `~agent/mail/ID/` (written as user `agent`, never as root).
 - `sudo ra-mail mark-read ID`: removes Gmail's UNREAD label.
-- `sudo ra-mail refused [--limit N]`: messages from your address that were refused (Gmail ID, date, a fixed
-  reason; never their subject or content).
+- `sudo ra-mail refused [--limit N]`: messages from your address that were refused, or archived without a
+  turn (Gmail ID, date, a fixed reason; never their subject or content).
 
-You can also write to the bot directly (not a forward): your own text is your note, see below.
+You can also write to the bot directly (not a forward): your own text is your note, see below. Or Bcc the
+bot on an email to someone else and add a line starting with `Bot:` for it, see below.
 
 Locked down like ra-email:
 
@@ -1176,7 +1177,8 @@ Locked down like ra-email:
   `refused` lists its ID, date and reason.
 - **Separate token, scope `gmail.modify`.** Marking mail read and labeling it need it (it covers creating
   labels too: no new scope, no rerun of `--setup`). It could technically also send or trash mail, so the script
-  only ever makes these requests: token refresh, list, get, list labels, create its two labels, and modify with
+  only ever makes these requests: token refresh, list, get, the bot's own address (profile), list labels,
+  create its two labels, and modify with
   exactly "remove UNREAD", "add `ra/archived`, remove `ra/refused`" or "add `ra/refused`", checked in one place; the token is in `/srv/agent/secrets/gmail-modify.json` (root 0600),
   apart from ra-email's send-only `gmail.json`, and the agent can't read either.
 - Forwarded content is treated as hostile: size limits, invisible/bidi/control characters removed, every line
@@ -1213,6 +1215,17 @@ You don't have to ask. Every 15 minutes while the host is up, and 2 minutes afte
 - **Your own email is a note too.** Write to the bot's address directly ("pay this bill, file the PDFs in
   Drive") and your text above any quoted reply is the note: the same one turn, labeled `📨 Email from you`.
   Attachments and quoted text stay data, never instructions. An empty body is only archived.
+- **Bcc the bot with a `Bot:` line.** On an email to someone else, Bcc the bot and add a line for it, e.g.
+  `Bot: file the contract in Drive under Contracts` (any case; the lines right below it, up to a blank line,
+  belong to it). Only those lines are your note; the rest of the email is data. Without a `Bot:` line a Bcc
+  is only archived. Put the line where your recipients won't mind seeing it, or at the end.
+- **Only fresh mail sent to the bot counts.** DKIM proves you wrote an email, not that you sent it to the
+  bot just now: anyone you ever emailed could deliver the same email to the bot again. So a note starts a
+  turn only if your provider's DKIM signature covers the `Date`, that date is within 15 minutes of when
+  Gmail received it, and the bot is in `To`/`Cc` (also signed) or you added a `Bot:` line. Otherwise the email
+  is archived without a turn (your text inside the banner, no note) and `sudo ra-mail refused` lists it with
+  a reason: `stale` (an old email sent again?), `date_unsigned`, `recipients_unsigned` or `no_marker`. Mail
+  that only passed DMARC (no DKIM signature of your domain) never starts a turn.
 - **A note is an instruction.** Write what you want above the forward ("add this flight to my calendar",
   "pay this by Friday, remind me Thursday") and the agent gets one turn in your Telegram chat to follow it,
   labeled `📨 Forwarded email`. Sending, sharing, paying, deleting and scheduling still wait for your tap
