@@ -871,8 +871,26 @@ class SpoolApprovalTest(RootBase):
         self.assertEqual(list((self.state / rh.OUTBOX_NAME).iterdir()), [])
         (ev,) = [e for e in self.events() if e["source"] == "homeline"]
         self.assertEqual((ev["action"], ev["outcome"], ev["actor"]), ("open", "done", "agent"))
-        self.assertEqual(ev["subject"], "www.reddit.com via the home line (auto)")
-        self.assertEqual(ev["details"], {"how": "auto", "result": "opened", "today": 3})
+        self.assertEqual(ev["subject"], "www.reddit.com via the home line (auto, reported by the browser)")
+        self.assertEqual(ev["details"], {"how": "auto", "result": "opened", "today": 3, "reported_by": "browser"})
+
+    def test_a_claimed_approval_is_checked_against_roots_record(self):
+        """The browser's "how": "approved" is only believed when root's used-request record says the owner
+        approved that request for that site; otherwise the log says "approved-unverified"."""
+        self.spool("request-0123456789ab.json", {"kind": "request", "url": self.URL})
+        self.assertEqual(self.main("--spool")[0], 0)
+        (prop,) = [c["homeline_proposal"] for c in self.bot.calls if "homeline_proposal" in c]
+        self.tap(f"homeline:a:{prop['id']}:{prop['hash']}", self.api.calls[-1][1]["text"])
+        (body,) = self.queued
+        self.assertEqual(self.main("--approval", stdin=json.dumps(body["homeline_approval"]))[0], 0)
+        for i, rid in enumerate((prop["id"], "f" * 12)):  # the approved request, then one nobody approved
+            self.spool(f"use-01234567890{i}.json", {"kind": "use", "url": self.URL, "how": "approved",
+                                                    "outcome": "opened", "request": rid})
+        self.assertEqual(self.main("--spool")[0], 0)
+        uses = [e for e in self.events() if e["source"] == "homeline" and e["action"] == "open"
+                and e["outcome"] == "done"]
+        self.assertEqual([(e["request_id"], e["details"]["how"], e["details"]["reported_by"]) for e in uses],
+                         [(prop["id"], "approved", "browser"), ("f" * 12, "approved-unverified", "browser")])
 
     def test_request_tap_approve_grants_that_url_once(self):
         self.spool("request-0123456789ab.json", {"kind": "request", "url": self.URL})
