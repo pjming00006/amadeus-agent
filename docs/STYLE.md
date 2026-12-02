@@ -82,7 +82,7 @@ Reason: the hotel should have replied by then
 
 ### Approval previews (exception)
 
-ra-email / ra-drive / ra-calendar / ra-app / ra-repo approval previews and the `/sendas` menu are sent **without**
+ra-email / ra-drive / ra-calendar / ra-app / ra-repo / ra-homeline approval previews and the `/sendas` menu are sent **without**
 formatting entities: a tap only counts under the exact, byte-compared text. They use a question title with
 the request ID, `Label: value` lines, `⚠ ` warning lines and a closing line saying nothing happens until
 the tap:
@@ -131,6 +131,7 @@ Features:
 - 📨 a turn started by a forwarded email with the owner's note (its reply and conversation title)
 - 📁 Google Drive share request
 - 📅 Google Calendar change request (`ra-calendar`: add, move or delete an event)
+- 🏠 the browser's home line (`/homeline`, its status, "Open … via the home line?" approvals)
 - 📦 new GitHub repo request; 🧾 ra-app request (approve a verb)
 - 💡 the "why" line of a ranked card; 🥇 🥈 🥉 ranks (award-trip-search)
 

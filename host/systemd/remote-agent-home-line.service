@@ -1,0 +1,8 @@
+# Run by remote-agent-home-line.path; see there.
+[Unit]
+Description=remote-agent home line: record browser uses, show approval requests
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ra-homeline --spool
+TimeoutStartSec=120

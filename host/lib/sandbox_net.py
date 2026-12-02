@@ -28,7 +28,10 @@ The browser MCP server (host/mcp/servers/browser) opts into two more things thro
 because Chromium keeps idle keep-alive and CONNECT sockets in its pool and an ad-heavy page opens ~40
 hosts: idle_timeout (a relay with no bytes either way for that many seconds is closed, freeing its
 slot) and log_each_busy (the first busy refusal after every freed slot is logged, not just the
-proxy's first one, so the browser can tell the agent its connection limit was reached).
+proxy's first one, so the browser can tell the agent its connection limit was reached). It may also pass
+upstream, a function (host, port) -> a connected socket that already tunnels to host:port (the browser's
+home line, host/mcp/servers/browser/home_line.py): the address check above still runs first, then the
+connection goes through that hop instead of straight to the checked address. ra-sandbox passes neither.
 """
 
 import ipaddress
@@ -189,10 +192,12 @@ class Proxy:
     gives Chromium a 127.0.0.1 TCP one: host/mcp/servers/browser).
     idle_timeout: seconds without bytes either way after which an established relay is closed
     (None: never, ra-sandbox's default). log_each_busy: log the first busy refusal after each freed
-    slot instead of only the very first one (still not one line per refused connection)."""
+    slot instead of only the very first one (still not one line per refused connection).
+    upstream: (host, port) -> a socket already tunnelled to host:port, used instead of a direct connection
+    once the resolver allowed the target (None: direct, ra-sandbox's default)."""
 
     def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS,
-                 idle_timeout=None, log_each_busy=False):
+                 idle_timeout=None, log_each_busy=False, upstream=None):
         self.path = str(path) if path is not None else None
         self.log = log or (lambda line: None)
         self.resolver = resolver
@@ -203,6 +208,7 @@ class Proxy:
         self.idle_closed = 0  # relays closed by idle_timeout
         self.idle_timeout = idle_timeout
         self.log_each_busy = log_each_busy
+        self.upstream = upstream
         self._busy_logged = False  # with log_each_busy: logged since the last freed slot
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(max_connections)
@@ -299,6 +305,12 @@ class Proxy:
                 conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
             last = None
+            if self.upstream is not None:
+                addrs, sockaddr = [], ("upstream",)
+                try:
+                    upstream = self.upstream(host, port)
+                except (OSError, ValueError) as e:
+                    last = e
             for family, sockaddr in addrs:
                 try:
                     upstream = socket.socket(family, socket.SOCK_STREAM)

@@ -122,7 +122,7 @@ class CodexParserTest(unittest.TestCase):
         self.assertEqual(r["error"], "codex exited 2 without a reply")
 
 
-RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")'
+RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-homeline", "ra-sleep"]], decision="allow")'
 # ra-sandbox (no sudo) runs outside codex's sandbox too: it is its own bwrap sandbox, which can't nest.
 SANDBOX_RULE = 'prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 
