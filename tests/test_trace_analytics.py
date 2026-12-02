@@ -73,6 +73,7 @@ class ReportTextTest(unittest.TestCase):
                                                actions=0, action_counts=[], emails_sent_direct=0,
                                                emails_needing_approval=0, telegram_latency_p50_ms=None))
         self.assertIn("**Tool calls:** 0, 0 failed (n/a)", text)
+        self.assertNotIn("denied", text)
         self.assertNotIn("Top tools", text)
         self.assertNotIn("Emails needing approval", text)
         self.assertNotIn("Telegram reply time", text)
@@ -170,10 +171,10 @@ def action(ts, tid, act, outcome="ok", writer="root", **meta):
             "reason": None, "meta": meta}
 
 
-def tool(ts, tid, name, outcome="ok", kind="shell"):
+def tool(ts, tid, name, outcome="ok", kind="shell", reason=None):
     return {"v": 1, "ts": ts, "trace_id": tid, "type": "tool", "provider": "claude", "session_id": "s-" + (tid or "rc"),
             "tool_use_id": "toolu_x", "tool_name": name, "kind": kind, "duration_ms": 5, "outcome": outcome,
-            "reason": None, "input_chars": 1, "response_chars": 2, "meta": {"program": "ls"}}
+            "reason": reason, "input_chars": 1, "response_chars": 2, "meta": {"program": "ls"}}
 
 
 D1, D2, OLD = "2026-11-20T10:00:00.000-08:00", "2026-11-21T09:00:00.000-08:00", "2026-11-01T08:00:00.000-07:00"
@@ -217,7 +218,9 @@ FIXTURE = {
                                tool(d1(0), "t_00000000000000a1", "Read", kind="file")],
     "tools/2026-11-21.jsonl": [tool(d2(11), "t_00000000000000a5", "Edit", kind="file"),
                                tool(d2(12), "t_00000000000000a5", "Edit", kind="file"),
-                               tool(d2(50), None, "Bash")],
+                               tool(d2(50), None, "Bash"),
+                               tool(d2(14), "t_00000000000000a5", "Bash", outcome="denied", reason="classifier"),
+                               tool(d2(51), None, "Bash", outcome="unfinished", reason="unfinished")],
 }
 
 
@@ -287,17 +290,18 @@ class DbtModelsTest(unittest.TestCase):
         expect = {"traces": 6, "telegram_traces": 3, "scheduled_traces": 1, "dev_job_traces": 1, "turns": 6,
                   "turns_without_cost": 2, "input_tokens": 430, "output_tokens": 90, "cache_read_tokens": 1200,
                   "ok_turns": 4, "error_turns": 1, "limited_turns": 1, "fallback_turns": 1,
-                  "tool_calls": 6, "tool_errors": 1, "actions": 5, "actions_refused": 1, "emails_sent": 2,
+                  "tool_calls": 8, "tool_errors": 1, "tool_denied": 1, "tool_unfinished": 1, "actions": 5,
+                  "actions_refused": 1, "emails_sent": 2,
                   "emails_sent_direct": 1, "emails_needing_approval": 1, "files_sent": 1}
         self.assertEqual({k: m[k] for k in expect}, expect)
         self.assertAlmostEqual(m["cost_usd"], 2.0)
         self.assertAlmostEqual(m["usage_limit_rate"], 1 / 6)
         self.assertAlmostEqual(m["fallback_rate"], 1 / 6)
-        self.assertAlmostEqual(m["tool_failure_rate"], 1 / 6)
+        self.assertAlmostEqual(m["tool_failure_rate"], 1 / 8)
         self.assertAlmostEqual(m["email_approval_share"], 0.5)
         self.assertAlmostEqual(m["telegram_latency_p50_ms"], 10000)
         self.assertAlmostEqual(m["telegram_latency_p95_ms"], 28000)
-        self.assertEqual(m["top_tools"][0], ["Bash", 3, 1])
+        self.assertEqual(m["top_tools"][0], ["Bash", 5, 1])
         self.assertEqual(dict(m["action_counts"]), {"email.send": 2, "email.propose": 1, "tg.send_file": 1,
                                                     "drive.put": 1})
         self.assertEqual(m["costliest_day"], {"date": TODAY, "cost_usd": 1.9, "traces": 3})
@@ -307,7 +311,8 @@ class DbtModelsTest(unittest.TestCase):
         self.assertEqual(len(rows), 7)  # the old one too: the mart keeps every day
         dev = rows["t_00000000000000a5"]
         self.assertEqual((dev["entry"], dev["turn_count"], dev["outcome"], dev["duration_ms"], dev["tool_calls"]),
-                         ("dev_job", 2, "error", 150000, 2))
+                         ("dev_job", 2, "error", 150000, 3))
+        self.assertEqual((dev["tool_errors"], dev["tool_denied"]), (0, 1))
         self.assertAlmostEqual(dev["total_cost_usd"], 1.4)
         first = rows["t_00000000000000a1"]
         self.assertEqual((first["tool_errors"], first["emails_sent"], first["action_count"]), (1, 1, 1))
@@ -330,7 +335,7 @@ class DbtModelsTest(unittest.TestCase):
                                 "from marts.mart_daily_agent_metrics order by metric_date")
         self.assertEqual([r["metric_date"] for r in rows], ["2026-11-01", "2026-11-20", "2026-11-21"])
         self.assertEqual([r["turns"] for r in rows], [1, 3, 3])
-        self.assertEqual([r["tool_calls"] for r in rows], [0, 3, 3])
+        self.assertEqual([r["tool_calls"] for r in rows], [0, 3, 5])
         self.assertAlmostEqual(rows[2]["cost_usd"], 1.9)
         self.assertEqual(rows[1]["email_approval_share"], 0.0)  # only a direct send: 0 / 1 ...
         self.assertEqual(rows[2]["email_approval_share"], 1.0)  # ... the approved send isn't counted twice
@@ -339,9 +344,10 @@ class DbtModelsTest(unittest.TestCase):
         p = run_cli(self.base, "report", "--no-build", "--days", "7", "--today", TODAY)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, no agent call yet 1)", p.stdout)
+        self.assertIn("**Tool calls:** 8, 1 failed (12.5%), 1 denied, 1 unfinished", p.stdout)
         p = run_cli(self.base, "sql", "select count(*) as n from staging.stg_tool_calls")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("6", p.stdout)
+        self.assertIn("8", p.stdout)
         p = run_cli(self.base, "sql", "create table x as select 1")
         self.assertNotEqual(p.returncode, 0, "the sql command is read-only")
 

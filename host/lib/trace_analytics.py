@@ -202,7 +202,7 @@ def _rows(con, sql, params):
 SUMS = ("traces", "telegram_traces", "scheduled_traces", "dev_job_traces", "turns", "cost_usd",
         "turns_without_cost", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
         "ok_turns", "error_turns", "limited_turns", "aborted_turns", "fallback_turns", "tool_calls",
-        "tool_errors", "actions", "actions_refused", "actions_failed", "emails_sent", "emails_sent_direct",
+        "tool_errors", "tool_denied", "tool_unfinished", "actions", "actions_refused", "actions_failed", "emails_sent", "emails_sent_direct",
         "emails_needing_approval", "files_sent")
 
 
@@ -299,7 +299,12 @@ def format_report(m, warnings=0):
         lines.append(f"**All agent calls:** p50 {secs(m['latency_p50_ms'])}, p95 {secs(m['latency_p95_ms'])}")
     lines.append(f"**Usage limits:** {m['limited_turns']} calls ({pct(m['usage_limit_rate'])})")
     lines.append(f"**Fallback agent:** {m['fallback_turns']} calls ({pct(m['fallback_rate'])})")
-    lines.append(f"**Tool calls:** {m['tool_calls']}, {m['tool_errors']} failed ({pct(m['tool_failure_rate'])})")
+    tools = f"**Tool calls:** {m['tool_calls']}, {m['tool_errors']} failed ({pct(m['tool_failure_rate'])})"
+    if m.get("tool_denied"):
+        tools += f", {m['tool_denied']} denied"
+    if m.get("tool_unfinished"):
+        tools += f", {m['tool_unfinished']} unfinished"
+    lines.append(tools)
     if m["top_tools"]:
         lines.append("**Top tools:** " + ", ".join(f"{n} {c}" for n, c, _ in m["top_tools"]))
     if m["action_counts"]:

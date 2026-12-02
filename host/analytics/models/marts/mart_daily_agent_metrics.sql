@@ -68,7 +68,9 @@ tool_day as (
   select
     event_date as metric_date,
     count(*) as tool_calls,
-    count_if(outcome = 'error') as tool_errors
+    count_if(outcome = 'error') as tool_errors,
+    count_if(outcome = 'denied') as tool_denied,
+    count_if(outcome = 'unfinished') as tool_unfinished
   from tools
   group by event_date
 ),
@@ -118,6 +120,8 @@ select
   {{ safe_ratio('turn_day.fallback_turns', 'turn_day.turns') }} as fallback_rate,
   coalesce(tool_day.tool_calls, 0)::bigint as tool_calls,
   coalesce(tool_day.tool_errors, 0)::bigint as tool_errors,
+  coalesce(tool_day.tool_denied, 0)::bigint as tool_denied,
+  coalesce(tool_day.tool_unfinished, 0)::bigint as tool_unfinished,
   {{ safe_ratio('tool_day.tool_errors', 'tool_day.tool_calls') }} as tool_failure_rate,
   coalesce(action_day.actions, 0)::bigint as actions,
   coalesce(action_day.action_counts, map()) as action_counts,

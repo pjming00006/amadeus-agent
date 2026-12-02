@@ -83,7 +83,9 @@ host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...
 host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with
                             host/rootlib/ra_common/trace.py; tool events -> tools/ (tool_event, shell_programs),
-                            built by providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json);
+                            built by providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json),
+                            denied/unfinished calls too (lib/tool_markers.py: Claude's start markers in tools/.pending,
+                            turned into events at Stop/SessionEnd or by `tracing.py flush-pending`);
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
 host/lib/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
@@ -248,6 +250,13 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
   `activity_record` helper in root shell scripts. Add a test that the path records its event
   (tests/test_activity.py taps every `CALLBACKS` prefix). The agent may read the log, never write it: no host-side
   writer that runs as the agent, no host write access to the activity bucket.
+- **Tracing:** every new entry point or side-effecting path (Telegram command or button, Lambda path, `ra-*` tool,
+  `agent-*` CLI, job/task/turn type, timer) emits trace events in the right layer (docs/ARCHITECTURE.md "Tracing"):
+  a `turn` event per agent call (`tracing.write_turn`), an `action` event per side effect (`ra_common/trace.py` in
+  root tools, `tracing.write_action` as the agent), `tool` events per tool call (provider hooks / stream
+  tracers), including refused, denied and unfinished ones. Pass the trace id through (`RA_TRACE_ID`, kept through
+  sudo), metadata only (names, counts, sizes, fixed reason codes; never arguments, text or file names), and add a
+  test that the path writes its event.
 
 ## Where code goes
 Shared helpers already exist; use them, and extend the shared one when it's missing something. Don't copy-paste
@@ -290,6 +299,9 @@ this repo's details for them (and for anyone writing a PR here).
   `systemd/remote-agent.service` restarts the agent service and needs a restart note (other units don't);
   Terraform IAM changes for prod roles may need the deployer boundary and a laptop `make apply ENV=deployer`;
   docs-only changes need no deploy.
+- **Reviewers** also check the Tracing convention: a new entry point or side-effecting path without its trace
+  event (or one that records content, or drops the trace id) is a finding, as is a path whose refusals or
+  failures leave no event.
 - Jobs never deploy, apply Terraform or start/stop the host (Guardrails below).
 
 ## Guardrails

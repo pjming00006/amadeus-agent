@@ -40,8 +40,9 @@ provider_install() {
   claude_tool_hooks || echo "warning: couldn't set up the tool trace hooks (non-fatal)" >&2
 }
 
-# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): PreToolUse/PostToolUse/
-# PostToolUseFailure hooks running tool_hook.py, added to the account's settings.json with every
+# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): tool_hook.py on PreToolUse/PostToolUse/
+# PostToolUseFailure plus PermissionRequest/PermissionDenied/Stop/SubagentStop/SessionEnd (denied and
+# unfinished calls), added to the account's settings.json with every
 # other key kept (idempotent). install runs on the main account; a alt account's settings.json
 # is a symlink to it (provider_account_setup), so both accounts and Remote Control get them.
 # agent_settings.tool_trace = "off" takes them out again.

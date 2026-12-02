@@ -317,7 +317,8 @@ ensure_apps() {
 #   tools/    agent 0755: one event per tool call (providers/claude/tool_hook.py, providers/codex/tool_trace.py)
 #   warehouse/ agent 0755: the DuckDB file + dbt target/logs of `agentctl traces` (lib/trace_analytics.py);
 #             rebuilt from the JSONL on every build, never pruned (a few MB)
-# Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install.
+# Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install (stale tool markers are
+# flushed into events first, as the agent).
 TRACES_DIR=/srv/agent/traces
 TRACE_KEEP_DAYS=90
 ensure_traces() {
@@ -333,6 +334,11 @@ ensure_activity() {
 }
 prune_traces() {
   [ -d "$TRACES_DIR" ] || return 0
+  # As the agent first: start markers of calls that never got a result (session killed mid-call) become
+  # "unfinished" tool events after 6 h; root's prune below only deletes what is left after a day.
+  # shellcheck disable=SC2016 # expanded by the agent-user shell
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/tracing.py" flush-pending --base "$2" >/dev/null' "$RA_ROOT" "$TRACES_DIR" ||
+    log "warning: flushing stale tool markers failed"
   python3 -I "$RA_ROOT/lib/tracing.py" prune --base "$TRACES_DIR" --keep-days "$TRACE_KEEP_DAYS" >/dev/null ||
     log "warning: pruning old trace files failed"
 }

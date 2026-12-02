@@ -64,6 +64,7 @@ tool_agg as (
     trace_id,
     count(*) as tool_calls,
     count_if(outcome = 'error') as tool_errors,
+    count_if(outcome = 'denied') as tool_denied,
     sum(duration_ms) as tool_duration_ms
   from tools
   group by trace_id
@@ -107,6 +108,7 @@ select
   turn_agg.provider_duration_ms,
   coalesce(tool_agg.tool_calls, 0)::bigint as tool_calls,
   coalesce(tool_agg.tool_errors, 0)::bigint as tool_errors,
+  coalesce(tool_agg.tool_denied, 0)::bigint as tool_denied,
   tool_agg.tool_duration_ms,
   coalesce(action_agg.action_count, 0)::bigint as action_count,
   coalesce(action_agg.action_counts, map()) as action_counts,
