@@ -1599,11 +1599,13 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
 | `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
-| `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call; `.pending/` holds Claude's start markers |
+| `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
-(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Prune
+(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Before
+that, the same two run `tracing.py flush-pending` as the agent: markers older than 6 h become `unfinished` tool
+events, so a call is never dropped silently (root's prune only deletes, it never writes into agent dirs). Prune
 runs as root on agent-owned dirs, so it opens each directory with `O_NOFOLLOW` and works only fd-relative
 (regular files with the expected names): swapping a dir for a symlink can't point it anywhere else. A failed write never breaks anything: the bridge, job or tool goes on and prints one
 warning to stderr (the tool's exit code is unchanged).
@@ -1655,16 +1657,16 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`.
 
-**Tool event** (`type: "tool"`), one per finished tool call, in `tools/`:
+**Tool event** (`type: "tool"`), one per tool call, in `tools/`: finished, denied, or given up on:
 
 | Field | Meaning |
 |---|---|
-| `v`, `ts`, `trace_id`, `type` | 1, when the call finished, the request's id (null in Remote Control sessions and SSM shells), `"tool"` |
+| `v`, `ts`, `trace_id`, `type` | 1, when the call finished (or was found denied / unfinished), the request's id (null in Remote Control sessions and SSM shells), `"tool"` |
 | `provider`, `session_id` | `claude` \| `codex`; the CLI's conversation id, the same as the turn event's `session_id` |
 | `tool_use_id` | Claude's `toolu_…` id; Codex's item id (`item_3`, unique within a session only) |
 | `tool_name`, `kind` | the CLI's tool name (`Bash`, `Edit`, `mcp__nitan__discourse_search`; Codex: `command_execution`, `file_change`, `web_search`, `mcp__<server>__<tool>`); `shell` \| `file` \| `mcp` \| `web` \| `agent` \| `other`, so both CLIs can be counted together |
-| `duration_ms` | Claude: its own `duration_ms` if the hook input has one, else PostToolUse minus PreToolUse; Codex: `item.started` to `item.completed` (null if there was no start item) |
-| `outcome`, `reason` | `ok` \| `error` (Claude: PostToolUseFailure or an interrupted Bash; Codex: failed status, non-zero exit code or an MCP error); reason `interrupted`, `declined` (Codex's approval policy) or null |
+| `duration_ms` | Claude: its own `duration_ms` if the hook input has one, else PostToolUse minus PreToolUse; Codex: `item.started` to `item.completed` (null if there was no start item); null for `denied` and `unfinished` |
+| `outcome`, `reason` | `ok` \| `error` (Claude: PostToolUseFailure or an interrupted Bash; Codex: failed status, non-zero exit code or an MCP error; reason `interrupted` or null) \| `denied` (never ran; reason `classifier`: auto mode's classifier (Claude's PermissionDenied hook), `permission`: a permission prompt nobody approved (Claude) or Codex's approval policy declined it, `blocked`: no result and no prompt, so a deny rule or another hook stopped it (Claude, decided at Stop)) \| `unfinished` (reason `unfinished`: started, no result ever came: session ended or killed mid-call, Codex stream ended before `item.completed`). Reasons are fixed codes; the classifier's or user's text is never stored. Events before this change may have Codex's old reason `declined` with `error` |
 | `input_chars`, `response_chars` | size of the tool input (JSON) and of the response / error / command output in characters; never the text |
 | `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call |
 
@@ -1684,12 +1686,18 @@ Known limits: commands inside `$(…)`/backticks aren't listed; a real program n
 expects a command (e.g. a `case` pattern that happens to be `ls`) would be recorded as that program, never as
 any other word. Grep/Glob patterns, WebFetch URLs and search queries are content and are not stored.
 
-- **Claude:** `providers/claude/tool_hook.py`, a PreToolUse + PostToolUse + PostToolUseFailure hook (matcher
-  `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
+- **Claude:** `providers/claude/tool_hook.py` (markers: `lib/tool_markers.py`), a hook on PreToolUse, PostToolUse, PostToolUseFailure,
+  PermissionRequest, PermissionDenied, Stop, SubagentStop and SessionEnd (matcher `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
   own handler is added or updated, everything else stays; `agent_settings.tool_trace = "off"` takes it out). A
   alt account's `settings.json` is a symlink to it, so every account and Remote Control session gets it. Pre
-  writes the start time to `tools/.pending/<tool_use_id>`, Post writes the event and removes the marker; a call
-  that never finishes (permission denied, session killed) leaves only a marker. It prints nothing, exits 0 on any
+  writes a start marker to `tools/.pending/<tool_use_id>` (start time plus the event's metadata: session,
+  subagent id, tool name, kind, meta; never input), Post takes it and writes the event. Calls without a result
+  are written down from their marker: PermissionDenied writes `denied`/`classifier` at once (and leaves a `done`
+  stub so a later PostToolUseFailure isn't counted twice); PermissionRequest notes "asked" on the marker; Stop
+  (and SubagentStop for a subagent's calls) turns the agent's leftover markers into `denied` (`permission` if a
+  prompt came up, else `blocked`); SessionEnd turns the session's rest into `unfinished`, and `flush-pending`
+  catches sessions that died without one. A Post that never fired because the hook itself failed would read
+  as `blocked`: a known limit. It prints nothing, exits 0 on any
   error and the settings command ends in `|| true`, so a trace can never block or fail a tool call (Python's
   exit 2 would block one, e.g. while a deploy swaps `/opt/remote-agent`). About 55 ms per hook run, mostly Python
   startup.
