@@ -506,7 +506,7 @@ class TemporaryAllowTest(EmailBase):
         code, result, _ = self.approve(self.token(did, dh, text, action="allow"))
         self.assertEqual(code, 0, result)
         self.assertEqual(list(ra.load_temp_allowlist()), [HOTEL])
-        self.assertIn(f"Allowed until", result["text"])
+        self.assertIn("Allowed until", result["text"])
         self.assertNotIn(other, result["text"].split("Allowed until")[1])
 
     def test_only_cc_external_offers_no_allow(self):
