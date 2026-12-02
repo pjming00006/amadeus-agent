@@ -694,17 +694,28 @@ flowchart LR
   sender-controlled values (`smtp.mailfrom`, `header.i`, the SPF comment), so the parser fails closed: any `"` or
   `\`, unbalanced parentheses, a result piece that isn't exactly `method=result ptype.prop=value…` (known ptypes,
   plain token values), spf/dmarc/arc reported twice, a repeated property, an authserv-id with a version, or a
-  dmarc result other than pass/none means "not verified". Comments are stripped before parsing, so
+  dmarc result other than pass/none means "not verified". The one quoted string allowed is Gmail's
+  `header.b="<base64>"` (the DKIM signature prefix, quoted when it has `+` or `/`): a whole token, only
+  `[A-Za-z0-9+/=]` inside, so unquoting it can't move a `;`, `(` or quote; every other quote still fails.
+  Comments are stripped before parsing, so
   `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
   `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
+- **Refusals are visible, never their content.** `list` and `archive` record each refusal in root's
+  `mail-refused.json` (Gmail id, Gmail's date, a fixed reason code: `REFUSALS`) and in the run's action event
+  (`meta.refused`); `ra-mail refused` prints them for the agent. verify()'s detail, which can echo a token of a
+  malformed header, stays in `mail.log`. Subjects, names and bodies of refused mail are never recorded.
 - **Forwarded content is hostile input.** The body is split at the earliest forward boundary: Gmail's
   "---------- Forwarded message ---------", "-----Original Message-----", Apple Mail's "Begin forwarded message:",
   Outlook web's underscore line before a From: block, or a bare From: + Date:/Sent:/Subject: block; else the
   `message/rfc822` attachments (up to 5 shown, the rest counted) follow the body. The text above is shown as the
   owner's note only if it contains no separator or quote line and no `Label: …@domain` line (signs of a forward in
   a format ra-mail doesn't know, which would put a third party's text outside the banner); otherwise the whole
-  body is shown as untrusted. The agent instructions call the note context, not instructions: commands come only
+  body is shown as untrusted. With no boundary and nothing attached as a message, it is the owner's own email
+  (`direct_email`): from a text/plain body only, the text above the first reply-quote line (an "On … wrote:"
+  attribution, also wrapped over two lines or in a few other languages, or a `>` line; a short paragraph ending in
+  `:` right above `>` lines goes with the quote) is the note if it passes the same separator / `Label: …@domain`
+  check; the quoted part goes inside the banner. The agent instructions call the note context, not instructions: commands come only
   from chat or a scheduled task's prompt. The forwarded headers are labelled unverified and each forwarded email
   goes inside an `UNTRUSTED FORWARDED EMAIL` banner with every line prefixed `| ` (it can't fake the end marker). HTML becomes text via `html.parser` (scripts/styles dropped). Invisible, bidi, control and
   terminal-escape characters are removed (ra-email's `hidden_char` rule). Caps: 30 MB message, 48 MB response, 100 KB
@@ -733,9 +744,9 @@ flowchart LR
   svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)"| gm["gmail.googleapis.com"]
   svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
   wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
-  svc -->|"noted forwards, one file per run"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
-  spool -->|"mail_turns.tick after each SQS poll"| bridge["chat bridge<br/>one task-like turn"]
-  bridge --> tg["owner's Telegram chat<br/>📨 Forwarded email"]
+  svc -->|"noted emails, one file per run;<br/>refusal heads-ups (.notice.json)"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
+  spool -->|"mail_turns.tick after each SQS poll"| bridge["chat bridge<br/>one task-like turn · notices"]
+  bridge --> tg["owner's Telegram chat<br/>📨 Forwarded email · 📨 Email from you<br/>❌ Email refused"]
 ```
 
 - **Same code paths, no new access.** `archive` is a fourth command of the same root script: the same
@@ -753,7 +764,9 @@ flowchart LR
   directory is complete. Gmail trouble mid-run keeps what was done and retries the rest next run; at most 25
   messages per run, oldest first.
 - **Owner's note → one turn.** Only the note ra-mail trusts (`find_forward`: text above a recognised boundary
-  that doesn't look like forwarded content) counts; with none it is archive-only. Noted forwards of one run go
+  that doesn't look like forwarded content, or the owner's own text in a direct email, `"kind": "direct"`)
+  counts; with none it is archive-only. A direct email's note rests on the same Google DKIM/DMARC check of the
+  owner's address as a forward's note. Noted forwards of one run go
   into one spool file in `/srv/agent/mail-turns/` (root-owned, group `agent` read-only: the agent can't forge
   an "owner's note"). The bridge (`lib/mail_turns.py`) queues each new file once (`mail-turns.json` in its
   state dir, recorded before the turn runs) as a task-like turn through `lib/unattended_turn.py`, the same code
@@ -767,6 +780,14 @@ flowchart LR
   already there gets none), none for forwards older than 7 days or already read with `show`, none on the first
   run (backfill), at most 10 forwards per prompt, spool files older than 3 days skipped and 7 days removed. Only
   the owner's own DKIM-verified mail qualifies, and nothing the agent sends is From the owner.
+- **Refusal heads-up.** A refused message whose single From is the owner's address (maybe spoofed) gets one
+  `<time>-<hex>.notice.json` in the same spool: Gmail id, Gmail's date and the fixed reason text, nothing the
+  sender wrote. The bridge sends it to the owner as `❌ Email refused` (recorded as done first), never as a turn.
+  At most 3 in any 24 h (root state), each id once, none on the first run, for re-checks or for mail older than
+  7 days.
+- **Re-check.** Refused ids are marked done and not fetched again. When the verification rules change,
+  `RECHECK_VERSION` goes up and the next run re-queues, once, the ids done in the last 7 days that are still
+  unread in Gmail (archived ones are marked read); they get a turn only when under an hour old, and no heads-up.
 - **Idle stop.** A monotonic timer: it never wakes a stopped host, and mail that arrived meanwhile is archived
   2 minutes after the next boot. The archive run writes no agent transcripts and never the bridge's
   `last-turn.json`, so it isn't activity. A note's turn is queued like a scheduled task (`on_task_queued`), so
