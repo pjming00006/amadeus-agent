@@ -14,8 +14,10 @@ decide() checks, in order:
 4. The budget, kept in this unit's state dir (STATE_DIR, survives restarts; the agent can't write it): at most
    PER_SESSION automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
    session) and PER_DAY per local day (TZ_NAME). Charged before the load, so a failed load still counts.
-5. Over budget: an owner approval for exactly this URL (GRANTS_FILE, root-written by ra-homeline after the tap,
-   single use, used ids kept here), else a new approval request through the outbox (one per URL per
+5. An owner approval for exactly this URL (GRANTS_FILE, root-written by ra-homeline after the tap, single use,
+   used ids kept here) is used first, so an approved open never counts against the automatic budget (the
+   approving tap usually comes in a new turn, i.e. a new MCP session with budget left). Over budget and no
+   approval: a new approval request through the outbox (one per URL per
    REQUEST_EVERY, at most REQUESTS_PER_DAY a day): "needs approval".
 
 The outbox (OUTBOX_DIR in the state dir) is how this sandboxed, unprivileged server reaches root: every use and
@@ -254,16 +256,17 @@ class HomeLine:
         with self.lock:
             st = self.load(now)
             session = st["sessions"].get(client) or {"n": 0}
+            grant = self.grant_for(url, st["used_grants"], now)
+            if grant:  # the owner approved this URL: use that, not the automatic budget
+                st["used_grants"].append(grant)
+                st["requests"].pop(url, None)
+                self.save(st)
+                return Decision("go", "approved", request=grant)
             if session.get("n", 0) < PER_SESSION and st["day_count"] < PER_DAY:
                 st["day_count"] += 1
                 st["sessions"][client] = {"n": session.get("n", 0) + 1, "t": now}
                 self.save(st)
                 return Decision("go", "auto", count=st["day_count"])
-            grant = self.grant_for(url, st["used_grants"], now)
-            if grant:
-                st["used_grants"].append(grant)
-                self.save(st)
-                return Decision("go", "approved", request=grant)
             limit = (f"{PER_SESSION} per conversation" if session.get("n", 0) >= PER_SESSION
                      else f"{PER_DAY} per day")
             waiting = st["requests"].get(url)
