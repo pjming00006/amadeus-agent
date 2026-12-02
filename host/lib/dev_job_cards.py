@@ -16,7 +16,6 @@ MAX_ROUNDS = 3  # review rounds per job (dev_jobs.MAX_ROUNDS is this)
 JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
 VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly"}
 RECENT_FINISHED = 5
-DEFAULT_TZ = "America/Los_Angeles"
 
 
 def job_account(job):
@@ -32,11 +31,8 @@ def parse_time(value):
 
 
 def local_tz_name():
-    """The owner's time zone for CLI output (agent-dev list): the chat config's, else America/Los_Angeles."""
-    try:
-        return host_config.chat_config().get("timezone") or DEFAULT_TZ
-    except Exception:  # noqa: BLE001  (no SSM access: still show local times in the default zone)
-        return DEFAULT_TZ
+    """The owner's time zone for CLI output (agent-dev list): the chat config's, else host_config.DEFAULT_TZ."""
+    return host_config.owner_tz_name()
 
 
 def job_state(job, now, position=None):
@@ -79,7 +75,7 @@ def job_card(job, now=None, tz_name=None, position=None):
     created = parse_time(job.get("created"))
     head = [job_emoji(job)]
     if created:
-        head.append(f"{created.astimezone(host_config.zone(tz_name or DEFAULT_TZ)):%m/%d %H:%M} ·")
+        head.append(f"{created.astimezone(host_config.zone(tz_name or host_config.DEFAULT_TZ)):%m/%d %H:%M} ·")
     line = " ".join(head) + f" {job.get('id', '?')} · {job_state(job, now, position)}"
     if job.get("sync") and job.get("status") == "queued":
         line += " · priority"  # runs before other queued jobs (dev_jobs.queue_order)
@@ -103,7 +99,7 @@ def describe(job, verbose=False, tz_name=None, now=None, log_path=None):
         return text
     created = parse_time(job.get("created"))
     if created:
-        created = created.astimezone(host_config.zone(tz_name or DEFAULT_TZ))
+        created = created.astimezone(host_config.zone(tz_name or host_config.DEFAULT_TZ))
     for label, value in (("Agent", accounts.label(job.get("agent") or "?", job_account(job))),
                          ("Repo", job.get("repo")), ("Branch", job.get("branch")),
                          ("Created", created and f"{created:%a %b} {created.day} {created:%H:%M %Z}"),

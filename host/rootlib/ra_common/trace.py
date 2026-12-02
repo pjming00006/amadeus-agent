@@ -14,8 +14,10 @@ import os
 import re
 import sys
 
+from ra_common import owner_tz
+
 TRACE_DIR = "/srv/agent/traces/actions"
-TRACE_TZ = "America/Los_Angeles"
+TRACE_TZ = owner_tz.DEFAULT_TZ  # the fallback zone; day files use owner_tz.cached()
 TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
 TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
 # Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
@@ -74,7 +76,7 @@ def trace_write(tool, code, error=None):
         reason = trace_reason(error) if error is not None else TRACE.get("reason")
         try:
             import zoneinfo
-            now = datetime.datetime.now(zoneinfo.ZoneInfo(TRACE_TZ))
+            now = datetime.datetime.now(zoneinfo.ZoneInfo(owner_tz.cached()))
         except Exception:  # noqa: BLE001
             now = datetime.datetime.now().astimezone()
         tid = os.environ.get("RA_TRACE_ID") or ""

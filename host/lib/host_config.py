@@ -9,7 +9,8 @@
   secure_parameter(), bot_token(), chat_users(): an SSM SecureString, the bot token and the
   allowlisted Telegram user IDs from that config (bridge, dev jobs, tg-send, agent-tasks)
 - write_json(): atomic JSON state-file write (temp file + rename)
-- zone(): the owner's time zone (chat config "timezone"), UTC when unknown
+- owner_tz_name(): the owner's zone name (chat config "timezone", DEFAULT_TZ when unreadable);
+  zone(): tzinfo for a zone name, UTC when unknown
 - log(): one flushed line on stdout (the journal, for the systemd services)
 
 CLI, for agentctl (bash), run as `python3 -I host_config.py fallback-providers ...`: see main().
@@ -28,6 +29,7 @@ HOST_CONFIG = pathlib.Path("/etc/remote-agent/config.json")
 ENV_FILE = pathlib.Path("/etc/remote-agent/env")
 DEFAULT_PROVIDER = "claude"  # only when config.json is missing or has no provider
 DEFAULT_NAME = "remote-agent"  # RA_NAME when the environment has none
+DEFAULT_TZ = "America/Los_Angeles"  # only when the chat config is unreadable (= ra_common.owner_tz.DEFAULT_TZ)
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
@@ -136,6 +138,15 @@ def chat_users(cfg):
     """The chat config's telegram_user_ids as strings, in order (the first is the owner; in a
     private chat the chat ID is the user's ID)."""
     return [str(u) for u in (cfg or {}).get("telegram_user_ids") or []]
+
+
+def owner_tz_name(cfg=None):
+    """The owner's IANA time zone: the chat config's "timezone" (read from SSM when cfg is None), else
+    DEFAULT_TZ (no SSM access, wake bot not deployed). Never raises."""
+    try:
+        return (cfg if cfg is not None else chat_config()).get("timezone") or DEFAULT_TZ
+    except Exception:  # noqa: BLE001
+        return DEFAULT_TZ
 
 
 def zone(tz_name):
