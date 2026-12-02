@@ -815,7 +815,8 @@ health_check() {
 }
 
 # One line in the owner's activity log (ra_common.activity in root's copy of the shared library,
-# `activity --source deploy`): record SOURCE ACTION OUTCOME [ACTOR [SUBJECT [KEY=VALUE ...]]]. Never fails.
+# `activity --source deploy`): record [--request-id ID] SOURCE ACTION OUTCOME [ACTOR [SUBJECT [KEY=VALUE ...]]].
+# Never fails.
 activity_record() {
   python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/remote-agent"); from ra_common import activity; sys.exit(activity.main())' \
     record "$@" >/dev/null 2>&1 || true
@@ -837,18 +838,23 @@ rollback() {
 
 # This process is the *previous* agentctl (bash has already read it), so the
 # rollback below still works when the new bundle is broken.
+# RA_DEPLOY_SHA (set by the Telegram deploy's build, deploy.sh): the commit's full SHA, the request id of
+# its activity events, so they line up with the owner's /deploy and the build's result. Unset (make deploy
+# from the laptop) or malformed: no request id.
 cmd_update() {
   need_root update
+  local rid=""
+  [[ "${RA_DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]] && rid=$RA_DEPLOY_SHA
   /usr/local/sbin/remote-agent-fetch
   if /opt/remote-agent/bin/agentctl install "$@" && health_check; then
-    activity_record deploy update "done" system "host updated to the new bundle"
+    activity_record --request-id "$rid" deploy update "done" system "host updated to the new bundle"
     return 0
   fi
   log "deploy failed on the host"
   if rollback; then
-    activity_record deploy rollback "done" system "host update failed its health check; rolled back to the previous bundle"
+    activity_record --request-id "$rid" deploy rollback "done" system "host update failed its health check; rolled back to the previous bundle"
   else
-    activity_record deploy rollback failed system "host update failed its health check; the rollback failed too"
+    activity_record --request-id "$rid" deploy rollback failed system "host update failed its health check; the rollback failed too"
   fi
   exit 1
 }

@@ -1528,8 +1528,11 @@ since: upload right after linking and run `sync` from the host afterwards.
 Everything you approve, tap or trigger ends up in one read-only record, so the agent can check what actually
 happened before it tells you: every Telegram button (Send / Discard, Share, Approve, Create, Confirm / Cancel,
 Deploy, Continue / Wait, Bot / Me), the commands that change something (`/wake`, `/sleep`, `/deploy`, `/sendas`,
-`/cancel`, `/at`, `/every`), the outcome on the host (email sent, share made, event changed, repo cloned, request
-expired, power-off), and each Telegram deploy's result, including an automatic rollback on the host.
+`/cancel`, `/at`, `/every`, `/homeline`; the chat's `/new`, `/stopjob`, `/here`, `/chats <n>` and `/agent`), the
+outcome on the host (email sent, share made, event changed, repo cloned, request expired, power-off, forwarded mail
+marked read, labeled, archived or refused, a mail turn queued, a home-line use as the browser reported it), and each
+Telegram deploy's result, including an automatic rollback on the host. A deploy's lines (your `/deploy`, the
+build's result, the host's update) all carry the commit's full SHA, also when you typed a short one.
 
 ```
 activity                                   the last 7 days, newest first

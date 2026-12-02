@@ -218,7 +218,8 @@ class BuildTest(unittest.TestCase):
         """CodeBuild refuses an inline buildspec over 25600 characters (UpdateProject 400)."""
         import base64, gzip, re
         files = {"script": "deploy.sh", "check_commits": "check-commits.sh",
-                 "web_flow_keys": "web-flow.gpg", "deploy_notice": "deploy_notice.py"}
+                 "web_flow_keys": "web-flow.gpg", "deploy_notice": "deploy_notice.py",
+                 "activity_event": "../wake-bot/src/activity_event.py"}
         tpl = (DEPLOYER / "buildspec.yml.tftpl").read_text()
         self.assertEqual(set(re.findall(r"\$\{(\w+)\}", tpl)), set(files))
         spec = tpl

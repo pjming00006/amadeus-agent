@@ -4,7 +4,7 @@
   activity                         the last 7 days, newest first (at most 50 lines)
   activity --since 2d|12h|YYYY-MM-DD   from then on (a date: from its local midnight)
   activity --source deploy         one feature: email drive app calendar repo task followup deploy power
-                                   sendas chat job
+                                   sendas chat job homeline mail
   activity -n 200                  more lines (at most 1000)
 
 One line per event: local time · source action · outcome · actor (owner / agent / system) · request id ·
@@ -12,9 +12,10 @@ subject · details. Times are the owner's zone (the chat config's "timezone").
 
 It merges the two halves of the owner's activity log (docs/ARCHITECTURE.md "Activity log"):
   - this host's root-written file (/srv/agent/activity: ra-email, ra-drive, ra-app, ra-calendar, ra-repo,
-    ra-sleep, deploy update/rollback), which the agent can read but not change, and
+    ra-mail, ra-homeline, ra-sleep, deploy update/rollback), which the agent can read but not change, and
   - the wake-bot Lambda's records in the activity bucket (every Telegram button tap and command that changes
-    something, and each deploy result), which the instance role may only list and read.
+    something, the chat bridge's /new /stopjob /here /chats N /agent, the host's repo discards, and each deploy
+    result), which the instance role may only list and read.
 Neither can be written by the agent, so check here before telling the owner whether something happened.
 """
 
