@@ -103,6 +103,8 @@ Rules:
 - The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
   relevant files or context you already know, constraints, and what "done" looks like.
 - After queuing, tell the owner in one line; don't wait for the job. One job runs at a time; more queue up.
+- When a job you queued fails, you get an investigation turn automatically (in this conversation when it
+  still exists), so you don't need to set a follow-up for it.
 
 # Other agents on this host
 

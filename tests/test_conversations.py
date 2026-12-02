@@ -664,6 +664,17 @@ class LambdaButtonsTest(unittest.TestCase):
         self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.assertEqual(len(self.queued), 3)
 
+    def test_retry_is_queued_with_a_job_id_only(self):
+        self.tap("chat:retry:abc123")
+        self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("retry_job", "abc123")])
+        self.assertIn("🛠 Retrying the job…", json.dumps(self.api, ensure_ascii=False))
+        for data in ("chat:retry:abc12", "chat:retry:ABC123", "chat:retry:../x12", "chat:retry:abc1234"):
+            self.tap(data)
+            self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        self.tap("chat:retry:abc123", user="999")
+        self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        self.assertEqual(len(self.queued), 1)
+
     def test_here_and_where_go_to_the_bridge(self):
         self.assertEqual(self.h.COMMANDS["here"][0], self.h.BRIDGE)
         self.assertEqual(self.h.COMMANDS["where"][0], self.h.BRIDGE)

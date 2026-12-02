@@ -12,6 +12,8 @@
   `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
   bridge test used to email the owner from every `make validate` on the host)
 - lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
+- lib/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
+  queues an investigation on the host's bridge)
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
 
@@ -42,7 +44,7 @@ if str(ROOTLIB) not in sys.path:
 import ra_common.trace  # noqa: E402
 
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
-             "RA_CHAT_ID"):
+             "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND"):
     os.environ.pop(_var, None)
 
 # Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/dev_jobs.py
@@ -100,6 +102,19 @@ def _isolate_mail_turns():
 
 
 _isolate_mail_turns()
+
+JOB_FAILURES = pathlib.Path(tempfile.mkdtemp(prefix="ra-job-failures-"))
+atexit.register(shutil.rmtree, JOB_FAILURES, True)
+
+
+def _isolate_job_failures():
+    import job_failures  # host/lib
+
+    job_failures.SPOOL = JOB_FAILURES / "spool"
+    job_failures.DONE = JOB_FAILURES / "job-failures.json"
+
+
+_isolate_job_failures()
 
 
 def point_traces(mod):

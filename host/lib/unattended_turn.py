@@ -1,18 +1,26 @@
 """One unattended agent turn in the bridge (nobody is there to tap a button): a scheduled task or
-follow-up (telegram_bridge.run_task) or a forwarded-email turn (lib/mail_turns.py).
+follow-up (telegram_bridge.run_task), a forwarded-email turn (lib/mail_turns.py) or a failed dev job's
+investigation in a fresh conversation (lib/job_failures.py).
 
 run() takes it from the first provider_chat call: a usage limit goes to the fallback on the same account
 (never another one: a work task stays on alt logins), else "❌ Not run"; a NO_UPDATE reply sends nothing;
 otherwise the labeled reply goes out and its conversation is parked in the chat state (the owner replies
-to it to go on). `run` is the caller's bookkeeping: task_alerts.Run (failure emails) or mail_turns.Run.
+to it to go on). `run` is the caller's bookkeeping: task_alerts.Run (failure emails), mail_turns.Run or
+job_failures.Run. buttons: under the reply (job_failures: Retry).
 The bridge's functions are reached through `tb` (the bridge module), so tests that patch them still work.
 """
 
 from telegram_format import md_escape  # same directory
 
 
+def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None):
+    """The labeled reply: bold label, an optional note line, the agent's reply. -> the sent message ids."""
+    head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
+    return tg.send(chat_id, f"{head}\n\n{tb.labeled(agent, reply, account)}", markdown=True, buttons=buttons) or []
+
+
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
-        lock=None):
+        lock=None, buttons=None):
     chat_id = msg["chat_id"]
     session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
                                          trace=trace, task_kind=task_kind)
@@ -34,8 +42,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return
-    head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
-    ids = tg.send(chat_id, f"{head}\n\n{tb.labeled(agent, reply, account)}", markdown=True) or []
+    ids = send(tb, tg, chat_id, label, note, agent, reply, account, buttons)
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
     if session and ids and state is not None:
         with lock:
