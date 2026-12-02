@@ -1,8 +1,9 @@
 """Telegram /deploy: start the deployer's CodeBuild project (terraform/modules/deployer),
 which reports the result in this chat.
 
-  /deploy               shows main's head and what's new since the last Telegram deploy,
-                        with "🚀 Deploy <short>" / "… now" buttons bound to that exact SHA
+  /deploy               shows main's head and what's new since the last Telegram deploy, what the
+                        deploy restarts and whether "now" is worth it (restarts.py), with
+                        "🚀 Deploy <short>" / "… now" buttons bound to that exact SHA
   /deploy <sha> [now]   deploys that commit directly
   button tap            callback_data "deploy:<40-hex sha>[:now]:<mac>" (64-byte limit: exactly fits)
 
@@ -41,6 +42,7 @@ import boto3
 
 import activity
 import handler as h
+import restarts
 from email_approval import tapped_labels
 from tgfmt import notice
 
@@ -48,6 +50,7 @@ DEPLOY_PROJECT = os.environ.get("DEPLOY_PROJECT", "")
 DEPLOY_PARAMETERS = os.environ.get("DEPLOY_PARAMETERS", "")
 DEPLOY_REPO = os.environ.get("DEPLOY_REPO", "")
 GITHUB_TOKEN_PARAMETER = os.environ.get("GITHUB_TOKEN_PARAMETER", "")
+AGENT_PROVIDER = os.environ.get("AGENT_PROVIDER", "")  # whose provider.sh restarts the agent (restarts.py)
 BRANCH = "main"
 MAX_SUBJECTS = 10
 
@@ -144,6 +147,7 @@ def main_reply(last, token, key):
         lines.append("No Telegram deploy yet.")
     elif last == sha:
         lines.append("Nothing new since the last deploy.")
+        lines += [f"{e(k)}: {e(v)}" for k, v in restarts.forecast([], AGENT_PROVIDER)]
     else:
         cmp = github_get(f"compare/{last}...{sha}", token)
         commits = cmp.get("commits") or []
@@ -156,6 +160,10 @@ def main_reply(last, token, key):
             lines.append(f"• {e(subject(c))}")
         if n > MAX_SUBJECTS:
             lines.append(f"…and {n - MAX_SUBJECTS} more")
+        files = cmp.get("files") or []
+        paths = [p for f in files for p in (f.get("filename"), f.get("previous_filename")) if p]
+        lines += [f"{e(k)}: {e(v)}" for k, v in
+                  restarts.forecast(paths, AGENT_PROVIDER, complete=len(files) < restarts.GITHUB_FILES_MAX)]
         unmerged = not_merged_on_github(commits, sha)
         if unmerged:
             lines.append(f"⚠️ Not merged on GitHub: {', '.join(c[:7] for c in unmerged[:5])}"

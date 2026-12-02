@@ -47,7 +47,7 @@ import boto3
 import activity
 import handler as h
 from email_approval import AUTO_ENTITIES, normalize, tapped_labels
-from tgfmt import BUTTON, notice, title_entities
+from tgfmt import BUTTON, notice, shorten, title_entities
 
 GROUP = os.environ.get("TASK_GROUP", "")
 SCHEDULER_ROLE = os.environ.get("SCHEDULER_ROLE", "")
@@ -304,7 +304,7 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
 
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
     task = {"id": task_id, "chat_id": chat_id, "user_id": str(user_id), "agent": agent,
-            "prompt": prompt, "summary": summary[:200]}
+            "prompt": prompt, "summary": shorten(summary)}
     if kind == FOLLOWUP:
         task["kind"] = FOLLOWUP
     if account and account != "main":
@@ -567,6 +567,42 @@ def describe(d, next_line=True):
             f"   {d['prompt'][:100]}")
 
 
+def next_run_short(expr, now=None, end=None):
+    """The /tasks card's next run: 'Mon 12/28 10:00 (in 26d)' (next_run_text's words when there's no time)."""
+    now = now or now_local()
+    when = next_run(expr, now)
+    if when is None or (end is not None and when > end):
+        return next_run_text(expr, now, end)
+    return f"{when:%a %m/%d %H:%M} ({relative(when, now)})"
+
+
+def card(s, t, now=None):
+    """One /tasks card (docs/STYLE.md "Lists"): "<emoji> <since MM/DD HH:MM> · <id> · <state>", the full
+    summary, the next run, then until / agent when they aren't the defaults. Not used for Confirm messages
+    (describe(): those are re-rendered and byte-compared on the tap)."""
+    now = now or now_local()
+    d = as_dict(s, t, now)
+    since = d["active_since"] and datetime.fromisoformat(d["active_since"])
+    since = since or (s.get("CreationDate") and s["CreationDate"].astimezone(tz()))
+    if d["state"] == "pending":
+        emoji, state = "⏳", "pending (waiting for Confirm)"
+    elif d["state"] == "active":
+        emoji, state = "⏰", "follow-up" if d["kind"] == FOLLOWUP else "active"
+    else:
+        emoji, state = "🗑", d["state"]
+    head = " · ".join(x for x in (since and f"{since:%m/%d %H:%M}", d["id"], state) if x)
+    lines = [f"{emoji} {head}", f"  {shorten(d['summary'] or d['schedule'])}"]
+    nxt = next_run_short(s["ScheduleExpression"], now, end=s.get("EndDate"))
+    if nxt:
+        lines.append(f"  Next run: {nxt}")
+    extra = [d["until"] and f"until {d['until']}"]
+    if d["agent"] != AUTO_AGENT or d["account"] not in (None, "main"):
+        extra.append(agent_label(d["agent"], d["account"]))
+    if any(extra):
+        lines.append("  " + " · ".join(x for x in extra if x))
+    return "\n".join(lines)
+
+
 # --- Host requests (agent-tasks) --------------------------------------------
 
 def handle_request(req):
@@ -768,10 +804,15 @@ def handle_command(cmd, text, chat_id, user_id):
     """Returns the reply text for /tasks, /cancel, /at, /every (each but /tasks recorded in the activity log)."""
     try:
         if cmd == "tasks":
-            items = [as_dict(s, t) for s, t in live(prune(list_all()))]
+            items = live(prune(list_all()))
             if not items:
                 return notice("⏰ Tasks", "No scheduled tasks. Ask the agent in plain words, or use /at and /every.")
-            return notice("⏰ Tasks", ("Time zone", TZ_NAME)) + "\n\n" + "\n\n".join(describe(d) for d in items)
+            now = now_local()
+            # Active first (soonest next run first), then pending, each card in full (no cut-off prompts).
+            items.sort(key=lambda st: (st[0].get("State") != "ENABLED",
+                                       (next_run(st[0]["ScheduleExpression"], now) or now.max.replace(tzinfo=tz())),
+                                       st[1].get("id") or ""))
+            return notice("⏰ Tasks", ("Time zone", TZ_NAME)) + "\n\n" + "\n\n".join(card(s, t, now) for s, t in items)
         if cmd == "cancel":
             parts = text.split()
             if len(parts) < 2:
