@@ -997,6 +997,11 @@ tag or bidi characters …) is refused, so what you see is what is sent; attachm
   back-and-forth; `--list-recipients` shows the expiry, then they're dropped automatically).
 - **Discard**: drops it.
 
+The draft shows up in the chat you asked from: your private chat with the bot, or a group that holds only you
+and the bot. If anyone else is in that group, it goes to your private chat instead and the group only gets a
+one-line notice ("↪️ Approval sent to your private chat"), without the request. The outcome goes to the same
+chat as the request. Drive shares, calendar changes, app requests and new repos work the same way.
+
 The bot confirms in Telegram when it's sent (or why not); the agent can check too, in any chat, with
 `sudo ra-email --history` (sent, discarded, expired...) or `--status ID`. To change something, tell the agent: it proposes a
 new draft and discards the old one. Drafts expire after 24 hours; the agent may have at most 10 waiting,
