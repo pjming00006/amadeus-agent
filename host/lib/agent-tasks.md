@@ -232,8 +232,8 @@ below apply to it.
 
 The commands, for anything not archived yet:
 
-- `sudo ra-mail list`: new forwards (one line each: ID, date, subject, original sender); `--all` also lists
-  ones shown before, `--limit N` caps the lines
+- `sudo ra-mail list`: new forwards (one line each: ID, date and time in the owner's zone, subject, original
+  sender); `--all` also lists ones shown before, `--limit N` caps the lines
 - `sudo ra-mail show ID`: the owner's note, then the forwarded email as plain text, then its attachments;
   `--attachments` saves them to `~/mail/ID/`, `--mark-read` marks it read afterwards
 - `sudo ra-mail mark-read ID`: mark it read in Gmail

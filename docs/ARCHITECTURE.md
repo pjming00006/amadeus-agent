@@ -671,19 +671,24 @@ copy in `/usr/local/bin` (`python3 -I`, stdlib only), on the agent's sudoers lin
 flowchart LR
   agent["agent (user agent)"] -->|"sudo ra-mail list / show ID / mark-read ID"| rm["/usr/local/bin/ra-mail<br/>(root)"]
   rm -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail-modify.json · email-allowlist (owner = 1st)<br/>mail-seen.json · mail.log"]
-  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · messages.modify(-UNREAD)"| gm["oauth2 / gmail.googleapis.com"]
+  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · messages.modify(-UNREAD)<br/>(archive only: labels.list/create · modify ra/ labels)"| gm["oauth2 / gmail.googleapis.com"]
   rm -->|"forked before the token is loaded,<br/>drops to SUDO_UID, writes ~/mail/ID/"| wr["writer child<br/>(user agent)"]
   owner["owner (make shell)"] -->|"sudo ra-mail --setup"| sec
 ```
 
-- **Scope `gmail.modify`, the owner's choice** (marking mail read needs it; `gmail.readonly` can't). The token
+- **Scope `gmail.modify`, the owner's choice** (marking mail read needs it; `gmail.readonly` can't; it also
+  covers `labels.list` and `labels.create`, so the archive labels need no new scope). The token
   could technically also send, trash, delete-to-trash or relabel mail, change nothing in settings though. Mitigated
   by: the token file is root 0600 in `/srv/agent/secrets` (the agent can't read it, and ra-mail never prints it or
   passes it to a child); every HTTP request goes through one function, `api()`, whose `check_request()` refuses
   everything except `POST oauth2.googleapis.com/token` (refresh/code grants), `GET users/me/messages` (list:
   `labelIds`, `q`, `maxResults`, `pageToken`), `GET users/me/messages/<alnum id>` (`format=metadata|raw`) and
-  `POST users/me/messages/<alnum id>/modify` with a body of exactly `{"removeLabelIds": ["UNREAD"]}` (tests assert
-  this list and that nothing reaches the network around it). `users.messages.attachments.get` isn't needed: `show`
+  `POST users/me/messages/<alnum id>/modify` with a body of exactly `{"removeLabelIds": ["UNREAD"]}`, plus, for
+  the archive's labels, `GET users/me/labels`, `POST users/me/labels` creating exactly `ra/archived` or
+  `ra/refused`, and modify bodies of exactly `{"addLabelIds": [A], "removeLabelIds": [R]}` or
+  `{"addLabelIds": [R]}`, where A and R are the two label ids Gmail returned for those names in this run (user
+  label ids `Label_<digits>` only, never a system label like TRASH, SPAM or INBOX; before the lookup no label
+  body passes). Tests assert this list and that nothing reaches the network around it. `users.messages.attachments.get` isn't needed: `show`
   fetches the raw message.
 - **Separate from ra-email.** `--setup` (owner only: refused when `SUDO_USER` is `agent`) reuses ra-email's OAuth
   client ID/secret (read from `gmail.json`, copied into `gmail-modify.json`) but gets its own refresh token, and
@@ -746,7 +751,7 @@ A third party can reach the agent only through what the owner chose to forward, 
 ```mermaid
 flowchart LR
   timer["remote-agent-mail-archive.timer<br/>2 min after boot, then every 15 min"] --> svc["ra-mail archive<br/>(root, no LLM)"]
-  svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)"| gm["gmail.googleapis.com"]
+  svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)<br/>labels.list/create · ra/archived · ra/refused"| gm["gmail.googleapis.com"]
   svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
   wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
   svc -->|"noted emails, one file per run;<br/>refusal heads-ups (.notice.json)"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
@@ -766,7 +771,16 @@ flowchart LR
   left alone (its index line is added if missing).
 - **Idempotent.** Root's `mail-archive.json` (in `/srv/agent/secrets`) records every id archived, or ignored
   as not verified, so each message is fetched and archived once; a message is marked read only after its
-  directory is complete. Gmail trouble mid-run keeps what was done and retries the rest next run; at most 25
+  directory is complete.
+- **Times in the owner's zone.** `list`, `refused`, the index's `received`, the month directory and the
+  `Archived by ra-mail on …` line use the chat config's `timezone` (`ra_common.owner_tz`), with the zone
+  abbreviation in `list` and `refused` (`2026-12-01 20:17 PST`); the host's own clock is UTC.
+- **Gmail labels** (for the owner's view of the bot's Gmail). Each run looks up `ra/archived` and `ra/refused`
+  (`labels.list`, created with `labels.create` when missing; ids kept for the run only) and labels every message
+  it archived `ra/archived` (removing `ra/refused`, for a re-checked one) and every newly refused one
+  `ra/refused`. Refused mail keeps UNREAD: the re-check below depends on it, and old refused mail is never marked
+  read. Labeling is best effort: a failure is counted (`WARNING: N not labeled`) and never stops the run or
+  changes its exit status. Gmail trouble mid-run keeps what was done and retries the rest next run; at most 25
   messages per run, oldest first.
 - **Owner's note → one turn.** Only the note ra-mail trusts (`find_forward`: text above a recognised boundary
   that doesn't look like forwarded content, or the owner's own text in a direct email, `"kind": "direct"`)
@@ -1299,6 +1313,10 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   ra-calendar; ra-repo folds activity events with it): reads the newest 8 MB of the tool's root-only log, folds
   its lines into one entry per request and keeps the outcome rules (a final outcome sticks; a refused tap only
   marks a waiting request). Each tool picks the fields. Times are the owner's zone, never UTC.
+- `owner_tz.py`: the owner's time zone for root tools' output: the chat config's `timezone` (SSM `/<name>/chat`,
+  read once per run with the instance role and short timeouts, like `approval.invoke_bot`), `America/Los_Angeles`
+  (`DEFAULT_TZ`, the same constant as `host_config.DEFAULT_TZ`) only when that can't be read. Used by ra-mail;
+  `trace.py` names its day files with the zone a run already resolved (`cached()`), never asking SSM itself.
 - `activity.py` + `activity_event.py`: the [activity log](#activity-log)'s host writer (`record()`,
   `from_audit()` from each tool's `log_event`, a `record` entry point for ra-sleep and agentctl), its reader and
   its schema (`activity_event.py` is byte-identical with the wake-bot Lambda's copy).
@@ -1499,7 +1517,8 @@ came from, see [Owner decisions reach the agent](#owner-decisions-reach-the-agen
 the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an
 SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
 
-**Files.** One file per day, named by the America/Los_Angeles date; `ts` is local time in that zone with its
+**Files.** One file per day, named by the America/Los_Angeles date (a root tool that already looked up the
+owner's zone, `ra_common.owner_tz`, uses that one); `ts` is local time in that zone with its
 offset, to the millisecond. All of them are on the persistent EBS volume, created by `agentctl install`:
 
 | Directory | Owner | Written by | Holds |
