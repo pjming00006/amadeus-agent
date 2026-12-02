@@ -60,6 +60,7 @@ class FakeCalendar:
 
     def __init__(self):
         self.calls = []
+        self.types = []  # (method, url, Content-Type) of every request with a body
         self.scope = " ".join(reversed(rc.SCOPES))  # Google may list them in any order
         self.n = 0
         self.events = {}
@@ -93,9 +94,13 @@ class FakeCalendar:
 
     def __call__(self, method, url, data, headers):
         self.calls.append((method, url, data))
+        if data is not None:
+            self.types.append((method, url, headers.get("Content-Type")))
         parts = urllib.parse.urlsplit(url)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(parts.query).items()}
         if url == rc.google.TOKEN_URL:
+            # Google rejects a form body labelled as JSON ("Invalid JSON payload received")
+            assert headers.get("Content-Type") == "application/x-www-form-urlencoded", headers
             form = urllib.parse.parse_qs(data.decode())
             out = {"access_token": "ya29.fake", "scope": self.scope}
             if form["grant_type"] == ["authorization_code"]:
@@ -109,6 +114,8 @@ class FakeCalendar:
                                                "summary": "Holidays‮", "accessRole": "reader"}]})
         if segs == ["users", "me", "calendarList", "primary"]:
             return self.reply(200, {"id": OWNER})
+        if data is not None:
+            assert headers.get("Content-Type") == "application/json; charset=UTF-8", headers
         assert segs[:3] == ["calendars", segs[1], "events"], segs
         eid = segs[3] if len(segs) > 3 else None
         if method == "GET" and eid is None:
@@ -424,6 +431,9 @@ class AddTest(RequestBase):
         self.assertEqual(code, 0, err)
         self.assertTrue(result["notified"])
         (method, url, data), = self.cal.writes()
+        types = {(m, u): ct for m, u, ct in self.cal.types}
+        self.assertEqual(types[("POST", rc.google.TOKEN_URL)], "application/x-www-form-urlencoded")
+        self.assertEqual(types[(method, url)], "application/json; charset=UTF-8")
         self.assertEqual((method, url), ("POST", rc.events_url("primary") + "?sendUpdates=none"))
         self.assertEqual(json.loads(data), {"summary": "Haircut",
                                             "start": {"dateTime": f"{D}T11:00:00", "timeZone": rc.TZ_NAME},
@@ -643,6 +653,17 @@ class SetupTest(Base):
         self.assertIn(f"Authorized account: {OWNER}.", text)
         cfg = json.loads(rc.read_private(rc.path("calendar.json")))
         self.assertEqual((cfg["client_id"], cfg["refresh_token"], cfg["account"]), ("gcid", "1//new-refresh", OWNER))
+
+    def test_token_requests_are_forms(self):
+        """Code exchange and refresh both send a urlencoded form, labelled as one (not as JSON)."""
+        self.run_setup()
+        rc.Calendar(json.loads(rc.read_private(rc.path("calendar.json"))))
+        grants = [urllib.parse.parse_qs(d.decode())["grant_type"][0]
+                  for m, u, d in self.cal.calls if u == rc.google.TOKEN_URL]
+        self.assertIn("authorization_code", grants)
+        self.assertIn("refresh_token", grants)
+        token_types = [ct for m, u, ct in self.cal.types if u == rc.google.TOKEN_URL]
+        self.assertEqual(token_types, ["application/x-www-form-urlencoded"] * len(grants))
 
     def test_setup_refuses_other_scopes_and_the_agent(self):
         with self.assertRaises(rc.Failed):
