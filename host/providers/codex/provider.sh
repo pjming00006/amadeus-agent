@@ -41,7 +41,7 @@ provider_install() {
 }
 
 # Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain
-# `sudo ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-homeline|ra-sleep ...` runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# `sudo ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-homeline|ra-sleep|ra-turn ...` runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
 # `ra-sandbox ...` (no sudo) also runs outside it: it is its own bubblewrap sandbox (bwrap can't nest in
 # Codex's) and writes ~/sandbox, which isn't a writable root. Not a root tool, so not in ROOT_TOOLS.
 # pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
@@ -53,7 +53,7 @@ provider_install() {
 CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; changes are overwritten).
 # sudo works only for these root helpers (agentctl ROOT_TOOLS + sudoers); run them outside the
 # sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
-prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-homeline", "ra-sleep"]], decision="allow")
+prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-homeline", "ra-sleep", "ra-turn"]], decision="allow")
 # ra-sandbox is its own bubblewrap sandbox for third-party code (bwrap cannot nest in this one).
 prefix_rule(pattern=["ra-sandbox"], decision="allow")'
 codex_ensure_rules() {
