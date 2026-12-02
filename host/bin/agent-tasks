@@ -20,7 +20,8 @@ followup: a one-time check-back the agent sets for itself. No Confirm: it's acti
 and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
 ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
-may only list.
+may only list. Both checks read root's record of the turn (lib/turn_record.py, `ra-turn`), so unsetting
+RA_TASK_KIND doesn't get around them.
 
 Times are the owner's local time (the time zone in the /<name>/chat config), never
 UTC. The create reply includes "next_run" in plain local time to check against.
@@ -42,6 +43,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import accounts  # noqa: E402
 import host_config  # noqa: E402
+import turn_record  # noqa: E402
 
 
 def task_account(agent, wanted=None, environ=None):
@@ -92,7 +94,10 @@ def main():
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
     a = p.parse_args()
-    if os.environ.get("RA_TASK_KIND") == "jobfail" and a.action != "list":
+    # Root's record of this turn (lib/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.
+    kind = turn_record.current()
+    if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
+            and a.action != "list":
         print(json.dumps({"ok": False, "error": NO_JOBFAIL}, indent=1))
         return 1
 
@@ -109,7 +114,7 @@ def main():
                    summary=a.summary, until=a.until, agent=a.agent,
                    account=task_account(a.agent, a.account))
     elif a.action == "followup":
-        if os.environ.get("RA_TASK_KIND") == "followup":
+        if kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup":
             print(json.dumps({"ok": False, "error": NO_CHAIN}, indent=1))
             return 1
         if not chat_id:

@@ -131,6 +131,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   apps/<app>.json       ra-app manifests (first: personalAccounting)
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
   bin/ra-homeline       the browser's home line, root side: /homeline switch, approvals, outbox → activity log, setup
+  bin/ra-turn           root's record of a failed job's investigation (or follow-up) turn: during one, the ra-* tools,
+                        agent-dev and agent-tasks refuse side effects whatever the environment says (sudo rule)
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
   bin/ra-sandbox        third-party GitHub repos: pinned fetch, static review, run in bubblewrap with no host secrets
                         (network off, or a public-IPs-only proxy; lib/sandbox_*.py; ARCHITECTURE "Third-party repos")

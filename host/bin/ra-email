@@ -176,6 +176,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
+from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
@@ -1746,6 +1747,11 @@ def parser():
     return p
 
 
+# What a read-only turn (ra_common.turn: a failed dev job's investigation) may still do; --approval is the owner's
+# signed tap, relayed by the chat bridge.
+READ_ONLY_MODES = ("list_recipients", "list_pending", "history", "status", "sendas_status", "approval")
+
+
 def run(argv, stdin=None):
     """Returns the exit code (None: 0)."""
     args = parser().parse_args(argv)
@@ -1763,6 +1769,8 @@ def run(argv, stdin=None):
                              "discard", "history", "status", "set_from", "forget_from", "set_bot_address", "sendas_status",
                              "new_approval_key", "approval") if getattr(args, k) not in (None, False)), "send")
     trace(f"email.{mode}")
+    if mode not in READ_ONLY_MODES:  # a failed job's investigation turn (ra_common.turn), not RA_TASK_KIND
+        turn.refuse_side_effect(f"ra-email {'send' if mode == 'send' else '--' + mode.replace('_', '-')}")
     if mode in ("add_recipient", "remove_recipient"):
         trace(recipient_domains=trace_domains([getattr(args, mode)]))
     simple = {"list_recipients": list_recipients, "list_pending": cmd_list_pending, "forget_from": cmd_forget_from,

@@ -22,7 +22,8 @@ the job. Refused when that account isn't logged in.
 
 A job queued in a Telegram chat turn records that conversation (RA_CONV_ID, RA_AGENT, RA_ACCOUNT:
 job["origin"]); if the job fails, the bridge resumes it for one read-only investigation turn
-(lib/job_failures.py). That turn (RA_TASK_KIND=jobfail) can't start or cancel jobs: no chains.
+(lib/job_failures.py). That turn can't start or cancel jobs: no chains. The check reads root's record of
+the turn (lib/turn_record.py, `ra-turn`), so unsetting RA_TASK_KIND doesn't get around it.
 """
 
 import argparse
@@ -34,6 +35,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import accounts  # noqa: E402
 import dev_jobs as dj  # noqa: E402
 import host_config  # noqa: E402
+import turn_record  # noqa: E402
 
 
 NO_JOBFAIL = ("error: this turn investigates a failed job: it can't start or cancel jobs. Suggest it to the "
@@ -96,7 +98,7 @@ def main():
     for name in ("show", "cancel"):
         sub.add_parser(name).add_argument("id")
     a = ap.parse_args()
-    if a.cmd in ("start", "cancel") and os.environ.get("RA_TASK_KIND") == "jobfail":
+    if a.cmd in ("start", "cancel") and (turn_record.read_only() or os.environ.get("RA_TASK_KIND") == "jobfail"):
         sys.exit(NO_JOBFAIL)
     try:
         if a.cmd == "start":
