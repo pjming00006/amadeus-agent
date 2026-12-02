@@ -249,6 +249,21 @@ class BlockTest(unittest.TestCase):
         self.assertIsNone(core.detect_block(200, "Captcha solving services compared", long))
         self.assertIsNone(core.detect_block(404, "Not found", "This page doesn't exist."))
 
+    def test_bare_403_pages_are_blocks(self):
+        # flyertalk.com/forum/ on the AWS address: HTTP 403, body "403 Unauthorized", nothing else
+        self.assertEqual(core.detect_block(403, "", "403 Unauthorized"), "block page (HTTP 403)")
+        self.assertIsNotNone(core.detect_block(403, "403 Forbidden", "Forbidden\nnginx"))
+        self.assertIsNotNone(core.detect_block(403, "", ""))  # an empty 403
+        self.assertIsNotNone(core.detect_block(403, "Error", "You are not authorized to view this page."))
+
+    def test_403_with_content_or_other_statuses_are_not_bare_blocks(self):
+        long = "Members only. " + "Lots of forum text here. " * 40
+        self.assertIsNone(core.detect_block(403, "Private forum", long))  # a real page that happens to be 403
+        self.assertIsNone(core.detect_block(403, "Members", "This thread is for members. Log in to read it."))
+        self.assertIsNone(core.detect_block(200, "403 Unauthorized", "403 Unauthorized"))  # no 403 status
+        self.assertIsNone(core.detect_block(401, "", "401 Unauthorized"))  # a login prompt, not a bot check
+        self.assertIsNone(core.detect_block(404, "", "404 Forbidden fruit"))
+
     def test_message_names_the_site_and_says_no_retry(self):
         msg = core.blocked_message("https://www.example.com/x", "Cloudflare bot check")
         self.assertTrue(msg.startswith("Blocked by site: www.example.com"))
