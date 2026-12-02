@@ -65,6 +65,8 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+host/lib/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, no wake) -> kept per conversation,
+                            context lines in front of its next turn
 host/lib/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) + its "New conversation" tap check
 host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick

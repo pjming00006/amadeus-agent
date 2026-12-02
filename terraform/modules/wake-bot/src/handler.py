@@ -24,11 +24,18 @@ dev job's Retry: the bridge's);
 "homeline:..." -> email_approval.handle_homeline_callback (Approve/Discard for a page via the home line, ra-homeline).
 "repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
+Emoji reactions (message_reaction): the owner's, in their private chat with the bot, are queued for the bridge
+(lib/chat_reactions.py: context for the next turn of that message's conversation) without waking the host or
+answering. Anyone else's, or any other chat's, are dropped. Not in the activity log: a reaction changes nothing.
+ALLOWED_UPDATES is the update list Telegram sends us; ensure_webhook() re-registers it once per cold start when
+the webhook has an older list, so a new update type needs no manual `make telegram-setup`.
+
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
   {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
+  {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
   {"drive_proposal": ...}   host's ra-drive: show a share request for approval (email_approval.py)
@@ -79,6 +86,8 @@ OPEN_URL = os.environ.get("OPEN_URL", "https://claude.ai/code")
 HOST_LABEL = os.environ.get("HOST_LABEL", "agent host")
 IDLE_STOP_MINUTES = int(os.environ.get("IDLE_STOP_MINUTES", "0") or 0)
 CHAT_QUEUE_URL = os.environ.get("CHAT_QUEUE_URL", "")
+# The update types Telegram sends to the webhook (scripts/wake-setup.sh registers the same list; a test checks).
+ALLOWED_UPDATES = ["message", "callback_query", "message_reaction"]
 
 ec2 = boto3.client("ec2")
 ssm = boto3.client("ssm")
@@ -86,6 +95,7 @@ lam = boto3.client("lambda")
 sqs = boto3.client("sqs")
 
 _secrets = {}
+_webhook_checked = False  # ensure_webhook() asked for in this execution environment
 FUNCTION_ARN = ""  # set per invocation; scheduled tasks target this function
 
 
@@ -295,9 +305,12 @@ def handle_callback_query(cq, headers):
 def handle_telegram(event, headers):
     if not matches_secret(headers.get("x-telegram-bot-api-secret-token"), "telegram-webhook-secret"):
         return http(401, "unauthorized")
+    check_webhook_once()
     update = json.loads(body_of(event) or "{}")
     if update.get("callback_query"):
         return handle_callback_query(update["callback_query"], headers)
+    if update.get("message_reaction"):
+        return handle_reaction(update["message_reaction"])
     msg = update.get("message") or {}
     chat_id = (msg.get("chat") or {}).get("id")
     user_id = str((msg.get("from") or {}).get("id", ""))
@@ -329,6 +342,64 @@ def handle_telegram(event, headers):
     if where == BRIDGE_IF_UP:
         return host_report(chat_id, user_id, msg, text)
     return telegram_reply(chat_id, UNKNOWN)
+
+
+REACTIONS_MAX = 5  # Telegram allows up to 3 per user (Premium); anything past this is dropped
+
+
+def reaction_labels(reactions):
+    """A list of ReactionType -> short labels: the emoji itself, "[custom emoji]" (its picture isn't in the
+    update), "[paid ⭐]"."""
+    out = []
+    for r in reactions if isinstance(reactions, list) else []:
+        kind = r.get("type") if isinstance(r, dict) else None
+        label = (r.get("emoji") if kind == "emoji" else "[custom emoji]" if kind == "custom_emoji" else
+                 "[paid ⭐]" if kind == "paid" else None)
+        if isinstance(label, str) and label.strip():
+            out.append(label.strip()[:16])
+    return out[:REACTIONS_MAX]
+
+
+def handle_reaction(r):
+    """The owner reacted to (or un-reacted) a message in their private chat with the bot: queue it for the
+    bridge (lib/chat_reactions.py), which keeps it for the next turn. Never wakes the host and never answers;
+    while the host is off it waits in the queue (retention: 1 day). Anyone else's reaction, an anonymous one
+    (actor_chat, no user) or one in another chat is dropped silently."""
+    chat, user = r.get("chat") or {}, r.get("user") or {}
+    user_id, mid = str(user.get("id", "")), r.get("message_id")
+    if (chat.get("type") != "private" or user_id not in ALLOWED_USER_IDS or str(chat.get("id")) != user_id
+            or not isinstance(mid, int) or not CHAT_QUEUE_URL):
+        return http(200, "ok")
+    send_to_bridge({"chat_id": chat["id"], "user_id": user_id, "message_id": mid, "date": r.get("date"),
+                    "reaction": {"message_id": mid, "emoji": reaction_labels(r.get("new_reaction")),
+                                 "old": reaction_labels(r.get("old_reaction")), "date": r.get("date")}})
+    return http(200, "ok")
+
+
+def check_webhook_once():
+    """Ask (async) for ensure_webhook() once per execution environment. Only in a real Lambda."""
+    global _webhook_checked
+    if _webhook_checked or not os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return
+    _webhook_checked = True
+    try:
+        invoke_self({"webhook_check": True})
+    except Exception as e:  # noqa: BLE001  (a reply to the owner matters more)
+        print(f"webhook check not started: {e!r}")
+
+
+def ensure_webhook():
+    """Re-register the webhook (same URL and secret) when Telegram's allowed_updates lacks one of
+    ALLOWED_UPDATES, e.g. message_reaction on an install set up before reactions. No drop_pending_updates:
+    nothing queued at Telegram is lost. -> True if it re-registered."""
+    info = telegram_api("getWebhookInfo").get("result") or {}
+    url, have = info.get("url") or "", info.get("allowed_updates")
+    if not url.endswith("/telegram") or (have and set(ALLOWED_UPDATES) <= set(have)):
+        return False
+    r = telegram_api("setWebhook", url=url, secret_token=secret("telegram-webhook-secret"),
+                     allowed_updates=ALLOWED_UPDATES)
+    print(f"webhook re-registered with allowed_updates {ALLOWED_UPDATES}: {r.get('ok')}")
+    return bool(r.get("ok"))
 
 
 def command_name(text):
@@ -706,6 +777,9 @@ def handler(event, context):
         return None
     if "ensure_running" in event:
         ensure_running()
+        return None
+    if "webhook_check" in event:
+        ensure_webhook()
         return None
     if "scheduled_task" in event:
         handle_scheduled(event["scheduled_task"])
