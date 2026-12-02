@@ -632,7 +632,7 @@ def fast_reply(text, bridge_note=None, chat=None):
 def job_command(text):
     """/jobs, /job <id>, /stopjob <id>: background dev jobs (lib/dev_jobs.py)."""
     import dev_jobs  # same directory; imported lazily so a job-module bug can't stop chat
-    return dev_jobs.telegram_command(text)
+    return dev_jobs.telegram_command(text, TIMEZONE)
 
 
 def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):

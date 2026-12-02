@@ -98,3 +98,9 @@ variable "deploy" {
   })
   default = null
 }
+
+variable "agent_provider" {
+  description = "The host's agent_provider: the /deploy overview says the agent restarts when its provider.sh changed (src/restarts.py). \"\" = unknown (it then says \"maybe\")."
+  type        = string
+  default     = ""
+}

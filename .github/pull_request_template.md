@@ -19,4 +19,6 @@
        "`/deploy <merge sha> now`" (make deploy NOW=1).
      - Laptop-only steps: make apply ENV=deployer (deployer stack / boundary for new prod IAM permissions),
        make apply ENV=account, make telegram-setup, new SSM secrets, ...
-     - New always-billing resources or cost changes. -->
+     - New always-billing resources or cost changes.
+     - Last line: "Restart: ..." in plain words: what restarts and whether plain /deploy is enough or
+       "/deploy <sha> now" is worth it (README "Deploy or deploy now"). -->

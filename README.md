@@ -306,6 +306,20 @@ unless you pass `NOW=1`. A failed health check rolls the host back. Details:
 (waking it if it's stopped), and replies with the result. `/deploy <commit> now` restarts the agent right away if the
 change needs a restart; without `now`, the restart waits until the agent is idle, like `make deploy`.
 
+### Deploy or deploy now
+
+Most deploys need only plain `/deploy` (or the **Deploy `<short>`** button). In plain words:
+- **Every deploy** restarts the chat bridge (a Telegram reply in progress is cut off) and the job worker (or,
+  if a dev job is running, the worker restarts after that job). MCP servers restart when their own files change.
+- **The agent** (Remote Control sessions) restarts only when its unit, the active provider's `provider.sh` or
+  the host config changed. Plain deploy waits until the agent has been quiet for 10 minutes, then restarts it.
+- **Now** (`/deploy <sha> now`, **Deploy `<short>` Now**, `make deploy NOW=1`) changes only that last case:
+  the agent restarts right away and an open Remote Control session ends. Use it when you need the change in
+  the agent at once; otherwise it makes no difference.
+
+The `/deploy` overview says which of these the commits will trigger (`Restarts`, `Agent`, `Advice`), and the
+✅ result says what restarted and what restarts later (with the `now` command if it was deferred).
+
 `/deploy` alone is the one-tap path: it shows where `main` is (short SHA, commit subject, and the full SHA in
 monospace, tap to copy), up to 10 commit subjects since the last Telegram deploy (or "nothing new"), a GitHub review
 link, and two buttons: **Deploy `<short>`** and **Deploy `<short>` Now**. Each button carries the exact SHA

@@ -102,9 +102,9 @@ def main():
         if a.cmd == "start":
             cmd_start(a)
         elif a.cmd == "list":
-            print(dj.jobs_summary())
+            print(dj.jobs_summary(dj.local_tz_name()))
         elif a.cmd == "show":
-            print(dj.describe(dj.load_job(a.id), verbose=True))
+            print(dj.describe(dj.load_job(a.id), verbose=True, tz_name=dj.local_tz_name()))
         elif a.cmd == "cancel":
             print(dj.request_cancel(a.id))
     except (ValueError, FileNotFoundError) as e:

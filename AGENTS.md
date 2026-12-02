@@ -18,6 +18,8 @@ terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
                             prod = agent host (+ daily DLM snapshots of the data volume) + wake bot; account = account-wide guardrails (budget alerts);
                             deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only;
+                            modules/deployer/deploy_notice.py: the ✅/❌ deploy result message (reads agentctl's
+                            RA_DEPLOY restart lines);
                             modules/deployer/check-commits.sh + web-flow.gpg: deploys only commits GitHub made
                             (web merges), `make deploy-allow` lets others through (ARCHITECTURE §6)
 host/bin/agentctl           provider-agnostic control script (runs on the box)
@@ -40,6 +42,7 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
 host/lib/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
@@ -188,6 +191,7 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
+                            restarts.py: the /deploy overview's restart forecast from the changed files;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             activity.py (+ activity_event.py, the host's schema copy): every tap/command -> S3
                             (activity.tf: the Lambda puts, the host role only lists/reads; CALLBACKS in handler.py)
@@ -256,6 +260,10 @@ this repo's details for them (and for anyone writing a PR here).
     restarts only when the config/hostname, its own unit (`systemd/remote-agent.service`) or the active
     provider's `provider.sh` changed (other units don't), and waits until the agent is idle unless the owner
     uses "`/deploy <merge sha> now`". Say which one fits and why.
+  - End with one `Restart:` line in plain words, from the table in docs/ARCHITECTURE.md §6, e.g.
+    "Restart: chat bridge only, plain /deploy is enough" or "Restart: the agent (remote-agent.service) needs a
+    restart for this to take effect; plain /deploy defers it until the agent is quiet for 10 min; use
+    `/deploy <sha> now` if you want it right away (ends an open Remote Control session)".
   - Laptop-only steps, if any: `make apply ENV=deployer` (changes to `envs/deployer` or `modules/deployer`,
     incl. the permissions boundary for new prod IAM permissions), `make apply ENV=account`,
     `make telegram-setup`, `make github-pr-token`, new SSM secrets, etc.

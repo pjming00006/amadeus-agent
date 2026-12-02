@@ -42,3 +42,37 @@ def title_entities(text):
 def kept_bold(msg):
     """The tapped message's bold entities, for an editMessageText that appends to its text (offsets stay)."""
     return [e for e in (msg or {}).get("entities") or [] if isinstance(e, dict) and e.get("type") == "bold"]
+
+
+# Lists (/tasks): mirror of telegram_format.py's "Lists" section.
+TITLE_MAX = 200
+
+
+def shorten(text, limit=TITLE_MAX):
+    """text on one line; over `limit` characters it is cut at the last word boundary with "…"."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0] if " " in text[:limit] else text[:limit - 1]
+    return cut.rstrip(" ,;:·-") + "…"
+
+
+def split_messages(text, limit=4000):
+    """Plain text -> Telegram-sized parts, split between blocks (blank lines), then lines (hard cut last)."""
+    text = text.strip()
+    if size(text) <= limit:
+        return [text] if text else []
+    out, cur = [], ""
+    for block in text.split("\n\n"):
+        units = [block] if size(block) <= limit else [ln[i:i + limit // 2] for ln in block.split("\n")
+                                                      for i in range(0, max(len(ln), 1), limit // 2)]
+        for unit in units:
+            joined = f"{cur}\n\n{unit}" if cur else unit
+            if size(joined) <= limit:
+                cur = joined
+            else:
+                out.append(cur)
+                cur = unit
+    if cur:
+        out.append(cur)
+    return out
