@@ -302,6 +302,24 @@ class BudgetTest(HomeLineBase):
         use = [e for e in self.outbox() if e["kind"] == "use"][0]
         self.assertEqual((use["how"], use["outcome"], use["request"]), ("approved", "opened", "a" * 12))
 
+    def test_an_approved_open_never_uses_the_automatic_budget(self):
+        # live 2026-12-02: the approving tap came in a new turn (a new MCP session), and the approved open was
+        # charged as "automatic, 4 of 5 today" while the grant stayed unused
+        self.switch(True)
+        for i in range(3):
+            self.line.decide(f"https://x.example/{i}", f"s{i}")
+        g = self.public / "grants.json"
+        g.write_text(json.dumps([{"id": "a" * 12, "url": self.URL, "exp": self.now[0] + 600}]))
+        os.chmod(g, 0o644)
+        d = self.line.decide(self.URL, "fresh-session")
+        self.assertEqual((d.kind, d.how, d.request, d.count), ("go", "approved", "a" * 12, None))
+        self.assertNotIn("automatic", d.used_note())
+        st = json.loads((self.state / hl.STATE_NAME).read_text())
+        self.assertEqual(st["day_count"], 3)
+        self.assertNotIn("fresh-session", st["sessions"])
+        again = self.line.decide(self.URL, "fresh-session")  # grant used: back to the automatic budget
+        self.assertEqual((again.how, again.count), ("auto", 4))
+
     def test_config_is_tailnet_only(self):
         p = self.dir / "cred"
         for cfg in ({"address": "192.168.1.2", "port": 8787, "token": TOKEN},
