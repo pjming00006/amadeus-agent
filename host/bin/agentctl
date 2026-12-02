@@ -236,7 +236,7 @@ EOF
 SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
-ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app)
+ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-homeline)
 # ra-email's, ra-mail's, ra-drive's and ra-calendar's OAuth tokens (separate files), allowlist, rate-limit and seen
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
@@ -291,7 +291,7 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-homeline won't work)"
   fi
 }
 
@@ -441,6 +441,48 @@ install_report_timer() {
   done
   systemctl daemon-reload
   systemctl enable --now remote-agent-task-report.timer >/dev/null
+}
+
+# The browser's home line (docs/MCP.md "Home line"): a page a site blocked may be retried once through the
+# owner's Mac over Tailscale. Nothing is installed until the owner ran `make home-line-setup` (it stores
+# $HOME_LINE_CONFIG through `ra-homeline --setup`, then runs `agentctl homeline`). Then: Tailscale from its apt
+# repo (keyring sha256-pinned), `ra-homeline --install` (joins the tailnet as tag:ra-host with shields up, gives
+# the browser its config), and the path unit that hands the browser's outbox to `ra-homeline --spool`. The path
+# unit is always installed (it waits for files that only a set-up browser writes). Never fatal.
+HOME_LINE_CONFIG=$SECRETS_DIR/home-line/config.json
+HOME_LINE_UNITS=(remote-agent-home-line.path remote-agent-home-line.service)
+TAILSCALE_KEYRING_URL=https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg
+TAILSCALE_KEYRING_SHA256=3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39
+TAILSCALE_KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
+ensure_tailscale() {
+  command -v tailscale >/dev/null && return 0
+  local codename tmp
+  codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
+  [ "$codename" = noble ] || { log "warning: Tailscale's apt repo is pinned for Ubuntu noble, not '$codename'"; return 1; }
+  tmp=$(mktemp)
+  if ! curl -fsSL --max-time 60 "$TAILSCALE_KEYRING_URL" -o "$tmp" ||
+    ! echo "$TAILSCALE_KEYRING_SHA256  $tmp" | sha256sum -c --quiet - >/dev/null 2>&1; then
+    rm -f "$tmp"
+    log "warning: Tailscale's apt keyring didn't download or doesn't match the pinned sha256; Tailscale not installed"
+    return 1
+  fi
+  install -m 644 -o root -g root "$tmp" "$TAILSCALE_KEYRING"
+  rm -f "$tmp"
+  printf 'deb [signed-by=%s] https://pkgs.tailscale.com/stable/ubuntu noble main\n' "$TAILSCALE_KEYRING" \
+    >/etc/apt/sources.list.d/tailscale.list
+  apt_get update -q >/dev/null && apt_get install -y -q tailscale >/dev/null
+}
+ensure_home_line() {
+  local u
+  for u in "${HOME_LINE_UNITS[@]}"; do
+    sed "s#@RA_ROOT@#$RA_ROOT#g" "$RA_ROOT/systemd/$u" >"/etc/systemd/system/$u"
+  done
+  systemctl daemon-reload
+  systemctl enable --now remote-agent-home-line.path >/dev/null || log "warning: remote-agent-home-line.path didn't start"
+  if [ -f "$HOME_LINE_CONFIG" ]; then
+    ensure_tailscale || log "warning: Tailscale isn't installed; the home line stays offline"
+  fi
+  /usr/local/bin/ra-homeline --install || log "warning: ra-homeline --install reported a problem (see above)"
 }
 
 # Two agent sessions (chat + a dev job) don't fit in t4g.small's 2 GB RAM without swap.
@@ -705,6 +747,7 @@ cmd_install() {
   done
   install_unit
   ensure_mcp
+  ensure_home_line
   ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
     if [ "$(service_account)" = personal ]; then
@@ -1033,6 +1076,8 @@ case "${1:-}" in
   mcp) cmd_mcp "${@:2}" ;;
   skills) cmd_skills "${@:2}" ;;
   traces) cmd_traces "${@:2}" ;;
+  # The home line, now (make home-line-setup runs this after storing its config): Tailscale, join, browser config.
+  homeline) need_root homeline; ensure_home_line ;;
   # Runs the nightly memory backup now (as the agent user, via its unit) and prints the result.
   memory-backup)
     need_root memory-backup
@@ -1041,7 +1086,7 @@ case "${1:-}" in
     ;;
   logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|memory-backup|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|restart|logs}" >&2
     exit 2
     ;;
 esac

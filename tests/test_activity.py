@@ -313,6 +313,7 @@ SAMPLES = {
     "app": f"app:a:{'a' * 12}:{'b' * 32}",
     "calendar": f"calendar:a:{'a' * 12}:{'b' * 32}",
     "repo": f"repo:c:{'a' * 12}:{'b' * 32}",
+    "homeline": f"homeline:a:{'a' * 12}:{'b' * 32}",
     "task": "task:on:t1a2b",
 }
 

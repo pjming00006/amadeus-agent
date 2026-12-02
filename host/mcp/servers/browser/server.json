@@ -13,10 +13,11 @@
   },
   "bin": "python",
   "transport": "http",
-  "args": ["{files}/server.py", "--port", "{port}", "--chromium", "{downloads}/chromium/chrome-headless-shell", "--outbox", "{outbox}"],
+  "args": ["{files}/server.py", "--port", "{port}", "--chromium", "{downloads}/chromium/chrome-headless-shell", "--outbox", "{outbox}", "--state", "{state}"],
   "port": 39103,
   "env": {},
   "secrets": [],
+  "state": true,
   "host_lib": ["sandbox_net.py"],
   "downloads": {
     "chromium": {
@@ -61,5 +62,5 @@
     "alt"
   ],
   "startup_timeout_sec": 30,
-  "notes": "Our own server on Playwright (pinned wheel) + a pinned Chrome Headless Shell zip, unpacked by agentctl install (lib/mcp_runtime.py), never fetched at first call. Chromium's traffic goes only through sandbox_net's filtering proxy (public addresses, ports 80/443); the unit also denies private ranges (unit.IPAddressDeny). Fresh profile per start, no downloads, closes after 5 idle minutes. Chromium runs without its own sandbox (it needs user namespaces, which the unit forbids); the systemd sandbox is the boundary. See docs/MCP.md, Browser."
+  "notes": "Our own server on Playwright (pinned wheel) + a pinned Chrome Headless Shell zip, unpacked by agentctl install (lib/mcp_runtime.py), never fetched at first call. Chromium's traffic goes only through sandbox_net's filtering proxy (public addresses, ports 80/443); the unit also denies private ranges (unit.IPAddressDeny). Fresh profile per start, no downloads, closes after 5 idle minutes. Home line (optional, owner-switched): a blocked page may be retried once through the owner's Mac (home_line.py; its config comes as a systemd credential from ra-homeline --install, which also allows the Mac's Tailscale address in a drop-in); state (budget, outbox) in {state}. Chromium runs without its own sandbox (it needs user namespaces, which the unit forbids); the systemd sandbox is the boundary. See docs/MCP.md, Browser."
 }

@@ -584,19 +584,59 @@ only: no logins, no purchases.
   third-party data; page text and links come between random `<<<page-text …>>>` markers a page can't
   forge, with control characters removed.
 - **Bot checks**: Cloudflare, PerimeterX, DataDome, Imperva, Akamai and Amazon challenge pages, CAPTCHA
-  walls and HTTP 429 are detected and returned as `Blocked by site: <host> …`, not retried. No stealth or
-  anti-detection plugins, no CAPTCHA solving; the user agent is Chrome Headless Shell's own. Expect many
-  big shops to block this host's AWS address; agents then use another source.
+  walls, network-policy 403s (Reddit's "blocked by network security") and HTTP 429 are detected and returned
+  as `Blocked by site: <host> …`, not retried on this address. No stealth or anti-detection plugins, no
+  CAPTCHA solving; the user agent is Chrome Headless Shell's own. Expect many big shops to block this host's
+  AWS address; agents then use another source, unless the [home line](#home-line-optional) is on.
 - **Unit limits**: `MemoryMax=700M` (`MemoryHigh=600M` throttles first), `CPUQuota=80%` (of 2 vCPUs),
   `TasksMax=512` (Chromium is many threads); Chromium gets `--renderer-process-limit=2` and a 256 MB V8
   heap. Chromium's own sandbox is off (it needs user namespaces, which the unit forbids); the systemd
   sandbox (`ra-mcp` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) is the
   boundary. `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
 
+### Home line (optional)
+
+Many sites block AWS addresses. With the home line set up and switched on, `browser_open` retries a page
+that came back `Blocked by site` **once** through a small proxy on the owner's Mac, reached over Tailscale,
+so the site sees the owner's home IP. Setup: README, [Browser home line](../README.md#browser-home-line).
+
+- **Direct first**: only a `browser_open` navigation that `detect_block()` flags is retried, and only that
+  URL. The copy is read-only: its text and links are kept (`browser_read`, `browser_links`,
+  `browser_click <number>`, which opens that link directly first), the page itself is closed: no clicks on
+  it, no typing, no screenshots. Logins, forms and buying stay refused as everywhere.
+- **Path**: a second `sandbox_net.Proxy` for that one load, with `upstream=` (the only change to
+  `sandbox_net`; `ra-sandbox` passes neither it nor the browser's other options): the public-address check
+  still runs on the host first, then each connection is a `CONNECT` through the Mac's proxy with a token. A
+  fresh Chromium context (its own proxy, same locked-down options), closed after the snapshot.
+- **Budget** (`home_line.py`, in the unit's state dir, kept across restarts; the agent can't write it): at
+  most **2** automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
+  session) and **5** per day (America/Los_Angeles). Charged before the load. Over budget: the result says
+  `needs approval`, and the owner gets `🏠 Open this page via the home line?` with Approve / Discard (1 hour);
+  an approved URL opens once within 1 hour. At most 10 such cards a day.
+- **Switch**: `/homeline on | off | status` in Telegram (owner only; signed by the wake bot, applied by root's
+  `ra-homeline`). **Off by default** and after a fresh host; it stays as set across deploys and restarts.
+  The agent may run `sudo ra-homeline --off`, never on.
+- **Offline**: a 1.5 s TCP check of the Mac's proxy first; no answer (Mac off, asleep, Tailscale or the proxy
+  stopped) returns the normal block plus `Home line offline`, nothing charged.
+- **Recorded**: every use (host, auto/approved, result) and every request, tap and switch goes to the owner's
+  activity log (source `homeline`). The browser can't write it: it drops one file per event in its outbox,
+  and `remote-agent-home-line.path` runs root's `ra-homeline --spool`.
+- **What the unit gets**: `ra-homeline --install` writes a drop-in `ra-mcp@browser.service.d/60-home-line.conf`
+  with `LoadCredential=home-line:…` (the Mac's address, port and token: only this unit can read it) and
+  `IPAddressAllow=<the Mac's Tailscale IP>/32` (the registry's `IPAddressDeny` covers `100.64/10`; this one
+  address is let through). Without setup there's no drop-in and the browser behaves exactly as before.
+- **The Mac's side** (`laptop/home-proxy/home_proxy.py`, stdlib): listens only on the Mac's Tailscale
+  address, takes only the host's Tailscale address and the token, `CONNECT` only, ports 80/443, and refuses
+  every non-public destination after its own DNS lookup (`sandbox_net.resolve`: LAN, loopback, link-local,
+  `100.64/10`, multicast…), connecting to the address it checked. Its own caps: connections only within
+  5 minutes after the host opened a session, 300 new connections per hour, 48 at once, 60 s idle, 15 min per
+  tunnel. Log: `~/Library/Logs/remote-agent-home-proxy.log`.
+
 ### Cost and checks
 
 - **Cost**: ~60 MB RAM idle; with a page open about 300-500 MB for up to 5 minutes (capped at 700 MB);
   disk ~300 MB for the browser + ~150 MB for the Python env + ~40 MB of libraries and fonts; no AWS cost.
+- **Home line**: no AWS cost (Tailscale's free Personal plan; tailscaled ≈ 30 MB RAM on the host once set up).
 - **Not live-tested yet**: written and tested offline (fake Playwright; the proxy, URL, field, click,
   bot-check and truncation rules), and the MCP tool list was checked over HTTP with the pinned `mcp`. The
   first deploy is the first run of Chromium on the host: check it as below.

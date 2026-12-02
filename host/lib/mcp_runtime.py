@@ -163,6 +163,8 @@ def command(server, environ=None, root=RA_ROOT, home=MCP_HOME):
            "HOME": state or "/nonexistent", "PORT": str(server["port"])}
     if state:
         env["XDG_CONFIG_HOME"] = env["XDG_CACHE_HOME"] = state
+    if environ.get("CREDENTIALS_DIRECTORY"):  # systemd LoadCredential= from a root-written drop-in (the home line)
+        env["CREDENTIALS_DIRECTORY"] = environ["CREDENTIALS_DIRECTORY"]
     env.update(server["env"])
     missing = [k for k in server["secrets"] if not environ.get(k)]
     if missing:
