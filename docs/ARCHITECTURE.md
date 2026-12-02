@@ -268,12 +268,13 @@ flowchart LR
   acc -->|"chats, tasks, dev jobs,<br/>Remote Control"| unit
 ```
 
-- One long-lived process per server (systemd template `ra-mcp@.service`), as the unprivileged `ra-mcp` user,
-  hardened (no writable disk, no access to `/srv/agent`, no capabilities, `MemoryMax`), on 127.0.0.1 only.
+- One long-lived process per server (systemd template `ra-mcp@.service`), each as its own unprivileged user
+  `ra-mcp-<name>`, hardened (no writable disk, no access to `/srv/agent`, no capabilities, `MemoryMax`, no
+  metadata endpoint, no tailnet), on 127.0.0.1 only.
   Stdio-only servers run behind the pinned stdio-to-HTTP bridge [mcp-proxy](https://github.com/sparfenyuk/mcp-proxy):
   one child process, many clients. Hosted (`remote`) servers are only registered.
 - Pinned: Node (sha256, `host/mcp/runtimes.json`), each package (exact version + integrity +
-  `package-lock.json`, `npm ci --ignore-scripts` as `ra-mcp`; Python servers and envs: `requirements.txt`,
+  `package-lock.json`, `npm ci --ignore-scripts` as the build user `ra-mcp`; Python servers and envs: `requirements.txt`,
   `pip --require-hashes`, wheels only), the bridge (`pip --require-hashes`), a server's `downloads`
   (sha256, e.g. the browser's Chrome Headless Shell). Builds go to `/opt/ra-mcp/`, root-owned.
 - The browser server sends all of Chromium's traffic through `lib/sandbox_net.py`'s proxy (public
@@ -312,8 +313,11 @@ flowchart LR
 - **Who decides**: the switch (`/homeline on|off`, Lambda-signed, root-applied, `/var/lib/ra-homeline/switch.json`,
   off by default) and approvals (`grants.json`, single use) are root's; the budget (2 per MCP session, 5 per day)
   is the browser unit's own state, which the agent can't write. The token is root's
-  (`/srv/agent/secrets/home-line/`) and the browser unit's (systemd credential): the agent can reach the Mac's port
-  over the tailnet but can't use the proxy.
+  (`/srv/agent/secrets/home-line/`) and the browser unit's (systemd credential, readable only by its own
+  `ra-mcp-browser` user): the agent can reach the Mac's port over the tailnet but can't use the proxy. The other
+  MCP servers can't even reach it (every `ra-mcp@` unit denies the tailnet; only the browser's drop-in allows
+  the Mac's address), and the browser's local relay for a home-line load takes only that load's random
+  proxy credentials.
 - **Setup over SSM without secrets in the clear**: `make home-line-setup` (laptop) agrees on a key with root by
   Diffie-Hellman (`ra_common/sealed.py`), both derive the proxy token from it, and the Tailscale auth key travels
   sealed; the host joins as `tag:ra-host` with `--shields-up`, `--accept-dns=false`, `--accept-routes=false` and
@@ -1396,7 +1400,7 @@ flowchart LR
 | 0 | your own repos | write deploy key (`make repo-add`), `~/workspace/<repo>` | normal work: edit, test, commit, push |
 | 0 + secrets | your repos that need real secrets | as tier 0 for development; secrets only in `/srv/agent/secrets/apps/<app>` | only through `sudo ra-app`, from a commit you approved; never secrets in `~` |
 | 1 | third-party code from the internet | no deploy key, not on the GitHub App/PAT; pinned, credential-free clone in `~/sandbox/OWNER__REPO` | only through `ra-sandbox`: static review reported to the owner, then bubblewrap with no secrets ([Third-party repos](#third-party-repos-ra-sandbox)); never given keys or tokens |
-| 2 | third-party code the host keeps running (the shared MCP servers) | added by PR with hash-locked deps | own `ra-mcp` user and systemd sandbox ([MCP.md](MCP.md#security-model)) |
+| 2 | third-party code the host keeps running (the shared MCP servers) | added by PR with hash-locked deps | own `ra-mcp-<name>` user per server and systemd sandbox ([MCP.md](MCP.md#security-model)) |
 
 A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The
 rule ships to every agent in `host/lib/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
@@ -2448,7 +2452,7 @@ Everything after that goes through `make deploy`.
 | Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off` (these eight scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN or the tailnet (the Mac refuses non-public destinations), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
-| MCP servers (`ra-mcp` user, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, write to disk, gain privileges, listen beyond localhost ([MCP.md, Security model](MCP.md#security-model)) |
+| MCP servers (`ra-mcp-<name>`, one user per server, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets, connect to other 127.0.0.1 ports (systemd can't filter by port) | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, another server's state or credentials (the home-line token), write to disk, gain privileges, listen beyond localhost, reach the tailnet (the browser alone may reach the Mac's proxy), use the browser's home-line relay without its per-load password ([MCP.md, Security model](MCP.md#security-model)) |
 | Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |
 | Dev job dev agent | edit and commit in the job's worktree, run tools, use its own subagents | push, merge, deploy (rules; the runner pushes), run other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl` by name: PATH stubs + Claude deny rules; see [Background dev jobs](#background-dev-jobs) for the gaps) |

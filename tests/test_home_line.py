@@ -6,6 +6,7 @@ its defaults. No network beyond 127.0.0.1, no Tailscale, no Chromium.
 """
 
 import asyncio
+import base64
 import datetime
 import io
 import json
@@ -357,16 +358,21 @@ class ChainTest(MacProxyBase):
         self.line = hl.HomeLine({"address": "127.0.0.1", "port": mac.getsockname()[1], "token": TOKEN},
                                 tempfile.mkdtemp())
         self.refusals = []
-        self.front, port = core.start_home_proxy(self.refusals, self.line.connector(),
-                                                 resolver=lambda h, p: sandbox_net.resolve(h, p))
+        self.front, port, self.creds = core.start_home_proxy(self.refusals, self.line.connector(),
+                                                             resolver=lambda h, p: sandbox_net.resolve(h, p))
         self.addCleanup(self.front.stop)
         self.port = port
 
-    def via_browser_proxy(self, ip):
+    def auth_header(self, username=None, password=None):
+        user, pw = username or self.creds["username"], password or self.creds["password"]
+        return b"Proxy-Authorization: Basic " + base64.b64encode(f"{user}:{pw}".encode()) + b"\r\n"
+
+    def via_browser_proxy(self, ip, auth=True):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         self.addCleanup(s.close)
+        header = self.auth_header() if auth is True else (auth or b"")
         with mock.patch("socket.getaddrinfo", addrinfo(ip)):
-            s.sendall(b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: www.example.com:443\r\n\r\n")
+            s.sendall(b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: www.example.com:443\r\n" + header + b"\r\n")
             return s, s.recv(200)
 
     def test_page_goes_through_the_mac_after_the_host_side_check(self):
@@ -384,6 +390,54 @@ class ChainTest(MacProxyBase):
         self.assertTrue(reply.startswith(b"HTTP/1.1 403"), reply)
         self.assertFalse([line for line in self.lines if "CONNECT" in line])
 
+    def test_relay_needs_this_loads_credentials(self):
+        """Any local process can find the relay's port; without the load's random credentials it gets nowhere."""
+        self.line.open_session()
+        self.assertRegex(self.creds["username"], r"^ra-[0-9a-f]{16}$")
+        self.assertGreaterEqual(len(self.creds["password"]), 32)
+        other, _, _ = core.start_home_proxy([], self.line.connector())
+        other.stop()
+        self.assertNotEqual(self.front.auth, other.auth)  # new credentials for every load
+        s, reply = self.via_browser_proxy(PUBLIC, auth=None)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 407"), reply)
+        self.assertIn(b'Proxy-Authenticate: Basic realm="ra-browser"', reply)
+        s.sendall(b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: www.example.com:443\r\n\r\n")
+        reply = s.recv(200)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 407") and b"Connection: close" in reply, reply)
+        self.assertEqual(s.recv(10), b"")  # asked twice without credentials: closed
+        for header in (self.auth_header(password="guess" * 8), self.auth_header(username="ra-0000000000000000"),
+                       b"Proxy-Authorization: Bearer " + self.creds["password"].encode() + b"\r\n"):
+            with self.subTest(header=header):
+                s, reply = self.via_browser_proxy(PUBLIC, auth=header)
+                self.assertTrue(reply.startswith(b"HTTP/1.1 407") and b"Connection: close" in reply, reply)
+                self.assertEqual(s.recv(10), b"")
+        self.assertTrue(any("proxy credentials wrong" in r for r in self.refusals))
+        self.assertTrue(any("proxy credentials missing" in r for r in self.refusals))
+        self.assertFalse([line for line in self.lines if "CONNECT" in line])  # nothing reached the Mac
+        self.assertEqual(self.front.allowed, 0)
+
+    def test_relay_accepts_credentials_after_the_challenge(self):
+        """Chromium's way: CONNECT, 407 with a Basic challenge, the same CONNECT again with the credentials."""
+        self.line.open_session()
+        s, reply = self.via_browser_proxy(PUBLIC, auth=None)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 407"), reply)
+        self.assertNotIn(b"Connection: close", reply)
+        with mock.patch("socket.getaddrinfo", addrinfo(PUBLIC)):
+            s.sendall(b"CONNECT www.example.com:443 HTTP/1.1\r\nHost: www.example.com:443\r\n"
+                      + self.auth_header() + b"\r\n")
+            reply = s.recv(200)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 200"), reply)
+        s.sendall(b"ping")
+        self.assertEqual(s.recv(10), b"ping")
+
+    def test_relay_closes_a_challenged_request_with_a_body(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(s.close)
+        s.sendall(b"POST http://www.example.com/x HTTP/1.1\r\nHost: www.example.com\r\nContent-Length: 4\r\n\r\nbody")
+        reply = s.recv(300)
+        self.assertTrue(reply.startswith(b"HTTP/1.1 407") and b"Connection: close" in reply, reply)
+        self.assertEqual(s.recv(10), b"")
+
     def test_without_a_session_the_mac_refuses(self):
         _, reply = self.via_browser_proxy(PUBLIC)
         self.assertTrue(reply.startswith(b"HTTP/1.1 502"), reply)
@@ -396,8 +450,8 @@ class SandboxDefaultsTest(unittest.TestCase):
         d = tempfile.mkdtemp()
         p = sandbox_net.Proxy(os.path.join(d, "s.sock"))
         self.addCleanup(lambda: (p.stop(), os.unlink(os.path.join(d, "s.sock")), os.rmdir(d)))
-        self.assertEqual((p.max_connections, p.idle_timeout, p.log_each_busy, p.upstream, p.resolver),
-                         (32, None, False, None, sandbox_net.resolve))
+        self.assertEqual((p.max_connections, p.idle_timeout, p.log_each_busy, p.upstream, p.resolver, p.auth),
+                         (32, None, False, None, sandbox_net.resolve, None))
         self.assertEqual(sandbox_net.ALLOWED_PORTS, frozenset({80, 443}))
         self.assertNotIn("upstream", (ROOT / "host/bin/ra-sandbox").read_text())
 
@@ -438,7 +492,7 @@ class HomeSessionTest(unittest.TestCase):
         def starter(refusals, upstream):
             self.home_proxies.append(upstream)
             p = tmb.FakeProxy()
-            return p, 45678
+            return p, 45678, {"username": "ra-user", "password": "secret"}
         self.s.home_line, self.s.home_proxy_starter = self.line, starter
         asyncio.run(self._prepare_block())
 
@@ -468,7 +522,8 @@ class HomeSessionTest(unittest.TestCase):
         self.assertIn("Widget $19.99", out)
         self.assertEqual(self.line.client, "sess-1")
         ctx = self.browser().contexts[-1]
-        self.assertEqual(ctx.kw["proxy"], {"server": "http://127.0.0.1:45678"})
+        self.assertEqual(ctx.kw["proxy"], {"server": "http://127.0.0.1:45678", "username": "ra-user",
+                                           "password": "secret"})
         self.assertTrue(ctx.closed)  # only text and links are kept
         self.assertEqual(ctx.kw["service_workers"], "block")
         self.assertEqual(self.home_proxies, ["connector"])
@@ -775,6 +830,21 @@ class SetupInstallTest(RootBase):
             code, out, _ = self.main("--install")
         self.assertIn("not set up", out)
         self.assertFalse((self.dir / "dropin/60.conf").exists())
+
+    def test_dropin_is_the_browsers_only_way_to_the_mac(self):
+        """The template denies the tailnet to every ra-mcp@ unit; this drop-in, for ra-mcp@browser only, lets exactly
+        the Mac's address through and hands the credential to that unit's own user (not a user all servers share)."""
+        self.assertIn('DROPIN = "/etc/systemd/system/ra-mcp@browser.service.d/60-home-line.conf"',
+                      (ROOT / "host/bin/ra-homeline").read_text())  # RootBase points rh.DROPIN at a temp dir
+        self.assertEqual(rh.BROWSER_USER, "ra-mcp-browser")  # mcp_runtime.run_user("browser"), the unit's User=
+        for addr, allow in (("100.64.0.2", "IPAddressAllow=100.64.0.2/32"),
+                            ("fd7a:115c:a1e0::5", "IPAddressAllow=fd7a:115c:a1e0::5/128")):
+            text = rh.dropin_text({"address": addr})
+            lines = [ln for ln in text.splitlines() if ln and not ln.startswith("#")]
+            self.assertEqual(lines, ["[Service]", f"LoadCredential=home-line:{rh.path('browser.json')}", allow])
+        template = (ROOT / "host/systemd/ra-mcp@.service").read_text()
+        self.assertIn("IPAddressDeny=100.64.0.0/10 fd7a:115c:a1e0::/48", template)
+        self.assertIn("User=ra-mcp-%i", template)
 
 
 # --- the wake bot and the bridge ----------------------------------------------------------------------

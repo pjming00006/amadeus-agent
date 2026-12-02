@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Local MCP servers: install (root), run (the ra-mcp user, via systemd), probe. docs/MCP.md.
+"""Local MCP servers: install (root), run (each as its own ra-mcp-NAME user, via systemd), probe. docs/MCP.md.
 
-  mcp_runtime.py install        root, from `agentctl install`: the ra-mcp user, the pinned Node and
-                                bridge, every enabled local server's package, the ra-mcp@ unit +
-                                per-server drop-ins; (re)starts changed servers, stops removed ones
+  mcp_runtime.py install        root, from `agentctl install`: the ra-mcp build user and one ra-mcp-NAME
+                                user per server, the pinned Node and bridge, every enabled local server's
+                                package, the ra-mcp@ unit + per-server drop-ins; (re)starts changed
+                                servers, stops removed ones
   mcp_runtime.py exec NAME      ra-mcp@NAME.service's ExecStart: a clean environment, then exec the
                                 server (stdio servers behind the bridge) on 127.0.0.1:<port>
   mcp_runtime.py status         any user: unit state, listener, MCP initialize + tools/list;
@@ -11,7 +12,7 @@
   mcp_runtime.py brief          one line for `agentctl status` and Telegram /host
   mcp_runtime.py package-json NAME   the package.json a node server's lock is made from (mcp-lock.sh)
 
-Layout (MCP_HOME, root-owned, read-only to ra-mcp):
+Layout (MCP_HOME, root-owned, read-only to the servers):
   /opt/ra-mcp/node/<version>/          Node from nodejs.org, sha256-checked (host/mcp/runtimes.json)
   /opt/ra-mcp/bridge/<hash>/venv/      mcp-proxy and its deps, pip --require-hashes, wheels only
   /opt/ra-mcp/servers/<name>/<hash>/   one server: node_modules/ (npm ci --ignore-scripts from the
@@ -52,7 +53,7 @@ import mcp_registry as reg  # noqa: E402  (same directory)
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MCP_HOME = pathlib.Path(os.environ.get("RA_MCP_HOME", "/opt/ra-mcp"))
 SECRETS = pathlib.Path("/srv/agent/secrets/mcp")
-USER = "ra-mcp"
+USER = "ra-mcp"  # the build user: package managers run as it; no server runs as it
 UNIT_TEMPLATE = "ra-mcp@.service"
 SYSTEMD = pathlib.Path("/etc/systemd/system")
 NODE_URL = "https://nodejs.org/dist/{v}/node-{v}-linux-{arch}.tar.xz"
@@ -72,6 +73,11 @@ def deploy_note(what, unit_name):
 
 def unit(name):
     return f"ra-mcp@{name}.service"
+
+
+def run_user(name):
+    """The system user ra-mcp@NAME runs as (the unit template's User=ra-mcp-%i)."""
+    return f"ra-mcp-{name}"
 
 
 def arch():
@@ -225,13 +231,14 @@ def as_user(argv, cwd, extra_env=None):
     run(argv, cwd=cwd, env=env)
 
 
-def ensure_user():
+def ensure_user(name=USER, comment="remote-agent MCP server builds"):
+    """A system user with its own group, no home and no login (the build user, or a server's run_user)."""
     try:
-        pwd.getpwnam(USER)
+        pwd.getpwnam(name)
     except KeyError:
         run(["useradd", "--system", "--user-group", "--no-create-home", "--home-dir", "/nonexistent",
-             "--shell", "/usr/sbin/nologin", "--comment", "remote-agent MCP servers", USER])
-        log(f"created system user {USER}")
+             "--shell", "/usr/sbin/nologin", "--comment", comment, name])
+        log(f"created system user {name}")
 
 
 def ensure_packages():
@@ -538,6 +545,9 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
     ready = []
     for s in servers:
         try:
+            # Its own user (first: the new template needs it even if this build fails); systemd chowns an
+            # existing StateDirectory to it on the next start.
+            ensure_user(run_user(s["name"]), f"remote-agent MCP server {s['name']}")
             if s["runtime"] == "node":
                 ensure_node(rt, home)
             if s["transport"] == "stdio":

@@ -492,7 +492,10 @@ def start_proxy(refusals, resolver=sandbox_net.resolve):
 
 def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
     """A second filtering proxy for one home-line page load: same public-address check, then every connection
-    goes through the Mac (upstream: home_line.HomeLine.connector()). Fewer slots: one page only."""
+    goes through the Mac (upstream: home_line.HomeLine.connector()). Fewer slots: one page only.
+    Returns (proxy, port, credentials): only the load's Chromium context gets the random credentials (Playwright's
+    proxy username/password); any other local process that finds the port gets a 407."""
+    auth = (f"ra-{secrets.token_hex(8)}", secrets.token_urlsafe(24))
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(64)
@@ -503,8 +506,8 @@ def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
             log(f"home-line proxy {line}")
     proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=HOME_PROXY_CONNECTIONS,
                               resolver=resolver, idle_timeout=PROXY_IDLE_SEC, log_each_busy=True,
-                              upstream=upstream).start()
-    return proxy, listener.getsockname()[1]
+                              upstream=upstream, auth=auth).start()
+    return proxy, listener.getsockname()[1], {"username": auth[0], "password": auth[1]}
 
 
 class BrowserSession:
@@ -744,10 +747,11 @@ class BrowserSession:
     async def _load_via_home_line(self, url):
         """(snapshot, links, block reason) of url loaded in a fresh context whose proxy goes through the Mac.
         The context is closed again: only the text and links stay."""
-        proxy, port = self.home_proxy_starter(self.refusals, self.home_line.connector())
+        proxy, port, creds = self.home_proxy_starter(self.refusals, self.home_line.connector())
         context = None
         try:
-            context = await self.browser.new_context(proxy={"server": f"http://127.0.0.1:{port}"}, **CONTEXT_OPTIONS)
+            context = await self.browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
+                                                     **CONTEXT_OPTIONS)
             self._limits(context)
             await context.route("**/*", self._route)
             page = await context.new_page()

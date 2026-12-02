@@ -31,9 +31,14 @@ slot) and log_each_busy (the first busy refusal after every freed slot is logged
 proxy's first one, so the browser can tell the agent its connection limit was reached). It may also pass
 upstream, a function (host, port) -> a connected socket that already tunnels to host:port (the browser's
 home line, host/mcp/servers/browser/home_line.py): the address check above still runs first, then the
-connection goes through that hop instead of straight to the checked address. ra-sandbox passes neither.
+connection goes through that hop instead of straight to the checked address. With upstream it also passes
+auth, a per-load (username, password): every request must carry it as Proxy-Authorization: Basic, or gets a
+407 (the home line's local relay listens on 127.0.0.1, where any local process could find it).
+ra-sandbox passes none of these.
 """
 
+import base64
+import hmac
 import ipaddress
 import os
 import re
@@ -194,10 +199,11 @@ class Proxy:
     (None: never, ra-sandbox's default). log_each_busy: log the first busy refusal after each freed
     slot instead of only the very first one (still not one line per refused connection).
     upstream: (host, port) -> a socket already tunnelled to host:port, used instead of a direct connection
-    once the resolver allowed the target (None: direct, ra-sandbox's default)."""
+    once the resolver allowed the target (None: direct, ra-sandbox's default).
+    auth: (username, password) every request must send as Proxy-Authorization: Basic (None: no check)."""
 
     def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS,
-                 idle_timeout=None, log_each_busy=False, upstream=None):
+                 idle_timeout=None, log_each_busy=False, upstream=None, auth=None):
         self.path = str(path) if path is not None else None
         self.log = log or (lambda line: None)
         self.resolver = resolver
@@ -209,6 +215,7 @@ class Proxy:
         self.idle_timeout = idle_timeout
         self.log_each_busy = log_each_busy
         self.upstream = upstream
+        self.auth = None if auth is None else base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
         self._busy_logged = False  # with log_each_busy: logged since the last freed slot
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(max_connections)
@@ -269,24 +276,59 @@ class Proxy:
                 self.refused += 1
         self.log(f"{time.strftime('%H:%M:%S')} {'ALLOW' if ok else 'REFUSE'} {printable(line)}")
 
+    def _read_head(self, conn, deadline, head=b""):
+        """(head, bytes after it), or None (closed, too slow, too big)."""
+        while b"\r\n\r\n" not in head:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            conn.settimeout(left)
+            chunk = conn.recv(8192)
+            if not chunk:
+                return None
+            head += chunk
+            if len(head) > MAX_HEAD:
+                conn.sendall(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                return None
+        head, _, extra = head.partition(b"\r\n\r\n")
+        return head, extra
+
+    def _authorized(self, head):
+        """True/False for a Proxy-Authorization header with the right/wrong Basic credentials, None without one."""
+        for line in head.split(b"\r\n")[1:]:
+            name, _, value = line.partition(b":")
+            if name.strip().lower() == b"proxy-authorization":
+                scheme, _, cred = value.strip().partition(b" ")
+                return scheme.lower() == b"basic" and hmac.compare_digest(cred.strip(), self.auth.encode())
+        return None
+
     def _handle(self, conn):
         upstream = None
         try:
             deadline = time.monotonic() + HEAD_TIMEOUT
-            head = b""
-            while b"\r\n\r\n" not in head:
-                left = deadline - time.monotonic()
-                if left <= 0:
+            got, challenged = self._read_head(conn, deadline), False
+            while got is not None and self.auth is not None:
+                ok = self._authorized(got[0])
+                if ok:
+                    break
+                # Chromium sends credentials only after a 407 challenge, on the same connection or a new one.
+                # Wrong ones, or none after the challenge: refused and closed.
+                if ok is False or challenged:
+                    self._record(False, "proxy credentials " + ("wrong" if ok is False else "missing"))
+                    conn.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n"
+                                 b"Connection: close\r\n\r\n")
                     return
-                conn.settimeout(left)
-                chunk = conn.recv(8192)
-                if not chunk:
+                challenged = True
+                body = re.search(rb"\r\n(content-length: *[1-9]|transfer-encoding:)", got[0], re.I)
+                conn.sendall(b'HTTP/1.1 407 Proxy Authentication Required\r\n'
+                             b'Proxy-Authenticate: Basic realm="ra-browser"\r\nContent-Length: 0\r\n'
+                             + (b"Connection: close\r\n\r\n" if body else b"\r\n"))
+                if body:  # its unread body would come next: the retry has to use a new connection
                     return
-                head += chunk
-                if len(head) > MAX_HEAD:
-                    conn.sendall(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
-                    return
-            head, _, extra = head.partition(b"\r\n\r\n")
+                got = self._read_head(conn, deadline, got[1])
+            if got is None:
+                return
+            head, extra = got
             try:
                 method, host, port, request = parse_head(head)
             except (ValueError, IndexError):

@@ -346,7 +346,7 @@ ensure_shared_memory() {
 
 # Shared MCP servers (docs/MCP.md): one registry (host/mcp/servers/<name>/server.json) for every
 # agent and account. lib/mcp_runtime.py install (root) installs the pinned runtimes and packages
-# and runs each local server as ra-mcp@<name>.service (user ra-mcp, 127.0.0.1 only); then
+# and runs each local server as ra-mcp@<name>.service (its own user ra-mcp-<name>, 127.0.0.1 only); then
 # lib/mcp_sync.py (as the agent, like shared-memory.sh) registers them in every account of the
 # main and chat_fallback providers. Never fatal: a broken MCP server must not fail a deploy.
 # Not activity for idle-check: idle servers write no transcripts and use no CPU.
