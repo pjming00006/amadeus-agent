@@ -21,7 +21,8 @@ terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags),
                             modules/deployer/deploy_notice.py: the ✅/❌ deploy result message (reads agentctl's
                             RA_DEPLOY restart lines);
                             modules/deployer/check-commits.sh + web-flow.gpg: deploys only commits GitHub made
-                            (web merges), `make deploy-allow` lets others through (ARCHITECTURE §6)
+                            (web merges), `make deploy-allow` lets others through; fails closed
+                            on a rewritten main (`make deploy-mark` after a laptop deploy; ARCHITECTURE §6)
 host/bin/agentctl           provider-agnostic control script (runs on the box)
 host/providers/<name>/      provider.sh implementing provider_install|login|status|serve
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
