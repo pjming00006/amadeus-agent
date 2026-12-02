@@ -92,6 +92,15 @@ class SpoolTest(Base):
         odd = mail_turns.parse(json.dumps({"v": 1, "id": "x", "forwards": [dict(fwd(), kind="evil")]}))
         self.assertEqual(odd["forwards"][0]["kind"], "forward")
 
+    def test_bcc_email(self):
+        bcc = dict(fwd("b1", "file the PDF in Drive"), kind="bcc")
+        batch = mail_turns.parse(json.dumps({"v": 1, "id": "x", "forwards": [bcc]}))
+        text = mail_turns.prompt(batch)
+        self.assertIn("Email b1 (the owner's email to someone else, the bot Bcc'd; the note is their \"Bot:\" lines",
+                      text)
+        self.assertIn('"Bot:"', mail_turns.PROMPT.read_text(), "mail-turn.md explains the marker")
+        self.assertEqual(mail_turns.label(batch), "📨 Email from you")
+
     def test_notice_text(self):
         good = {"v": 1, "id": "x", "created": NOW, "notice": "refused", "email": "abc123", "received": NOW,
                 "reason": "DMARC didn't pass"}
