@@ -118,7 +118,11 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client
                             in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
                             continue texts + new_job/origin in dev_job_recovery.py; lib/cli_guard.py:
-                            RA_CLI_GUARD stubs so job sessions can't call other agent CLIs)
+                            RA_CLI_GUARD stubs so job sessions can't call other agent CLIs;
+                            lib/dev_job_sync.py: fresh-base checks, sync turns (lib/dev-job-sync.md), merge-only
+                            reviews (lib/review-merge.md), final check, sync jobs;
+                            lib/pr_sync.py: open agent/* PRs that newly conflict -> one card with Sync buttons,
+                            checked after every job and at bridge start, never on a timer)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned

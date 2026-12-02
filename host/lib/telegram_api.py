@@ -38,7 +38,8 @@ class Telegram:
             return None
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None):
-        """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part.
+        """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
+        such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
         blocks (lib/telegram_format.py); a part Telegram refuses goes again as its plain Markdown.
         silent=True: disable_notification (no sound/alert). title (default: not markdown): the first
@@ -84,8 +85,9 @@ class Telegram:
         if reply_to:
             params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
         if buttons:
+            rows = buttons if isinstance(buttons[0], list) else [buttons]  # one row, or a list of rows
             params["reply_markup"] = {"inline_keyboard": [
-                [{"text": label, "callback_data": data} for label, data in buttons]]}
+                [{"text": label, "callback_data": data} for label, data in row] for row in rows]}
         return params
 
     def typing_while(self, chat_id, stop):

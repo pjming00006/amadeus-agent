@@ -509,7 +509,10 @@ def handle_chat_callback(cq):
     chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
+    chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
     The bridge checks stay/idlenew/go/retry taps against its state (an out-of-date one changes nothing)."""
+    if (cq.get("data") or "").startswith(("chat:sync:", "chat:syncignore:")):
+        return handle_sync_callback(cq)
     user_id, msg, chat_id = callback_parts(cq)
     m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16})|"
                      r"(retry):([a-z0-9]{6}))", cq.get("data") or "")
@@ -538,6 +541,63 @@ def handle_chat_callback(cq):
         result = "⏳ Waiting: send your message again after the reset"
     answer_callback(cq, result)
     return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
+
+
+SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
+
+
+def handle_sync_callback(cq):
+    """The PR conflicts card (host lib/pr_sync.py), owner only:
+    chat:sync:<card>:<N>     queue {"command": "sync_pr", "token": "<card>:<N>"}: the bridge queues a sync job for
+                             PR #N; the card keeps the other PRs' buttons
+    chat:sync:<card>:all     the same for every PR on the card; the buttons go
+    chat:syncignore:<card>   nothing is queued (the host doesn't send the card again for the same base); the
+                             buttons go
+    Every accepted tap is recorded in the activity log (record_activity)."""
+    user_id, msg, chat_id = callback_parts(cq)
+    m = SYNC_DATA.fullmatch(cq.get("data") or "")
+    if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
+        return answer_ok(cq, "Not allowed.")
+    if m[3]:
+        record_activity("job", "ignore", "discarded", m[3], "PR conflicts card")
+        answer_callback(cq, "Ignored")
+        return append_result(chat_id, msg, "🗑 Ignored. No sync job queued.")
+    if not CHAT_QUEUE_URL:
+        return append_result(chat_id, msg, "⚠️ Telegram chat isn't set up")
+    card, which = m[1], m[2]
+    note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="sync_pr", token=f"{card}:{which}"))
+    record_activity("job", "sync", "started", card, f"sync {'all PRs' if which == 'all' else '#' + which}",
+                    {"card": card, "pr": which})
+    result = "🛠 Queuing sync jobs…" if which == "all" else f"🛠 Queuing a sync job for #{which}…"
+    answer_callback(cq, result)
+    extra = {}
+    if which != "all":  # the other PRs' buttons stay
+        keep = [b for row in (msg.get("reply_markup") or {}).get("inline_keyboard") or [] for b in row
+                if b.get("callback_data") != cq.get("data")]
+        syncs = [b for b in keep if re.fullmatch(r"chat:sync:[0-9a-f]{8}:[0-9]{1,6}", b.get("callback_data") or "")]
+        if syncs:
+            last = ([b for b in keep if (b.get("callback_data") or "").endswith(":all")] if len(syncs) > 1 else []) + \
+                [b for b in keep if (b.get("callback_data") or "").startswith("chat:syncignore:")]
+            extra["reply_markup"] = {"inline_keyboard": [syncs[i:i + 3] for i in range(0, len(syncs), 3)] +
+                                     ([last] if last else [])}
+    return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""), **extra)
+
+
+def record_activity(source, action, outcome, request_id=None, subject="", details=None):
+    """One owner tap -> the activity log, so the agent can see it (docs/ARCHITECTURE.md "Activity log").
+    WIRE-UP (PR #76): until its activity.py is in this src/ this only prints to CloudWatch; once it is, the
+    tap is recorded through activity.record() with no change here (add "job" to activity_event.SOURCES there).
+    Never raises."""
+    try:
+        import activity
+    except ImportError:
+        print(f"activity: {source} {action} {outcome} {request_id or ''} {subject}")
+        return None
+    try:
+        return activity.record(source, action, outcome, request_id, "owner", subject, details)
+    except Exception as e:  # noqa: BLE001
+        print(f"activity: not recorded ({e!r})")
+        return None
 
 
 def host_report(chat_id, user_id, msg, text):
