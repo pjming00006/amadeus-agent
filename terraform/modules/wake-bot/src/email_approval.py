@@ -102,7 +102,7 @@ TG_MAX = 4096
 
 def normalize(text):
     """What both sides hash: NFC, whitespace runs collapsed (Telegram trims and may rewrite line ends).
-    Same as normalize_preview() in host/bin/ra-email."""
+    Same as normalize_preview() in host/rootlib/ra_common/approval.py."""
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
@@ -111,7 +111,7 @@ def preview_sha(text):
 
 
 def signing_input(t):
-    """Same as signing_input() in host/bin/ra-email."""
+    """Same as ra_common.approval.signing_input() in ra-email's domain ("ra-email-approval/v1")."""
     return "\n".join(["ra-email-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
 
 
@@ -120,7 +120,7 @@ def sign(key, token):
 
 
 def drive_signing_input(t):
-    """Same as signing_input() in host/bin/ra-drive: its own first line (domain separation)."""
+    """Same as ra_common.approval.signing_input() in ra-drive's domain: its own first line (domain separation)."""
     return "\n".join(["ra-drive-share/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
 
 
@@ -129,7 +129,7 @@ def sign_drive(key, token):
 
 
 def app_signing_input(t):
-    """Same as signing_input() in host/bin/ra-app: its own first line (domain separation)."""
+    """Same as ra_common.approval.signing_input() in ra-app's domain: its own first line (domain separation)."""
     return "\n".join(["ra-app-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
 
 

@@ -94,7 +94,6 @@ import subprocess
 import sys
 import tarfile
 import time
-import unicodedata
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -177,7 +176,6 @@ GITHUB_HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsab
 MAX_PENDING = 10                 # requests waiting at once (all apps)
 MAX_PROPOSALS_PER_DAY = 30       # proposals per rolling 24 h (each one is a Telegram message)
 UPDATE_TTL = 24 * 3600           # an update request not approved by then is dropped
-APPROVAL_TTL = 3600              # the Lambda's signature is valid this long (ra-email's bound too)
 USED_KEEP = 7 * 86400            # how long used requests' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900             # Telegram message size, in UTF-16 code units
 NOTICE_OUTPUT = 2500             # characters of (redacted) apply output in the outcome notice
@@ -202,7 +200,6 @@ PATH_PART = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_.-]{0,99}")
 SHA = re.compile(r"[0-9a-f]{40}")
 CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{3,63}")  # never starts with "-" (no option smuggling)
 REQUEST_ID = re.compile(r"[0-9a-f]{12}")
-REQUEST_HASH = re.compile(r"[0-9a-f]{32}")
 TRANSFER_ID = re.compile(r"[0-9a-f]{16}")
 B64 = re.compile(r"[A-Za-z0-9+/=]{1,%d}" % MAX_CHUNK)
 ACTIONS = ("approve", "discard")
@@ -1602,11 +1599,6 @@ def take_proposal_slot(now):
     write_private(p, json.dumps(times + [now]))
 
 
-def request_hash(meta):
-    canon = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
-
-
 def render_preview(meta, h):
     """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
     if meta["type"] == "update":
@@ -1684,49 +1676,9 @@ def fit_summary(meta, output):
         k -= 1
 
 
-def read_env_file():
-    env = {}
-    try:
-        with open(ENV_FILE, encoding="utf-8") as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                if k and v:
-                    env[k] = v
-    except OSError:
-        pass
-    return env
-
-
-def root_aws_environment():
-    """As ra-drive: none of the caller's AWS settings may reach boto3 running as root. Instance role only."""
-    for k in list(os.environ):
-        if k.startswith(("AWS_", "BOTO")):
-            del os.environ[k]
-    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
-                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
-
-
 def invoke_bot(payload):
-    """Direct-invoke the wake-bot Lambda (function name from /<name>/chat) with the instance role, through the
-    system python3-boto3. Tests replace this."""
-    env = read_env_file()
-    root_aws_environment()
-    try:
-        import boto3
-    except ImportError:
-        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
-    region = env.get("AWS_REGION")
-    try:
-        ssm = boto3.client("ssm", region_name=region)
-        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
-        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
-                                                               Payload=json.dumps(payload).encode())
-        out = json.loads(r["Payload"].read() or b"null")
-    except Exception as e:  # noqa: BLE001
-        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
-    if not isinstance(out, dict) or not out.get("ok"):
-        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
-    return out
+    """The wake-bot Lambda (ra_common.approval.invoke_bot). Tests replace this."""
+    return approval.invoke_bot(payload, ENV_FILE)
 
 
 def propose(meta, ttl):
@@ -1751,19 +1703,20 @@ def propose(meta, ttl):
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
-        h = request_hash(meta)
+        h = approval.request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
         outcome("proposed", request=rid, hash=h, expires=meta["expires"], notify=True if NOTIFY else None,
                 **request_fields(meta))
         invoke_bot({"app_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
-    except (OSError, Failed) as e:
+    except (OSError, Failed, Refused) as e:
         with Lock("pending"):
             if os.path.lexists(request_file(rid)):
                 os.unlink(request_file(rid))
         outcome("proposal-undelivered", request=rid, error=str(e))
-        raise Failed(f"couldn't show the request to the owner ({e}); nothing proposed") from None
+        kind = Refused if isinstance(e, Refused) else Failed  # the bot refused it: exit 3
+        raise kind(f"couldn't show the request to the owner ({e}); nothing proposed") from None
     trace(outcome="pending_approval", request_id=rid)
     return meta, h
 
@@ -1859,51 +1812,7 @@ def cmd_approve_verb(m, verb, args):
 
 
 def load_approval_key():
-    p = path("approval.key")
-    if not os.path.lexists(p):
-        raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
-    try:
-        key = bytes.fromhex(read_private(p).decode().strip())
-    except ValueError:
-        raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
-    if len(key) < 32:
-        raise Failed(f"{p}: key too short; rerun `make email-approval-key`")
-    return key
-
-
-def signing_input(t):
-    """Same as app_signing_input() in the wake bot's email_approval.py; its own first line (domain separation)."""
-    return "\n".join([SIGNING_DOMAIN, t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def normalize_preview(text):
-    """Same as normalize() in the wake bot's email_approval.py (and ra-email's, ra-drive's)."""
-    return " ".join(unicodedata.normalize("NFC", text).split())
-
-
-def preview_sha(text):
-    return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
-
-
-INT = (lambda v: type(v) is int)
-HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
-USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
-APPROVAL_SHAPE = {"v": lambda v: v == 1, "id": REQUEST_ID.fullmatch, "h": REQUEST_HASH.fullmatch,
-                  "a": ACTIONS.__contains__, "exp": INT, "p": HEX64, "u": USER_ID, "sig": HEX64}
-
-
-def check_token(token, key, now):
-    if not (isinstance(token, dict) and set(token) == set(APPROVAL_SHAPE) and all(
-            (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in APPROVAL_SHAPE.items())):
-        raise Refused("not a well-formed approval")
-    want = hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, token["sig"]):
-        raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
-    if token["exp"] <= now:
-        raise Refused("the approval expired; ask the agent to request it again")
-    if token["exp"] > now + APPROVAL_TTL + 300:
-        raise Refused("the approval's expiry is too far ahead")
-    return token
+    return approval.load_approval_key(path("approval.key"), None, private=True)
 
 
 def take_request(token, now):
@@ -1917,12 +1826,12 @@ def take_request(token, now):
                 raise Refused(f"request {rid} was already approved or discarded (each approval works once)")
             raise Refused(f"request {rid} isn't pending (expired or discarded)")
         meta = json.loads(read_private(request_file(rid)))
-        h = request_hash(meta)
+        h = approval.request_hash(meta)
         if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not hmac.compare_digest(preview_sha(render_preview(meta, h)), token["p"]):
+        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -1977,7 +1886,8 @@ def apply_verb(meta):
 def apply_approval(token, now=None):
     """Verify a signed approval and carry it out. -> (text for the owner, exit code)."""
     now = int(time.time()) if now is None else now
-    token = check_token(token, load_approval_key(), now)
+    token = approval.check_token(token, load_approval_key(), now, SIGNING_DOMAIN, ACTIONS,
+                                 again="ask the agent to request it again")
     meta, h = take_request(token, now)
     trace(request_id=meta["id"], app=meta["app"], verb=meta.get("verb"), via="telegram_approval")
     what = f"{meta['app']} update to {meta['sha'][:12]}" if meta["type"] == "update" else \
@@ -2017,7 +1927,7 @@ def cmd_approval(stdin):
     notified = True
     try:
         invoke_bot({"app_notice": approval.with_chat({"text": text}, chat)})
-    except Failed:
+    except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
     return code

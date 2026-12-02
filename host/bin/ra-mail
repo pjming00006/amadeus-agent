@@ -157,7 +157,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, files  # noqa: E402
+from ra_common import activity, files, google  # noqa: E402
 from ra_common import owner_tz  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.files import NotSudo, drop_privileges, is_root  # noqa: E402
@@ -168,12 +168,10 @@ SECRETS_DIR = "/srv/agent/secrets"
 SCOPE = "https://www.googleapis.com/auth/gmail.modify"
 TOKEN_FILE = "gmail-modify.json"
 SEND_TOKEN_FILE = "gmail.json"  # ra-email's: only its OAuth client id/secret are read (at --setup)
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 MESSAGES_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 LABELS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/labels"
 PROFILE_URL = "https://gmail.googleapis.com/gmail/v1/users/me/profile"  # the bot's own address
-REDIRECT_PORT = 8765  # nothing listens there: the owner copies the URL from the address bar
 AGENT_USER = "agent"
 TIMEOUT = 60
 
@@ -2284,42 +2282,10 @@ def need_owner(what):
     files.need_owner(what, AGENT_USER, "an SSM shell (make shell, then sudo ra-mail ...)")
 
 
-def pkce_pair():
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    return verifier, challenge
-
-
-def redirect_uri():
-    return f"http://127.0.0.1:{REDIRECT_PORT}"
-
-
-def consent_url(client_id, state, challenge):
-    return AUTH_URL + "?" + urllib.parse.urlencode({
-        "client_id": client_id, "redirect_uri": redirect_uri(), "response_type": "code", "scope": SCOPE,
-        "access_type": "offline", "prompt": "consent", "state": state,
-        "code_challenge": challenge, "code_challenge_method": "S256"})
-
-
-def parse_redirect(url, state):
-    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url.strip()).query)
-    if "error" in q:
-        raise Failed(f"Google returned an error: {clean_line(q['error'][0])}")
-    if q.get("state", [""])[0] != state:
-        raise Failed("the pasted URL doesn't belong to this setup run (state mismatch); start again")
-    code = q.get("code", [""])[0]
-    if not code:
-        raise Failed("no ?code= in the pasted URL; copy the whole address bar after you click Allow")
-    granted = q.get("scope", [SCOPE])[0].split()  # checked again, strictly, on the code exchange
-    if granted != [SCOPE]:
-        raise Failed(f"granted scopes {granted} aren't exactly {SCOPE}; refusing to store that token")
-    return code
-
-
 def exchange_code(client_id, client_secret, code, verifier):
     status, resp = api("POST", TOKEN_URL, urllib.parse.urlencode({
         "client_id": client_id, "client_secret": client_secret, "code": code, "code_verifier": verifier,
-        "grant_type": "authorization_code", "redirect_uri": redirect_uri()}).encode(), form=True)
+        "grant_type": "authorization_code", "redirect_uri": google.redirect_uri()}).encode(), form=True)
     if status != 200 or not resp.get("refresh_token"):
         raise Failed(f"code exchange failed ({status}): {google_error(resp)}")
     if (resp.get("scope") or "").split() != [SCOPE]:
@@ -2327,25 +2293,11 @@ def exchange_code(client_id, client_secret, code, verifier):
     return resp["refresh_token"]
 
 
-def send_client():
-    """ra-email's OAuth client (id, secret) from gmail.json, or (None, None). Its token isn't used."""
-    p = path(SEND_TOKEN_FILE)
-    if not os.path.lexists(p):
-        return None, None
-    try:
-        cfg = json.loads(read_private(p))
-    except (ValueError, Failed):
-        return None, None
-    if isinstance(cfg, dict) and isinstance(cfg.get("client_id"), str) and isinstance(cfg.get("client_secret"), str):
-        return cfg["client_id"], cfg["client_secret"]
-    return None, None
-
-
 def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
     need_owner("--setup")
     say(f"Gmail read setup for ra-mail: a separate token with scope {SCOPE} (ra-email's send token stays as is).")
     say(PUBLISHING_NOTE)
-    client_id, client_secret = send_client()
+    client_id, client_secret = google.existing_client(SECRETS_DIR, [SEND_TOKEN_FILE])
     reuse = bool(client_id) and ask(f"Use ra-email's OAuth client ({client_id[:24]}...)? [Y/n] ").strip().lower() \
         in ("", "y", "yes")
     if not reuse:
@@ -2353,15 +2305,15 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
         client_secret = ask_secret("OAuth client secret (hidden): ").strip()
     if not client_id or not client_secret:
         raise Failed("client ID and secret are both needed")
-    verifier, challenge = pkce_pair()
+    verifier, challenge = google.pkce_pair()
     state = secrets.token_urlsafe(16)
     say("\n1. Open this URL in a browser where you're signed in to the bot's Gmail account:\n")
-    say(consent_url(client_id, state, challenge))
+    say(google.consent_url(client_id, [SCOPE], state, challenge))
     say("\n2. Allow 'Read, compose and send emails... ' (gmail.modify; an 'unverified app' warning is expected: "
         "Advanced -> Go to ...). ra-mail itself only lists, reads and marks messages read.")
-    say(f"3. The browser then fails to load {redirect_uri()}/?... That's fine: copy the whole URL from the"
+    say(f"3. The browser then fails to load {google.redirect_uri()}/?... That's fine: copy the whole URL from the"
         " address bar.\n")
-    code = parse_redirect(ask("Paste the full URL here: "), state)
+    code = google.parse_redirect(ask("Paste the full URL here: "), state, [SCOPE])
     refresh = exchange_code(client_id, client_secret, code, verifier)
     write_private(path(TOKEN_FILE), json.dumps({"client_id": client_id, "client_secret": client_secret,
                                                 "refresh_token": refresh, "scope": SCOPE}, indent=2) + "\n")

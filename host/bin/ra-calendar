@@ -950,12 +950,13 @@ def propose(cfg, action, cid, body=None, event=None):
     try:
         outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
         invoke_bot({"calendar_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
-    except (OSError, Failed) as e:
+    except (OSError, Failed, Refused) as e:
         with lock():
             if os.path.lexists(request_file(rid)):
                 os.unlink(request_file(rid))
         outcome("proposal-undelivered", request=rid, error=str(e))
-        raise Failed(f"couldn't show the request to the owner ({e}); nothing proposed or changed") from None
+        kind = Refused if isinstance(e, Refused) else Failed  # the bot refused it: exit 3
+        raise kind(f"couldn't show the request to the owner ({e}); nothing proposed or changed") from None
     what = {"add": "add", "move": "move", "delete": "delete"}[action]
     label = clean((body or {}).get("summary") or (event or {}).get("summary") or "(no title)", 100)
     when = when_of(body if action != "delete" else event)
@@ -1117,7 +1118,7 @@ def cmd_approval(stdin):
     notified = True
     try:
         invoke_bot({"calendar_notice": approval.with_chat({"text": text}, chat)})
-    except Failed:
+    except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
     return code

@@ -840,7 +840,7 @@ class SpoolApprovalTest(RootBase):
             self.bot.calls.append(payload)
             out = json.loads(json.dumps(handler.handler(json.loads(json.dumps(payload)), None)))
             if not out.get("ok"):
-                raise rh.Failed(out.get("error"))
+                raise rh.Refused(f"the Telegram bot didn't take it: {out.get('error')}")  # as approval.invoke_bot
             return out
         p = mock.patch.object(rh, "invoke_bot", invoke)
         p.start()
