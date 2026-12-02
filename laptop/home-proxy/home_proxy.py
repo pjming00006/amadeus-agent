@@ -20,6 +20,12 @@ What it accepts, checked in this order (anything else is refused and logged):
   be public: private, loopback, link-local, CGNAT/Tailscale (100.64/10), multicast and reserved addresses are
   refused, so the home LAN (router, NAS, printers) and the tailnet stay unreachable. It connects to the address
   it checked (no DNS rebinding). The rules are host/lib/sandbox_net.py's (resolve), copied next to this file.
+- Nothing in the owner's own home either, even where its addresses are public: these connections start inside
+  the home, so the home's public IPv4 (hairpin NAT would turn it into the router's admin page) and the global
+  IPv6 prefixes of this Mac's interfaces (the router at <prefix>::1, this Mac, a NAS) are refused. The public
+  IPv4 is looked up at session start (PUBLIC_IP_URLS, cached PUBLIC_IP_TTL; without one, the session is
+  refused); the IPv6 prefixes are read from ifconfig at every check, widened to at least HOME_V6_PREFIX (the
+  home's other subnets, e.g. a guest network); if ifconfig fails, IPv6 destinations are refused.
 - Its own caps, whatever the host does: MAX_PER_HOUR new connections per rolling hour, MAX_ACTIVE at once,
   IDLE_SEC without bytes closes a tunnel, MAX_TUNNEL_SEC is the longest one, HEAD_TIMEOUT for the request head.
 Every decision is one line in the log file (LOG, rotated at LOG_MAX). Stopping it (make home-proxy-uninstall,
@@ -34,10 +40,13 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -56,6 +65,11 @@ MAX_TUNNEL_SEC = 900
 HEAD_TIMEOUT = 10
 MAX_HEAD = 16 * 1024
 CONNECT_TIMEOUT = 10
+PUBLIC_IP_URLS = ("https://checkip.amazonaws.com/", "https://api.ipify.org/")
+PUBLIC_IP_TIMEOUT = 2  # per URL; the host waits 5 s for POST /session
+PUBLIC_IP_TTL = 600
+HOME_V6_PREFIX = 56  # an ISP delegates a /56 (or /48, /60) to a home; refuse at least the /56 around the Mac
+IFCONFIG = "/sbin/ifconfig"
 TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 
 
@@ -65,6 +79,50 @@ def tailnet_ip(text):
     except ValueError:
         return None
     return str(addr) if any(addr in net for net in TAILNET) else None
+
+
+def lookup_public_ipv4():
+    """This home's public IPv4 address as the internet sees it (an IP echo service, straight out, no proxy)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    last = None
+    for url in PUBLIC_IP_URLS:
+        try:
+            with opener.open(url, timeout=PUBLIC_IP_TIMEOUT) as r:
+                addr = ipaddress.ip_address(r.read(64).decode("ascii", "replace").strip())
+        except (OSError, ValueError) as e:
+            last = e
+            continue
+        if addr.version == 4 and addr.is_global:
+            return str(addr)
+        last = ValueError(f"{url} answered {addr}")
+    raise OSError(f"couldn't look up this home's public IPv4 address ({last})")
+
+
+def parse_ifconfig(text):
+    """Networks of this Mac's global addresses in `ifconfig -a` output: each global IPv6 address's prefix,
+    widened to at least /HOME_V6_PREFIX, and each global IPv4 address (a Mac with a public IPv4 of its own)."""
+    nets = set()
+    for m in re.finditer(r"^\s*inet6\s+([0-9A-Fa-f:.]+)(?:%\S+)?\s+prefixlen\s+(\d+)", text, re.M):
+        try:
+            addr = ipaddress.IPv6Address(m.group(1))
+        except ValueError:
+            continue
+        if addr.is_global:
+            nets.add(ipaddress.ip_network(f"{addr}/{min(int(m.group(2)), HOME_V6_PREFIX)}", strict=False))
+    for m in re.finditer(r"^\s*inet\s+(\d+\.\d+\.\d+\.\d+)", text, re.M):
+        addr = ipaddress.IPv4Address(m.group(1))
+        if addr.is_global:
+            nets.add(ipaddress.ip_network(f"{addr}/32"))
+    return sorted(nets, key=str)
+
+
+def interface_networks():
+    """parse_ifconfig() of this Mac's interfaces right now; OSError if ifconfig can't be read."""
+    try:
+        out = subprocess.run([IFCONFIG, "-a"], capture_output=True, text=True, timeout=5, check=True).stdout
+    except (subprocess.SubprocessError, OSError) as e:
+        raise OSError(f"can't read this Mac's addresses ({e})") from None
+    return parse_ifconfig(out)
 
 
 def load_config(p=CONFIG):
@@ -114,7 +172,8 @@ def reply(conn, code, reason, body=""):
 class HomeProxy:
     """The proxy's rules and state. clock: monotonic seconds (tests move it)."""
 
-    def __init__(self, cfg, log=None, clock=time.monotonic, resolver=sandbox_net.resolve, connect=None):
+    def __init__(self, cfg, log=None, clock=time.monotonic, resolver=sandbox_net.resolve, connect=None,
+                 public_ipv4=lookup_public_ipv4, interfaces=interface_networks):
         self.token = cfg["token"]
         self.peers = {str(ipaddress.ip_address(p)) for p in cfg["peers"]}
         self.log = log or (lambda line: None)
@@ -125,6 +184,10 @@ class HomeProxy:
         self.window_until = 0.0
         self.recent = collections.deque()  # times of allowed CONNECTs in the last hour
         self.active = 0
+        self.public_ipv4 = public_ipv4
+        self.interfaces = interfaces
+        self.home_ipv4 = None  # this home's public IPv4 (str), looked up at session start
+        self.home_ipv4_at = None
 
     # --- checks ----------------------------------------------------------------------------------
 
@@ -152,6 +215,47 @@ class HomeProxy:
     def free_slot(self):
         with self.lock:
             self.active -= 1
+
+    def refresh_home_ipv4(self):
+        """Look up the home's public IPv4 unless the cached one is younger than PUBLIC_IP_TTL. A failed lookup
+        keeps the last known address; OSError only when there has never been one."""
+        now = self.clock()
+        if self.home_ipv4 and now - self.home_ipv4_at < PUBLIC_IP_TTL:
+            return self.home_ipv4
+        try:
+            ip = self.public_ipv4()
+        except OSError as e:
+            if not self.home_ipv4:
+                raise
+            self.log(f"home IPv4 lookup failed, keeping {self.home_ipv4}: {e}")
+            return self.home_ipv4
+        if ip != self.home_ipv4:
+            self.log(f"home IPv4 is {ip} (refused as a destination)")
+        self.home_ipv4, self.home_ipv4_at = ip, now
+        return ip
+
+    def home_refusal(self, addrs):
+        """Why a destination (resolve()'s [(family, sockaddr)]) is inside this home, or None."""
+        nets = None
+        for _family, sockaddr in addrs:
+            addr = sandbox_net.plain_address(sockaddr[0])
+            if addr is None:
+                return f"{sockaddr[0]} is not an IP address"
+            if addr.version == 4 and not self.home_ipv4:
+                return "this home's public IPv4 address is unknown, so IPv4 destinations are refused"
+            if addr.version == 4 and str(addr) == self.home_ipv4:
+                return f"{addr} is this home's public address"
+            if nets is None:
+                try:
+                    nets = self.interfaces()
+                except OSError as e:
+                    if addr.version == 6:
+                        return f"{e}, so IPv6 destinations are refused"
+                    nets = []
+            for net in nets:
+                if addr.version == net.version and addr in net:
+                    return f"{addr} is inside this home's network ({net})"
+        return None
 
     def open_window(self):
         now = self.clock()
@@ -204,6 +308,11 @@ class HomeProxy:
                 if not self.authorized(headers, "authorization"):
                     self.log("REFUSE session: bad token")
                     return reply(conn, 401, "Unauthorized", "bad token")
+                try:
+                    self.refresh_home_ipv4()
+                except OSError as e:
+                    self.log(f"REFUSE session: {e}")
+                    return reply(conn, 503, "Service Unavailable", f"{e}; the home line can't rule out the home network")
                 left = self.open_window()
                 self.log(f"SESSION open for {WINDOW_SEC}s ({left} connections left this hour)")
                 return reply(conn, 200, "OK", json.dumps({"window": WINDOW_SEC, "left_this_hour": left}))
@@ -242,6 +351,10 @@ class HomeProxy:
             except (OSError, UnicodeError) as e:
                 self.log(f"REFUSE CONNECT {host}:{port}: {e}")
                 return reply(conn, 502, "Bad Gateway")
+            home = self.home_refusal(addrs)
+            if home:
+                self.log(f"REFUSE CONNECT {host}:{port}: {home}")
+                return reply(conn, 403, "Forbidden", home)
             last = None
             for _family, sockaddr in addrs:
                 try:
