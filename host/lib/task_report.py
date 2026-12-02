@@ -38,7 +38,7 @@ import task_alerts  # noqa: E402
 import task_schedule  # noqa: E402
 import tracing  # noqa: E402
 
-DEFAULT_TZ = "America/Los_Angeles"
+DEFAULT_TZ = host_config.DEFAULT_TZ
 SETTLE_SECONDS = 600
 EARLY = datetime.timedelta(minutes=10)  # a run this much before its expected time still matches it
 GRACE = datetime.timedelta(hours=24)  # ... and at most this much after

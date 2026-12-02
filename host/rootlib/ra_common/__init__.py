@@ -13,6 +13,7 @@ at the top of every tool). Stdlib only (approval.invoke_bot imports the system b
   history the read-only approval history (--history) folded from a tool's audit log
   activity  the owner's activity log: record() for every root tool, its reader (`activity`, ra-repo --history)
   activity_event  its schema (byte-identical with the wake-bot Lambda's src/activity_event.py)
+  owner_tz  the owner's time zone (the chat config's "timezone"; America/Los_Angeles only as a fallback)
   sealed  laptop-to-root secrets over SSM: Diffie-Hellman + an HMAC keystream (ra-homeline --setup)
 """
 

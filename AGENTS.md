@@ -166,7 +166,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             ra-homeline; ra-email/ra-app keep their own copies for now),
                             google.py (OAuth setup with exact scopes, HTTP without redirects;
                             ra-calendar uses both, the older tools still have their own copies), history.py
-                            (read-only --history/--status of approval requests from a tool's audit log). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
+                            (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
+                            (the owner's zone: chat config "timezone", ra-mail). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
                             ARCHITECTURE "Root tools' shared code"
