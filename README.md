@@ -658,15 +658,33 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
    Job sessions can't call other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl`); their own
    subagents work ([how](docs/ARCHITECTURE.md#background-dev-jobs)).
-5. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left). You merge
-   the PR and `/deploy`. Jobs never merge, push the default branch, or deploy.
+5. Before every review round and again before reporting done, the job fetches `origin` and checks the
+   branch against the default branch **as it is now**. If they conflict (someone merged another PR in the
+   meantime), a **sync turn** runs first: a fresh dev session merges the default branch in (a merge commit,
+   never a rebase or force-push), resolves the conflicts keeping both sides, runs `make validate` and
+   commits. It's the only turn allowed to merge. The reviewer then checks that resolution too; a branch
+   that still conflicts is a blocker, never approved. If it can't be made clean (or the merge needs your
+   call), the job ends **⚠️ needs attention** with the conflicting files instead of "Merge, then /deploy".
+6. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left, or needs
+   attention). You merge the PR and `/deploy`. Jobs never merge into or push the default branch, or deploy.
 
 **Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
 it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
 branch and its open PR (no new branch or PR) and starts with a review of the branch as it is, then the usual
 fix and review rounds. `--task` defaults to the earlier job's task. Only `agent/*` branches of the repo
-itself can be continued, never the default branch. If the branch conflicts with the default branch, the
-review and a PR comment say so; the job doesn't rebase. `/jobs` shows such a job as `continues #49`.
+itself can be continued, never the default branch. If the branch conflicts with the default branch, a PR
+comment says so and the sync turn merges it in before the first review. `/jobs` shows such a job as
+`continues #49`.
+
+**PRs that start to conflict while they wait.** When a dev job ends (any outcome) and when the chat bridge
+starts (e.g. after a wake), the host checks the open `agent/*` PRs of the repos jobs ran on. Never on a timer:
+it doesn't wake the host or count as activity for idle stop. PRs that newly conflict with the default branch
+come on **one card**: each PR's number, title, conflicting files and the merge that likely caused it, with a
+`Sync #N` button per PR, `Sync All` (2 or more) and `Ignore`. The same PR isn't sent again for the same
+default-branch commit, and PRs with a job queued or running are skipped. `Sync #N` queues a sync job on that
+PR: the sync turn, then a review of only the merge resolution (not a full re-review). Several taps queue one
+after another. It ends with **✅ PR #N synced** (ready to merge), or ⚠️ needs attention with what needs
+deciding. Taps are owner-only and go to the activity log.
 
 | Command | Does |
 |---|---|
