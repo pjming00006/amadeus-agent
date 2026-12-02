@@ -151,6 +151,28 @@ class ProposeTest(EmailBase):
         self.assertFalse(meta["external"])
         self.assertEqual(meta["cc"], [])  # allowlisted: no external defaults
 
+    def test_off_allowlist_cc_makes_a_draft(self):
+        code, out, err = self.main("--to", "friend@example.org", "--cc", HOTEL, "--subject", "Late check-in",
+                                   "--body", "y")
+        self.assertEqual(code, 0, err)
+        self.assertIn("NOT sent", out)
+        self.assertIn(f"(cc {HOTEL}, {OWNER})", out)
+        self.assertEqual(self.google.calls, [])
+        prop = self.bot.proposals()[-1]
+        meta = json.loads(pathlib.Path(ra.draft_file(prop["id"])).read_text())
+        self.assertTrue(meta["external"])
+        self.assertEqual((meta["to"], meta["cc"], meta["reply_to"]), (["friend@example.org"], [HOTEL, OWNER], OWNER))
+        self.assertIn(f"Cc: {HOTEL}, {OWNER}\nReply-To: {OWNER}", prop["text"])
+        self.assertIn(f"to friend@example.org (cc {HOTEL}, {OWNER})", self.main("--list-pending")[1])
+
+    def test_propose_flag_to_allowlisted_other_copies_owner(self):
+        did, _, text = self.propose("--propose", to=("friend@example.org",))
+        meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
+        self.assertFalse(meta["external"])
+        self.assertEqual((meta["cc"], meta["reply_to"]), ([OWNER], None))
+        self.assertIn(f"Cc: {OWNER}", text)
+        self.assertNotIn("Reply-To", text)
+
     def test_attachments_noted_with_size(self):
         did, _, text = self.propose("--attach", self.file("passport.pdf", b"x" * 3000))
         self.assertIn("Attachment: passport.pdf (3 KB)", text)
@@ -366,6 +388,19 @@ class HistoryTest(EmailBase):
         self.assertIn(f"Draft {did}\nStatus: sent\n", status)
         self.assertIn(f"Gmail id: {gmail_id}", status)
         self.assertNotIn("Expires", status)
+
+    def test_cc_in_history_status_and_sent_notice(self):
+        did, dh, text = self.propose("--cc", "friend@example.org")
+        code, result, _ = self.approve(self.token(did, dh, text, action="allow"))
+        self.assertEqual(code, 0, result)
+        self.assertIn(f"Cc: friend@example.org, {OWNER}\n", result["text"])
+        line, = [x for x in self.history().splitlines() if x.startswith(did)]
+        self.assertIn(f"cc friend@example.org, {OWNER}", line)
+        self.assertIn(f"Cc: friend@example.org, {OWNER}", self.main("--status", did)[1])
+        self.main("--to", "friend@example.org", "--subject", "direct", "--body", "y")
+        direct = self.history().splitlines()[1]
+        self.assertTrue(direct.startswith("direct · sent"), direct)
+        self.assertIn(f"cc {OWNER}", direct)
 
     def test_discarded_by_tap_or_by_the_agent(self):
         did, dh, text = self.propose()

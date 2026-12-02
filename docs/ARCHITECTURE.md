@@ -630,8 +630,9 @@ flowchart LR
 - **Enforced in the sudo'd script.** `agentctl install` copies `host/bin/ra-email` to `/usr/local/bin`
   (root:root 755) and adds it to the agent's sudoers line next to `ra-sleep`. It runs as `python3 -I`, stdlib only
   (plus the root tools' [shared code](#root-tools-shared-code-ra_common), never anything from the bundle).
-  Every recipient must be on the allowlist (case-insensitive, exact; default: the first entry, the owner), max 10
-  per email, no Cc/Bcc; subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
+  Every To and Cc recipient (`--to`, `--cc`) must be on the allowlist (case-insensitive, exact; default To: the
+  first entry, the owner), max 10 per email (To and Cc together), no Bcc; mail with any recipient other than
+  the owner also goes to the owner in Cc (added by ra-email, once); subject ≤ 200 chars and body ≤ 200 KB; newlines or control characters in the
   subject, addresses or attachment names, non-UTF-8 bytes and `=?` encoded words in the subject are refused (header
   injection). At most 20 sends per rolling 24 h (counted before the API call, under a lock).
 - **Attachments never opened as root.** The body comes from `--body`, stdin or `--body-file PATH`, which is read
@@ -894,7 +895,7 @@ sequenceDiagram
   `exp` (not past, not more than 1 h ahead), that the draft is still pending with the same hash, unexpired, and
   that `p` matches its own preview. Then, under a lock, it renames the draft to `<id>.used.json` and deletes the
   bytes **before** sending: each draft is used once (a replay, or Send after Discard, is refused).
-- **Limits.** External mail (any recipient off the permanent allowlist) takes a slot of 10 a day as well as
+- **Limits.** External mail (any To or Cc recipient off the permanent allowlist) takes a slot of 10 a day as well as
   one of the 20 a day overall. "Send + allow 7 days" puts the recipients in `email-allowlist-temp.json` with an
   expiry; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
   expired entries are pruned on every run; `--remove-recipient` drops one early.
