@@ -978,6 +978,19 @@ class LambdaTest(EmailBase):
         self.tap(f"email:d:{did}:{dh}", "the preview")  # the real Discard button still works
         self.assertEqual(self.queued[0]["email_approval"]["a"], "discard")
 
+    def test_other_allowlisted_user_cant_approve_or_switch_sender(self):
+        """Approvals are the owner's (first ALLOWED_USER_IDS entry) alone, not any allowlisted user's."""
+        with mock.patch.object(h, "ALLOWED_USER_IDS", {OWNER_TG, "7"}), \
+                mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{OWNER_TG},7"}):
+            self.tap(f"email:s:{'a' * 12}:{'b' * 32}", "the preview", user=7)
+            menu = ea.sendas_text("x")
+            self.tap("sendas:me", menu, user=7, markup={"inline_keyboard": [[
+                {"text": ea.SENDAS_LABELS["me"], "callback_data": "sendas:me"}]]})
+            self.assertEqual(self.queued, [])
+            self.assertTrue(all(p["text"] == "Not allowed." for m, p in self.tg if m == "answerCallbackQuery"))
+            self.tap(f"email:s:{'a' * 12}:{'b' * 32}", "the preview")  # the owner's tap still works
+            self.assertEqual(len(self.queued), 1)
+
     def test_stale_cached_webhook_secret_cant_sign(self):
         """After rotation a warm environment still caches the old secret (which the host could read before
         the IAM Deny): an email tap is checked against SSM itself."""

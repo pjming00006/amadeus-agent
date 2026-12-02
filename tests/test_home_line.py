@@ -881,6 +881,15 @@ class LambdaTest(unittest.TestCase):
         ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
         self.assertEqual(ev, [("homeline", "on", "approved"), ("homeline", "off", "approved")])
 
+    def test_only_the_owner_switches(self):
+        with mock.patch.object(self.h, "ALLOWED_USER_IDS", {OWNER_TG, "7"}), \
+                mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{OWNER_TG},7"}):
+            r = self.hl.cmd_homeline("/homeline on", 7, "7")
+        self.assertIn("Not allowed", json.loads(r["body"])["text"])
+        self.assertEqual(self.queued, [])
+        ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
+        self.assertEqual(ev, [("homeline", "on", "refused")])
+
     def test_status_and_usage(self):
         self.assertIsNone(self.say("/homeline"))
         self.assertEqual(self.sent[-1]["homeline_status"], True)
