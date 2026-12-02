@@ -18,7 +18,7 @@ Safety, in layers:
 - field_refusal() / click_refusal(): no typing into password, card or login fields, no clicks on
   buy/checkout/sign-in controls, no submitting a form that asks for a password or card.
 - Everything a page says is returned between random boundary markers, labeled untrusted.
-- detect_block(): bot checks (Cloudflare, CAPTCHAs, network-policy 403s) come back as "blocked by site". Not
+- detect_block(): bot checks (Cloudflare, CAPTCHAs, network-policy and bare 403s) come back as "blocked by site". Not
   retried on this host's address; with the home line set up and on (home_line.py), browser_open may load that
   one page once more through the owner's Mac, within its budgets, and says so (_via_home_line). The copy is
   read-only: its text and links are kept, the live page isn't (no clicks on it, no typing, no screenshots).
@@ -119,6 +119,8 @@ BLOCK_TEXT_RE = re.compile(
     r"automated (queries|requests|access)|request (was )?blocked|you have been blocked|access denied|"
     r"captcha|not a robot|ray id|you've been blocked|blocked by network security|"
     r"blocked due to a network policy", re.I)
+BARE_403_RE = re.compile(r"\b403\b|forbidden|unauthori[sz]ed|not authori[sz]ed|access (is )?denied", re.I)
+BARE_403_CHARS = 300  # a bare error page ("403 Unauthorized", "Forbidden"): a few words, no content
 
 TEXT_JS = """(markers) => {
   const found = [];
@@ -353,6 +355,10 @@ def detect_block(status, title, text, markers=()):
         return f"bot check or block page ({sandbox_net.printable(title, 80)})"
     if (status in (401, 403, 503) or short) and BLOCK_TEXT_RE.search(head):
         return f"bot check or block page (HTTP {status})" if status else "bot check or block page"
+    body = (text or "").strip()
+    if status == 403 and len(body) < BARE_403_CHARS and (BARE_403_RE.search(title) or BARE_403_RE.search(body)
+                                                          or not body):
+        return "block page (HTTP 403)"
     return None
 
 

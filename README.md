@@ -891,8 +891,8 @@ logins, forms, typing or buying. Off by default. How it works and its limits:
 
 - **Budget**: at most 2 home-line pages per conversation (chat turn or Remote Control session) and 5 per day.
   Beyond that you get `🏠 Open this page via the home line?` in Telegram (Approve / Discard, 1 hour); an
-  approved URL opens once. The agent always tells you when it used the home line; every use is in the
-  activity log (`activity --source homeline`).
+  approved URL opens once and doesn't count against the automatic ones. The agent always tells you when it
+  used the home line; every use is in the activity log (`activity --source homeline`).
 - **Switch**: `/homeline on`, `/homeline off`, `/homeline status` in Telegram. It stays as set across deploys
   and restarts (a rebuilt host starts off). Quitting Tailscale or `make home-proxy-uninstall` on the Mac also
   turns it off: the host then fails fast (1.5 s) and uses only its AWS address.

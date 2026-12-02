@@ -584,10 +584,13 @@ only: no logins, no purchases.
   third-party data; page text and links come between random `<<<page-text …>>>` markers a page can't
   forge, with control characters removed.
 - **Bot checks**: Cloudflare, PerimeterX, DataDome, Imperva, Akamai and Amazon challenge pages, CAPTCHA
-  walls, network-policy 403s (Reddit's "blocked by network security") and HTTP 429 are detected and returned
-  as `Blocked by site: <host> …`, not retried on this address. No stealth or anti-detection plugins, no
-  CAPTCHA solving; the user agent is Chrome Headless Shell's own. Expect many big shops to block this host's
-  AWS address; agents then use another source, unless the [home line](#home-line-optional) is on.
+  walls, network-policy 403s (Reddit's "blocked by network security"), bare 403 pages (HTTP 403 with under
+  300 characters that say 403, Forbidden, Unauthorized or Access denied, or nothing at all) and HTTP 429 are
+  detected and returned as `Blocked by site: <host> …`, not retried on this address. No stealth or
+  anti-detection plugins, no CAPTCHA solving; the user agent is Chrome Headless Shell's own. Expect many big
+  shops to block this host's AWS address; agents then use another source, unless the
+  [home line](#home-line-optional) is on. Why the big bot checks block it anyway, and the options:
+  [BROWSER-BOT-CHECKS.md](BROWSER-BOT-CHECKS.md).
 - **Unit limits**: `MemoryMax=700M` (`MemoryHigh=600M` throttles first), `CPUQuota=80%` (of 2 vCPUs),
   `TasksMax=512` (Chromium is many threads); Chromium gets `--renderer-process-limit=2` and a 256 MB V8
   heap. Chromium's own sandbox is off (it needs user namespaces, which the unit forbids); the systemd
@@ -600,6 +603,9 @@ Many sites block AWS addresses. With the home line set up and switched on, `brow
 that came back `Blocked by site` **once** through a small proxy on the owner's Mac, reached over Tailscale,
 so the site sees the owner's home IP. Setup: README, [Browser home line](../README.md#browser-home-line).
 
+- **What it helps with**: blocks on the AWS address only. Live test 2026-12-02: Cloudflare, DataDome,
+  PerimeterX and Reddit's CAPTCHA blocked the page again via the home line, since they react to the
+  headless browser itself, not only the IP ([BROWSER-BOT-CHECKS.md](BROWSER-BOT-CHECKS.md)).
 - **Direct first**: only a `browser_open` navigation that `detect_block()` flags is retried, and only that
   URL. The copy is read-only: its text and links are kept (`browser_read`, `browser_links`,
   `browser_click <number>`, which opens that link directly first), the page itself is closed: no clicks on
@@ -612,7 +618,8 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
   most **2** automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
   session) and **5** per day (America/Los_Angeles). Charged before the load. Over budget: the result says
   `needs approval`, and the owner gets `🏠 Open this page via the home line?` with Approve / Discard (1 hour);
-  an approved URL opens once within 1 hour. At most 10 such cards a day.
+  an approved URL opens once within 1 hour and never counts against the automatic budget (an approval for
+  the URL is used before the budget). At most 10 such cards a day.
 - **Switch**: `/homeline on | off | status` in Telegram (owner only; signed by the wake bot, applied by root's
   `ra-homeline`). **Off by default** and after a fresh host; it stays as set across deploys and restarts.
   The agent may run `sudo ra-homeline --off`, never on.
