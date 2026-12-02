@@ -189,6 +189,9 @@ deploy-sync: host-ids ## Copy prod terraform.tfvars to SSM for Telegram deploys 
 deploy-allow: host-ids ## Let commits not merged on GitHub through Telegram /deploy (SHA="<sha> ..."; no SHA clears)
 	$(DEPLOY_SETUP) allow $(SHA)
 
+deploy-mark: host-ids ## After a laptop deploy of a rewritten main: Telegram /deploy checks from SHA on (SHA=<sha>)
+	$(DEPLOY_SETUP) mark $(SHA)
+
 ##@ Quality
 LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
 
@@ -214,4 +217,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: home-line-setup home-proxy-install home-proxy-uninstall home-proxy-status host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync deploy-allow lock fmt validate test help
+.PHONY: home-line-setup home-proxy-install home-proxy-uninstall home-proxy-status host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync deploy-allow deploy-mark lock fmt validate test help

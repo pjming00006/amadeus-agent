@@ -11,6 +11,20 @@ build_url="https://${AWS_REGION}.console.aws.amazon.com/codesuite/codebuild/proj
 
 param() { aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Value --output text; }
 
+# The last Telegram deploy into $last. Empty only on ParameterNotFound (no deploy yet): any other SSM error
+# fails, because an empty last-sha makes check-commits.sh check only the target.
+read_last() {
+  local err rc=0
+  err=$(mktemp)
+  last=$(param "$PARAM_PREFIX/last-sha" 2>"$err") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    last=""
+    if grep -q '(ParameterNotFound)' "$err"; then rc=0; else cat "$err" >&2; fi
+  fi
+  rm -f "$err"
+  return "$rc"
+}
+
 # Sends a sendMessage JSON payload to Telegram; the bot token stays out of argv.
 send_payload() {
   local token
@@ -94,7 +108,8 @@ git merge-base --is-ancestor "$full" origin/main || { detail="$short is not on m
 git checkout --quiet --detach "$full"
 subject=$(git log -1 --format=%s)
 
-last=$(param "$PARAM_PREFIX/last-sha" 2>/dev/null) || last=""
+read_last || { detail="Can't read the last deploy from SSM, so the commits can't be checked.
+Try again, or deploy from the laptop (make deploy)."; exit 1; }
 # What ships, for the result message: the first-parent commits since the last deploy (merge commits carry
 # the PR title), else the target itself. mode: same (redeploy) or older (rollback).
 log_format='--format=%H%x1f%s%x1f%b%x1e'
@@ -114,7 +129,7 @@ fi
 stage="checking it was merged on GitHub"
 ALLOWED=$(param "$PARAM_PREFIX/allow-unsigned" 2>/dev/null) || ALLOWED=""
 rc=0
-check=$(ALLOWED="$ALLOWED" bash /tmp/check-commits.sh /tmp/web-flow.gpg "$full" "$last") || rc=$?
+check=$(ALLOWED="$ALLOWED" bash /tmp/check-commits.sh /tmp/web-flow.gpg "$full" "$last" origin/main) || rc=$?
 echo "$check"
 if [ "$rc" -eq 1 ]; then
   n=$(wc -l <<<"$check")
@@ -122,6 +137,9 @@ if [ "$rc" -eq 1 ]; then
 $(head -5 <<<"$check")$([ "$n" -le 5 ] || echo "
 …and $((n - 5)) more")
 Review them, then from the laptop: make deploy-allow SHA=\"$(cut -d' ' -f1 <<<"$check" | paste -sd' ')\""
+  exit 1
+elif [ "$rc" -eq 3 ]; then
+  detail=$check  # main was rewritten, or not on the first-parent line: the reason, then the laptop steps
   exit 1
 elif [ "$rc" -ne 0 ]; then
   detail="Can't check the commits: ${check:-see the log}"

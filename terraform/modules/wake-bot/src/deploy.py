@@ -20,6 +20,8 @@ rotation stop working: send /deploy again.
 
 The overview warns about commits on main's first-parent line that GitHub didn't make (pushed, not
 merged): the deployer refuses them (terraform/modules/deployer/check-commits.sh decides; this is a hint).
+If main no longer contains the last deploy (rewritten: compare says behind/diverged, or GitHub doesn't know
+last-sha any more), the deployer refuses every Telegram deploy, so the overview says so and has no buttons.
 
 GitHub access (main's head, the compare list) uses the host's fine-grained PR token
 from SSM (GITHUB_TOKEN_PARAMETER), read-only use. Without it, or if GitHub fails,
@@ -36,6 +38,7 @@ import html
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 
 import boto3
@@ -135,7 +138,8 @@ def buttons(sha, key):
 
 
 def main_reply(last, token, key):
-    """(html_text, reply_markup) for main's head, buttons signed with key. Raises on any GitHub error."""
+    """(html_text, reply_markup) for main's head, buttons signed with key (None when main was rewritten:
+    the deployer would refuse them). Raises on any other GitHub error."""
     sha, subj = main_head(token)
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise ValueError("unexpected SHA from GitHub")
@@ -149,12 +153,21 @@ def main_reply(last, token, key):
         lines.append("Nothing new since the last deploy.")
         lines += [f"{e(k)}: {e(v)}" for k, v in restarts.forecast([], AGENT_PROVIDER)]
     else:
-        cmp = github_get(f"compare/{last}...{sha}", token)
+        try:
+            cmp = github_get(f"compare/{last}...{sha}", token)
+        except urllib.error.HTTPError as err:
+            if err.code != 404:  # 404: GitHub doesn't know last-sha any more
+                raise
+            cmp = {"status": "gone"}
+        if cmp.get("status") in ("behind", "diverged", "gone"):
+            # check-commits.sh refuses every deploy until main contains last-sha again: no buttons.
+            lines += [f"⚠️ Main was rewritten: it no longer contains the last deploy ({e(last[:7])}).",
+                      "/deploy will refuse it. Review main, then deploy from the laptop (make deploy) "
+                      "and run make deploy-mark SHA=&lt;sha&gt;.",
+                      f"Review: {e(review_link(None, sha))}"]
+            return "\n".join(lines), None
         commits = cmp.get("commits") or []
         n = cmp.get("ahead_by", len(commits))
-        status = cmp.get("status")
-        if status in ("behind", "diverged"):
-            lines.append(f"⚠️ The last deploy ({e(last[:7])}) isn't an ancestor of main ({status}).")
         lines.append(f"{n} commit{'' if n == 1 else 's'} since the last deploy:")
         for c in reversed(commits[-MAX_SUBJECTS:]):  # newest first
             lines.append(f"• {e(subject(c))}")
@@ -226,7 +239,7 @@ def deploy_overview():
     except Exception as e:  # noqa: BLE001
         print(f"github lookup: {e!r}")
         return {"text": plain_reply(last, f"GitHub lookup failed ({type(e).__name__})")}
-    return {"text": text, "parse_mode": "HTML", "reply_markup": markup}
+    return {"text": text, "parse_mode": "HTML", **({"reply_markup": markup} if markup else {})}
 
 
 def record(sha, now, outcome, via, **details):
