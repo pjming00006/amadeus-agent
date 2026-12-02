@@ -600,8 +600,8 @@ class DevJobAccountTest(TempHome):
         self.assertEqual(dev_jobs.list_jobs(), [])
 
     def test_old_jobs_show_personal(self):
-        self.assertIn("· claude (main)", dev_jobs.describe({"id": "abcdef", "status": "done",
-                                                                "agent": "claude", "task": "x"}))
+        self.assertIn("Agent: claude (main)", dev_jobs.describe({"id": "abcdef", "status": "done",
+                                                                     "agent": "claude", "task": "x"}, verbose=True))
 
     def test_agent_turn_uses_the_job_account(self):
         seen = {}

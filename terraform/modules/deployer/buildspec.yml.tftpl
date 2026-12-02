@@ -13,4 +13,7 @@ phases:
         cat >/tmp/web-flow.gpg <<'WEB_FLOW_GPG_EOF'
         ${indent(8, web_flow_keys)}
         WEB_FLOW_GPG_EOF
+        cat >/tmp/deploy_notice.py <<'DEPLOY_NOTICE_PY_EOF'
+        ${indent(8, deploy_notice)}
+        DEPLOY_NOTICE_PY_EOF
         bash /tmp/deploy.sh

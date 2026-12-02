@@ -36,6 +36,7 @@ module "wake_bot" {
   host_role_name        = module.agent_host.role_name
   host_parameter_prefix = "/${var.name}"
   idle_stop_minutes     = var.idle_stop_minutes
+  agent_provider        = var.agent_provider
 
   permissions_boundary = local.permissions_boundary
   # New private repos from Telegram (ra-repo): this account, default the owner of github_repo.

@@ -32,11 +32,13 @@ import subprocess
 from datetime import datetime, timezone
 
 from dev_job_pr import extract_pr_body, format_findings, pr_body  # same directory
+from telegram_format import shorten  # same directory
 
 # Branches a job may work on (new ones are named agent/<slug>-<id>; --continue takes only these).
 JOB_BRANCH_PREFIX = "agent/"
 # A continued job's first review prompt: at most this much of the PR's last comment.
 LAST_COMMENT_CHARS = 3000
+GITHUB_TITLE_MAX = 250  # GitHub allows 256; titles are kept whole below that (no mid-word cut)
 
 
 # RA_CONV_ID: the bridge's conversation id (lib/conversations.py new_id: 8 hex characters).
@@ -48,7 +50,7 @@ def new_job(repo, task, title, agent, account, chat_id=None, origin=None, contin
     was queued from (origin_from_env); extra: e.g. retry_of. None values are left out."""
     alphabet = string.ascii_lowercase + string.digits
     job = {"id": "".join(secrets.choice(alphabet) for _ in range(6)), "repo": repo, "task": task,
-           "title": (title or "")[:70], "agent": agent, "account": account, "chat_id": chat_id or None,
+           "title": shorten(title or "", GITHUB_TITLE_MAX), "agent": agent, "account": account, "chat_id": chat_id or None,
            "status": "queued", "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
     job.update({k: v for k, v in dict(origin=origin, continues=continues, **extra).items() if v})
     return job

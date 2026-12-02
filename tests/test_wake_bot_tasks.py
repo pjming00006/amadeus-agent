@@ -211,6 +211,38 @@ class TasksTest(unittest.TestCase):
         self.assertEqual(out["tasks"][0]["next_run"], "Wed Nov 25 09:00 PST (in 14h 32m)")
         self.assertIn("Next run: Wed Nov 25 09:00 PST", tasks.describe(out["tasks"][0]))
 
+    def test_tasks_list_is_cards_with_full_summaries(self):
+        long = "Check the hotel booking and " + "compare prices across sites " * 4 + "end"
+        out = self.create(schedule="cron(0 9 ? * MON-FRI *)", summary=long)
+        f = self.followup()
+        reply = tasks.handle_command("tasks", "/tasks", 7, "42")
+        cards = reply.split("\n\n")
+        self.assertEqual(cards[0], "⏰ Tasks\nTime zone: America/Los_Angeles")
+        # Active (soonest first), then pending: line 1 time · id · state, the full summary, the next run.
+        self.assertEqual(cards[1].split("\n")[0], f"⏰ 11/24 18:28 · {f['id']} · follow-up")
+        self.assertEqual(cards[1].split("\n")[2], "  Next run: Wed 11/25 18:28 (in 1d)")
+        self.assertEqual(cards[2].split("\n"), [f"⏳ 11/24 18:28 · {out['id']} · pending (waiting for Confirm)",
+                                                f"  {long}", "  Next run: Wed 11/25 09:00 (in 14h 32m)"])
+        self.assertNotIn("…", reply)
+
+    def test_task_card_cuts_only_very_long_summaries_at_a_word(self):
+        self.create(schedule="cron(0 9 ? * MON-FRI *)", summary="word " * 60)
+        line = tasks.handle_command("tasks", "/tasks", 7, "42").split("\n")[4]
+        self.assertTrue(line.endswith("word…"), line)
+        self.assertLessEqual(len(line), 203)
+
+    def test_long_tasks_list_arrives_in_several_messages(self):
+        for i in range(20):  # the task cap
+            self.assertTrue(self.create(schedule="cron(0 9 ? * MON-FRI *)", summary=f"task {i} " + "x" * 190)["ok"])
+        r = json.loads(h.cmd_task("/tasks", 7, "42")["body"])
+        sent = [kw["text"] for m, kw in self.sent if m == "sendMessage" and kw["text"].startswith(("⏰", "⏳"))
+                and "confirm?" not in kw["text"]]
+        self.assertGreaterEqual(len(sent), 1)
+        for part in [*sent, r["text"]]:
+            self.assertLessEqual(len(part), 4000)
+            self.assertFalse(part.startswith("  "), "split between cards, not inside one")
+        self.assertEqual(sum(p.count("task ") for p in [*sent, r["text"]]), 20)
+
     def test_old_tasks_keep_their_agent(self):
         d = tasks.as_dict({"State": "ENABLED", "ScheduleExpression": "cron(0 9 ? * MON-FRI *)"},
                           {"id": "t1", "summary": "x", "prompt": "p", "agent": "claude"})

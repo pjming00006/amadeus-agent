@@ -66,8 +66,12 @@ Reason: the hotel should have replied by then
   Review, Findings, Saved to, Resets. Empty values are left out (`notice()` drops them).
 - **Errors:** title says what didn't happen (`❌ File not saved`), then `Reason: <why>`, then what to do
   in one line if there is something ("Send /help for the list.").
-- **Lists** (`/tasks`, `/jobs`): one block per item, fields joined with ` · `, details indented two spaces.
-  - Example: `ab12cd · running · claude (main) · review round 1/3`
+- **Lists** (`/tasks`, `/jobs`): one card per item, cards separated by a blank line. Line 1: status emoji,
+  compact local time (`12/01 19:15`), ID, state with a compact duration (`45s`, `26m`, `1h12m`, `2d3h`),
+  fields joined with ` · `; then details indented two spaces. Titles and summaries are shown in full (only
+  over ~200 characters cut at a word boundary with `…`). A list too long for one message is split between
+  cards, never truncated.
+  - Example: `▶️ 12/01 19:15 · ab12cd · running 26m · review round 1/3`, then `  <full title>`.
 - **Status marks inside a list:** `✓` / `✗` for yes/no (the `/agent` feature table), `← current` or `▶ `
   for the current choice.
 
@@ -109,7 +113,9 @@ Outcomes:
 - ❌ failed or not done (an error, a refusal, "Not run")
 - ⚠️ warning: worked or will work, but needs the owner's attention
 - ❓ unknown command, not found, no verdict
-- ⏳ in progress or waiting (host starting, deploy running, usage limit until reset)
+- ⏳ in progress or waiting (host starting, deploy running, usage limit until reset, a queued dev job, a task
+  waiting for Confirm)
+- ▶️ running now (a dev job in `/jobs`)
 - 🗑 discarded or cancelled before it ran (drafts, requests, tasks)
 - 🚫 stopped or cancelled by the owner (dev jobs)
 - ⛔ not authorized
@@ -224,8 +230,8 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
 Found while writing this guide. Fix them when the code is touched next, or in a dedicated PR.
 
 - **UTC shown to the owner:** approval previews show `Expires: … UTC` (`ra-email`, `ra-drive`, `ra-repo`,
-  `ra-app` `utc()`; wake-bot `repo_create.render()`); `/job <id>` shows `created` as UTC ISO
-  (`dev_jobs.describe()`); provider usage-limit reset times can arrive as `9pm (UTC)`.
+  `ra-app` `utc()`; wake-bot `repo_create.render()`); provider usage-limit reset times can arrive as
+  `9pm (UTC)`.
 - **Buttons with emoji:** `repo_create.LABELS` (`✅ Create private repo`, `🗑 Discard`) and the ra-app
   approval buttons in `email_approval.KINDS["app"]` (`✅ Approve`, `🗑 Discard`) break "no emoji on
   buttons". Check how taps are verified before renaming (`/sendas` still accepts its old emoji labels).

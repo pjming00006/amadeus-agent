@@ -413,3 +413,74 @@ def title_entities(text):
 def md_escape(text):
     """Literal text inside Markdown sent with markdown=True (e.g. a task's summary in a title)."""
     return re.sub(r"([\\`*_{}\[\]()#+\-.!|~>])", r"\\\1", str(text))
+
+
+# --- Lists (/jobs, /tasks) ------------------------------------------------------------
+# One card per item, cards separated by a blank line (docs/STYLE.md "Lists"). Titles are shown in full;
+# only very long ones are cut, at a word boundary. A list too long for one message is split between cards.
+
+TITLE_MAX = 200
+
+
+def shorten(text, limit=TITLE_MAX):
+    """text on one line; over `limit` characters it is cut at the last word boundary with "…"."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0] if " " in text[:limit] else text[:limit - 1]
+    return cut.rstrip(" ,;:·-") + "…"
+
+
+def compact_duration(seconds):
+    """"45s", "26m", "1h12m", "2d3h" (None for a missing or negative value)."""
+    if seconds is None or seconds < 0:
+        return None
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h}h{m}m" if m else f"{h}h"
+    d, h = divmod(h, 24)
+    return f"{d}d{h}h" if h else f"{d}d"
+
+
+def split_messages(text, limit=4000):
+    """Plain text -> Telegram-sized parts, split between blocks (blank lines), then lines, never mid-card
+    unless one card alone is over the limit."""
+    text = text.strip()
+    if size(text) <= limit:
+        return [text] if text else []
+    out, cur = [], ""
+    for block in text.split("\n\n"):
+        for unit in ([block] if size(block) <= limit else _split_long(block, limit)):
+            joined = f"{cur}\n\n{unit}" if cur else unit
+            if size(joined) <= limit:
+                cur = joined
+            else:
+                out.append(cur)
+                cur = unit
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _split_long(block, limit):
+    out, cur = [], ""
+    for line in block.split("\n"):
+        while size(line) > limit:  # a single line over the limit: hard cut
+            n = limit
+            while size(line[:n]) > limit:
+                n -= 1
+            out, cur = out + ([cur] if cur else []) + [line[:n]], ""
+            line = line[n:]
+        joined = f"{cur}\n{line}" if cur else line
+        if size(joined) <= limit:
+            cur = joined
+        else:
+            out.append(cur)
+            cur = line
+    return out + ([cur] if cur else [])

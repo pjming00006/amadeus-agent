@@ -110,6 +110,16 @@ class DeployTest(unittest.TestCase):
             self.assertLessEqual(len(b["callback_data"].encode()), 64)
         self.assertEqual(self.gh.calls[0][1], "tok")
 
+    def test_overview_forecasts_restarts(self):
+        text = self.reply()["text"]
+        self.assertIn("\nRestarts: chat bridge, job worker (or after its running job)\n", text)
+        self.assertIn("\nAgent: keeps running (open sessions stay)\n", text)
+        self.assertIn("\nAdvice: plain Deploy is fine; Now changes nothing here\n", text)
+        self.gh.compare["files"] = [{"filename": "host/systemd/remote-agent.service"}]
+        text = self.reply()["text"]
+        self.assertIn("Agent: restarts: its unit changed. Plain Deploy waits until it&#x27;s quiet for 10 min", text)
+        self.assertIn("Advice: plain Deploy is fine unless you need this in the agent right away", text)
+
     def test_overview_nothing_new(self):
         SSM.params["/agent-deploy/last-sha"] = HEAD
         text = self.reply()["text"]

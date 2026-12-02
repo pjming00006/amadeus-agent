@@ -6,20 +6,33 @@
 set -euo pipefail
 
 GITHUB_HOST_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
-stage="starting" detail="" short=${SHA:0:7}
+stage="starting" detail="" short=${SHA:0:7} full="" last="" mode="" status="" woke=0
 build_url="https://${AWS_REGION}.console.aws.amazon.com/codesuite/codebuild/projects/${CODEBUILD_BUILD_ID%%:*}/build/${CODEBUILD_BUILD_ID/:/%3A}/?region=${AWS_REGION}"
 
 param() { aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Value --output text; }
 
-# Sends a Telegram message; the bot token stays out of argv. The first line is the title, sent bold
-# (the system-message format of host/lib/telegram_format.py).
-notify() {
+# Sends a sendMessage JSON payload to Telegram; the bot token stays out of argv.
+send_payload() {
   local token
   token=$(param "$BOT_TOKEN_PARAM") || return 0
-  python3 -c 'import json,sys; t=sys.stdin.read()[:4000]; n=len(t.split("\n")[0].rstrip().encode("utf-16-le"))//2; print(json.dumps({"chat_id": sys.argv[1], "text": t, "disable_web_page_preview": True, "entities": [{"type": "bold", "offset": 0, "length": n}] if n else []}))' \
-    "$CHAT_ID" <<<"$1" |
-    curl -fsS -o /dev/null -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token") \
-      -H 'Content-Type: application/json' --data @- || echo "telegram notify failed" >&2
+  curl -fsS -o /dev/null -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token") \
+    -H 'Content-Type: application/json' --data @- <<<"$1" || echo "telegram notify failed" >&2
+}
+
+# The result message: done|failed. deploy_notice.py (embedded like check-commits.sh) builds it for a phone
+# (where it stopped, why, what state that leaves; what restarted or restarts later). If it can't, a short
+# plain fallback still says the outcome.
+notify_result() {
+  local payload sha="${full:-$SHA}" title="❌ Deploy failed: $short"
+  if [ "$1" = "done" ]; then title="✅ Deployed $short"; fi
+  [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || sha=""  # don't echo a bad value: it may not be what the bot sent
+  payload=$(python3 /tmp/deploy_notice.py "$1" --chat "$CHAT_ID" --sha="$sha" --last="$last" \
+    --mode="$mode" --stage="$stage" --detail="$detail" --status="$status" --commits /tmp/commits.txt \
+    --plan /tmp/plan.txt --host /tmp/host_out.txt --seconds "$SECONDS" --log "$build_url" --woke "$woke") ||
+    payload=$(python3 -c 'import json,sys; t=sys.argv[2]; n=len(t.split("\n")[0].encode("utf-16-le"))//2; print(json.dumps({"chat_id": sys.argv[1], "text": t, "disable_web_page_preview": True, "entities": [{"type": "bold", "offset": 0, "length": n}]}))' \
+      "$CHAT_ID" "$title
+Log: $build_url") || return 0
+  send_payload "$payload"
 }
 
 # One event in the owner's activity log (modules/wake-bot/activity.tf), so the agent on the host can see what
@@ -54,11 +67,7 @@ finish() {
   local rc=$?
   [ "$rc" -eq 0 ] && return
   record failed "${short} failed while ${stage}" "$stage"
-  notify "❌ Deploy failed
-Commit: ${short}
-Stage: ${stage}${detail:+
-${detail}}
-Log: ${build_url}"
+  notify_result failed
 }
 trap finish EXIT
 # Say in the log which command stopped the build (set -e otherwise exits silently).
@@ -86,12 +95,18 @@ git checkout --quiet --detach "$full"
 subject=$(git log -1 --format=%s)
 
 last=$(param "$PARAM_PREFIX/last-sha" 2>/dev/null) || last=""
+# What ships, for the result message: the first-parent commits since the last deploy (merge commits carry
+# the PR title), else the target itself. mode: same (redeploy) or older (rollback).
+log_format='--format=%H%x1f%s%x1f%b%x1e'
 if [ -n "$last" ] && git cat-file -e "$last^{commit}" 2>/dev/null && [ "$(git rev-list --count "$last..$full")" -gt 0 ]; then
-  commits=$(git log --oneline --no-decorate "$last..$full" | head -15)
-elif [ -n "$last" ]; then
-  commits="(nothing new since ${last:0:7}: redeploy or rollback)"
+  git log --first-parent "$log_format" "$last..$full" >/tmp/commits.txt
 else
-  commits=$(git log -1 --oneline --no-decorate)
+  git log -1 "$log_format" "$full" >/tmp/commits.txt
+  if [ "$last" = "$full" ]; then
+    mode=same
+  elif [ -n "$last" ] && git merge-base --is-ancestor "$full" "$last" 2>/dev/null; then
+    mode=older
+  fi
 fi
 
 # Only commits you merged on GitHub (check-commits.sh says which and why). ALLOWED: the full SHAs you let
@@ -137,15 +152,18 @@ import json, sys
 # host/ change replaces this object. Replacing it is how host code ships.
 REPLACEABLE = {"module.agent_host.aws_s3_object.host"}
 plan = json.load(sys.stdin)
-add = change = 0; gone = []
+add = change = bundle = 0; gone = []
 for rc in plan.get("resource_changes", []):
     a = rc["change"]["actions"]
-    if "delete" in a and "create" in a and rc["address"] in REPLACEABLE: change += 1
+    if "delete" in a and "create" in a and rc["address"] in REPLACEABLE: change += 1; bundle += 1
     elif "delete" in a: gone.append(rc["address"] + (" (replace)" if "create" in a else ""))
     elif "create" in a: add += 1
     elif "update" in a: change += 1
 print(f"{add} to add, {change} to change, {len(gone)} to destroy")
 for g in gone: print("  - " + g)
+# For the result message (deploy_notice.py), which counts infra changes without the host bundle.
+with open("/tmp/plan.txt", "w") as f:
+    f.write(f"{add} to add, {change} to change, {len(gone)} to destroy\nbundle={bundle}\n")
 ')
 echo "$summary"
 if [[ "$summary" != *", 0 to destroy"* ]]; then
@@ -161,15 +179,13 @@ $tf apply -input=false -no-color tfplan
 stage="updating the host"
 id=$($tf output -raw instance_id)
 state=$(aws ec2 describe-instances --instance-ids "$id" --query 'Reservations[0].Instances[0].State.Name' --output text)
-woke=""
 if [ "$state" = stopping ]; then
   aws ec2 wait instance-stopped --instance-ids "$id"
   state=stopped
 fi
 if [ "$state" = stopped ]; then
   aws ec2 start-instances --instance-ids "$id" >/dev/null
-  woke="
-Woke the host for it."
+  woke=1
 fi
 aws ec2 wait instance-running --instance-ids "$id"
 
@@ -190,20 +206,13 @@ done
 host_out() { aws ssm get-command-invocation --command-id "$cid" --instance-id "$id" --query "$1" --output text 2>/dev/null || true; }
 host_out=$(host_out StandardOutputContent; host_out StandardErrorContent)
 echo "$host_out"
-host_log=$(grep -E '^\[agentctl\]' <<<"$host_out" | grep -vE 'installing provider' | tail -6 || true)
+# agentctl's log lines and its "RA_DEPLOY <what> <unit>" restart summary, for deploy_notice.py.
+printf '%s\n' "$host_out" >/tmp/host_out.txt
 if [ "$status" != Success ]; then
-  detail="Terraform was applied; the host update ended with: $status
-${host_log}"
   exit 1
 fi
 
 aws ssm put-parameter --name "$PARAM_PREFIX/last-sha" --type String --overwrite --value "$full" >/dev/null
 stage="done"
 record "done" "${short} ${subject}"
-notify "✅ Deployed
-Commit: ${short} ${subject}${woke}
-Terraform: ${summary%%$'\n'*}
-Commits:
-${commits}
-Host:
-${host_log:-(no output)}"
+notify_result "done"
