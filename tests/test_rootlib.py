@@ -24,7 +24,7 @@ from ra_common import Failed, Refused, files, history, text  # noqa: E402  (host
 
 import test_repo_create as trc  # noqa: E402  (module, not names: its tests aren't collected twice)
 
-TOOLS = ("ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-app", "ra-repo")
+TOOLS = ("ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-app", "ra-repo", "ra-turn")
 rr = trc.rr  # any tool: the block is the same in all of them
 
 

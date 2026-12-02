@@ -1,0 +1,388 @@
+"""Offline tests for read-only turns (ra_common/turn.py, host/bin/ra-turn, lib/turn_record.py).
+
+- root's record of a turn: matched by /proc ancestry (and the service cgroup for a read-only kind), lives exactly as
+  long as the process, untrusted records fail closed
+- ra-turn begin: only the caller's own child, only known kinds; the record is root's 0644 file
+- during a jobfail turn, with RA_TASK_KIND stripped from the environment, ra-email, ra-drive, ra-calendar, ra-repo
+  and ra-app refuse side effects (their read-only commands and the owner's --approval still run), agent-dev refuses
+  start/cancel and agent-tasks refuses everything but list; a follow-up's record stops follow-up chains
+- the bridge has the turn recorded before the prompt goes in; a jobfail turn that can't be recorded doesn't run
+"""
+
+import io
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import support
+from support import live_turn
+
+import accounts  # noqa: E402
+import turn_record  # noqa: E402
+from ra_common import Failed, Refused, turn  # noqa: E402
+
+ENV_WITHOUT_KIND = {k: v for k, v in os.environ.items() if k != "RA_TASK_KIND"}
+
+
+def sleeper(test):
+    p = subprocess.Popen(["sleep", "60"])
+    test.addCleanup(p.wait)
+    test.addCleanup(p.kill)
+    return p
+
+
+class FakeProc:
+    """A /proc tree: {pid: (ppid, start, cgroup)}, all owned by the test user."""
+
+    def __init__(self, procs):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        for pid, (ppid, start, cg) in procs.items():
+            d = self.root / str(pid)
+            d.mkdir()
+            rest = ["S", str(ppid)] + ["0"] * 17 + [str(start)] + ["0"] * 5
+            (d / "stat").write_text(f"{pid} (some (odd) name) " + " ".join(rest) + "\n")
+            (d / "cgroup").write_text(f"0::{cg}\n" if cg else "")
+
+    def record(self, turns, kind, pid):
+        st = turn.proc_stat(pid, str(self.root))
+        os.makedirs(turns, 0o755, exist_ok=True)
+        parent = turn.proc_stat(st[0], str(self.root))
+        (pathlib.Path(turns) / f"{pid}-{st[1]}.json").write_text(json.dumps(
+            {"v": 1, "kind": kind, "pid": pid, "start": st[1], "cgroup": turn.proc_cgroup(pid, str(self.root)),
+             "parent": st[0], "parent_start": parent and parent[1]}))
+
+
+class TurnRecordsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.turns = str(self.tmp / "turns")
+        p = mock.patch.object(turn, "ROOT_UID", os.geteuid())
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_no_records_no_kind(self):
+        self.assertIsNone(turn.kind_of(os.getpid(), self.turns))  # the dir doesn't exist: only root could make it
+        self.assertIsNone(turn_record.current())
+        self.assertFalse(turn_record.read_only())
+
+    def test_a_turn_and_everything_it_starts(self):
+        with live_turn("jobfail"):
+            self.assertEqual(turn.kind_of(), "jobfail")
+            child = sleeper(self)
+            self.assertEqual(turn.kind_of(child.pid), "jobfail")  # a descendant
+            self.assertIsNone(turn.kind_of(os.getppid()))  # the turn's parent (the bridge) isn't part of it
+            self.assertTrue(turn_record.read_only())
+            with self.assertRaises(Refused) as cm:
+                turn.refuse_side_effect("ra-email send")
+            self.assertIn("investigates a failed dev job and is read-only: ra-email send", str(cm.exception))
+        self.assertIsNone(turn.kind_of())
+
+    def test_a_record_counts_only_while_its_process_lives(self):
+        p = sleeper(self)
+        with live_turn("jobfail", pid=p.pid) as f:
+            child_of_test = os.getpid()
+            self.assertIsNone(turn.kind_of(child_of_test))  # not under that turn
+            p.kill()
+            p.wait()
+            self.assertEqual(turn.records(), [])
+            self.assertTrue(os.path.exists(f))
+
+    def test_a_reused_pid_does_not_match(self):
+        with live_turn("jobfail") as f:
+            r = json.loads(pathlib.Path(f).read_text())
+            other = os.path.join(os.path.dirname(f), f"{r['pid']}-{r['start'] + 1}.json")
+            pathlib.Path(other).write_text(json.dumps(dict(r, start=r["start"] + 1)))
+            os.unlink(f)
+            pathlib.Path(f).write_text("{}")  # live_turn removes it again
+            self.assertEqual(turn.records(), [])
+            os.unlink(other)
+
+    def test_records_not_roots_fail_closed(self):
+        with live_turn("followup"):
+            os.chmod(turn.TURNS_DIR, 0o777)
+            try:
+                with self.assertRaises(Failed):
+                    turn.kind_of()
+                self.assertEqual(turn_record.current(), "unknown")
+                self.assertTrue(turn_record.read_only())
+                with self.assertRaises(Failed):
+                    turn.refuse_side_effect("anything")
+            finally:
+                os.chmod(turn.TURNS_DIR, 0o755)
+        with live_turn("followup"):
+            with mock.patch.object(turn, "ROOT_UID", os.geteuid() + 1):  # someone else's dir
+                with self.assertRaises(Failed):
+                    turn.kind_of()
+
+    def test_detached_children_in_the_service_cgroup(self):
+        chat, rc = "/system.slice/remote-agent-chat.service", "/system.slice/remote-agent.service"
+        fp = FakeProc({50: (1, 5, chat), 60: (50, 6, chat), 100: (50, 10, chat), 101: (100, 11, chat),
+                       200: (1, 20, chat), 300: (1, 30, rc), 400: (1, 40, "/user.slice")})
+        self.addCleanup(shutil.rmtree, fp.root)
+        proc = str(fp.root)
+        fp.record(self.turns, "jobfail", 100)
+        kind = {pid: turn.kind_of(pid, self.turns, proc) for pid in (50, 60, 100, 101, 200, 300, 400)}
+        # 200 detached itself (setsid) but is still in the chat service: the bridge runs one turn at a time.
+        # 50 is the bridge and 60 its own `sudo ra-email` (a task-failure email, an owner's tap): not the turn.
+        self.assertEqual(kind, {50: None, 60: None, 100: "jobfail", 101: "jobfail", 200: "jobfail", 300: None,
+                                400: None})
+        shutil.rmtree(self.turns)
+        fp.record(self.turns, "followup", 100)  # not read-only: ancestry only
+        kind = {pid: turn.kind_of(pid, self.turns, proc) for pid in (50, 101, 200)}
+        self.assertEqual(kind, {50: None, 101: "followup", 200: None})
+
+    def test_a_user_session_cgroup_is_not_specific_enough(self):
+        fp = FakeProc({100: (1, 10, "/user.slice/user-1000.slice/session-3.scope"),
+                       200: (1, 20, "/user.slice/user-1000.slice/session-3.scope")})
+        self.addCleanup(shutil.rmtree, fp.root)
+        fp.record(self.turns, "jobfail", 100)
+        self.assertIsNone(turn.kind_of(200, self.turns, str(fp.root)))
+
+
+class BeginTest(unittest.TestCase):
+    """turn.begin (what `sudo ra-turn begin` runs as root)."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.turns = str(self.tmp / "run/turns")
+        p = mock.patch.object(turn, "ROOT_UID", os.geteuid())
+        p.start()
+        self.addCleanup(p.stop)
+        self.child = sleeper(self)
+
+    def test_records_the_callers_child(self):
+        r = turn.begin("jobfail", str(self.child.pid), os.geteuid(), self.turns, now=5)
+        self.assertEqual((r["kind"], r["pid"], r["parent"], r["at"]), ("jobfail", self.child.pid, os.getpid(), 5))
+        self.assertEqual(r["parent_start"], turn.proc_stat(os.getpid())[1])
+        (name,) = os.listdir(self.turns)
+        self.assertEqual(name, f"{self.child.pid}-{r['start']}.json")
+        self.assertEqual(os.stat(os.path.join(self.turns, name)).st_mode & 0o777, 0o644)
+        self.assertEqual(os.stat(self.turns).st_mode & 0o777, 0o755)
+        self.assertEqual(turn.kind_of(self.child.pid, self.turns), "jobfail")
+
+    def test_prunes_turns_that_are_over(self):
+        old = sleeper(self)
+        turn.begin("followup", old.pid, os.geteuid(), self.turns)
+        old.kill()
+        old.wait()
+        turn.begin("jobfail", self.child.pid, os.geteuid(), self.turns)
+        self.assertEqual([n.split("-")[0] for n in os.listdir(self.turns)], [str(self.child.pid)])
+
+    def test_refusals(self):
+        for args, why in ((("nope", self.child.pid, os.geteuid()), "unknown turn kind"),
+                          (("jobfail", "x", os.geteuid()), "not a process id"),
+                          (("jobfail", 1, os.geteuid()), "no such process"),
+                          (("jobfail", self.child.pid, os.geteuid() + 1), "isn't the caller's")):
+            with self.subTest(why=why), self.assertRaises(Refused) as cm:
+                turn.begin(*args, turns_dir=self.turns)
+            self.assertIn(why, str(cm.exception))
+        fp = FakeProc({100: (50, 10, None)})
+        self.addCleanup(shutil.rmtree, fp.root)
+        with self.assertRaises(Refused) as cm:
+            turn.begin("jobfail", 100, os.geteuid(), self.turns, str(fp.root))
+        self.assertIn("isn't a child of the caller", str(cm.exception))
+        self.assertFalse(os.path.exists(self.turns))
+
+    def test_the_ra_turn_tool(self):
+        rt = support.load_tool("ra-turn")
+        env = dict(os.environ, SUDO_UID=str(os.geteuid()), SUDO_GID=str(os.getegid()))
+        with mock.patch.object(turn, "TURNS_DIR", self.turns), mock.patch.object(rt.files, "is_root", lambda: True), \
+                mock.patch.dict(os.environ, env), mock.patch("sys.stdout", io.StringIO()) as out, \
+                mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(rt.main(["begin", "jobfail", str(self.child.pid)]), 0)
+            self.assertEqual(rt.main(["status", str(self.child.pid)]), 0)
+            self.assertEqual(rt.main(["status", "1"]), 0)
+            self.assertEqual(rt.main(["end", str(self.child.pid)]), 2)  # no way to end a live record
+        self.assertEqual(out.getvalue().splitlines(),
+                         [f"recorded: jobfail turn, process {self.child.pid}", "jobfail", "none"])
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            self.assertEqual(rt.main(["begin", "jobfail", str(self.child.pid)]), 1)  # not root
+        self.assertIn("needs root", err.getvalue())
+
+
+class Called(Exception):
+    pass
+
+
+def called(*a, **k):
+    raise Called()
+
+
+class RootToolsRefuseTest(unittest.TestCase):
+    """Each root tool, as root, with RA_TASK_KIND stripped: during a jobfail turn side effects are refused before
+    anything runs; read-only commands get through (to the stubbed command, which raises Called)."""
+
+    def run_tool(self, name, argv, stubs):
+        tool = support.load_tool(name)
+        patches = [mock.patch.object(tool, "is_root", lambda: True)]
+        patches += [mock.patch.object(tool, k, v) for k, v in stubs.items()]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        with mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), mock.patch("sys.stdout", io.StringIO()):
+            try:
+                tool.run(argv, stdin=io.BytesIO(b""))
+            except Called:
+                return "ran"
+            except Refused as e:
+                return str(e)
+        return "ran"
+
+    CASES = {
+        "ra-email": ({"send": called, "cmd_list_pending": called, "cmd_approval": called},
+                     [["--to", "x@example.com", "--subject", "s", "--body", "b"]],
+                     [["--list-pending"], ["--approval"]]),
+        "ra-drive": ({"dispatch": called, "log_event": lambda *a, **k: None, "outcome": lambda *a, **k: None},
+                     [["put", "/tmp/f"], ["share", "f", "--to", "x@example.com"], ["link", "f"], ["mkdir", "a"],
+                      ["trash", "f"], ["--discard", "abc"]],
+                     [["ls"], ["get", "f"], ["--approval"]]),
+        "ra-calendar": ({"dispatch": called, "log_event": lambda *a, **k: None, "outcome": lambda *a, **k: None},
+                        [["delete", "ev1"], ["move", "ev1", "--start", "tomorrow 9:00"]],
+                        [["agenda"], ["--approval"]]),
+        "ra-repo": ({"cmd_request": called, "cmd_discard": called, "cmd_list_pending": called},
+                    [["request", "newrepo"], ["--discard", "abc"]],
+                    [["--list-pending"]]),
+        "ra-app": ({"dispatch": called, "log_event": lambda *a, **k: None, "outcome": lambda *a, **k: None},
+                   [["someapp", "update"], ["someapp", "report"], ["someapp", "put-file", "x"], ["--discard", "a"]],
+                   [["--list"], ["someapp"], ["someapp", "status"], ["--approval"]]),
+    }
+
+    def test_side_effects_refused_in_a_jobfail_turn_without_the_variable(self):
+        with live_turn("jobfail"):
+            for name, (stubs, refused, allowed) in self.CASES.items():
+                for argv in refused:
+                    with self.subTest(tool=name, argv=argv):
+                        self.assertIn("investigates a failed dev job and is read-only",
+                                      self.run_tool(name, argv, stubs))
+                for argv in allowed:
+                    with self.subTest(tool=name, argv=argv):
+                        self.assertEqual(self.run_tool(name, argv, stubs), "ran")
+
+    def test_nothing_refused_outside_one(self):
+        for kind in (None, "followup"):
+            with (live_turn(kind) if kind else mock.patch.object(turn, "KINDS", turn.KINDS)):
+                for name, (stubs, refused, _) in self.CASES.items():
+                    for argv in refused:
+                        with self.subTest(kind=kind, tool=name, argv=argv):
+                            self.assertEqual(self.run_tool(name, argv, stubs), "ran")
+
+    def test_the_refusal_is_traced_as_such(self):
+        from ra_common import trace
+        self.assertEqual(trace.trace_reason(Refused(turn.WHY["jobfail"] + ": x is not allowed here")),
+                         "read_only_turn")
+
+
+class AgentCliTest(unittest.TestCase):
+    """agent-dev and agent-tasks read root's record, not RA_TASK_KIND."""
+
+    def test_agent_dev_refuses_start_and_cancel(self):
+        agent_dev = support.load_tool("agent-dev")
+        for argv in (["start", "--repo", "r", "--task", "Again."], ["cancel", "abc123"]):
+            with self.subTest(argv=argv), live_turn("jobfail"), \
+                    mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                    mock.patch.object(sys, "argv", ["agent-dev", *argv]), \
+                    mock.patch.object(agent_dev, "cmd_start", called), \
+                    mock.patch.object(agent_dev.dj, "request_cancel", called), self.assertRaises(SystemExit) as cm:
+                agent_dev.main()
+            self.assertIn("investigates a failed job", str(cm.exception.code))
+
+    def run_tasks(self, argv, kind):
+        agent_tasks = support.load_tool("agent-tasks")
+        calls = []
+
+        class Lam:
+            def invoke(self, FunctionName, Payload):
+                calls.append(json.loads(Payload)["task_request"])
+                return {"Payload": io.BytesIO(b'{"ok": true}')}
+
+        cfg = {"telegram_user_ids": ["42"], "function_name": "bot"}
+        with live_turn(kind), mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
+                mock.patch.object(agent_tasks.host_config, "env_file_defaults", lambda: None), \
+                mock.patch.object(agent_tasks.host_config, "aws_client", lambda name: Lam()), \
+                mock.patch.object(sys, "argv", ["agent-tasks", *argv]), mock.patch("sys.stdout", io.StringIO()) as out:
+            code = agent_tasks.main()
+        return code, calls, out.getvalue()
+
+    def test_agent_tasks_in_a_jobfail_turn(self):
+        followup = ["followup", "--in", "2d", "--reason", "r", "--prompt", "p"]
+        for argv in (followup, ["cancel", "t1a2b"]):
+            code, calls, out = self.run_tasks(argv, "jobfail")
+            self.assertEqual((code, calls), (1, []), argv)
+            self.assertIn("investigates a failed dev job", out)
+        code, calls, _ = self.run_tasks(["list"], "jobfail")
+        self.assertEqual((code, [c["action"] for c in calls]), (0, ["list"]))
+
+    def test_agent_tasks_no_follow_up_chains_from_the_record(self):
+        code, calls, out = self.run_tasks(["followup", "--in", "2d", "--reason", "r", "--prompt", "p"], "followup")
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("no chains", out)
+
+
+class BridgeRecordsTest(unittest.TestCase):
+    """accounts.start_chat has root record the turn before the bridge writes the prompt."""
+
+    def popen_cat(self):
+        p = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        self.addCleanup(lambda: p.communicate() if p.poll() is None else None)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        return p
+
+    def test_runs_sudo_ra_turn_begin(self):
+        seen = []
+
+        def run(argv, **kw):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "recorded", "")
+        self.assertIsNone(turn_record.record("jobfail", 123, run))
+        self.assertEqual(seen, [["sudo", "-n", "/usr/local/bin/ra-turn", "begin", "jobfail", "123"]])
+
+    def test_a_jobfail_turn_that_cannot_be_recorded_does_not_run(self):
+        p = self.popen_cat()
+        fail = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "ra-turn: refused: nope\n"))
+        problem = turn_record.started(p, "jobfail", 1, run=fail)
+        self.assertIn("couldn't record this read-only turn (ra-turn: refused: nope)", problem)
+        self.assertIsNotNone(p.poll())  # stopped before it got a prompt
+
+    def test_a_followup_that_cannot_be_recorded_still_runs(self):
+        p = self.popen_cat()
+        fail = mock.Mock(side_effect=OSError("no sudo"))
+        self.assertIsNone(turn_record.started(p, "followup", 1, run=fail))
+        self.assertIsNone(p.poll())
+        self.assertIsNone(turn_record.started(p, "task", 1, run=called))  # other kinds aren't recorded
+
+    def test_start_chat_records_before_the_prompt(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "lib").mkdir()
+        (tmp / "lib/common.sh").write_text("")
+        support.write_provider(tmp, "fake", 'provider_chat() { x=$(cat); printf %s "$x" >"$OUT/stdin"; echo \'{"text": "ok"}\'; }\n')
+        support.TURN_RECORDS.clear()
+        before = []
+        real = turn_record.started
+
+        def started(p, kind, *a, **k):
+            before.append((tmp / "stdin").exists())
+            return real(p, kind, *a, **k)
+        with mock.patch.object(turn_record, "started", started):
+            p = accounts.start_chat("fake", "main", None, {"RA_TASK_KIND": "jobfail", "OUT": str(tmp)}, tmp)
+            p.communicate("hi")
+        self.assertEqual(support.TURN_RECORDS, [("jobfail", p.pid)])
+        self.assertEqual(before, [False])
+        with mock.patch.object(turn_record, "record", lambda kind, pid, run=None: "sudo: a password is required"):
+            with self.assertRaises(OSError) as cm:
+                accounts.start_chat("fake", "main", None, {"RA_TASK_KIND": "jobfail", "OUT": str(tmp)}, tmp)
+        self.assertIn("couldn't record this read-only turn", str(cm.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
