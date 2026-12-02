@@ -21,6 +21,8 @@ module "agent_host" {
   permissions_boundary   = local.permissions_boundary
   data_snapshot_keep     = var.data_snapshot_keep
   deploy_log_group       = var.telegram_deploy ? "/aws/codebuild/${var.name}-deploy" : null
+  # Every other SSM parameter outside /<name>/* is denied to the host (shared account).
+  extra_readable_parameters = [module.wake_bot.bot_token_parameter]
 }
 
 module "wake_bot" {

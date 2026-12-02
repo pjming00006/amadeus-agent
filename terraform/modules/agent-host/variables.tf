@@ -111,3 +111,14 @@ variable "data_snapshot_time_utc" {
     error_message = "data_snapshot_time_utc must be HH:MM (UTC)."
   }
 }
+
+variable "extra_readable_parameters" {
+  description = "SSM parameter names outside /<name>/ the host may read and decrypt (e.g. the wake bot's bot token). Every other parameter in the account is denied."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for p in var.extra_readable_parameters : can(regex("^/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$", p))])
+    error_message = "extra_readable_parameters must be full parameter names like /remote-agent-wake/secrets/telegram-bot-token (no wildcards)."
+  }
+}

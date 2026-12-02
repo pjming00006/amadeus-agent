@@ -420,8 +420,9 @@ class HostNeverHoldsTheTokenTest(unittest.TestCase):
         self.assertIn("DenyLambdaOnlySecrets", chat)
         self.assertIn("DenyWritingRepoProposals", chat)
         # The host's only allowed secret read is the bot token.
-        allowed = re.findall(r'parameter/\$\{var\.name\}/secrets/([a-z-]+)"\]', chat)
-        self.assertEqual(allowed, ["telegram-bot-token"])
+        allowed = re.findall(r'sid\s*=\s*"ReadBotToken".*?resources\s*=\s*\[([^\]]*)\]', chat, re.S)
+        self.assertEqual(allowed, ['"arn:aws:ssm:${local.region}:${local.account}:parameter${local.bot_token_parameter}"'])
+        self.assertIn('bot_token_parameter = "/${var.name}/secrets/telegram-bot-token"', chat)
         setup = (ROOT / "scripts/wake-setup.sh").read_text()
         self.assertIn("put_secret github-repo-admin-token", setup)
         make = (ROOT / "Makefile").read_text()
