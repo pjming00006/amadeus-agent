@@ -582,11 +582,27 @@ def handle_request(req):
                    if out.get("ok") else "noop" if out.get("not_found") else "refused")
         summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
         activity.record(source, action, outcome, tid, "agent", summary,
-                        {"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error")})
+                        dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error")},
+                             **(request_origin(req) if action != "cancel" else {})))
     return out
 
 
 TASK_ID = re.compile(r"[tf][0-9a-f]{4}")
+CONV_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def request_origin(req):
+    """The asking chat conversation for the activity log ("conv", "chat", "account"), so the host's chat bridge
+    can tell that conversation about the owner's Confirm/Cancel (host/lib/chat_decisions.py). Well-formed
+    values only; a routing hint, nothing more."""
+    out = {}
+    if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
+        out["conv"] = req["conv_id"]
+    if re.fullmatch(r"-?[0-9]{1,20}", str(req.get("chat_id") or "")):
+        out["chat"] = str(req["chat_id"])
+    if re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", str(req.get("account") or "")):
+        out["account"] = req["account"]
+    return out
 
 
 def run_request(req):

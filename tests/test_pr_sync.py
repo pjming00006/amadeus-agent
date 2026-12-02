@@ -358,10 +358,11 @@ class LambdaTapTest(unittest.TestCase):
             self.assertEqual(self.api[-1][1]["text"], "Not allowed.", data)
         self.assertEqual((self.queued, self.records), ([], []))
 
-    def test_record_activity_is_the_marked_wire_up(self):
+    def test_record_activity_records_job_taps(self):
         src = inspect.getsource(self.real_record)
-        self.assertIn("WIRE-UP (PR #76)", src)
         self.assertIn("activity.record(", src)
+        from ra_common import activity_event  # the Lambda's copy is byte-identical (tests/test_activity.py)
+        self.assertIn("job", activity_event.SOURCES)  # Sync/Ignore are recorded
         with mock.patch.dict(sys.modules, {"activity": None}):  # not in src/ yet: printed, never raises
             self.assertIsNone(self.real_record("job", "sync", "started", "abcd1234"))
         fake = types.SimpleNamespace(record=lambda *a: ("recorded", a))

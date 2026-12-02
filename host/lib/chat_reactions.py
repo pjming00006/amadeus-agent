@@ -16,6 +16,8 @@ Chat state "reactions": pending, oldest first: [{"mid", "conv_id", "emoji": [..]
 "at" (epoch of the reaction), "msg_at" (epoch of the reacted message), "excerpt"}]. A newer update for the
 same message replaces its pending one; taking all reactions off a message cancels its pending one (or, when
 it was already delivered, queues a "removed" line). At most PER_CONV per conversation, none older than MAX_DAYS.
+The same list also holds ready-made context lines from other features (add_line: {"key", "conv_id", "line",
+"at"}, e.g. the owner's decisions on the agent's requests, lib/chat_decisions.py): same cap, expiry and turn.
 
 Pure functions on the chat dict: the bridge holds its state lock and saves.
 """
@@ -72,6 +74,15 @@ def note(chat, reaction, t=None):
     return entry
 
 
+def add_line(chat, conv_id, key, text, t=None):
+    """Keep a ready context line for conversation conv_id's next turn; a pending line with the same key is
+    replaced (its newer state wins)."""
+    t = t or int(time.time())
+    pending = [r for r in chat.get("reactions") or [] if isinstance(r, dict) and not (key and r.get("key") == key)]
+    pending.append({"key": key, "conv_id": conv_id, "line": str(text), "at": t})
+    chat["reactions"] = prune(pending, t)
+
+
 def prune(pending, t=None):
     """Drop reactions older than MAX_DAYS, then all but the newest PER_CONV of each conversation."""
     t = t or int(time.time())
@@ -105,7 +116,9 @@ def when(epoch, tz=None, t=None):
 
 
 def line(r, tz=None, t=None):
-    """One pending reaction as the agent's context line."""
+    """One pending reaction (or ready-made line, add_line) as the agent's context line."""
+    if r.get("line"):
+        return r["line"]
     emoji = " ".join(labels(r.get("emoji"))) or "?"
     short = r.get("excerpt")
     what = (f'your message from {when(r.get("msg_at"), tz, t)}: "{short}"' if short else
@@ -116,7 +129,7 @@ def line(r, tz=None, t=None):
 
 
 def with_lines(text, lines):
-    """text with the reaction lines in front (unchanged without any)."""
+    """text with the context lines in front (unchanged without any)."""
     if not lines:
         return text
     return "\n".join(lines) + (f"\n\n{text}" if text else "")

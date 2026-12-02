@@ -487,7 +487,7 @@ class SudoersTest(unittest.TestCase):
         tools = ("/usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, "
                  "/usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app")
         self.assertIn(f"Cmnd_Alias REMOTE_AGENT_TOOLS = {tools}\n", text)
-        self.assertIn('Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID"\n', text)
+        self.assertIn('Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"\n', text)
         self.assertIn("agent ALL=(root) NOPASSWD: REMOTE_AGENT_TOOLS\n", text)
         self.assertIn("%sudo ALL=(agent) NOPASSWD: ALL\n", text)
         self.assertNotRegex(text, r"(?m)^Defaults\s+env_keep")  # never global
