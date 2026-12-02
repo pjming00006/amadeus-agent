@@ -129,6 +129,7 @@ Features:
 - 📎 file from the owner saved
 - 📧 email approval preview, ✉️ email sender setting (`/sendas`)
 - 📨 a turn started by a forwarded email with the owner's note (its reply and conversation title)
+- 🔔 a turn started by the owner's decision on a request the agent asked to hear about (`--notify-agent`)
 - 📁 Google Drive share request
 - 📅 Google Calendar change request (`ra-calendar`: add, move or delete an event)
 - 📦 new GitHub repo request; 🧾 ra-app request (approve a verb)

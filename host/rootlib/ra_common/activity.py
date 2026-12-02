@@ -44,9 +44,32 @@ def warn(tool, text):
     print(f"{tool}: warning: {text}", file=sys.stderr)
 
 
+CONV_ID = re.compile(r"[0-9a-f]{8}")
+CHAT_ID = re.compile(r"-?[0-9]{1,20}")
+ACCOUNT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+
+
+def origin(environ=None):
+    """Which chat conversation an agent's request came from, for the bridge's decision lines
+    (host/lib/chat_decisions.py): {"conv": RA_CONV_ID, "chat": RA_CHAT_ID, "account": RA_ACCOUNT}, each only
+    when well-formed (sudo keeps them: agentctl's env_keep). Only a routing hint: the agent sets its own
+    environment, so nothing trusts it beyond where a context line goes."""
+    env = os.environ if environ is None else environ
+    out = {}
+    for key, var, pattern in (("conv", "RA_CONV_ID", CONV_ID), ("chat", "RA_CHAT_ID", CHAT_ID),
+                              ("account", "RA_ACCOUNT", ACCOUNT)):
+        v = str(env.get(var) or "").strip()
+        if pattern.fullmatch(v):
+            out[key] = v
+    return out
+
+
 def record(source, action, outcome, request_id=None, actor="agent", subject="", details=None, tool="ra-*"):
     """Append one event to today's host file. Returns the event, or None when it couldn't be recorded
-    (a warning on stderr; never an exception)."""
+    (a warning on stderr; never an exception). The agent's own request ("proposed") also gets its
+    origin() conversation in details (a caller's "notify": true asks the bridge to wake it on the decision)."""
+    if actor == "agent" and outcome == "proposed":
+        details = dict(origin(), **(details or {}))
     try:
         ev = activity_event.make(source, action, outcome, request_id, actor, subject, details)
     except ValueError as e:
@@ -251,9 +274,10 @@ def read_local(since, base=None, owner_uid=None, problems=None, now=None):
     return out
 
 
-def read_remote(s3, bucket, since, problems=None, now=None, limit=REMOTE_MAX):
+def read_remote(s3, bucket, since, problems=None, now=None, limit=REMOTE_MAX, keep=None):
     """The Lambda's events at or after `since`, oldest first: one prefix per UTC day under events/, each object
-    read and checked (malformed ones skipped). Read errors go into `problems`."""
+    read and checked (malformed ones skipped). Read errors go into `problems`. keep(key) -> bool: only those
+    objects are read (the chat bridge reads a few sources only, by the key's name: object_key())."""
     problems = [] if problems is None else problems
     keys = []
     try:
@@ -265,7 +289,8 @@ def read_remote(s3, bucket, since, problems=None, now=None, limit=REMOTE_MAX):
                 if token:
                     kw["ContinuationToken"] = token
                 r = s3.list_objects_v2(**kw)
-                keys += [o["Key"] for o in r.get("Contents") or [] if o.get("Key", "").endswith(".json")]
+                keys += [o["Key"] for o in r.get("Contents") or [] if o.get("Key", "").endswith(".json")
+                         and (keep is None or keep(o["Key"]))]
                 token = r.get("NextContinuationToken") if r.get("IsTruncated") else None
                 if not token:
                     break

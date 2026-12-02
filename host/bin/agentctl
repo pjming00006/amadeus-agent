@@ -227,6 +227,9 @@ EOF
 #   ran them. Only a correlation id: the tools accept nothing but "t_" + hex and never trust it.
 #   And RA_CHAT_ID: the Telegram chat of the turn, so an approval request (and its outcome) goes back to
 #   the chat the owner asked from. Only a hint: the wake-bot Lambda checks it (email_approval.approval_chat).
+#   And RA_CONV_ID / RA_ACCOUNT: the conversation (and account) that asked, recorded with the request in the
+#   activity log (ra_common.activity.origin) so the owner's decision reaches that conversation
+#   (lib/chat_decisions.py). Only routing hints: well-formed ids or nothing, never trusted beyond that.
 #   Codex's exec-policy rule (providers/codex CODEX_RULES) runs the same plain `sudo ra-*` outside its
 #   sandbox with codex's environment, so the variable gets through there too.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
@@ -281,7 +284,7 @@ ensure_sudoers() {
   list=$(printf '%s, ' "${paths[@]}")
   tmp=$(mktemp "$(dirname "$SUDOERS")/.remote-agent.XXXXXX") # sudo skips file names with a dot
   printf '%s\n' "Cmnd_Alias REMOTE_AGENT_TOOLS = ${list%, }" \
-    'Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID"' \
+    'Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"' \
     "%sudo ALL=($AGENT_USER) NOPASSWD: ALL" "$AGENT_USER ALL=(root) NOPASSWD: REMOTE_AGENT_TOOLS" >"$tmp"
   chmod 440 "$tmp"
   if visudo -cqf "$tmp"; then

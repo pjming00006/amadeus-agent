@@ -1,0 +1,324 @@
+"""Offline tests for the owner's decisions reaching the asking conversation (lib/chat_decisions.py):
+
+- origin: the root tools' "proposed" events carry RA_CONV_ID / RA_CHAT_ID / RA_ACCOUNT (well-formed only);
+  the Lambda's agent-tasks events the same (tasks.request_origin); --notify-agent on ra-repo
+- passive: a decision becomes one context line in the origin conversation (no turn, no message), merged
+  with its result, prepended to that conversation's next turn once; dedupe across reads and restarts;
+  cap and expiry; a gone conversation -> the current one; no origin -> dropped
+- the Lambda's half: only the wanted sources are read; a failed deploy wakes the owner's current conversation
+- active: a notify request's final outcome queues one turn that resumes the conversation; the limits
+"""
+
+import io
+import json
+import os
+import pathlib
+import shutil
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+import support
+from support import FakeTelegram
+
+support.add_wake_bot_src()
+for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
+    os.environ.setdefault(k, v)
+support.stub_boto3()
+import chat_decisions as cd  # noqa: E402
+import chat_reactions as cr  # noqa: E402
+import idle_stop  # noqa: E402
+import telegram_bridge as tb  # noqa: E402
+from ra_common import activity, activity_event  # noqa: E402
+
+OWNER = "42"
+ORIGIN = {"RA_CONV_ID": "0f1a2b3c", "RA_CHAT_ID": OWNER, "RA_ACCOUNT": "main"}
+
+
+class FakeS3:
+    def __init__(self, events):
+        self.objects = {activity_event.object_key(ev, f"x{i}"): ev for i, ev in enumerate(events)}
+        self.got = []
+
+    def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+        return {"Contents": [{"Key": k} for k in sorted(self.objects) if k.startswith(Prefix)]}
+
+    def get_object(self, Bucket, Key):
+        self.got.append(Key)
+        return {"Body": io.BytesIO(json.dumps(self.objects[Key]).encode())}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.calls, self.replies = [], []
+        for mod, k, v in ((tb, "STATE_FILE", self.tmp / "chats.json"), (tb, "chat_agents", lambda: ["claude"]),
+                          (tb, "default_agent", lambda: "claude"), (tb, "fallback_agents", lambda: []),
+                          (tb, "logged_in", lambda agent, account="main": True),
+                          (tb, "run_agent", self.fake_agent), (tb, "TIMEZONE", "UTC"),
+                          (cd, "DONE", self.tmp / "decisions.json"),
+                          (activity, "ACTIVITY_DIR", str(self.tmp / "activity"))):
+            self.addCleanup(setattr, mod, k, getattr(mod, k))
+            setattr(mod, k, v)
+        self.tg = FakeTelegram(ids=True)
+        self.marker = self.tmp / "last-turn.json"
+        self.bridge = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, {}, marker_path=self.marker,
+                                activity=lambda: 0, owner=OWNER)
+        self.now = int(time.time())
+        self.chat = self.chat_with()
+
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
+                   task_kind=None, images=(), conv_id=None):
+        self.calls.append({"session": session, "text": text, "task_kind": task_kind, "conv_id": conv_id,
+                           "trace": dict(trace or {})})
+        sid, reply, outcome = self.replies.pop(0) if self.replies else ((session or "s") + "+", "Noted.", "ok")
+        if trace is not None:
+            trace.update(outcome=outcome)
+        return sid, reply, None
+
+    def chat_with(self):
+        chat = {"conv_id": "cur00001", "agent": "claude", "account": "main", "session": "s-cur", "title": "Now",
+                "convs": {"0f1a2b3c": {"conv_id": "0f1a2b3c", "agent": "claude", "account": "main",
+                                       "session": "s-orig", "title": "Hotel"}},
+                "msgs": {"500": ["0f1a2b3c", int(time.time()) - 60]}}
+        self.bridge.state[OWNER] = chat
+        return chat
+
+    def record(self, source, action, outcome, rid=None, actor="owner", subject="", details=None, env=None):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ORIGIN:
+                os.environ.pop(k, None)
+            os.environ.update(env or {})
+            self.assertIsNotNone(activity.record(source, action, outcome, rid, actor, subject, details))
+
+    def propose(self, source="email", rid="d1e2f3a4b5c6", subject="to hotel@example.com: Late check-in", **details):
+        self.record(source, "request", "proposed", rid, "agent", subject, details or None, env=ORIGIN)
+
+    def tick(self, later=0, remote=False):
+        self.bridge.__dict__.pop("decisions_read", None)  # no throttling between a test's reads
+        cd.tick(self.bridge, self.now + later, force_remote=remote)
+
+    def lines(self, conv="0f1a2b3c"):
+        return [r["line"] for r in self.chat.get("reactions") or [] if r.get("conv_id") == conv]
+
+    def say(self, text, conv=None):
+        """An owner chat message in the current conversation (or conv, made current first)."""
+        if conv:
+            self.chat["conv_id"], self.chat["session"] = conv, "s-orig"
+        msg = {"chat_id": OWNER, "user_id": OWNER, "text": text, "message_id": 900 + len(self.calls)}
+        tb.handle(self.tg, {OWNER}, self.bridge.state, msg, tb.Turn(OWNER, "chat", None, 1, msg))
+        return self.calls[-1]["text"]
+
+    def work_once(self):
+        item, turn = self.bridge.next_message()
+        tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        return turn
+
+
+class OriginTest(unittest.TestCase):
+    def test_origin_from_the_environment_well_formed_only(self):
+        self.assertEqual(activity.origin(ORIGIN), {"conv": "0f1a2b3c", "chat": OWNER, "account": "main"})
+        self.assertEqual(activity.origin({"RA_CONV_ID": "../x", "RA_CHAT_ID": "1; rm", "RA_ACCOUNT": "Work Acct"}),
+                         {})
+        self.assertEqual(activity.origin({"RA_CHAT_ID": "-1001"}), {"chat": "-1001"})
+
+    def test_ra_repo_has_the_notify_flag(self):
+        args = support.load_tool("ra-repo").parser().parse_args(["request", "demo", "--notify-agent"])
+        self.assertTrue(args.notify_agent)
+
+    def test_lambda_records_the_agent_tasks_origin(self):
+        import tasks
+        self.assertEqual(tasks.request_origin({"conv_id": "0f1a2b3c", "chat_id": 42, "account": "alt"}),
+                         {"conv": "0f1a2b3c", "chat": "42", "account": "alt"})
+        self.assertEqual(tasks.request_origin({"conv_id": "nope", "chat_id": "x", "account": "Bad!"}), {})
+
+
+class PassiveTest(Base):
+    def test_proposed_events_get_the_origin(self):
+        self.propose()
+        ev, = activity.read_local(activity.parse_since("1h"))
+        self.assertEqual({k: ev["details"].get(k) for k in ("conv", "chat", "account")},
+                         {"conv": "0f1a2b3c", "chat": OWNER, "account": "main"})
+        with mock.patch.dict(os.environ, ORIGIN):
+            activity.record("email", "approve", "approved", "d1e2f3a4b5c6", "owner")
+        self.assertNotIn("conv", activity.read_local(activity.parse_since("1h"))[-1]["details"])
+
+    def test_a_decision_is_one_line_for_the_asking_conversation_no_turn(self):
+        self.propose()
+        self.record("email", "approve", "approved", "d1e2f3a4b5c6")
+        self.record("email", "send", "sent", "d1e2f3a4b5c6", "system")
+        self.tick()
+        line, = self.lines()
+        self.assertRegex(line, r"^\[\d\d:\d\d owner approved email draft d1e2f3a4b5c6: "
+                               r"'to hotel@example.com: Late check-in' → sent\]$")
+        self.assertEqual(self.lines("cur00001"), [])
+        self.assertEqual((self.bridge.pending, self.tg.sent, self.calls), ({}, [], []), "passive")
+        self.assertEqual(self.bridge.marker, {}, "not owner activity, nothing busy")
+
+    def test_the_next_turn_gets_it_once_and_rereads_do_not_repeat_it(self):
+        self.propose()
+        self.record("email", "discard", "discarded", "d1e2f3a4b5c6")
+        self.tick()
+        prompt = self.say("what now?", conv="0f1a2b3c")
+        self.assertRegex(prompt, r"^\[\d\d:\d\d owner discarded email draft d1e2f3a4b5c6: '[^']+'\]\n\nwhat now\?$")
+        self.tick(20)
+        again = tb.Bridge(self.tg, types.SimpleNamespace(), "q", {OWNER}, self.bridge.state, owner=OWNER)
+        cd.tick(again, self.now + 40, force_remote=True)  # a restart reads the same events again
+        self.assertEqual(self.say("and?"), "and?")
+
+    def test_task_cancel_from_the_lambda_half(self):
+        self.bridge.activity_bucket = "bucket"
+        create = activity_event.make("task", "create", "proposed", "t4b6a", "agent", "One time: tonight 22:00",
+                                     {"conv": "0f1a2b3c", "chat": OWNER, "account": "main"})
+        cancel = activity_event.make("task", "cancel", "cancelled", "t4b6a", "owner", "One time: tonight 22:00")
+        noise = activity_event.make("email", "approve", "refused", "d1", "owner", "")
+        s3 = FakeS3([create, cancel, noise])
+        with mock.patch.object(cd, "s3_client", lambda: s3):
+            self.tick(remote=True)
+        self.assertEqual(len(s3.got), 2, "only the wanted sources are read")
+        line, = self.lines()
+        self.assertRegex(line, r"^\[\d\d:\d\d owner cancelled task t4b6a: 'One time: tonight 22:00'\]$")
+
+    def test_a_gone_conversation_means_the_current_one_and_no_origin_is_dropped(self):
+        self.record("drive", "request", "proposed", "r1", "agent", "report.pdf",
+                    env=dict(ORIGIN, RA_CONV_ID="dead0001"))
+        self.record("drive", "request", "proposed", "r2", "agent", "other.pdf", env={})  # Remote Control: no origin
+        self.record("drive", "share", "approved", "r1")
+        self.record("drive", "share", "approved", "r2")
+        self.tick()
+        self.assertEqual(len(self.lines("cur00001")), 1)
+        self.assertIn("Drive share r1", self.lines("cur00001")[0])
+        self.assertEqual(self.lines(), [])
+
+    def test_a_chat_that_is_not_allowlisted_goes_to_the_owner_chat(self):
+        self.record("calendar", "request", "proposed", "c1", "agent", "add Dentist",
+                    env=dict(ORIGIN, RA_CHAT_ID="-1009"))
+        self.record("calendar", "add", "approved", "c1")
+        self.tick()
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_cap_and_expiry(self):
+        for i in range(cr.PER_CONV + 3):
+            cr.add_line(self.chat, "0f1a2b3c", f"k{i}", f"[line {i}]", self.now)
+        self.assertEqual(self.lines(), [f"[line {i}]" for i in range(3, cr.PER_CONV + 3)])
+        cr.add_line(self.chat, "0f1a2b3c", "k12", "[line 12 again]", self.now)
+        self.assertEqual(self.lines()[-1], "[line 12 again]", "same key: replaced")
+        self.assertEqual(len(self.lines()), cr.PER_CONV)
+        later = self.now + cr.MAX_DAYS * 86400 + 1
+        self.assertEqual(cr.take(self.chat, "0f1a2b3c", "UTC", later), [], "expired after 7 days")
+
+    def test_state_is_pruned(self):
+        st = cd.load(self.now)
+        st["seen"] = {"old": self.now - cd.KEEP - cd.OVERLAP - 1, "new": self.now}
+        st["reqs"] = {"email:old": {"at": self.now - cd.KEEP - 1}, "email:new": {"at": self.now}}
+        cd.save(st, self.now)
+        st = cd.load(self.now)
+        self.assertEqual((set(st["seen"]), set(st["reqs"])), ({"new"}, {"email:new"}))
+
+    def test_pr_card_taps_reach_the_job_conversation(self):
+        self.bridge.activity_bucket = "bucket"
+        tap = activity_event.make("job", "ignore", "discarded", "abcd1234", "owner", "PR conflicts card")
+        with mock.patch.object(cd, "s3_client", lambda: FakeS3([tap])), \
+                mock.patch.object(cd, "card_origins", lambda card, pr=None: [{"conv": "0f1a2b3c", "chat": OWNER,
+                                                                             "prs": [81]}]):
+            self.tick(remote=True)
+        line, = self.lines()
+        self.assertRegex(line, r"owner tapped Ignore on the PR conflicts card for #81: no sync job\]$")
+
+
+class ActiveTest(Base):
+    def test_notify_request_wakes_its_conversation_once_on_the_result(self):
+        self.propose("repo", "aa11bb22cc33", "owner/demo", notify=True)
+        self.record("repo", "create", "approved", "aa11bb22cc33")
+        self.tick()
+        self.assertEqual(self.bridge.pending, {}, "approved isn't final: the clone decides")
+        self.record("repo", "clone", "done", "aa11bb22cc33", "system", "owner/demo")
+        self.tick(20)
+        self.assertEqual(len(self.bridge.pending), 1)
+        self.assertEqual(idle_stop.read_marker(self.marker)["kind"], "busy")
+        turn = self.work_once()
+        self.assertEqual(turn.kind, "task", "/new never aborts it")
+        call, = self.calls
+        self.assertEqual((call["session"], call["conv_id"], call["task_kind"], call["trace"]["entry"]),
+                         ("s-orig", "0f1a2b3c", "decision", "decision"))
+        self.assertRegex(call["text"], r"^\[\d\d:\d\d owner approved repo request aa11bb22cc33: 'owner/demo' → done\]")
+        self.assertIn("You can't approve anything yourself", call["text"])
+        self.assertTrue(self.tg.sent[0]["text"].startswith("**🔔 After your decision**"))
+        self.assertEqual(self.lines(), [], "delivered")
+        self.assertEqual(self.chat["convs"]["0f1a2b3c"]["session"], "s-orig+")
+        self.assertEqual(self.chat["conv_id"], "cur00001", "the current conversation stays current")
+        self.record("repo", "clone", "failed", "aa11bb22cc33", "system")
+        self.tick(40)
+        self.assertEqual(self.bridge.pending, {}, "one turn per request")
+
+    def test_without_notify_nothing_wakes(self):
+        self.propose("app", "ab12cd34ef56", "budget apply")
+        self.record("app", "approve", "approved", "ab12cd34ef56")
+        self.record("app", "apply", "done", "ab12cd34ef56", "system")
+        self.tick()
+        self.assertEqual(self.bridge.pending, {})
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_no_update_sends_nothing(self):
+        self.propose("app", "ab12cd34ef56", "budget apply", notify=True)
+        self.record("app", "discard", "discarded", "ab12cd34ef56")
+        self.tick()
+        self.replies = [("s-orig+", "NO_UPDATE", "ok")]
+        self.work_once()
+        self.assertEqual(self.tg.sent, [])
+
+    def test_wake_limits_leave_the_line_waiting(self):
+        self.propose("app", "ab12cd34ef56", "budget apply", notify=True)
+        self.propose("repo", "aa11bb22cc33", "owner/demo", notify=True)
+        self.record("app", "discard", "discarded", "ab12cd34ef56")
+        self.record("repo", "discard", "discarded", "aa11bb22cc33")
+        self.tick()
+        self.assertEqual(len(self.bridge.pending), 1, "one per conversation per WAKE_GAP")
+        self.assertEqual(len(self.lines()), 2, "both lines wait for the turn")
+        st = cd.load(self.now)
+        st["wakes"] = [[self.now, f"c{i}"] for i in range(cd.WAKE_PER_DAY)]
+        self.assertFalse(cd.queue_wake(self.bridge, st, (OWNER, "other001"), "x", self.now))
+
+    def test_a_conversation_that_cannot_be_resumed_keeps_its_lines(self):
+        self.propose("app", "ab12cd34ef56", "budget apply", notify=True)
+        self.record("app", "discard", "discarded", "ab12cd34ef56")
+        self.tick()
+        self.chat["convs"]["0f1a2b3c"]["session"] = None
+        self.work_once()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_failed_turn_puts_the_lines_back(self):
+        self.propose("app", "ab12cd34ef56", "budget apply", notify=True)
+        self.record("app", "discard", "discarded", "ab12cd34ef56")
+        self.tick()
+        self.replies = [(None, "claude error", "error")]
+        self.work_once()
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.tg.sent, [])
+
+    def test_a_failed_deploy_wakes_the_owner_current_conversation(self):
+        self.bridge.activity_bucket = "bucket"
+        result = activity_event.make("deploy", "result", "failed", "abc1234def", "system", "abc1234",
+                                     {"stage": "host update"})
+        ok = activity_event.make("deploy", "result", "done", "fff1234def", "system", "fff1234")
+        with mock.patch.object(cd, "s3_client", lambda: FakeS3([ok, result])):
+            self.tick(remote=True)
+        lines = self.lines("cur00001")
+        self.assertEqual(len(lines), 2)
+        self.assertRegex(lines[0], r"^\[\d\d:\d\d deploy fff1234 → done\]$")
+        self.assertRegex(lines[1], r"^\[\d\d:\d\d deploy abc1234 → failed \(host update\)\]$")
+        (item,) = self.bridge.pending.values()
+        self.assertEqual(item["body"]["decision"]["conv_id"], "cur00001")
+
+    def test_first_run_starts_from_now(self):
+        self.record("deploy", "rollback", "done", None, "system", "rolled back")
+        cd.tick(self.bridge, self.now + 2 * cd.OVERLAP, force_remote=True)
+        self.assertEqual((self.lines("cur00001"), self.bridge.pending), ([], {}))
+
+
+if __name__ == "__main__":
+    unittest.main()
