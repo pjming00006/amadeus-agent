@@ -345,6 +345,110 @@ class BridgeControlsTest(ConversationTestBase):
         self.dispatch({"text": "/where"}, 902)
         self.assertIn("Conversation: \"topic B: taxes\"", self.tg.texts()[-1])
 
+    # --- A reply's quote with /new and /here: context, never a switch ---
+
+    def quote(self, message_id, text="the A answer"):
+        return {"from": "bot", "name": None, "text": text, "partial": False, "media": None, "message_id": message_id}
+
+    def work_home(self, name):
+        home = pathlib.Path(self.tmp.name) / "home"  # the alt account dir must exist for /new ... work
+        (home / name).mkdir(parents=True)
+        saved = os.environ.get("HOME")
+        self.addCleanup(os.environ.__setitem__, "HOME", saved)
+        os.environ["HOME"] = str(home)
+
+    def test_reply_with_new_and_message_runs_in_the_new_conversation(self):
+        self.work_home(".codex-alt")
+        self.say("topic A: gardening")
+        a_reply, a_conv = self.last_reply_id(), self.chat()["conv_id"]
+        self.dispatch({"text": "/new codex work hello", "reply_to": self.quote(a_reply)}, 10 ** 6)
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: codex (alt)\n"
+                                              "Reply to an old message to go back to it.")
+        self.run_pending()
+        agent, session, prompt = self.calls[-1]
+        self.assertEqual((agent, session), ("codex", None), "a fresh codex session, not A's")
+        self.assertIn("[Replying to the bot's message:]\n> the A answer\n\nhello", prompt)
+        self.assertFalse(any(t.startswith(("↩️", "↪️")) for t in self.tg.texts()), "no switch, no fallback")
+        chat = self.chat()
+        self.assertEqual((chat["agent"], chat["account"], chat["title"]), ("codex", "alt", "hello"))
+        self.assertIn(a_conv, chat["convs"])
+        self.assertNotIn("carry", chat)
+
+    def test_reply_with_bare_new_carries_the_quote_to_the_next_message(self):
+        self.say("topic A: gardening")
+        a_reply, a_conv = self.last_reply_id(), self.chat()["conv_id"]
+        self.dispatch({"text": "/new codex", "reply_to": self.quote(a_reply)}, 10 ** 6)
+        self.assertEqual(self.tg.texts()[-1], "🆕 New conversation\nAgent: codex (main)\n"
+                                              "The quoted message goes along with your next message.\n"
+                                              "Reply to an old message to go back to it.")
+        self.assertEqual(self.bridge.pending, {}, "nothing to run yet")
+        self.assertEqual(tb.load_state()["1"]["carry"]["reply"]["text"], "the A answer", "kept in the state file")
+        self.dispatch({"text": "what do you think?"}, 10 ** 6 + 1)
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", None))
+        self.assertIn("> the A answer\n\nwhat do you think?", self.calls[-1][2])
+        self.assertFalse(any(t.startswith(("↩️", "↪️")) for t in self.tg.texts()))
+        self.assertEqual(self.chat()["title"], "what do you think?")
+        self.dispatch({"text": "and then?"}, 10 ** 6 + 2)
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertNotIn("Replying to", self.calls[-1][2], "used once")
+        # A normal reply (no command) still switches, as before.
+        self.dispatch({"text": "back to A", "reply_to": self.quote(a_reply)}, 10 ** 6 + 3)
+        self.run_pending()
+        self.assertTrue(any(t.startswith("↩️ Switched conversation") for t in self.tg.texts()))
+        self.assertEqual(self.calls[-1][:2], ("claude", "claude-1"))
+        self.assertEqual(self.chat()["conv_id"], a_conv)
+
+    def test_new_without_a_reply_drops_an_unused_carried_quote(self):
+        self.say("topic A: gardening")
+        a_reply = self.last_reply_id()
+        self.dispatch({"text": "/new", "reply_to": self.quote(a_reply)}, 10 ** 6)
+        self.dispatch({"text": "/new"}, 10 ** 6 + 1)
+        self.assertNotIn("quoted message", self.tg.texts()[-1])
+        self.dispatch({"text": "fresh start"}, 10 ** 6 + 2)
+        self.run_pending()
+        self.assertNotIn("Replying to", self.calls[-1][2])
+
+    def test_reply_with_here_and_text_stays_in_the_current_conversation(self):
+        a_reply = self.switched()
+        n = len(self.tg.sent)
+        self.dispatch({"text": "/here compare", "reply_to": self.quote(a_reply)}, 900)
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertIn("[Replying to the bot's message:]\n> the A answer\n\ncompare", self.calls[-1][2])
+        self.assertEqual(self.tg.texts()[n:], ["[codex] codex: compare"], "no switch notice")
+        self.assertEqual(self.chat()["title"], "topic B: taxes")
+
+    def test_reply_with_bare_here_carries_the_quote_to_the_next_message(self):
+        a_reply = self.switched()
+        self.dispatch({"text": "/here", "reply_to": self.quote(a_reply)}, 900)
+        self.assertEqual(self.tg.texts()[-1], "📎 Quote kept\nConversation: \"topic B: taxes\"\n"
+                                              "Your next message here gets it as context.")
+        self.assertEqual(self.bridge.pending, {})
+        n = len(self.tg.sent)
+        self.dispatch({"text": "compare"}, 901)
+        self.run_pending()
+        self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
+        self.assertIn("> the A answer\n\ncompare", self.calls[-1][2])
+        self.assertEqual(self.tg.texts()[n:], ["[codex] codex: compare"], "no switch notice")
+        self.dispatch({"text": "more"}, 902)
+        self.run_pending()
+        self.assertNotIn("Replying to", self.calls[-1][2], "used once")
+
+    def test_carried_quote_yields_to_a_reply_and_to_older_messages(self):
+        a_reply = self.switched()
+        chat = self.chat()
+        cv.carry(chat, self.quote(a_reply), 900)
+        older = {"text": "x"}
+        self.assertFalse(cv.take_carry(chat, older, 800))
+        self.assertNotIn("reply_to", older)
+        self.assertIn("carry", chat, "a message sent before it doesn't use it")
+        own = {"text": "y", "reply_to": self.quote(5, "own")}
+        self.assertFalse(cv.take_carry(chat, own, 950), "its own quote and routing win")
+        self.assertEqual(own["reply_to"]["text"], "own")
+        self.assertNotIn("carry", chat, "dropped")
+
     def test_chats_lists_and_switches(self):
         self.say("topic A: gardening in a small backyard")
         self.new("/new codex")
