@@ -1020,7 +1020,10 @@ and locked down:
 - The token and the allowlist live in `/srv/agent/secrets` (root only, 0700), which the agent can't read or edit.
   It sends through `sudo ra-email`, a root-owned script that sends to nobody off the allowlist without your
   tap in Telegram.
-- At most 20 emails per 24 hours, 10 recipients each, subject ≤ 200 characters, body ≤ 200 KB, no Cc/Bcc.
+- At most 20 emails per 24 hours, 10 recipients each (To and Cc together), subject ≤ 200 characters, body
+  ≤ 200 KB, no Bcc. `--cc ADDR` (repeatable) copies people; the allowlist applies to them like to `--to`.
+- **You get a copy of everything sent to others:** any email with a recipient other than you goes to you in Cc
+  as well (once: not when you're already in To or Cc).
   Up to 10 attachments, 25 MB in total (Gmail's limit); executables and scripts (`.exe`, `.bat`, `.js`, `.msi`,
   `.ps1`, `.jar`, `.apk`, …) are refused, archives are fine. Every attempt is logged to
   `/srv/agent/secrets/email.log` and the journal (`journalctl -t ra-email`) before it's sent (no log line, no
@@ -1060,8 +1063,8 @@ and locked down:
    on the recipient side: *from:* the bot address → *Never send it to Spam*.
 
 Then ask in Telegram: "email me a summary of today's commits". The agent runs something like
-`sudo ra-email --subject "Today's commits" --body-file summary.md` (`--body TEXT` or stdin work too; `--to ADDR`
-for others on the allowlist, `--html` for an HTML body). With a file: `sudo ra-email --subject "Report"
+`sudo ra-email --subject "Today's commits" --body-file summary.md` (`--body TEXT` or stdin work too; `--to ADDR` /
+`--cc ADDR` for others on the allowlist, `--html` for an HTML body). With a file: `sudo ra-email --subject "Report"
 --body-file body.md --attach report.pdf` (`--attach` is repeatable; relative paths are from the caller's
 directory; `--body-file` and attachments are read as the agent user, never as root). Codex chats can use it too,
 as one plain command (see [Waking from your phone](#waking-from-your-phone) on sudo in Codex: no pipes, so
