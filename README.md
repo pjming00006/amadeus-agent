@@ -449,6 +449,8 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
 | a reply to a message (or a selected quote) | your text, with the quoted message in front of it (`[Replying to the bot's message:]` + `> ` lines, up to 2000 characters); commands are read only from your own text |
 | `/here <text>` (as a reply) | answers in the current conversation with the quote as context, never switches |
+| `/here` (as a reply, no text) | keeps the quote and puts it in front of your next message in the current conversation |
+| `/new [agent] [account] [message]` (as a reply) | starts the new conversation with the quote as context (in front of the message, or of your next message when there's none); never goes back to the quoted message's conversation. A later `/new` without a reply drops an unused quote |
 | `/where` | the current conversation: title, agent/account, started and last active |
 | `/chats [n]` | the 5 most recent conversations (first message, last active), numbered with a button each; tap one or send `/chats 2` to switch (not while a reply is running) |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
@@ -503,7 +505,8 @@ the quote as context (tapped while a file you sent is still downloading, it answ
 it's out of date once you've sent anything else. Replying to a message of the current
 conversation, or to one that isn't part of any (commands' answers, deploy/dev-job notices, buttons, the idle
 notice), works as before: the quote is context in the current conversation. `/here <text>` (also as a photo's or
-document's caption) does that even when the message belongs to another conversation. When the other conversation can't be continued (its agent isn't
+document's caption) does that even when the message belongs to another conversation; a bare `/here` keeps the quote
+for your next message there, and `/new` as a reply hands the quote to the new conversation the same way. When the other conversation can't be continued (its agent isn't
 installed, its account isn't set up, its session is gone, or it's at its usage limit) the bot says why and answers
 in the current one. A task result's conversation never becomes current by itself, only when you reply to it.
 

@@ -3,7 +3,11 @@ answered at once (/new, /agent, /host, /usage, /jobs..., /here, /where, /chats),
 buttons and the idle notice.
 
   /here <text>          (sent as a reply) run <text> in the current conversation with the quote as
-                        context: queued like a chat message with "here": true, never switches
+                        context: queued like a chat message with "here": true, never switches.
+                        A bare /here as a reply keeps the quote for the next message (conversations.carry)
+  /new ... [message]    (sent as a reply) the quote goes to the NEW conversation as context: the message
+                        is queued with "here": true (never switches back); a bare /new keeps it for the
+                        next message, like a bare /here
   /where                the current conversation: title, agent/account, started, last active
   /chats [n]            the 5 most recent conversations, numbered, with a button each; /chats <n> or a
                         tap (chat:go:<conv_id>) makes that one current. Refused while a chat turn of
@@ -129,11 +133,25 @@ class Controls:
     def cmd_here(self, body, text, mid, receipt, sent):
         """/here <text>: a chat message that never switches conversations (queued like one)."""
         rest = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        reply = body.get("reply_to")
+        if not rest and isinstance(reply, dict):  # bare /here as a reply: the quote goes with the next message
+            self.delete(receipt)
+            key = str(body["chat_id"])
+            with self.lock:
+                chat = conversations.ensure(self.state.setdefault(key, self.tb.new_chat()), self.tb.default_agent())
+                conversations.carry(chat, reply, sent)
+                self.tb.save_state(self.state)
+                where = conversations.title(conversations.current(chat))
+            log(f"chat {key}: /here kept a quote for the next message")
+            self.tg.send(body["chat_id"], notice("📎 Quote kept", ("Conversation", conversations.quoted(where)),
+                                                 "Your next message here gets it as context."))
+            return
         if not rest:
             self.delete(receipt)
-            self.tg.send(body["chat_id"], notice("ℹ️ /here", "Usage: reply to a message with /here <text>",
+            self.tg.send(body["chat_id"], notice("ℹ️ /here", "Usage: reply to a message with /here [text]",
                                                  "Answers in the current conversation (the quote as context), "
-                                                 "never switches."))
+                                                 "never switches. Without text, the quote goes with your next "
+                                                 "message."))
             return
         self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
 
@@ -143,11 +161,14 @@ class Controls:
         (sent before this /new). The old conversation is parked: replying to its messages goes
         back to it. Scheduled task runs and dev jobs aren't touched. Other chats
         aren't either: each has its own agent and account. An account that can't be used is
-        refused before anything is thrown away."""
+        refused before anything is thrown away. Sent as a reply, the quote is context for the new
+        conversation: its message runs there with "here" (never switching back to the quoted
+        message's conversation); a bare /new keeps the quote for the next message."""
         tb = self.tb
         chat_id = body["chat_id"]
         key, agents, dropped, stopped = str(chat_id), tb.chat_agents(), [], False
         w_agent, w_account, rest = tb.parse_new(text, agents)
+        carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
         with self.lock:
             new_at = (self.state.get(key) or {}).get("new_at") or 0
             if sent and sent <= new_at:
@@ -157,7 +178,7 @@ class Controls:
                 # Checked before the account: a replay was valid when it was applied.
                 rest = rest if sent == new_at else ""
                 if rest:
-                    self.add_pending(mid, receipt, sent, dict(body, text=rest))
+                    self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
                 else:
                     self.delete(receipt)
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
@@ -188,14 +209,18 @@ class Controls:
                         dropped.append(item["handle"])
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
             want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked)
-            if rest:  # the message after /new is the conversation's first turn
-                self.add_pending(mid, receipt, sent, dict(body, text=rest))
+            if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
+                conversations.carry(self.state[key], carry, sent)
+                tb.save_state(self.state)
+            if rest:  # the message after /new is the conversation's first turn; a quote stays context only
+                self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
         for h in dropped:
             if h:  # None: an in-memory re-run (see above), nothing in SQS
                 self.delete(h)
         if not rest:
             self.delete(receipt)
         reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)),
+                       carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
                        stopped and "Stopped the unfinished reply.",
                        dropped and f"Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}.")

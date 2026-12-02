@@ -18,6 +18,10 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         commands' answers, notices, buttons (fallback offer, idle notice, switch
                         notice), dev-job/deploy/email messages: replying to those stays put
   "switch"              the last reply-switch, for its "stay" button (chat:stay:<id>)
+  "carry"               a quote waiting for the owner's next message: {"reply": reply_to, "conv_id", "sent"}.
+                        A bare /new or /here sent as a reply keeps it (carry); the next chat message in
+                        that conversation gets it as its own reply_to, with "here" so it never switches
+                        (take_carry, from switch_for_reply). Used once; any /new (start_new) drops an unused one
   "new_at", "owner_sent", "idle"   chat-level watermarks (/new; the owner's latest chat message's
                         SentTimestamp; the idle notice, lib/chat_idle.py)
 
@@ -124,6 +128,7 @@ def start_new(chat, agent, account, t=None, **fields):
     t = t or now()
     chat.update(conv_id=new_id(), agent=agent, account=account, session=None, created=t, last_active=t, **fields)
     chat.pop("switch", None)
+    chat.pop("carry", None)
     return kept
 
 
@@ -198,6 +203,27 @@ def route(chat, reply, here, agents, check=None):
         except ValueError as e:
             return "fallback", cid, f"{label(target)} can't be used now ({e})"
     return "switch", cid, None
+
+
+def carry(chat, reply, sent=0):
+    """Keep `reply` (a reply_to dict) for the owner's next message in the current conversation."""
+    chat["carry"] = {"reply": reply, "conv_id": chat.get("conv_id"), "sent": sent or 0}
+
+
+def take_carry(chat, msg, sent=0):
+    """The next owner chat message uses the carried quote (once): msg (changed in place, so the bridge's
+    prompt quotes it) gets it as "reply_to", with "here" (the quoted message must not switch
+    conversations). -> True if it did. Dropped unused when the message is a reply itself (its own
+    quote and routing win) or the chat is in another conversation now. A message sent before the
+    carry doesn't take it."""
+    kept = chat.get("carry")
+    if not isinstance(kept, dict) or (sent and sent < (kept.get("sent") or 0)):
+        return False
+    chat.pop("carry")
+    if msg.get("reply_to") or kept.get("conv_id") != chat.get("conv_id") or not isinstance(kept.get("reply"), dict):
+        return False
+    msg.update(reply_to=kept["reply"], here=True)
+    return True
 
 
 def resume_failed(agent, reply):
@@ -275,6 +301,7 @@ def switch_for_reply(chat, msg, sent, agents, tz=None, check=None):
     """Route an owner message (route) and, for "switch", make that conversation current.
     -> (switch id or None, (notice, buttons) or None)."""
     chat["owner_sent"] = max(chat.get("owner_sent") or 0, sent or 0)
+    take_carry(chat, msg, sent)
     plan, cid, why = route(chat, msg.get("reply_to"), msg.get("here"), agents, check)
     if plan == "fallback":
         return None, (fallback_notice(chat["convs"][cid], chat, why), None)
