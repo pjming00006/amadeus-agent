@@ -47,6 +47,8 @@ resource "aws_lambda_function" "bot" {
       DEPLOY_REPO       = try(var.deploy.github_repo, "")
       # Read by the Lambda itself (iam.tf) to look up main for the /deploy buttons.
       GITHUB_TOKEN_PARAMETER = try(var.deploy.github_token_parameter, "")
+      # Whose provider.sh restarts the agent, for the overview's restart forecast (src/restarts.py).
+      AGENT_PROVIDER = var.agent_provider
       # New private repos (src/repo_create.py): whose, and where waiting requests are kept (iam.tf).
       GITHUB_OWNER        = var.github_owner
       REPO_PROPOSALS_PATH = local.repo_proposals_path

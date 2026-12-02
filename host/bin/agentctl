@@ -82,6 +82,11 @@ RESTART_FLAG=/run/remote-agent/restart-pending
 RESTART_QUIET_MINUTES=10
 
 log() { printf '[agentctl] %s\n' "$*" >&2; }
+# The restart summary of an install, on stdout for the Telegram deploy result
+# (terraform/modules/deployer/deploy_notice.py): "RA_DEPLOY <what> <unit>", what = restarted | deferred |
+# later (the job worker, after its running job) | unchanged | not-logged-in | stopped. lib/mcp_runtime.py
+# writes the same lines for ra-mcp@<name>.
+deploy_note() { printf 'RA_DEPLOY %s %s\n' "$1" "$2"; }
 die() { log "error: $*"; exit 1; }
 need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo agentctl $1)"; }
 
@@ -409,12 +414,15 @@ install_unit() {
   # it picks up new bridge code; it only interrupts a Telegram reply in progress.
   systemctl enable "$CHAT_UNIT" >/dev/null
   systemctl restart "$CHAT_UNIT"
+  deploy_note restarted "$CHAT_UNIT"
   # Don't kill a running job: the worker exits by itself after the job when its code changed.
   systemctl enable "$JOBS_UNIT" >/dev/null
   if [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$JOBS_UNIT"; then
     log "dev job $(cat "$JOBS_ACTIVE") running; the job worker picks up new code after it"
+    deploy_note later "$JOBS_UNIT"
   else
     systemctl restart "$JOBS_UNIT"
+    deploy_note restarted "$JOBS_UNIT"
   fi
   install_report_timer
   install_mail_archive_timer
@@ -750,6 +758,7 @@ cmd_install() {
   ensure_home_line
   ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
+    deploy_note not-logged-in "$UNIT"
     if [ "$(service_account)" = personal ]; then
       log "provider not logged in yet: run 'make login' from your laptop (or 'sudo agentctl login' on the host)"
     else
@@ -757,21 +766,26 @@ cmd_install() {
     fi
   elif ! systemctl is-active --quiet "$UNIT"; then
     restart_service "was not running"
+    deploy_note restarted "$UNIT"
   elif [ "$before" != "$(fingerprint)" ] || [ -f "$RESTART_FLAG" ]; then
     # Only restart when config/unit/provider changed: restarts end open sessions.
     # If the agent is in use, defer to idle-check so the deploy doesn't cut off
     # the session it was started from. --now forces it.
     if [ "$now" -eq 1 ]; then
       restart_service "--now"
+      deploy_note restarted "$UNIT"
     elif agent_quiet; then
       restart_service
+      deploy_note restarted "$UNIT"
     else
       mkdir -p "$(dirname "$RESTART_FLAG")"
       [ -f "$RESTART_FLAG" ] || date -u +%Y-%m-%dT%H:%M:%SZ >"$RESTART_FLAG"
       log "restart deferred: agent active in the last ${RESTART_QUIET_MINUTES} min; idle-check restarts it once quiet (force: agentctl install --now)"
+      deploy_note deferred "$UNIT"
     fi
   else
     log "no service-affecting changes; open sessions left running"
+    deploy_note unchanged "$UNIT"
   fi
 }
 

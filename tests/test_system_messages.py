@@ -18,6 +18,7 @@ TELEGRAM_FACING = [
                                              "agent-dev", "deploy-logs")),
     *sorted(support.WAKE_BOT_SRC.glob("*.py")),
     support.ROOT / "terraform/modules/deployer/deploy.sh",
+    support.ROOT / "terraform/modules/deployer/deploy_notice.py",
 ]
 
 

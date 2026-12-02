@@ -232,6 +232,64 @@ class SendTest(Base):
         self.assertEqual(self.google.calls, [])
         self.assertEqual(self.main("--subject", "x", stdin=b"a" * ra.MAX_BODY)[0], 0)
 
+    def test_cc_header_injection_rejected(self):
+        self.setup_files()
+        for cc in (f"{OWNER}\nBcc: attacker@evil.test", f"{FRIEND}\r", f"Friend <{FRIEND}>",
+                   f"{FRIEND},attacker@evil.test", "x\u2028y@example.org", "not-an-address"):
+            code, _, err = self.main("--to", FRIEND, "--cc", cc, "--subject", "x", "--body", "y")
+            self.assertEqual(code, 3, (cc, err))
+            self.assertNotIn("Traceback", err)
+        self.assertEqual(self.google.calls, [])
+        self.assertEqual(self.bot.calls, [])
+
+    def test_owner_copied_on_mail_to_others(self):
+        self.setup_files()
+        code, out, err = self.main("--to", FRIEND, "--subject", "Hi", "--body", "y")
+        self.assertEqual(code, 0, err)
+        (msg, _), = self.google.sent()
+        self.assertEqual((msg["To"], msg["Cc"], msg["Reply-To"]), (FRIEND, OWNER, None))
+        self.assertIn(f"Sent to {FRIEND} (cc {OWNER}) from", out)
+        entry = json.loads(pathlib.Path(ra.path("email.log")).read_text().splitlines()[0])
+        self.assertEqual((entry["event"], entry["cc"]), ("attempt", [OWNER]))
+
+    def test_cc_allowlisted_sends_at_once_owner_not_duplicated(self):
+        self.setup_files()
+        for argv, cc in ((["--to", FRIEND, "--cc", OWNER], OWNER),             # owner already in Cc
+                         (["--to", FRIEND, "--to", OWNER], None),              # owner already in To
+                         (["--to", OWNER, "--cc", FRIEND], FRIEND),            # owner in To, friend in Cc
+                         (["--cc", FRIEND.upper(), "--cc", FRIEND], FRIEND),   # no --to: To the owner
+                         (["--to", FRIEND, "--cc", FRIEND], OWNER),            # Cc already in To: dropped
+                         (["--to", OWNER, "--cc", OWNER], None)):              # only the owner: no Cc
+            self.google.calls.clear()
+            code, out, err = self.main(*argv, "--subject", "x", "--body", "y")
+            self.assertEqual(code, 0, (argv, err))
+            (msg, _), = self.google.sent()
+            self.assertEqual(msg["Cc"], cc, argv)
+            self.assertIsNone(msg["Bcc"])
+            self.assertEqual(str(msg).count(OWNER), 1, argv)
+        self.assertEqual(self.bot.calls, [])
+
+    def test_owner_cc_helper(self):
+        allow = [OWNER, FRIEND]
+        self.assertEqual(ra.owner_cc([FRIEND], [], allow), [OWNER])
+        self.assertEqual(ra.owner_cc([FRIEND], ["x@example.org"], allow), ["x@example.org", OWNER])
+        self.assertEqual(ra.owner_cc([OWNER], [], allow), [])
+        self.assertEqual(ra.owner_cc([FRIEND], [OWNER], allow), [OWNER])
+
+    def test_too_many_recipients_counts_cc(self):
+        many = [f"p{i}@example.com" for i in range(ra.MAX_RECIPIENTS)]
+        self.setup_files(allow=[OWNER] + many)
+        to = [a for m in many[:5] for a in ("--to", m)]
+        cc = [a for m in many[5:] for a in ("--cc", m)]
+        code, _, err = self.main(*to, *cc, "--cc", OWNER, "--subject", "x", "--body", "y")
+        self.assertEqual(code, 3, err)
+        self.assertIn("To and Cc together", err)
+        self.assertEqual(self.google.calls, [])
+        # Exactly the limit is fine; the owner's own copy comes on top.
+        self.assertEqual(self.main(*to, *cc, "--subject", "x", "--body", "y")[0], 0)
+        (msg, _), = self.google.sent()
+        self.assertEqual(msg["Cc"], ", ".join(many[5:] + [OWNER]))
+
     def test_too_many_recipients(self):
         many = [f"p{i}@example.com" for i in range(ra.MAX_RECIPIENTS + 1)]
         self.setup_files(allow=many)
@@ -302,7 +360,8 @@ class SendTest(Base):
 
     def test_usage_errors(self):
         self.assertEqual(self.main("--body", "y")[0], 2)  # no subject
-        self.assertEqual(self.main("--cc", OWNER, "--subject", "x", "--body", "y")[0], 2)
+        self.assertEqual(self.main("--bcc", OWNER, "--subject", "x", "--body", "y")[0], 2)  # still no Bcc
+        self.assertEqual(self.main("--list-pending", "--cc", OWNER)[0], 2)  # --cc is only for sending
         self.assertEqual(self.main("--test", "--subject", "x")[0], 2)
 
     def test_test_mode(self):

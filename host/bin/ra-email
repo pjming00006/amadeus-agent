@@ -2,10 +2,12 @@
 """ra-email: send email from the host's dedicated Gmail account: allowlisted people at once, anyone else
 only after the owner taps Send in Telegram.
 
-  sudo ra-email --subject TEXT [--to ADDR ...] [--html] [--attach PATH ...] [--propose] (--body TEXT | --body-file PATH | stdin)
-                                       send (no --to: the first allowlist entry, the owner). A recipient
-                                       not on the allowlist (or --propose) makes it a draft for the owner
-                                       to approve in Telegram instead: nothing is sent until they tap Send
+  sudo ra-email --subject TEXT [--to ADDR ...] [--cc ADDR ...] [--html] [--attach PATH ...] [--propose]
+               (--body TEXT | --body-file PATH | stdin)
+                                       send (no --to: the first allowlist entry, the owner). A To or Cc
+                                       recipient not on the allowlist (or --propose) makes it a draft for
+                                       the owner to approve in Telegram instead: nothing is sent until they
+                                       tap Send. Mail to anyone but the owner always Cc's the owner
   sudo ra-email --list-recipients      show the allowlist (temporary entries with their expiry)
   sudo ra-email --list-pending         drafts waiting for the owner;  --discard ID  drops one
   sudo ra-email --history [N]          the last N (default 20) drafts and sends, newest first, with their
@@ -53,7 +55,7 @@ which the agent can't read or change:
 Each run also appends one metadata-only action event (no bodies, subjects, names or full addresses) to
 /srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
 
-Limits: no Cc/Bcc from the caller, subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
+Limits: no Bcc, at most MAX_RECIPIENTS To + Cc addresses from the caller (the owner's own auto-Cc on top), subject <= MAX_SUBJECT chars, body <= MAX_BODY bytes, no newlines or
 control characters in the subject, addresses or attachment names; <= MAX_ATTACHMENTS attachments,
 <= MAX_ATTACH_TOTAL bytes in total, no BLOCKED_EXTENSIONS. The body comes only from --body, --body-file or stdin.
 Attachments and --body-file are never opened as root: a forked child drops to the sudo caller (SUDO_UID/SUDO_GID + that
@@ -63,8 +65,9 @@ files are read as root. --setup, --add/--remove-recipient, --set-from, --forget-
 --new-approval-key are refused when the agent user runs sudo (SUDO_USER, set by sudo): only the owner, from
 an SSM shell, changes who may be emailed and from which address.
 
-External mail (any recipient not on the permanent allowlist): Cc the owner (first allowlist entry) unless
-they're a recipient, Reply-To the owner, From the registered alias in mode "me", else the bot's address; at
+Owner copy: any email with a To or Cc recipient other than the owner (first allowlist entry) also goes to
+the owner in Cc, unless they're already in To or Cc (owner_cc).
+External mail (any To or Cc recipient not on the permanent allowlist): Cc the owner as above, Reply-To the owner, From the registered alias in mode "me", else the bot's address; at
 most MAX_EXTERNAL_PER_DAY a day on top of MAX_PER_DAY. The mode changes only from the owner's SSM shell
 (--set-from) or with a Lambda-signed /sendas tap ({mode, nonce, iat, exp, user}, its own signing domain,
 single use, never older than the last change); the alias address itself only from SSM. A draft is frozen when proposed (message bytes and metadata hashed) and shown to
@@ -310,18 +313,31 @@ def check_body(raw):
     return text.replace("\r\n", "\n")  # MIME normalises line ends anyway; keeps \r out of the preview
 
 
-def parse_recipients(to, allowlist):
-    """Cleaned, de-duplicated recipients (default: the owner). Doesn't check the allowlist."""
+def parse_recipients(to, allowlist, cc=()):
+    """(To, Cc): cleaned and de-duplicated (default To: the owner; a Cc address already in To is dropped),
+    at most MAX_RECIPIENTS together. Doesn't check the allowlist or add the owner's copy (owner_cc)."""
     if not allowlist:
         raise Refused(f"the allowlist {path('email-allowlist')} is empty: the owner adds addresses "
                       "with `sudo ra-email --add-recipient ADDR`")
-    rcpts = []
+    rcpts, copies = [], []
     for a in (clean_address(t) for t in to) if to else [allowlist[0]]:
         if a not in rcpts:
             rcpts.append(a)
-    if len(rcpts) > MAX_RECIPIENTS:
-        raise Refused(f"at most {MAX_RECIPIENTS} recipients per email")
-    return rcpts
+    for a in (clean_address(c) for c in cc):
+        if a not in rcpts and a not in copies:
+            copies.append(a)
+    if len(rcpts) + len(copies) > MAX_RECIPIENTS:
+        raise Refused(f"at most {MAX_RECIPIENTS} recipients (To and Cc together) per email")
+    return rcpts, copies
+
+
+def owner_cc(rcpts, cc, allowlist):
+    """The Cc list with the owner (first allowlist entry) added when anyone else gets the email and the
+    owner isn't in To or Cc yet: the owner keeps a copy of everything sent to others."""
+    owner = allowlist[0]
+    if owner in rcpts or owner in cc or all(a == owner for a in rcpts + cc):
+        return list(cc)
+    return list(cc) + [owner]
 
 
 # ---- attachments (read as the sudo caller, never as root) --------------------------------------
@@ -695,34 +711,37 @@ def gmail_send(cfg, raw):
     return resp["id"]
 
 
-def send(to, subject, body_bytes, html=False, attach=(), propose=False):
-    """Validate everything, then either send now (every recipient allowlisted, permanently or for now)
-    or store a draft for the owner to approve in Telegram (anyone else, or propose=True).
+def send(to, subject, body_bytes, html=False, attach=(), propose=False, cc=()):
+    """Validate everything, then either send now (every To and Cc recipient allowlisted, permanently or for
+    now) or store a draft for the owner to approve in Telegram (anyone else, or propose=True).
     Returns the line to print."""
     trace(body_bytes=len(body_bytes or b""), html=bool(html), attachments=len(attach), propose=bool(propose))
     subject = check_subject(subject)
     body = check_body(body_bytes)
     allowlist = load_allowlist()
-    rcpts = parse_recipients(to, allowlist)
+    rcpts, cc = parse_recipients(to, allowlist, cc)
+    everyone = rcpts + cc
     with Lock("email-pending"):
         temp = housekeeping()
-    external = any(a not in allowlist for a in rcpts)
-    trace(recipients=len(rcpts), recipient_domains=trace_domains(rcpts),
-          external=sum(a not in allowlist for a in rcpts), temp_allowlisted=sum(a in temp for a in rcpts))
-    if propose or any(a not in allowlist and a not in temp for a in rcpts):
-        return propose_draft(rcpts, allowlist, subject, body, html, attach)
+    external = any(a not in allowlist for a in everyone)
+    trace(recipients=len(everyone), cc=len(cc), recipient_domains=trace_domains(everyone),
+          external=sum(a not in allowlist for a in everyone), temp_allowlisted=sum(a in temp for a in everyone))
+    if propose or any(a not in allowlist and a not in temp for a in everyone):
+        return propose_draft(rcpts, cc, allowlist, subject, body, html, attach)
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
     trace_attachments(attachments)
-    headers = external_headers(rcpts, allowlist) if external else {}
+    headers = mail_headers(rcpts, cc, allowlist, external)
     mode, addr = sender(external)
     trace(sendas=mode)
     raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     extra = {"attachments": [a.record() for a in attachments]} if attachments else {}
+    if headers["cc"]:
+        extra["cc"] = list(headers["cc"])
     if external:
-        extra.update(external=True, cc=list(headers["cc"]), temporary=[a for a in rcpts if a in temp],
+        extra.update(external=True, temporary=[a for a in everyone if a in temp],
                      sender=mode, **({"from": addr} if addr else {}))
     msg_id = deliver(raw, rcpts, subject, external, **extra)
-    return f"Sent to {', '.join(rcpts)}{cc_note(headers.get('cc'))} from {sender_label(mode, addr)} (Gmail id {msg_id})."
+    return f"Sent to {', '.join(rcpts)}{cc_note(headers['cc'])} from {sender_label(mode, addr)} (Gmail id {msg_id})."
 
 
 def trace_attachments(attachments):
@@ -826,10 +845,10 @@ def current_sender_for(meta, settings=None):
     return mode, addr
 
 
-def external_headers(rcpts, allowlist):
-    """Cc and Reply-To the owner (first allowlist entry), so replies land in their own inbox."""
-    owner = allowlist[0]
-    return {"cc": [] if owner in rcpts else [owner], "reply_to": owner}
+def mail_headers(rcpts, cc, allowlist, external):
+    """Cc (the caller's plus the owner's copy, owner_cc) and, for external mail, Reply-To the owner (first
+    allowlist entry), so replies land in their own inbox."""
+    return {"cc": owner_cc(rcpts, cc, allowlist), "reply_to": allowlist[0] if external else None}
 
 
 def load_temp_allowlist(now=None):
@@ -1042,7 +1061,7 @@ def invoke_bot(payload):
     return out
 
 
-def propose_draft(rcpts, allowlist, subject, body, html, attach):
+def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
     """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram."""
     trace("email.propose")
     refuse_hidden("subject", subject)
@@ -1051,8 +1070,8 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
     trace_attachments(attachments)
     for a in attachments:
         refuse_hidden(f"attachment name {a.name!r}", a.name)
-    external = any(a not in allowlist for a in rcpts)
-    headers = external_headers(rcpts, allowlist) if external else {}
+    external = any(a not in allowlist for a in rcpts + cc)
+    headers = mail_headers(rcpts, cc, allowlist, external)
     mode, addr = sender(external)  # frozen: an explicit From (when known) in the bytes, the mode in the hash
     trace(sendas=mode)
     raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
@@ -1070,7 +1089,7 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
             if not any(n.startswith(did + ".") for n in os.listdir(d)):
                 break
         meta = {"v": 2, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
-                "cc": list(headers.get("cc") or []), "reply_to": headers.get("reply_to"),
+                "cc": list(headers["cc"]), "reply_to": headers["reply_to"],
                 "sender": mode, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
@@ -1253,7 +1272,8 @@ def apply_approval(token, now=None):
           temp_allow=token["a"] == "allow")
     if token["a"] == "discard":
         log_event("discarded", rcpts, subject, draft=did, hash=h, by="telegram")
-        return f"🗑 Email discarded\nDraft: {did}\nTo: {', '.join(rcpts)}\nSubject: {subject}"
+        return (f"🗑 Email discarded\nDraft: {did}\nTo: {', '.join(rcpts)}\n"
+                + (f"Cc: {', '.join(meta['cc'])}\n" if meta.get("cc") else "") + f"Subject: {subject}")
     log_event("approved", rcpts, subject, draft=did, hash=h, action=token["a"], by=token["u"])
     extra = {"draft": did, "hash": h, "external": meta["external"], "cc": meta["cc"],
              "eml_sha256": meta["eml_sha256"]}
@@ -1265,7 +1285,7 @@ def apply_approval(token, now=None):
     if token["a"] == "allow":
         try:  # it's sent: whatever happens here must not read as "not sent"
             allowlist = load_allowlist()
-            add = [a for a in rcpts if a not in allowlist]
+            add = [a for a in rcpts + list(meta.get("cc") or []) if a not in allowlist]
             until = now + TEMP_ALLOW_DAYS * 86400
             with Lock("email-pending"):
                 temp = housekeeping(now)
@@ -1345,8 +1365,8 @@ def cmd_list_pending():
         drafts = pending_drafts()
     if not drafts:
         return "(no drafts waiting)"
-    return "\n".join(f"{m['id']}  to {', '.join(m['to'])}  \"{m['subject']}\"  expires {utc(m['expires'])}"
-                     for m in drafts)
+    return "\n".join(f"{m['id']}  to {', '.join(m['to'])}{cc_note(m.get('cc'))}  \"{m['subject']}\"  "
+                     f"expires {utc(m['expires'])}" for m in drafts)
 
 
 # ---- history (read-only, from email.log) ----------------------------------------------------------
@@ -1694,6 +1714,9 @@ def parser():
     p.add_argument("--to", action="append", default=[], metavar="ADDR",
                    help="recipient (repeatable; default: the owner). Anyone not on the allowlist makes it a "
                         "draft the owner approves in Telegram")
+    p.add_argument("--cc", action="append", default=[], metavar="ADDR",
+                   help="Cc recipient (repeatable; counts toward the recipient limit). Anyone not on the "
+                        "allowlist makes it a draft, as with --to. The owner is Cc'd anyway on mail to others")
     p.add_argument("--propose", action="store_true",
                    help="always ask the owner in Telegram first, even for allowlisted recipients")
     p.add_argument("--subject", help="subject line")
@@ -1716,9 +1739,9 @@ def run(argv, stdin=None):
              or args.list_pending or args.discard or args.history is not None or args.status is not None
              or args.set_from is not None or args.new_approval_key is not None
              or args.approval or args.forget_from or args.set_bot_address is not None or args.sendas_status)
-    if modes and (args.to or args.subject or args.body is not None
+    if modes and (args.to or args.cc or args.subject or args.body is not None
                   or args.body_file is not None or args.html or args.attach or args.propose):
-        parser().error("--to/--subject/--body/--body-file/--html/--attach/--propose are only for sending")
+        parser().error("--to/--cc/--subject/--body/--body-file/--html/--attach/--propose are only for sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
@@ -1761,7 +1784,7 @@ def run(argv, stdin=None):
             if stdin.isatty():
                 parser().error("give the body with --body TEXT, --body-file PATH or on stdin")
             raw = stdin.read(MAX_BODY + 1)
-        print(send(args.to, args.subject, raw, args.html, args.attach, args.propose))
+        print(send(args.to, args.subject, raw, args.html, args.attach, args.propose, args.cc))
     return None
 
 

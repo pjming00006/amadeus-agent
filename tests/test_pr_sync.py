@@ -198,6 +198,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual((job["task"], job["agent"], job["account"], job["chat_id"]),
                          ("The original task.", "codex", "alt", 1))
         self.assertEqual(job["title"], "Sync #76 with main")
+        self.assertIn("Sync jobs run next, ahead of other queued jobs; /jobs lists them.", out)
         again = self.tap(f"{card}:76")  # a second tap: no second job
         self.assertIn("#76 · already has a job queued or running", again)
         self.assertEqual(len(self.queued()), 1)
