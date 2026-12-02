@@ -70,7 +70,7 @@ provider_chat contract (in host/providers/<name>/provider.sh):
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools; RA_CHAT_ID is also kept
                       by sudo for the ra-* tools, whose approval requests go back to this chat
                       (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
-    RA_TASK_KIND      "task" or "followup" (scheduled runs; agent-tasks: no follow-up chains), "jobfail", "decision"
+    RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision"; root records 2: lib/turn_record.py
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_TRACE_ID       the request's trace id (lib/tracing.py): inherited by the agent's commands, kept by
                       sudo for the ra-* tools (their action events carry it)

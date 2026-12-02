@@ -158,6 +158,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
+from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, size_text  # noqa: E402
@@ -1960,6 +1961,11 @@ def dispatch(args, stdin):
     return cmd_about(drive)
 
 
+# What a read-only turn (ra_common.turn: a failed dev job's investigation) may still do; --approval is the owner's
+# signed tap, relayed by the chat bridge.
+READ_ONLY_COMMANDS = ("ls", "find", "info", "get", "about", "list_pending", "history", "status", "approval")
+
+
 def run(argv, stdin=None):
     """Returns the exit code (None: 0)."""
     p = parser()
@@ -1980,6 +1986,8 @@ def run(argv, stdin=None):
     except OSError as e:
         raise Failed(f"can't write {path('drive.log')} ({e}); doing nothing without an audit record") from None
     try:
+        if command not in READ_ONLY_COMMANDS:  # a failed job's investigation turn (ra_common.turn)
+            turn.refuse_side_effect(f"ra-drive {command.replace('_', '-')}")
         result = dispatch(args, stdin)
     except Refused as e:
         outcome("refused", command=command, reason=str(e))

@@ -114,7 +114,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, history  # noqa: E402
+from ra_common import activity, approval, files, history, turn  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
 
@@ -493,6 +493,8 @@ def run(argv, stdin=None):
         raise Failed("needs root; run: sudo ra-repo " + " ".join(argv))
     command = args.cmd or top[0]
     trace(TRACE_ACTIONS[command])
+    if command in ("request", "discard"):  # a failed job's investigation turn (ra_common.turn); --created: owner's tap
+        turn.refuse_side_effect(f"ra-repo {'request' if command == 'request' else '--discard'}")
     if args.created:
         return cmd_created(sys.stdin.buffer if stdin is None else stdin)
     if args.list_pending:
