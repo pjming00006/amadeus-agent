@@ -334,6 +334,102 @@ class ApprovalTest(EmailBase):
         self.assertEqual(self.main("--subject", "to owner", "--body", "y")[0], 0)  # allowlisted mail unaffected
 
 
+class HistoryTest(EmailBase):
+    """--history / --status: what became of each draft, read-only from email.log, nothing secret."""
+
+    def history(self, *argv):
+        code, out, err = self.main("--history", *argv)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def test_sent_after_the_owners_tap(self):
+        did, dh, text = self.propose("--attach", self.file("passport.pdf", b"x" * 3000))
+        self.assertIn(f"{did} · pending", self.history())
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        gmail_id = json.loads(pathlib.Path(ra.path("email.log")).read_text().splitlines()[-1])["gmail_id"]
+        out = self.history()
+        line, = [x for x in out.splitlines() if x.startswith(did)]
+        for want in (f"{did} · sent", "requested ", "decided ", "from bot", f"to {HOTEL}", f"cc {OWNER}",
+                     'subject "Late check-in"', "attachments passport.pdf", f"gmail id {gmail_id}",
+                     "by owner (Telegram)"):
+            self.assertIn(want, line)
+        for secret in ("quiet room", dh, dh[:16], "1//refresh", "csecret", KEY):  # body, hash, OAuth, key
+            self.assertNotIn(secret, out)
+        status = self.main("--status", did)[1]
+        self.assertIn(f"Draft {did}\nStatus: sent\n", status)
+        self.assertIn(f"Gmail id: {gmail_id}", status)
+        self.assertNotIn("Expires", status)
+
+    def test_discarded_by_tap_or_by_the_agent(self):
+        did, dh, text = self.propose()
+        self.approve(self.token(did, dh, text, action="discard"))
+        other, _, _ = self.propose()
+        self.main("--discard", other)
+        out = self.history()
+        self.assertIn(f"{did} · discarded", out)
+        self.assertIn("by owner (Telegram)", out)
+        self.assertRegex(out, rf"{other} · discarded .*by agent \(--discard\)")
+
+    def test_expired_is_logged_and_shown(self):
+        did, _, _ = self.propose()
+        with mock.patch.object(ra.time, "time", return_value=time.time() + ra.DRAFT_TTL + 1):
+            out = self.history()
+        self.assertIn("expired", self.log_events())
+        self.assertRegex(out, rf"{did} · expired · requested .* · expired .* · to {HOTEL}")
+        self.assertEqual(self.main("--list-pending")[1].strip(), "(no drafts waiting)")
+
+    def test_refused_tap_keeps_waiting_then_sends(self):
+        did, dh, text = self.propose()
+        self.approve(self.token(did, dh, text, key="cd" * 32))
+        status = self.main("--status", did)[1]
+        self.assertIn("Status: refused", status)
+        self.assertIn("signature is wrong", status)
+        self.assertIn("Expires: ", status)
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.approve(self.token(did, dh, text))  # a replay: refused, the draft stays sent
+        status = self.main("--status", did)[1]
+        self.assertIn("Status: sent", status)
+        self.assertNotIn("refused", status)
+
+    def test_approved_but_over_the_daily_limit_is_failed(self):
+        did, dh, text = self.propose()
+        ra.write_private(ra.path("email-external-sent.json"), json.dumps([time.time()]))
+        with mock.patch.object(ra, "MAX_EXTERNAL_PER_DAY", 1):
+            self.assertEqual(self.approve(self.token(did, dh, text))[0], 3)
+        self.assertRegex(self.history(), rf"{did} · failed .*reason .*emails to people off the allowlist")
+
+    def test_direct_sends_and_count(self):
+        for i in range(3):
+            self.assertEqual(self.main("--subject", f"note {i}", "--body", "secret body")[0], 0)
+        out = self.history("2")
+        lines = out.splitlines()
+        self.assertTrue(lines[1].startswith("direct · sent"), out)
+        self.assertIn('subject "note 2"', lines[1])
+        self.assertIn('subject "note 1"', lines[2])
+        self.assertEqual(lines[3], "(1 older; --history N shows more)")
+        self.assertNotIn("secret body", out)
+        for bad in ("0", "x", "999"):
+            self.assertEqual(self.main("--history", bad)[0], 3)
+        self.assertEqual(self.main("--status", "nonsense")[0], 3)
+        code, _, err = self.main("--status", "a" * 12)
+        self.assertEqual(code, 3)
+        self.assertIn("no draft", err)
+
+    def test_empty_and_untrusted_log_lines(self):
+        self.assertEqual(self.history().strip(), "(no emails in the log yet)")
+        events = [{"time": "2026-12-01T10:00:00-08:00", "event": "proposed", "draft": "a" * 12,
+                   "to": ["x@example.org"], "subject": "hi\u202e\u200bthere\nBcc: evil", "sender": "me",
+                   "from": "me@example.com"},
+                  {"time": "2026-12-01T10:05:00-08:00", "event": "approval-refused", "draft": "b" * 12,
+                   "reason": "forged"},  # an id the log never proposed: left out
+                  {"time": "2026-12-01T10:06:00-08:00", "event": "sendas", "to": [], "subject": ""}]
+        (e,) = ra.history_entries(events)
+        self.assertEqual((e.id, e.outcome, e.proposed), ("a" * 12, "pending", "2026-12-01 18:00 UTC"))
+        self.assertEqual(e.fields["From"], "me (me@example.com)")
+        self.assertNotIn("\n", e.fields["Subject"])
+        self.assertNotIn("\u202e", e.fields["Subject"])
+
+
 class TemporaryAllowTest(EmailBase):
     def test_send_and_allow_7_days_then_expires(self):
         did, dh, text = self.propose()

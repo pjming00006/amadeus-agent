@@ -20,7 +20,7 @@ from unittest import mock
 import support
 from support import ROOT
 
-from ra_common import Failed, Refused, files, text  # noqa: E402  (host/rootlib, put on sys.path by support)
+from ra_common import Failed, Refused, files, history, text  # noqa: E402  (host/rootlib, put on sys.path by support)
 
 import test_repo_create as trc  # noqa: E402  (module, not names: its tests aren't collected twice)
 
@@ -302,6 +302,62 @@ class TextTest(unittest.TestCase):
     def test_size_text(self):
         self.assertEqual([text.size_text(n) for n in (None, 0, 1023, 1024, 5 * 1024 * 1024 + 1)],
                          ["-", "0 B", "1023 B", "1 KB", "5.0 MB"])
+
+
+
+class HistoryTest(unittest.TestCase):
+    """ra_common.history: reading the root-only log and the outcome rules every tool's --history shares."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = os.path.join(tmp.name, "x.log")
+
+    def test_reads_only_the_newest_part_and_skips_bad_lines(self):
+        self.assertEqual(history.read_events(self.log), [])
+        lines = [files.log_line("proposed", {"request": f"{i:012x}"}) for i in range(50)]
+        lines.insert(10, "not json")
+        lines.insert(20, '["no", "event"]')
+        for line in lines:
+            files.append_log(self.log, line)
+        events = history.read_events(self.log)
+        self.assertEqual(len(events), 50)
+        tail = history.read_events(self.log, limit=len(lines[-1]) * 3 + 5)
+        self.assertEqual([e["request"] for e in tail], [f"{i:012x}" for i in (47, 48, 49)])  # no partial line
+        os.chmod(self.log, 0o666)
+        with self.assertRaises(Failed):
+            history.read_events(self.log)
+
+    def test_times_counts_and_outcomes(self):
+        self.assertEqual(history.when({"time": "2026-12-01T10:00:00-08:00"}), "2026-12-01 18:00 UTC")
+        self.assertEqual(history.when({"time": "garbage"}), "")
+        self.assertEqual(history.count(None), history.DEFAULT_COUNT)
+        self.assertEqual(history.count("5"), 5)
+        for bad in ("0", "-1", "x", str(history.MAX_COUNT + 1)):
+            with self.assertRaises(Refused):
+                history.count(bad)
+        evs = [{"event": "proposed", "id": "a", "time": "2026-12-01T10:00:00+00:00"},
+               {"event": "done", "id": "a", "time": "2026-12-01T11:00:00+00:00"},
+               {"event": "late", "id": "a", "time": "2026-12-01T12:00:00+00:00"},
+               {"event": "late", "id": "ghost"}]
+
+        def step(e, ev):
+            if ev["event"] == "proposed":
+                e.proposed = history.when(ev)
+                e.set("Name", "x\u200by" + "z" * 300)
+            elif ev["event"] == "done":
+                e.settle("sent", ev)
+            else:
+                e.settle("refused", ev)  # a final outcome sticks
+        (e,) = history.fold(evs, lambda ev: ev.get("id"), step, ("proposed",))
+        self.assertEqual((e.outcome, e.decided), ("sent", "2026-12-01 11:00 UTC"))
+        self.assertEqual(len(e.fields["Name"]), 200)
+        self.assertNotIn("\u200b", e.fields["Name"])
+        self.assertTrue(history.line(e, ("Name",)).startswith(
+            "a · sent · requested 2026-12-01 10:00 UTC · decided 2026-12-01 11:00 UTC · name x\ufffdy"))
+        self.assertIn("Status: sent\nRequested: 2026-12-01 10:00 UTC", history.status([e], "a", (), "request"))
+        with self.assertRaises(Refused):
+            history.status([e], "b", (), "request")
 
 
 if __name__ == "__main__":
