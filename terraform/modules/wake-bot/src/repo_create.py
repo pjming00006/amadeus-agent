@@ -41,7 +41,8 @@ import urllib.request
 
 import activity
 import handler as h
-from email_approval import AUTO_ENTITIES, approval_chat, normalize, tapped_labels, tell_moved, webhook_secret_now
+from email_approval import (AUTO_ENTITIES, approval_chat, is_owner, normalize, tapped_labels, tell_moved,
+                            webhook_secret_now)
 
 TOKEN_NAME = "github-repo-admin-token"
 PROPOSAL_TTL = 24 * 3600
@@ -260,7 +261,7 @@ def handle_callback(cq, headers):
         print("repo callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
         print(f"rejected repo callback from {user_id}")
         record("refused", "not allowed")
         return answer(cq, "Not allowed.")

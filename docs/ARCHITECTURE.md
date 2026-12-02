@@ -299,7 +299,7 @@ Details and limits: [MCP.md, Home line](MCP.md#home-line-optional); setup: READM
 flowchart LR
   chromium["Chromium<br/>(fresh context, one page)"] --> front["sandbox_net.Proxy<br/>public addresses only, :80/:443"]
   front -->|"CONNECT + token"| ts["tailscale0<br/>(host: tag:ra-host, shields up)"]
-  ts -->|"WireGuard"| mac["Mac: home_proxy.py<br/>Tailscale IP only, host IP + token,<br/>session window, caps,<br/>public destinations only"]
+  ts -->|"WireGuard"| mac["Mac: home_proxy.py<br/>Tailscale IP only, host IP + token,<br/>session window, caps,<br/>public destinations only,<br/>not the home's own"]
   mac --> site["the site<br/>(sees the home IP)"]
   budget["home_line.py: switch, budget,<br/>grants, 1.5 s health check"] -.-> front
   budget -->|"outbox file"| spool["remote-agent-home-line.path<br/>→ root ra-homeline --spool"]
@@ -310,6 +310,10 @@ flowchart LR
 - **Direct first, one page**: only a `browser_open` that came back `Blocked by site` is retried, and only that URL;
   the copy is text and links only (no clicks on it, no typing). Every result that used it says so, and the agent
   tells the owner.
+- **Not into the home**: the Mac's connections start inside the home, so it refuses the home's public IPv4
+  (looked up at session start; hairpin NAT would reach the router) and the global IPv6 prefixes of its own
+  interfaces (router, Mac, NAS), besides every non-public address. The browser keeps that load on the asked site:
+  navigations elsewhere are aborted, and a page that redirected to another host is dropped.
 - **Who decides**: the switch (`/homeline on|off`, Lambda-signed, root-applied, `/var/lib/ra-homeline/switch.json`,
   off by default) and approvals (`grants.json`, single use) are root's; the budget (2 per MCP session, 5 per day)
   is the browser unit's own state, which the agent can't write. The token is root's
@@ -558,7 +562,8 @@ flowchart LR
   base commit each PR was sent for; the same PR and base never twice; a PR that is clean, merged or closed
   again is forgotten.
 - **Taps.** `chat:sync:<card>:<N|all>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
-  (allowlisted user, strict pattern). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
+  (allowlisted user, strict pattern, and `chat_button_ok`: the button's own label under a conflicts card that
+  lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
   user again) and keeps the other PRs' buttons; Ignore queues nothing. Both are recorded with
   `record_activity` (the activity log of PR #76; until its `activity.py` is in the Lambda's `src/` the event
   is only printed to CloudWatch). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
@@ -604,7 +609,7 @@ flowchart LR
   `agent-tasks` (except `list`) refuse, so an investigation can't queue a job (no chains), and a job whose
   origin kind is `jobfail` is never spooled.
 - **Retry.** The reply (and any "not investigated" notice) has a `Retry` button (`chat:retry:<job id>`; the
-  Lambda queues `{"command": "retry_job"}`). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
+  Lambda queues `{"command": "retry_job"}` only for a `Retry` label under that job's `🛠 Job <id> failed` message). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
   same task, title, repo, agent, account, chat and origin; `--continue` its branch when `git ls-remote` finds
   it on origin, else a fresh job. Never automatic.
 
@@ -675,7 +680,7 @@ copy in `/usr/local/bin` (`python3 -I`, stdlib only), on the agent's sudoers lin
 flowchart LR
   agent["agent (user agent)"] -->|"sudo ra-mail list / show ID / mark-read ID"| rm["/usr/local/bin/ra-mail<br/>(root)"]
   rm -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail-modify.json · email-allowlist (owner = 1st)<br/>mail-seen.json · mail.log"]
-  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · messages.modify(-UNREAD)<br/>(archive only: labels.list/create · modify ra/ labels)"| gm["oauth2 / gmail.googleapis.com"]
+  rm -->|"api(): allowlist check, then<br/>token · messages.list · messages.get · profile · messages.modify(-UNREAD)<br/>(archive only: labels.list/create · modify ra/ labels)"| gm["oauth2 / gmail.googleapis.com"]
   rm -->|"forked before the token is loaded,<br/>drops to SUDO_UID, writes ~/mail/ID/"| wr["writer child<br/>(user agent)"]
   owner["owner (make shell)"] -->|"sudo ra-mail --setup"| sec
 ```
@@ -686,7 +691,8 @@ flowchart LR
   by: the token file is root 0600 in `/srv/agent/secrets` (the agent can't read it, and ra-mail never prints it or
   passes it to a child); every HTTP request goes through one function, `api()`, whose `check_request()` refuses
   everything except `POST oauth2.googleapis.com/token` (refresh/code grants), `GET users/me/messages` (list:
-  `labelIds`, `q`, `maxResults`, `pageToken`), `GET users/me/messages/<alnum id>` (`format=metadata|raw`) and
+  `labelIds`, `q`, `maxResults`, `pageToken`), `GET users/me/messages/<alnum id>` (`format=metadata|raw`),
+  `GET users/me/profile` (no query: the bot's own address, for `check_scope`'s To/Cc check) and
   `POST users/me/messages/<alnum id>/modify` with a body of exactly `{"removeLabelIds": ["UNREAD"]}`, plus, for
   the archive's labels, `GET users/me/labels`, `POST users/me/labels` creating exactly `ra/archived` or
   `ra/refused`, and modify bodies of exactly `{"addLabelIds": [A], "removeLabelIds": [R]}` or
@@ -715,6 +721,7 @@ flowchart LR
   `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
   `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
+  Verified isn't enough for a turn: see `check_scope` under "Archive and owner's notes" below.
 - **Refusals are visible, never their content.** `list` and `archive` record each refusal in root's
   `mail-refused.json` (Gmail id, Gmail's date, a fixed reason code: `REFUSALS`) and in the run's action event
   (`meta.refused`); `ra-mail refused` prints them for the agent. verify()'s detail, which can echo a token of a
@@ -755,7 +762,7 @@ A third party can reach the agent only through what the owner chose to forward, 
 ```mermaid
 flowchart LR
   timer["remote-agent-mail-archive.timer<br/>2 min after boot, then every 15 min"] --> svc["ra-mail archive<br/>(root, no LLM)"]
-  svc -->|"same api() allowlist:<br/>list · get · modify(-UNREAD)<br/>labels.list/create · ra/archived · ra/refused"| gm["gmail.googleapis.com"]
+  svc -->|"same api() allowlist:<br/>list · get · profile · modify(-UNREAD)<br/>labels.list/create · ra/archived · ra/refused"| gm["gmail.googleapis.com"]
   svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
   wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
   svc -->|"noted emails, one file per run;<br/>refusal heads-ups (.notice.json)"| spool["/srv/agent/mail-turns/<br/>root:agent 0750, files 0640"]
@@ -788,8 +795,23 @@ flowchart LR
   messages per run, oldest first.
 - **Owner's note → one turn.** Only the note ra-mail trusts (`find_forward`: text above a recognised boundary
   that doesn't look like forwarded content, or the owner's own text in a direct email, `"kind": "direct"`)
-  counts; with none it is archive-only. A direct email's note rests on the same Google DKIM/DMARC check of the
-  owner's address as a forward's note. Noted forwards of one run go
+  counts; with none it is archive-only.
+- **Fresh and meant for the bot (`check_scope`).** DKIM proves the owner wrote a message, not that they sent
+  it to the bot or when: anyone who ever got a plain email from the owner could deliver those exact bytes to
+  the bot again, and Gmail's `internalDate` is then the replay's time. So a note counts only if the
+  owner-domain `DKIM-Signature` that Google reported as `dkim=pass` (matched by the `header.b` prefix; exactly
+  one may match) lists `date` in `h=`, the single `Date` header is within 15 minutes of `internalDate`, and
+  either the bot's own address (`users.getProfile`; Gmail's `+tag`/dot rules applied) is in a `To` or `Cc`
+  that `h=` covers and that appears once (DKIM signs only the bottom one, so a second one on top could be
+  added), or the bot is only Bcc'd and the owner's own text has a line starting with `Bot:` (any case):
+  then only those lines (with the lines right below each, up to a blank line) are the note, `"kind": "bcc"`,
+  and the whole own text goes into the banner. A `Bot:` line may name an address (exempt from the
+  `Label: …@domain` heuristic). Anything else (codes `stale`, `date_unsigned` incl. DMARC-only passes,
+  `recipients_unsigned`, `no_marker`) is archived and labeled `ra/archived` as usual, with no note, the owner's
+  text inside the banner, `meta.json` `turn` = the code, a `no-turn` line in `mail.log`, and an entry in
+  `mail-refused.json` that `ra-mail refused` shows as "(archived, no turn)". No heads-up: it is the owner's own
+  mail. An ordinary email to someone else has no `Bot:` line, so replaying it never starts a turn; a replay
+  within the 15 minutes of a Bcc that had one repeats the owner's own instruction. Noted forwards of one run go
   into one spool file in `/srv/agent/mail-turns/` (root-owned, group `agent` read-only: the agent can't forge
   an "owner's note"). The bridge (`lib/mail_turns.py`) queues each new file once (`mail-turns.json` in its
   state dir, recorded before the turn runs) as a task-like turn through `lib/unattended_turn.py`, the same code
@@ -832,7 +854,7 @@ sequenceDiagram
   A->>R: sudo ra-email --to hotel@… --subject … (--body-file or stdin)
   R->>R: build the exact message (Cc + Reply-To you, explicit From: bot or alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
   R->>L: invoke {"email_proposal": id, hash, preview text, chat (RA_CHAT_ID)}
-  L->>T: preview + Send / Send + allow 7 days / Discard<br/>(in that chat if approval_chat allows, else your private chat)
+  L->>T: preview + Send / Send + Allow To 7 Days / Discard<br/>(in that chat if approval_chat allows, else your private chat)
   R-->>A: "NOT sent yet: draft ID waiting for approval"
   T->>L: tap (webhook secret, your user ID, the button's label is that action's own)
   L->>L: HMAC(approval key, id, hash, action, exp, sha256(text you saw), user)
@@ -851,11 +873,13 @@ sequenceDiagram
   the root tools (`env_keep`, like `RA_TRACE_ID`), and the tool stores it in the request
   (`ra_common.approval.request_chat` / `stored_chat`) and sends it as `"chat"` with the proposal and the notice.
   The agent can set any value, so the Lambda's `email_approval.approval_chat` (the one place that picks the
-  chat) uses it only if it's an allowlisted user's private chat, or a group where an allowlisted user is a member
-  (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else,
-  a missing chat or a failed check means the owner's private chat (the first allowlisted ID). A group with
-  other people in it gets a content-free "↪️ Approval sent to your private chat" notice. Taps count in either
-  chat: the callback checks the tapper's user ID, not the chat. The same goes for Drive shares, calendar
+  chat) uses it only if it's a group where you (the owner: the first allowlisted ID) are a member
+  (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else
+  (any private chat, even another allowlisted user's), a missing chat or a failed check means the owner's private
+  chat. A group with other people in it gets a content-free "↪️ Approval sent to your private chat" notice.
+  Taps count in either chat, but only yours: the callback checks the tapper is the owner (`is_owner`), not just
+  allowlisted; other allowlisted users can chat, never approve (owner decision, 2026-12-02). `/homeline on|off`
+  is owner-only the same way. The same goes for Drive shares, calendar
   changes, app requests and new repos (`ra-repo`: the proposal; its outcome edits that message).
 
 - **The draft is immutable.** At proposal time root builds the final MIME bytes (recipients, Cc/Reply-To the
@@ -914,8 +938,10 @@ sequenceDiagram
   that `p` matches its own preview. Then, under a lock, it renames the draft to `<id>.used.json` and deletes the
   bytes **before** sending: each draft is used once (a replay, or Send after Discard, is refused).
 - **Limits.** External mail (any To or Cc recipient off the permanent allowlist) takes a slot of 10 a day as well as
-  one of the 20 a day overall. "Send + allow 7 days" puts the recipients in `email-allowlist-temp.json` with an
-  expiry; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
+  one of the 20 a day overall. "Send + Allow To 7 Days" puts the draft's To addresses that aren't on the
+  permanent allowlist (never Cc) in `email-allowlist-temp.json` with an expiry. The draft freezes that list
+  (`allow` in its metadata, so in its hash) and the preview names it (`Allowed 7 days if you tap Send + Allow To:
+  …`); a draft with none gets no such button; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
   expired entries are pruned on every run; `--remove-recipient` drops one early.
 - **Root and boto3.** To reach the Lambda, root-run ra-email uses the system `python3-boto3` with the
   instance role. Before importing it, it drops every `AWS_*`/`BOTO*` variable, sets `HOME` to root's and points
@@ -1078,7 +1104,9 @@ flowchart LR
   `{"calendar_approval": …}`; the bridge (`email_relay.py`) runs `sudo -n ra-calendar --approval`. Root checks
   shape, signature, expiry, that the request is pending, unchanged and unexpired (24 h) and that the text you saw
   is its own preview, uses it up (`<id>.used.json`), re-reads a moved/deleted event and refuses if its etag changed
-  or it now has guests, makes the call and reports through `{"calendar_notice"}`. At most 10 wait, 30 a day.
+  or it now has guests, makes the call (a PATCH/DELETE carries `If-Match: <etag>`, so Google refuses it with 412
+  if the event changed in between) and reports through `{"calendar_notice"}`. Description lines longer than the
+  preview shows (1000 characters) are refused, so nothing is written that you didn't see. At most 10 wait, 30 a day.
 - **Shared code.** The approval plumbing (lock, rate slot, token check, preview hash, Lambda invoke) is
   `ra_common/approval.py` and the OAuth/HTTP pieces `ra_common/google.py`; ra-calendar is their first user.
 - **Audit.** `calendar.log`: a `request` line before any work (no line, nothing done), then `ok` / `refused` /
@@ -1947,11 +1975,13 @@ flowchart LR
 - **Passive (default).** One line per request in the conversation's pending lines (`chat_reactions.add_line`:
   10 per conversation, 7 days), in front of its next turn; a later result replaces the pending line:
   `[19:55 owner approved email draft d1e2f3a4b5c6: 'to hotel@example.com: Late check-in' → sent]`. No turn,
-  no message, nothing woken. The line goes to the request's chat when the bridge knows it (it has a
-  conversation there: an allowlisted user talked there, so a group the owner asked from gets its own lines);
-  an unknown chat means the owner's private chat. A conversation that's gone (or unknown: a scheduled run's
-  request) means the chat's current one; no chat at all: dropped. A task's `deliver` / `move_chat` events
-  (below, "When the task's chat is gone") are not decisions and add no line.
+  no message, nothing woken. The subject and result details are the agent's text, so `line_of` drops quotes,
+  turns `[ ]` into `( )` and line breaks or invisible characters into spaces: a subject can't forge a line.
+  The line goes to the request's chat when the bridge knows it (it has a conversation there: an allowlisted
+  user talked there, so a group the owner asked from gets its own lines); an unknown chat means the owner's
+  private chat. A conversation that's gone (or unknown: a scheduled run's request) means the chat's current
+  one; no chat at all: dropped. A task's `deliver` / `move_chat` events (below, "When the task's chat is
+  gone") are not decisions and add no line.
 - **Active (opt-in).** `sudo ra-repo request NAME --notify-agent` and `sudo ra-app --notify-agent APP ...`
   record `notify: true`; a failed deploy or a rollback counts as one too. Once the outcome is final (not just
   "approved": the clone, run or send decides), the bridge queues one turn (`RA_TASK_KIND=decision`, task idle
@@ -1988,7 +2018,17 @@ flowchart TD
 
 The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
 `handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
-them at once (`host/lib/bridge_controls.py`). A stay tap is out of date once the owner sent another chat message
+them at once (`host/lib/bridge_controls.py`).
+
+**Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
+message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
+`chat_button_ok` accepts a `chat:` tap only when the button carries the bridge's own label for that action
+(`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Sync All`, `Ignore`, `Wait`, `Continue with <agent>`,
+a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
+idle`, `🛠 Job <id> failed`, `⚠️ PR(s) conflict with …` listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+conversations` with that number); otherwise nothing is queued and the refusal is logged. Not a MAC: the bridge runs
+as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
+but then you see what the button does. A stay tap is out of date once the owner sent another chat message
 (`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
 switched turn's prompt is ready (its file still downloading) sets `stay` on the switch record; `handle()` then
 goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
@@ -2359,7 +2399,9 @@ The agent can power off too, without any EC2 rights: when the owner asks it in c
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
 `agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-calendar: [Google Calendar](#google-calendar-ra-calendar); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
-`shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
+`shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`. Its activity-log
+line imports `ra_common` through the same checked loader block as the other root tools (root-owned, no symlinks,
+not group/other-writable), never straight from `/usr/local/lib/remote-agent`.
 
 `/bill` doesn't need the host: the Lambda calls Cost Explorer (`us-east-1`) with `GetCostAndUsage`
 (`UnblendedCost`, month to date through yesterday, grouped by `SERVICE`, whole account) and `GetCostForecast`
@@ -2509,7 +2551,7 @@ Everything after that goes through `make deploy`.
 | Host role (and so the agent) | read `/remote-agent/*` (and, through `AmazonSSMManagedInstanceCore`, any other parameter not explicitly denied), read the bot token, read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, report a task's chat as gone (Telegram's `getChat` decides; only a migrated group moves a task), read `/deploy` build logs, list and read the activity bucket | read the webhook or Shortcut secrets or the email approval key (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
 | Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off` (these eight scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
-| Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN or the tailnet (the Mac refuses non-public destinations), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
+| Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN, the home's other devices or the tailnet (the Mac refuses non-public destinations, the home's public IPv4 and its IPv6 prefixes), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
 | MCP servers (`ra-mcp-<name>`, one user per server, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets, connect to other 127.0.0.1 ports (systemd can't filter by port) | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, another server's state or credentials (the home-line token), write to disk, gain privileges, listen beyond localhost, reach the tailnet (the browser alone may reach the Mac's proxy), use the browser's home-line relay without its per-load password ([MCP.md, Security model](MCP.md#security-model)) |
 | Third-party repo in `ra-sandbox run` | read/write its own clone and scratch HOME, read `/usr` and a few `/etc` files; with `--net on`, http(s) to public addresses on ports 80/443 through the proxy | read anything else on the host (logins, `~/.ssh`, `~/workspace`, `~/agent-memory`, `/srv/agent/secrets`, other sandboxed repos), reach 169.254.169.254, the VPC or the host's localhost, use sudo, outlive its `--time`, exceed `--mem` in total (per process only, without the agent's user manager) ([Third-party repos](#third-party-repos-ra-sandbox)) |
 | Dev job reviewer | read the job's checkout, `git diff/log/show/status`, `make validate` | edit files, run other commands, commit, push (refused by its tool allowlist), use MCP tools (none loaded), run other agent CLIs |

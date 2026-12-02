@@ -36,7 +36,7 @@ run exactly that path as root (sudoers). Everything it needs lives in /srv/agent
 which the agent can't read or change:
   gmail.json        OAuth client id/secret + refresh token, scope gmail.send only (send, nothing else)
   email-allowlist   one address per line; every recipient must be in it (case-insensitive)
-  email-allowlist-temp.json   {address: expiry}: "Send + allow 7 days" entries, pruned once expired
+  email-allowlist-temp.json   {address: expiry}: "Send + Allow To 7 Days" entries (To only), pruned once expired
   email-settings.json         {"alias", "mode": bot|me, "bot_address", "changed_at", "sendas_used"}: the
                     registered alias (--set-from), whether external mail uses it (--set-from, /sendas), the
                     bot's own address (--setup, --set-bot-address), when the mode last changed and the
@@ -77,7 +77,7 @@ reaches the Lambda (webhook secret + Telegram user ID), which signs {draft id, d
 sha256 of the message text the owner saw, user} with approval.key and queues it for the host. --approval
 checks the signature, expiry, that the draft is still pending and unchanged, and that the text the owner saw
 is exactly this draft's preview; then it uses the draft up (single use) and sends, discards or sends and
-allows the recipients for TEMP_ALLOW_DAYS. The agent can't read approval.key (root here, Lambda-only in
+allows the To recipients the preview names (never Cc) for TEMP_ALLOW_DAYS. The agent can't read approval.key (root here, Lambda-only in
 SSM), so nothing it writes (files, SQS messages via the Lambda, Telegram messages via the bot token) can
 approve an email or switch the sender. Every draft freezes its From (an explicit header: the alias,
 or the bot's address when known) and shows it at the top of the preview; a draft whose From no longer
@@ -208,7 +208,8 @@ MAX_PENDING = 10               # drafts waiting for the owner at once
 MAX_PROPOSALS_PER_DAY = 30     # drafts proposed per rolling 24 h (each one is a Telegram message)
 DRAFT_TTL = 24 * 3600          # a draft not approved by then is dropped
 APPROVAL_TTL = 3600            # the Lambda's signature is valid this long (host asleep: it wakes first)
-TEMP_ALLOW_DAYS = 7            # "Send + allow 7 days"
+TEMP_ALLOW_DAYS = 7            # "Send + Allow To 7 Days"
+ALLOW_LABEL = f"Allowed {TEMP_ALLOW_DAYS} days if you tap Send + Allow To"  # preview line: the exact addresses
 USED_KEEP = 7 * 86400          # how long used drafts' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900           # Telegram message size, in UTF-16 code units (Telegram's limit is 4096)
 ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl install)
@@ -851,6 +852,12 @@ def mail_headers(rcpts, cc, allowlist, external):
     return {"cc": owner_cc(rcpts, cc, allowlist), "reply_to": allowlist[0] if external else None}
 
 
+def temp_allow_candidates(rcpts, allowlist):
+    """The To addresses "Send + Allow To 7 Days" allows: those not on the permanent allowlist. Never Cc:
+    the agent could slip an extra address in there that the owner doesn't mean to trust."""
+    return [a for a in dict.fromkeys(rcpts) if a not in allowlist]
+
+
 def load_temp_allowlist(now=None):
     """{address: expiry} of temporary entries ("Send + allow 7 days") that haven't expired yet."""
     p = path("email-allowlist-temp.json")
@@ -985,6 +992,8 @@ def render_preview(meta, h):
         lines.append(f"Cc: {', '.join(meta['cc'])}")
     if meta.get("reply_to"):
         lines.append(f"Reply-To: {meta['reply_to']}")
+    if meta.get("allow"):  # exactly what "Send + Allow To 7 Days" allows (drafts before it: no line)
+        lines.append(f"{ALLOW_LABEL}: {', '.join(meta['allow'])}")
     lines.append(f"Subject: {meta['subject']}")
     for a in meta.get("attachments") or []:
         name = a["name"] if len(a["name"]) <= 80 else a["name"][:77] + "..."
@@ -1092,6 +1101,7 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
                 "cc": list(headers["cc"]), "reply_to": headers["reply_to"],
                 "sender": mode, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
+                "allow": temp_allow_candidates(rcpts, allowlist),
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
         chat = approval.request_chat()
         if chat is not None:
@@ -1104,7 +1114,8 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
         log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
                   sender=mode, expires=meta["expires"], **({"from": addr} if addr else {}),
                   **({"attachments": meta["attachments"]} if attachments else {}))
-        invoke_bot({"email_proposal": approval.with_chat({"id": did, "hash": h, "text": preview}, chat)})
+        invoke_bot({"email_proposal": approval.with_chat({"id": did, "hash": h, "text": preview,
+                                                          "allow": bool(meta["allow"])}, chat)})
     except (OSError, Failed) as e:
         with Lock("email-pending"):
             for kind in ("json", "eml"):
@@ -1114,7 +1125,9 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
         raise Failed(f"couldn't show the draft to the owner ({e}); nothing proposed or sent") from None
     trace(outcome="pending_approval", draft_id=did)
     return (f"NOT sent yet: draft {did} from {sender_label(mode, addr)} to {', '.join(rcpts)}{cc_note(meta['cc'])} "
-            f"is waiting for the owner's approval in Telegram (Send / Send + allow {TEMP_ALLOW_DAYS} days / Discard; expires "
+            f"is waiting for the owner's approval in Telegram (Send / "
+            + (f"Send + allow {TEMP_ALLOW_DAYS} days for {', '.join(meta['allow'])} / " if meta["allow"] else "")
+            + "Discard; expires "
             f"{utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it yourself.")
 
 
@@ -1285,7 +1298,8 @@ def apply_approval(token, now=None):
     if token["a"] == "allow":
         try:  # it's sent: whatever happens here must not read as "not sent"
             allowlist = load_allowlist()
-            add = [a for a in rcpts + list(meta.get("cc") or []) if a not in allowlist]
+            # Only the To addresses the preview named (drafts before that line: their To), never Cc.
+            add = temp_allow_candidates(meta.get("allow", rcpts), allowlist)
             until = now + TEMP_ALLOW_DAYS * 86400
             with Lock("email-pending"):
                 temp = housekeeping(now)

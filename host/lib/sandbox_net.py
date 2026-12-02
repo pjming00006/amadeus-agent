@@ -74,18 +74,25 @@ def check_host(host):
     return host
 
 
-def address_allowed(ip):
-    """True only for a public unicast address (IPv4-mapped IPv6 judged by its IPv4 part)."""
+def plain_address(ip):
+    """ip (a string, scope id allowed) as an ipaddress object, IPv4-mapped and NAT64 IPv6 forms as their IPv4
+    address; None if it isn't an IP address."""
     try:
-        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+        addr = ipaddress.ip_address(str(ip).split("%", 1)[0])
     except ValueError:
-        return False
+        return None
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
             addr = addr.ipv4_mapped
         elif addr in ipaddress.ip_network("64:ff9b::/96"):  # NAT64 well-known prefix
             addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
-    return addr.is_global and not addr.is_multicast
+    return addr
+
+
+def address_allowed(ip):
+    """True only for a public unicast address (IPv4-mapped IPv6 judged by its IPv4 part)."""
+    addr = plain_address(ip)
+    return addr is not None and addr.is_global and not addr.is_multicast
 
 
 def resolve(host, port):
