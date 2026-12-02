@@ -50,8 +50,8 @@ flowchart LR
    validates it; `make validate` fails on a bad entry.
 2. **Runtime** (`lib/mcp_runtime.py install`, run as root by `agentctl install`): installs the pinned Node
    (and the pinned stdio bridge), builds each enabled server in `/opt/ra-mcp/servers/<name>/<hash>/`, and
-   runs it as `ra-mcp@<name>.service`: **one shared long-lived process per server**, as the unprivileged
-   user `ra-mcp`, listening on `127.0.0.1:<port>` only, speaking streamable HTTP at `/mcp`.
+   runs it as `ra-mcp@<name>.service`: **one shared long-lived process per server**, as its own
+   unprivileged user `ra-mcp-<name>`, listening on `127.0.0.1:<port>` only, speaking streamable HTTP at `/mcp`.
 3. **Registration** (`lib/mcp_sync.py`, run as the agent user by `agentctl install`): for each account
    dir of each provider (main + `chat_fallback`), writes the server into that CLI's user-level MCP config
    and auto-approves its allowed tools. Provider-specific formats live in `host/providers/<name>/mcp.py`:
@@ -162,7 +162,7 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | yes | lowercase letters and digits, parts joined by one `_` or `-` (`seats-aero`), max 31; same as the directory. Tools appear as `mcp__<name>__<tool>` |
+| `name` | yes | lowercase letters and digits, parts joined by one `_` or `-` (`seats-aero`), max 25 (its user is `ra-mcp-<name>`); same as the directory. Tools appear as `mcp__<name>__<tool>` |
 | `description` | yes | one line for people |
 | `enabled` | yes | `false`: not installed or registered; removed from every account where we registered it |
 | `runtime` | yes | `node`, `python` or `remote` |
@@ -219,11 +219,26 @@ assumes both can be hostile:
 - **No install-time code.** `npm ci --ignore-scripts` and wheels only: package install scripts never run.
   A `downloads` zip is checked against its pinned sha256 and only unpacked.
   Package managers run as `ra-mcp`, never root; the result is then owned by root and read-only.
-- **Separate, unprivileged user.** `ra-mcp` is a system user, not `agent`. The unit
-  (`host/systemd/ra-mcp@.service`) adds `NoNewPrivileges`, `ProtectSystem=strict` (no writable disk),
+- **One unprivileged user per server.** Each server runs as its own system user `ra-mcp-<name>` (the
+  template's `User=ra-mcp-%i`; `mcp_runtime.py install` creates it), not `agent` and not a user the servers
+  share: one server can't read another's state dir, its systemd credentials (systemd grants
+  `LoadCredential=` to the unit's user) or its processes. That's why names stop at 25 characters (Linux
+  user names stop at 32). `ra-mcp` is only the build user: package managers run as it, no server does.
+  Moving from the old shared `ra-mcp` user needs nothing by hand: the state dir keeps its path, and systemd
+  hands it (and everything in it, such as the browser's `home-line.json`) to the new user on the next start.
+  The unit (`host/systemd/ra-mcp@.service`) adds `NoNewPrivileges`, `ProtectSystem=strict` (no writable disk),
   `ProtectHome`, `InaccessiblePaths=/srv/agent /etc/remote-agent` (no agent home, logins, repos or
   secrets), `PrivateTmp`, `PrivateDevices`, no capabilities, a syscall filter, `MemoryMax` and restart limits,
-  and `IPAddressDeny` for the instance metadata endpoint (no host-role credentials).
+  and `IPAddressDeny` for the instance metadata endpoint (no host-role credentials) and for the tailnet
+  (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`: no unit reaches the owner's Mac, except the browser through
+  `ra-homeline`'s drop-in, see [Home line](#home-line-optional)).
+- **Loopback stays open (a known gap).** A server can still connect to other ports on 127.0.0.1: the other
+  MCP servers' endpoints and other local services. systemd can't express "only my own port": `IPAddressDeny=`
+  takes addresses, not ports, and filters both directions, so denying 127.0.0.1 would also drop the agent's
+  requests to the server's own port; and the server needs 127.0.0.53 for DNS. What limits the damage: no
+  MCP endpoint holds secrets, the browser's home-line relay needs a per-load password (below), and the
+  home line's budget and switch apply however `browser_open` is called. Closing it fully would take a
+  firewall rule per user (nftables `meta skuid`), not a systemd setting.
 - **Localhost only.** Every server listens on 127.0.0.1 (the bridge's `--host`; Node servers also get
   `host/mcp/localhost.mjs` preloaded, which forces 127.0.0.1 on any `listen()`). The host has no inbound ports
   anyway; `agentctl mcp status` warns if a port is open beyond localhost. Any local process can call the
@@ -594,7 +609,7 @@ only: no logins, no purchases.
 - **Unit limits**: `MemoryMax=700M` (`MemoryHigh=600M` throttles first), `CPUQuota=80%` (of 2 vCPUs),
   `TasksMax=512` (Chromium is many threads); Chromium gets `--renderer-process-limit=2` and a 256 MB V8
   heap. Chromium's own sandbox is off (it needs user namespaces, which the unit forbids); the systemd
-  sandbox (`ra-mcp` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) is the
+  sandbox (its own `ra-mcp-browser` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) is the
   boundary. `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
 
 ### Home line (optional)
@@ -613,7 +628,10 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
 - **Path**: a second `sandbox_net.Proxy` for that one load, with `upstream=` (the only change to
   `sandbox_net`; `ra-sandbox` passes neither it nor the browser's other options): the public-address check
   still runs on the host first, then each connection is a `CONNECT` through the Mac's proxy with a token. A
-  fresh Chromium context (its own proxy, same locked-down options), closed after the snapshot.
+  fresh Chromium context (its own proxy, same locked-down options), closed after the snapshot. The local
+  relay listens on a random 127.0.0.1 port for that one load and takes only that load's random credentials
+  (a new username and password each time, given to Chromium as Playwright's proxy `username`/`password`):
+  any other local process that finds the port gets `407`, and wrong credentials are refused and logged.
 - **Budget** (`home_line.py`, in the unit's state dir, kept across restarts; the agent can't write it): at
   most **2** automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
   session) and **5** per day (America/Los_Angeles). Charged before the load. Over budget: the result says
@@ -629,9 +647,10 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
   activity log (source `homeline`). The browser can't write it: it drops one file per event in its outbox,
   and `remote-agent-home-line.path` runs root's `ra-homeline --spool`.
 - **What the unit gets**: `ra-homeline --install` writes a drop-in `ra-mcp@browser.service.d/60-home-line.conf`
-  with `LoadCredential=home-line:…` (the Mac's address, port and token: only this unit can read it) and
-  `IPAddressAllow=<the Mac's Tailscale IP>/32` (the registry's `IPAddressDeny` covers `100.64/10`; this one
-  address is let through). Without setup there's no drop-in and the browser behaves exactly as before.
+  with `LoadCredential=home-line:…` (the Mac's address, port and token; systemd lets only the unit's own user
+  read it, and `ra-mcp-browser` is the browser's alone) and `IPAddressAllow=<the Mac's Tailscale IP>/32`
+  (every `ra-mcp@` unit denies the tailnet in the template; `IPAddressAllow=` wins, so this one address is let
+  through for the browser only). Without setup there's no drop-in and the browser behaves exactly as before.
 - **The Mac's side** (`laptop/home-proxy/home_proxy.py`, stdlib): listens only on the Mac's Tailscale
   address, takes only the host's Tailscale address and the token, `CONNECT` only, ports 80/443, and refuses
   every non-public destination after its own DNS lookup (`sandbox_net.resolve`: LAN, loopback, link-local,

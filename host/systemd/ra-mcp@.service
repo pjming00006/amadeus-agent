@@ -11,8 +11,10 @@ StartLimitBurst=5
 
 [Service]
 Type=simple
-User=ra-mcp
-Group=ra-mcp
+# Each server has its own system user (ra-mcp-<name>, created by mcp_runtime.py install): one server can't
+# read another's state, credentials (systemd grants LoadCredential= to the unit's user) or processes.
+User=ra-mcp-%i
+Group=ra-mcp-%i
 ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i
 Restart=on-failure
 RestartSec=10
@@ -51,6 +53,12 @@ SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # No instance metadata (IMDS): it would hand out the host role's credentials. Same as ra-app's units.
 IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+# No tailnet (the browser's home line to the owner's Mac): only ra-homeline's drop-in for ra-mcp@browser
+# allows the Mac's one address (IPAddressAllow= wins over these).
+IPAddressDeny=100.64.0.0/10 fd7a:115c:a1e0::/48
+# Loopback stays open: IPAddressDeny= filters by address only and in both directions, so denying 127.0.0.1
+# would also cut off the agent's requests to the server's own port; per-port rules aren't in systemd.
+# docs/MCP.md, Security model.
 UMask=0077
 
 [Install]
