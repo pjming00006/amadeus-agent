@@ -23,7 +23,7 @@ run, so they can't chain). A run whose whole reply is NO_UPDATE sends nothing (l
 "nothing changed" for follow-ups and tasks that report only changes.
 
 Forwarded email with an owner's note: lib/mail_turns.py queues ra-mail's spool files as task-like turns.
-A failed dev job: lib/job_failures.py queues one investigation turn (its Retry button: lib/bridge_controls.py).
+A failed dev job: lib/job_failures.py queues one investigation turn; owner decisions: lib/chat_decisions.py.
 
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
 queued/finished, the owner active), so `agentctl idle-check` can stop the host after
@@ -69,8 +69,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       pass them however the CLI supports (system prompt, instructions file)
     RA_CHAT_ID, RA_USER_ID, RA_AGENT   used by the agent-tasks and tg-send tools; RA_CHAT_ID is also kept
                       by sudo for the ra-* tools, whose approval requests go back to this chat
-                      (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns) by agent-dev
-    RA_TASK_KIND      "task" or "followup" (scheduled runs; agent-tasks: no follow-up chains), "jobfail"
+                      (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
+    RA_TASK_KIND      "task" or "followup" (scheduled runs; agent-tasks: no follow-up chains), "jobfail", "decision"
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
     RA_TRACE_ID       the request's trace id (lib/tracing.py): inherited by the agent's commands, kept by
                       sudo for the ra-* tools (their action events carry it)
@@ -90,7 +90,7 @@ import boto3
 
 import accounts  # same directory
 import agent_memory  # same directory
-import chat_album, chat_reactions  # noqa: E401  (same directory)
+import chat_album, chat_decisions, chat_reactions  # noqa: E401  (same directory)
 import chat_idle, chat_selection, conversations  # noqa: E401  (same directory)
 from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
 from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
@@ -283,9 +283,9 @@ def handle(tg, allowed, state, msg, turn=None):
     if task:
         run_task(tg, agents, msg, task, state, turn.lock, getattr(turn, "sent", None))
         return
-    if msg.get("mail") or msg.get("jobfail"):
-        return (job_failures if msg.get("jobfail") else mail_turns).run(sys.modules[__name__], tg, agents, msg,
-                                                                        state, turn.lock)
+    if msg.get("mail") or msg.get("jobfail") or msg.get(chat_decisions.KIND):
+        mod = chat_decisions if msg.get(chat_decisions.KIND) else job_failures if msg.get("jobfail") else mail_turns
+        return mod.run(sys.modules[__name__], tg, agents, msg, state, turn.lock)
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
         return
@@ -329,9 +329,8 @@ def handle(tg, allowed, state, msg, turn=None):
 
 
 def turn_kind(body):
-    """"task" for scheduled runs, forwarded-email turns and job investigations (never aborted by /new; the
-    task idle clock), else "chat"."""
-    return "task" if body.get("task") or body.get("mail") or body.get("jobfail") else "chat"
+    """"task" (never aborted by /new; task idle clock): scheduled, mail, jobfail and decision turns; else "chat"."""
+    return "task" if any(body.get(k) for k in ("task", "mail", "jobfail", chat_decisions.KIND)) else "chat"
 
 
 def current_selection(state, key):
@@ -734,8 +733,8 @@ class Bridge(Controls):
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
-                mail_turns.tick(self)
-                job_failures.tick(self)
+                for feature in (mail_turns, job_failures, chat_decisions):  # spooled turns, owner decisions
+                    feature.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001
                 log(f"poll error (retrying in {backoff} s): {e!r}")
@@ -871,7 +870,7 @@ class Bridge(Controls):
                     self.busy_since = None
                     body = item["body"]
                     task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else
-                                                job_failures.task_of(body))
+                                                job_failures.task_of(body) or chat_decisions.task_of(body))
                     self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
                                                      not self.pending, int(time.time())))
 
@@ -890,6 +889,7 @@ def main():
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None))
     bridge.start()
+    chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
     threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # new PR conflicts, start only
 

@@ -9,6 +9,8 @@ reading those secrets or running code the owner hasn't approved.
                                          read verbs run at once and print their (redacted) output;
                                          approve verbs run their dry run, then wait for the owner's tap
                                          in Telegram before the apply step runs with the dry run's code
+  sudo ra-app --notify-agent APP ...   (update or an approve verb) the chat bridge starts a turn in the asking
+                                       conversation once the owner decides and the step ran (chat_decisions.py)
   sudo ra-app APP put-file NAME --file PATH   give the app one of its declared input files (e.g. a review
                                        plan; read with the caller's own permissions; or `< PATH` on stdin)
   sudo ra-app --list-pending           requests waiting for the owner;  --discard ID  drops one
@@ -309,7 +311,7 @@ def record_activity(event, extra):
     subject = (f"update {app} to {sha}" if extra.get("type") == "update" or event == "pinned"
                else " ".join(x for x in (app, extra.get("verb") or "") if x))
     activity.from_audit("app", event, extra, extra.get("request"), subject,
-                        {"exit": extra.get("exit"), "type": extra.get("type")}, "ra-app")
+                        {"exit": extra.get("exit"), "type": extra.get("type"), "notify": extra.get("notify")}, "ra-app")
 
 
 def outcome(event, **extra):
@@ -1752,7 +1754,8 @@ def propose(meta, ttl):
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
-        outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
+        outcome("proposed", request=rid, hash=h, expires=meta["expires"], notify=True if NOTIFY else None,
+                **request_fields(meta))
         invoke_bot({"app_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
     except (OSError, Failed) as e:
         with Lock("pending"):
@@ -2373,8 +2376,14 @@ def trace_command(argv):
     return {"status": "app.status", "update": "app.update_request", "put-file": "app.put_file"}.get(verb, "app.run")
 
 
+NOTIFY = False  # --notify-agent: this run's request asks the bridge for a turn on the decision
+
+
 def run(argv, stdin=None):
+    global NOTIFY
     stdin = sys.stdin.buffer if stdin is None else stdin
+    NOTIFY = argv[:1] == ["--notify-agent"]
+    argv = argv[1:] if NOTIFY else argv
     if argv and argv[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0

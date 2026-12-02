@@ -106,6 +106,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
   lib/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
   lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
+  lib/chat_decisions.py your taps on the agent's requests (and deploy results) → a line for the asking conversation
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/task_alerts.py    emails you when a scheduled task fails (rate-limited); lib/task_schedule.py expands schedules
   lib/unattended_turn.py  one agent turn nobody watches (scheduled task, forwarded-email note): fallback, reply
@@ -1503,6 +1504,12 @@ host's half (`/srv/agent/activity/`) is written only by the root tools; the wake
 the Lambda (and the deploy build) can write and the host role can only read. No bodies, tokens or file contents,
 just ids, names and outcomes. Kept 400 days; costs cents a year. Details:
 [docs/ARCHITECTURE.md, "Activity log"](docs/ARCHITECTURE.md#activity-log).
+
+The conversation that asked for something also learns what you decided: its next turn starts with a line
+like `[19:49 owner cancelled task t4b6a: 'One time: tonight 22:00 …']`. No extra message, nothing is woken. A
+request made with `--notify-agent` (`ra-repo request`, `ra-app`), a failed deploy and a rollback start one turn
+in that conversation instead ("🔔 After your decision"; at most 6 a day). Details:
+[docs/ARCHITECTURE.md, "Owner decisions reach the agent"](docs/ARCHITECTURE.md#owner-decisions-reach-the-agent).
 
 ## Reading traces
 

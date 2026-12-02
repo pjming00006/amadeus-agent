@@ -136,6 +136,7 @@ Features:
 - 📧 email approval preview, ✉️ email sender setting (`/sendas`)
 - 📨 a turn started by a forwarded email with the owner's note, or by the owner's own email to the bot
   (`📨 Email from you`; its reply and conversation title)
+- 🔔 a turn started by the owner's decision on a request the agent asked to hear about (`--notify-agent`)
 - 📁 Google Drive share request
 - 📅 Google Calendar change request (`ra-calendar`: add, move or delete an event)
 - 🏠 the browser's home line (`/homeline`, its status, "Open … via the home line?" approvals)

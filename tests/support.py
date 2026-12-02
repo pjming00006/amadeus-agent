@@ -127,6 +127,15 @@ def _isolate_job_failures():
 _isolate_job_failures()
 
 
+def _isolate_chat_decisions():
+    import chat_decisions  # host/lib: any Bridge with an owner reads decisions after each poll
+
+    chat_decisions.DONE = JOB_FAILURES / "decisions.json"
+
+
+_isolate_chat_decisions()
+
+
 def point_traces(mod):
     """A loaded root tool writes its action events under TRACES (ra_common.trace.TRACE_DIR, set above)."""
     assert ra_common.trace.TRACE_DIR == os.path.join(TRACES, "actions")
