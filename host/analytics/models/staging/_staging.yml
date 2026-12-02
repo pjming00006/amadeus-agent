@@ -12,7 +12,7 @@ models:
         data_tests:
           - accepted_values:
               arguments:
-                values: [telegram, scheduled, mail, dev_job]
+                values: [telegram, scheduled, mail, jobfail, dev_job]
               config: {severity: warn}
       - name: provider
         data_tests: [not_null]
