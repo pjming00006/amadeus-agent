@@ -12,6 +12,8 @@ import socket
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -111,6 +113,68 @@ class UrlTest(unittest.TestCase):
             proxy.stop()
         self.assertEqual(len(refusals), 2)
         self.assertEqual(proxy.max_connections, core.PROXY_CONNECTIONS)
+        self.assertEqual(core.PROXY_CONNECTIONS, 256)
+        self.assertEqual(proxy.idle_timeout, core.PROXY_IDLE_SEC)
+        self.assertTrue(proxy.log_each_busy)
+
+    @mock.patch.object(core, "log", lambda msg: None)
+    @mock.patch.object(core, "PROXY_IDLE_SEC", 0.4)
+    @mock.patch.object(core, "PROXY_CONNECTIONS", 2)
+    def test_idle_tunnels_are_closed_and_free_their_slots(self):
+        """Chromium's pooled, idle CONNECT tunnels used to hold every slot until new hosts failed."""
+        up = socket.socket()
+        up.bind(("127.0.0.1", 0))
+        up.listen(8)
+        self.addCleanup(up.close)
+        upstream = []
+
+        def accept():
+            while True:
+                try:
+                    upstream.append(up.accept()[0])
+                except OSError:
+                    return
+        threading.Thread(target=accept, daemon=True).start()
+        refusals = []
+        proxy, port = core.start_proxy(refusals, resolver=lambda h, p: [(socket.AF_INET, up.getsockname())])
+        self.addCleanup(proxy.stop)
+
+        def tunnel():
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self.addCleanup(s.close)
+            s.sendall(b"CONNECT a.example.com:443 HTTP/1.1\r\n\r\n")
+            try:
+                return s, s.recv(200)
+            except ConnectionResetError:  # refused with our request unread: what Chromium sees
+                return s, b""
+
+        held = [tunnel() for _ in range(2)]
+        self.assertTrue(all(reply.startswith(b"HTTP/1.1 200") for _, reply in held))
+        s, reply = tunnel()  # full: closed at once, and the browser hears about it
+        self.assertEqual(reply, b"")
+        self.assertEqual(proxy.busy, 1)
+        self.assertTrue(any("connection limit" in r for r in refusals), refusals)
+        for s, _ in held:  # idle for PROXY_IDLE_SEC: the proxy closes them
+            self.assertEqual(s.recv(1), b"")
+        for _ in range(50):
+            if proxy.idle_closed == 2:
+                break
+            time.sleep(0.05)
+        self.assertEqual(proxy.idle_closed, 2)
+        s, reply = tunnel()
+        self.assertTrue(reply.startswith(b"HTTP/1.1 200"), reply)
+        s.sendall(b"x")  # traffic keeps a tunnel open past the idle time
+        for _ in range(4):
+            time.sleep(0.2)
+            s.sendall(b"x")
+        upstream[-1].settimeout(2)
+        got = b""
+        while len(got) < 5:
+            got += upstream[-1].recv(10)
+        self.assertEqual(got, b"xxxxx")  # all relayed: the tunnel was never cut
+        refusals.clear()
+        tunnel(), tunnel()  # full again: logged again, not only the first time ever
+        self.assertTrue(any("connection limit" in r for r in refusals), refusals)
 
 
 class FieldAndClickTest(unittest.TestCase):
@@ -363,6 +427,7 @@ class FakePlaywright:
 
 class FakeProxy:
     stopped = False
+    busy = 0
 
     def stop(self):
         self.stopped = True
@@ -451,6 +516,33 @@ class SessionTest(unittest.TestCase):
             r = FakeRoute(url, rtype, nav, method)
             asyncio.run(handler(r))
             self.assertEqual(r.result[0], want, url)
+
+    def test_a_full_proxy_is_named_not_a_generic_reset(self):
+        self.call(self.s.open, "https://example.com/")
+        page, proxy = self.s.page, self.proxies[0]
+
+        async def reset(url, wait_until=None, timeout=None):
+            proxy.busy += 1
+            raise RuntimeError("Page.goto: net::ERR_CONNECTION_RESET at https://onthesnow.example/")
+        page.goto = reset
+        out = self.call(self.s.open, "https://onthesnow.example/")
+        self.assertIn(f"limit of {core.PROXY_CONNECTIONS} open connections", out)
+        self.assertIn("browser_close", out)
+
+        async def partial(url, wait_until=None, timeout=None):
+            proxy.busy += 1
+            page.url = url
+            return FakeResponse(200)
+        page.goto = partial
+        out = self.call(self.s.open, "https://example.com/ads")
+        self.assertIn("Widget", out)
+        self.assertIn("connection limit was reached", out)
+
+        async def fine(url, wait_until=None, timeout=None):  # an earlier call's refusals don't count
+            page.url = url
+            return FakeResponse(200)
+        page.goto = fine
+        self.assertNotIn("connection limit", self.call(self.s.open, "https://example.com/"))
 
     def test_refused_urls_never_start_the_browser(self):
         out = self.call(self.s.open, "http://169.254.169.254/latest/meta-data/")
