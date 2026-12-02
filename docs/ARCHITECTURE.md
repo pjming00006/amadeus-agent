@@ -2418,10 +2418,22 @@ merges and web edits pass, pushed commits don't. Which commits:
 - **Forward deploy** (target descends from `last-sha`): every commit on the target's first-parent line since
   `last-sha`, not just the tip, because a commit pushed to `main` becomes the first parent of the next merge. A
   merge's second-parent side is the PR you reviewed and isn't checked commit by commit.
-- **Redeploy or rollback** (target is `last-sha` or its ancestor): the target itself. What came before it was
-  checked when `last-sha` was deployed.
-- **`main` rewritten** (neither): every first-parent commit since the merge base.
-- **First deploy, or `last-sha` not in the repo:** the target itself.
+- **Redeploy or rollback** (target is `last-sha` or on its first-parent line): the target itself. What came
+  before it was checked when `last-sha` was deployed. A commit inside a merged PR (off that line) is refused.
+- **First deploy** (no `last-sha` parameter): the target itself. `deploy.sh` treats only SSM's
+  `ParameterNotFound` as a first deploy; any other error reading `last-sha` stops the build.
+
+It fails closed when `main` was rewritten. The write deploy key can force-push `main` to a history without
+`last-sha`; the next PR you merge is then a web-flow commit whose first parent nobody checked. So with
+`last-sha` set, the build fetches it from GitHub if the clone lacks it, and refuses (Telegram says why) when it's
+still missing or `main` no longer contains it. Then: review `main`, deploy from the laptop (`make deploy`), and
+run `make deploy-mark SHA=<sha>` (laptop-only: records that commit as `last-sha`, so Telegram deploys check from
+there again). The `/deploy` overview says it will refuse and shows no buttons in that case.
+
+GitHub's "update branch" (`PUT /pulls/<n>/update-branch`) also makes web-flow-signed merge commits. GitHub
+lists it under *Pull requests: write*, so the PR token can call it on an agent PR; an App needs Contents write
+too, which ours lacks. Such a commit lands on the PR branch with the agent's commit as its first parent, so
+moving `main` onto it still puts that unsigned first parent on the line the check walks: refused.
 
 The check is offline (git + gpg, no GitHub API, token or rate limit); the API's `verification.verified` would
 mean trusting a token-authenticated answer instead of the pinned keys. A refused build fails at the stage

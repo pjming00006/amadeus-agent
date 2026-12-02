@@ -149,6 +149,37 @@ class DeployTest(unittest.TestCase):
         # Only the first-parent line counts: a PR's own commits (second parents) are what you merged.
         self.assertEqual(deploy.not_merged_on_github([c(HEAD, LAST, True), c("3" * 40, LAST, False)], HEAD), [])
 
+    def test_overview_on_a_rewritten_main_has_no_buttons(self):
+        """check-commits.sh refuses while main lacks last-sha: no tap may offer it (finding H2)."""
+        import urllib.error
+        for status in ("behind", "diverged", 404):
+            if status == 404:
+                def gone(path, token, orig=self.gh.get):
+                    if path.startswith("compare/"):
+                        raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+                    return orig(path, token)
+                deploy.github_get = gone
+            else:
+                self.gh.compare = {"status": status, "ahead_by": 1, "commits": [commit(HEAD, "x")]}
+            r = self.reply()
+            self.assertNotIn("reply_markup", r, status)
+            self.assertIn("⚠️ Main was rewritten: it no longer contains the last deploy (bbbbbbb).", r["text"])
+            self.assertIn("/deploy will refuse it.", r["text"])
+            self.assertIn("make deploy-mark SHA=&lt;sha&gt;", r["text"])
+            self.assertNotIn("Not merged on GitHub", r["text"])
+
+    def test_overview_raises_other_compare_errors_to_the_fallback(self):
+        import urllib.error
+
+        def broken(path, token, orig=self.gh.get):
+            if path.startswith("compare/"):
+                raise urllib.error.HTTPError(path, 500, "Server Error", {}, None)
+            return orig(path, token)
+        deploy.github_get = broken
+        r = self.reply()
+        self.assertNotIn("reply_markup", r)
+        self.assertIn("GitHub lookup failed (HTTPError)", r["text"])
+
     def test_overview_without_previous_deploy(self):
         del SSM.params["/agent-deploy/last-sha"]
         r = self.reply()

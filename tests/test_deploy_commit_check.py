@@ -2,10 +2,13 @@
 
 A temporary repo and a throwaway GPG key stand in for GitHub's web-flow key: "web merges" are commits by
 GitHub <noreply@github.com> signed with it; "pushed" commits are the agent's own, unsigned. Needs git and
-gpg (skipped without them); no network.
+gpg (skipped without them); no network. Fails closed when main was rewritten (finding H2): last-sha missing
+or no longer on main, a rollback off its first-parent line, and deploy.sh's SSM read (only ParameterNotFound
+means "first deploy").
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -88,10 +91,11 @@ class CommitCheckTest(unittest.TestCase):
         self.git("merge", "-q", "--no-ff", "-m", f"Merge {branch_subject}", branch, env=GITHUB, key="github")
         return self.git("rev-parse", "HEAD")
 
-    def check(self, target, last="", allowed="", keyring="github"):
+    def check(self, target, last="", allowed="", keyring="github", main="main", cwd=None):
         env = {**os.environ, "ALLOWED": allowed}
         env.pop("GNUPGHOME", None)
-        p = run(["bash", str(CHECK), self.keys[keyring][2], target, last], cwd=self.repo, env=env, check=False)
+        p = run(["bash", str(CHECK), self.keys[keyring][2], target, last, main], cwd=cwd or self.repo, env=env,
+                check=False)
         return p.returncode, p.stdout.strip().splitlines()
 
     # --- forward deploys ---
@@ -154,26 +158,99 @@ class CommitCheckTest(unittest.TestCase):
         self.assertEqual((rc, out), (0, ["Merged on GitHub: the commit itself (rollback)"]))
         self.assertEqual(self.check(bad, last), (1, [f"{bad[:7]} pushed"]))
 
+    def test_rollback_off_the_first_parent_line_is_refused(self):
+        self.web_commit("base")
+        last = self.web_merge("feature")
+        pr_side = self.git("rev-parse", f"{last}^2")  # a commit inside the merged PR
+        rc, out = self.check(pr_side, last)
+        self.assertEqual(rc, 3)
+        self.assertEqual(out[0], f"{pr_side[:7]} isn't on main's first-parent line before the last deploy "
+                                 f"({last[:7]}).")
+        self.assertIn("make deploy", out[1])
+
+    def test_pr_side_commit_merged_after_the_last_deploy_is_refused(self):
+        base = self.web_commit("base")
+        self.git("checkout", "-q", "-b", "pr")
+        with open(os.path.join(self.repo, "g"), "w") as f:
+            f.write("side")
+        self.git("add", "g")
+        self.git("commit", "-q", "-m", "written before the last deploy")
+        side = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "main")
+        last = self.web_commit("deployed")
+        self.git("merge", "-q", "--no-ff", "-m", "Merge pr", "pr", env=GITHUB, key="github")
+        self.assertNotEqual(base, side)
+        self.assertEqual(self.check(side, last)[0], 3)
+
     def test_redeploy_checks_the_target_itself(self):
         last = self.web_commit("merge")
         self.assertEqual(self.check(last, last), (0, ["Merged on GitHub: the commit itself (redeploy)"]))
 
-    def test_first_deploy_or_unknown_last_checks_the_target(self):
+    def test_first_deploy_checks_the_target(self):
         self.pushed("old history")
         head = self.web_commit("merge")
-        self.assertEqual(self.check(head)[0], 0)
-        self.assertEqual(self.check(head, "e" * 40)[0], 0)
+        self.assertEqual(self.check(head), (0, ["Merged on GitHub: the commit itself (first deploy)"]))
         bad = self.pushed("pushed")
         self.assertEqual(self.check(bad), (1, [f"{bad[:7]} pushed"]))
 
-    def test_rewritten_main_checks_from_the_merge_base(self):
+    def test_missing_last_is_refused(self):
+        """last-sha set but nowhere (not in the clone, not on origin): fail closed, not "first deploy"."""
+        head = self.web_commit("merge")
+        rc, out = self.check(head, "e" * 40)
+        self.assertEqual(rc, 3)
+        self.assertEqual(out, ["main was rewritten: the last deploy (eeeeeee) is gone from GitHub.",
+                               "Review main, then deploy from the laptop (make deploy) and run make deploy-mark "
+                               "SHA=<sha>."])
+        self.assertEqual(self.check(head, "not-a-sha")[0], 3)
+        self.assertEqual(self.check(head, "--upload-pack=touch x")[0], 3)
+
+    def test_rewritten_main_is_refused(self):
+        """The H2 attack: main force-pushed without last-sha, then a web merge on top of the pushed commit."""
         base = self.web_commit("base")
         last = self.web_commit("deployed, then dropped from main")
         self.git("reset", "-q", "--hard", base)
-        bad = self.pushed("force-pushed")
-        head = self.web_commit("merge")
+        self.pushed("force-pushed")
+        head = self.web_merge("any PR")  # signed by GitHub; its first parent is the pushed commit
         rc, out = self.check(head, last)
-        self.assertEqual((rc, out), (1, [f"{bad[:7]} force-pushed"]))
+        self.assertEqual(rc, 3)
+        self.assertEqual(out[0], f"main was rewritten: it no longer contains the last deploy ({last[:7]}).")
+        # Even when the target itself is on the old line: main is what counts.
+        self.assertEqual(self.check(base, last)[0], 3)
+
+    def test_main_reset_behind_the_last_deploy_is_refused(self):
+        good = self.web_commit("good")
+        last = self.web_commit("deployed")
+        self.git("reset", "-q", "--hard", good)
+        self.assertEqual(self.check(good, last)[0], 3)
+
+    def clone(self, *args):
+        """A clone of self.repo (as origin); the check runs in it like deploy.sh's /tmp/src."""
+        dest = tempfile.mkdtemp(dir=self.tmp)
+        run(["git", "clone", "-q", *args, f"file://{self.repo}", dest])
+        return dest
+
+    def test_last_only_on_origin_is_fetched(self):
+        """A shallow clone lacks last-sha: the check fetches it (with history) instead of skipping it."""
+        last = self.web_commit("deployed")
+        self.web_merge("feature one")
+        head = self.web_merge("feature two")
+        src = self.clone("--depth", "1", "--no-single-branch")
+        self.assertNotEqual(run(["git", "cat-file", "-e", f"{last}^{{commit}}"], cwd=src, check=False).returncode, 0)
+        rc, out = self.check(head, last, main="origin/main", cwd=src)
+        self.assertEqual((rc, out), (0, [f"Merged on GitHub: every commit since {last[:7]}"]))
+
+    def test_last_fetched_from_another_ref_but_not_on_main_is_refused(self):
+        """Branches holding last-sha deleted, but GitHub still serves it (e.g. refs/pull/*): still not on main."""
+        base = self.web_commit("base")
+        last = self.web_commit("deployed")
+        self.git("update-ref", "refs/pull/1/head", last)
+        self.git("reset", "-q", "--hard", base)
+        head = self.web_commit("merge")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        src = self.clone()
+        rc, out = self.check(head, last, main="origin/main", cwd=src)
+        self.assertEqual(rc, 3)
+        self.assertEqual(out[0], f"main was rewritten: it no longer contains the last deploy ({last[:7]}).")
 
     # --- the vendored keys ---
 
@@ -195,6 +272,49 @@ class CommitCheckTest(unittest.TestCase):
         deploy = (DEPLOYER / "deploy.sh").read_text()
         self.assertIn("bash /tmp/check-commits.sh /tmp/web-flow.gpg", deploy)
         self.assertLess(deploy.index("check-commits.sh"), deploy.index('stage="installing terraform"'))
+        self.assertIn('/tmp/web-flow.gpg "$full" "$last" origin/main)', deploy)
+        # Exit 3 (main rewritten) stops the deploy with check-commits.sh's own reason.
+        self.assertRegex(deploy, r'elif \[ "\$rc" -eq 3 \]; then\n  detail=\$check.*\n  exit 1')
+
+
+class ReadLastTest(unittest.TestCase):
+    """deploy.sh's read_last: empty last-sha only on ParameterNotFound; any other SSM error stops the deploy."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ra-deploy-last-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        src = (DEPLOYER / "deploy.sh").read_text()
+        funcs = [re.search(r"^param\(\) \{.*?\}$", src, re.M | re.S)[0],
+                 re.search(r"^read_last\(\) \{\n.*?\n\}$", src, re.M | re.S)[0]]
+        self.script = "set -euo pipefail\n" + "\n".join(funcs) + '\nread_last; printf "last=[%s]" "$last"\n'
+        # deploy.sh's call site exits on failure (with a reason for the result message).
+        self.assertRegex(src, r"(?s)\nread_last \|\| \{ detail=\"Can't read the last deploy from SSM.*?exit 1; \}")
+
+    def run_with(self, aws_body):
+        aws = os.path.join(self.tmp, "aws")
+        with open(aws, "w") as f:
+            f.write("#!/bin/sh\n" + aws_body)
+        os.chmod(aws, 0o755)
+        env = {**os.environ, "PATH": f"{self.tmp}:{os.environ['PATH']}", "PARAM_PREFIX": "/d"}
+        return subprocess.run(["bash", "-c", self.script], env=env, capture_output=True, text=True)
+
+    def test_value(self):
+        p = self.run_with('[ "$4" = /d/last-sha ] && echo ' + "a" * 40)
+        self.assertEqual((p.returncode, p.stdout), (0, f"last=[{'a' * 40}]"))
+
+    def test_missing_last_is_a_first_deploy(self):
+        p = self.run_with("echo 'An error occurred (ParameterNotFound) when calling the GetParameter "
+                          "operation: ' >&2; exit 254")
+        self.assertEqual((p.returncode, p.stdout), (0, "last=[]"))
+
+    def test_ssm_error_fails(self):
+        for err in ("An error occurred (AccessDeniedException) when calling the GetParameter operation: no",
+                    "An error occurred (ThrottlingException) when calling the GetParameter operation: Rate exceeded",
+                    "Could not connect to the endpoint URL"):
+            p = self.run_with(f"echo '{err}' >&2; exit 254")
+            self.assertNotEqual(p.returncode, 0, err)
+            self.assertEqual(p.stdout, "")
+            self.assertIn(err, p.stderr)
 
 
 if __name__ == "__main__":

@@ -294,6 +294,7 @@ Check after a day: `aws ec2 describe-snapshots --owner-ids self --filters Name=t
 | `make telegram-setup` / `make wake-shortcut` | Phone wake setup (see below) |
 | `make deploy-key` / `make deploy-sync` | Telegram `/deploy` setup (see below) |
 | `make deploy-allow SHA="<sha> ..."` | Let commits not merged on GitHub through Telegram `/deploy` (see below) |
+| `make deploy-mark SHA=<sha>` | After a laptop deploy of a rewritten `main`: Telegram `/deploy` checks commits from `<sha>` on |
 
 From your phone you can also start/stop the instance in the AWS Console app.
 
@@ -345,8 +346,11 @@ How it stays safe when the agent writes the code:
   the last deploy must be made by GitHub itself (committer `GitHub <noreply@github.com>`, signed with GitHub's
   web-flow key, kept in `terraform/modules/deployer/web-flow.gpg`). The Merge button does that; a `git push` can't,
   and the GitHub App and PR token have no Contents write, so the agent can't merge. Not just the tip: a commit
-  pushed to `main` becomes the first parent of your next merge. A rollback or redeploy checks the target commit;
-  the first deploy checks only the target. Refused deploys name the commits (`/deploy` also warns about them).
+  pushed to `main` becomes the first parent of your next merge. A rollback or redeploy checks the target commit
+  (rollbacks only to commits on `main`'s first-parent line); the first deploy checks only the target. Refused
+  deploys name the commits (`/deploy` also warns about them). If `main` was rewritten (it no longer contains the
+  last deploy, or the last deploy can't be read), Telegram `/deploy` refuses: review `main`, deploy from the
+  laptop (`make deploy`), then `make deploy-mark SHA=<sha>` so Telegram deploys check from that commit on.
   To ship your own direct pushes, review them and run `make deploy-allow SHA="<sha> ..."` (no `SHA` clears the
   list); `make deploy` from the laptop isn't checked. Optional extra layer on GitHub Pro or a public repo: a
   ruleset or branch protection on `main` that blocks direct pushes.
