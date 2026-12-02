@@ -85,6 +85,20 @@ log() { printf '[agentctl] %s\n' "$*" >&2; }
 die() { log "error: $*"; exit 1; }
 need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo agentctl $1)"; }
 
+# Every apt-get the host runs goes through here: needrestart only lists (never restarts) services
+# with stale libraries, so an install can't restart the job worker mid-job (lib/needrestart.conf
+# covers apt runs that don't come through here, e.g. unattended-upgrades). Same env as
+# lib/mcp_runtime.py APT_ENV.
+apt_get() { NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
+
+# lib/needrestart.conf -> NEEDRESTART_CONF: needrestart never restarts remote-agent*, ra-mcp@* or
+# ra-app-* units. Installed before any apt run of the deploy.
+NEEDRESTART_CONF=/etc/needrestart/conf.d/remote-agent.conf
+ensure_needrestart_conf() {
+  install -d -m 755 "$(dirname "$NEEDRESTART_CONF")"
+  install -m 644 "$RA_ROOT/lib/needrestart.conf" "$NEEDRESTART_CONF"
+}
+
 refresh_config() {
   # Capture into a variable: the snap-packaged aws CLI writes nothing when its
   # stdout is redirected straight to a file (pipes and $(...) work).
@@ -472,7 +486,7 @@ EOF
 }
 
 ensure_bwrap() {
-  dpkg -s bubblewrap >/dev/null 2>&1 || apt-get install -y -q bubblewrap >/dev/null
+  dpkg -s bubblewrap >/dev/null 2>&1 || apt_get install -y -q bubblewrap >/dev/null
   [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] || return 0
   if ! command -v apparmor_parser >/dev/null 2>&1; then
     log "warning: user namespaces are restricted but apparmor_parser is missing; bwrap sandboxes won't work"
@@ -498,7 +512,7 @@ ensure_bwrap() {
 #   memory/pids/cpu) so `systemd-run --user --scope` can put each run in a MemoryMax/TasksMax cgroup;
 #   without it ra-sandbox falls back to per-process rlimits.
 ensure_sandbox() {
-  dpkg -s build-essential >/dev/null 2>&1 || apt-get install -y -q build-essential >/dev/null ||
+  dpkg -s build-essential >/dev/null 2>&1 || apt_get install -y -q build-essential >/dev/null ||
     log "warning: installing build-essential failed; native builds in ra-sandbox won't work"
   [ -f "/var/lib/systemd/linger/$AGENT_USER" ] || loginctl enable-linger "$AGENT_USER" ||
     log "warning: loginctl enable-linger $AGENT_USER failed; ra-sandbox uses rlimits instead of a cgroup"
@@ -641,14 +655,15 @@ cmd_install() {
     *) die "usage: agentctl install [--now]" ;;
   esac
   local before; before=$(fingerprint)
+  ensure_needrestart_conf
   refresh_config
   set_hostname
   # python3-jwt + python3-cryptography: dev jobs sign GitHub App JWTs (lib/dev_jobs.py).
   dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
-    apt-get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
+    apt_get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
   # rsync: the memory backup (lib/memory-backup.sh).
-  dpkg -s make python3-venv rsync >/dev/null 2>&1 || apt-get install -y -q make python3-venv rsync >/dev/null
+  dpkg -s make python3-venv rsync >/dev/null 2>&1 || apt_get install -y -q make python3-venv rsync >/dev/null
   ensure_bwrap
   ensure_sandbox
   # Every host/bin tool on PATH, except agentctl (linked by cloud-init) and ROOT_TOOLS

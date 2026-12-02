@@ -197,6 +197,17 @@ def run(argv, **kw):
     subprocess.run(argv, check=True, **kw)
 
 
+# needrestart lists services with stale libraries but never restarts them (an install here once restarted
+# the dev-job worker mid-job); lib/needrestart.conf excludes our units too. Same env as agentctl's apt_get.
+APT_ENV = {"NEEDRESTART_MODE": "l", "DEBIAN_FRONTEND": "noninteractive"}
+
+
+def apt_get(*args, check=True):
+    """apt-get args (root) with APT_ENV, output dropped; returns the exit code when check=False."""
+    return subprocess.run(["apt-get", *args], check=check, stdout=subprocess.DEVNULL,
+                          env=dict(os.environ, **APT_ENV)).returncode
+
+
 def as_user(argv, cwd, extra_env=None):
     """argv as the ra-mcp user with a minimal environment (package managers: never as root)."""
     env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd / ".home"), "LANG": "C.UTF-8"}
@@ -219,7 +230,7 @@ def ensure_user():
 def ensure_packages():
     """libatomic1: Node's arm64 build links it; Ubuntu's minimal images don't ship it."""
     if subprocess.run(["dpkg", "-s", "libatomic1"], capture_output=True).returncode != 0:
-        run(["apt-get", "install", "-y", "-q", "libatomic1"], stdout=subprocess.DEVNULL)
+        apt_get("install", "-y", "-q", "libatomic1")
 
 
 def sha256_file(path):
@@ -289,11 +300,10 @@ def ensure_apt(packages):
     if not missing:
         return
     log(f"installing Ubuntu packages: {' '.join(missing)}")
-    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-    argv = ["apt-get", "install", "-y", "-q", "--no-install-recommends", *missing]
-    if subprocess.run(argv, stdout=subprocess.DEVNULL, env=env).returncode != 0:
-        run(["apt-get", "update", "-q"], stdout=subprocess.DEVNULL, env=env)
-        run(argv, stdout=subprocess.DEVNULL, env=env)
+    args = ("install", "-y", "-q", "--no-install-recommends", *missing)
+    if apt_get(*args, check=False) != 0:
+        apt_get("update", "-q")
+        apt_get(*args)
 
 
 def unpack_zip(zip_path, dest):
