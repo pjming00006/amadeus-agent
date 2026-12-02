@@ -173,7 +173,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, files, history  # noqa: E402
+from ra_common import activity, approval, files, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.text import BIDI_CONTROLS, size_text  # noqa: E402
@@ -1074,6 +1074,9 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
                 "sender": mode, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
+        chat = approval.request_chat()
+        if chat is not None:
+            meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
         h = draft_hash(meta)
         preview = render_preview(meta, h)
         write_private(draft_file(did, "eml"), raw)
@@ -1082,7 +1085,7 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
         log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
                   sender=mode, expires=meta["expires"], **({"from": addr} if addr else {}),
                   **({"attachments": meta["attachments"]} if attachments else {}))
-        invoke_bot({"email_proposal": {"id": did, "hash": h, "text": preview}})
+        invoke_bot({"email_proposal": approval.with_chat({"id": did, "hash": h, "text": preview}, chat)})
     except (OSError, Failed) as e:
         with Lock("email-pending"):
             for kind in ("json", "eml"):
@@ -1279,7 +1282,7 @@ def apply_approval(token, now=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed, did = 0, "❌ Email not sent", None
+    code, failed, did, chat = 0, "❌ Email not sent", None, None
     trace("email.approval")
     try:
         try:
@@ -1288,6 +1291,7 @@ def cmd_approval(stdin):
             raise Refused("not a well-formed approval") from None
         if isinstance(token, dict) and isinstance(token.get("id"), str) and DRAFT_ID.fullmatch(token["id"]):
             did = token["id"]  # for the log only: which draft a refused tap named (--history)
+            chat = approval.stored_chat(token, draft_file, read_private)
         if isinstance(token, dict) and "act" in token:  # a /sendas tap (its own shape and signing domain)
             failed = "❌ Sender not changed"
             text = apply_sendas(token)
@@ -1308,7 +1312,7 @@ def cmd_approval(stdin):
         trace(reason=trace_reason(e))
     notified = True
     try:
-        invoke_bot({"email_notice": {"text": text}})
+        invoke_bot({"email_notice": approval.with_chat({"text": text}, chat)})
     except Failed:
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
