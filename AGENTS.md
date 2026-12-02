@@ -85,8 +85,9 @@ host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Teleg
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
 host/lib/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
                             fallback on the same account, NO_UPDATE, labeled reply, parked conversation
-host/lib/mail_turns.py      forwarded email with an owner's note -> one task-like bridge turn: reads ra-mail's spool
-                            (/srv/agent/mail-turns, root:agent), done-state, prompt from lib/mail-turn.md
+host/lib/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
+                            turn: reads ra-mail's spool (/srv/agent/mail-turns, root:agent), done-state, prompt from
+                            lib/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
 host/lib/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/job-failure.md; per-job/per-day caps; Retry button re-queues once
@@ -136,7 +137,8 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
                             forwards from the bot Gmail, mark them read; own gmail.modify token, one allowlisted
                             request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
                             (root only, systemd/remote-agent-mail-archive.timer: every 15 min + after boot) archives
-                            them as the agent to ~/mail/archive/ and spools noted ones for lib/mail_turns.py
+                            them as the agent to ~/mail/archive/ and spools noted ones (and refusal heads-ups) for
+                            lib/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
