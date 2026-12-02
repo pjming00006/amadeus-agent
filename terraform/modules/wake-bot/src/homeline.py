@@ -2,7 +2,8 @@
 
 The home line lets the host's browser retry a page a site blocked once through a small proxy on the owner's Mac
 (docs/MCP.md "Home line"). Only the owner may switch it on: a typed /homeline on|off reaches this function through
-the webhook (its secret and the user allowlist are checked by handler.handle_telegram), is signed here with the
+the webhook (its secret and the user allowlist are checked by handler.handle_telegram; on|off only from the owner,
+email_approval.is_owner), is signed here with the
 approval key (email_approval.approval_key, its own signing domain SWITCH_DOMAIN) and queued for the host like a
 chat message (waking it); the chat bridge hands it to `sudo -n ra-homeline --approval`, which checks the signature,
 that it's newer than the last change and that its nonce is new, sets the switch and replies. The agent, with the
@@ -24,7 +25,7 @@ import time
 
 import activity
 import handler as h
-from email_approval import APPROVAL_TTL, approval_key
+from email_approval import APPROVAL_TTL, approval_key, is_owner
 from tgfmt import notice
 
 SWITCH_DOMAIN = "ra-homeline-switch/v1"
@@ -59,6 +60,10 @@ def cmd_homeline(text, chat_id, user_id):
             return h.http(200, "ok")  # the bridge answers within seconds
         return h.telegram_reply(chat_id, notice(TITLE, ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
                                                 "The switch is kept on the host; nothing is opened while it's off."))
+    if not is_owner(user_id):  # the switch is the owner's alone, like every approval
+        activity.record("homeline", mode, "refused", None, h.who(user_id), f"/homeline {mode}",
+                        {"reason": "not the owner"})
+        return h.telegram_reply(chat_id, notice("⛔ Not allowed", "Only the owner can switch the home line."))
     key = approval_key()
     if not key or not str(user_id).isdigit():
         activity.record("homeline", mode, "failed", None, h.who(user_id), f"/homeline {mode}",

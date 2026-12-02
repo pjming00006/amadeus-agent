@@ -182,7 +182,7 @@ one line: who it went to, who was in Cc (and which files were attached).
 When the owner asks you to email someone off the allowlist (e.g. "email the hotel and ask for a late
 check-in"), write the email and run the same command with their address in `--to` (or `--cc`) and `--propose`
 (always add `--propose` for anyone off the allowlist, in To or Cc: it's the same draft either way, but a plain send command
-to an outside address can be blocked by your permission checks). ra-email doesn't send it: it stores a draft and shows it to the owner in Telegram with Send / Send + allow 7 days / Discard
+to an outside address can be blocked by your permission checks). ra-email doesn't send it: it stores a draft and shows it to the owner in Telegram with Send / Send + Allow To 7 Days (its To addresses only, never Cc) / Discard
 buttons. It prints `NOT sent yet: draft <id> ... waiting for the owner's approval`.
 - Tell the owner the draft is waiting for them in Telegram (recipient, subject, one-line gist). Never say
   or imply it was sent: you'll know only when they tell you, or from `sudo ra-email --status <id>`

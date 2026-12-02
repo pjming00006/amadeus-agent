@@ -515,10 +515,12 @@ class LambdaCallbackTest(unittest.TestCase):
         h.instance = lambda: {"State": {"Name": "running"}}
         h.telegram_api = lambda method, **kw: self.api.append((method, kw))
 
-    def tap(self, data, user=USER):
+    def tap(self, data, user=USER, label=None):
+        label = label or ("Wait" if data == "chat:wait" else "Continue with codex")
         return self.h.handle_chat_callback({
             "id": "cb1", "data": data, "from": {"id": int(user)},
-            "message": {"message_id": 7, "chat": {"id": 1}, "text": "claude hit its usage limit."}})
+            "message": {"message_id": 7, "chat": {"id": 1}, "text": "⏳ Usage limit reached\nAgent: claude",
+                        "reply_markup": {"inline_keyboard": [[{"text": label, "callback_data": data}]]}}})
 
     def test_continue_queues_a_fallback_command(self):
         r = self.tap("chat:fallback:codex")
@@ -537,6 +539,21 @@ class LambdaCallbackTest(unittest.TestCase):
             self.tap(data, user)
             self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.assertEqual(self.queued, [])
+
+    def test_look_alike_buttons_do_nothing(self):
+        """The agent has the bot token: a "Wait" label on a fallback button, or a fallback button under its
+        own message, queues nothing."""
+        self.tap("chat:fallback:codex", label="Wait")
+        self.tap("chat:fallback:codex", label="Continue with codexx")
+        self.h.handle_chat_callback({"id": "cb1", "data": "chat:fallback:codex", "from": {"id": int(USER)},
+                                     "message": {"message_id": 7, "chat": {"id": 1}, "text": "Lunch at noon?",
+                                                 "reply_markup": {"inline_keyboard": [[
+                                                     {"text": "Continue with codex",
+                                                      "callback_data": "chat:fallback:codex"}]]}}})
+        self.assertEqual(self.queued, [])
+        self.assertTrue(all(p["text"] == self.h.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
+        self.tap("chat:fallback:codex", label="Continue with codex (main)")
+        self.assertEqual(len(self.queued), 1)
 
     def test_webhook_routes_chat_prefix_but_not_task_buttons(self):
         h = self.h

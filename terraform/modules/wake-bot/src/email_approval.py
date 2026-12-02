@@ -2,8 +2,9 @@
 
 The host's root-only `ra-email` freezes such an email as a draft and asks this function to show it:
   {"email_proposal": {"id", "hash", "text", "chat"?}}  direct invoke: send `text` (the draft's preview, rendered
-                                               on the host) to the owner with Send / Send + allow 7 days /
-                                               Discard buttons ("email:<s|a|d>:<id>:<hash>")
+                                               on the host) to the owner with Send / Send + Allow To 7 Days /
+                                               Discard buttons ("email:<s|a|d>:<id>:<hash>"); "allow": false
+                                               (every To address is allowlisted already) leaves out the last one
   {"email_notice": {"text", "chat"?}}          direct invoke: the outcome after a send, for the owner
 
 A tap (handle_callback; the webhook secret and the user ID are already checked) on a button whose label is
@@ -46,11 +47,11 @@ own signing domain:
 
 Which chat (approval_chat): every proposal and notice may carry "chat", the Telegram chat the owner asked from
 (RA_CHAT_ID on the host; the tool stores it with the request so the outcome notice follows). The agent sets its own
-environment, so it's untrusted: the message goes there only if it's an allowlisted user's private chat, or a group
-with an allowlisted member and no one else but the bot (getChatMember, getChatMemberCount). Otherwise, or when a
-check fails, it goes to the owner's private chat (owner_chat); a group with other people in it gets a short notice
-that the approval went there, without any of the request. Taps count in either chat (handle_callback checks the
-tapper, not the chat).
+environment, so it's untrusted: the message goes there only if it's a group with the owner in it and no one else
+but the bot (getChatMember, getChatMemberCount). Otherwise (any private chat, even another allowlisted user's), or
+when a check fails, it goes to the owner's private chat (owner_chat); a group with other people in it gets a short
+notice that the approval went there, without any of the request. Only the owner's taps count (is_owner: the first
+ALLOWED_USER_IDS entry; other allowlisted users may chat, never approve), in either chat.
 
 Google Calendar changes (host/bin/ra-calendar: add, move or delete one event) the same way, in their own signing
 domain:
@@ -188,6 +189,13 @@ def owner_chat():
     return int(ids[0]) if ids else None
 
 
+def is_owner(user_id):
+    """Whether a tap (or a signed command) comes from the owner: approvals are theirs alone, not any allowlisted
+    user's (the owner's decision of 2026-12-02)."""
+    owner = owner_chat()
+    return owner is not None and str(user_id) == str(owner)
+
+
 MEMBER_STATUSES = {"creator", "administrator", "member"}
 OWNER_ONLY_GROUP = 2  # the owner and the bot
 
@@ -210,18 +218,18 @@ def is_member(chat, user_id):
 
 def approval_chat(asked):
     """Where a request from the chat `asked` (from the host: untrusted) is shown -> (chat, moved_from).
-    chat: `asked` if it's an allowlisted user's private chat, or a group holding an allowlisted user and the
-    bot only; else the owner's private chat (owner_chat, None when there is none). moved_from: the group the
+    chat: `asked` if it's a group holding the owner and the bot only; else the owner's private chat (owner_chat,
+    None when there is none). Never another user's private chat, allowlisted or not. moved_from: the group the
     request came from when it was moved because other people are in it (it gets a content-free notice).
     The one place that decides the target chat: guests in a group (later) would be decided here too."""
     owner = owner_chat()
     chat = asked if type(asked) is int else None
     if chat is None or chat == owner:
         return owner, None
-    if chat > 0:  # a private chat: its ID is the user's
-        return (chat, None) if str(chat) in h.ALLOWED_USER_IDS else (owner, None)
-    if not any(is_member(chat, uid) for uid in sorted(h.ALLOWED_USER_IDS) if uid.isdigit()):
-        print(f"chat {chat}: no allowlisted member; using the owner's private chat")
+    if chat > 0 or owner is None:  # a private chat (its ID is the user's) that isn't the owner's
+        return owner, None
+    if not is_member(chat, owner):
+        print(f"chat {chat}: the owner isn't a member; using the owner's private chat")
         return owner, None
     count = bot_result("getChatMemberCount", chat_id=chat)
     if type(count) is int and 0 < count <= OWNER_ONLY_GROUP:
@@ -259,8 +267,12 @@ def handle_proposal(req, kind="email"):
     chat, moved_from = approval_chat(req.get("chat"))
     if not chat:
         return {"ok": False, "error": "no Telegram user is allowlisted"}
+    # An email draft whose To addresses are all allowlisted already gets no "Send + Allow To" button
+    # (ra-email says so with "allow": false; the preview names the addresses it would allow).
+    rows = [row for row in k["buttons"] if not (kind == "email" and req.get("allow") is False
+                                                and any(letter == "a" for letter, _ in row))]
     buttons = [[{"text": label, "callback_data": f"{kind}:{letter}:{did}:{dh}"} for letter, label in row]
-               for row in k["buttons"]]
+               for row in rows]
     # No bold title: the tap checks the preview has only Telegram's automatic entities.
     r = h.telegram_send(chat, text, title=False, reply_markup={"inline_keyboard": buttons})
     if not (r or {}).get("ok"):
@@ -313,7 +325,7 @@ def handle_callback(cq, headers, kind="email"):
         print(f"{kind} callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
         print(f"rejected {kind} callback from {user_id}")
         record("refused", "not allowed")
         return answer(cq, "Not allowed.")
@@ -323,7 +335,8 @@ def handle_callback(cq, headers, kind="email"):
     # could put "Discard" on a send/share/approve button, or a button on a message of its own.
     labels = tapped_labels(msg, cq.get("data"))
     if (not isinstance(text, str) or not text or any((e or {}).get("type") not in AUTO_ENTITIES for e in entities)
-            or not labels or any(label != k["labels"][m[1]] for label in labels)):
+            or not labels or any(label not in (k["labels"][m[1]], k.get("old_labels", {}).get(m[1]))
+                                 for label in labels)):
         print(f"{kind} callback on a message that can't be a preview")
         record("refused", "not the request's own preview")
         return answer(cq, k["not_preview"])
@@ -361,8 +374,11 @@ def handle_homeline_callback(cq, headers):
 
 KINDS = {
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
-              "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow Recipients 7 Days")]],
-              "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing for 7 days…",
+              # "a" allows the To addresses only, the ones the preview lists (ra-email; never Cc).
+              "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow To 7 Days")]],
+              # Cards shown before the rename: same action, and the host allows To only for them too.
+              "old_labels": {"a": "Send + Allow Recipients 7 Days"},
+              "results": {"send": "Approved: sending…", "allow": "Approved: sending and allowing To for 7 days…",
                           "discard": "Discarding…"},
               "not_preview": "This message can't approve an email."},
     "drive": {"re": DRIVE_CALLBACK_RE, "actions": DRIVE_ACTIONS, "sign": sign_drive, "queue": "drive_approval",
@@ -446,7 +462,7 @@ def handle_sendas_callback(cq, headers):
         print("sendas callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
         print(f"rejected sendas callback from {user_id}")
         record("refused", "not allowed")
         return answer(cq, "Not allowed.")

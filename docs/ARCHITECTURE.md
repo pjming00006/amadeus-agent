@@ -558,7 +558,8 @@ flowchart LR
   base commit each PR was sent for; the same PR and base never twice; a PR that is clean, merged or closed
   again is forgotten.
 - **Taps.** `chat:sync:<card>:<N|all>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
-  (allowlisted user, strict pattern). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
+  (allowlisted user, strict pattern, and `chat_button_ok`: the button's own label under a conflicts card that
+  lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
   user again) and keeps the other PRs' buttons; Ignore queues nothing. Both are recorded with
   `record_activity` (the activity log of PR #76; until its `activity.py` is in the Lambda's `src/` the event
   is only printed to CloudWatch). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
@@ -604,7 +605,7 @@ flowchart LR
   `agent-tasks` (except `list`) refuse, so an investigation can't queue a job (no chains), and a job whose
   origin kind is `jobfail` is never spooled.
 - **Retry.** The reply (and any "not investigated" notice) has a `Retry` button (`chat:retry:<job id>`; the
-  Lambda queues `{"command": "retry_job"}`). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
+  Lambda queues `{"command": "retry_job"}` only for a `Retry` label under that job's `🛠 Job <id> failed` message). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
   same task, title, repo, agent, account, chat and origin; `--continue` its branch when `git ls-remote` finds
   it on origin, else a fresh job. Never automatic.
 
@@ -849,7 +850,7 @@ sequenceDiagram
   A->>R: sudo ra-email --to hotel@… --subject … (--body-file or stdin)
   R->>R: build the exact message (Cc + Reply-To you, explicit From: bot or alias), store<br/>pending/ID.eml + ID.json (root 0700), log "proposed" + hash
   R->>L: invoke {"email_proposal": id, hash, preview text, chat (RA_CHAT_ID)}
-  L->>T: preview + Send / Send + allow 7 days / Discard<br/>(in that chat if approval_chat allows, else your private chat)
+  L->>T: preview + Send / Send + Allow To 7 Days / Discard<br/>(in that chat if approval_chat allows, else your private chat)
   R-->>A: "NOT sent yet: draft ID waiting for approval"
   T->>L: tap (webhook secret, your user ID, the button's label is that action's own)
   L->>L: HMAC(approval key, id, hash, action, exp, sha256(text you saw), user)
@@ -868,11 +869,13 @@ sequenceDiagram
   the root tools (`env_keep`, like `RA_TRACE_ID`), and the tool stores it in the request
   (`ra_common.approval.request_chat` / `stored_chat`) and sends it as `"chat"` with the proposal and the notice.
   The agent can set any value, so the Lambda's `email_approval.approval_chat` (the one place that picks the
-  chat) uses it only if it's an allowlisted user's private chat, or a group where an allowlisted user is a member
-  (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else,
-  a missing chat or a failed check means the owner's private chat (the first allowlisted ID). A group with
-  other people in it gets a content-free "↪️ Approval sent to your private chat" notice. Taps count in either
-  chat: the callback checks the tapper's user ID, not the chat. The same goes for Drive shares, calendar
+  chat) uses it only if it's a group where you (the owner: the first allowlisted ID) are a member
+  (`getChatMember`) and the member count is at most 2: you and the bot (`getChatMemberCount`). Anything else
+  (any private chat, even another allowlisted user's), a missing chat or a failed check means the owner's private
+  chat. A group with other people in it gets a content-free "↪️ Approval sent to your private chat" notice.
+  Taps count in either chat, but only yours: the callback checks the tapper is the owner (`is_owner`), not just
+  allowlisted; other allowlisted users can chat, never approve (owner decision, 2026-12-02). `/homeline on|off`
+  is owner-only the same way. The same goes for Drive shares, calendar
   changes, app requests and new repos (`ra-repo`: the proposal; its outcome edits that message).
 
 - **The draft is immutable.** At proposal time root builds the final MIME bytes (recipients, Cc/Reply-To the
@@ -931,8 +934,10 @@ sequenceDiagram
   that `p` matches its own preview. Then, under a lock, it renames the draft to `<id>.used.json` and deletes the
   bytes **before** sending: each draft is used once (a replay, or Send after Discard, is refused).
 - **Limits.** External mail (any To or Cc recipient off the permanent allowlist) takes a slot of 10 a day as well as
-  one of the 20 a day overall. "Send + allow 7 days" puts the recipients in `email-allowlist-temp.json` with an
-  expiry; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
+  one of the 20 a day overall. "Send + Allow To 7 Days" puts the draft's To addresses that aren't on the
+  permanent allowlist (never Cc) in `email-allowlist-temp.json` with an expiry. The draft freezes that list
+  (`allow` in its metadata, so in its hash) and the preview names it (`Allowed 7 days if you tap Send + Allow To:
+  …`); a draft with none gets no such button; until then the agent sends to them directly (still Cc/Reply-To you, still counted as external);
   expired entries are pruned on every run; `--remove-recipient` drops one early.
 - **Root and boto3.** To reach the Lambda, root-run ra-email uses the system `python3-boto3` with the
   instance role. Before importing it, it drops every `AWS_*`/`BOTO*` variable, sets `HOME` to root's and points
@@ -1095,7 +1100,9 @@ flowchart LR
   `{"calendar_approval": …}`; the bridge (`email_relay.py`) runs `sudo -n ra-calendar --approval`. Root checks
   shape, signature, expiry, that the request is pending, unchanged and unexpired (24 h) and that the text you saw
   is its own preview, uses it up (`<id>.used.json`), re-reads a moved/deleted event and refuses if its etag changed
-  or it now has guests, makes the call and reports through `{"calendar_notice"}`. At most 10 wait, 30 a day.
+  or it now has guests, makes the call (a PATCH/DELETE carries `If-Match: <etag>`, so Google refuses it with 412
+  if the event changed in between) and reports through `{"calendar_notice"}`. Description lines longer than the
+  preview shows (1000 characters) are refused, so nothing is written that you didn't see. At most 10 wait, 30 a day.
 - **Shared code.** The approval plumbing (lock, rate slot, token check, preview hash, Lambda invoke) is
   `ra_common/approval.py` and the OAuth/HTTP pieces `ra_common/google.py`; ra-calendar is their first user.
 - **Audit.** `calendar.log`: a `request` line before any work (no line, nothing done), then `ok` / `refused` /
@@ -1963,7 +1970,8 @@ flowchart LR
 - **Passive (default).** One line per request in the conversation's pending lines (`chat_reactions.add_line`:
   10 per conversation, 7 days), in front of its next turn; a later result replaces the pending line:
   `[19:55 owner approved email draft d1e2f3a4b5c6: 'to hotel@example.com: Late check-in' → sent]`. No turn,
-  no message, nothing woken. A conversation that's gone (or unknown: a scheduled run's request) means the
+  no message, nothing woken. The subject and result details are the agent's text, so `line_of` drops quotes,
+  turns `[ ]` into `( )` and line breaks or invisible characters into spaces: a subject can't forge a line. A conversation that's gone (or unknown: a scheduled run's request) means the
   chat's current one; no chat at all: dropped.
 - **Active (opt-in).** `sudo ra-repo request NAME --notify-agent` and `sudo ra-app --notify-agent APP ...`
   record `notify: true`; a failed deploy or a rollback counts as one too. Once the outcome is final (not just
@@ -2000,7 +2008,17 @@ flowchart TD
 
 The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
 `handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
-them at once (`host/lib/bridge_controls.py`). A stay tap is out of date once the owner sent another chat message
+them at once (`host/lib/bridge_controls.py`).
+
+**Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
+message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
+`chat_button_ok` accepts a `chat:` tap only when the button carries the bridge's own label for that action
+(`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Sync All`, `Ignore`, `Wait`, `Continue with <agent>`,
+a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
+idle`, `🛠 Job <id> failed`, `⚠️ PR(s) conflict with …` listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+conversations` with that number); otherwise nothing is queued and the refusal is logged. Not a MAC: the bridge runs
+as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
+but then you see what the button does. A stay tap is out of date once the owner sent another chat message
 (`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
 switched turn's prompt is ready (its file still downloading) sets `stay` on the switch record; `handle()` then
 goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
@@ -2330,7 +2348,9 @@ The agent can power off too, without any EC2 rights: when the owner asks it in c
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
 `agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-calendar: [Google Calendar](#google-calendar-ra-calendar); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
-`shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`.
+`shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`. Its activity-log
+line imports `ra_common` through the same checked loader block as the other root tools (root-owned, no symlinks,
+not group/other-writable), never straight from `/usr/local/lib/remote-agent`.
 
 `/bill` doesn't need the host: the Lambda calls Cost Explorer (`us-east-1`) with `GetCostAndUsage`
 (`UnblendedCost`, month to date through yesterday, grouped by `SERVICE`, whole account) and `GetCostForecast`
