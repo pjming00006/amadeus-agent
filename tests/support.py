@@ -4,7 +4,7 @@
 - host/lib on sys.path (and the wake-bot Lambda src with add_wake_bot_src())
 - stub_boto3(): modules that create boto3 clients at import time stay offline
 - write_provider(): a fake host/providers/<name>/provider.sh under a temporary RA_ROOT
-- RA_TRACES -> a temporary dir (turn/action trace events), RA_TRACE_ID removed
+- RA_TRACES -> a temporary dir (turn/action trace events), RA_TRACE_ID and RA_CHAT_ID removed
 - RA_CLI_GUARD (a dev job's stub dir, also taken off PATH) removed
 - RA_ACCOUNT and the CLIs' config-dir variables (set when the tests run from a alt-account chat
   turn on the host) are removed, so account defaults are the same everywhere
@@ -14,7 +14,7 @@
 - lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - lib/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
-- load_tool(): a host/bin tool as a module; FakeTelegram, FakeSSM, FakeGitHub: the shared test doubles
+- load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
 
 import atexit
@@ -44,7 +44,7 @@ if str(ROOTLIB) not in sys.path:
 import ra_common.trace  # noqa: E402
 
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
-             "RA_CONV_ID", "RA_TASK_KIND"):
+             "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND"):
     os.environ.pop(_var, None)
 
 # Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/dev_jobs.py
@@ -205,6 +205,34 @@ class FakeTelegram:
             raise ValueError("getFile failed: Bad Request: file not found")
         out.write(self.files[file_id])
         return len(self.files[file_id])
+
+
+class FakeBotAPI:
+    """The wake-bot Lambda's handler.telegram_api(method, **params): every call recorded in .calls as
+    (method, params); sendMessage answers with message ids 1, 2, ... (the call count). Group chats for the
+    approval routing (email_approval.approval_chat): groups = {chat_id: [member user ids]} (the bot is one more
+    member); getChatMember / getChatMemberCount on any other chat fail like Telegram's "chat not found"."""
+
+    def __init__(self, groups=None):
+        self.groups = groups or {}
+        self.calls = []
+
+    def __call__(self, method, **params):
+        self.calls.append((method, params))
+        chat = params.get("chat_id")
+        if method in ("getChatMember", "getChatMemberCount"):
+            if chat not in self.groups:
+                return {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}
+            members = [str(u) for u in self.groups[chat]]
+            if method == "getChatMemberCount":
+                return {"ok": True, "result": len(members) + 1}
+            status = "member" if str(params.get("user_id")) in members else "left"
+            return {"ok": True, "result": {"status": status, "user": {"id": params.get("user_id")}}}
+        return {"ok": True, "result": {"message_id": len(self.calls)}}
+
+    def sent(self, method="sendMessage"):
+        """(chat_id, text) of every `method` call, in order."""
+        return [(p.get("chat_id"), p.get("text")) for m, p in self.calls if m == method]
 
 
 class ParameterNotFound(Exception):

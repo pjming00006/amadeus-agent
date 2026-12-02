@@ -124,7 +124,8 @@ Features:
 - 🔀 switched agent (`/new` with another agent, usage-limit fallback)
 - 🆕 new conversation, 💬 current conversation, 💤 idle conversation
 - ↩️ switched conversation by the owner's reply / back on the owner's tap; ↪️ the system kept or moved the
-  turn elsewhere ("Not switched", sent back after a failure)
+  turn elsewhere ("Not switched", sent back after a failure, an approval sent to the private chat instead of a
+  group)
 - 📎 file from the owner saved
 - 📧 email approval preview, ✉️ email sender setting (`/sendas`)
 - 📨 a turn started by a forwarded email with the owner's note (its reply and conversation title)

@@ -109,11 +109,12 @@ class Base(unittest.TestCase):
         lambda_modules()
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        self.tg, self.queued = [], []
+        self.api = support.FakeBotAPI()
+        self.tg, self.queued = self.api.calls, []
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{rc.TOKEN_NAME}": TOKEN,
                             f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
         self.gh = FakeGitHub()
-        patches = [(h, "telegram_api", self.fake_telegram), (h, "ssm", self.ssm),
+        patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
                    (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG}), (rc, "http_open", self.gh)]
         for mod, k, v in patches:
@@ -124,10 +125,6 @@ class Base(unittest.TestCase):
                                            "REPO_PROPOSALS_PATH": PROPOSALS})
         env.start()
         self.addCleanup(env.stop)
-
-    def fake_telegram(self, method, **params):
-        self.tg.append((method, params))
-        return {"ok": True, "result": {"message_id": len(self.tg)}}
 
     def propose(self, name="notes", description="Reading notes", key=None):
         r = h.handler({"repo_proposal": {"name": name, "description": description, "pubkey": key or pubkey()}},
@@ -202,6 +199,18 @@ class NameTest(Base):
 
 
 class ProposalTest(Base):
+    def test_shown_in_the_owners_group_or_moved_to_the_private_chat(self):
+        import email_approval
+        self.api.groups = {-100: [42], -200: [42, 7]}
+        for name, chat in (("notes", -100), ("notes2", -200), ("notes3", -300)):
+            r = h.handler({"repo_proposal": {"name": name, "description": "x", "pubkey": pubkey(), "chat": chat}}, None)
+            self.assertTrue(r["ok"], r)
+        sends = self.api.sent()
+        self.assertEqual([c for c, _ in sends], [-100, 42, -200, 42])
+        self.assertIn("notes2", sends[1][1])
+        self.assertEqual(sends[2][1], email_approval.MOVED_NOTICE)
+        self.assertEqual({p["chat_id"] for p in proposals(self.ssm).values()}, {-100, 42})
+
     def test_stores_and_shows_it(self):
         r = self.propose()
         self.assertTrue(r["ok"], r)
