@@ -225,13 +225,18 @@ def handle_proposal(req):
 
 
 def handle_discard(req):
-    """Direct invoke from ra-repo --discard: drop a waiting proposal. Only ever removes."""
+    """Direct invoke from ra-repo --discard: drop a waiting proposal. Only ever removes. Recorded in the
+    activity log (actor agent: the host role invoked it), refusals too."""
     pid = (req or {}).get("id") if isinstance(req, dict) else None
     if not isinstance(pid, str) or not ID_RE.fullmatch(pid) or not proposals_path():
+        activity.record("repo", "discard", "refused", None, "agent", "bad repo_discard")
         return {"ok": False, "error": "bad repo_discard"}
     p = load(pid)
     if not p or not take(pid):
+        activity.record("repo", "discard", "noop", pid, "agent", "", {"reason": "not waiting"})
         return {"ok": False, "error": f"request {pid} isn't waiting"}
+    activity.record("repo", "discard", "discarded", pid, "agent", f"{p.get('owner') or ''}/{p.get('name') or ''}"
+                    if p.get("name") else "", {"via": "ra-repo"})
     if p.get("chat_id") and p.get("message_id"):
         try:
             h.telegram_api("editMessageText", chat_id=p["chat_id"], message_id=p["message_id"],

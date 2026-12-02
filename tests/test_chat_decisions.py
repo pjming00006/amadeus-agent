@@ -398,6 +398,19 @@ class ActiveTest(Base):
         (item,) = self.bridge.pending.values()
         self.assertEqual(item["body"]["decision"]["conv_id"], "cur00001")
 
+    def test_the_owners_deploy_and_its_result_are_one_line(self):
+        """/deploy (Lambda, owner), the build's result and the host's update all carry the full SHA: one request,
+        one line. A done deploy wakes nothing."""
+        self.bridge.activity_bucket = "bucket"
+        sha = "abc1234" + "d" * 33
+        start = activity_event.make("deploy", "deploy", "started", sha, "owner", "abc1234 now", {"via": "command"})
+        done = activity_event.make("deploy", "result", "done", sha, "system", "abc1234 Fix it")
+        with mock.patch.object(cd, "s3_client", lambda: FakeS3([start, done])):
+            self.tick(remote=True)
+        (line,) = self.lines("cur00001")
+        self.assertRegex(line, r"^\[\d\d:\d\d owner started deploy abc1234 → done\]$")
+        self.assertEqual(self.bridge.pending, {})
+
     def test_first_run_starts_from_now(self):
         self.record("deploy", "rollback", "done", None, "system", "rolled back")
         cd.tick(self.bridge, self.now + 2 * cd.OVERLAP, force_remote=True)

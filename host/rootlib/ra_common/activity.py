@@ -12,6 +12,15 @@ Two stores, one schema (activity_event.py, the same file as the wake-bot Lambda'
           (an explicit Deny on writes, and the permissions boundary caps it).
 record() never raises: a tool's work never depends on the log (it warns on stderr). Stdlib only; read_remote()
 gets a boto3 S3 client from its caller.
+
+Writers: every event is built by activity_event.make(), through exactly one helper per kind of writer
+(docs/ARCHITECTURE.md "Activity log" > "Writers"):
+  root Python tools  their log_event() writes the audit line, then from_audit() maps it (AUDIT_EVENTS, or the
+                     tool's own `events` table: ra-mail, ra-repo, ra-homeline)
+  root shell scripts the activity_record helper (ra-sleep, agentctl) -> main(): `record [--request-id ID] ...`
+  wake-bot Lambda    activity.record(source, action, outcome, request_id, who(user_id), ...) (src/activity.py)
+  deployer build     deploy.sh's record(): activity_event.make() from the embedded copy of activity_event.py
+A commit's request id is always its full 40-hex SHA.
 """
 
 import concurrent.futures
@@ -109,12 +118,18 @@ AUDIT_EVENTS = {
 }
 
 
-def from_audit(source, event, fields, request_id=None, subject="", details=None, tool="ra-*"):
+def from_audit(source, event, fields, request_id=None, subject="", details=None, tool="ra-*", events=None,
+               actor=None, outcome=None):
     """Record the activity event for one audit-log line of a root tool (its log_event calls this), or nothing
-    when the line isn't one (AUDIT_EVENTS; lines about a whole command carry "command" and are skipped)."""
-    if event not in AUDIT_EVENTS or "command" in fields:
+    when the line isn't one (AUDIT_EVENTS, or `events`: a tool's own {event: (action, outcome, actor)} table,
+    used instead; lines about a whole command carry "command" and are skipped). actor / outcome: set when the
+    line itself decides them (ra-homeline: who switched it off, whether a page opened)."""
+    table = AUDIT_EVENTS if events is None else events
+    if event not in table or "command" in fields:
         return None
-    action, outcome, actor = AUDIT_EVENTS[event]
+    action, default_outcome, default_actor = table[event]
+    outcome = outcome or default_outcome
+    actor = actor or default_actor
     if action is None:
         action = fields.get("action") if isinstance(fields.get("action"), str) else "approve"
     if actor is None:
@@ -170,17 +185,23 @@ def prune(base, today):
 
 
 def main(argv=None):
-    """For root shell scripts (ra-sleep, agentctl): record SOURCE ACTION OUTCOME [ACTOR [SUBJECT [k=v ...]]].
+    """For root shell scripts (ra-sleep, agentctl):
+    record [--request-id ID] SOURCE ACTION OUTCOME [ACTOR [SUBJECT [k=v ...]]] (an empty ID: none).
     Exit 0 even when nothing could be recorded (a warning says so)."""
-    argv = sys.argv[1:] if argv is None else argv
+    argv = list(sys.argv[1:] if argv is None else argv)
+    request_id = None
+    if len(argv) > 2 and argv[0] == "record" and argv[1] == "--request-id":
+        request_id = argv[2] or None
+        del argv[1:3]
     if len(argv) < 4 or argv[0] != "record":
-        print("usage: record SOURCE ACTION OUTCOME [ACTOR [SUBJECT [KEY=VALUE ...]]]", file=sys.stderr)
+        print("usage: record [--request-id ID] SOURCE ACTION OUTCOME [ACTOR [SUBJECT [KEY=VALUE ...]]]",
+              file=sys.stderr)
         return 2
     source, action, outcome = argv[1:4]
     actor = argv[4] if len(argv) > 4 else "agent"
     subject = argv[5] if len(argv) > 5 else ""
     details = dict(a.split("=", 1) for a in argv[6:] if "=" in a)
-    record(source, action, outcome, None, actor, subject, details, tool=f"activity ({source})")
+    record(source, action, outcome, request_id, actor, subject, details, tool=f"activity ({source})")
     return 0
 
 

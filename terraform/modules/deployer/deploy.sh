@@ -50,26 +50,22 @@ Log: $build_url") || return 0
 }
 
 # One event in the owner's activity log (modules/wake-bot/activity.tf), so the agent on the host can see what
-# became of a deploy: record OUTCOME SUBJECT [STAGE]. Same shape as host/rootlib/ra_common/activity_event.py
-# (tests/test_activity.py runs this and checks it). Never fails the deploy.
+# became of a deploy: record OUTCOME SUBJECT [STAGE]. The event comes from activity_event.make() in the
+# embedded copy of the schema (/tmp/activity/activity_event.py, the wake bot's src/ copy; ACTIVITY_LIB in
+# tests/test_activity.py), its request id the full SHA (the Lambda resolves /deploy <short> to it too).
+# Never fails the deploy.
 record() {
   [ -n "${ACTIVITY_BUCKET:-}" ] || return 0
   local sha="${full:-$SHA}" out
   [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || sha=""
-  out=$(python3 -c '
-import datetime, json, secrets, sys, unicodedata
+  out=$(python3 -I -c '
+import json, os, secrets, sys
+sys.path.insert(0, os.environ.get("ACTIVITY_LIB") or "/tmp/activity")
+import activity_event
 outcome, sha, subject, stage, now = sys.argv[1:6]
-def clean(v, n):
-    t = " ".join("".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") else c
-                         for c in v).split())
-    return t if len(t) <= n else t[:n - 1] + "\u2026"
-ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-details = {"now": now == "1"}
-if stage:
-    details["stage"] = clean(stage, 200)
-ev = {"v": 1, "ts": ts, "source": "deploy", "action": "result", "request_id": sha or None, "outcome": outcome,
-      "actor": "system", "subject": clean(subject, 160), "details": details}
-print(f"events/{ts[0:4]}/{ts[5:7]}/{ts[8:10]}/{ts[11:19].replace(chr(58), str())}-deploy-{secrets.token_hex(4)}.json")
+ev = activity_event.make("deploy", "result", outcome, sha or None, "system", subject,
+                         {"now": now == "1", "stage": stage or None})
+print(activity_event.object_key(ev, secrets.token_hex(4)))
 print(json.dumps(ev, ensure_ascii=True, separators=(",", ":")))
 ' "$1" "$sha" "$2" "${3:-}" "${NOW:-0}") || return 0
   tail -n +2 <<<"$out" >/tmp/activity.json
@@ -209,7 +205,8 @@ aws ec2 wait instance-running --instance-ids "$id"
 
 # Not `cmd="...$([ "$NOW" = 1 ] && echo ...)"`: under set -e that assignment
 # exits the script silently when NOW=0.
-cmd="agentctl update"
+# RA_DEPLOY_SHA: the host's deploy update / rollback events get the same request id (the full SHA).
+cmd="RA_DEPLOY_SHA=$full agentctl update"
 if [ "$NOW" = 1 ]; then cmd+=" --now"; fi
 params=$(python3 -c 'import json,sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$cmd")
 # Waits in "Pending" while a just-started host's SSM agent comes online.

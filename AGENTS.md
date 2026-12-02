@@ -129,7 +129,8 @@ host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
 host/bin/activity           on the host, no sudo: the owner's activity log, read-only (every approval, tap and
                             Telegram command, deploy results): this host's root-written half + the Lambda's
-                            S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log")
+                            S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log",
+                            "Writers": the one helper per writer, all through activity_event.make)
 host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
@@ -245,9 +246,10 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
   capped once Telegram deploys are on. Telegram deploys can't change the deployer, so say it needs a laptop apply.
 - **Activity log:** every new approval, button, or Telegram/host command that changes something records through the
-  one activity interface (docs/ARCHITECTURE.md "Activity log"): `activity.record()` in the Lambda (a new callback
-  prefix goes into `CALLBACKS` in handler.py), `ra_common.activity.record()` / `from_audit()` in a root tool, the
-  `activity_record` helper in root shell scripts. Add a test that the path records its event
+  one activity interface (docs/ARCHITECTURE.md "Activity log" > "Writers"): `activity.record(..., who(user_id))` in
+  the Lambda (a new callback prefix goes into `CALLBACKS` in handler.py; a bridge command into
+  `bridge_command_event`), the tool's `log_event()` -> `ra_common.activity.from_audit()` in a root tool, the
+  `activity_record [--request-id ID]` helper in root shell scripts. A commit's request id is its full SHA. Add a test that the path records its event
   (tests/test_activity.py taps every `CALLBACKS` prefix). The agent may read the log, never write it: no host-side
   writer that runs as the agent, no host write access to the activity bucket.
 - **Tracing:** every new entry point or side-effecting path (Telegram command or button, Lambda path, `ra-*` tool,
