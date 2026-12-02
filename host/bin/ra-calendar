@@ -902,12 +902,15 @@ def propose(cfg, action, cid, body=None, event=None):
         meta = {"v": 1, "id": rid, "created": now, "expires": now + REQUEST_TTL, "action": action,
                 "calendar": cid, "account": cfg.get("account") if cid == "primary" else None,
                 "event": event, "body": body}
+        chat = approval.request_chat()
+        if chat is not None:
+            meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
         h = approval.request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
         outcome("proposed", request=rid, hash=h, action=action, calendar=cid, event=(event or {}).get("id"))
-        invoke_bot({"calendar_proposal": {"id": rid, "hash": h, "text": preview}})
+        invoke_bot({"calendar_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
     except (OSError, Failed) as e:
         with lock():
             if os.path.lexists(request_file(rid)):
@@ -1049,12 +1052,13 @@ def apply_approval(token, now=None, cfg=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed = 0, "❌ Calendar change not done"
+    code, failed, chat = 0, "❌ Calendar change not done", None
     try:
         try:
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
+        chat = approval.stored_chat(token, request_file, read_private)
         text = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:
         code, text = 1, f"{failed}\nReason: internal error ({e.__class__.__name__}: {e})"
@@ -1068,7 +1072,7 @@ def cmd_approval(stdin):
         trace(reason=trace_reason(e))
     notified = True
     try:
-        invoke_bot({"calendar_notice": {"text": text}})
+        invoke_bot({"calendar_notice": approval.with_chat({"text": text}, chat)})
     except Failed:
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))

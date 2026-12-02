@@ -225,6 +225,8 @@ EOF
 # - for exactly those tools, sudo keeps RA_TRACE_ID (env_keep; sudo resets everything else): the
 #   request's trace id (lib/tracing.py), so their action events name the chat turn, task or job that
 #   ran them. Only a correlation id: the tools accept nothing but "t_" + hex and never trust it.
+#   And RA_CHAT_ID: the Telegram chat of the turn, so an approval request (and its outcome) goes back to
+#   the chat the owner asked from. Only a hint: the wake-bot Lambda checks it (email_approval.approval_chat).
 #   Codex's exec-policy rule (providers/codex CODEX_RULES) runs the same plain `sudo ra-*` outside its
 #   sandbox with codex's environment, so the variable gets through there too.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
@@ -278,7 +280,7 @@ ensure_sudoers() {
   list=$(printf '%s, ' "${paths[@]}")
   tmp=$(mktemp "$(dirname "$SUDOERS")/.remote-agent.XXXXXX") # sudo skips file names with a dot
   printf '%s\n' "Cmnd_Alias REMOTE_AGENT_TOOLS = ${list%, }" \
-    'Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID"' \
+    'Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID"' \
     "%sudo ALL=($AGENT_USER) NOPASSWD: ALL" "$AGENT_USER ALL=(root) NOPASSWD: REMOTE_AGENT_TOOLS" >"$tmp"
   chmod 440 "$tmp"
   if visudo -cqf "$tmp"; then

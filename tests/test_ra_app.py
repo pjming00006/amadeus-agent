@@ -1054,7 +1054,8 @@ class HistoryTest(Base):
 class LambdaTest(unittest.TestCase):
     def setUp(self):
         lambda_modules()
-        self.tg, self.queued = [], []
+        self.api = support.FakeBotAPI()
+        self.tg, self.queued = self.api.calls, []
 
         class SSM:
             class ParameterNotFound(Exception):
@@ -1064,7 +1065,7 @@ class LambdaTest(unittest.TestCase):
             def get_parameter(self, Name, WithDecryption=False):
                 return {"Parameter": {"Value": KEY if Name.endswith(ea.KEY_NAME) else "s"}}
 
-        for mod, k, v in [(h, "telegram_api", self.fake_telegram), (h, "ssm", SSM()),
+        for mod, k, v in [(h, "telegram_api", self.api), (h, "ssm", SSM()),
                           (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
                           (h, "ALLOWED_USER_IDS", {OWNER_TG})]:
             p = mock.patch.object(mod, k, v)
@@ -1073,10 +1074,6 @@ class LambdaTest(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": OWNER_TG})
         env.start()
         self.addCleanup(env.stop)
-
-    def fake_telegram(self, method, **params):
-        self.tg.append((method, params))
-        return {"ok": True, "result": {"message_id": len(self.tg)}}
 
     def test_proposal_buttons(self):
         self.assertTrue(h.handler({"app_proposal": {"id": "a" * 12, "hash": "b" * 32, "text": "preview"}}, None)["ok"])

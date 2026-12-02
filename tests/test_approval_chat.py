@@ -1,0 +1,163 @@
+"""Offline tests for which Telegram chat an approval goes to: the chat the owner asked from (RA_CHAT_ID, kept by
+sudo, stored with the request by the root ra-* tools: host/rootlib/ra_common/approval.py) when the wake bot's
+email_approval.approval_chat allows it, else the owner's private chat. Wired end to end through ra-calendar (the
+2026-12-01 case: an add asked for in the owner's group whose Approve and outcome went to the private chat).
+"""
+
+import json
+import os
+import unittest
+from unittest import mock
+
+import support
+from test_ra_calendar import D, OWNER_TG, RequestBase, rc
+
+ea = h = None
+
+
+def lambda_modules():
+    global ea, h
+    import email_approval
+    import handler
+    ea, h = email_approval, handler
+
+
+OWNER = int(OWNER_TG)
+GROUP = -1001                 # the owner and the bot only
+SHARED = -1002                # the owner, a guest and the bot
+STRANGERS = -1003             # the bot with people who aren't the owner
+GROUPS = {GROUP: [OWNER], SHARED: [OWNER, 7], STRANGERS: [7, 8]}
+
+
+class RequestChatTest(unittest.TestCase):
+    def test_only_a_chat_id_is_taken_from_the_environment(self):
+        from ra_common import approval
+        self.assertEqual(approval.request_chat({"RA_CHAT_ID": "-1001"}), -1001)
+        self.assertEqual(approval.request_chat({"RA_CHAT_ID": "42"}), 42)
+        for bad in ("", "0", "abc", "-", "42; rm", "1" * 21, " "):
+            self.assertIsNone(approval.request_chat({"RA_CHAT_ID": bad}), bad)
+        self.assertIsNone(approval.request_chat({}))
+        self.assertEqual(approval.with_chat({"text": "x"}, None), {"text": "x"})
+        self.assertEqual(approval.with_chat({"text": "x"}, -5), {"text": "x", "chat": -5})
+
+
+class RoutingTest(unittest.TestCase):
+    """approval_chat alone, against FakeBotAPI's groups."""
+
+    def setUp(self):
+        lambda_modules()
+        self.api = support.FakeBotAPI(dict(GROUPS))
+        for k, v in (("telegram_api", self.api), ("ALLOWED_USER_IDS", {OWNER_TG})):
+            p = mock.patch.object(h, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        env = mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": OWNER_TG})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_owners_private_chat_or_missing_needs_no_check(self):
+        for asked in (OWNER, None, "42", "-1001", True, 4.2):
+            self.assertEqual(ea.approval_chat(asked), (OWNER, None), asked)
+        self.assertEqual(self.api.calls, [])
+
+    def test_group_with_only_the_owner_and_the_bot(self):
+        self.assertEqual(ea.approval_chat(GROUP), (GROUP, None))
+        self.assertEqual([m for m, _ in self.api.calls], ["getChatMember", "getChatMemberCount"])
+
+    def test_group_with_others_moves_to_the_private_chat(self):
+        self.assertEqual(ea.approval_chat(SHARED), (OWNER, SHARED))
+
+    def test_unknown_chat_or_owner_not_a_member_falls_back_quietly(self):
+        for asked in (-999, STRANGERS):
+            self.assertEqual(ea.approval_chat(asked), (OWNER, None), asked)
+        self.assertNotIn("getChatMemberCount", [m for m, _ in self.api.calls])  # stops at the membership check
+
+    def test_someone_elses_private_chat(self):
+        self.assertEqual(ea.approval_chat(7), (OWNER, None))
+        self.assertEqual(self.api.calls, [])
+
+    def test_failed_checks_fall_back(self):
+        def broken(method, **params):
+            raise OSError("HTTP Error 400")
+        with mock.patch.object(h, "telegram_api", broken):
+            self.assertEqual(ea.approval_chat(GROUP), (OWNER, None))
+        with mock.patch.object(self.api, "groups", {GROUP: [OWNER, 7, 8]}):
+            self.assertEqual(ea.approval_chat(GROUP), (OWNER, GROUP))
+
+
+class CalendarRoutingTest(RequestBase):
+    """ra-calendar -> Lambda -> tap -> ra-calendar --approval -> notice, with RA_CHAT_ID set by the bridge."""
+
+    def setUp(self):
+        super().setUp()
+        lambda_modules()
+        self.api.groups = dict(GROUPS)
+        self.wire_lambda()
+
+    def propose_from(self, chat):
+        env = {"RA_CHAT_ID": str(chat)} if chat is not None else {}
+        with mock.patch.dict(os.environ, env):
+            if chat is None:
+                os.environ.pop("RA_CHAT_ID", None)
+            return self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30")
+
+    def tap_in(self, chat, rid, rh):
+        params = next(p for m, p in reversed(self.tg) if m == "sendMessage" and "reply_markup" in p)
+        data = f"calendar:a:{rid}:{rh}"
+        cq = {"id": "q1", "from": {"id": OWNER}, "data": data,
+              "message": {"message_id": 5, "chat": {"id": chat}, "text": params["text"],
+                          "reply_markup": support.approval_markup(data)}}
+        h._secrets["telegram-webhook-secret"] = "s"
+        h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
+        body = self.queued[-1]
+        self.assertEqual(body["chat_id"], chat)
+        code, result, err = self.approve(body["calendar_approval"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(result["notified"])
+
+    def test_owners_group_gets_the_request_and_the_outcome(self):
+        rid, rh, _ = self.propose_from(GROUP)
+        meta = json.loads(rc.read_private(rc.request_file(rid)))
+        self.assertEqual(meta["chat"], GROUP)
+        self.assertEqual(self.bot.calls[-1]["calendar_proposal"]["chat"], GROUP)
+        (chat, text), = self.api.sent()
+        self.assertEqual(chat, GROUP)
+        self.tap_in(GROUP, rid, rh)
+        self.assertEqual(self.bot.calls[-1]["calendar_notice"]["chat"], GROUP)
+        chat, text = self.api.sent()[-1]
+        self.assertEqual(chat, GROUP)
+        self.assertTrue(text.startswith("✅ Event added"), text)
+        self.assertEqual(len(self.cal.writes()), 1)
+
+    def test_group_with_others_gets_only_a_notice(self):
+        rid, rh, preview = self.propose_from(SHARED)
+        (c1, shown), (c2, note) = self.api.sent()
+        self.assertEqual((c1, shown), (OWNER, preview))
+        self.assertEqual(c2, SHARED)
+        self.assertEqual(note, ea.MOVED_NOTICE)
+        for secret in ("Haircut", rid, rh, "calendar"):
+            self.assertNotIn(secret, note)
+        self.tap_in(OWNER, rid, rh)
+        chat, text = self.api.sent()[-1]
+        self.assertEqual(chat, OWNER)
+        self.assertTrue(text.startswith("✅ Event added"), text)
+        self.assertEqual([c for c, _ in self.api.sent()].count(SHARED), 1)  # the outcome adds no second notice
+
+    def test_missing_unknown_or_foreign_chat_goes_to_the_private_chat(self):
+        for asked in (None, -999, STRANGERS, 7):
+            rid, rh, _ = self.propose_from(asked)
+            self.assertEqual(self.api.sent()[-1][0], OWNER, asked)
+            self.tap_in(OWNER, rid, rh)
+            self.assertEqual(self.api.sent()[-1][0], OWNER, asked)
+        self.assertEqual({c for c, _ in self.api.sent()}, {OWNER})  # no group heard anything
+
+    def test_old_request_without_a_chat_still_notifies_the_owner(self):
+        rid, rh, _ = self.propose_from(None)
+        self.assertNotIn("chat", json.loads(rc.read_private(rc.request_file(rid))))
+        self.assertNotIn("chat", self.bot.calls[-1]["calendar_proposal"])
+        self.tap_in(OWNER, rid, rh)
+        self.assertNotIn("chat", self.bot.calls[-1]["calendar_notice"])
+
+
+if __name__ == "__main__":
+    unittest.main()
