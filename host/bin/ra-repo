@@ -135,6 +135,23 @@ def path(name):
     return os.path.join(SECRETS_DIR, name)
 
 
+# ---- activity log -----------------------------------------------------------------------------------
+# ra-repo keeps no audit file of its own (the activity log is its record, --history reads it), but it records
+# the same way as the other root tools: an audit-style event name through activity.from_audit().
+REPO_EVENTS = {
+    "proposed": ("request", "proposed", "agent"),
+    "discarded": ("discard", "discarded", "agent"),
+    "expired": ("expire", "expired", "system"),
+    "cloned": ("clone", "done", "system"),
+    "clone-failed": ("clone", "failed", "system"),
+}
+
+
+def log_event(event, rid, subject="", details=None):
+    files.journal("ra-repo", files.log_line(event, {"request": rid}))
+    return activity.from_audit("repo", event, {}, rid, subject, details, "ra-repo", REPO_EVENTS)
+
+
 # ---- files (as ra-drive) ------------------------------------------------------------------------
 
 def ensure_dir(p):
@@ -182,8 +199,7 @@ def pending_requests(now=None):
         if not isinstance(meta, dict) or meta.get("expires", 0) <= now:
             os.unlink(request_file(n[:-5]))
             if isinstance(meta, dict):
-                activity.record("repo", "expire", "expired", n[:-5], "system",
-                                f"{meta.get('owner')}/{meta.get('name')}", None, "ra-repo")
+                log_event("expired", n[:-5], f"{meta.get('owner')}/{meta.get('name')}")
             continue
         out.append(meta)
     return sorted(out, key=lambda m: m.get("created", 0))
@@ -275,8 +291,8 @@ def cmd_request(name, description=None, notify=False):
         raise Failed(f"unexpected answer from the Telegram bot: {r}")
     write_request({"id": rid, "owner": owner, "name": name, "description": description,
                    "created": int(time.time()), "expires": expires})
-    activity.record("repo", "request", "proposed", rid, "agent", f"{owner}/{name}",
-                    {"expires": history.local(expires), "notify": True if notify else None}, "ra-repo")
+    log_event("proposed", rid, f"{owner}/{name}",
+              {"expires": history.local(expires), "notify": True if notify else None})
     text = (f"NOT created yet: request {rid} waiting for the owner's approval in Telegram "
             f"(new private repo {owner}/{name}, expires {utc(expires)}). Once they tap Create, the host clones "
             f"it into ~/workspace/{name} and tells them.")
@@ -301,7 +317,7 @@ def cmd_discard(rid):
         invoke_bot(chat_config(), {"repo_discard": {"id": rid}})
     finally:
         os.unlink(request_file(rid))  # either way ours is gone; the Lambda's expires within 24 h
-        activity.record("repo", "discard", "discarded", rid, "agent", "", None, "ra-repo")
+        log_event("discarded", rid)
     return f"Discarded repo request {rid} (its Telegram buttons no longer work).", {"request": rid}
 
 
@@ -329,8 +345,7 @@ def cmd_created(stdin):
             f"📦 {repo} was created, but cloning it failed (exit {code}):\n{tail}\n"
             f"Retry from an SSM shell: sudo agentctl clone {repo}")
     print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
-    activity.record("repo", "clone", "done" if code == 0 else "failed", rid, "system", repo,
-                    {"workspace": f"~/workspace/{meta['name']}"}, "ra-repo")
+    log_event("cloned" if code == 0 else "clone-failed", rid, repo, {"workspace": f"~/workspace/{meta['name']}"})
     trace(outcome="ok" if code == 0 else "error", request_id=rid)
     return 0 if code == 0 else 1
 

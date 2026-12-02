@@ -6,7 +6,8 @@ Every approval, tap and Telegram command that changes something becomes one JSON
   ts          UTC, ISO 8601 with Z (shown in the owner's zone by the reader)
   source      which feature (SOURCES)
   action      what was asked or tapped: a short lower-case verb (send, discard, confirm, deploy, ...)
-  request_id  the request/draft/task/commit it belongs to, or null
+  request_id  the request/draft/task/commit it belongs to, or null (a commit: always the full 40-hex SHA,
+              so the Lambda's /deploy, the deployer's result and the host's update line up)
   outcome     what became of it (OUTCOMES)
   actor       who did it: owner (a tap or a command), agent (the host's agent), system (expiry, a result)
   subject     one display-safe line, at most SUBJECT_MAX characters ("" when there is nothing to say)
@@ -25,7 +26,7 @@ import unicodedata
 
 VERSION = 1
 SOURCES = ("email", "drive", "app", "calendar", "repo", "task", "followup", "deploy", "power", "sendas", "chat",
-           "job", "homeline")
+           "job", "homeline", "mail")
 OUTCOMES = ("proposed", "approved", "confirmed", "discarded", "cancelled", "expired", "started", "sent", "done",
             "failed", "refused", "noop")
 ACTORS = ("owner", "agent", "system")

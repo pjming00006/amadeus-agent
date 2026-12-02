@@ -11,20 +11,21 @@ check runs. Real git against a local bare "origin"; fake GitHub and Telegram.
   never from the bridge's loop or a timer, and without touching the idle marker
 - bridge: the sync_pr button runs tap() on a thread, only for allowlisted users
 - Lambda: chat:sync / chat:syncignore taps are owner-checked, queue (Sync) or not (Ignore), keep the other
-  PRs' buttons, and are recorded through record_activity
+  PRs' buttons, and are recorded through activity.record (who(): owner / system)
 """
 
 import inspect
+import io
 import json
 import os
 import pathlib
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import types
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 import support
@@ -300,20 +301,21 @@ class LambdaTapTest(unittest.TestCase):
                           CHAT_QUEUE_URL="https://sqs/q")
         support.add_wake_bot_src()
         import handler
-        cls.h, cls.real_record = handler, staticmethod(handler.record_activity)
+        cls.h = handler
 
     def setUp(self):
         self.queued, self.api, self.records = [], [], []
         h = self.h
-        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS",
-                                            "record_activity")}
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
         self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
+        p = mock.patch.object(h.activity, "record", lambda *a, **k: self.records.append(a))
+        p.start()
+        self.addCleanup(p.stop)
         h.CHAT_QUEUE_URL, h.ALLOWED_USER_IDS = "https://sqs/q", {self.USER}
         h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
             json.loads(MessageBody)))
         h.instance = lambda: {"State": {"Name": "running"}}
         h.telegram_api = lambda method, **kw: self.api.append((method, kw))
-        h.record_activity = lambda *a, **k: self.records.append(a)
         self.keyboard = [[{"text": "Sync #76", "callback_data": "chat:sync:abcd1234:76"},
                           {"text": "Sync #77", "callback_data": "chat:sync:abcd1234:77"}],
                          [{"text": "Sync All", "callback_data": "chat:sync:abcd1234:all"},
@@ -337,8 +339,8 @@ class LambdaTapTest(unittest.TestCase):
         self.assertEqual(edit["reply_markup"]["inline_keyboard"],
                          [[{"text": "Sync #77", "callback_data": "chat:sync:abcd1234:77"}],
                           [{"text": "Ignore", "callback_data": "chat:syncignore:abcd1234"}]])
-        self.assertEqual(self.records, [("job", "sync", "started", "abcd1234", "sync #76", {"card": "abcd1234",
-                                                                                              "pr": "76"})])
+        self.assertEqual(self.records, [("job", "sync", "started", "abcd1234", "owner", "sync #76",
+                                         {"card": "abcd1234", "pr": "76"})])
 
     def test_sync_all_queues_and_removes_the_buttons(self):
         edit = self.tap("chat:sync:abcd1234:all")
@@ -351,7 +353,7 @@ class LambdaTapTest(unittest.TestCase):
         self.assertEqual(self.queued, [])
         self.assertIn("🗑 Ignored. No sync job queued.", edit["text"])
         self.assertNotIn("reply_markup", edit)
-        self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "PR conflicts card")])
+        self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "owner", "PR conflicts card")])
 
     def test_the_real_card_and_its_labels_only(self):
         """Sync #N counts only under a conflicts card that lists #N, with that label; the agent's look-alike
@@ -364,7 +366,8 @@ class LambdaTapTest(unittest.TestCase):
         self.tap("chat:sync:abcd1234:all", text="✅ All done, thanks!")
         self.keyboard[1][1]["text"] = "Sync All"
         self.tap("chat:syncignore:abcd1234")
-        self.assertEqual((self.queued, self.records), ([], []))
+        self.assertEqual(self.queued, [])
+        self.assertEqual({(r[2], r[5]) for r in self.records}, {("refused", "not the PR conflicts card")})
         self.assertTrue(all(p["text"] == self.h.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
         self.keyboard[1][1]["text"] = "Ignore"
         self.tap("chat:sync:abcd1234:76")
@@ -378,19 +381,26 @@ class LambdaTapTest(unittest.TestCase):
                      "chat:sync:abcd1234:1234567", "chat:syncignore:abcd1234:1", "chat:sync:abcd1234"):
             self.tap(data)
             self.assertEqual(self.api[-1][1]["text"], "Not allowed.", data)
-        self.assertEqual((self.queued, self.records), ([], []))
+        self.assertEqual(self.queued, [])
+        self.assertEqual({r[2] for r in self.records}, {"refused"})  # every refusal is in the log
+        self.assertEqual([r[4] for r in self.records[:2]], ["system", "system"])  # someone else's taps
 
-    def test_record_activity_records_job_taps(self):
-        src = inspect.getsource(self.real_record)
-        self.assertIn("activity.record(", src)
-        from ra_common import activity_event  # the Lambda's copy is byte-identical (tests/test_activity.py)
-        self.assertIn("job", activity_event.SOURCES)  # Sync/Ignore are recorded
-        with mock.patch.dict(sys.modules, {"activity": None}):  # not in src/ yet: printed, never raises
-            self.assertIsNone(self.real_record("job", "sync", "started", "abcd1234"))
-        fake = types.SimpleNamespace(record=lambda *a: ("recorded", a))
-        with mock.patch.dict(sys.modules, {"activity": fake}):
-            self.assertEqual(self.real_record("job", "ignore", "discarded", "abcd1234", "card"),
-                             ("recorded", ("job", "ignore", "discarded", "abcd1234", "owner", "card", None)))
+    def test_a_sync_the_queue_refused_is_failed_and_keeps_its_buttons(self):
+        def broken(QueueUrl, MessageBody):
+            raise OSError("SQS down")
+        self.h.sqs = types.SimpleNamespace(send_message=broken)
+        with redirect_stdout(io.StringIO()):
+            r = self.tap("chat:sync:abcd1234:76")
+        self.assertEqual(r["text"] if isinstance(r, dict) else r, "ok")
+        self.assertIn("Not sent to the host", self.api[-1][1]["text"])
+        self.assertEqual([x[:3] for x in self.records], [("job", "sync", "failed")])
+        self.assertEqual(self.records[0][6]["reason"], "OSError")
+
+    def test_one_writer_in_the_lambda(self):
+        """No second activity wrapper next to activity.record + who() (nightly finding C4)."""
+        src = (pathlib.Path(self.h.__file__)).read_text()
+        self.assertNotIn("def record_activity", src)
+        self.assertNotIn('"owner", subject', src)
 
 
 if __name__ == "__main__":
