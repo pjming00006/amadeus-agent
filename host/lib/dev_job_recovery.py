@@ -14,13 +14,21 @@ none open: a compare link, never a new PR) and starts at review round 1 of the b
 review prompt says it's a continued PR and carries the PR's last comment; if the branch conflicts
 with the default branch (git merge-tree), the prompt and a PR comment say so (no rebase, no failure).
 
-Here: the --continue ref checks, the git queries (ancestry, conflicts, uncommitted files) and the PR
-comments and prompts for both. The Runner steps that use them (salvage, push_unpushed,
-checkout_continued) stay in dev_jobs.py.
+Retry (lib/job_failures.py, the owner's Retry tap on a failed job): the same task again as a new job,
+continuing the failed job's branch when it is on origin (branch_on_origin), else from scratch.
+
+Here: the --continue ref checks, the git queries (ancestry, conflicts, uncommitted files, a branch on
+origin), the PR comments and prompts for both, and new_job() (the one place a job record is made:
+agent-dev start and retry; origin_from_env() for the queuing chat conversation). The Runner steps that use
+them (salvage, push_unpushed, checkout_continued) stay in dev_jobs.py.
 """
 
+import os
 import re
+import secrets
+import string
 import subprocess
+from datetime import datetime, timezone
 
 from dev_job_pr import extract_pr_body, format_findings  # same directory
 
@@ -28,6 +36,47 @@ from dev_job_pr import extract_pr_body, format_findings  # same directory
 JOB_BRANCH_PREFIX = "agent/"
 # A continued job's first review prompt: at most this much of the PR's last comment.
 LAST_COMMENT_CHARS = 3000
+
+
+# RA_CONV_ID: the bridge's conversation id (lib/conversations.py new_id: 8 hex characters).
+CONV_ID = re.compile(r"[0-9a-f]{1,16}")
+
+
+def new_job(repo, task, title, agent, account, chat_id=None, origin=None, continues=None, **extra):
+    """A new "queued" job record with a fresh id (the caller saves it: dev_jobs.save_job). origin: where it
+    was queued from (origin_from_env); extra: e.g. retry_of. None values are left out."""
+    alphabet = string.ascii_lowercase + string.digits
+    job = {"id": "".join(secrets.choice(alphabet) for _ in range(6)), "repo": repo, "task": task,
+           "title": (title or "")[:70], "agent": agent, "account": account, "chat_id": chat_id or None,
+           "status": "queued", "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    job.update({k: v for k, v in dict(origin=origin, continues=continues, **extra).items() if v})
+    return job
+
+
+def origin_from_env(environ=None):
+    """The chat conversation queuing a job (agent-dev start in a bridge turn): {"conv_id", "agent", "account",
+    "kind"} from RA_CONV_ID, RA_AGENT, RA_ACCOUNT and RA_TASK_KIND, or None outside a chat conversation.
+    lib/job_failures.py resumes that conversation when the job fails."""
+    env = os.environ if environ is None else environ
+    conv, kind = env.get("RA_CONV_ID") or "", env.get("RA_TASK_KIND") or None
+    origin = {"conv_id": conv, "agent": env.get("RA_AGENT") or None, "account": env.get("RA_ACCOUNT") or None,
+              "kind": kind} if CONV_ID.fullmatch(conv) else {"kind": kind}
+    return {k: v for k, v in origin.items() if v} or None
+
+
+def branch_on_origin(repo_dir, branch, timeout=60):
+    """True when `branch` is on origin: `git ls-remote`, or the clone's remote-tracking ref when GitHub
+    can't be asked."""
+    try:
+        p = subprocess.run(["git", "ls-remote", "--exit-code", "--heads", "origin", f"refs/heads/{branch}"],
+                           cwd=repo_dir, capture_output=True, text=True, timeout=timeout)
+        if p.returncode in (0, 2):  # 2: no such ref
+            return p.returncode == 0
+        p = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"],
+                           cwd=repo_dir, capture_output=True, text=True, timeout=timeout)
+        return p.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def continues_label(cont):

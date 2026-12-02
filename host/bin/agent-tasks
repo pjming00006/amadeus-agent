@@ -19,7 +19,8 @@ gets an FYI with a Cancel button.
 followup: a one-time check-back the agent sets for itself. No Confirm: it's active at once
 and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
 ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
-(RA_TASK_KIND=followup): no chains.
+(RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
+may only list.
 
 Times are the owner's local time (the time zone in the /<name>/chat config), never
 UTC. The create reply includes "next_run" in plain local time to check against.
@@ -58,6 +59,8 @@ def task_account(agent, wanted=None, environ=None):
     return accounts.from_env(agent, environ)
 
 
+NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and reports, so it can't create, "
+              "follow up or cancel tasks. Suggest it to the owner instead.")
 NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
 
@@ -89,6 +92,9 @@ def main():
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
     a = p.parse_args()
+    if os.environ.get("RA_TASK_KIND") == "jobfail" and a.action != "list":
+        print(json.dumps({"ok": False, "error": NO_JOBFAIL}, indent=1))
+        return 1
 
     cfg = host_config.chat_config()
     users = host_config.chat_users(cfg)

@@ -40,6 +40,7 @@ class Turn:
         self.committed = False  # its result is already saved: too late to abort
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat_idle.py)
+        self.conv_id = None     # the conversation it runs in: RA_CONV_ID (agent-dev's job origin)
         self._plock = threading.Lock()
 
     def started(self, proc):
