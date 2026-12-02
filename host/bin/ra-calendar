@@ -47,7 +47,8 @@ exact change (calendar, event ID and its etag, the new event or times) and show 
 wake-bot Lambda with Approve / Discard buttons; the Lambda signs the tap (the approval key, domain
 "ra-calendar-event/v1", the sha256 of the message the owner saw); --approval checks signature, expiry, single
 use and that the owner saw exactly this request's preview, re-reads a moved/deleted event and refuses if it
-changed, then makes exactly that one call. No guests: --attendee is refused, events with other guests or
+changed, then makes exactly that one call (a move/delete with If-Match: <etag>, so Google refuses it too if the
+event changed in between). Description lines longer than the preview shows (MAX_DESCRIPTION_LINE) are refused. No guests: --attendee is refused, events with other guests or
 organised by someone else can't be moved or deleted, and every write has sendUpdates=none, so Google never
 emails anyone. Recurring series can't be moved or deleted (single occurrences can). api() is the only way to
 the network and refuses every request but the ones in check_request(). Titles, places, descriptions and
@@ -163,6 +164,7 @@ REQUEST_TTL = 24 * 3600               # a request not approved by then is droppe
 USED_KEEP = 7 * 86400                 # how long used requests' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900                  # Telegram message size, in UTF-16 code units
 MAX_TITLE, MAX_LOCATION, MAX_DESCRIPTION = 200, 300, 2000
+MAX_DESCRIPTION_LINE = 1000            # the preview shows each description line whole up to this; longer: refused
 MAX_EVENT_DAYS = 31                   # longest event add/move may propose
 
 CAL_ID = re.compile(r"primary|[A-Za-z0-9._%+#-]{1,200}@[A-Za-z0-9.-]{1,200}")
@@ -383,10 +385,13 @@ def block_lines(text, limit=2000, prefix="  | "):
     return lines + ([prefix + "..."] if cut else [])
 
 
-def check_text(value, what, limit, lines=False):
+def check_text(value, what, limit, lines=False, line_limit=None):
     value = (value or "").strip()
     if len(value) > limit:
         raise Refused(f"{what} is longer than {limit} characters")
+    if line_limit and any(len(x) > line_limit for x in value.splitlines()):
+        # The preview shows each line up to line_limit: anything past it would be written unseen.
+        raise Refused(f"{what} has a line longer than {line_limit} characters; break it into shorter lines")
     if any(hidden_char(c, lines=lines) for c in value):
         raise Refused(f"{what} contains control or invisible characters")
     return value
@@ -455,11 +460,14 @@ def check_request(method, url, data):
     raise refused
 
 
-def api(method, url, data=None, token=None, form=False):
+def api(method, url, data=None, token=None, form=False, if_match=None):
     """The one way to the network: check_request, then http_open. Returns (status, headers, response).
-    form=True sends data as a urlencoded form (the token endpoint); otherwise as JSON (the Calendar API)."""
+    form=True sends data as a urlencoded form (the token endpoint); otherwise as JSON (the Calendar API).
+    if_match: an event's etag, so Google refuses a write (412) if the event changed after the last check."""
     check_request(method, url, data)
     h = {}
+    if if_match is not None:
+        h["If-Match"] = if_match
     if token:
         h["Authorization"] = f"Bearer {token}"
     if data is not None:
@@ -507,10 +515,12 @@ class Calendar:
     def __init__(self, cfg):
         self.token = access_token(cfg)
 
-    def call(self, method, url, body=None, ok=(200,), what="Calendar request"):
+    def call(self, method, url, body=None, ok=(200,), what="Calendar request", if_match=None):
         data = json.dumps(body, ensure_ascii=False, sort_keys=True).encode() if body is not None else None
-        status, _, resp = api(method, url, data, self.token)
+        status, _, resp = api(method, url, data, self.token, if_match=if_match)
         out = google.read_json(resp, MAX_JSON)
+        if status == 412:
+            raise Refused("the event changed since it was checked (etag mismatch)")
         if status in (404, 410):
             raise Refused(f"not found (or the account can't see it): {google.google_error(out)}")
         if status == 403:
@@ -829,7 +839,8 @@ def render_preview(meta, h):
         if b.get("location"):
             lines.append(f"Where: {clean(b['location'], MAX_LOCATION)}")
         if b.get("description"):
-            lines += ["── description ──"] + [one_line(x, 1000) for x in b["description"].splitlines()] + ["── end ──"]
+            lines += ["── description ──"] + [one_line(x, MAX_DESCRIPTION_LINE)
+                                                for x in b["description"].splitlines()] + ["── end ──"]
     else:
         ev = meta["event"]
         lines += [f"Event: {clean(ev['summary'] or '(no title)', MAX_TITLE)}", f"ID: {ev['id']}"]
@@ -971,7 +982,8 @@ def cmd_add(cfg, title, start, end=None, location=None, description=None, cid="p
     if location:
         body["location"] = check_text(location, "--location", MAX_LOCATION)
     if description:
-        body["description"] = check_text(description, "--description", MAX_DESCRIPTION, lines=True)
+        body["description"] = check_text(description, "--description", MAX_DESCRIPTION, lines=True,
+                                         line_limit=MAX_DESCRIPTION_LINE)
     Calendar(cfg)  # the token works before anything is asked of the owner
     return propose(cfg, "add", cid, body=body)
 
@@ -1058,7 +1070,9 @@ def apply_approval(token, now=None, cfg=None):
     _approved = (method, url, json.dumps(body, ensure_ascii=False, sort_keys=True).encode() if body is not None
                  else None)
     try:
-        out = cal.call(method, url, body, ok=(200, 204), what="the calendar change")
+        # move/delete: If-Match closes the gap between the etag check above and the write.
+        out = cal.call(method, url, body, ok=(200, 204), what="the calendar change",
+                       if_match=meta["event"]["etag"] if action in ("move", "delete") else None)
     except (Failed, Refused) as e:
         outcome("change-failed", request=rid, action=action, error=str(e))
         raise Failed(f"request {rid} was approved but Google refused it: {e}") from None

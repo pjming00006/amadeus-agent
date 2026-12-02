@@ -9,6 +9,7 @@ import asyncio
 import base64
 import datetime
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -47,6 +48,8 @@ KEY = "cd" * 32
 OWNER_TG = "42"
 TOKEN = "t0k3n" * 8
 PUBLIC = "93.184.215.14"
+HOME_IP = "81.2.69.160"  # the home's public IPv4 (a public address)
+HOME_V6 = "2001:db8:1234:5600::/56"
 
 
 REAL_GETADDRINFO = socket.getaddrinfo
@@ -100,9 +103,22 @@ class MacProxyBase(unittest.TestCase):
         self.now = [1000.0]
         self.lines = []
         self.site = echo_server(self)
+        self.lookups, self.home_ip, self.nets = [], HOME_IP, [ipaddress.ip_network("2a01:4f8:aa:bb00::/56")]
+
+        def lookup():
+            self.lookups.append(self.now[0])
+            if isinstance(self.home_ip, Exception):
+                raise self.home_ip
+            return self.home_ip
+
+        def interfaces():
+            if isinstance(self.nets, Exception):
+                raise self.nets
+            return self.nets
         self.proxy = hp.HomeProxy({"token": TOKEN, "peers": ["100.64.0.7"]}, self.lines.append,
                                   clock=lambda: self.now[0],
-                                  connect=lambda addr, timeout=None: socket.create_connection(self.site, timeout))
+                                  connect=lambda addr, timeout=None: socket.create_connection(self.site, timeout),
+                                  public_ipv4=lookup, interfaces=interfaces)
 
     def ask(self, request, peer="100.64.0.7"):
         """One client connection: send request, return the proxy's reply bytes and the client socket."""
@@ -141,6 +157,75 @@ class MacProxyTest(MacProxyBase):
         data, _, _ = self.connect("www.example.com:22")
         self.assertTrue(data.startswith(b"HTTP/1.1 403"), data)
         self.assertTrue(any("not a public address" in line for line in self.lines))
+
+    def test_the_homes_own_public_addresses_are_refused(self):
+        """Connections start inside the home: its public IPv4 (hairpin NAT -> the router) and the IPv6 prefix
+        of the Mac's interfaces (router <prefix>::1, the Mac, a NAS) are refused, in any spelling."""
+        self.assertTrue(self.session().startswith(b"HTTP/1.1 200"))
+        for ip in (HOME_IP, f"::ffff:{HOME_IP}", "2a01:4f8:aa:bb00::1", "2a01:4f8:aa:bbff:1:2:3:4"):
+            with self.subTest(ip=ip):
+                data, _, _ = self.connect(ip=ip)
+                self.assertTrue(data.startswith(b"HTTP/1.1 403"), data)
+        self.assertTrue(any("this home's public address" in line for line in self.lines))
+        self.assertTrue(any("inside this home's network" in line for line in self.lines))
+        data, a, _ = self.connect(ip="2a01:4f8:aa:cc00::1")  # someone else's network
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data)
+        a.close()
+
+    def test_ipv6_prefixes_are_read_at_every_check(self):
+        self.session()
+        self.nets = [ipaddress.ip_network("2a01:4f8:aa:cc00::/56")]  # the ISP gave the home a new prefix
+        data, _, _ = self.connect(ip="2a01:4f8:aa:cc00::1")
+        self.assertTrue(data.startswith(b"HTTP/1.1 403"), data)
+        self.nets = OSError("ifconfig failed")
+        data, _, _ = self.connect(ip="2a01:4f8:aa:bb00::1")
+        self.assertTrue(data.startswith(b"HTTP/1.1 403") and b"IPv6 destinations are refused" in data, data)
+        data, a, _ = self.connect()  # IPv4 still works
+        self.assertTrue(data.startswith(b"HTTP/1.1 200"), data)
+        a.close()
+
+    def test_home_ipv4_is_looked_up_at_session_start_and_cached(self):
+        self.session()
+        self.session()
+        self.assertEqual(len(self.lookups), 1)
+        self.now[0] += hp.PUBLIC_IP_TTL
+        self.home_ip = PUBLIC  # the home's address changed
+        self.session()
+        self.assertEqual(len(self.lookups), 2)
+        data, _, _ = self.connect(ip=PUBLIC)
+        self.assertTrue(data.startswith(b"HTTP/1.1 403"), data)
+        self.now[0] += hp.PUBLIC_IP_TTL
+        self.home_ip = OSError("no answer")  # a failed lookup keeps the last known address
+        self.assertTrue(self.session().startswith(b"HTTP/1.1 200"))
+        self.assertEqual(self.proxy.home_ipv4, PUBLIC)
+
+    def test_no_session_without_the_homes_public_ipv4(self):
+        self.home_ip = OSError("couldn't look up this home's public IPv4 address (timed out)")
+        data = self.session()
+        self.assertTrue(data.startswith(b"HTTP/1.1 503") and b"home network" in data, data)
+        data, _, _ = self.connect()
+        self.assertIn(b"no open session", data)
+
+    def test_ifconfig_parsing(self):
+        out = """lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+	inet 127.0.0.1 netmask 0xff000000
+	inet6 ::1 prefixlen 128
+	inet6 fe80::1%lo0 prefixlen 64 scopeid 0x1
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet6 fe80::1c2b:3c4d:5e6f:7a8b%en0 prefixlen 64 secured scopeid 0xb
+	inet 192.168.1.23 netmask 0xffffff00 broadcast 192.168.1.255
+	inet6 2a01:4f8:aa:bb01:1c2b:3c4d:5e6f:7a8b prefixlen 64 autoconf secured
+	inet6 2a01:4f8:aa:bb01:a1:b2:c3:d4 prefixlen 64 autoconf temporary
+	inet6 2a02:1:2:3:4:5:6:7 prefixlen 48 autoconf
+	inet6 fd12:3456::1 prefixlen 64
+en5: flags=8863<UP> mtu 1500
+	inet 81.2.69.161 netmask 0xffffff00
+utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+	inet 100.101.102.103 --> 100.101.102.103 netmask 0xffffffff
+	inet6 fd7a:115c:a1e0::1 prefixlen 128
+"""
+        self.assertEqual([str(n) for n in hp.parse_ifconfig(out)],
+                         ["2a01:4f8:aa:bb00::/56", "2a02:1:2::/48", "81.2.69.161/32"])
 
     def test_public_destination_is_relayed(self):
         self.session()
@@ -558,6 +643,56 @@ class HomeSessionTest(unittest.TestCase):
         self.assertIn("approved by the owner", out)
         self.assertEqual(self.line.finished[-1][2], "blocked")
 
+    def test_home_line_load_doesnt_follow_redirects_to_another_host(self):
+        """A site steering the home connection to the home's own devices (router <prefix>::1, the home's public
+        IPv4): the page is dropped, and navigations off the site are aborted."""
+        self.with_line(hl.Decision("go", "auto", count=1))
+        redirected = {}
+
+        async def new_context(**kw):
+            c = tmb.FakeContext(kw)
+            orig = c.new_page
+
+            async def new_page():
+                p = await orig()
+
+                async def goto(url, wait_until=None, timeout=None):
+                    p.url = redirected["to"]
+                    first = mock.Mock(url=url, redirected_from=None)
+                    return mock.Mock(status=200, request=mock.Mock(url=p.url, redirected_from=first))
+                p.goto = goto
+                return p
+            c.new_page = new_page
+            self.browser().contexts.append(c)
+            return c
+        self.browser().new_context = new_context
+        for to in ("http://[2a01:4f8:aa:bb00::1]/", "http://81.2.69.160/admin", "https://evil.example.net/"):
+            with self.subTest(to=to):
+                redirected["to"] = to
+                out = self.call(self.s.open, "https://www.example.com/item")
+                self.assertIn("redirected to another host", out)
+                self.assertNotIn("Widget", out)
+                self.assertEqual(self.line.finished[-1][2], "failed")
+        redirected["to"] = "https://example.com/item?ref=1"  # the www twin is the same site
+        self.assertIn("Widget $19.99", self.call(self.s.open, "https://www.example.com/item"))
+        _, handler = self.browser().contexts[-1].routes[-1]
+        for url, nav, result in (("http://[2a01:4f8:aa:bb00::1]/", True, ("abort", "blockedbyclient")),
+                                 ("https://shop.example.com/x", True, ("continue",)),
+                                 ("https://cdn.other.net/app.js", False, ("continue",))):
+            with self.subTest(url=url):
+                route = tmb.FakeRoute(url, nav=nav)
+                asyncio.run(handler(route))
+                self.assertEqual(route.result, result)
+
+    def test_same_site(self):
+        for url in ("https://www.example.com/a", "https://example.com/", "https://m.example.com/", "about:blank",
+                    "chrome-error://chromewebdata/"):
+            self.assertTrue(core.same_site("https://www.example.com/item", url), url)
+        for url in ("https://example.net/", "https://notexample.com/", "http://[2a01:4f8::1]/", "http://81.2.69.160/",
+                    "https://example.com.evil.net/"):
+            self.assertFalse(core.same_site("https://www.example.com/item", url), url)
+        self.assertFalse(core.same_site("http://93.184.215.14/", "http://1.93.184.215.14/"))
+
     def test_reddit_network_policy_page_counts_as_blocked(self):
         self.assertTrue(core.detect_block(403, "Blocked", "You've been blocked by network security. To continue, "
                                                          "log in to your Reddit account."))
@@ -880,6 +1015,15 @@ class LambdaTest(unittest.TestCase):
         self.assertEqual(self.queued[-1]["homeline_approval"]["mode"], "off")
         ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
         self.assertEqual(ev, [("homeline", "on", "approved"), ("homeline", "off", "approved")])
+
+    def test_only_the_owner_switches(self):
+        with mock.patch.object(self.h, "ALLOWED_USER_IDS", {OWNER_TG, "7"}), \
+                mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{OWNER_TG},7"}):
+            r = self.hl.cmd_homeline("/homeline on", 7, "7")
+        self.assertIn("Not allowed", json.loads(r["body"])["text"])
+        self.assertEqual(self.queued, [])
+        ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
+        self.assertEqual(ev, [("homeline", "on", "refused")])
 
     def test_status_and_usage(self):
         self.assertIsNone(self.say("/homeline"))

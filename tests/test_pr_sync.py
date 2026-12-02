@@ -319,8 +319,12 @@ class LambdaTapTest(unittest.TestCase):
                          [{"text": "Sync All", "callback_data": "chat:sync:abcd1234:all"},
                           {"text": "Ignore", "callback_data": "chat:syncignore:abcd1234"}]]
 
-    def tap(self, data, user=None):
-        msg = {"message_id": 7, "chat": {"id": 1}, "text": "⚠️ PRs conflict with main",
+    TEXT = pr_sync.card_message("o/r", "main", "f" * 40, [
+        {"number": 76, "title": "Fix the bot", "files": ["a.py"]},
+        {"number": 77, "title": "Docs", "files": ["README.md"]}], "abcd1234")[0]
+
+    def tap(self, data, user=None, text=None):
+        msg = {"message_id": 7, "chat": {"id": 1}, "text": text or self.TEXT,
                "reply_markup": {"inline_keyboard": self.keyboard}}
         r = self.h.handle_chat_callback({"id": "cb", "data": data, "from": {"id": int(user or self.USER)},
                                          "message": msg})
@@ -348,6 +352,23 @@ class LambdaTapTest(unittest.TestCase):
         self.assertIn("🗑 Ignored. No sync job queued.", edit["text"])
         self.assertNotIn("reply_markup", edit)
         self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "PR conflicts card")])
+
+    def test_the_real_card_and_its_labels_only(self):
+        """Sync #N counts only under a conflicts card that lists #N, with that label; the agent's look-alike
+        (its own text, or a relabelled button) queues and records nothing."""
+        self.assertTrue(self.TEXT.startswith("⚠️ PRs conflict with main\n"), self.TEXT)
+        self.keyboard[0][0]["text"] = "Sync #77"  # the #76 button relabelled
+        self.tap("chat:sync:abcd1234:76")
+        self.keyboard[0][0]["text"] = "Sync #76"
+        self.tap("chat:sync:abcd1234:76", text="⚠️ PRs conflict with main\n\n#77 · Docs")  # #76 isn't listed
+        self.tap("chat:sync:abcd1234:all", text="✅ All done, thanks!")
+        self.keyboard[1][1]["text"] = "Sync All"
+        self.tap("chat:syncignore:abcd1234")
+        self.assertEqual((self.queued, self.records), ([], []))
+        self.assertTrue(all(p["text"] == self.h.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
+        self.keyboard[1][1]["text"] = "Ignore"
+        self.tap("chat:sync:abcd1234:76")
+        self.assertEqual(len(self.queued), 1)
 
     def test_owner_only_and_strict_data(self):
         for data in ("chat:sync:abcd1234:76", "chat:syncignore:abcd1234"):

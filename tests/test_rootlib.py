@@ -48,6 +48,33 @@ class LoaderBlockTest(unittest.TestCase):
             self.assertNotRegex(src, r"(?m)^(class (Refused|Failed)\b|def (trace_write|trace_reason)\()", tool)
 
 
+def ra_sleep_python():
+    """The Python ra-sleep's activity_record runs (its heredoc)."""
+    src = (ROOT / "host/bin/ra-sleep").read_text()
+    start = src.index("<<'PY' || true\n") + len("<<'PY' || true\n")
+    return src[start:src.index("\nPY\n", start) + 1]
+
+
+class RaSleepLoaderTest(unittest.TestCase):
+    """ra-sleep (bash, root) imports ra_common for its activity line through the same checked loader."""
+
+    def test_same_block_and_it_runs_first(self):
+        code = ra_sleep_python()
+        start = code.index("# ---- shared root library")
+        self.assertEqual(code[start:code.index("\nload_rootlib()\n", start)], loader_block(TOOLS[0]))
+        self.assertLess(code.index("\nload_rootlib()\n"), code.index("\nfrom ra_common"))
+        self.assertNotIn("sys.path.insert(0, \"/usr/local/lib/remote-agent\"); from", (ROOT / "host/bin/ra-sleep")
+                         .read_text())
+        compile(code, "ra-sleep", "exec")
+
+    @unittest.skipIf(os.path.exists("/usr/local/lib/remote-agent"), "the host's installed copy is there")
+    def test_real_run_without_the_lib_records_nothing(self):
+        r = subprocess.run([sys.executable, "-I", "-", "record", "power", "sleep", "started"], input=ra_sleep_python(),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("can't use the shared root library (/usr/local/lib/remote-agent: No such file", r.stderr)
+
+
 class RootlibProblemTest(unittest.TestCase):
     """rootlib_problem() on a temp tree. Its ancestors (/tmp, /) are reported as uid-owned 0755 dirs, so the
     tree itself decides; the real ancestors are checked in test_real_ancestors_are_checked."""

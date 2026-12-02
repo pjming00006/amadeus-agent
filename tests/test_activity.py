@@ -378,8 +378,10 @@ class CallbackTest(LambdaBase):
                                 (f"drive:s:{'c' * 12}:{'b' * 32}", "Share")):
                 h.handle_callback_query(tap(data, 42, markup=support.approval_markup(data)),
                                         {"x-telegram-bot-api-secret-token": "s"})
-            h.handle_callback_query(tap("chat:fallback:codex", 42), {})
-            h.handle_callback_query(tap("chat:retry:ab12cd", 42), {})
+            h.handle_callback_query(tap("chat:fallback:codex", 42, "⏳ Usage limit reached\nAgent: claude",
+                                        support.approval_markup("chat:fallback:codex", "Continue with codex")), {})
+            h.handle_callback_query(tap("chat:retry:ab12cd", 42, "🛠 Job ab12cd failed · Fix it\n\nWhy: …",
+                                        support.approval_markup("chat:retry:ab12cd", "Retry")), {})
         got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
         self.assertEqual(got, [("email", "discard", "discarded", "a" * 12, "owner"),
                                ("drive", "share", "approved", "c" * 12, "owner"),

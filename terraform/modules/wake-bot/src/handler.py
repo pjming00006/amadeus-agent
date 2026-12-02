@@ -71,7 +71,7 @@ import boto3
 
 import activity
 from commands import HELP
-from tgfmt import kept_bold, notice, split_messages, title_entities
+from tgfmt import BUTTON, kept_bold, notice, split_messages, title_entities
 
 INSTANCE_ID = os.environ["INSTANCE_ID"]
 SECRETS_PREFIX = os.environ["SECRETS_PREFIX"].rstrip("/")
@@ -629,6 +629,10 @@ def handle_chat_callback(cq):
         return answer_ok(cq, "Not allowed.")
     note = None
     verb, token = (m[4], m[5]) if m[4] else (m[6], m[7])
+    if not chat_button_ok(msg, cq.get("data"), verb or ("fallback" if m[1] else "wait"), token or m[2]):
+        print(f"chat callback {cq.get('data')} on a message that isn't the bridge's own card")
+        activity.record("chat", "tap", "refused", actor=who(user_id), subject="not the bridge's own card")
+        return answer_ok(cq, NOT_OWN_CARD)
     action = {"idlenew": "new_conversation", "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
     activity.record("chat", action, "failed" if (m[1] or verb) and not CHAT_QUEUE_URL else "done",
                     token if verb == "retry" else None,
@@ -651,6 +655,48 @@ def handle_chat_callback(cq):
     return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 
 
+NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
+# First lines of the bridge's cards (host lib/*.py; tests/test_chat_buttons.py renders the real ones).
+CHAT_CARD_TITLES = {
+    "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
+    "wait": re.compile(r"⏳ Usage limit reached"),
+    "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
+    "idlenew": re.compile(r"💤 Conversation idle"),          # chat_idle.notice
+    "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
+    "sync": re.compile(r"⚠️ PRs? conflict with \S.*"),      # pr_sync.card_message
+    "syncignore": re.compile(r"⚠️ PRs? conflict with \S.*"),
+}
+
+
+def chat_button_ok(msg, data, verb, arg):
+    """The tapped chat: button is one the bridge made: its label says what it does (the bridge's BUTTON
+    names) and it sits under that card (its first line; a job's Retry under that job's failure message;
+    a PR's Sync under the card that lists it). With the bot token the agent could put chat: data under a
+    look-alike button or message ("Got it" that queues a sync job and is logged as the owner's choice),
+    as for the email and deploy buttons. Not a MAC: the bridge runs as the agent's user, so no key there
+    would be secret from it; the agent can still copy a whole card, and then the owner sees what it does."""
+    import email_approval  # lazily, like the other callbacks (it imports this module)
+    labels = email_approval.tapped_labels(msg, data)
+    text = msg.get("text") if isinstance(msg, dict) else None
+    if not labels or not isinstance(text, str) or not text:
+        return False
+    first = text.split("\n", 1)[0]
+    if verb == "retry":
+        title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
+    else:
+        title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
+    if verb == "sync" and arg != "all":
+        want = lambda x: x == f"Sync #{arg}" and f"\n#{arg} · " in text  # noqa: E731
+    elif verb == "go":
+        want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
+    elif verb == "fallback":
+        want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
+    else:
+        want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
+                "retry": BUTTON["retry"], "sync": BUTTON["sync_all"], "syncignore": BUTTON["ignore"]}[verb].__eq__
+    return title_ok and all(isinstance(x, str) and want(x) for x in labels)
+
+
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")
 
 
@@ -666,6 +712,11 @@ def handle_sync_callback(cq):
     m = SYNC_DATA.fullmatch(cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         return answer_ok(cq, "Not allowed.")
+    if not chat_button_ok(msg, cq.get("data"), "syncignore" if m[3] else "sync", m[2]):
+        print(f"sync callback {cq.get('data')} on a message that isn't the PR conflicts card")
+        activity.record("job", "ignore" if m[3] else "sync", "refused", m[3] or m[1], who(user_id),
+                        "not the PR conflicts card")
+        return answer_ok(cq, NOT_OWN_CARD)
     if m[3]:
         record_activity("job", "ignore", "discarded", m[3], "PR conflicts card")
         answer_callback(cq, "Ignored")

@@ -42,6 +42,7 @@ import pathlib
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 
 import accounts  # same directory
@@ -210,15 +211,29 @@ def ingest(st, ev):
     return out
 
 
+# Brackets become parentheses and quotes go: an agent-written subject can't close the line's quote or bracket
+# and forge a "[... owner approved ...]" line of its own.
+UNQUOTABLE = str.maketrans({"[": "(", "]": ")", "'": None, '"': None, "`": None, "\u2018": None, "\u2019": None,
+                            "\u201c": None, "\u201d": None, "\u00ab": None, "\u00bb": None})
+
+
+def plain(text, limit=SUBJECT_CHARS):
+    """Text the agent may have written (a subject, a result's detail) made safe inside a context line: one line
+    (newlines and other control or invisible characters become spaces), no brackets or quotes, cut to limit."""
+    text = "".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in str(text or ""))
+    return conversations.excerpt(text.translate(UNQUOTABLE), limit)
+
+
 def line_of(req, tz=None, now=None):
-    """The request's context line: "[19:55 owner approved email draft d1e2: 'to x@y: Hi' → sent]"."""
-    src, rid, parts = req.get("source"), req.get("rid"), req.get("parts") or []
+    """The request's context line: "[19:55 owner approved email draft d1e2: 'to x@y: Hi' → sent]". Everything
+    from the log that the agent could have written goes through plain()."""
+    src, rid, parts = req.get("source"), plain(req.get("rid"), 64), req.get("parts") or []
     when = chat_reactions.when(req.get("last") or req.get("at"), tz, now)
     owner = next((p for p in parts if p[0] == "owner"), None)
     rest = [p for p in parts if p is not owner]
-    results = ", ".join(p[1] + (f" ({p[2]})" if p[2] else "") for p in rest)
+    results = ", ".join((plain(p[1], 40) or "") + (f" ({plain(p[2])})" if p[2] else "") for p in rest)
     if src == "job":
-        prs = ", ".join(f"#{n}" for n in req.get("prs") or [])
+        prs = ", ".join(f"#{plain(n, 10)}" for n in req.get("prs") or [])
         what = (f"owner tapped Sync on the PR conflicts card{' for ' + prs if prs else ''}: a sync job is queued"
                 if owner and owner[3] == "sync" else
                 f"owner tapped Ignore on the PR conflicts card{' for ' + prs if prs else ''}: no sync job")
@@ -227,8 +242,8 @@ def line_of(req, tz=None, now=None):
         ident = f"deploy {rid[:7]}" if rid else f"deploy {req.get('action') or ''}".strip()
     else:
         ident = f"{NOUNS.get(src, src)} {rid}"
-    head = f"owner {owner[1]} {ident}" if owner else ident
-    subject = conversations.excerpt(req.get("subject"), SUBJECT_CHARS)
+    head = f"owner {plain(owner[1], 40)} {ident}" if owner else ident
+    subject = plain(req.get("subject"))
     if src == "deploy" and rid and (subject or "").startswith(rid[:7]):
         subject = None  # "abc1234 now": the ident says it
     return f"[{when} {head}" + (f": '{subject}'" if subject else "") + (f" → {results}" if results else "") + "]"
