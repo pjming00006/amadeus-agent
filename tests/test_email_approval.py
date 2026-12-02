@@ -77,7 +77,7 @@ class EmailBase(Base):
             self.bot.calls.append(payload)
             out = json.loads(json.dumps(h.handler(json.loads(json.dumps(payload)), None)))
             if not out.get("ok"):
-                raise ra.Failed(out.get("error"))
+                raise ra.Refused(f"the Telegram bot didn't take it: {out.get('error')}")  # as approval.invoke_bot
             return out
         p = mock.patch.object(ra, "invoke_bot", invoke)
         p.start()
@@ -93,7 +93,7 @@ class EmailBase(Base):
 
     def token(self, did, dh, text, action="send", exp=None, key=KEY, user=OWNER_TG):
         t = {"v": 1, "id": did, "h": dh, "a": action, "exp": int(time.time()) + 600 if exp is None else exp,
-             "p": ra.preview_sha(text), "u": user}
+             "p": ra.approval.preview_sha(text), "u": user}
         t["sig"] = ea.sign(bytes.fromhex(key), t)
         return t
 
@@ -126,7 +126,7 @@ class ProposeTest(EmailBase):
             self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(ra.pending_dir()).st_mode), 0o700)
         meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
-        self.assertEqual(ra.draft_hash(meta), dh)
+        self.assertEqual(ra.approval.request_hash(meta), dh)
         self.assertEqual((meta["to"], meta["cc"], meta["reply_to"]), ([HOTEL], [OWNER], OWNER))
         self.assertEqual(meta["expires"] - meta["created"], ra.DRAFT_TTL)
         for want in (f"draft {did}", f"To: {HOTEL}", f"Cc: {OWNER}", f"Reply-To: {OWNER}", "Subject: Late check-in",
@@ -223,6 +223,13 @@ class ProposeTest(EmailBase):
         self.assertIn("nothing proposed or sent", err)
         self.assertEqual(ra.pending_drafts(), [])
 
+    def test_proposal_the_bot_refuses_is_exit_3_and_leaves_nothing(self):
+        self.bot.error = ra.Refused("the Telegram bot didn't take it: not the owner's chat")
+        code, _, err = self.main("--to", HOTEL, "--subject", "x", "--body", "y")
+        self.assertEqual(code, 3)
+        self.assertIn("nothing proposed or sent", err)
+        self.assertEqual(ra.pending_drafts(), [])
+
     def test_pending_cap(self):
         with mock.patch.object(ra, "MAX_PENDING", 2):
             self.propose()
@@ -298,7 +305,7 @@ class ApprovalTest(EmailBase):
     def test_expired_approval(self):
         did, dh, text = self.propose()
         self.refused(self.token(did, dh, text, exp=int(time.time()) - 1), "expired")
-        self.refused(self.token(did, dh, text, exp=int(time.time()) + 10 * ra.APPROVAL_TTL), "too far")
+        self.refused(self.token(did, dh, text, exp=int(time.time()) + 10 * ra.approval.APPROVAL_TTL), "too far")
 
     def test_expired_draft(self):
         did, dh, text = self.propose()
@@ -522,7 +529,7 @@ class TemporaryAllowTest(EmailBase):
         meta = json.loads(f.read_text())
         del meta["allow"]
         f.write_text(json.dumps(meta))
-        dh = ra.draft_hash(meta)
+        dh = ra.approval.request_hash(meta)
         self.approve(self.token(did, dh, ra.render_preview(meta, dh), action="allow"))
         self.assertEqual(list(ra.load_temp_allowlist()), [HOTEL])
 
@@ -600,7 +607,7 @@ class SendAsTest(EmailBase):
             meta.pop(k)
         meta.update(v=1, **{"from": None})
         ra.write_private(ra.draft_file(did), json.dumps(meta))
-        h1 = ra.draft_hash(meta)
+        h1 = ra.approval.request_hash(meta)
         text1 = ra.render_preview(meta, h1)
         self.assertIn("From: the bot Gmail account", text1)
         self.assertEqual(self.approve(self.token(did, h1, text1))[0], 0)
@@ -617,7 +624,7 @@ class SendAsTapTest(EmailBase):
     def sendas_token(self, mode, iat=None, key=KEY, user=OWNER_TG, n=None):
         iat = int(time.time()) if iat is None else iat
         t = {"v": 1, "act": "set_from", "mode": mode, "n": n or os.urandom(16).hex(), "iat": iat,
-             "exp": iat + ra.APPROVAL_TTL, "u": user}
+             "exp": iat + ra.approval.APPROVAL_TTL, "u": user}
         t["sig"] = ea.sign_sendas(bytes.fromhex(key), t)
         return t
 
@@ -662,7 +669,7 @@ class SendAsTapTest(EmailBase):
 
     def test_expired_refused(self):
         self.register_alias()
-        self.refused(self.sendas_token("me", iat=int(time.time()) - ra.APPROVAL_TTL - 1), "expired")
+        self.refused(self.sendas_token("me", iat=int(time.time()) - ra.approval.APPROVAL_TTL - 1), "expired")
         t = self.sendas_token("me")
         t["exp"] += 60
         self.refused(t, "signature is wrong")
@@ -945,9 +952,9 @@ class LambdaTest(EmailBase):
         body, = self.queued
         tok = body["email_approval"]
         self.assertEqual((tok["id"], tok["h"], tok["a"], tok["u"]), ("a" * 12, "b" * 32, "send", OWNER_TG))
-        self.assertEqual(tok["p"], ra.preview_sha("the preview"))
-        ra.check_token(tok, bytes.fromhex(KEY), int(time.time()))  # the host accepts the Lambda's signature
-        self.assertAlmostEqual(tok["exp"], time.time() + ra.APPROVAL_TTL, delta=60)
+        self.assertEqual(tok["p"], ra.approval.preview_sha("the preview"))
+        ra.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS)  # the host accepts the Lambda's signature
+        self.assertAlmostEqual(tok["exp"], time.time() + ra.approval.APPROVAL_TTL, delta=60)
         out = json.loads(r["body"])
         self.assertEqual(out["method"], "editMessageReplyMarkup")
         self.assertEqual(out["reply_markup"], {"inline_keyboard": []})
@@ -1024,10 +1031,10 @@ class LambdaTest(EmailBase):
 
     def test_same_normalization_and_signing_input_as_the_host(self):
         for text in ("a\r\n b\t\tc ", "é", " x\n\ny "):
-            self.assertEqual(ea.preview_sha(text), ra.preview_sha(text))
+            self.assertEqual(ea.preview_sha(text), ra.approval.preview_sha(text))
         t = {"id": "a" * 12, "h": "b" * 32, "a": "allow", "exp": 5, "p": "c" * 64, "u": "42"}
-        self.assertEqual(ea.signing_input(t), ra.signing_input(t))
-        self.assertEqual(ea.APPROVAL_TTL, ra.APPROVAL_TTL)
+        self.assertEqual(ea.signing_input(t), ra.approval.signing_input(ra.SIGNING_DOMAIN, t))
+        self.assertEqual(ea.APPROVAL_TTL, ra.approval.APPROVAL_TTL)
 
 
 class EndToEndTest(EmailBase):

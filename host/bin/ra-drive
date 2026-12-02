@@ -74,7 +74,6 @@ root process. Shared code (ra_common: host/rootlib) comes only from agentctl's r
 """
 
 import argparse
-import base64
 import datetime
 import fcntl
 import getpass
@@ -90,7 +89,6 @@ import signal
 import stat
 import sys
 import time
-import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -159,7 +157,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, history  # noqa: E402
+from ra_common import activity, approval, files, google, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, size_text  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason, trace_write  # noqa: E402
@@ -168,11 +166,9 @@ SECRETS_DIR = "/srv/agent/secrets"
 SCOPE = "https://www.googleapis.com/auth/drive"
 TOKEN_FILE = "drive.json"
 CLIENT_FILES = ("gmail.json", "gmail-modify.json")  # ra-email's / ra-mail's: only the client id/secret are read
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 API = "https://www.googleapis.com/drive/v3"
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
-REDIRECT_PORT = 8765  # nothing listens there: the owner copies the URL from the address bar
 POLICY_LIB = "/opt/remote-agent/lib"  # lib/file_policy.py: imported only in the child, as the caller
 ENV_FILE = "/etc/remote-agent/env"    # AWS_REGION, RA_NAME (written by agentctl install)
 AGENT_USER = "agent"
@@ -185,7 +181,6 @@ MAX_LIST = 1000                      # entries ls/find print at most
 MAX_PENDING = 10                     # share requests waiting at once
 MAX_PROPOSALS_PER_DAY = 30           # share requests per rolling 24 h (each one is a Telegram message)
 REQUEST_TTL = 24 * 3600              # a request not approved by then is dropped
-APPROVAL_TTL = 3600                  # the Lambda's signature is valid this long (ra-email's bound too)
 USED_KEEP = 7 * 86400                # how long used requests' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900                 # Telegram message size, in UTF-16 code units
 MAX_NAME_BYTES = 200                 # downloaded file names
@@ -228,7 +223,6 @@ LIST_FIELDS = "nextPageToken,files(id,name,mimeType,size,modifiedTime,ownedByMe,
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{10,200}")
 LIKELY_ID = re.compile(r"[A-Za-z0-9_-]{25,200}")
 REQUEST_ID = re.compile(r"[0-9a-f]{12}")
-REQUEST_HASH = re.compile(r"[0-9a-f]{32}")
 ACTIONS = ("share", "discard")
 SIGNING_DOMAIN = "ra-drive-share/v1"  # ra-email's draft approvals use "ra-email-approval/v1"
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
@@ -1323,11 +1317,6 @@ def pending_requests():
     return sorted(out, key=lambda m: m.get("created", 0))
 
 
-def request_hash(meta):
-    canon = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
-
-
 def permission_body(meta):
     """(permission resource, sendNotificationEmail query value) the request stands for."""
     if meta["action"] == "link":
@@ -1360,49 +1349,9 @@ def render_preview(meta, h):
     return text
 
 
-def read_env_file():
-    env = {}
-    try:
-        with open(ENV_FILE, encoding="utf-8") as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                if k and v:
-                    env[k] = v
-    except OSError:
-        pass
-    return env
-
-
-def root_aws_environment():
-    """As ra-email: none of the caller's AWS settings may reach boto3 running as root. Instance role only."""
-    for k in list(os.environ):
-        if k.startswith(("AWS_", "BOTO")):
-            del os.environ[k]
-    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
-                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
-
-
 def invoke_bot(payload):
-    """Direct-invoke the wake-bot Lambda (function name from /<name>/chat) with the instance role, through the
-    system python3-boto3. Tests replace this. Returns its reply."""
-    env = read_env_file()
-    root_aws_environment()
-    try:
-        import boto3
-    except ImportError:
-        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
-    region = env.get("AWS_REGION")
-    try:
-        ssm = boto3.client("ssm", region_name=region)
-        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
-        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
-                                                               Payload=json.dumps(payload).encode())
-        out = json.loads(r["Payload"].read() or b"null")
-    except Exception as e:  # noqa: BLE001
-        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
-    if not isinstance(out, dict) or not out.get("ok"):
-        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
-    return out
+    """The wake-bot Lambda (ra_common.approval.invoke_bot). Tests replace this."""
+    return approval.invoke_bot(payload, ENV_FILE)
 
 
 def propose(drive, ref, action, to=None, role="reader", notify=True):
@@ -1435,18 +1384,19 @@ def propose(drive, ref, action, to=None, role="reader", notify=True):
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
-        h = request_hash(meta)
+        h = approval.request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
         outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
         invoke_bot({"drive_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
-    except (OSError, Failed) as e:
+    except (OSError, Failed, Refused) as e:
         with Lock("drive-pending"):
             if os.path.lexists(request_file(rid)):
                 os.unlink(request_file(rid))
         outcome("proposal-undelivered", request=rid, error=str(e))
-        raise Failed(f"couldn't show the request to the owner ({e}); nothing proposed or shared") from None
+        kind = Refused if isinstance(e, Refused) else Failed  # the bot refused it: exit 3
+        raise kind(f"couldn't show the request to the owner ({e}); nothing proposed or shared") from None
     who = "anyone with the link (view)" if action == "link" else f"{to} ({role})"
     text = (f"NOT shared yet: request {rid} to share {describe(f)} with {who} is waiting for the owner's "
             f"approval in Telegram (Share / Discard; expires {utc(meta['expires'])}). Tell the owner to check "
@@ -1462,52 +1412,7 @@ def content_of(f):
 
 
 def load_approval_key():
-    p = path("approval.key")
-    if not os.path.lexists(p):
-        raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
-    try:
-        key = bytes.fromhex(read_private(p).strip())
-    except ValueError:
-        raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
-    if len(key) < 32:
-        raise Failed(f"{p}: key too short; rerun `make email-approval-key`")
-    return key
-
-
-def signing_input(t):
-    """Same as drive_signing_input() in the wake bot's email_approval.py; its own first line, so an email
-    approval's signature can never pass for a share or the other way round."""
-    return "\n".join([SIGNING_DOMAIN, t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
-
-
-def normalize_preview(text):
-    """Same as normalize() in the wake bot's email_approval.py (and ra-email's)."""
-    return " ".join(unicodedata.normalize("NFC", text).split())
-
-
-def preview_sha(text):
-    return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
-
-
-INT = (lambda v: type(v) is int)
-HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
-USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
-APPROVAL_SHAPE = {"v": lambda v: v == 1, "id": REQUEST_ID.fullmatch, "h": REQUEST_HASH.fullmatch,
-                  "a": ACTIONS.__contains__, "exp": INT, "p": HEX64, "u": USER_ID, "sig": HEX64}
-
-
-def check_token(token, key, now):
-    if not (isinstance(token, dict) and set(token) == set(APPROVAL_SHAPE) and all(
-            (isinstance(token[k], str) or k in ("v", "exp")) and ok(token[k]) for k, ok in APPROVAL_SHAPE.items())):
-        raise Refused("not a well-formed approval")
-    want = hmac.new(key, signing_input(token), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, token["sig"]):
-        raise Refused("the approval's signature is wrong (not from the owner's Telegram tap)")
-    if token["exp"] <= now:
-        raise Refused("the approval expired; ask the agent to request the share again")
-    if token["exp"] > now + APPROVAL_TTL + 300:
-        raise Refused("the approval's expiry is too far ahead")
-    return token
+    return approval.load_approval_key(path("approval.key"), SECRETS_DIR)
 
 
 def take_request(token, now):
@@ -1521,12 +1426,12 @@ def take_request(token, now):
                 raise Refused(f"request {rid} was already approved or discarded (each approval works once)")
             raise Refused(f"request {rid} isn't pending (expired or discarded)")
         meta = json.loads(read_private(request_file(rid)))
-        h = request_hash(meta)
+        h = approval.request_hash(meta)
         if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
             raise Refused(f"request {rid} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"request {rid} expired")
-        if not hmac.compare_digest(preview_sha(render_preview(meta, h)), token["p"]):
+        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -1538,7 +1443,8 @@ def apply_approval(token, now=None, cfg=None):
     """Verify a signed approval and carry it out. Returns the line for the owner."""
     global _share_approved
     now = int(time.time()) if now is None else now
-    token = check_token(token, load_approval_key(), now)
+    token = approval.check_token(token, load_approval_key(), now, SIGNING_DOMAIN, ACTIONS,
+                                 again="ask the agent to request the share again")
     meta, h = take_request(token, now)
     f, rid = meta["file"], meta["id"]
     label = f"\"{clean(f['name'], 200)}\" ({f['id']})"
@@ -1606,7 +1512,7 @@ def cmd_approval(stdin):
     notified = True
     try:
         invoke_bot({"drive_notice": approval.with_chat({"text": text}, chat)})
-    except Failed:
+    except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
     return code
@@ -1718,42 +1624,10 @@ def need_owner(what):
     files.need_owner(what, AGENT_USER, "an SSM shell (make shell, then sudo ra-drive ...)")
 
 
-def pkce_pair():
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    return verifier, challenge
-
-
-def redirect_uri():
-    return f"http://127.0.0.1:{REDIRECT_PORT}"
-
-
-def consent_url(client_id, state, challenge):
-    return AUTH_URL + "?" + urllib.parse.urlencode({
-        "client_id": client_id, "redirect_uri": redirect_uri(), "response_type": "code", "scope": SCOPE,
-        "access_type": "offline", "prompt": "consent", "state": state,
-        "code_challenge": challenge, "code_challenge_method": "S256"})
-
-
-def parse_redirect(url, state):
-    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url.strip()).query)
-    if "error" in q:
-        raise Failed(f"Google returned an error: {clean(q['error'][0])}")
-    if q.get("state", [""])[0] != state:
-        raise Failed("the pasted URL doesn't belong to this setup run (state mismatch); start again")
-    code = q.get("code", [""])[0]
-    if not code:
-        raise Failed("no ?code= in the pasted URL; copy the whole address bar after you click Allow")
-    granted = q.get("scope", [SCOPE])[0].split()
-    if granted != [SCOPE]:
-        raise Failed(f"granted scopes {granted} aren't exactly {SCOPE}; refusing to store that token")
-    return code
-
-
 def exchange_code(client_id, client_secret, code, verifier):
     status, resp = post_form(TOKEN_URL, {"client_id": client_id, "client_secret": client_secret, "code": code,
                                          "code_verifier": verifier, "grant_type": "authorization_code",
-                                         "redirect_uri": redirect_uri()})
+                                         "redirect_uri": google.redirect_uri()})
     if status != 200 or not resp.get("refresh_token"):
         raise Failed(f"code exchange failed ({status}): {google_error(resp)}")
     if (resp.get("scope") or "").split() != [SCOPE]:
@@ -1761,26 +1635,11 @@ def exchange_code(client_id, client_secret, code, verifier):
     return resp["refresh_token"]
 
 
-def existing_client():
-    """ra-email's (or ra-mail's) OAuth client (id, secret), or (None, None). Their tokens aren't used."""
-    for name in CLIENT_FILES:
-        p = path(name)
-        if not os.path.lexists(p):
-            continue
-        try:
-            cfg = json.loads(read_private(p))
-        except (ValueError, Failed):
-            continue
-        if isinstance(cfg, dict) and isinstance(cfg.get("client_id"), str) and isinstance(cfg.get("client_secret"), str):
-            return cfg["client_id"], cfg["client_secret"]
-    return None, None
-
-
 def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
     need_owner("--setup")
     say(f"Google Drive setup for ra-drive: its own token with scope {SCOPE} (ra-email's and ra-mail's stay as is).")
     say(PUBLISHING_NOTE)
-    client_id, client_secret = existing_client()
+    client_id, client_secret = google.existing_client(SECRETS_DIR, CLIENT_FILES)
     reuse = bool(client_id) and ask(f"Use ra-email's OAuth client ({client_id[:24]}...)? [Y/n] ").strip().lower() \
         in ("", "y", "yes")
     if not reuse:
@@ -1788,15 +1647,15 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
         client_secret = ask_secret("OAuth client secret (hidden): ").strip()
     if not client_id or not client_secret:
         raise Failed("client ID and secret are both needed")
-    verifier, challenge = pkce_pair()
+    verifier, challenge = google.pkce_pair()
     state = secrets.token_urlsafe(16)
     say("\n1. Open this URL in a browser where you're signed in to the bot's Google account:\n")
-    say(consent_url(client_id, state, challenge))
+    say(google.consent_url(client_id, [SCOPE], state, challenge))
     say("\n2. Allow 'See, edit, create, and delete all of your Google Drive files' (an 'unverified app' warning is "
         "expected: Advanced -> Go to ...). ra-drive itself never deletes: trash only, shares only after your tap.")
-    say(f"3. The browser then fails to load {redirect_uri()}/?... That's fine: copy the whole URL from the"
+    say(f"3. The browser then fails to load {google.redirect_uri()}/?... That's fine: copy the whole URL from the"
         " address bar.\n")
-    code = parse_redirect(ask("Paste the full URL here: "), state)
+    code = google.parse_redirect(ask("Paste the full URL here: "), state, [SCOPE])
     refresh = exchange_code(client_id, client_secret, code, verifier)
     cfg = {"client_id": client_id, "client_secret": client_secret, "refresh_token": refresh, "scope": SCOPE}
     write_private(path(TOKEN_FILE), json.dumps(cfg, indent=2) + "\n")

@@ -384,12 +384,13 @@ def propose(url, eid, now):
     try:
         outcome("proposed", request=rid, host=meta["host"], expires=meta["expires"])
         invoke_bot({"homeline_proposal": {"id": rid, "hash": h, "text": preview}})
-    except (OSError, Failed) as e:
+    except (OSError, Failed, Refused) as e:
         with lock():
             if os.path.lexists(request_file(rid)):
                 os.unlink(request_file(rid))
         outcome("proposal-undelivered", request=rid, error=str(e))
-        raise Failed(f"couldn't show request {rid} to the owner ({e})") from None
+        kind = Refused if isinstance(e, Refused) else Failed  # the bot refused it: exit 3
+        raise kind(f"couldn't show request {rid} to the owner ({e})") from None
     return rid
 
 

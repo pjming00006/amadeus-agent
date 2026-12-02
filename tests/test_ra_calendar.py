@@ -383,7 +383,7 @@ class RequestBase(Base):
             self.bot.calls.append(payload)
             out = json.loads(json.dumps(h.handler(json.loads(json.dumps(payload)), None)))
             if not out.get("ok"):
-                raise rc.Failed(out.get("error"))
+                raise rc.Refused(f"the Telegram bot didn't take it: {out.get('error')}")  # as approval.invoke_bot
             return out
         p = mock.patch.object(rc, "invoke_bot", invoke)
         p.start()
@@ -599,6 +599,15 @@ class ApprovalTest(RequestBase):
         with mock.patch.object(rc, "invoke_bot", down):
             code, _, err = self.main("add", "--title", "X", "--start", D)
         self.assertEqual(code, 1)
+        self.assertIn("nothing proposed", err)
+        self.assertIn("no calendar requests", self.ok("--list-pending"))
+
+    def test_request_the_bot_refuses_is_exit_3_and_dropped(self):
+        def refuses(payload):
+            raise rc.Refused("the Telegram bot didn't take it: not the owner's chat")
+        with mock.patch.object(rc, "invoke_bot", refuses):
+            code, _, err = self.main("add", "--title", "X", "--start", D)
+        self.assertEqual(code, 3)
         self.assertIn("nothing proposed", err)
         self.assertIn("no calendar requests", self.ok("--list-pending"))
 

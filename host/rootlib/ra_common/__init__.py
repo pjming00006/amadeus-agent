@@ -4,7 +4,8 @@ ra-app, ra-repo, ra-turn).
 They run as root through sudo with `python3 -I`, so they never import host/lib. `agentctl install` copies
 this package to /usr/local/lib/remote-agent/ra_common (root:root, dirs 0755, files 0644) before it
 installs the tools; each tool imports it only after checking that path (the "shared root library" block
-at the top of every tool). Stdlib only (approval.invoke_bot imports the system boto3 lazily). Modules:
+at the top of every tool). Stdlib only (approval.aws, for invoke_bot/chat_config, imports the system boto3
+lazily). Modules:
   trace   the metadata-only action event every run writes (docs/ARCHITECTURE.md "Tracing")
   files   root-only files under the secrets dir, the sudo caller's identity, dropping to it, the audit log
   text    hidden characters in untrusted text, sizes for people
