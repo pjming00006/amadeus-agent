@@ -758,6 +758,59 @@ class ShareTest(ShareBase):
             self.assertIn("no share requests", self.ok("--list-pending"))
 
 
+class HistoryTest(ShareBase):
+    """--history / --status: what became of each share request, read-only from drive.log."""
+
+    def test_outcomes(self):
+        shared, rh, text = self.propose("share", "Reports/q3.pdf", "--to", FRIEND, "--role", "writer")
+        self.assertIn(f"{shared} · pending", self.ok("--history"))
+        self.assertEqual(self.approve(self.token(shared, rh, text))[0], 0)
+        tapped, rh, text = self.propose("link", "Plan")
+        self.approve(self.token(tapped, rh, text, action="discard"))
+        dropped, _, _ = self.propose("share", "Plan", "--to", FRIEND)
+        self.ok("--discard", dropped)
+        old, _, _ = self.propose("share", "Plan", "--to", FRIEND)
+        later = time.time() + rd.REQUEST_TTL + 5
+        with mock.patch.object(rd.time, "time", lambda: later):
+            out = self.ok("--history")
+        self.assertIn({"event": "expired", "request": old, "action": "share", "to": FRIEND},
+                      [{k: e.get(k) for k in ("event", "request", "action", "to")} for e in self.log()])
+        lines = out.splitlines()[1:]
+        self.assertEqual([x.split(" · ")[:2] for x in lines],
+                         [[old, "expired"], [dropped, "discarded"], [tapped, "discarded"], [shared, "shared"]])
+        self.assertIn(f'file "q3.pdf" (fileQ3pdf0001Xx0123456789abcd) · with {FRIEND} (writer) · by owner (Telegram)',
+                      lines[3])
+        self.assertIn("action link", lines[2])
+        self.assertIn("with anyone with the link (view) · by owner (Telegram)", lines[2])
+        self.assertIn("by agent (--discard)", lines[1])
+        self.assertIn(f"with {FRIEND} (reader)", lines[0])
+        for secret in ("1//refresh", "csecret", KEY, rh):
+            self.assertNotIn(secret, out)
+        self.assertEqual(self.ok("--history", "1").splitlines()[-1], "(3 older; --history N shows more)")
+
+    def test_refused_tap_then_changed_file_fails(self):
+        q3 = "fileQ3pdf0001Xx0123456789abcd"
+        rid, rh, text = self.propose("share", q3, "--to", FRIEND)
+        self.approve(self.token(rid, rh, "some other text"))
+        status = self.ok("--status", rid)
+        self.assertIn(f"Request {rid}\nStatus: refused", status)
+        self.assertIn("the owner's tap was refused", status)
+        self.assertIn("Expires: ", status)
+        self.ok("mv", "Reports/q3.pdf", "Reports/q4.pdf")
+        self.assertEqual(self.approve(self.token(rid, rh, text))[0], 3)
+        status = self.ok("--status", rid)
+        self.assertIn("Status: failed", status)
+        self.assertIn("Reason: file changed", status)
+        self.assertNotIn("Expires", status)
+
+    def test_bad_arguments(self):
+        self.assertEqual(self.ok("--history").strip(), "(no share requests in the log yet)")
+        self.assertEqual(self.main("--history", "0")[0], 3)
+        self.assertEqual(self.main("--status", "nope")[0], 3)
+        self.assertEqual(self.main("--status", "a" * 12)[0], 3)
+        self.assertEqual(self.main("--history", "ls")[0], 3)  # N, not a command
+
+
 class LambdaTest(ShareBase):
     def test_proposal_has_share_and_discard(self):
         r = ea.handle_proposal({"id": "a" * 12, "hash": "b" * 32, "text": "preview"}, "drive")

@@ -12,6 +12,10 @@ reading those secrets or running code the owner hasn't approved.
   sudo ra-app APP put-file NAME --file PATH   give the app one of its declared input files (e.g. a review
                                        plan; read with the caller's own permissions; or `< PATH` on stdin)
   sudo ra-app --list-pending           requests waiting for the owner;  --discard ID  drops one
+  sudo ra-app --history [N]            the last N (default 20) update/approve-verb requests, newest first, with
+                                       their outcome: pending / approved / discarded / expired / failed /
+                                       refused (the owner's tap was refused; the request still waits);
+                                       --status ID  one request in full. Read-only, from ra-app.log
   ra-app --approval < TOKEN            apply a signed Telegram approval (the chat bridge runs this)
 Owner only (an SSM shell or SSM Run Command, never the agent):
   ra-app --install                     users and directories for every manifest (agentctl install runs it)
@@ -58,6 +62,9 @@ Files (root 0700 unless noted):
   /srv/agent/secrets/apps/<app>/NAME   the app's secrets (0600, owned by the app user; make app-secret)
   /srv/agent/secrets/ra-app/           approval/state: <app>/state.json (pinned sha), <app>/runs.jsonl,
                                        <app>/deploy_key, pending/, transfer.key + transfer/, ra-app.log
+                                       (JSON lines: every command, and each request's "proposed", "approved",
+                                       "pinned" / "applied", "discarded", "expired" when pruned unapproved;
+                                       --history / --status print what became of each request from it)
   /srv/agent/apps/<app>/               root:ra-app-<app> 0750: repo.git (root), venvs/ (root, read-only),
                                        data/ (the app user's, 0700), run/ (only during a run)
 
@@ -150,7 +157,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files  # noqa: E402
+from ra_common import files, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
@@ -1544,13 +1551,19 @@ def housekeeping(now=None):
         rid, _, kind = name.partition(".")
         try:
             if kind == "json":
-                if json.loads(read_private(p)).get("expires", 0) <= now:
-                    outcome("expired", request=rid)
+                meta = json.loads(read_private(p))
+                if meta.get("expires", 0) <= now:
+                    outcome("expired", request=rid, **request_fields(meta))
                     os.unlink(p)
             elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
                 os.unlink(p)
         except (OSError, ValueError, AttributeError, Failed):
             continue
+
+
+def request_fields(meta):
+    """What the log keeps about a request for --history: app, type, commit, verb (never options or output)."""
+    return {"app": meta.get("app"), "type": meta.get("type"), "sha": meta.get("sha"), "verb": meta.get("verb")}
 
 
 def pending_requests():
@@ -1726,8 +1739,7 @@ def propose(meta, ttl):
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
-        outcome("proposed", request=rid, hash=h, app=meta["app"], type=meta["type"], sha=meta["sha"],
-                verb=meta.get("verb"))
+        outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
         invoke_bot({"app_proposal": {"id": rid, "hash": h, "text": preview}})
     except (OSError, Failed) as e:
         with Lock("pending"):
@@ -1939,6 +1951,7 @@ def apply_verb(meta):
     # run_app checks the pinned commit and the inputs' hashes under the run lock, right before the run
     rc, text, _ = run_app(m, verb, meta["options"], "apply", code=meta["code"], request=meta["id"],
                           expect={"sha": meta["sha"], "inputs": meta["inputs"]})
+    outcome("applied", request=meta["id"], app=app, verb=verb, exit=rc)
     tail = clean_block(text.strip()[-NOTICE_OUTPUT:])
     head = (f"✅ {app} {verb} done" if rc == 0 else f"⚠️ {app} {verb} exited {rc}") + f" (request {meta['id']})"
     return head + ("\n" + tail if tail else ""), rc
@@ -1965,20 +1978,24 @@ def apply_approval(token, now=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed = 0, "🧾 App request not done"
+    code, failed, rid = 0, "🧾 App request not done", None
     try:
         try:
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
+        if isinstance(token, dict) and isinstance(token.get("id"), str) and REQUEST_ID.fullmatch(token["id"]):
+            rid = token["id"]  # for the log only: which request a refused tap named (--history)
         text, code = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:
         code, text = 1, f"{failed}: internal error ({e.__class__.__name__}: {e})"
+        outcome("approval-failed", reason=f"internal error ({e.__class__.__name__})", **({"request": rid} if rid else {}))
     except Refused as e:
         code, text = 3, f"{failed}: {e}"
-        outcome("approval-refused", reason=str(e))
+        outcome("approval-refused", reason=str(e), **({"request": rid} if rid else {}))
     except Failed as e:
         code, text = 1, f"{failed}: {e}"
+        outcome("approval-failed", reason=str(e)[:300], **({"request": rid} if rid else {}))
     notified = True
     try:
         invoke_bot({"app_notice": {"text": text}})
@@ -2000,6 +2017,7 @@ def cmd_discard(rid):
                                 "at": int(time.time())})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
         os.unlink(request_file(rid))
+    outcome("discarded", request=rid)
     return 0, f"Discarded request {rid} (its Telegram buttons no longer work)."
 
 
@@ -2014,6 +2032,75 @@ def cmd_list_pending():
         housekeeping()
         reqs = pending_requests()
     return 0, "\n".join(describe_request(r) for r in reqs) or "(no requests waiting)"
+
+
+# ---- history (read-only, from ra-app.log) ---------------------------------------------------------
+
+HISTORY_FIELDS = ("Request", "Result", "By", "Reason")
+
+
+def history_entries(events):
+    """ra-app.log's events folded into one entry per approval request, oldest first."""
+    def key(ev):
+        rid = ev.get("request")
+        return rid if isinstance(rid, str) and REQUEST_ID.fullmatch(rid) else None
+
+    def step(e, ev):
+        name = ev["event"]
+        if name in ("proposed", "expired") and "Request" not in e.fields and ev.get("app"):
+            sha = str(ev.get("sha") or "")[:12]
+            e.set("Request", f"update {ev['app']} to {sha}" if ev.get("type") == "update"
+                  else f"{ev['app']} {ev.get('verb')} (commit {sha})")
+        if name == "proposed":
+            e.proposed = history.when(ev)
+            if isinstance(ev.get("expires"), (int, float)):
+                e.set("Expires", utc(ev["expires"]))
+        elif name == "approved":
+            e.settle("approved", ev, final=False)  # "pinned" / "applied" follows, or a failure
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)")
+        elif name == "pinned":
+            e.settle("approved", ev)
+            e.set("Result", f"pinned {str(ev.get('sha') or '')[:12]}")
+        elif name == "applied":
+            e.settle("approved", ev)
+            e.set("Result", f"applied, exit {ev.get('exit')}")
+        elif name == "proposal-undelivered":
+            e.settle("failed", ev)
+            e.set("Reason", "couldn't show it to the owner")
+        elif name == "discarded":
+            e.settle("discarded", ev)
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)" if "by_telegram" in ev else f"{ev.get('by') or 'root'} (--discard)")
+        elif name == "expired":
+            e.settle("expired", ev)
+        elif name in ("approval-refused", "approval-failed") and e.outcome == "approved" and not e.final:
+            e.settle("failed", ev)  # approved, then the pin or the apply was refused or failed
+            e.set("Reason", ev.get("reason"))
+        elif name == "approval-refused" and e.outcome in ("pending", "refused"):
+            e.outcome = "refused"  # not final: the request still waits until it expires
+            e.set("Reason", f"the owner's tap was refused: {ev.get('reason')}")
+        if e.final:
+            e.fields.pop("Expires", None)
+
+    return history.fold(events, key, step, ("proposed", "expired"))
+
+
+def load_history():
+    with Lock("pending"):
+        housekeeping()  # requests past their expiry get their "expired" line first
+    return history_entries(history.read_events(os.path.join(state_root(), "ra-app.log")))
+
+
+def cmd_history(n=None):
+    return 0, history.report(load_history(), history.count(n), HISTORY_FIELDS, "(no requests in the log yet)",
+                             "Newest first:")
+
+
+def cmd_request_status(rid):
+    if not REQUEST_ID.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} isn't a request id (12 hex digits; see --history)")
+    return 0, history.status(load_history(), rid, HISTORY_FIELDS + ("Expires",), "request")
 
 
 # ---- status ----------------------------------------------------------------------------------------
@@ -2233,10 +2320,13 @@ def dispatch(argv, stdin):
     first = argv[0]
     flags = {"--list": (0, lambda: cmd_list()), "--list-pending": (0, lambda: cmd_list_pending()),
              "--discard": (1, lambda rid: cmd_discard(rid)), "--approval": (0, lambda: cmd_approval(stdin)),
+             "--status": (1, lambda rid: cmd_request_status(rid)),
              "--install": (0, lambda: (cmd_install(), "")), "--key": (1, lambda a: cmd_key(a)),
              "--transfer-key": (0, lambda: cmd_transfer_key()),
              "--secret-chunk": (3, lambda t, i, d: cmd_secret_chunk(t, i, d)),
              "--secret-commit": (5, lambda a, n, t, c, p: cmd_secret_commit(a, n, t, c, p))}
+    if first == "--history" and len(argv) <= 2:
+        return cmd_history(*argv[1:])
     if first.startswith("-"):
         if first not in flags or len(argv) - 1 != flags[first][0]:
             raise Refused(f"unknown or incomplete option {first!r}\n{USAGE}")
