@@ -1096,14 +1096,18 @@ tag or bidi characters …) is refused, so what you see is what is sent; attachm
 
 
 - **Send**: sends exactly this draft, once.
-- **Send + allow 7 days**: sends it and lets the agent email these recipients directly for 7 days (for the
-  back-and-forth; `--list-recipients` shows the expiry, then they're dropped automatically).
+- **Send + Allow To 7 Days**: sends it and lets the agent email the draft's To recipients directly for 7 days
+  (for the back-and-forth; `--list-recipients` shows the expiry, then they're dropped automatically). Cc
+  addresses are never allowed; the preview's `Allowed 7 days if you tap Send + Allow To:` line names exactly
+  who is. A draft whose To addresses are all allowlisted already has no such button.
 - **Discard**: drops it.
 
 The draft shows up in the chat you asked from: your private chat with the bot, or a group that holds only you
 and the bot. If anyone else is in that group, it goes to your private chat instead and the group only gets a
 one-line notice ("↪️ Approval sent to your private chat"), without the request. The outcome goes to the same
-chat as the request. Drive shares, calendar changes, app requests and new repos work the same way.
+chat as the request. Drive shares, calendar changes, app requests and new repos work the same way. Approval
+cards never go to another person's private chat, and only your own taps count: someone else on
+`telegram_user_ids` (the first ID is you) can chat with the bot but can't approve anything.
 
 The bot confirms in Telegram when it's sent (or why not); the agent can check too, in any chat, with
 `sudo ra-email --history` (sent, discarded, expired...) or `--status ID`. To change something, tell the agent: it proposes a
@@ -1368,7 +1372,8 @@ Locked down like ra-drive:
   `NOT added yet` (or moved / deleted). Requests expire after 24 hours; at most 10 wait at once, 30 a day. Your
   tap is signed by the wake-bot Lambda with the email approval key in its own signing domain and checked by
   root-run ra-calendar (signature, expiry, single use, the text you saw is this request's preview). A moved or
-  deleted event that changed since the request (Google's etag) is refused.
+  deleted event that changed since the request (Google's etag) is refused, and the write itself carries the etag
+  (`If-Match`). Description lines over 1000 characters are refused, so the preview always shows all of it.
 - **No invitations.** `--attendee` is refused, every write is sent with `sendUpdates=none`, and ra-calendar
   won't move or delete an event that has other guests or that someone else organises (decline or change those
   in Google Calendar). Whole recurring series can't be moved or deleted, single occurrences can.

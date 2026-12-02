@@ -85,6 +85,34 @@ class RoutingTest(unittest.TestCase):
             self.assertEqual(ea.approval_chat(GROUP), (OWNER, GROUP))
 
 
+class SecondAllowlistedUserTest(RoutingTest):
+    """Another allowlisted user (the owner's spouse, 7) may chat with the bot, but approvals are the owner's
+    alone: never shown in their private chat or a group the owner isn't in (owner decision, 2026-12-02)."""
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(h, "ALLOWED_USER_IDS", {OWNER_TG, "7"}),
+                  mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{OWNER_TG},7"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_their_private_chat_goes_to_the_owner(self):
+        self.assertEqual(ea.approval_chat(7), (OWNER, None))
+        self.assertEqual(self.api.calls, [])
+
+    def test_their_group_without_the_owner_goes_to_the_owner(self):
+        with mock.patch.object(self.api, "groups", {-1004: [7]}):
+            self.assertEqual(ea.approval_chat(-1004), (OWNER, None))
+
+    def test_only_the_owner_counts(self):
+        self.assertTrue(ea.is_owner(OWNER_TG))
+        self.assertTrue(ea.is_owner(OWNER))
+        for other in ("7", 7, "", None, "42 "):
+            self.assertFalse(ea.is_owner(other), other)
+        with mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": ""}):
+            self.assertFalse(ea.is_owner(""))
+
+
 class CalendarRoutingTest(RequestBase):
     """ra-calendar -> Lambda -> tap -> ra-calendar --approval -> notice, with RA_CHAT_ID set by the bridge."""
 

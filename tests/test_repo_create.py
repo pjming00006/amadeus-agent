@@ -361,6 +361,10 @@ class TapTest(Base):
     def test_only_the_owner_with_the_live_webhook_secret(self):
         self.tap("c", user=7)
         self.assertEqual(self.toasts()[-1], "Not allowed.")
+        with mock.patch.object(h, "ALLOWED_USER_IDS", {OWNER_TG, "7"}), \
+                mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{OWNER_TG},7"}):
+            self.tap("c", user=7)  # allowlisted to chat, but not the owner
+        self.assertEqual(self.toasts()[-1], "Not allowed.")
         r = self.tap("c", secret="old")
         self.assertEqual(r["statusCode"], 401)
         self.assertEqual(self.gh.calls, [])
