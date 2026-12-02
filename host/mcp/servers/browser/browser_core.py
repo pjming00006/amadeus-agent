@@ -8,6 +8,8 @@ Safety, in layers:
   server.json "host_lib") on 127.0.0.1: it resolves the host itself and connects only to public
   addresses on ports 80/443, to the address it checked (no DNS rebinding), redirects and subrequests
   included. Playwright's proxy setup also sends loopback through it (<-loopback>), so localhost is refused.
+  It holds at most PROXY_CONNECTIONS at once and closes tunnels idle for PROXY_IDLE_SEC (Chromium's
+  pooled keep-alive sockets would fill it otherwise); when it's full, the tools say so (proxy_full()).
 - check_url() refuses anything but http(s) URLs to public-looking hosts before navigating, and
   browser_open resolves the host first for a clear message; request_refusal() aborts
   non-http(s) and private-literal subrequests, media, and non-GET navigations to checkout/login URLs.
@@ -51,7 +53,8 @@ MAX_TYPE = 500
 MAX_URL = 2_048
 MAX_SCREENSHOTS = 20  # older ones are deleted
 MAX_SCREENSHOT_HEIGHT = 6_000
-PROXY_CONNECTIONS = 64
+PROXY_CONNECTIONS = 256  # ad-heavy pages open ~40 hosts each; Chromium keeps them pooled
+PROXY_IDLE_SEC = 60  # the proxy closes a tunnel with no bytes either way for this long, freeing its slot
 VIEWPORT = {"width": 1280, "height": 900}
 
 CHROMIUM_ARGS = [
@@ -442,8 +445,9 @@ async def default_launcher():
     return await async_playwright().start()
 
 
-def start_proxy(refusals):
-    """sandbox_net's filtering proxy on 127.0.0.1:<free port>, for Chromium only. Logs refusals."""
+def start_proxy(refusals, resolver=sandbox_net.resolve):
+    """sandbox_net's filtering proxy on 127.0.0.1:<free port>, for Chromium only. Logs refusals
+    (each time it fills up again, too). resolver: tests only."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(64)
@@ -452,7 +456,8 @@ def start_proxy(refusals):
         if " REFUSE " in line:
             refusals.append(line)
             log(f"proxy {line}")
-    proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=PROXY_CONNECTIONS).start()
+    proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=PROXY_CONNECTIONS,
+                              resolver=resolver, idle_timeout=PROXY_IDLE_SEC, log_each_busy=True).start()
     return proxy, listener.getsockname()[1]
 
 
@@ -475,6 +480,7 @@ class BrowserSession:
         self.last_used = clock()
         self.adopt_popups = False
         self.refusals = collections.deque(maxlen=20)
+        self.busy_mark = 0  # the proxy's busy count when this tool call started
         self.idle_task = None
         self.home = None
 
@@ -486,6 +492,7 @@ class BrowserSession:
         await self.close()
         self.home = tempfile.mkdtemp(prefix="ra-browser-home-")  # PrivateTmp: gone with the service
         self.proxy, port = self.proxy_starter(self.refusals)
+        self.busy_mark = 0
         self.pw = await self.launcher()
         env = {"HOME": self.home, "XDG_CONFIG_HOME": self.home, "XDG_CACHE_HOME": self.home,
                "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": self.home}
@@ -559,6 +566,7 @@ class BrowserSession:
         """One tool call: serialized, time-limited, and every failure turned into a message."""
         async with self.lock:
             self.last_used = self.clock()
+            self.busy_mark = self._proxy_busy()
             try:
                 return await asyncio.wait_for(coro_fn(), TOOL_TIMEOUT_SEC)
             except Refused as e:
@@ -574,6 +582,8 @@ class BrowserSession:
                     await self.close()
                     return (f"The browser stopped ({msg}); probably out of memory on a heavy page. It starts "
                             "again on the next call.")
+                if self.proxy_full():
+                    return self._full_message().replace("The page didn't load", f"Browser error ({msg})", 1)
                 return f"Browser error: {msg}"
             finally:
                 self.last_used = self.clock()
@@ -594,6 +604,18 @@ class BrowserSession:
         self.links = {}
         return self.snap, data.get("markers", [])
 
+    def _proxy_busy(self):
+        return getattr(self.proxy, "busy", 0) if self.proxy is not None else 0
+
+    def proxy_full(self):
+        """True if the proxy refused a connection for being full during this tool call."""
+        return self._proxy_busy() > self.busy_mark
+
+    def _full_message(self):
+        return (f"The page didn't load: the browser's proxy reached its limit of {PROXY_CONNECTIONS} open "
+                "connections, so new ones were refused (not the site blocking us). Try again in a minute, "
+                "or call browser_close and retry for a fresh browser.")
+
     def _blocked_note(self):
         recent = [r for r in self.refusals if "REFUSE" in r or ":" in r]
         return f" Recently refused: {clean_line(recent[-1], 200)}." if recent else ""
@@ -604,7 +626,13 @@ class BrowserSession:
         if block:
             return blocked_message(snap.url, block)
         if snap.url.startswith("chrome-error://"):
+            if self.proxy_full():
+                return self._full_message()
             return f"The page didn't load (the connection failed or was refused).{self._blocked_note()}"
+        if self.proxy_full():
+            note = (f"{note} " if note else "") + (
+                "Some of the page's requests were refused: the browser's proxy connection limit was reached, "
+                "so parts may be missing. browser_close and retry if it matters.")
         return render(snap, 0, max_chars, note)
 
     # tools
@@ -620,6 +648,8 @@ class BrowserSession:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
         except Exception as e:  # noqa: BLE001
             msg = clean_line(str(e).split("\n", 1)[0], 300)
+            if self.proxy_full():
+                raise Refused(self._full_message()) from None
             if re.search(r"ERR_(TUNNEL_CONNECTION_FAILED|BLOCKED_BY_CLIENT|PROXY_CONNECTION_FAILED)", msg):
                 raise Refused(f"The page was blocked: it (or a redirect) leads to a private, local or "
                               f"non-web address.{self._blocked_note()}") from None

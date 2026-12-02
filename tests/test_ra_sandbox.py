@@ -181,6 +181,14 @@ class ProxyTest(unittest.TestCase):
         for s in held:
             s.close()
 
+    def test_defaults_keep_tunnels_open_and_log_busy_once(self):
+        """idle_timeout / log_each_busy are the browser's opt-ins; ra-sandbox keeps its behaviour."""
+        self.assertIsNone(self.proxy.idle_timeout)
+        self.assertFalse(self.proxy.log_each_busy)
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        self.assertIsNone(sandbox_net.Proxy(listener=listener).idle_timeout)
+
     def test_head_deadline_is_total_not_per_recv(self):
         old = sandbox_net.HEAD_TIMEOUT
         sandbox_net.HEAD_TIMEOUT = 0.5
