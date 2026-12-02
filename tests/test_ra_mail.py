@@ -1523,9 +1523,9 @@ class SetupTest(Base):
         def ask(prompt):
             a = next(it)
             if a == "REDIRECT":
-                url = next(p for p in printed if p.startswith(rm.AUTH_URL))
+                url = next(p for p in printed if p.startswith(rm.google.AUTH_URL))
                 self.consent = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
-                a = mangle(f"{rm.redirect_uri()}/?state={self.consent['state'][0]}&code=4/abc&scope="
+                a = mangle(f"{rm.google.redirect_uri()}/?state={self.consent['state'][0]}&code=4/abc&scope="
                            + urllib.parse.quote(granted or rm.SCOPE))
             return a
 

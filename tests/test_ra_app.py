@@ -499,7 +499,7 @@ class Base(unittest.TestCase):
     def token(self, prop, action="approve", text=None, exp=None, sign=None):
         t = {"v": 1, "id": prop["id"], "h": prop["hash"], "a": action,
              "exp": int(time.time()) + 600 if exp is None else exp,
-             "p": ra.preview_sha(prop["text"] if text is None else text), "u": OWNER_TG}
+             "p": ra.approval.preview_sha(prop["text"] if text is None else text), "u": OWNER_TG}
         t["sig"] = (sign or ea.sign_app)(bytes.fromhex(KEY), t)
         return t
 
@@ -728,6 +728,18 @@ class ApprovalTest(Base):
         self.ok("--discard", self.prop["id"])
         self.assertIn("no requests", self.ok("--list-pending"))
         self.assertEqual(self.approve(self.token(self.prop))[0], 3)
+
+    def test_request_the_bot_refuses_is_exit_3_and_dropped(self):
+        self.ok("--discard", self.prop["id"])
+        for error, want in ((ra.Refused("the Telegram bot didn't take it: not the owner's chat"), 3),
+                            (ra.Failed("couldn't reach the Telegram bot"), 1)):
+            def down(payload, error=error):
+                raise error
+            with mock.patch.object(ra, "invoke_bot", down):
+                code, _, err = self.main("demo", "update")
+            self.assertEqual(code, want, error)
+            self.assertIn("nothing proposed", err)
+            self.assertIn("no requests", self.ok("--list-pending"))
 
     def test_request_file_tampering_refused(self):
         p = ra.request_file(self.prop["id"])
@@ -1101,9 +1113,9 @@ class LambdaTest(unittest.TestCase):
         h.handle_telegram({"body": json.dumps({"callback_query": cq})}, {"x-telegram-bot-api-secret-token": "s"})
         body, = self.queued
         tok = body["app_approval"]
-        self.assertEqual((tok["a"], tok["p"]), ("approve", ra.preview_sha("the preview")))
-        ra.check_token(tok, bytes.fromhex(KEY), int(time.time()))
-        self.assertEqual(ea.app_signing_input(tok), ra.signing_input(tok))
+        self.assertEqual((tok["a"], tok["p"]), ("approve", ra.approval.preview_sha("the preview")))
+        ra.approval.check_token(tok, bytes.fromhex(KEY), int(time.time()), ra.SIGNING_DOMAIN, ra.ACTIONS)
+        self.assertEqual(ea.app_signing_input(tok), ra.approval.signing_input(ra.SIGNING_DOMAIN, tok))
         self.assertNotEqual(tok["sig"], ea.sign_drive(bytes.fromhex(KEY), tok))
         self.assertNotEqual(tok["sig"], ea.sign(bytes.fromhex(KEY), tok))
 

@@ -43,7 +43,6 @@ import argparse
 import datetime
 import json
 import os
-import pwd
 import re
 import stat
 import subprocess
@@ -231,63 +230,19 @@ def utc(t):
 
 # ---- AWS: the bot's chat config and the Lambda ---------------------------------------------------------
 
-def read_env_file():
-    env = {}
-    try:
-        with open(ENV_FILE, encoding="utf-8") as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                if k and v:
-                    env[k] = v
-    except OSError:
-        pass
-    return env
-
-
-def root_aws_environment():
-    """As ra-drive: none of the caller's AWS settings may reach boto3 running as root. Instance role only."""
-    for k in list(os.environ):
-        if k.startswith(("AWS_", "BOTO")):
-            del os.environ[k]
-    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
-                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
-
-
 def aws():
-    env = read_env_file()
-    root_aws_environment()
-    try:
-        import boto3
-    except ImportError:
-        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
-    return boto3, env.get("AWS_REGION"), env.get("RA_NAME", "remote-agent")
+    """(boto3, region, project name) with the instance role only (ra_common.approval.aws)."""
+    return approval.aws(ENV_FILE)
 
 
 def chat_config():
     """The bot's /<name>/chat parameter (function_name, github_owner). Tests replace this."""
-    boto3, region, name = aws()
-    try:
-        v = boto3.client("ssm", region_name=region).get_parameter(Name=f"/{name}/chat")["Parameter"]["Value"]
-        cfg = json.loads(v)
-    except Exception as e:  # noqa: BLE001
-        raise Failed(f"couldn't read the Telegram bot's config ({e.__class__.__name__}: {e})") from None
-    if not isinstance(cfg, dict) or not cfg.get("function_name"):
-        raise Failed("the Telegram bot isn't set up (no /<name>/chat config)")
-    return cfg
+    return approval.chat_config(ENV_FILE)
 
 
 def invoke_bot(cfg, payload):
-    """Direct-invoke the wake-bot Lambda with the instance role. Tests replace this. Returns its reply."""
-    boto3, region, _ = aws()
-    try:
-        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
-                                                               Payload=json.dumps(payload).encode())
-        out = json.loads(r["Payload"].read() or b"null")
-    except Exception as e:  # noqa: BLE001
-        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
-    if not isinstance(out, dict) or not out.get("ok"):
-        raise Refused(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
-    return out
+    """The wake-bot Lambda (ra_common.approval.invoke_bot; a refusal is Refused). Tests replace this."""
+    return approval.invoke_bot(payload, ENV_FILE, cfg)
 
 
 def github_owner(cfg):

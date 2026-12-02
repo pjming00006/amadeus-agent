@@ -88,7 +88,6 @@ code (ra_common: host/rootlib) comes only from agentctl's root-owned copy in /us
 """
 
 import argparse
-import base64
 import datetime
 import email.message
 import email.policy
@@ -100,7 +99,6 @@ import hmac
 import json
 import mimetypes
 import os
-import pwd
 import re
 import secrets
 import signal
@@ -177,7 +175,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, history  # noqa: E402
+from ra_common import activity, approval, files, google, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.text import BIDI_CONTROLS, size_text  # noqa: E402
@@ -185,11 +183,9 @@ from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason
 
 SECRETS_DIR = "/srv/agent/secrets"
 SCOPE = "https://www.googleapis.com/auth/gmail.send"
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 # Media upload: the raw MIME bytes as the request body (no base64 + JSON wrapping, 35 MB limit).
 SEND_URL = "https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=media"
-REDIRECT_PORT = 8765  # nothing listens there: the owner copies the URL from the address bar
 
 MAX_PER_DAY = 20
 MAX_RECIPIENTS = 10
@@ -208,15 +204,14 @@ MAX_EXTERNAL_PER_DAY = 10      # approved or temporarily allowed external emails
 MAX_PENDING = 10               # drafts waiting for the owner at once
 MAX_PROPOSALS_PER_DAY = 30     # drafts proposed per rolling 24 h (each one is a Telegram message)
 DRAFT_TTL = 24 * 3600          # a draft not approved by then is dropped
-APPROVAL_TTL = 3600            # the Lambda's signature is valid this long (host asleep: it wakes first)
 TEMP_ALLOW_DAYS = 7            # "Send + Allow To 7 Days"
 ALLOW_LABEL = f"Allowed {TEMP_ALLOW_DAYS} days if you tap Send + Allow To"  # preview line: the exact addresses
 USED_KEEP = 7 * 86400          # how long used drafts' metadata stays (replay answers, audit)
 PREVIEW_LIMIT = 3900           # Telegram message size, in UTF-16 code units (Telegram's limit is 4096)
 ENV_FILE = "/etc/remote-agent/env"  # AWS_REGION, RA_NAME (written by agentctl install)
 DRAFT_ID = re.compile(r"[0-9a-f]{12}")
-DRAFT_HASH = re.compile(r"[0-9a-f]{32}")
 ACTIONS = ("send", "allow", "discard")
+SIGNING_DOMAIN = "ra-email-approval/v1"  # the Lambda's signing_input(); /sendas taps: "ra-email-sendas/v1"
 SENDAS_MODES = ("bot", "me")
 NONCE = re.compile(r"[0-9a-f]{32}")
 
@@ -947,13 +942,6 @@ def pending_drafts():
     return sorted(out, key=lambda m: m.get("created", 0))
 
 
-def draft_hash(meta):
-    """What the owner approves: 128 bits of sha256 over the canonical metadata, which includes the
-    sha256 of the exact message bytes."""
-    canon = json.dumps(meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
-
-
 def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
@@ -1014,61 +1002,9 @@ def render_preview(meta, h):
     return head + body + tail
 
 
-def normalize_preview(text):
-    """What both sides hash: NFC, whitespace runs collapsed (Telegram trims and may rewrite line ends).
-    Same as normalize() in the wake bot's email_approval.py."""
-    return " ".join(unicodedata.normalize("NFC", text).split())
-
-
-def preview_sha(text):
-    return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
-
-
-def read_env_file():
-    env = {}
-    try:
-        with open(ENV_FILE, encoding="utf-8") as f:
-            for line in f:
-                k, _, v = line.strip().partition("=")
-                if k and v:
-                    env[k] = v
-    except OSError:
-        pass
-    return env
-
-
-def root_aws_environment():
-    """boto3 runs as root here, so none of the caller's AWS settings may reach it: with sudo's HOME or an
-    AWS_CONFIG_FILE it would read the agent's ~/.aws/config, whose credential_process runs a command (as
-    root) and whose endpoint_url could redirect calls. Instance-role credentials (IMDS) only."""
-    for k in list(os.environ):
-        if k.startswith(("AWS_", "BOTO")):
-            del os.environ[k]
-    os.environ.update(HOME=pwd.getpwuid(os.geteuid()).pw_dir, AWS_CONFIG_FILE="/dev/null",
-                      AWS_SHARED_CREDENTIALS_FILE="/dev/null")
-
-
 def invoke_bot(payload):
-    """Direct-invoke the wake-bot Lambda (function name from the /<name>/chat parameter) with the instance
-    role, through the system python3-boto3 (root-owned, apt). Tests replace this. Returns its reply."""
-    env = read_env_file()
-    root_aws_environment()
-    try:
-        import boto3
-    except ImportError:
-        raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
-    region = env.get("AWS_REGION")
-    try:
-        ssm = boto3.client("ssm", region_name=region)
-        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
-        r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
-                                                               Payload=json.dumps(payload).encode())
-        out = json.loads(r["Payload"].read() or b"null")
-    except Exception as e:  # noqa: BLE001
-        raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
-    if not isinstance(out, dict) or not out.get("ok"):
-        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
-    return out
+    """The wake-bot Lambda (ra_common.approval.invoke_bot). Tests replace this."""
+    return approval.invoke_bot(payload, ENV_FILE)
 
 
 def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
@@ -1107,7 +1043,7 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
-        h = draft_hash(meta)
+        h = approval.request_hash(meta)  # binds the sha256 of the exact message bytes too
         preview = render_preview(meta, h)
         write_private(draft_file(did, "eml"), raw)
         write_private(draft_file(did), json.dumps(meta, ensure_ascii=False))
@@ -1117,13 +1053,14 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
                   **({"attachments": meta["attachments"]} if attachments else {}))
         invoke_bot({"email_proposal": approval.with_chat({"id": did, "hash": h, "text": preview,
                                                           "allow": bool(meta["allow"])}, chat)})
-    except (OSError, Failed) as e:
+    except (OSError, Failed, Refused) as e:
         with Lock("email-pending"):
             for kind in ("json", "eml"):
                 if os.path.lexists(draft_file(did, kind)):
                     os.unlink(draft_file(did, kind))
         outcome("proposal-undelivered", rcpts, subject, draft=did, error=str(e))
-        raise Failed(f"couldn't show the draft to the owner ({e}); nothing proposed or sent") from None
+        kind = Refused if isinstance(e, Refused) else Failed  # the bot refused it: exit 3
+        raise kind(f"couldn't show the draft to the owner ({e}); nothing proposed or sent") from None
     trace(outcome="pending_approval", draft_id=did)
     return (f"NOT sent yet: draft {did} from {sender_label(mode, addr)} to {', '.join(rcpts)}{cc_note(meta['cc'])} "
             f"is waiting for the owner's approval in Telegram (Send / "
@@ -1133,21 +1070,7 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
 
 
 def load_approval_key():
-    p = path("approval.key")
-    if not os.path.lexists(p):
-        raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
-    try:
-        key = bytes.fromhex(read_private(p).strip())
-    except ValueError:
-        raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
-    if len(key) < 32:
-        raise Failed(f"{p}: key too short; rerun `make email-approval-key`")
-    return key
-
-
-def signing_input(t):
-    """Same as signing_input() in the wake bot's email_approval.py."""
-    return "\n".join(["ra-email-approval/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+    return approval.load_approval_key(path("approval.key"), SECRETS_DIR)
 
 
 def sendas_signing_input(t):
@@ -1158,43 +1081,24 @@ def sendas_signing_input(t):
 
 
 INT = (lambda v: type(v) is int)
-HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
-USER_ID = re.compile(r"[0-9]{1,20}").fullmatch
-APPROVAL_SHAPE = {"v": lambda v: v == 1, "id": DRAFT_ID.fullmatch, "h": DRAFT_HASH.fullmatch,
-                  "a": ACTIONS.__contains__, "exp": INT, "p": HEX64, "u": USER_ID, "sig": HEX64}
 SENDAS_SHAPE = {"v": lambda v: v == 1, "act": "set_from".__eq__, "mode": SENDAS_MODES.__contains__,
-                "n": NONCE.fullmatch, "iat": INT, "exp": INT, "u": USER_ID, "sig": HEX64}
-
-
-def well_formed(token, shape):
-    return isinstance(token, dict) and set(token) == set(shape) and all(
-        (isinstance(token[k], str) or k in ("v", "exp", "iat")) and ok(token[k]) for k, ok in shape.items())
-
-
-def check_signed(token, key, now, shape, signing, what):
-    """A token the Lambda signed: well-formed for its kind, authentic, not expired. Returns it."""
-    if not well_formed(token, shape):
-        raise Refused(f"not a well-formed {what}")
-    want = hmac.new(key, signing(token), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, token["sig"]):
-        raise Refused(f"the {what}'s signature is wrong (not from the owner's Telegram tap)")
-    if token["exp"] <= now:
-        raise Refused(f"the {what} expired" + ("; ask the agent to propose the email again" if what == "approval"
-                                                else "; send /sendas again"))
-    if token["exp"] > now + APPROVAL_TTL + 300:
-        raise Refused(f"the {what}'s expiry is too far ahead")
-    return token
-
-
-def check_token(token, key, now):
-    """The Lambda's signed approval of a draft."""
-    return check_signed(token, key, now, APPROVAL_SHAPE, signing_input, "approval")
+                "n": NONCE.fullmatch, "iat": INT, "exp": INT, "u": approval.USER_ID, "sig": approval.HEX64}
 
 
 def check_sendas_token(token, key, now):
-    """The Lambda's signed /sendas tap: also issued no later than now (iat orders taps)."""
-    token = check_signed(token, key, now, SENDAS_SHAPE, sendas_signing_input, "/sendas tap")
-    if token["iat"] > now + 300 or token["exp"] - token["iat"] != APPROVAL_TTL:
+    """The Lambda's signed /sendas tap (draft approvals: approval.check_token in SIGNING_DOMAIN): well-formed,
+    authentic, not expired, and issued no later than now (iat orders taps)."""
+    if not (isinstance(token, dict) and set(token) == set(SENDAS_SHAPE) and all(
+            (isinstance(token[k], str) or k in ("v", "exp", "iat")) and ok(token[k]) for k, ok in SENDAS_SHAPE.items())):
+        raise Refused("not a well-formed /sendas tap")
+    want = hmac.new(key, sendas_signing_input(token), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, token["sig"]):
+        raise Refused("the /sendas tap's signature is wrong (not from the owner's Telegram tap)")
+    if token["exp"] <= now:
+        raise Refused("the /sendas tap expired; send /sendas again")
+    if token["exp"] > now + approval.APPROVAL_TTL + 300:
+        raise Refused("the /sendas tap's expiry is too far ahead")
+    if token["iat"] > now + 300 or token["exp"] - token["iat"] != approval.APPROVAL_TTL:
         raise Refused("the /sendas tap's times don't add up")
     return token
 
@@ -1245,12 +1149,12 @@ def take_draft(token, now):
                 raise Refused(f"draft {did} was already approved or discarded (each approval works once)")
             raise Refused(f"draft {did} isn't pending (expired or discarded)")
         meta = json.loads(read_private(draft_file(did)))
-        h = draft_hash(meta)
+        h = approval.request_hash(meta)  # binds the sha256 of the exact message bytes too
         if meta.get("id") != did or not hmac.compare_digest(h, token["h"]):
             raise Refused(f"draft {did} doesn't match the approved one")
         if meta["expires"] <= now:
             raise Refused(f"draft {did} expired")
-        if not hmac.compare_digest(preview_sha(render_preview(meta, h)), token["p"]):
+        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
         shown, current = draft_sender(meta), current_sender_for(meta)
         if token["a"] != "discard" and shown != current:
@@ -1276,7 +1180,8 @@ def take_draft(token, now):
 def apply_approval(token, now=None):
     """Verify a signed approval and carry it out. Returns the line for the owner."""
     now = int(time.time()) if now is None else now
-    token = check_token(token, load_approval_key(), now)
+    token = approval.check_token(token, load_approval_key(), now, SIGNING_DOMAIN, ACTIONS,
+                                 again="ask the agent to propose the email again")
     trace(draft_id=token.get("id"))
     meta, h, raw = take_draft(token, now)
     rcpts, subject, did = meta["to"], meta["subject"], meta["id"]
@@ -1348,7 +1253,7 @@ def cmd_approval(stdin):
     notified = True
     try:
         invoke_bot({"email_notice": approval.with_chat({"text": text}, chat)})
-    except Failed:
+    except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
     return code
@@ -1566,42 +1471,10 @@ def cmd_new_approval_key(peer_hex):
 
 # ---- setup (owner, interactive) ----------------------------------------------------------------
 
-def pkce_pair():
-    verifier = secrets.token_urlsafe(64)
-    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-    return verifier, challenge
-
-
-def redirect_uri():
-    return f"http://127.0.0.1:{REDIRECT_PORT}"
-
-
-def consent_url(client_id, state, challenge):
-    return AUTH_URL + "?" + urllib.parse.urlencode({
-        "client_id": client_id, "redirect_uri": redirect_uri(), "response_type": "code", "scope": SCOPE,
-        "access_type": "offline", "prompt": "consent", "state": state,
-        "code_challenge": challenge, "code_challenge_method": "S256"})
-
-
-def parse_redirect(url, state):
-    q = urllib.parse.parse_qs(urllib.parse.urlsplit(url.strip()).query)
-    if "error" in q:
-        raise Failed(f"Google returned an error: {q['error'][0]}")
-    if q.get("state", [""])[0] != state:
-        raise Failed("the pasted URL doesn't belong to this setup run (state mismatch); start again")
-    code = q.get("code", [""])[0]
-    if not code:
-        raise Failed("no ?code= in the pasted URL; copy the whole address bar after you click Allow")
-    granted = q.get("scope", [SCOPE])[0].split()
-    if granted != [SCOPE]:
-        raise Failed(f"granted scopes {granted} aren't exactly {SCOPE}; refusing to store a broader token")
-    return code
-
-
 def exchange_code(client_id, client_secret, code, verifier):
     status, resp = post_form(TOKEN_URL, {"client_id": client_id, "client_secret": client_secret, "code": code,
                                          "code_verifier": verifier, "grant_type": "authorization_code",
-                                         "redirect_uri": redirect_uri()})
+                                         "redirect_uri": google.redirect_uri()})
     if status != 200 or not resp.get("refresh_token"):
         raise Failed(f"code exchange failed ({status}): {google_error(resp)}")
     if resp.get("scope") and resp["scope"].split() != [SCOPE]:
@@ -1624,14 +1497,14 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
     client_secret = ask_secret("OAuth client secret (hidden): ").strip()
     if not client_id or not client_secret:
         raise Failed("client ID and secret are both needed")
-    verifier, challenge = pkce_pair()
+    verifier, challenge = google.pkce_pair()
     state = secrets.token_urlsafe(16)
     say("\n1. Open this URL in a browser where you're signed in to the bot's Gmail account:\n")
-    say(consent_url(client_id, state, challenge))
+    say(google.consent_url(client_id, [SCOPE], state, challenge))
     say("\n2. Allow 'Send email on your behalf' (an 'unverified app' warning is expected: Advanced -> Go to ...).")
-    say(f"3. The browser then fails to load {redirect_uri()}/?... That's fine: copy the whole URL from the"
+    say(f"3. The browser then fails to load {google.redirect_uri()}/?... That's fine: copy the whole URL from the"
         " address bar.\n")
-    code = parse_redirect(ask("Paste the full URL here: "), state)
+    code = google.parse_redirect(ask("Paste the full URL here: "), state, [SCOPE])
     refresh = exchange_code(client_id, client_secret, code, verifier)
     write_private(path("gmail.json"), json.dumps({"client_id": client_id, "client_secret": client_secret,
                                                   "refresh_token": refresh, "scope": SCOPE}, indent=2) + "\n")

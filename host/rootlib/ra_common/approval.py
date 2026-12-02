@@ -1,5 +1,5 @@
-"""Requests the owner approves in Telegram, for the root ra-* tools (ra-calendar; ra-drive, ra-email and ra-app
-still carry their own copies of these and can move here).
+"""Requests the owner approves in Telegram, for the root ra-* tools (ra-email, ra-drive, ra-app, ra-calendar,
+ra-homeline; ra-repo uses invoke_bot/chat_config). The tools keep no copies of these (tests/test_root_approval.py).
 
 The flow: the tool freezes a request in a root-only pending dir, renders a deterministic preview and asks the
 wake-bot Lambda (invoke_bot) to show it with buttons. The Lambda signs the owner's tap with the shared approval
@@ -12,7 +12,9 @@ Which chat: request_chat() is the Telegram chat the agent's turn came from (RA_C
 stores it in the request and sends it with the proposal and, via stored_chat(), with the outcome notice
 (with_chat). It's only a hint: the Lambda checks it (email_approval.approval_chat) before it sends there.
 
-Stdlib only, except invoke_bot(): it imports the system python3-boto3 lazily, after root_aws_environment().
+Stdlib only, except aws() (chat_config, invoke_bot): it imports the system python3-boto3 lazily, after
+root_aws_environment(). A bot that answers but doesn't take a payload is Refused (exit 3) in every tool; one
+that can't be reached is Failed (exit 1).
 The tools pass in their own paths (tests point them elsewhere); nothing here reads one from the environment.
 """
 
@@ -82,11 +84,13 @@ def preview_sha(text):
     return hashlib.sha256(normalize_preview(text).encode("utf-8")).hexdigest()
 
 
-def load_approval_key(p, parent):
+def load_approval_key(p, parent, private=False):
+    """The shared approval key (hex in the root-only file p; parent: its directory, checked first when given;
+    private: p may not be group/other-readable either, ra-app's rule)."""
     if not os.path.lexists(p):
         raise Failed(f"{p} is missing: the owner runs `make email-approval-key` (README: Email (Gmail))")
     try:
-        key = bytes.fromhex(files.read_private(p, parent, text=True).strip())
+        key = bytes.fromhex(files.read_private(p, parent, private=private, text=True).strip())
     except ValueError:
         raise Failed(f"{p}: not a hex key; rerun `make email-approval-key`") from None
     if len(key) < 32:
@@ -169,24 +173,44 @@ def root_aws_environment():
                       AWS_SHARED_CREDENTIALS_FILE="/dev/null")
 
 
-def invoke_bot(payload, env_file):
-    """Direct-invoke the wake-bot Lambda (function name from /<name>/chat) with the instance role. Returns its
-    reply; Failed when it can't be reached or didn't take the payload."""
+def aws(env_file):
+    """(boto3, region, project name) for a call with the instance role only: the caller's AWS settings are
+    dropped first (root_aws_environment), then the system python3-boto3 is imported."""
     env = read_env_file(env_file)
     root_aws_environment()
     try:
         import boto3
     except ImportError:
         raise Failed("python3-boto3 is missing (agentctl install adds it)") from None
-    region = env.get("AWS_REGION")
+    return boto3, env.get("AWS_REGION"), env.get("RA_NAME", "remote-agent")
+
+
+def chat_config(env_file):
+    """The bot's /<name>/chat parameter (function_name, github_owner, activity_bucket...)."""
+    boto3, region, name = aws(env_file)
     try:
-        ssm = boto3.client("ssm", region_name=region)
-        cfg = json.loads(ssm.get_parameter(Name=f"/{env.get('RA_NAME', 'remote-agent')}/chat")["Parameter"]["Value"])
+        v = boto3.client("ssm", region_name=region).get_parameter(Name=f"/{name}/chat")["Parameter"]["Value"]
+        cfg = json.loads(v)
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't read the Telegram bot's config ({e.__class__.__name__}: {e})") from None
+    if not isinstance(cfg, dict) or not cfg.get("function_name"):
+        raise Failed("the Telegram bot isn't set up (no /<name>/chat config)")
+    return cfg
+
+
+def invoke_bot(payload, env_file, cfg=None):
+    """Direct-invoke the wake-bot Lambda (function name from /<name>/chat, or cfg when the tool read it already)
+    with the instance role. Returns its reply. Failed when it can't be reached; Refused (exit 3 in every tool)
+    when it answered but didn't take the payload."""
+    if cfg is None:
+        cfg = chat_config(env_file)
+    boto3, region, _ = aws(env_file)
+    try:
         r = boto3.client("lambda", region_name=region).invoke(FunctionName=cfg["function_name"],
                                                                Payload=json.dumps(payload).encode())
         out = json.loads(r["Payload"].read() or b"null")
     except Exception as e:  # noqa: BLE001
         raise Failed(f"couldn't reach the Telegram bot ({e.__class__.__name__}: {e})") from None
     if not isinstance(out, dict) or not out.get("ok"):
-        raise Failed(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
+        raise Refused(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
     return out

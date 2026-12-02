@@ -173,10 +173,11 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             its reader), activity_event.py (its schema; byte-identical copy in the wake-bot
                             src/), text.py (hidden chars,
                             sizes), approval.py (Telegram-approved requests: lock, rate slot, signed tap check,
-                            Lambda invoke, request chat), sealed.py (laptop-to-root secrets over SSM: DH + keystream;
+                            Lambda invoke + chat config, request chat; every tool's only copy: a bot refusal
+                            is Refused, exit 3, tests/test_root_approval.py), sealed.py (laptop-to-root secrets over SSM: DH + keystream;
                             ra-homeline; ra-email/ra-app keep their own copies for now),
-                            google.py (OAuth setup with exact scopes, HTTP without redirects;
-                            ra-calendar uses both, the older tools still have their own copies), history.py
+                            google.py (OAuth setup with exact scopes: ra-email, ra-mail, ra-drive, ra-calendar;
+                            HTTP without redirects: ra-calendar, the older tools still have their own), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
                             (the owner's zone: chat config "timezone", ra-mail), turn.py (root's turn records:
                             ra-turn writes, kind_of()/refuse_side_effect() read). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
