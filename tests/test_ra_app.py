@@ -988,6 +988,69 @@ class OwnerTest(Base):
         self.assertEqual(self.main("demo", "status")[0], 1)
 
 
+@unittest.skipUnless(HAVE_GIT, "needs git")
+class HistoryTest(Base):
+    """--history / --status: what became of each request, read-only from ra-app.log."""
+
+    def line(self, rid, out=None):
+        out = self.ok("--history") if out is None else out
+        return next(x for x in out.splitlines() if x.startswith(rid))
+
+    def test_update_and_verb_outcomes(self):
+        self.ok("demo", "update")
+        pinned = self.proposals()[-1]
+        self.assertIn(f"{pinned['id']} · pending", self.ok("--history"))
+        self.assertEqual(self.approve(self.token(pinned))[0], 0)
+        sha = ra.load_state("demo")["sha"]
+        self.assertIn(f"{pinned['id']} · approved", self.line(pinned["id"]))
+        self.assertIn(f"request update demo to {sha[:12]} · result pinned {sha[:12]} · by owner (Telegram)",
+                      self.line(pinned["id"]))
+        self.ok("demo", "apply")
+        applied = self.proposals()[-1]
+        self.assertEqual(self.approve(self.token(applied))[0], 0)
+        self.assertIn(f"{applied['id']} · approved", self.line(applied["id"]))
+        self.assertIn("request demo apply (commit", self.line(applied["id"]))
+        self.assertIn("result applied, exit 0", self.line(applied["id"]))
+        self.ok("demo", "apply")
+        tapped = self.proposals()[-1]
+        self.approve(self.token(tapped, action="discard"))
+        self.ok("demo", "apply")
+        dropped = self.proposals()[-1]
+        self.ok("--discard", dropped["id"])
+        self.ok("demo", "apply")
+        old = self.proposals()[-1]
+        later = time.time() + self.m["approval_ttl"] + 5
+        with mock.patch.object(ra.time, "time", lambda: later):
+            out = self.ok("--history")
+        self.assertIn("expired", [json.loads(x)["event"] for x in
+                                  pathlib.Path(ra.state_root(), "ra-app.log").read_text().splitlines()])
+        self.assertIn(f"{old['id']} · expired", self.line(old["id"], out))
+        self.assertIn("by agent (--discard)", self.line(dropped["id"], out))
+        self.assertIn(f"{tapped['id']} · discarded", self.line(tapped["id"], out))
+        self.assertIn("by owner (Telegram)", self.line(tapped["id"], out))
+        for secret in (TOKEN, ACCESS, KEY, pinned["hash"], applied["hash"]):
+            self.assertNotIn(secret, out)
+
+    def test_refused_then_failed_after_approval(self):
+        self.ok("demo", "update")
+        prop = self.proposals()[-1]
+        self.approve(self.token(prop, text="something else"))
+        status = self.ok("--status", prop["id"])
+        self.assertIn(f"Request {prop['id']}\nStatus: refused", status)
+        self.assertIn("Expires: ", status)
+        with mock.patch.object(ra, "build_venv", side_effect=ra.Failed("pip broke")):
+            self.assertEqual(self.approve(self.token(prop))[0], 1)
+        status = self.ok("--status", prop["id"])
+        self.assertIn("Status: failed", status)
+        self.assertIn("Reason: pip broke", status)
+        self.assertNotIn("Expires", status)
+
+    def test_bad_arguments(self):
+        self.assertEqual(self.ok("--history").strip(), "(no requests in the log yet)")
+        for argv in (("--history", "0"), ("--history", "1", "2"), ("--status", "nope"), ("--status", "a" * 12)):
+            self.assertEqual(self.main(*argv)[0], 3, argv)
+
+
 class LambdaTest(unittest.TestCase):
     def setUp(self):
         lambda_modules()

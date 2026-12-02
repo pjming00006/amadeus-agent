@@ -8,6 +8,10 @@ only after the owner taps Send in Telegram.
                                        to approve in Telegram instead: nothing is sent until they tap Send
   sudo ra-email --list-recipients      show the allowlist (temporary entries with their expiry)
   sudo ra-email --list-pending         drafts waiting for the owner;  --discard ID  drops one
+  sudo ra-email --history [N]          the last N (default 20) drafts and sends, newest first, with their
+                                       outcome: pending / approved / sent / discarded / expired / failed /
+                                       refused (the owner's tap was refused; the draft still waits);
+                                       --status ID  one draft in full. Read-only, from email.log
   sudo ra-email --test                 send a test email to the owner
   sudo ra-email --setup                one-time OAuth setup (owner, in an SSM shell)
   sudo ra-email --add-recipient ADDR   / --remove-recipient ADDR   edit the allowlist (owner)
@@ -43,7 +47,9 @@ which the agent can't read or change:
   email.log         JSON lines: "attempt" before each API call (no log line, no send; lists each
                     attachment's name, size and sha256), then "sent" (Gmail message id) or "failed";
                     "proposed", "approved", "discarded", "approval-refused", "temp-allow" with the draft
-                    id and hash; also journald
+                    id and hash, "expired" when an unapproved draft is pruned; also journald.
+                    --history / --status print what became of each draft from it (no bodies, hashes or
+                    tokens: id, outcome, times, From mode, recipients, subject, attachment names, Gmail id)
 Each run also appends one metadata-only action event (no bodies, subjects, names or full addresses) to
 /srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
 
@@ -167,7 +173,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files  # noqa: E402
+from ra_common import files, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.text import BIDI_CONTROLS, size_text  # noqa: E402
@@ -866,7 +872,8 @@ def housekeeping(now=None):
                 if kind == "json":
                     meta = json.loads(read_private(p))
                     if meta.get("expires", 0) <= now:
-                        log_event("expired", meta.get("to", []), meta.get("subject", ""), draft=did)
+                        log_event("expired", meta.get("to", []), meta.get("subject", ""), draft=did,
+                                  sender=meta.get("sender") or "bot")
                         os.unlink(p)
                         if os.path.lexists(draft_file(did, "eml")):
                             os.unlink(draft_file(did, "eml"))
@@ -1063,7 +1070,7 @@ def propose_draft(rcpts, allowlist, subject, body, html, attach):
         write_private(draft_file(did), json.dumps(meta, ensure_ascii=False))
     try:
         log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
-                  sender=mode, **({"from": addr} if addr else {}),
+                  sender=mode, expires=meta["expires"], **({"from": addr} if addr else {}),
                   **({"attachments": meta["attachments"]} if attachments else {}))
         invoke_bot({"email_proposal": {"id": did, "hash": h, "text": preview}})
     except (OSError, Failed) as e:
@@ -1262,13 +1269,15 @@ def apply_approval(token, now=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed = 0, "❌ Email not sent"
+    code, failed, did = 0, "❌ Email not sent", None
     trace("email.approval")
     try:
         try:
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
+        if isinstance(token, dict) and isinstance(token.get("id"), str) and DRAFT_ID.fullmatch(token["id"]):
+            did = token["id"]  # for the log only: which draft a refused tap named (--history)
         if isinstance(token, dict) and "act" in token:  # a /sendas tap (its own shape and signing domain)
             failed = "❌ Sender not changed"
             text = apply_sendas(token)
@@ -1281,7 +1290,7 @@ def cmd_approval(stdin):
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
         try:
-            log_event("approval-refused", [], "", reason=str(e))
+            log_event("approval-refused", [], "", reason=str(e), **({"draft": did} if did else {}))
         except OSError:
             pass
     except Failed as e:
@@ -1324,6 +1333,102 @@ def cmd_list_pending():
         return "(no drafts waiting)"
     return "\n".join(f"{m['id']}  to {', '.join(m['to'])}  \"{m['subject']}\"  expires {utc(m['expires'])}"
                      for m in drafts)
+
+
+# ---- history (read-only, from email.log) ----------------------------------------------------------
+
+HISTORY_FIELDS = ("From", "To", "Cc", "Subject", "Attachments", "Gmail id", "By", "Reason")
+
+
+def history_entries(events):
+    """email.log's events folded into one entry per draft (its id) or direct send ("direct"), oldest first."""
+    direct = {"n": 0}
+
+    def key(ev):
+        did = ev.get("draft")
+        if isinstance(did, str) and DRAFT_ID.fullmatch(did):
+            return did
+        name = ev["event"]
+        if name == "attempt":  # a send to the allowlist: no draft, its outcome is the next sent/failed line
+            direct["n"] += 1
+            return f"direct#{direct['n']}"
+        if name in ("sent", "failed") and direct["n"]:
+            return f"direct#{direct['n']}"
+        return None
+
+    def step(e, ev):
+        name = ev["event"]
+        if e.id.startswith("direct#") and name == "attempt":
+            e.outcome = "sending"  # no outcome line: killed, or still running
+            e.proposed = history.when(ev)
+            fields(e, ev)
+        elif name == "proposed":
+            e.proposed = history.when(ev)
+            fields(e, ev)
+            if isinstance(ev.get("expires"), (int, float)) and not e.final:
+                e.set("Expires", utc(ev["expires"]))
+        elif name == "approved":
+            e.settle("approved", ev, final=False)  # sending: "sent" or "failed" follows
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)" + (f", recipients allowed {TEMP_ALLOW_DAYS} days"
+                                              if ev.get("action") == "allow" else ""))
+        elif name == "sent":
+            e.settle("sent", ev)
+            e.set("Gmail id", ev.get("gmail_id"))
+        elif name in ("failed", "proposal-undelivered"):
+            e.settle("failed", ev)
+            e.set("Reason", ev.get("error") if name == "failed" else "couldn't show it to the owner")
+        elif name == "discarded":
+            e.settle("discarded", ev)
+            e.fields.pop("Reason", None)
+            by = ev.get("by")
+            e.set("By", "owner (Telegram)" if by == "telegram" else f"{by} (--discard)" if by else "")
+        elif name == "expired":
+            fields(e, ev)
+            e.settle("expired", ev)
+        elif name == "approval-refused" and e.outcome == "approved" and not e.final:
+            e.settle("failed", ev)  # approved, then refused before it went out (e.g. the daily limit)
+            e.set("Reason", ev.get("reason"))
+        elif name == "approval-refused" and e.outcome in ("pending", "refused"):
+            e.outcome = "refused"  # not final: the draft still waits until it expires
+            e.set("Reason", f"the owner's tap was refused: {ev.get('reason')}")
+        if e.final:
+            e.fields.pop("Expires", None)
+
+    def fields(e, ev):
+        if "To" in e.fields:
+            return
+        mode = ev.get("sender") or "bot"
+        e.set("From", "me (" + str(ev["from"]) + ")" if mode == "me" and ev.get("from") else mode)
+        e.set("To", ev.get("to") if isinstance(ev.get("to"), list) else "")
+        e.set("Cc", ev.get("cc") if isinstance(ev.get("cc"), list) else "")
+        if ev.get("subject"):
+            e.set("Subject", f"\"{ev['subject']}\"")
+        atts = ev.get("attachments") if isinstance(ev.get("attachments"), list) else []
+        e.set("Attachments", [a.get("name") for a in atts if isinstance(a, dict)])
+
+    entries = history.fold(events, key, step, ("proposed", "expired", "attempt"))
+    for e in entries:
+        if e.id.startswith("direct#"):
+            e.id = "direct"
+    return entries
+
+
+def load_history():
+    with Lock("email-pending"):
+        housekeeping()  # drafts past their expiry get their "expired" line first
+    return history_entries(history.read_events(path("email.log")))
+
+
+def cmd_history(n):
+    return history.report(load_history(), history.count(n), HISTORY_FIELDS, "(no emails in the log yet)",
+                          "Newest first (direct: sent at once to the allowlist):")
+
+
+def cmd_status(did):
+    if not DRAFT_ID.fullmatch(did or ""):
+        raise Refused(f"{did!r} isn't a draft id (12 hex digits; see --history)")
+    return history.status(load_history(), did, HISTORY_FIELDS + ("Expires",), "draft")
 
 
 def change_settings(what, change):
@@ -1558,6 +1663,9 @@ def parser():
     mode.add_argument("--remove-recipient", metavar="ADDR", help="disallow an address (owner, interactive)")
     mode.add_argument("--list-pending", action="store_true", help="drafts waiting for the owner's approval")
     mode.add_argument("--discard", metavar="ID", help="drop a pending draft")
+    mode.add_argument("--history", nargs="?", const=str(history.DEFAULT_COUNT), metavar="N",
+                      help="the last N drafts and sends with their outcome (sent, discarded, expired...), newest first")
+    mode.add_argument("--status", metavar="ID", help="one draft's outcome")
     mode.add_argument("--set-from", metavar="ADDR",
                       help="register and use a 'Send mail as' alias for external mail; 'none': back to the bot's "
                            "address, alias kept (owner)")
@@ -1591,7 +1699,8 @@ def run(argv, stdin=None):
     """Returns the exit code (None: 0)."""
     args = parser().parse_args(argv)
     modes = (args.setup or args.test or args.list_recipients or args.add_recipient or args.remove_recipient
-             or args.list_pending or args.discard or args.set_from is not None or args.new_approval_key is not None
+             or args.list_pending or args.discard or args.history is not None or args.status is not None
+             or args.set_from is not None or args.new_approval_key is not None
              or args.approval or args.forget_from or args.set_bot_address is not None or args.sendas_status)
     if modes and (args.to or args.subject or args.body is not None
                   or args.body_file is not None or args.html or args.attach or args.propose):
@@ -1600,7 +1709,7 @@ def run(argv, stdin=None):
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
     mode = next((k for k in ("setup", "test", "list_recipients", "add_recipient", "remove_recipient", "list_pending",
-                             "discard", "set_from", "forget_from", "set_bot_address", "sendas_status",
+                             "discard", "history", "status", "set_from", "forget_from", "set_bot_address", "sendas_status",
                              "new_approval_key", "approval") if getattr(args, k) not in (None, False)), "send")
     trace(f"email.{mode}")
     if mode in ("add_recipient", "remove_recipient"):
@@ -1612,6 +1721,7 @@ def run(argv, stdin=None):
             print(fn())
             return None
     for name, fn in {"add_recipient": cmd_add, "remove_recipient": cmd_remove, "discard": cmd_discard,
+                     "history": cmd_history, "status": cmd_status,
                      "set_from": cmd_set_from, "set_bot_address": cmd_set_bot_address,
                      "new_approval_key": cmd_new_approval_key}.items():
         if getattr(args, name) is not None:
