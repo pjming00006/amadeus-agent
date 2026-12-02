@@ -375,7 +375,13 @@ BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
     "approve": "Approve",
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
+    "sync_all": "Sync All", "ignore": "Ignore",
 }
+
+
+def sync_button(number):
+    """The PR conflicts card's button for one PR (lib/pr_sync.py)."""
+    return f"Sync #{number}"
 
 
 def continue_button(who):

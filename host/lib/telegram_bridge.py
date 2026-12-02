@@ -96,7 +96,7 @@ from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
-import idle_stop, job_failures, mail_turns, task_alerts  # noqa: E401  (same directory)
+import idle_stop, job_failures, mail_turns, pr_sync, task_alerts  # noqa: E401  (same directory)
 import telegram_files, telegram_reply  # noqa: E401  (same directory)
 import tracing  # same directory
 import unattended_turn  # same directory
@@ -893,6 +893,7 @@ def main():
                     owner=next(iter(host_config.chat_users(cfg)), None))
     bridge.start()
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
+    threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # new PR conflicts, start only
 
     def refresh_allowed():
         # Picks up allowlist changes from `make apply` without a restart.

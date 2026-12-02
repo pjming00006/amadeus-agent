@@ -164,6 +164,10 @@ class GitHub:
         prs = self.call("GET", f"/pulls?{query}") or []
         return prs[0] if prs else None
 
+    def open_prs(self):
+        """This repo's open PRs (the newest 100; lib/pr_sync.py checks them for conflicts)."""
+        return self.call("GET", "/pulls?state=open&per_page=100") or []
+
     def last_comment(self, number):
         """Body of the newest non-empty review or conversation comment on PR `number`, or None.
         The newest 100 of each (GitHub lists them oldest first; the last page is enough for a job's PR)."""
