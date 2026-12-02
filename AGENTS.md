@@ -59,7 +59,8 @@ host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD
                             provider_features vocabulary (images documents usage) and the /agent feature table
 host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
                             (and a Drive share approval to `sudo ra-drive --approval`, an app request to
-                            `sudo ra-app --approval`, a calendar change to `sudo ra-calendar --approval`)
+                            `sudo ra-app --approval`, a calendar change to `sudo ra-calendar --approval`,
+                            /homeline and home-line taps to `sudo ra-homeline --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
@@ -97,7 +98,8 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
                             from scripts/mcp-lock.sh; a node server's own Python env: "python" +
                             python-requirements.txt -> {python}); runtimes.json pins Node + the stdio bridge. docs/MCP.md
                             browser/: our own server (server.py + browser_core.py; Playwright + a sha256-pinned
-                            Chrome Headless Shell via "downloads", egress through lib/sandbox_net.py via "host_lib")
+                            Chrome Headless Shell via "downloads", egress through lib/sandbox_net.py via "host_lib";
+                            home_line.py: budgets + the Mac hop for a blocked page, see host/bin/ra-homeline)
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
 host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
@@ -150,7 +152,9 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             its reader), activity_event.py (its schema; byte-identical copy in the wake-bot
                             src/), text.py (hidden chars,
                             sizes), approval.py (Telegram-approved requests: lock, rate slot, signed tap check,
-                            Lambda invoke, request chat), google.py (OAuth setup with exact scopes, HTTP without redirects;
+                            Lambda invoke, request chat), sealed.py (laptop-to-root secrets over SSM: DH + keystream;
+                            ra-homeline; ra-email/ra-app keep their own copies for now),
+                            google.py (OAuth setup with exact scopes, HTTP without redirects;
                             ra-calendar uses both, the older tools still have their own copies), history.py
                             (read-only --history/--status of approval requests from a tool's audit log). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
@@ -160,16 +164,26 @@ host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in hos
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
+host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
+                            --status/--off for the agent; /homeline on|off and over-budget page approvals only via
+                            Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
+                            systemd/remote-agent-home-line.path) turns the browser's outbox into activity events and
+                            approval cards; --setup/--install (owner: make home-line-setup, agentctl homeline):
+                            Tailscale join + the browser's credential/drop-in. Budgets live in the browser
+                            (host/mcp/servers/browser/home_line.py); the Mac proxy is laptop/home-proxy/
+laptop/home-proxy/          the Mac end of the home line: home_proxy.py (stdlib CONNECT proxy on the Mac's Tailscale
+                            address only; public destinations via sandbox_net.resolve; own caps), home-proxy.sh
+                            (launchd agent: make home-proxy-install|uninstall|status)
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
-                            email-approval-key.sh, app-add.sh, app-secret.sh); ssm-exec.sh is the one way to run a
+                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh); ssm-exec.sh is the one way to run a
                             command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
-                            secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval;
+                            secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             activity.py (+ activity_event.py, the host's schema copy): every tap/command -> S3
                             (activity.tf: the Lambda puts, the host role only lists/reads; CALLBACKS in handler.py)
