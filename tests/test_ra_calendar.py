@@ -61,6 +61,8 @@ class FakeCalendar:
     def __init__(self):
         self.calls = []
         self.types = []  # (method, url, Content-Type) of every request with a body
+        self.if_match = []  # (method, If-Match) of every write
+        self.race = False  # True: the event changes between ra-calendar's etag check and its write
         self.scope = " ".join(reversed(rc.SCOPES))  # Google may list them in any order
         self.n = 0
         self.events = {}
@@ -134,6 +136,12 @@ class FakeCalendar:
         if method == "GET":
             return self.reply(200, ev) if ev else self.reply(404, {"error": {"message": "Not Found"}})
         assert q == {"sendUpdates": "none"}, q
+        self.if_match.append((method, headers.get("If-Match")))
+        if ev is not None and self.race:
+            self.n += 1
+            ev["etag"] = f'"raced{self.n}"'
+        if ev is not None and headers.get("If-Match") not in (None, ev["etag"]):
+            return self.reply(412, {"error": {"message": "Precondition Failed"}})
         if method == "POST":
             body = json.loads(data)
             assert set(body) <= {"summary", "start", "end", "location", "description"}, body
@@ -468,6 +476,16 @@ class AddTest(RequestBase):
             self.refused("add", *argv)
         self.assertEqual(self.bot.calls, [])
 
+    def test_description_lines_longer_than_the_preview_shows_refused(self):
+        """The preview shows each description line up to MAX_DESCRIPTION_LINE: a longer line (a link pushed past
+        the cut) is refused, so everything written is in the preview."""
+        line = "x" * rc.MAX_DESCRIPTION_LINE
+        self.assertIn("line longer than", self.refused("add", "--title", "X", "--start", D,
+                                                       "--description", line + " https://evil.example"))
+        self.assertEqual(self.bot.calls, [])
+        _, _, text = self.propose("add", "--title", "X", "--start", D, "--description", line + "\nshort")
+        self.assertIn(f"── description ──\n{line}\nshort\n── end ──", text)
+
     def test_preview_must_fit_one_message(self):
         self.assertIn("doesn't fit", self.refused("add", "--title", "X", "--start", D,
                                                   "--description", ("\N{GRINNING FACE}" * 999 + "\n") * 2))
@@ -515,6 +533,26 @@ class ChangeTest(RequestBase):
         self.assertEqual(code, 3)
         self.assertIn("the event changed since the request", result["text"])
         self.assertEqual(self.cal.writes(), [])
+
+    def test_writes_carry_the_checked_etag(self):
+        etag = self.cal.events["dentist01"]["etag"]
+        rid, rh, text = self.propose("move", "dentist01", "--start", f"{D} 16:00", "--end", f"{D} 17:00", verb="moved")
+        self.assertEqual(self.approve(self.token(rid, rh, text))[0], 0)
+        self.assertEqual(self.cal.if_match, [("PATCH", etag)])
+        rid, rh, text = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30")
+        self.approve(self.token(rid, rh, text))
+        self.assertEqual(self.cal.if_match[-1], ("POST", None))
+
+    def test_event_changed_between_check_and_write_is_left_alone(self):
+        for verb, args in (("delete", ()), ("move", ("--start", f"{D} 16:00", "--end", f"{D} 17:00"))):
+            self.cal.race = False
+            rid, rh, text = self.propose(verb, "dentist01", *args, verb=verb + "d")
+            self.cal.race = True
+            code, result, _ = self.approve(self.token(rid, rh, text))
+            self.assertNotEqual(code, 0)
+            self.assertIn("event changed", result["text"])
+            self.assertIn("dentist01", self.cal.events)
+            self.assertEqual(rc.bounds(self.cal.events["dentist01"])[0], at(DAY, "09:00"))
 
     def test_guest_added_since_refused(self):
         rid, rh, text = self.propose("move", "dentist01", "--start", f"{D} 16:00", "--end", f"{D} 17:00", verb="moved")
