@@ -59,6 +59,13 @@ domain:
   {"calendar_notice": {"text"}}                  direct invoke: the outcome, for the owner
   tap -> {"calendar_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
   which runs `ra-calendar --approval`.
+
+Home-line page opens over the browser's budget (host/bin/ra-homeline; the /homeline switch is in homeline.py) the
+same way, in their own signing domain:
+  {"homeline_proposal": {"id", "hash", "text"}}  direct invoke: show "Open … via the home line?" with Approve /
+                                                 Discard ("homeline:<a|d>:<id>:<hash>")
+  tap -> {"homeline_approval": {"v": 1, "id", "h", "a": approve|discard, "exp", "p", "u", "sig"}} for the host,
+  which runs `ra-homeline --approval` (the bridge sends its outcome line).
 """
 
 import hashlib
@@ -83,6 +90,8 @@ APP_CALLBACK_RE = re.compile(r"app:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 APP_ACTIONS = {"a": "approve", "d": "discard"}
 CALENDAR_CALLBACK_RE = re.compile(r"calendar:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
 CALENDAR_ACTIONS = {"a": "approve", "d": "discard"}
+HOMELINE_CALLBACK_RE = re.compile(r"homeline:([ad]):([0-9a-f]{12}):([0-9a-f]{32})")
+HOMELINE_ACTIONS = {"a": "approve", "d": "discard"}
 APPROVAL_TTL = 3600  # the host checks the same bound (ra-email APPROVAL_TTL)
 # Entities Telegram adds by itself to plain text. Anything else (spoiler, text_link, custom emoji,
 # expandable blockquote, ...) can hide or disguise text, and the proposal message never has it.
@@ -134,6 +143,15 @@ def calendar_signing_input(t):
 
 def sign_calendar(key, token):
     return hmac.new(key, calendar_signing_input(token), hashlib.sha256).hexdigest()
+
+
+def homeline_signing_input(t):
+    """Same as the open approvals' signing_input() in host/bin/ra-homeline (domain "ra-homeline-open/v1")."""
+    return "\n".join(["ra-homeline-open/v1", t["id"], t["h"], t["a"], str(t["exp"]), t["p"], t["u"]]).encode()
+
+
+def sign_homeline(key, token):
+    return hmac.new(key, homeline_signing_input(token), hashlib.sha256).hexdigest()
 
 
 def sendas_signing_input(t):
@@ -337,6 +355,10 @@ def handle_calendar_callback(cq, headers):
     return handle_callback(cq, headers, "calendar")
 
 
+def handle_homeline_callback(cq, headers):
+    return handle_callback(cq, headers, "homeline")
+
+
 KINDS = {
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
               "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow Recipients 7 Days")]],
@@ -356,6 +378,11 @@ KINDS = {
                  "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
                  "results": {"approve": "Approved: changing the calendar…", "discard": "Discarding…"},
                  "not_preview": "This message can't approve a calendar change."},
+    "homeline": {"re": HOMELINE_CALLBACK_RE, "actions": HOMELINE_ACTIONS, "sign": sign_homeline,
+                 "queue": "homeline_approval",
+                 "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
+                 "results": {"approve": "Approved: the agent may open it once…", "discard": "Discarding…"},
+                 "not_preview": "This message can't approve a home-line page."},
 }
 
 for _k in KINDS.values():

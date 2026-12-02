@@ -1,0 +1,844 @@
+#!/usr/bin/python3 -I
+"""ra-homeline: the browser's home line (a blocked page retried once through the owner's Mac), root side.
+
+  sudo ra-homeline --status          switch, setup, whether the Mac answers, today's uses, waiting approvals
+  sudo ra-homeline --off             switch the home line off (anyone may; only the owner switches it on, with
+                                     /homeline on in Telegram)
+  ra-homeline --approval < TOKEN     a signed Telegram tap: /homeline on|off, or Approve / Discard under an
+                                     "Open … via the home line?" request (the chat bridge runs this)
+  ra-homeline --spool                the browser's outbox: uses -> the owner's activity log, approval requests ->
+                                     Telegram (root only: systemd/remote-agent-home-line.path runs it)
+  ra-homeline --transfer-key         owner only: this host's Diffie-Hellman public value (make home-line-setup)
+  ra-homeline --setup PEER MAC_IP PORT SEALED|-
+                                     owner only: store the home line's config and the Tailscale auth key
+                                     (make home-line-setup, over SSM; the token and key never cross in the clear)
+  ra-homeline --install              owner only (agentctl install): join the tailnet with a stored auth key, give
+                                     the browser its config (systemd credential + a drop-in that allows the
+                                     Mac's address), restart the browser when that changed
+
+`agentctl install` copies this file to /usr/local/bin/ra-homeline (root:root, 755) and lets the agent user run
+exactly that path as root (sudoers). Files:
+  /srv/agent/secrets/home-line/ (root 0700): config.json (the Mac's Tailscale address and port, the proxy token,
+      derived from the Diffie-Hellman key; this host's Tailscale address), browser.json (what the browser gets,
+      via LoadCredential), tailscale-auth-key (until the host joined), transfer.json (this host's DH key),
+      pending/ (approval requests), proposed.json (rate slot), switch-nonces.json, homeline.log (audit, JSON
+      lines; its events also go to the owner's activity log)
+  /var/lib/ra-homeline/ (root 0755, files 0644: the browser reads them, nobody else writes them):
+      switch.json {"on", "changed", "by"} (missing = off) and grants.json (approved URLs, single use, 1 hour)
+
+Policy: the browser (host/mcp/servers/browser/home_line.py, as ra-mcp in its sandbox) enforces the budget (2 per
+conversation, 5 per day) and writes one outbox file per use or approval request; it can't write anything here.
+Switching on needs the owner's /homeline on (signed by the wake-bot Lambda in domain SWITCH_DOMAIN, newer than
+the last change, nonce used once). Approving an over-budget URL needs the owner's tap (domain OPEN_DOMAIN, exactly
+this request's preview). The proxy token is root-only here and in the browser's credential: the agent can't
+reach the Mac's proxy itself.
+
+Runs as root: stdlib only, isolated mode (-I). Shared code (ra_common: host/rootlib) comes only from agentctl's
+root-owned copy in /usr/local/lib/remote-agent.
+"""
+
+import datetime
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import pwd
+import re
+import secrets
+import socket
+import stat
+import subprocess
+import sys
+import time
+import urllib.parse
+import zoneinfo
+
+
+# ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
+# The same block is in every root tool (tests/test_rootlib.py checks). `agentctl install` copies the package
+# to RA_LIB/ra_common (root:root, dirs 0755, files 0644) before the tools. It is imported only after RA_LIB,
+# every directory above it and everything in the package pass rootlib_problem(): owned by root, not a
+# symlink, not group/other-writable (check_private's rules), so only root could have put that code there.
+# Nothing in the environment can move it (-I stays); tests import host/rootlib's copy first, and a module
+# already imported is used as it is.
+RA_LIB = "/usr/local/lib/remote-agent"
+
+
+def rootlib_problem(lib=RA_LIB, uid=0):
+    """Why root mustn't import ra_common from lib (one line), or None when it may."""
+    def bad(p, kinds):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return f"{p} is a symlink"
+        if not any(k(st.st_mode) for k in kinds):
+            return f"{p} isn't a regular file or directory"
+        if st.st_uid != uid:
+            return f"{p} isn't owned by root"
+        if st.st_mode & 0o022:
+            return f"{p} is writable by group or others"
+        return None
+
+    def walk_error(e):
+        raise e
+
+    try:
+        chain, p = [], os.path.join(lib, "ra_common")
+        while p not in chain:
+            chain.append(p)
+            p = os.path.dirname(p)
+        for p in reversed(chain):  # / first
+            problem = bad(p, (stat.S_ISDIR,))
+            if problem:
+                return problem
+        for top, dirs, names in os.walk(chain[0], onerror=walk_error):
+            for name in dirs + names:
+                problem = bad(os.path.join(top, name), (stat.S_ISDIR, stat.S_ISREG))
+                if problem:
+                    return problem
+    except OSError as e:
+        return f"{e.filename or lib}: {e.strerror or e}"
+    return None
+
+
+def load_rootlib():
+    if "ra_common" in sys.modules:
+        return
+    problem = rootlib_problem()
+    if problem:
+        tool = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "ra-*"
+        print(f"{tool}: can't use the shared root library ({problem}); the owner runs `sudo agentctl install`",
+              file=sys.stderr)
+        sys.exit(1)
+    sys.dont_write_bytecode = True  # the installed copy stays exactly what agentctl put there
+    sys.path.insert(0, RA_LIB)
+
+
+load_rootlib()
+
+
+from ra_common import Failed, Refused  # noqa: E402
+from ra_common import activity, approval, files, sealed  # noqa: E402
+from ra_common.files import is_root  # noqa: E402
+from ra_common.text import hidden_char, one_line  # noqa: E402
+from ra_common.trace import TRACE, trace, trace_reason, trace_write  # noqa: E402
+
+SECRETS_DIR = "/srv/agent/secrets"
+PUBLIC_DIR = "/var/lib/ra-homeline"
+BROWSER_STATE = "/var/lib/ra-mcp/browser"  # ra-mcp@browser's StateDirectory (host/mcp/servers/browser)
+OUTBOX_NAME = "home-line-outbox"           # home_line.OUTBOX_NAME
+BUDGET_NAME = "home-line.json"             # home_line.STATE_NAME
+BROWSER_USER = "ra-mcp"
+BROWSER_UNIT = "ra-mcp@browser.service"
+DROPIN = "/etc/systemd/system/ra-mcp@browser.service.d/60-home-line.conf"
+ENV_FILE = "/etc/remote-agent/env"
+AGENT_USER = "agent"
+TZ_NAME = "America/Los_Angeles"
+TAILSCALE = "/usr/bin/tailscale"
+
+SWITCH_DOMAIN = "ra-homeline-switch/v1"
+OPEN_DOMAIN = "ra-homeline-open/v1"
+SETUP_DOMAIN = b"ra-homeline-setup/v1"
+TOKEN_PURPOSE = "home-proxy-token"         # the laptop derives the same (scripts/home-line-setup.sh)
+AUTH_LABEL = "tailscale-auth-key"
+ACTIONS = ("approve", "discard")
+REQUEST_TTL = 3600                         # an approval request not tapped by then is dropped
+GRANT_TTL = 3600                           # an approved URL may be opened once within this
+USED_KEEP = 7 * 86400
+MAX_PENDING = 5
+MAX_REQUESTS_PER_DAY = 10                  # rolling 24 h: each one is a Telegram message
+MAX_SPOOL = 50                             # outbox files handled per run (the rest are dropped)
+MAX_EVENT = 8 * 1024
+MAX_URL = 2048
+HEALTH_TIMEOUT = 1.5
+PER_DAY = 5                                # home_line.PER_DAY (for --status)
+SPOOL_NAME = re.compile(r"(use|request)-([0-9a-f]{12})\.json")
+NONCE = re.compile(r"[0-9a-f]{32}")
+TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+# tailscale up: join as tag:ra-host, accept no connections (shields up), keep the host's DNS and routes.
+TAILSCALE_FLAGS = ("--advertise-tags=tag:ra-host", "--shields-up", "--accept-dns=false", "--accept-routes=false",
+                   "--ssh=false")
+
+
+def path(*names):
+    return os.path.join(SECRETS_DIR, "home-line", *names)
+
+
+def public(name):
+    return os.path.join(PUBLIC_DIR, name)
+
+
+def zone():
+    return zoneinfo.ZoneInfo(TZ_NAME)
+
+
+def moment(ts):
+    return datetime.datetime.fromtimestamp(ts, zone()).strftime("%a %b %-d %H:%M %Z")
+
+
+def ensure_dir(p=None):
+    if p is None or p.startswith(SECRETS_DIR):
+        files.ensure_dir(SECRETS_DIR)
+    return files.ensure_dir(path() if p is None else p)
+
+
+def write_private(p, text):
+    ensure_dir(os.path.dirname(p))
+    files.write_private(p, text)
+
+
+def read_private(p):
+    return files.read_private(p, os.path.dirname(p), text=True)
+
+
+def read_json(p, default=None):
+    if not os.path.lexists(p):
+        return default
+    try:
+        return json.loads(read_private(p))
+    except ValueError:
+        return default
+
+
+def write_public(name, data):
+    """A root-owned 0644 file in PUBLIC_DIR (the browser reads it)."""
+    files.ensure_dir(PUBLIC_DIR, mode=0o755)
+    files.write_private(public(name), json.dumps(data, ensure_ascii=False), mode=0o644)
+
+
+def read_public(name, default=None):
+    p = public(name)
+    if not os.path.lexists(p):
+        return default
+    try:
+        return json.loads(files.read_private(p, PUBLIC_DIR, text=True))
+    except (ValueError, Failed):
+        return default
+
+
+def lock():
+    ensure_dir()
+    return approval.Lock(path("lock"))
+
+
+def need_owner(what):
+    files.need_owner(what, AGENT_USER, "the laptop (make home-line-setup) or an SSM shell")
+
+
+# ---- audit log -----------------------------------------------------------------------------------
+
+def log_event(kind, **extra):
+    line = files.log_line(kind, {"by": os.environ.get("SUDO_USER") or "root", **extra})
+    files.journal("ra-homeline", line)
+    ensure_dir()
+    files.append_log(path("homeline.log"), line)
+    subject = extra.get("host") or ""
+    activity.from_audit("homeline", kind, dict(extra, action="open"), extra.get("request"), subject,
+                        {"host": extra.get("host")}, "ra-homeline")
+
+
+def outcome(kind, **extra):
+    try:
+        log_event(kind, **extra)
+    except OSError as e:
+        print(f"ra-homeline: warning: couldn't log ({e})", file=sys.stderr)
+
+
+# ---- config --------------------------------------------------------------------------------------
+
+def tailnet_address(text):
+    try:
+        addr = ipaddress.ip_address(str(text))
+    except ValueError:
+        return None
+    return str(addr) if any(addr in net for net in TAILNET) else None
+
+
+def load_config():
+    """config.json, or None when the home line isn't set up."""
+    cfg = read_json(path("config.json"))
+    if not isinstance(cfg, dict):
+        return None
+    if not (tailnet_address(cfg.get("address")) and type(cfg.get("port")) is int
+            and isinstance(cfg.get("token"), str) and len(cfg["token"]) >= 32):
+        raise Failed(f"{path('config.json')} is damaged; rerun make home-line-setup on the laptop")
+    return cfg
+
+
+def switch_state():
+    data = read_public("switch.json", {})
+    return data if isinstance(data, dict) else {}
+
+
+def set_switch(on, changed, by):
+    write_public("switch.json", {"on": bool(on), "changed": int(changed), "by": by})
+
+
+def reachable(cfg):
+    try:
+        socket.create_connection((cfg["address"], cfg["port"]), timeout=HEALTH_TIMEOUT).close()
+        return True
+    except OSError:
+        return False
+
+
+# ---- URLs (untrusted: they come from the agent through the browser) ---------------------------------
+
+def check_url(url):
+    if not isinstance(url, str) or not 0 < len(url) <= MAX_URL or any(hidden_char(c) or c.isspace() for c in url):
+        raise Refused("not a usable URL")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise Refused("only http(s) URLs without credentials")
+    return url
+
+
+def host_of(url):
+    return (urllib.parse.urlsplit(url).hostname or "")[:253]
+
+
+# ---- approval requests ---------------------------------------------------------------------------
+
+def pending_dir():
+    return path("pending")
+
+
+def request_file(rid, kind="json"):
+    return os.path.join(pending_dir(), f"{rid}.{kind}")
+
+
+def housekeeping(now=None):
+    """Expired requests and old used ones go; expired grants too. Call with the lock held."""
+    now = time.time() if now is None else now
+    if os.path.lexists(pending_dir()):
+        d = ensure_dir(pending_dir())
+        for name in os.listdir(d):
+            p = os.path.join(d, name)
+            rid, _, kind = name.partition(".")
+            try:
+                if kind == "json":
+                    meta = json.loads(read_private(p))
+                    if meta.get("expires", 0) <= now:
+                        outcome("expired", request=rid, host=meta.get("host"))
+                        os.unlink(p)
+                elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
+                    os.unlink(p)
+            except (OSError, ValueError, AttributeError, Failed):
+                continue
+    grants = read_public("grants.json", [])
+    if isinstance(grants, list):
+        keep = [g for g in grants if isinstance(g, dict) and g.get("exp", 0) > now]
+        if keep != grants:
+            write_public("grants.json", keep)
+
+
+def pending_requests():
+    if not os.path.lexists(pending_dir()):
+        return []
+    out = []
+    for name in sorted(os.listdir(ensure_dir(pending_dir()))):
+        rid, _, kind = name.partition(".")
+        if kind == "json" and approval.REQUEST_ID.fullmatch(rid):
+            try:
+                out.append(json.loads(read_private(request_file(rid))))
+            except (ValueError, Failed):
+                continue
+    return out
+
+
+def render_preview(meta, h):
+    """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
+    return "\n".join([
+        f"🏠 Open this page via the home line? (request {meta['id']})",
+        f"Site: {one_line(meta['host'], 253)}",
+        f"URL: {one_line(meta['url'], MAX_URL)}",
+        "Why: blocked on this host's AWS address, and the automatic budget is used up.",
+        f"Expires: {moment(meta['expires'])}  ·  hash {h}",
+        "Nothing is opened until you tap Approve; it then works once, within 1 hour."])
+
+
+def invoke_bot(payload):
+    """Direct-invoke the wake-bot Lambda with the instance role. Tests replace this."""
+    return approval.invoke_bot(payload, ENV_FILE)
+
+
+def propose(url, eid, now):
+    """Freeze an approval request for url (from the browser's outbox) and show it in Telegram."""
+    url = check_url(url)
+    with lock():
+        housekeeping(now)
+        if any(m.get("url") == url for m in pending_requests()):
+            return None
+        if len(pending_requests()) >= MAX_PENDING:
+            raise Refused(f"{MAX_PENDING} home-line requests are already waiting for the owner")
+        approval.take_slot(path("proposed.json"), path(), now, MAX_REQUESTS_PER_DAY, "home-line requests")
+        rid = eid if not os.path.lexists(request_file(eid)) and not os.path.lexists(request_file(eid, "used.json")) \
+            else secrets.token_hex(6)
+        meta = {"v": 1, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "url": url,
+                "host": host_of(url)}
+        h = approval.request_hash(meta)
+        preview = render_preview(meta, h)
+        write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
+    try:
+        outcome("proposed", request=rid, host=meta["host"], expires=meta["expires"])
+        invoke_bot({"homeline_proposal": {"id": rid, "hash": h, "text": preview}})
+    except (OSError, Failed) as e:
+        with lock():
+            if os.path.lexists(request_file(rid)):
+                os.unlink(request_file(rid))
+        outcome("proposal-undelivered", request=rid, error=str(e))
+        raise Failed(f"couldn't show request {rid} to the owner ({e})") from None
+    return rid
+
+
+def take_request(token, now):
+    rid = token["id"]
+    with lock():
+        housekeeping(now)
+        if not os.path.lexists(request_file(rid)):
+            if os.path.lexists(request_file(rid, "used.json")):
+                raise Refused(f"request {rid} was already approved or discarded (each approval works once)")
+            raise Refused(f"request {rid} isn't pending (expired or discarded)")
+        meta = json.loads(read_private(request_file(rid)))
+        h = approval.request_hash(meta)
+        if meta.get("id") != rid or not hmac.compare_digest(h, token["h"]):
+            raise Refused(f"request {rid} doesn't match the approved one")
+        if meta["expires"] <= now:
+            raise Refused(f"request {rid} expired")
+        if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
+            raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
+        used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
+        write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
+        os.unlink(request_file(rid))
+        if token["a"] == "approve":
+            grants = read_public("grants.json", [])
+            grants = [g for g in grants if isinstance(g, dict)] if isinstance(grants, list) else []
+            write_public("grants.json", grants + [{"id": rid, "url": meta["url"], "exp": int(now) + GRANT_TTL}])
+    return meta, h
+
+
+def apply_open(token, now):
+    token = approval.check_token(token, approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"),
+                                                                    SECRETS_DIR), now, OPEN_DOMAIN, ACTIONS)
+    meta, h = take_request(token, now)
+    rid = meta["id"]
+    trace("homeline.discard" if token["a"] == "discard" else "homeline.approve", via="telegram_approval",
+          request_id=rid)
+    if token["a"] == "discard":
+        log_event("discarded", request=rid, host=meta["host"], by_telegram=token["u"])
+        return f"🗑 Home line request discarded\nRequest: {rid}\nSite: {one_line(meta['host'], 253)}"
+    log_event("approved", request=rid, host=meta["host"], by_telegram=token["u"])
+    return "\n".join([
+        "✅ Home line approved", f"Request: {rid}", f"URL: {one_line(meta['url'], MAX_URL)}",
+        f"Until: {moment(now + GRANT_TTL)}",
+        "Tell the agent to open it again: it goes through the home line once."])
+
+
+# ---- the switch ----------------------------------------------------------------------------------
+
+def switch_signing_input(t):
+    """Same as switch_signing_input() in the wake bot's homeline.py."""
+    return "\n".join([SWITCH_DOMAIN, t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]), t["u"]]).encode()
+
+
+def check_switch_token(token, key, now):
+    shape = {"v": lambda v: v == 1, "act": lambda v: v == "switch", "mode": ("on", "off").__contains__,
+             "n": NONCE.fullmatch, "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int,
+             "u": approval.USER_ID, "sig": approval.HEX64}
+    if not (isinstance(token, dict) and set(token) == set(shape) and all(
+            (isinstance(token[k], str) or k in ("v", "iat", "exp")) and ok(token[k]) for k, ok in shape.items())):
+        raise Refused("not a well-formed /homeline command")
+    want = hmac.new(key, switch_signing_input(token), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(want, token["sig"]):
+        raise Refused("the command's signature is wrong (not from the owner's Telegram)")
+    if token["exp"] <= now:
+        raise Refused("the command expired; send /homeline again")
+    if token["exp"] > now + approval.APPROVAL_TTL + 300 or token["iat"] > now + 300:
+        raise Refused("the command's times are off")
+    return token
+
+
+def apply_switch(token, now):
+    token = check_switch_token(token, approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"),
+                                                                  SECRETS_DIR), now)
+    on = token["mode"] == "on"
+    trace(f"homeline.{token['mode']}", via="telegram")
+    with lock():
+        used = read_json(path("switch-nonces.json"), [])
+        used = used if isinstance(used, list) else []
+        if token["n"] in used:
+            raise Refused("this /homeline command was used already")
+        if token["iat"] < switch_state().get("changed", 0):
+            raise Refused("a newer change was made since this command; send /homeline again")
+        write_private(path("switch-nonces.json"), json.dumps((used + [token["n"]])[-100:]))
+        set_switch(on, token["iat"], f"telegram:{token['u']}")
+    activity.record("homeline", token["mode"], "done", None, "owner", f"home line switched {token['mode']}",
+                    {"via": "/homeline"}, "ra-homeline")
+    cfg = load_config()
+    lines = [f"🏠 Home line {token['mode']}"]
+    if on:
+        lines.append(f"Budget: 2 pages per conversation, {PER_DAY} per day; more only with your Approve.")
+        if cfg is None:
+            lines.append("⚠️ Not set up yet: run make home-line-setup on the laptop (README: Home line).")
+        elif not reachable(cfg):
+            lines.append("Mac proxy: offline right now (the browser then uses only the AWS address).")
+    else:
+        lines.append("The browser uses only this host's AWS address.")
+    return "\n".join(lines)
+
+
+def cmd_off():
+    with lock():
+        set_switch(False, int(time.time()), os.environ.get("SUDO_USER") or "root")
+    activity.record("homeline", "off", "done", None, "agent" if os.environ.get("SUDO_USER") else "owner",
+                    "home line switched off (ra-homeline --off)", None, "ra-homeline")
+    trace("homeline.off", via="cli")
+    return "Home line off: the browser uses only this host's AWS address. Only the owner can switch it on (/homeline on)."
+
+
+def cmd_approval(stdin):
+    """--approval: token JSON on stdin. Prints {"text", "ok", "notified": false}: the bridge sends the text."""
+    code, failed = 0, "❌ Home line change failed"
+    now = int(time.time())
+    try:
+        try:
+            token = json.loads(stdin.read(4096))
+        except ValueError:
+            raise Refused("not a well-formed approval") from None
+        text = apply_switch(token, now) if isinstance(token, dict) and "act" in token else apply_open(token, now)
+    except (ValueError, KeyError, TypeError, OSError) as e:
+        code, text = 1, f"{failed}\nReason: internal error ({e.__class__.__name__}: {e})"
+        trace(reason="internal")
+    except Refused as e:
+        code, text = 3, f"{failed}\nReason: {e}"
+        trace(reason=trace_reason(e))
+        outcome("approval-refused", reason=str(e))
+    except Failed as e:
+        code, text = 1, f"{failed}\nReason: {e}"
+        trace(reason=trace_reason(e))
+    print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+    return code
+
+
+# ---- the browser's outbox ------------------------------------------------------------------------
+
+def browser_uid():
+    try:
+        return pwd.getpwnam(BROWSER_USER).pw_uid
+    except KeyError:
+        return None
+
+
+def read_spooled(dfd, name, uid):
+    """One outbox file (regular, the browser user's, small) as a dict, or None."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > MAX_EVENT:
+            return None
+        data = json.loads(os.read(fd, MAX_EVENT).decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def record_use(ev, eid):
+    url = check_url(ev.get("url"))
+    how = ev.get("how") if ev.get("how") in ("auto", "approved") else "auto"
+    result = ev.get("outcome") if ev.get("outcome") in ("opened", "blocked", "failed") else "failed"
+    req = ev.get("request") if isinstance(ev.get("request"), str) and approval.REQUEST_ID.fullmatch(ev["request"]) else None
+    count = ev.get("day_count") if type(ev.get("day_count")) is int else None
+    line = files.log_line("used", {"by": "browser", "id": eid, "host": host_of(url), "how": how, "result": result,
+                                   "request": req, "day_count": count})
+    files.journal("ra-homeline", line)
+    ensure_dir()
+    files.append_log(path("homeline.log"), line)
+    activity.record("homeline", "open", "done" if result == "opened" else "failed", req or eid, "agent",
+                    f"{host_of(url)} via the home line ({how})",
+                    {"how": how, "result": result, "today": count}, "ra-homeline")
+
+
+def cmd_spool(base=None, uid=None):
+    """Handle the browser's outbox, then empty it (every file goes, handled or not)."""
+    need_owner("--spool")
+    d = os.path.join(base or BROWSER_STATE, OUTBOX_NAME)
+    uid = browser_uid() if uid is None else uid
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        return "outbox empty", {"handled": 0}
+    if not stat.S_ISDIR(st.st_mode) or uid is None or st.st_uid != uid:
+        raise Failed(f"{d} isn't the browser's directory")
+    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    handled = dropped = 0
+    try:
+        names = sorted(os.listdir(dfd))
+        for i, name in enumerate(names):
+            m = SPOOL_NAME.fullmatch(name)
+            ev = read_spooled(dfd, name, uid) if m and i < MAX_SPOOL else None
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except OSError:
+                pass
+            if ev is None or ev.get("kind") != m[1]:
+                dropped += 1
+                continue
+            try:
+                if m[1] == "use":
+                    record_use(ev, m[2])
+                else:
+                    propose(ev.get("url"), m[2], time.time())
+                handled += 1
+            except (Refused, Failed, OSError) as e:
+                dropped += 1
+                outcome("spool-refused", reason=str(e), kind=m[1])
+    finally:
+        os.close(dfd)
+    trace("homeline.spool", handled=handled, dropped=dropped)
+    return f"outbox: {handled} handled, {dropped} dropped", {"handled": handled, "dropped": dropped}
+
+
+# ---- status --------------------------------------------------------------------------------------
+
+def budget_today():
+    """(automatic opens today, its day) from the browser's state file, read-only; (None, None) if unknown."""
+    p = os.path.join(BROWSER_STATE, BUDGET_NAME)
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None, None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, None
+        data = json.loads(os.read(fd, 256 * 1024).decode("utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    finally:
+        os.close(fd)
+    if not isinstance(data, dict) or type(data.get("day_count")) is not int:
+        return None, None
+    return data["day_count"], data.get("day")
+
+
+def cmd_status():
+    trace("homeline.status")
+    sw = switch_state()
+    cfg = load_config()
+    lines = []
+    when = f" since {moment(sw['changed'])}" if type(sw.get("changed")) is int and sw.get("changed") else ""
+    lines.append(f"Switch: {'on' if sw.get('on') is True else 'off'}{when}")
+    if cfg is None:
+        lines.append("Set up: no (make home-line-setup on the laptop; README: Home line)")
+    else:
+        lines.append(f"Set up: yes (Mac {cfg['address']}:{cfg['port']})")
+        lines.append(f"Mac proxy: {'reachable' if reachable(cfg) else 'offline'}")
+    n, day = budget_today()
+    today = datetime.datetime.now(zone()).strftime("%Y-%m-%d")
+    lines.append(f"Today: {n if day == today else 0} of {PER_DAY} automatic opens")
+    with lock():
+        housekeeping()
+        waiting = len(pending_requests())
+    if waiting:
+        lines.append(f"Waiting approvals: {waiting}")
+    return "\n".join(lines), {"on": sw.get("on") is True, "set_up": cfg is not None}
+
+
+# ---- setup (owner, from the laptop over SSM) -----------------------------------------------------
+
+def transfer_private():
+    p = path("transfer.json")
+    ensure_dir()
+    if not os.path.lexists(p):
+        x, pub = sealed.keypair()
+        write_private(p, json.dumps({"private": format(x, "x"), "public": pub}))
+    k = json.loads(read_private(p))
+    return int(k["private"], 16), k["public"]
+
+
+def cmd_transfer_key():
+    need_owner("--transfer-key")
+    return transfer_private()[1], {}
+
+
+def cmd_setup(peer, mac, port, blob):
+    """Store the Mac's address and the token both sides derive from the DH key; the sealed auth key, if any."""
+    need_owner("--setup")
+    address = tailnet_address(mac)
+    if not address:
+        raise Refused(f"{mac!r} isn't a Tailscale address (100.64.0.0/10 or fd7a:115c:a1e0::/48)")
+    if not re.fullmatch(r"[0-9]{4,5}", port or "") or not 1024 <= int(port) <= 65535:
+        raise Refused("the port must be 1024-65535")
+    private, _ = transfer_private()
+    key = sealed.shared(private, peer, SETUP_DOMAIN)
+    token = sealed.derive(key, TOKEN_PURPOSE)
+    old = read_json(path("config.json"), {}) or {}
+    cfg = {"v": 1, "address": address, "port": int(port), "token": token, "set": int(time.time()),
+           "host_address": old.get("host_address") if isinstance(old, dict) else None}
+    if blob != "-":
+        auth = sealed.open_sealed(key, SETUP_DOMAIN, AUTH_LABEL, blob).decode("utf-8", "replace").strip()
+        if not re.fullmatch(r"tskey-[A-Za-z0-9_-]{10,200}", auth):
+            raise Refused("that doesn't look like a Tailscale auth key (tskey-...)")
+        write_private(path("tailscale-auth-key"), auth)
+    write_private(path("config.json"), json.dumps(cfg))
+    log_event("setup", address=address, port=int(port), auth_key=blob != "-")
+    trace("homeline.setup")
+    return (f"home line config stored (Mac {address}:{port}). Next: sudo agentctl homeline (installs Tailscale, "
+            "joins, configures the browser)"), {}
+
+
+# ---- install (agentctl install / agentctl homeline) ----------------------------------------------
+
+def tailscale(*args, check=False, timeout=60):
+    return subprocess.run([TAILSCALE, *args], capture_output=True, text=True, timeout=timeout, check=check)
+
+
+def tailscale_state():
+    try:
+        r = tailscale("status", "--json", timeout=20)
+        return json.loads(r.stdout or "{}").get("BackendState") or "unknown"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "missing"
+
+
+def join_tailnet():
+    """Join with the stored auth key when not running yet (the key is deleted once used); always reassert the
+    flags. Returns this host's Tailscale address or None, and a note."""
+    if not os.path.exists(TAILSCALE):
+        return None, "Tailscale isn't installed (agentctl homeline installs it)"
+    state = tailscale_state()
+    key = path("tailscale-auth-key")
+    if state != "Running":
+        if not os.path.lexists(key):
+            return None, f"Tailscale is {state} and no auth key is stored: rerun make home-line-setup with a new key"
+        files.check_private(key, "file")
+        r = tailscale("up", f"--auth-key=file:{key}", *TAILSCALE_FLAGS, timeout=120)
+        if r.returncode != 0:
+            return None, f"tailscale up failed: {one_line(r.stderr.strip(), 300)}"
+        outcome("joined")
+    if os.path.lexists(key):
+        os.unlink(key)  # one-off: the host stays joined without it
+    tailscale("set", "--shields-up=true", "--accept-dns=false", "--accept-routes=false", "--ssh=false")
+    r = tailscale("ip", "-4", timeout=20)
+    ip = tailnet_address(r.stdout.strip().splitlines()[0] if r.stdout.strip() else "")
+    return ip, "joined" if ip else "joined, but no Tailscale IPv4 address yet"
+
+
+def dropin_text(cfg):
+    return (f"# Written by ra-homeline --install (the home line, docs/MCP.md); changes are overwritten.\n"
+            f"[Service]\nLoadCredential=home-line:{path('browser.json')}\n"
+            f"IPAddressAllow={cfg['address']}/{32 if '.' in cfg['address'] else 128}\n")
+
+
+def write_if_changed(p, text, mode, private=False):
+    try:
+        with open(p, encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    if private:
+        write_private(p, text)
+    else:
+        os.makedirs(os.path.dirname(p), mode=0o755, exist_ok=True)
+        files.write_private(p, text, mode=mode)
+    return True
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=120)
+
+
+def cmd_install():
+    need_owner("--install")
+    files.ensure_dir(PUBLIC_DIR, mode=0o755)
+    cfg = load_config()
+    if cfg is None:
+        changed = False
+        for p in (DROPIN, path("browser.json")):
+            if os.path.lexists(p):
+                os.unlink(p)
+                changed = True
+        if changed:
+            systemctl("daemon-reload")
+            systemctl("try-restart", BROWSER_UNIT)
+        trace("homeline.install", set_up=False)
+        return "home line: not set up (make home-line-setup on the laptop; README: Home line)", {}
+    ip, note = join_tailnet()
+    if ip and cfg.get("host_address") != ip:
+        cfg["host_address"] = ip
+        write_private(path("config.json"), json.dumps(cfg))
+    creds = json.dumps({"address": cfg["address"], "port": cfg["port"], "token": cfg["token"], "tz": TZ_NAME})
+    changed = write_if_changed(path("browser.json"), creds, 0o600, private=True)
+    changed = write_if_changed(DROPIN, dropin_text(cfg), 0o644) or changed
+    if changed:
+        systemctl("daemon-reload")
+        systemctl("try-restart", BROWSER_UNIT)
+    trace("homeline.install", set_up=True, changed=changed)
+    lines = [f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}",
+             f"host address: {ip or 'unknown'}",
+             f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)"]
+    if changed:
+        lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
+    return "\n".join(lines), {}
+
+
+# ---- main ----------------------------------------------------------------------------------------
+
+USAGE = ("usage: ra-homeline --status | --off | --approval < TOKEN | --spool | --transfer-key | "
+         "--setup PEER MAC_IP PORT SEALED|- | --install")
+
+
+def run(argv, stdin=None):
+    if not argv:
+        raise Refused(USAGE)
+    if not is_root():
+        raise Failed("needs root; run: sudo ra-homeline " + " ".join(argv))
+    cmd, args = argv[0], argv[1:]
+    want = {"--status": 0, "--off": 0, "--approval": 0, "--spool": 0, "--transfer-key": 0, "--setup": 4,
+            "--install": 0}
+    if cmd not in want or len(args) != want[cmd]:
+        raise Refused(USAGE)
+    if cmd == "--approval":
+        return cmd_approval(sys.stdin if stdin is None else stdin)
+    trace(f"homeline.{cmd[2:]}")
+    if cmd == "--status":
+        text, _ = cmd_status()
+    elif cmd == "--off":
+        text = cmd_off()
+    elif cmd == "--spool":
+        text, _ = cmd_spool()
+    elif cmd == "--transfer-key":
+        text, _ = cmd_transfer_key()
+    elif cmd == "--setup":
+        text, _ = cmd_setup(*args)
+    else:
+        text, _ = cmd_install()
+    print(text)
+    return 0
+
+
+def main(argv=None):
+    TRACE.clear()
+    code, error = 1, None
+    try:
+        code = run(sys.argv[1:] if argv is None else argv) or 0
+    except Refused as e:
+        print(f"ra-homeline: refused: {e}", file=sys.stderr)
+        code, error = 3, e
+    except Failed as e:
+        print(f"ra-homeline: {e}", file=sys.stderr)
+        code, error = 1, e
+    except BaseException as e:  # a crash still gets its event
+        trace_write("ra-homeline", e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else 1, e)
+        raise
+    trace_write("ra-homeline", code, error)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

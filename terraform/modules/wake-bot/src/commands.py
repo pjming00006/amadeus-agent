@@ -29,6 +29,7 @@ MENU = [
     ("deploy", "Show main + one-tap deploy (or /deploy <sha> [now])"),
     ("jobs", "Background dev/review jobs (/job <id>, /stopjob <id>)"),
     ("sendas", "External email From: Bot or Me"),
+    ("homeline", "Browser home line: /homeline on | off | status"),
 ]
 
 HELP = (
@@ -59,7 +60,8 @@ HELP = (
     "/sleep  stop the host\n"
     "/bill  AWS account cost this month, top services, forecast\n"
     "/deploy  show main and ship it with one tap (if enabled)\n"
-    "/sendas  send external email as the bot or as you (your registered alias)"
+    "/sendas  send external email as the bot or as you (your registered alias)\n"
+    "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)"
 )
 
 
