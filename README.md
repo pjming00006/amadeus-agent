@@ -1620,11 +1620,15 @@ agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: ag
 ## Security notes
 
 - The security group has no ingress rules, IMDSv2 is required, and every volume is encrypted.
-- The instance role can read its own S3 bundle and its own `/remote-agent/*` SSM parameters. Note that
-  `AmazonSSMManagedInstanceCore` (needed for SSM) allows `ssm:GetParameter` on every parameter in the
-  account, so the wake bot's Lambda-only secrets (webhook secret, Shortcut token, email approval key) are
-  kept from the host by an explicit IAM Deny (`terraform/modules/wake-bot/chat.tf`). Put nothing else
-  secret in SSM that the host shouldn't see without adding it there.
+- The instance role can read its own S3 bundle and its own `/remote-agent/*` SSM parameters, plus the
+  Telegram bot token. The AWS account is shared, and `AmazonSSMManagedInstanceCore` (needed for Session
+  Manager and Run Command) allows `ssm:GetParameter` on every parameter in it. So an explicit IAM Deny
+  (`DenyOtherParameters` in `terraform/modules/agent-host/iam.tf`) blocks reading any other parameter, and
+  `kms:Decrypt` works only for those same parameters (`kms:EncryptionContext:PARAMETER_ARN`). Other teams'
+  SecureStrings and any new Lambda-only secret are unreadable without anyone listing them. The wake bot's
+  Lambda-only secrets (webhook secret, Shortcut token, email approval key, GitHub admin token) also stay on a
+  named Deny (`terraform/modules/wake-bot/chat.tf`) as a second layer. If the host ever needs a parameter
+  outside `/remote-agent/`, add it to `extra_readable_parameters` in `terraform/envs/prod/main.tf`.
 - Your Claude login sits in `/srv/agent/home/.claude/.credentials.json` (mode 600) on the
   encrypted volume. Anyone with SSM access to the account can reach it, so protect your AWS
   account with MFA.
