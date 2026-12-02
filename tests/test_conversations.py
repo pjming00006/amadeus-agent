@@ -751,9 +751,19 @@ class LambdaButtonsTest(unittest.TestCase):
         h.instance = lambda: {"State": {"Name": "running"}}
         h.telegram_api = lambda method, **kw: self.api.append((method, kw))
 
-    def tap(self, data, user=USER):
+    CARDS = {  # verb -> (card text, button label) as the bridge sends them
+        "stay": ('↩️ Switched conversation\nConversation: "Hotel"', "Stay in Previous"),
+        "idlenew": ("💤 Conversation idle\nIdle: 40 min", "New Conversation"),
+        "go": ("💬 Recent conversations\n1. Hotel · 12/01 10:00\nTap a number (or send /chats 2) to switch.", "1"),
+        "retry": ("🛠 Job abc123 failed · Fix the bot\n\nThe tests failed.", "Retry"),
+    }
+
+    def tap(self, data, user=USER, text=None, label=None):
+        card = self.CARDS.get(data.split(":")[1], ("notice", "x"))
         return self.h.handle_chat_callback({"id": "cb", "data": data, "from": {"id": int(user)},
-                                            "message": {"message_id": 7, "chat": {"id": 1}, "text": "notice"}})
+                                            "message": {"message_id": 7, "chat": {"id": 1}, "text": text or card[0],
+                                                        "reply_markup": support.approval_markup(
+                                                            data, label or card[1])}})
 
     def test_stay_and_idle_new_are_queued(self):
         self.tap("chat:stay:1795954437")
@@ -778,6 +788,21 @@ class LambdaButtonsTest(unittest.TestCase):
         self.tap("chat:retry:abc123", user="999")
         self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.assertEqual(len(self.queued), 1)
+
+    def test_look_alike_buttons_do_nothing(self):
+        """With the bot token the agent can put chat: data under any label or message: a tap counts only on
+        the button the bridge makes, under its card (a job's Retry under that job's failure)."""
+        for data, text, label in (
+                ("chat:stay:12", None, "OK"),
+                ("chat:stay:12", "📅 Dentist tomorrow", None),
+                ("chat:idlenew:12", "↩️ Switched conversation", "New Conversation"),
+                ("chat:go:a1b2c3d4", None, "2"),  # no line 2 on that card
+                ("chat:go:a1b2c3d4", None, "Delete"),
+                ("chat:retry:abc123", "🛠 Job ffffff failed · Other", None),
+                ("chat:retry:abc123", "Thanks! Tap to close.", None)):
+            self.tap(data, text=text, label=label)
+            self.assertEqual(self.api[-1][1]["text"], self.h.NOT_OWN_CARD, data)
+        self.assertEqual(self.queued, [])
 
     def test_here_and_where_go_to_the_bridge(self):
         self.assertEqual(self.h.COMMANDS["here"][0], self.h.BRIDGE)
