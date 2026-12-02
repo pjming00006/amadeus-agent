@@ -10,9 +10,11 @@ pass bodies, tokens, keys or full hashes.
 import datetime
 import json
 import os
+import zoneinfo
 
 from ra_common import Refused, files
 from ra_common.text import one_line
+from ra_common.trace import TRACE_TZ
 
 READ_LIMIT = 8 * 1024 * 1024  # only the log's newest bytes are read (older requests drop out of the history)
 DEFAULT_COUNT = 20
@@ -42,15 +44,22 @@ def read_events(p, limit=READ_LIMIT):
     return out
 
 
+def local(t):
+    """An aware datetime or a Unix time in the owner's zone (TRACE_TZ): "YYYY-MM-DD HH:MM PST"."""
+    if isinstance(t, (int, float)):
+        t = datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
+    return t.astimezone(zoneinfo.ZoneInfo(TRACE_TZ)).strftime("%Y-%m-%d %H:%M %Z")
+
+
 def when(ev):
-    """The event's time as "YYYY-MM-DD HH:MM UTC" ("" if it has none)."""
+    """The event's time in the owner's zone, "YYYY-MM-DD HH:MM PST" ("" if it has none)."""
     try:
         t = datetime.datetime.fromisoformat(str(ev.get("time")))
     except ValueError:
         return ""
     if t.tzinfo is None:
         t = t.astimezone()
-    return t.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return local(t)
 
 
 def count(arg, default=DEFAULT_COUNT):

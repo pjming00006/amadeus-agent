@@ -5,6 +5,7 @@
 - stub_boto3(): modules that create boto3 clients at import time stay offline
 - write_provider(): a fake host/providers/<name>/provider.sh under a temporary RA_ROOT
 - RA_TRACES -> a temporary dir (turn/action trace events), RA_TRACE_ID and RA_CHAT_ID removed
+- ra_common.activity.ACTIVITY_DIR (the activity log's host half) -> a temporary dir
 - RA_CLI_GUARD (a dev job's stub dir, also taken off PATH) removed
 - RA_ACCOUNT and the CLIs' config-dir variables (set when the tests run from a alt-account chat
   turn on the host) are removed, so account defaults are the same everywhere
@@ -14,6 +15,7 @@
 - lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - lib/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
+- add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
 
@@ -59,6 +61,14 @@ TRACES = tempfile.mkdtemp(prefix="ra-traces-")
 atexit.register(shutil.rmtree, TRACES, True)
 os.environ["RA_TRACES"] = TRACES
 ra_common.trace.TRACE_DIR = os.path.join(TRACES, "actions")  # the root tools' action events
+
+# The owner's activity log, host half (ra_common.activity): a throwaway dir, never /srv/agent/activity.
+import ra_common.activity  # noqa: E402
+
+ACTIVITY = tempfile.mkdtemp(prefix="ra-activity-")
+atexit.register(shutil.rmtree, ACTIVITY, True)
+ra_common.activity.ACTIVITY_DIR = os.path.join(ACTIVITY, "host")
+ra_common.activity.ACTIVITY_OWNER = os.geteuid()  # the reader trusts files the tests write
 
 
 # Scheduled-task failure alerts (lib/task_alerts.py): any test that runs a failing task through the
@@ -143,9 +153,16 @@ def tool_argv(script, *args):
     return [sys.executable, "-I", "-c", TOOL_BOOT, str(ROOTLIB), str(script), *args]
 
 
+LAMBDA_ACTIVITY = []  # events the wake-bot Lambda's activity.record() stored (never S3 in a test)
+
+
 def add_wake_bot_src():
-    """Put the wake-bot Lambda's src/ first on sys.path."""
-    sys.path.insert(0, str(WAKE_BOT_SRC))
+    """Put the wake-bot Lambda's src/ first on sys.path; its activity log goes to LAMBDA_ACTIVITY."""
+    if str(WAKE_BOT_SRC) not in sys.path[:1]:
+        sys.path.insert(0, str(WAKE_BOT_SRC))
+    import activity  # the Lambda's (src/activity.py)
+
+    activity.write = LAMBDA_ACTIVITY.append
 
 
 def approval_markup(data, label=None):

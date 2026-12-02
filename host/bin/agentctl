@@ -276,6 +276,7 @@ ensure_sudoers() {
   install -d -m 700 -o root -g root "$SECRETS_DIR"
   chown root:root "$SECRETS_DIR" && chmod 700 "$SECRETS_DIR" # install -d leaves an existing dir as it was
   ensure_traces
+  ensure_activity
   local tmp list
   list=$(printf '%s, ' "${paths[@]}")
   tmp=$(mktemp "$(dirname "$SUDOERS")/.remote-agent.XXXXXX") # sudo skips file names with a dot
@@ -314,6 +315,12 @@ ensure_traces() {
   install -d -m 755 -o root -g root "$TRACES_DIR" "$TRACES_DIR/actions"
   chown root:root "$TRACES_DIR" "$TRACES_DIR/actions" && chmod 755 "$TRACES_DIR" "$TRACES_DIR/actions"
   install -d -m 755 -o "$AGENT_USER" -g "$AGENT_USER" "$TRACES_DIR/turns" "$TRACES_DIR/tools" "$TRACES_DIR/warehouse"
+}
+# The owner's activity log, host half (ra_common.activity): root writes, the agent group reads (`activity`).
+ACTIVITY_DIR=/srv/agent/activity
+ensure_activity() {
+  install -d -m 750 -o root -g "$AGENT_USER" "$ACTIVITY_DIR"
+  chown root:"$AGENT_USER" "$ACTIVITY_DIR" && chmod 750 "$ACTIVITY_DIR" # install -d leaves an existing dir as it was
 }
 prune_traces() {
   [ -d "$TRACES_DIR" ] || return 0
@@ -740,6 +747,13 @@ health_check() {
   return 1
 }
 
+# One line in the owner's activity log (ra_common.activity in root's copy of the shared library,
+# `activity --source deploy`): record SOURCE ACTION OUTCOME [ACTOR [SUBJECT [KEY=VALUE ...]]]. Never fails.
+activity_record() {
+  python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/lib/remote-agent"); from ra_common import activity; sys.exit(activity.main())' \
+    record "$@" >/dev/null 2>&1 || true
+}
+
 # Puts back the bundle remote-agent-fetch kept in /opt/remote-agent.old and
 # reinstalls it. Only host/ code is rolled back: Terraform changes (including
 # the config in SSM) stay applied.
@@ -760,10 +774,15 @@ cmd_update() {
   need_root update
   /usr/local/sbin/remote-agent-fetch
   if /opt/remote-agent/bin/agentctl install "$@" && health_check; then
+    activity_record deploy update "done" system "host updated to the new bundle"
     return 0
   fi
   log "deploy failed on the host"
-  rollback || true
+  if rollback; then
+    activity_record deploy rollback "done" system "host update failed its health check; rolled back to the previous bundle"
+  else
+    activity_record deploy rollback failed system "host update failed its health check; the rollback failed too"
+  fi
   exit 1
 }
 

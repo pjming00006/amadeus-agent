@@ -8,7 +8,7 @@
 #
 # It lists what the prod roles use today. If a new feature needs another
 # action, add it here and apply envs/deployer from the laptop first.
-# Size: ~5.5k of IAM's 6,144-character policy limit; keep additions small.
+# Size: ~5.8k of IAM's 6,144-character policy limit; keep additions small.
 
 data "aws_iam_policy_document" "boundary" {
   # The SSM agent on the host (AmazonSSMManagedInstanceCore) and parameter reads.
@@ -32,7 +32,7 @@ data "aws_iam_policy_document" "boundary" {
   statement {
     sid = "ProjectRuntime"
     actions = [
-      "s3:GetObject", "s3:GetEncryptionConfiguration",
+      "s3:GetObject", "s3:GetEncryptionConfiguration", "s3:ListBucket",
       "kms:Decrypt", "kms:CreateGrant",
       "sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:GetQueueUrl",
       "lambda:InvokeFunction",
@@ -51,6 +51,20 @@ data "aws_iam_policy_document" "boundary" {
     sid       = "WakeBotRepoProposals"
     actions   = ["ssm:PutParameter", "ssm:DeleteParameter"]
     resources = ["arn:aws:ssm:*:${local.account}:parameter/${var.project}-wake/repo-proposals/*"]
+  }
+
+  # The activity log (modules/wake-bot/activity.tf): only the bot adds events. No other prod role may put
+  # objects anywhere, so a deploy can't let the host write (forge) the owner's activity.
+  statement {
+    sid       = "BotRecordsActivity"
+    actions   = ["s3:PutObject"]
+    resources = ["arn:aws:s3:::${var.project}-wake-activity-${local.account}/events/*"]
+
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:PrincipalArn"
+      values   = [local.bot_role_arn]
+    }
   }
 
   # Power on/off: only this project's instances.

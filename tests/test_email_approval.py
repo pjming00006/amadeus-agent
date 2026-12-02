@@ -431,7 +431,7 @@ class HistoryTest(EmailBase):
                    "reason": "forged"},  # an id the log never proposed: left out
                   {"time": "2026-12-01T10:06:00-08:00", "event": "sendas", "to": [], "subject": ""}]
         (e,) = ra.history_entries(events)
-        self.assertEqual((e.id, e.outcome, e.proposed), ("a" * 12, "pending", "2026-12-01 18:00 UTC"))
+        self.assertEqual((e.id, e.outcome, e.proposed), ("a" * 12, "pending", "2026-12-01 10:00 PST"))
         self.assertEqual(e.fields["From"], "me (me@example.com)")
         self.assertNotIn("\n", e.fields["Subject"])
         self.assertNotIn("\u202e", e.fields["Subject"])

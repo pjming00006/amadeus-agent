@@ -2,7 +2,7 @@
 # One Telegram /deploy, run by CodeBuild. Lives in the deployer stack (applied
 # from the laptop only), never in the commit being deployed.
 #   per build:   SHA (7-40 hex), NOW (1 = restart right away if needed), CHAT_ID
-#   per project: REPO, STATE_BUCKET, PARAM_PREFIX, BOT_TOKEN_PARAM
+#   per project: REPO, STATE_BUCKET, PARAM_PREFIX, BOT_TOKEN_PARAM, ACTIVITY_BUCKET
 set -euo pipefail
 
 GITHUB_HOST_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
@@ -22,9 +22,38 @@ notify() {
       -H 'Content-Type: application/json' --data @- || echo "telegram notify failed" >&2
 }
 
+# One event in the owner's activity log (modules/wake-bot/activity.tf), so the agent on the host can see what
+# became of a deploy: record OUTCOME SUBJECT [STAGE]. Same shape as host/rootlib/ra_common/activity_event.py
+# (tests/test_activity.py runs this and checks it). Never fails the deploy.
+record() {
+  [ -n "${ACTIVITY_BUCKET:-}" ] || return 0
+  local sha="${full:-$SHA}" out
+  [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || sha=""
+  out=$(python3 -c '
+import datetime, json, secrets, sys, unicodedata
+outcome, sha, subject, stage, now = sys.argv[1:6]
+def clean(v, n):
+    t = " ".join("".join(" " if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") else c
+                         for c in v).split())
+    return t if len(t) <= n else t[:n - 1] + "\u2026"
+ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+details = {"now": now == "1"}
+if stage:
+    details["stage"] = clean(stage, 200)
+ev = {"v": 1, "ts": ts, "source": "deploy", "action": "result", "request_id": sha or None, "outcome": outcome,
+      "actor": "system", "subject": clean(subject, 160), "details": details}
+print(f"events/{ts[0:4]}/{ts[5:7]}/{ts[8:10]}/{ts[11:19].replace(chr(58), str())}-deploy-{secrets.token_hex(4)}.json")
+print(json.dumps(ev, ensure_ascii=True, separators=(",", ":")))
+' "$1" "$sha" "$2" "${3:-}" "${NOW:-0}") || return 0
+  tail -n +2 <<<"$out" >/tmp/activity.json
+  aws s3api put-object --bucket "$ACTIVITY_BUCKET" --key "$(head -1 <<<"$out")" --content-type application/json \
+    --body /tmp/activity.json >/dev/null 2>&1 || echo "activity record failed" >&2
+}
+
 finish() {
   local rc=$?
   [ "$rc" -eq 0 ] && return
+  record failed "${short} failed while ${stage}" "$stage"
   notify "❌ Deploy failed
 Commit: ${short}
 Stage: ${stage}${detail:+
@@ -170,6 +199,7 @@ fi
 
 aws ssm put-parameter --name "$PARAM_PREFIX/last-sha" --type String --overwrite --value "$full" >/dev/null
 stage="done"
+record "done" "${short} ${subject}"
 notify "✅ Deployed
 Commit: ${short} ${subject}${woke}
 Terraform: ${summary%%$'\n'*}

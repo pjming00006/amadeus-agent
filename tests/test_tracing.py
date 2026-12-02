@@ -463,19 +463,19 @@ class SudoersTest(unittest.TestCase):
     def run_ensure(self, visudo=None):
         agentctl = (ROOT / "host/bin/agentctl").read_text()
         fns = ""
-        for name in ("ensure_traces", "ensure_rootlib", "ensure_sudoers"):
+        for name in ("ensure_traces", "ensure_activity", "ensure_rootlib", "ensure_sudoers"):
             body = agentctl[agentctl.index(f"{name}() {{"):]
             fns += body[:body.index("\n}\n") + 3]
         roots = re.search(r"^ROOT_TOOLS=\(.*\)$", agentctl, re.M).group(0)
         tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
-        for d in ("sudoers.d", "secrets", "traces/actions", "traces/turns", "lib"):  # what the stubbed install would make
+        for d in ("sudoers.d", "secrets", "traces/actions", "traces/turns", "lib", "activity"):  # what the stubbed install would make
             (tmp / d).mkdir(parents=True)
         check = visudo or ("/usr/sbin/visudo" if os.path.exists("/usr/sbin/visudo") else None)
         stub_visudo = "" if check == "/usr/sbin/visudo" else f"visudo() {{ {check or 'return 0'}; }}\n"
         script = (f"set -euo pipefail\ninstall() {{ :; }}\nchown() {{ :; }}\nlog() {{ echo \"$*\" >&2; }}\n"
                   f"{stub_visudo}{roots}\nAGENT_USER=agent RA_ROOT='{ROOT / 'host'}' SECRETS_DIR='{tmp}/secrets'\n"
-                  f"TRACES_DIR='{tmp}/traces' SUDOERS='{tmp}/sudoers.d/remote-agent' ROOT_LIB='{tmp}/lib'\n"
+                  f"TRACES_DIR='{tmp}/traces' ACTIVITY_DIR='{tmp}/activity' SUDOERS='{tmp}/sudoers.d/remote-agent' ROOT_LIB='{tmp}/lib'\n"
                   f"PATH=/usr/sbin:$PATH\n{fns}\nensure_sudoers\n")
         p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
         return p, tmp / "sudoers.d/remote-agent"

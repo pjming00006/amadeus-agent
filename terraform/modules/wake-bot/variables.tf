@@ -65,6 +65,12 @@ variable "max_tasks" {
   default     = 20
 }
 
+variable "activity_retention_days" {
+  description = "How long the activity log keeps the Lambda's events (S3 lifecycle). The host keeps its half as long."
+  type        = number
+  default     = 400
+}
+
 variable "permissions_boundary" {
   description = "ARN of the IAM permissions boundary for the bot and scheduler roles. null = none."
   type        = string

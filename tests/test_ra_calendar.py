@@ -565,6 +565,81 @@ class ApprovalTest(RequestBase):
         self.assertIn("no calendar requests", self.ok("--list-pending"))
 
 
+class HistoryTest(RequestBase):
+    """--history / --status from calendar.log, and the same requests in the owner's activity log."""
+
+    def history(self, *extra):
+        return self.ok("--history", *extra)
+
+    def test_approved_change_is_done_with_the_resulting_event(self):
+        rid, rh, text = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30")
+        self.assertIn(f"{rid} · pending · requested ", self.history())
+        self.assertEqual(self.approve(self.token(rid, rh, text))[0], 0)
+        out = self.history()
+        self.assertIn(f"{rid} · done · requested ", out)
+        self.assertIn('action add · event "Haircut"', out)
+        self.assertIn("result add, event ", out)
+        self.assertIn("by owner (Telegram)", out)
+        self.assertNotIn("UTC", out)
+        self.assertRegex(out, r"requested \d{4}-\d{2}-\d{2} \d{2}:\d{2} P[SD]T")
+        status = self.ok("--status", rid)
+        self.assertTrue(status.startswith(f"Request {rid}\nStatus: done\n"), status)
+        self.assertNotIn("Expires:", status)
+        # a replayed tap is refused afterwards, but the final outcome sticks
+        self.assertEqual(self.approve(self.token(rid, rh, text))[0], 3)
+        self.assertIn("Status: done", self.ok("--status", rid))
+
+    def test_move_and_delete_name_the_event_id(self):
+        rid, rh, text = self.propose("delete", "dentist01", verb="deleted")
+        self.assertIn("event id dentist01", self.history())
+        self.assertIn("Expires: ", self.ok("--status", rid))
+
+    def test_discarded_by_tap_and_by_the_agent(self):
+        rid, rh, text = self.propose("add", "--title", "X", "--start", D)
+        self.approve(self.token(rid, rh, text, action="discard"))
+        rid2, _, _ = self.propose("add", "--title", "Y", "--start", D)
+        self.ok("--discard", rid2)
+        out = self.history()
+        self.assertIn(f"{rid} · discarded", out)
+        self.assertIn("by owner (Telegram)", out)
+        self.assertIn(f"{rid2} · discarded", out)
+        self.assertIn("by agent (--discard)", out)
+
+    def test_expired_is_logged_before_the_history_is_read(self):
+        rid, _, _ = self.propose("add", "--title", "X", "--start", D)
+        later = time.time() + rc.REQUEST_TTL + 5
+        with mock.patch.object(rc.time, "time", lambda: later):
+            out = self.history()
+        self.assertIn(f"{rid} · expired", out)
+        self.assertIn('event "X"', out)
+
+    def test_failed_change_and_refused_tap(self):
+        rid, rh, text = self.propose("delete", "dentist01", verb="deleted")
+        self.assertEqual(self.approve(self.token(rid, rh, "not the preview"))[0], 3)
+        self.assertIn(f"{rid} · refused", self.history())  # not final: it still waits
+        self.cal.events["dentist01"]["etag"] = '"changed"'
+        self.assertEqual(self.approve(self.token(rid, rh, text))[0], 3)
+        out = self.history()
+        self.assertIn(f"{rid} · failed", out)
+        self.assertIn("reason event changed", out)
+
+    def test_bad_ids_and_counts(self):
+        self.assertIn("isn't a request id", self.refused("--status", "nope"))
+        self.assertIn("no request", self.refused("--status", "a" * 12))
+        self.assertIn("1 to", self.refused("--history", "0"))
+        self.assertEqual(self.history().strip(), "(no calendar requests in the log yet)")
+
+    def test_requests_reach_the_activity_log(self):
+        import ra_common.activity as act
+        rid, rh, text = self.propose("add", "--title", "Haircut", "--start", f"{D} 11:00", "--end", f"{D} 11:30")
+        self.approve(self.token(rid, rh, text))
+        since = act.parse_since("1h")
+        evs = [e for e in act.read_local(since) if e["request_id"] == rid]
+        self.assertEqual([(e["action"], e["outcome"], e["actor"]) for e in evs],
+                         [("request", "proposed", "agent"), ("add", "approved", "owner"), ("add", "done", "system")])
+        self.assertTrue(evs[0]["subject"].startswith('add "Haircut" ('), evs[0]["subject"])
+
+
 class LambdaTest(RequestBase):
     def test_proposal_has_approve_and_discard(self):
         r = ea.handle_proposal({"id": "a" * 12, "hash": "b" * 32, "text": "preview"}, "calendar")

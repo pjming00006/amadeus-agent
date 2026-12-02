@@ -106,6 +106,9 @@ host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py insta
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
                             except `followup`: bounded one-time check-backs, active at once with an FYI + Cancel)
 host/bin/deploy-logs        on the host: read Telegram /deploy build logs (read-only) to debug a failed deploy
+host/bin/activity           on the host, no sudo: the owner's activity log, read-only (every approval, tap and
+                            Telegram command, deploy results): this host's root-written half + the Lambda's
+                            S3 half, merged, local time (ra_common/activity.py; ARCHITECTURE "Activity log")
 host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, credential-free), review (static
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
@@ -138,7 +141,10 @@ host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it
                             a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
                             redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
 host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trace.py (action events), files.py
-                            (root-only files, sudo caller, drop privileges, audit log), text.py (hidden chars,
+                            (root-only files, sudo caller, drop privileges, audit log), activity.py (the owner's
+                            activity log: record()/from_audit() for every root tool, ra-sleep and agentctl, and
+                            its reader), activity_event.py (its schema; byte-identical copy in the wake-bot
+                            src/), text.py (hidden chars,
                             sizes), approval.py (Telegram-approved requests: lock, rate slot, signed tap check,
                             Lambda invoke, request chat), google.py (OAuth setup with exact scopes, HTTP without redirects;
                             ra-calendar uses both, the older tools still have their own copies), history.py
@@ -160,7 +166,9 @@ scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval;
-                            repo_create (new private repos: the only GitHub admin calls, on the owner's tap)
+                            repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
+                            activity.py (+ activity_event.py, the host's schema copy): every tap/command -> S3
+                            (activity.tf: the Lambda puts, the host role only lists/reads; CALLBACKS in handler.py)
 ```
 
 ## Conventions
@@ -190,6 +198,12 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
   outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
   capped once Telegram deploys are on. Telegram deploys can't change the deployer, so say it needs a laptop apply.
+- **Activity log:** every new approval, button, or Telegram/host command that changes something records through the
+  one activity interface (docs/ARCHITECTURE.md "Activity log"): `activity.record()` in the Lambda (a new callback
+  prefix goes into `CALLBACKS` in handler.py), `ra_common.activity.record()` / `from_audit()` in a root tool, the
+  `activity_record` helper in root shell scripts. Add a test that the path records its event
+  (tests/test_activity.py taps every `CALLBACKS` prefix). The agent may read the log, never write it: no host-side
+  writer that runs as the agent, no host write access to the activity bucket.
 
 ## Where code goes
 Shared helpers already exist; use them, and extend the shared one when it's missing something. Don't copy-paste

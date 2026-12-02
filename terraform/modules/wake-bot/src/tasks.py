@@ -44,6 +44,7 @@ from datetime import datetime, timedelta, timezone
 
 import boto3
 
+import activity
 import handler as h
 from email_approval import AUTO_ENTITIES, normalize, tapped_labels
 from tgfmt import BUTTON, notice, title_entities
@@ -570,7 +571,25 @@ def describe(d, next_line=True):
 
 def handle_request(req):
     """Called by the host's agent-tasks tool via lambda:Invoke. Never enables a task (create), except
-    a follow-up, which is bounded instead (create_followup)."""
+    a follow-up, which is bounded instead (create_followup). Every create/followup/cancel is recorded in the
+    activity log as the agent's (actor "agent")."""
+    out = run_request(req)
+    action = req.get("action") if isinstance(req, dict) else None
+    if action in ("create", FOLLOWUP, "cancel") and isinstance(out, dict):
+        tid = out.get("id") if isinstance(out.get("id"), str) and TASK_ID.fullmatch(out["id"]) else None
+        source = "followup" if action == FOLLOWUP or is_followup_id(tid) else "task"
+        outcome = (("proposed" if action == "create" else "started" if action == FOLLOWUP else "cancelled")
+                   if out.get("ok") else "noop" if out.get("not_found") else "refused")
+        summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
+        activity.record(source, action, outcome, tid, "agent", summary,
+                        {"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error")})
+    return out
+
+
+TASK_ID = re.compile(r"[tf][0-9a-f]{4}")
+
+
+def run_request(req):
     try:
         action = req.get("action")
         if action == "create":
@@ -637,24 +656,47 @@ def is_confirm_message(msg, data, task_id):
     return False
 
 
+def summary_of(task_id):
+    """A task's summary for the activity log ("" when it's gone or unreadable)."""
+    try:
+        return get(task_id)[1].get("summary") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def handle_callback(cq):
     """Confirm/Cancel buttons on a pending task, Cancel on a follow-up (f<hex>: never "on")."""
     user_id, msg, chat_id = h.callback_parts(cq)
     m = re.fullmatch(r"task:(on|del):([tf][0-9a-f]{4})", cq.get("data") or "")
+    task_id = m[2] if m else None
+    verb = {"on": "confirm", "del": "cancel"}.get(m[1]) if m else "tap"
+
+    def record(outcome, reason=None):
+        activity.record("followup" if is_followup_id(task_id) else "task", verb, outcome, task_id, h.who(user_id),
+                        summary_of(task_id) if outcome in ("confirmed", "cancelled") else "", {"reason": reason})
+
     if user_id not in h.ALLOWED_USER_IDS or not m or (m[1] == "on" and is_followup_id(m[2])):
+        record("refused", "not allowed")
         return h.answer_ok(cq, "Not allowed.")
-    action, task_id = m[1], m[2]
+    action = m[1]
     try:
         if action == "on" and not is_confirm_message(msg, cq.get("data"), task_id):
             print(f"task callback for {task_id} on a message that isn't its confirmation")
+            record("refused", "not the task's own confirmation")
             return h.answer_ok(cq, "This message can't confirm a task.")
         if action == "on":
             set_state(task_id, "ENABLED")
             result = f"✅ Confirmed: /cancel {task_id} stops it"
+            record("confirmed")
         else:
-            result = "🗑 Cancelled" if cancel(task_id) else "ℹ️ Already gone"
+            summary = summary_of(task_id)
+            gone = not cancel(task_id)
+            result = "ℹ️ Already gone" if gone else "🗑 Cancelled"
+            activity.record("followup" if is_followup_id(task_id) else "task", verb, "noop" if gone else "cancelled",
+                            task_id, h.who(user_id), summary, {"reason": "already gone" if gone else None})
     except sched.exceptions.ResourceNotFoundException:
         result = "ℹ️ This task no longer exists"
+        record("noop", "no longer exists")
     h.answer_callback(cq, result)
     if not chat_id:
         return h.http(200, "ok")
@@ -723,7 +765,7 @@ def parse_every(spec):
 
 
 def handle_command(cmd, text, chat_id, user_id):
-    """Returns the reply text for /tasks, /cancel, /at, /every."""
+    """Returns the reply text for /tasks, /cancel, /at, /every (each but /tasks recorded in the activity log)."""
     try:
         if cmd == "tasks":
             items = [as_dict(s, t) for s, t in live(prune(list_all()))]
@@ -734,7 +776,12 @@ def handle_command(cmd, text, chat_id, user_id):
             parts = text.split()
             if len(parts) < 2:
                 return notice("ℹ️ /cancel", "Usage: /cancel <task id> (see /tasks)")
-            return (notice("🗑 Task cancelled", ("Task", parts[1])) if cancel(parts[1]) else
+            tid = parts[1] if TASK_ID.fullmatch(parts[1]) else None
+            summary = summary_of(tid) if tid else ""
+            ok = cancel(parts[1])
+            activity.record("followup" if is_followup_id(tid) else "task", "cancel", "cancelled" if ok else "noop",
+                            tid, h.who(user_id), summary, {"via": "/cancel", "reason": None if ok else "not found"})
+            return (notice("🗑 Task cancelled", ("Task", parts[1])) if ok else
                     notice("❓ Task not found", ("Task", parts[1])))
         m = re.match(r"^/\w+(@\w+)?\s+(.+?):\s+(.+)$", text, re.S)
         if not m:
@@ -746,8 +793,13 @@ def handle_command(cmd, text, chat_id, user_id):
             until = None
         else:
             expr, summary, until = parse_every(spec)
-        task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True)
+        try:
+            task_id = create(chat_id, user_id, AUTO_AGENT, prompt, summary, expr, until, enabled=True)
+        except (ValueError, sched.exceptions.ValidationException) as e:
+            activity.record("task", cmd, "refused", None, h.who(user_id), summary, {"reason": str(e)})
+            raise
         nxt = next_run_text(expr, end=end_of_day_utc(until) if until else None)
+        activity.record("task", cmd, "done", task_id, h.who(user_id), summary, {"next_run": nxt, "via": f"/{cmd}"})
         return notice("⏰ Task scheduled", ("Task", task_id), ("Schedule", f"{summary} ({TZ_NAME})"),
                       ("Next run", nxt), f"/cancel {task_id} stops it.")
     except ValueError as e:

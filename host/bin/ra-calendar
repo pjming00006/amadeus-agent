@@ -16,6 +16,9 @@ Telegram.
                                        add, move and delete only make a request the owner approves in
                                        Telegram (Approve / Discard); nothing changes until they tap Approve
   sudo ra-calendar --list-pending      requests waiting for the owner;  --discard ID  drops one
+  sudo ra-calendar --history [N]       the last N (default 20) change requests, newest first, with what became
+                                       of them (approved / done / discarded / expired / failed / refused)
+  sudo ra-calendar --status ID         what became of one request (from calendar.log; read-only)
   sudo ra-calendar --setup             one-time OAuth setup with the owner's own Google account (SSM shell)
   ra-calendar --approval < TOKEN       apply a signed Telegram approval (the chat bridge runs this)
 
@@ -32,7 +35,9 @@ the agent can't read or change:
   approval.key    ra-email's Telegram approval key (shared; calendar approvals have their own signing domain)
   calendar-pending/  requests: <id>.json; <id>.used.json once approved or discarded (single use)
   calendar.log    append-only JSON lines: a "request" line for every command before anything happens (no line,
-                  nothing done), then "ok" / "refused" / "failed", requests and approvals; also journald
+                  nothing done), then "ok" / "refused" / "failed", requests and approvals; also journald.
+                  --history / --status print what became of each request from it; its request lines also go
+                  to the owner's activity log (ra_common.activity, the `activity` command)
 
 Each run also appends one metadata-only action event (no titles, places or addresses) to
 /srv/agent/traces/actions/ (docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
@@ -130,7 +135,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import approval, files, google  # noqa: E402
+from ra_common import activity, approval, files, google, history  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_reason, trace_write  # noqa: E402
@@ -230,6 +235,16 @@ def log_event(kind, **extra):
     journal(line)
     ensure_dir()
     files.append_log(path("calendar.log"), line)
+    record_activity(kind, extra)
+
+
+def record_activity(kind, extra):
+    """The owner's activity log (ra_common.activity): change requests, taps and results (action, title, time)."""
+    title = f"\"{extra['title']}\"" if extra.get("title") else ""
+    subject = " ".join(x for x in (extra.get("action") if kind == "proposed" else "", title,
+                                   f"({extra['when']})" if extra.get("when") else "") if x)
+    activity.from_audit("calendar", kind, extra, extra.get("request"), subject,
+                        {"event": extra.get("event_id"), "calendar": extra.get("calendar")}, "ra-calendar")
 
 
 def outcome(kind, **extra):
@@ -757,13 +772,25 @@ def housekeeping(now=None):
         rid, _, kind = name.partition(".")
         try:
             if kind == "json":
-                if json.loads(read_private(p)).get("expires", 0) <= now:
-                    outcome("expired", request=rid)
+                meta = json.loads(read_private(p))
+                if meta.get("expires", 0) <= now:
+                    outcome("expired", request=rid, **request_fields(meta))
                     os.unlink(p)
             elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
                 os.unlink(p)
         except (OSError, ValueError, AttributeError, Failed):
             continue
+
+
+def request_fields(meta):
+    """What the log keeps about a request for --history: action, calendar, event id, title, time (local)."""
+    title = (meta.get("body") or {}).get("summary") or (meta.get("event") or {}).get("summary") or "(no title)"
+    try:
+        when = when_of(meta["body"] if meta.get("action") != "delete" else meta["event"])
+    except (KeyError, TypeError, ValueError, Refused):
+        when = ""
+    return {"action": meta.get("action"), "calendar": meta.get("calendar"),
+            "event_id": (meta.get("event") or {}).get("id"), "title": clean(title, MAX_TITLE), "when": when}
 
 
 def pending_requests():
@@ -909,7 +936,7 @@ def propose(cfg, action, cid, body=None, event=None):
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
     try:
-        outcome("proposed", request=rid, hash=h, action=action, calendar=cid, event=(event or {}).get("id"))
+        outcome("proposed", request=rid, hash=h, expires=meta["expires"], **request_fields(meta))
         invoke_bot({"calendar_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
     except (OSError, Failed) as e:
         with lock():
@@ -1017,14 +1044,14 @@ def apply_approval(token, now=None, cfg=None):
         log_event("discarded", request=rid, hash=h, by_telegram=token["u"])
         return f"🗑 Calendar change discarded\nRequest: {rid}\nEvent: {title}"
     log_event("approved", request=rid, hash=h, by_telegram=token["u"], action=action, calendar=meta["calendar"],
-              event=(meta.get("event") or {}).get("id"))
+              event_id=(meta.get("event") or {}).get("id"))
     cal = Calendar(load_config() if cfg is None else cfg)
     if action in ("move", "delete"):
         # The request was used up above; an event that changed since it was proposed (new time, title, guests)
         # is not what the owner approved.
         ev = cal.event(meta["calendar"], meta["event"]["id"])
         if not meta["event"].get("etag") or ev.get("etag") != meta["event"]["etag"]:
-            outcome("change-refused", request=rid, reason="event changed")
+            outcome("change-refused", request=rid, action=action, reason="event changed")
             raise Refused(f"the event changed since the request: ask for it again (request {rid})")
         changeable(ev)
     method, url, body = write_call(meta)
@@ -1033,11 +1060,11 @@ def apply_approval(token, now=None, cfg=None):
     try:
         out = cal.call(method, url, body, ok=(200, 204), what="the calendar change")
     except (Failed, Refused) as e:
-        outcome("change-failed", request=rid, error=str(e))
+        outcome("change-failed", request=rid, action=action, error=str(e))
         raise Failed(f"request {rid} was approved but Google refused it: {e}") from None
     finally:
         _approved = None
-    outcome("changed", request=rid, action=action, calendar=meta["calendar"], event=out.get("id") or
+    outcome("changed", request=rid, action=action, calendar=meta["calendar"], event_id=out.get("id") or
             (meta.get("event") or {}).get("id"))
     lines = [DONE[action], f"Request: {rid}", f"Event: {title}"]
     if action == "delete":
@@ -1052,12 +1079,14 @@ def apply_approval(token, now=None, cfg=None):
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
-    code, failed, chat = 0, "❌ Calendar change not done", None
+    code, failed, rid, chat = 0, "❌ Calendar change not done", None, None
     try:
         try:
             token = json.loads(stdin.read(4096))
         except ValueError:
             raise Refused("not a well-formed approval") from None
+        if isinstance(token, dict) and isinstance(token.get("id"), str) and REQUEST_ID.fullmatch(token["id"]):
+            rid = token["id"]  # for the log only: which request a refused tap named (--history)
         chat = approval.stored_chat(token, request_file, read_private)
         text = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:
@@ -1066,7 +1095,7 @@ def cmd_approval(stdin):
     except Refused as e:
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
-        outcome("approval-refused", reason=str(e))
+        outcome("approval-refused", reason=str(e), **({"request": rid} if rid else {}))
     except Failed as e:
         code, text = 1, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
@@ -1091,6 +1120,7 @@ def cmd_discard(rid):
                                 "at": int(time.time())})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
         os.unlink(request_file(rid))
+    outcome("discarded", request=rid)
     return f"Discarded calendar request {rid} (its Telegram buttons no longer work).", {"request": rid}
 
 
@@ -1107,6 +1137,76 @@ def cmd_list_pending():
         lines.append(f"{m['id']}  {m['action']} \"{clean(title, 80)}\" ({when_of(times)}) in {m['calendar']}  "
                      f"expires {moment(datetime.datetime.fromtimestamp(m['expires'], zone()))}")
     return "\n".join(lines), {"count": len(reqs)}
+
+
+# ---- history (read-only, from calendar.log) -------------------------------------------------------
+
+HISTORY_FIELDS = ("Action", "Event", "When", "Event id", "Calendar", "Result", "By", "Reason")
+
+
+def history_entries(events):
+    """calendar.log's events folded into one entry per change request, oldest first."""
+    def key(ev):
+        rid = ev.get("request")
+        return rid if isinstance(rid, str) and REQUEST_ID.fullmatch(rid) else None
+
+    def step(e, ev):
+        name = ev["event"]
+        if name in ("proposed", "expired") and "Action" not in e.fields:
+            e.set("Action", ev.get("action"))
+            e.set("Event", f"\"{ev['title']}\"" if ev.get("title") else "")
+            e.set("When", ev.get("when"))
+            e.set("Event id", ev.get("event_id"))
+            e.set("Calendar", ev.get("calendar"))
+        if name == "proposed":
+            e.proposed = history.when(ev)
+            if isinstance(ev.get("expires"), (int, float)):
+                e.set("Expires", history.local(ev["expires"]))
+        elif name == "approved":
+            e.settle("approved", ev, final=False)  # "changed" or a failure follows
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)")
+        elif name == "changed":
+            e.settle("done", ev)
+            e.set("Result", f"{ev.get('action') or 'changed'}, event {ev.get('event_id')}" if ev.get("event_id")
+                  else ev.get("action"))
+        elif name in ("change-failed", "change-refused", "proposal-undelivered"):
+            e.settle("failed", ev)
+            e.set("Reason", "couldn't show it to the owner" if name == "proposal-undelivered"
+                  else ev.get("error") or ev.get("reason"))
+        elif name == "discarded":
+            e.settle("discarded", ev)
+            e.fields.pop("Reason", None)
+            e.set("By", "owner (Telegram)" if "by_telegram" in ev else f"{ev.get('by') or 'root'} (--discard)")
+        elif name == "expired":
+            e.settle("expired", ev)
+        elif name == "approval-refused" and e.outcome == "approved" and not e.final:
+            e.settle("failed", ev)  # approved, then refused before the change was made
+            e.set("Reason", ev.get("reason"))
+        elif name == "approval-refused" and e.outcome in ("pending", "refused"):
+            e.outcome = "refused"  # not final: the request still waits until it expires
+            e.set("Reason", f"the owner's tap was refused: {ev.get('reason')}")
+        if e.final:
+            e.fields.pop("Expires", None)
+
+    return history.fold(events, key, step, ("proposed", "expired"))
+
+
+def load_history():
+    with lock():
+        housekeeping()  # requests past their expiry get their "expired" line first
+    return history_entries(history.read_events(path("calendar.log")))
+
+
+def cmd_history(n):
+    return history.report(load_history(), history.count(n), HISTORY_FIELDS, "(no calendar requests in the log yet)",
+                          "Newest first:"), {}
+
+
+def cmd_status(rid):
+    if not REQUEST_ID.fullmatch(rid or ""):
+        raise Refused(f"{rid!r} isn't a request id (12 hex digits; see --history)")
+    return history.status(load_history(), rid, HISTORY_FIELDS + ("Expires",), "request"), {"request": rid}
 
 
 # ---- setup (owner, interactive) ----------------------------------------------------------------
@@ -1182,6 +1282,9 @@ def parser():
     top.add_argument("--setup", action="store_true", help="one-time OAuth setup (owner, interactive)")
     top.add_argument("--list-pending", action="store_true", help="requests waiting for the owner")
     top.add_argument("--discard", metavar="ID", help="drop a pending request")
+    top.add_argument("--history", nargs="?", const=str(history.DEFAULT_COUNT), metavar="N",
+                     help="the last N requests (default 20), newest first, with what became of them")
+    top.add_argument("--status", metavar="ID", help="what became of one request")
     top.add_argument("--approval", action="store_true",
                      help="apply a signed Telegram approval read from stdin (the chat bridge runs this)")
     sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
@@ -1246,6 +1349,10 @@ def dispatch(args, stdin):
         return cmd_list_pending()
     if args.discard is not None:
         return cmd_discard(args.discard)
+    if args.history is not None:
+        return cmd_history(args.history)
+    if args.status is not None:
+        return cmd_status(args.status)
     if args.setup:
         cmd_setup()
         return "", {}
@@ -1278,14 +1385,16 @@ def run(argv, stdin=None):
     """Returns the exit code (None: 0)."""
     p = parser()
     args = p.parse_args(argv)
-    top = args.setup or args.list_pending or args.discard is not None or args.approval
+    top = (args.setup or args.list_pending or args.discard is not None or args.approval
+           or args.history is not None or args.status is not None)
     if bool(top) == bool(args.cmd):
         p.error("give one command (calendars, agenda, show, find, free, add, move, delete) "
-                "or one of --list-pending, --discard, --setup, --approval")
+                "or one of --list-pending, --history, --status, --discard, --setup, --approval")
     if not is_root():
         raise Failed("needs root; run: sudo ra-calendar " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
-    command = args.cmd or next(k for k in ("setup", "list_pending", "discard", "approval") if getattr(args, k))
+    command = args.cmd or next(k for k in ("setup", "list_pending", "discard", "approval", "history", "status")
+                               if getattr(args, k) not in (None, False))
     trace(TRACE_ACTIONS.get(command, f"calendar.{command}"))
     try:
         log_event("request", command=command, args=[a for a in argv if a != "--approval"][:16])
