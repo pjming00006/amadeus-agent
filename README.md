@@ -981,7 +981,8 @@ After a revoke (or an `invalid_grant` error), run `sudo ra-email --setup` again.
 ### Email to anyone else (you approve in Telegram)
 
 Say in Telegram "email the hotel at reservations@… and ask for a quiet room and a late check-in". The agent
-writes it and runs the usual `sudo ra-email --to … --subject …`. Since the hotel isn't on the allowlist,
+writes it and runs `sudo ra-email --to … --subject … --propose` (it always adds `--propose` for someone off
+the allowlist). Since the hotel isn't on the allowlist,
 nothing is sent: ra-email stores the exact message as a root-only draft and the bot shows it to you, with
 **who it's From at the top** (`From: 🤖 BOT <bot address>`, or `⚠ SENDING AS YOU` and
 `From: 👤 ME (your address) <alias>`), recipients, Cc/Reply-To, subject, the **whole** body and each
@@ -996,7 +997,8 @@ tag or bidi characters …) is refused, so what you see is what is sent; attachm
   back-and-forth; `--list-recipients` shows the expiry, then they're dropped automatically).
 - **Discard**: drops it.
 
-The bot confirms in Telegram when it's sent (or why not). To change something, tell the agent: it proposes a
+The bot confirms in Telegram when it's sent (or why not); the agent can check too, in any chat, with
+`sudo ra-email --history` (sent, discarded, expired...) or `--status ID`. To change something, tell the agent: it proposes a
 new draft and discards the old one. Drafts expire after 24 hours; the agent may have at most 10 waiting,
 30 proposals and 10 approved external emails a day (on top of the 20/day total). Such mail goes out with
 **you in Cc and as Reply-To**, so the hotel's answer lands in your own inbox and you see what was sent.
@@ -1135,6 +1137,7 @@ sudo ra-drive mkdir PATH     sudo ra-drive mv PATH|ID DEST     sudo ra-drive cop
 sudo ra-drive trash PATH|ID
 sudo ra-drive share PATH|ID --to ADDR [--role reader|commenter|writer] [--no-notify]     sudo ra-drive link PATH|ID
 sudo ra-drive --list-pending | --discard ID      sudo ra-drive about      sudo ra-drive --setup (you, SSM shell)
+sudo ra-drive --history [N] | --status ID       what became of share requests (shared, discarded, expired...)
 ```
 
 PATH is from the root of My Drive (`Reports/2026/q3.pdf`); ID is a file ID, a full Drive/Docs URL
@@ -1266,7 +1269,7 @@ never hold those secrets, and code it can edit must not run with them until you 
 ```
 sudo ra-app --list                       sudo ra-app APP status            sudo ra-app APP update
 sudo ra-app APP VERB [OPTIONS]           sudo ra-app APP put-file NAME --file PATH
-sudo ra-app --list-pending | --discard ID
+sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status ID
 ```
 
 - **Pinned code.** The app never runs from `~/workspace`. `update` fetches `origin/main` as root with the app's
