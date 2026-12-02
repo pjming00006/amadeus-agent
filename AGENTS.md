@@ -136,7 +136,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             (root-only files, sudo caller, drop privileges, audit log), text.py (hidden chars,
                             sizes), approval.py (Telegram-approved requests: lock, rate slot, signed tap check,
                             Lambda invoke), google.py (OAuth setup with exact scopes, HTTP without redirects;
-                            ra-calendar uses both, the older tools still have their own copies). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
+                            ra-calendar uses both, the older tools still have their own copies), history.py
+                            (read-only --history/--status of approval requests from a tool's audit log). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
                             ARCHITECTURE "Root tools' shared code"
