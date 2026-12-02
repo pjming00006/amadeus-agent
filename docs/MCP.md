@@ -632,6 +632,11 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
   relay listens on a random 127.0.0.1 port for that one load and takes only that load's random credentials
   (a new username and password each time, given to Chromium as Playwright's proxy `username`/`password`):
   any other local process that finds the port gets `407`, and wrong credentials are refused and logged.
+- **Stays on the site asked for**: in that context, navigations to another host (links, scripts, meta refresh,
+  frames) are aborted; the asked host's `www.` twin and its subdomains count as the same site, IP addresses
+  only as themselves. HTTP redirects can't be stopped mid-chain (Playwright routes only a chain's first
+  request), so a page whose redirects ended up on another host is dropped (`Home line tried … but failed: it
+  redirected to another host`). The Mac refuses the home's own addresses either way (below).
 - **Budget** (`home_line.py`, in the unit's state dir, kept across restarts; the agent can't write it): at
   most **2** automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
   session) and **5** per day (America/Los_Angeles). Charged before the load. Over budget: the result says
@@ -654,7 +659,13 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
 - **The Mac's side** (`laptop/home-proxy/home_proxy.py`, stdlib): listens only on the Mac's Tailscale
   address, takes only the host's Tailscale address and the token, `CONNECT` only, ports 80/443, and refuses
   every non-public destination after its own DNS lookup (`sandbox_net.resolve`: LAN, loopback, link-local,
-  `100.64/10`, multicast…), connecting to the address it checked. Its own caps: connections only within
+  `100.64/10`, multicast…), connecting to the address it checked. It also refuses the home's own public
+  addresses, since its connections start inside the home: the home's public IPv4 (hairpin NAT would turn it
+  into the router's admin page), looked up at session start from `checkip.amazonaws.com` (fallback
+  `api.ipify.org`) and cached 10 minutes, and every address in the global IPv6 prefixes of the Mac's
+  interfaces (the router's `<prefix>::1`, the Mac, a NAS), read with `ifconfig` at each check and widened to at
+  least a /56 to cover the home's other subnets. No public IPv4 known (the lookup failed and nothing is cached):
+  the session is refused. `ifconfig` failing: IPv6 destinations are refused. Its own caps: connections only within
   5 minutes after the host opened a session, 300 new connections per hour, 48 at once, 60 s idle, 15 min per
   tunnel. Log: `~/Library/Logs/remote-agent-home-proxy.log`.
 

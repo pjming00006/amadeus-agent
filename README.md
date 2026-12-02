@@ -902,6 +902,10 @@ logins, forms, typing or buying. Off by default. How it works and its limits:
   turns it off: the host then fails fast (1.5 s) and uses only its AWS address.
 - **Only the browser**: each MCP server runs as its own user, none of them can reach your tailnet, and only
   the browser gets the Mac's address and token; its local relay to the Mac takes a new password for every page.
+- **Not into your home**: the Mac's proxy refuses your LAN, your home's public IPv4 (it asks
+  `checkip.amazonaws.com` at each session, cached 10 minutes) and your home's IPv6 prefixes (router, NAS, the
+  Mac), and the browser drops a page that redirected to another site. After updating this checkout, run
+  `make home-proxy-install` on the Mac again so it runs the new proxy.
 - **Cost**: none beyond Tailscale's free Personal plan.
 
 ### One-time setup (after this change is deployed; on the Mac, from this checkout)

@@ -209,6 +209,14 @@ class FieldAndClickTest(unittest.TestCase):
         self.assertTrue(core.luhn_card("4111-1111-1111-1111"))
         self.assertFalse(core.luhn_card("4111 1111 1111 1112"))
         self.assertFalse(core.luhn_card("iphone 15 pro 256gb"))
+        for text in ("4111.1111.1111.1111", "4111/1111/1111/1111", "4111_1111_1111_1111", "4111,1111;1111:1111",
+                     "card 4111 1111 1111 1111 exp 12/27 cvv 123", "4111x1111y1111z1111", "４１１１１１１１１１１１１１１１"):
+            self.assertTrue(core.luhn_card(text), text)
+        self.assertFalse(core.luhn_card("flights SFO HNL 2026-12-02"))
+        self.assertTrue(core.split_card(["4111 1111"], "1111 1111"))
+        self.assertTrue(core.split_card(["4111", "1111", "1111"], "1111"))
+        self.assertFalse(core.split_card(["4111", "1111", "1111"], "1112"))
+        self.assertFalse(core.split_card([], "tent"))
         self.assertIn("card", core.field_refusal(self.field(), "4111111111111111"))
 
     def test_clicks(self):
@@ -618,6 +626,20 @@ class SessionTest(unittest.TestCase):
             self.assertIn("Not typing there", self.call(self.s.type, sel, "hunter2"))
             self.assertFalse([a for a in p.actions if a[1] == sel])
         self.assertIn("At most", self.call(self.s.type, "#q", "x" * (core.MAX_TYPE + 1)))
+
+    def test_card_split_over_typing_calls_is_refused(self):
+        self.call(self.s.open, "https://example.com/")
+        p = self.page()
+        p.elements["#a"] = {"tag": "input", "type": "text", "name": "a", "field": "f1"}
+        p.elements["input[name=a]"] = {"tag": "input", "type": "text", "name": "a", "field": "f1"}  # same field
+        p.elements["#b"] = {"tag": "input", "type": "text", "name": "b", "field": "f2"}
+        self.assertIn("Not submitted", self.call(self.s.type, "#a", "4111 1111"))
+        self.assertIn("Not submitted", self.call(self.s.type, "#b", "1111 1111"))  # another field: alone
+        out = self.call(self.s.type, "input[name=a]", "1111.1111")
+        self.assertIn("together with what was typed into this field before", out)
+        self.assertNotIn(("fill", "input[name=a]", "1111.1111"), p.actions)
+        self.call(self.s.open, "https://example.com/")  # a new page starts afresh
+        self.assertIn("Not submitted", self.call(self.s.type, "#a", "1111 1111"))
 
     def test_blocked_by_site(self):
         asyncio.run(self._prepare_block())
