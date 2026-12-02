@@ -53,8 +53,8 @@ Files ("file": photo/document metadata): lib/telegram_files.py; an album's photo
 Conversations (lib/conversations.py): a chat keeps every conversation, the current one inline. Replying to
 a message of another conversation (agent replies, task results, the owner's own messages are indexed by
 message_id) switches to it: a notice with a "stay" button goes out first, then the turn runs there. /here
-never switches, /where shows the current one. Idle notice with a "New conversation" button: lib/chat_idle.py.
-Those buttons, /here and /where: lib/bridge_controls.py (a Bridge mixin).
+never switches; /new or /here sent as a reply hands the quote on (bare: to the next message, chat "carry").
+/where shows the current one. Idle notice: lib/chat_idle.py. Buttons, /new, /here, /where: lib/bridge_controls.py.
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
@@ -355,8 +355,8 @@ def route_reply(state, key, msg, turn, agents):
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
     sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, lambda a, acct: (
         chat_selection.choose(None, agents, a, acct if acct != accounts.DEFAULT else None, default_agent())))
+    save_state(state)  # a switch, or a bare /new or /here's carried quote this message took
     if sw:
-        save_state(state)
         log(f"chat {key}: a reply switched to conversation {chat.get('conv_id')}")
     return sw, note
 
@@ -609,7 +609,7 @@ def agent_report(chat, agents, features=None, checker=None):
 #           checks logins (seconds) on its own short-lived thread
 #   report  local reads, well under a second: answered inline
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
-#   here    queues its text as a chat message that never switches conversations; where: inline
+#   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
 #   chats   the recent conversations (lib/conversations.py), or switches to one: inline
 # (Their handlers and the conversation buttons: lib/bridge_controls.py.)
 COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",

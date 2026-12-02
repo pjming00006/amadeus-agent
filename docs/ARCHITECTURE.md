@@ -1699,7 +1699,9 @@ flowchart LR
   message; the old conversation is parked, reachable by reply) and replies "🆕 New conversation" + "Agent: X"
   ("Reply to an old message to go back to it." when the old one had anything, "Stopped the unfinished reply."
   if one was killed). A
-  message after `/new` becomes the next turn. The chat queue is a standard SQS queue (no ordering), so
+  message after `/new` becomes the next turn. Sent as a reply, `/new` passes the quote to the new conversation
+  as context: its message is queued with `here` (no reply-switch back), and a bare `/new` (or bare `/here`)
+  keeps the quote in the chat state (`carry`) for the next message, used once. The chat queue is a standard SQS queue (no ordering), so
   `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
   chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
   older `/new` delivered late changes nothing; a message sent after the `/new` that the worker had already
