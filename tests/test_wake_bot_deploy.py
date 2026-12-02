@@ -9,6 +9,7 @@ import re
 import sys
 import types
 import unittest
+import urllib.error
 
 import support
 from support import FakeSSM
@@ -60,6 +61,7 @@ class FakeGitHub:
                         "commits": [commit("1" * 40, "first"), commit(HEAD, "second")]}
         self.fail = False
         self.calls = []
+        self.known = ["abcdef1" + "0" * 33]
 
     def get(self, path, token):
         self.calls.append((path, token))
@@ -69,6 +71,12 @@ class FakeGitHub:
             return self.head
         if path == f"compare/{LAST}...{HEAD}":
             return self.compare
+        if path.startswith("commits/"):  # a typed short SHA: GitHub answers with the full one
+            short = path.split("/", 1)[1]
+            full = next((s for s in self.known if s.startswith(short)), None)
+            if not full:
+                raise urllib.error.HTTPError(path, 422, "No commit found", None, None)
+            return commit(full, "typed")
         raise AssertionError(path)
 
 
@@ -211,9 +219,18 @@ class DeployTest(unittest.TestCase):
         r = self.reply("/deploy ABCDEF1 now")
         self.assertIn("Deploying abcdef1", r["text"])
         env = {e["name"]: e["value"] for e in CODEBUILD.builds[0]["environmentVariablesOverride"]}
-        self.assertEqual(env, {"SHA": "abcdef1", "NOW": "1", "CHAT_ID": "7"})
+        self.assertEqual(env, {"SHA": "abcdef1" + "0" * 33, "NOW": "1", "CHAT_ID": "7"})  # resolved on GitHub
         self.assertEqual(self.reply("/deploy xyz")["text"], f"ℹ️ /deploy\n{deploy.USAGE}")
         self.assertEqual(self.reply("/deploy abcdef1 later")["text"], f"ℹ️ /deploy\n{deploy.USAGE}")
+
+    def test_typed_sha_unknown_or_unresolvable(self):
+        r = self.reply("/deploy 1234567")
+        self.assertTrue(r["text"].startswith("❌ Not deployed\nCommit: 1234567\n"), r["text"])
+        self.assertEqual(CODEBUILD.builds, [])
+        self.gh.fail = True  # GitHub down: the short SHA goes through as typed (the build resolves it)
+        self.reply("/deploy abcdef1")
+        env = {e["name"]: e["value"] for e in CODEBUILD.builds[0]["environmentVariablesOverride"]}
+        self.assertEqual(env["SHA"], "abcdef1")
 
     # --- button taps ---
 

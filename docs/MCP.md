@@ -650,7 +650,9 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
   stopped) returns the normal block plus `Home line offline`, nothing charged.
 - **Recorded**: every use (host, auto/approved, result) and every request, tap and switch goes to the owner's
   activity log (source `homeline`). The browser can't write it: it drops one file per event in its outbox,
-  and `remote-agent-home-line.path` runs root's `ra-homeline --spool`.
+  and `remote-agent-home-line.path` runs root's `ra-homeline --spool`. A use is logged as the browser's report
+  (`reported_by: browser`); its "approved" only stands when root's record of the owner's Approve for that request
+  and site backs it, else it shows as `approved-unverified`.
 - **What the unit gets**: `ra-homeline --install` writes a drop-in `ra-mcp@browser.service.d/60-home-line.conf`
   with `LoadCredential=home-line:…` (the Mac's address, port and token; systemd lets only the unit's own user
   read it, and `ra-mcp-browser` is the browser's alone) and `IPAddressAllow=<the Mac's Tailscale IP>/32`

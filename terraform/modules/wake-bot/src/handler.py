@@ -51,8 +51,10 @@ Direct invocations (no URL):
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
-/sleep, /deploy, /sendas, /homeline, /cancel, /at, /every; the Shortcut's wake/sleep too) records one event in the
-activity bucket, which the host can read but not write.
+/sleep, /deploy, /sendas, /homeline, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
+/stopjob, /here, /chats <n> and /agent once queued: forward_command) records one event in the activity bucket,
+which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
+The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
 
 Secrets live in SSM SecureString parameters under SECRETS_PREFIX, created by
 `make telegram-setup` / `make wake-shortcut`, never by Terraform.
@@ -357,7 +359,7 @@ def handle_telegram(event, headers):
     if where == LAMBDA:
         return run(text, chat_id, user_id)
     if where == BRIDGE:
-        return forward_to_chat(chat_id, user_id, msg, text)
+        return forward_command(chat_id, user_id, msg, text)
     if where == BRIDGE_IF_UP:
         return host_report(chat_id, user_id, msg, text)
     return telegram_reply(chat_id, UNKNOWN)
@@ -583,6 +585,53 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
     return telegram_reply(chat_id, note) if note else http(200, "ok")  # running: the bridge replies
 
 
+# Bridge commands that change something (or that the owner's rule wants seen), recorded here when the queue
+# has them: the bridge runs as the agent's user, which may never write the activity log, so the Lambda records
+# the command and the bridge carries it out ("started": it may still refuse, e.g. an account that can't be
+# used, or a /stopjob for a job that's done). Metadata only, never the message text: /new's account word,
+# /stopjob's job id, /chats' number, whether text or a quote came along. /where, /jobs, /job, /chats (the
+# list), /host and /usage only report, like /status, and aren't recorded.
+STOPJOB_ID = re.compile(r"[a-z0-9]{6}")
+ACCOUNT_WORDS = ("main", "alt")  # accounts.ACCOUNTS on the host
+
+
+def bridge_command_event(text, msg):
+    """(action, outcome, request_id, subject, details) for a recorded bridge command, else None."""
+    name, words = command_name(text), text.split()[1:]
+    reply = bool(msg.get("reply_to_message") or msg.get("external_reply") or msg.get("quote"))
+    if name == "new":
+        account = next((w.lower() for w in words[:2] if w.lower() in ACCOUNT_WORDS), None)
+        return ("new", "started", None, "new conversation",
+                {"account": account, "args": bool(words), "reply": reply})
+    if name == "stopjob":
+        jid = words[0].lower() if words and STOPJOB_ID.fullmatch(words[0].lower()) else None
+        return "stopjob", "started", jid, "stop a dev job", {"args": bool(words)}
+    if name == "here":
+        return "here", "started", None, "answer in the current conversation", {"with_message": bool(words), "reply": reply}
+    if name == "chats" and words:
+        pick = words[0] if words[0].isdigit() and len(words[0]) <= 3 else None
+        return "go", "started", None, "switch conversation (/chats)", {"pick": pick}
+    if name == "agent":
+        return "agent", "noop", None, "agent report", {}
+    return None
+
+
+def forward_command(chat_id, user_id, msg, text):
+    """A BRIDGE command: queued like chat (forward_to_chat), recorded once the queue has it (failed if not)."""
+    event = bridge_command_event(text, msg)
+    if not event or not CHAT_QUEUE_URL:
+        return forward_to_chat(chat_id, user_id, msg, text)
+    action, outcome, rid, subject, details = event
+    try:
+        reply = forward_to_chat(chat_id, user_id, msg, text)
+    except Exception as e:
+        activity.record("chat", action, "failed", rid, who(user_id), subject,
+                        dict(details, reason=e.__class__.__name__))
+        raise
+    activity.record("chat", action, outcome, rid, who(user_id), subject, details)
+    return reply
+
+
 def queue_for_bridge(body):
     """Sends body to the chat queue and makes sure the host will run. Returns a note for
     the user when the host isn't running yet, else None."""
@@ -634,22 +683,31 @@ def handle_chat_callback(cq):
         activity.record("chat", "tap", "refused", actor=who(user_id), subject="not the bridge's own card")
         return answer_ok(cq, NOT_OWN_CARD)
     action = {"idlenew": "new_conversation", "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
-    activity.record("chat", action, "failed" if (m[1] or verb) and not CHAT_QUEUE_URL else "done",
-                    token if verb == "retry" else None,
-                    subject=f"continue with {m[2]}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
-                    details={"agent": m[2], "conversation": token if verb in ("stay", "go") else None})
+
+    def record(outcome, **why):
+        activity.record("chat", action, outcome, token if verb == "retry" else None, who(user_id),
+                        f"continue with {m[2]}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
+                        {"agent": m[2], "conversation": token if verb in ("stay", "go") else None, **why})
+
     if (m[1] or verb) and not CHAT_QUEUE_URL:
+        record("failed", reason="chat not set up")
         result = "⚠️ Telegram chat isn't set up"
-    elif verb:
-        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", token=token,
-                                          command={"idlenew": "idle_new", "retry": "retry_job"}.get(verb, verb)))
+    elif m[1] or verb:
+        body = (chat_body(chat_id, user_id, msg, "", token=token,
+                          command={"idlenew": "idle_new", "retry": "retry_job"}.get(verb, verb)) if verb else
+                chat_body(chat_id, user_id, msg, "", command="fallback", agent=m[2]))
+        try:
+            note = queue_for_bridge(body)
+        except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
+            print(f"chat callback {cq.get('data')}: not queued: {e!r}")
+            record("failed", reason=e.__class__.__name__)
+            return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
+        record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…",
-                  "retry": "🛠 Retrying the job…"}.get(verb, "🆕 Starting a new conversation…")
-    elif m[1]:
-        agent = m[2]
-        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="fallback", agent=agent))
-        result = f"🔀 Continuing with {agent}…"
+                  "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {m[2]}…"}.get(
+                      verb, "🆕 Starting a new conversation…")
     else:
+        record("done")
         result = "⏳ Waiting: send your message again after the reset"
     answer_callback(cq, result)
     return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
@@ -707,10 +765,13 @@ def handle_sync_callback(cq):
     chat:sync:<card>:all     the same for every PR on the card; the buttons go
     chat:syncignore:<card>   nothing is queued (the host doesn't send the card again for the same base); the
                              buttons go
-    Every accepted tap is recorded in the activity log (record_activity)."""
+    Every tap is recorded in the activity log (source "job": the host's chat bridge tells the dev job's
+    conversation, host/lib/chat_decisions.py); a sync only once the bridge has it (failed if the queue refused)."""
     user_id, msg, chat_id = callback_parts(cq)
     m = SYNC_DATA.fullmatch(cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
+        activity.record("job", "ignore" if m and m[3] else "sync", "refused", m and (m[3] or m[1]), who(user_id),
+                        "Not allowed")
         return answer_ok(cq, "Not allowed.")
     if not chat_button_ok(msg, cq.get("data"), "syncignore" if m[3] else "sync", m[2]):
         print(f"sync callback {cq.get('data')} on a message that isn't the PR conflicts card")
@@ -718,15 +779,22 @@ def handle_sync_callback(cq):
                         "not the PR conflicts card")
         return answer_ok(cq, NOT_OWN_CARD)
     if m[3]:
-        record_activity("job", "ignore", "discarded", m[3], "PR conflicts card")
+        activity.record("job", "ignore", "discarded", m[3], who(user_id), "PR conflicts card")
         answer_callback(cq, "Ignored")
         return append_result(chat_id, msg, "🗑 Ignored. No sync job queued.")
-    if not CHAT_QUEUE_URL:
-        return append_result(chat_id, msg, "⚠️ Telegram chat isn't set up")
     card, which = m[1], m[2]
-    note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="sync_pr", token=f"{card}:{which}"))
-    record_activity("job", "sync", "started", card, f"sync {'all PRs' if which == 'all' else '#' + which}",
-                    {"card": card, "pr": which})
+    subject, details = f"sync {'all PRs' if which == 'all' else '#' + which}", {"card": card, "pr": which}
+    if not CHAT_QUEUE_URL:
+        activity.record("job", "sync", "failed", card, who(user_id), subject, dict(details, reason="chat not set up"))
+        return append_result(chat_id, msg, "⚠️ Telegram chat isn't set up")
+    try:
+        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="sync_pr", token=f"{card}:{which}"))
+    except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: the buttons stay, so the owner can tap again)
+        print(f"sync callback {cq.get('data')}: not queued: {e!r}")
+        activity.record("job", "sync", "failed", card, who(user_id), subject,
+                        dict(details, reason=e.__class__.__name__))
+        return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
+    activity.record("job", "sync", "started", card, who(user_id), subject, details)
     result = "🛠 Queuing sync jobs…" if which == "all" else f"🛠 Queuing a sync job for #{which}…"
     answer_callback(cq, result)
     extra = {}
@@ -740,22 +808,6 @@ def handle_sync_callback(cq):
             extra["reply_markup"] = {"inline_keyboard": [syncs[i:i + 3] for i in range(0, len(syncs), 3)] +
                                      ([last] if last else [])}
     return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""), **extra)
-
-
-def record_activity(source, action, outcome, request_id=None, subject="", details=None):
-    """One owner tap -> the activity log, so the agent can see it (docs/ARCHITECTURE.md "Activity log").
-    Source "job" (PR conflicts card): the host's chat bridge tells the dev job's conversation
-    (host/lib/chat_decisions.py). Never raises."""
-    try:
-        import activity
-    except ImportError:
-        print(f"activity: {source} {action} {outcome} {request_id or ''} {subject}")
-        return None
-    try:
-        return activity.record(source, action, outcome, request_id, "owner", subject, details)
-    except Exception as e:  # noqa: BLE001
-        print(f"activity: not recorded ({e!r})")
-        return None
 
 
 def host_report(chat_id, user_id, msg, text):

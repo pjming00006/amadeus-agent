@@ -29,6 +29,10 @@ from SSM (GITHUB_TOKEN_PARAMETER), read-only use. Without it, or if GitHub fails
 
 Activity log: every start (command or tap, with the SHA and whether it rolls back) and every refused tap is
 recorded here; the deployer's build records the result (deploy.sh), and the host its own update/rollback.
+All of them use the commit's full 40-hex SHA as the request id, so they line up (activity merge, the host's
+chat_decisions): /deploy <short> is resolved to the full SHA on GitHub first (full_sha) and the build gets
+the full one. Only when GitHub can't be asked (no token, GitHub down) does a short SHA go through as typed
+(the build still resolves it; details "resolved": false says the ids won't match).
 """
 
 import base64
@@ -213,8 +217,41 @@ def do_deploy(text, chat_id):
     now = args[1:] == ["now"]
     if not re.fullmatch(r"[0-9a-f]{7,40}", sha) or (len(args) > 1 and not now):
         return h.telegram_reply(chat_id, notice("ℹ️ /deploy", USAGE))
-    _, reply = start_build(sha, now, chat_id, via="command")
+    full, missing = full_sha(sha)
+    if missing:
+        record(sha, now, "refused", "command", reason="commit not found on GitHub")
+        return h.telegram_reply(chat_id, notice("❌ Not deployed", ("Commit", sha),
+                                                ("Reason", "not found on GitHub (or the short SHA is ambiguous)"),
+                                                "Send /deploy for main's head."))
+    extra = {} if full else {"resolved": False}
+    _, reply = start_build(full or sha, now, chat_id, via="command", **extra)
     return h.telegram_reply(chat_id, reply)
+
+
+def full_sha(sha):
+    """(the full 40-hex SHA of a commit typed as 7-40 hex, missing): (full, False) from GitHub; (None, True)
+    when GitHub says there's no such commit (or a short SHA matches several); (None, False) when GitHub can't
+    be asked (no repo or token, a network error): the caller goes on with the SHA as typed."""
+    if re.fullmatch(r"[0-9a-f]{40}", sha):
+        return sha, False
+    if not DEPLOY_REPO:
+        return None, False
+    try:
+        token = github_token()
+        if not token:
+            return None, False
+        got = str(github_get(f"commits/{sha}", token).get("sha") or "")
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 422):
+            return None, True
+        print(f"resolve {sha}: {e!r}")
+        return None, False
+    except Exception as e:  # noqa: BLE001 (SSM, network: deploy anyway, the build resolves it)
+        print(f"resolve {sha}: {e!r}")
+        return None, False
+    if re.fullmatch(r"[0-9a-f]{40}", got) and got.startswith(sha):
+        return got, False
+    return None, True
 
 
 def deploy_overview():
@@ -247,8 +284,9 @@ def record(sha, now, outcome, via, **details):
                     details={"now": now, "via": via, **details})
 
 
-def start_build(sha, now, chat_id, via="button", rollback=None):
-    """Start the deploy build. Returns (started, reply)."""
+def start_build(sha, now, chat_id, via="button", rollback=None, **details):
+    """Start the deploy build. Returns (started, reply). sha: the full SHA (a short one only when full_sha
+    couldn't ask GitHub; details then say "resolved": false)."""
     try:
         boto3.client("codebuild").start_build(projectName=DEPLOY_PROJECT, environmentVariablesOverride=[
             {"name": "SHA", "value": sha, "type": "PLAINTEXT"},
@@ -257,11 +295,11 @@ def start_build(sha, now, chat_id, via="button", rollback=None):
         ])
     except Exception as e:  # botocore ClientError; not imported so tests run without botocore
         if (getattr(e, "response", None) or {}).get("Error", {}).get("Code") == "AccountLimitExceededException":
-            record(sha, now, "refused", via, reason="a deploy is already running")
+            record(sha, now, "refused", via, reason="a deploy is already running", **details)
             return False, notice("⏳ A deploy is already running", "Wait for its result.")
-        record(sha, now, "failed", via, reason=e.__class__.__name__)
+        record(sha, now, "failed", via, reason=e.__class__.__name__, **details)
         raise
-    record(sha, now, "started", via, rollback=rollback)
+    record(sha, now, "started", via, rollback=rollback, **details)
     when = "Restarts right away if needed." if now else "If the agent must restart, that waits until it's idle."
     return True, notice(f"🚀 Deploying {sha[:7]}", "Plan, apply, update the host.", when, "Result here in ~3-5 min.")
 

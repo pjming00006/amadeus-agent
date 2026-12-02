@@ -24,11 +24,15 @@ exactly that path as root (sudoers), next to ra-email. Its files live in /srv/ag
                      refresh token, scope exactly gmail.modify; ra-email's gmail.json (gmail.send) is separate
   email-allowlist    ra-email's allowlist: its first entry is the owner, the only sender whose mail is shown
   mail-seen.json     {Gmail message id: time first shown}: `list` hides those unless --all
-  mail.log           JSON lines: list / show / mark-read / saved / archive (ids, counts, attachment names); also
-                     journald
+  mail.log           JSON lines: list / show / mark-read / saved / refused / labeled / turn / archive (ids, counts,
+                     attachment names); also journald
   mail-archive.json  archive state: first run, {Gmail message id: time archived or ignored}, recent turn and
                      heads-up times, the re-check of refused messages (RECHECK_VERSION)
   mail-refused.json  {Gmail message id: Gmail's date, fixed reason code, time checked, heads-up sent}: `refused`
+
+What changes something (mark read, labels, archive runs that did something), every refusal and every agent
+turn it queues also go to the owner's activity log (`activity --source mail`; MAIL_EVENTS: Gmail ids, fixed
+reason codes and counts only).
 
 Each run also appends one metadata-only action event (no bodies, subjects, names or full addresses) to
 /srv/agent/traces/actions/ (root-written; docs/ARCHITECTURE.md "Tracing"), with the caller's RA_TRACE_ID.
@@ -153,7 +157,7 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files, google  # noqa: E402
+from ra_common import activity, files, google  # noqa: E402
 from ra_common import owner_tz  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.files import NotSudo, drop_privileges, is_root  # noqa: E402
@@ -318,7 +322,8 @@ def record_refused(refused, now, alerted=()):
 
 
 def log_event(event, **extra):
-    """One JSON line in mail.log and journald. Reading is not gated on it: a failed write only warns."""
+    """One JSON line in mail.log and journald, and its activity event (record_activity). Reading is not gated
+    on it: a failed write only warns."""
     line = files.log_line(event, extra)
     journal(line)
     try:
@@ -326,6 +331,47 @@ def log_event(event, **extra):
         files.append_log(path("mail.log"), line)
     except (OSError, Failed) as e:
         print(f"ra-mail: warning: couldn't write {path('mail.log')} ({e})", file=sys.stderr)
+    record_activity(event, extra)
+
+
+# mail.log events that go to the owner's activity log too (activity.from_audit, source "mail"): what changed
+# the bot's mailbox (mark read, labels, archive), what was refused, and the agent turns it started. Metadata
+# only: Gmail ids, fixed reason codes, counts; never a subject, an address or any text. `list` and `show`
+# change nothing and stay in mail.log.
+MAIL_EVENTS = {
+    "mark-read": ("mark_read", "done", "agent"),
+    "refused": ("refuse", "refused", "system"),
+    "no-turn": ("turn", "noop", "system"),
+    "turn": ("turn", "started", "system"),
+    "labeled": ("label", "done", "system"),
+    "archive": ("archive", "done", "system"),
+}
+ARCHIVE_COUNTS = ("archived", "existing", "marked_read", "ignored", "errors", "noted", "alerts", "no_turn",
+                  "rechecked")
+
+
+def record_activity(event, extra):
+    """mail.log's event -> the activity log (MAIL_EVENTS), or nothing (other events; an archive run that found
+    nothing, every 15 minutes, isn't news)."""
+    subject, details, outcome = "", {}, None
+    if event == "refused":
+        why = str(extra.get("reason") or "")
+        details = {"reason": "too_large" if why == "too large" else refusal_code(why), "during": extra.get("action")}
+    elif event == "no-turn":
+        details = {"reason": extra.get("reason") if extra.get("reason") in NO_TURN else "other"}
+    elif event == "turn":
+        n = extra.get("emails") or 0
+        subject, details = f"agent turn queued for {n} noted email{'s' * (n != 1)}", {"emails": n}
+    elif event == "labeled":
+        details = {"labeled": extra.get("labeled"), "unlabeled": extra.get("unlabeled")}
+        outcome = "failed" if extra.get("unlabeled") else None
+    elif event == "archive":
+        if not any(extra.get(k) for k in ARCHIVE_COUNTS) and not extra.get("failed"):
+            return None
+        details = {k: extra.get(k) for k in ARCHIVE_COUNTS if extra.get(k)}
+        outcome = "failed" if extra.get("errors") or extra.get("failed") else None
+    return activity.from_audit("mail", event, extra, extra.get("id"), subject, details, "ra-mail", MAIL_EVENTS,
+                               outcome=outcome)
 
 
 def journal(text):
@@ -2171,12 +2217,15 @@ def cmd_archive(now=None):
             unread_failed += 1
     labeled, unlabeled, label_error = label_all(gm, [(i, "archived") for i in archived] +
                                                 [(i, "refused") for i, _e in refused])
+    if labeled or unlabeled:
+        log_event("labeled", labeled=labeled, unlabeled=unlabeled)
     noted = [entries[i] for i in result["done"] if entries[i]["meta"]["turn"] == "queued"]
     turn = None
     if noted:
         try:
             turn = write_turn(noted, ident[1], now)
             state["turns"].append(now)
+            log_event("turn", id=f"mail-{turn.removesuffix('.json')}", emails=len(noted))  # mail_turns' turn id
         except (OSError, Failed) as e:
             error = error or Failed(f"couldn't queue the agent turn: {e}")
     alerted, alert_error = send_alerts(alert, state, ident[1], now)
@@ -2190,7 +2239,7 @@ def cmd_archive(now=None):
     errors = result["errors"]
     log_event("archive", archived=len(result["done"]), existing=len(result["existing"]), ignored=ignored,
               errors=len(errors), labeled=labeled, unlabeled=unlabeled, turn=turn, noted=len(noted), rechecked=rechecked, alerts=len(alerted),
-              no_turn=len(no_turn),
+              no_turn=len(no_turn), marked_read=len(archived) - unread_failed, failed=bool(error),
               turns={k: sum(e["meta"]["turn"] == k for e in entries.values())
                      for k in {e["meta"]["turn"] for e in entries.values()}})
     trace(archived=len(result["done"]), ignored=ignored, errors=len(errors), turn=bool(turn), noted=len(noted),

@@ -174,6 +174,9 @@ class Base(unittest.TestCase):
             p = mock.patch.object(rm, target, value)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch.object(rm.activity, "ACTIVITY_DIR", os.path.join(tmp.name, "activity"))
+        p.start()
+        self.addCleanup(p.stop)
         for p in (mock.patch.dict(os.environ, {"SUDO_USER": "agent"}), mock.patch.dict(rm.LABEL_IDS, clear=True),
                   mock.patch.dict(rm.owner_tz._known, {"name": "America/Los_Angeles"})):  # never SSM in tests
             p.start()
@@ -182,6 +185,12 @@ class Base(unittest.TestCase):
         rm.write_private(rm.path("email-allowlist"), f"# owner first\n{OWNER.upper()}\nfriend@example.org\n")
         rm.write_private(rm.path(rm.TOKEN_FILE), json.dumps({"client_id": "cid", "client_secret": "csecret",
                                                              "refresh_token": REFRESH, "scope": rm.SCOPE}))
+
+    def activity(self):
+        """This run's owner activity-log events, as (action, outcome, actor, request id, details)."""
+        evs = rm.activity.read_local(rm.activity.parse_since("2d"), owner_uid=os.getuid())
+        self.assertTrue(all(e["source"] == "mail" for e in evs))
+        return [(e["action"], e["outcome"], e["actor"], e["request_id"], e["details"]) for e in evs]
 
     def main(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -864,6 +873,23 @@ class CommandTest(Base):
             self.assertEqual(self.main("mark-read", mid)[0], 3)
         self.assertFalse(self.gmail.requests("modify"))
         self.assertIn("UNREAD", self.gmail.msgs["m1"]["labels"])
+        self.assertEqual([a[:4] for a in self.activity()], [("refuse", "refused", "system", "m1"),
+                                                            ("refuse", "refused", "system", "m2")])
+        self.assertEqual(self.activity()[0][4], {"reason": "not_owner", "during": "mark-read"})
+
+    def test_mark_read_and_refusals_are_in_the_activity_log(self):
+        """Only Gmail ids and fixed codes: no subject, sender, address or text."""
+        self.gmail.add("m1", make_raw())
+        self.gmail.add("m2", make_raw(from_="evil@evil.example"))
+        self.main("mark-read", "m1")
+        self.main("show", "m1", "--mark-read")
+        self.main("show", "m2")
+        self.assertEqual(self.activity(), [("mark_read", "done", "agent", "m1", {}),
+                                           ("mark_read", "done", "agent", "m1", {}),
+                                           ("refuse", "refused", "system", "m2", {"reason": "not_owner"})])
+        raw = json.dumps(rm.activity.read_local(rm.activity.parse_since("2d"), owner_uid=os.getuid()))
+        for leak in ("evil", "example", "booking", "hotel", OWNER):
+            self.assertNotIn(leak, raw)
 
     def test_show_mark_read(self):
         self.gmail.add("m1", make_raw())
@@ -1080,8 +1106,18 @@ class ArchiveTest(Base):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.turns, name)).st_mode), 0o640)
         self.assertEqual(stat.S_IMODE(os.stat(self.turns).st_mode), 0o750)
 
+        turn_id = f"mail-{batch['id']}"  # what lib/mail_turns.py calls the turn
+        got = [a for a in self.activity() if a[0] != "archive" or a[4].get("archived") == 3]
+        self.assertEqual([a[:4] for a in got], [("label", "done", "system", None),
+                                                ("turn", "started", "system", turn_id),
+                                                ("archive", "done", "system", None)])
+        self.assertEqual(got[1][4], {"emails": 2})
+        self.assertEqual(got[2][4], {"archived": 3, "marked_read": 3, "noted": 2})
+        before = len(self.activity())
+
         text, ok = self.archive(self.NOW + 900)  # the next run: nothing new
         self.assertIn("Archived 0 emails", text)
+        self.assertEqual(len(self.activity()), before, "an empty run isn't news")
         self.assertEqual(len(self.spooled()), 1)
         self.assertEqual(len(self.index()), 3)
         gets = [c for c in self.gmail.requests("get") if "/m1?" in c[1]]
@@ -1321,6 +1357,11 @@ class ArchiveTest(Base):
         self.assertEqual(self.index(), [])
         self.assertIn("UNREAD", self.gmail.msgs["m2"]["labels"])
         self.assertEqual(set(rm.load_archive_state()["done"]), {"m2", "m3"}, "not checked again")
+        acts = self.activity()
+        self.assertEqual(sorted((a[0], a[3], a[4].get("reason")) for a in acts if a[0] == "refuse"),
+                         [("refuse", "m2", "dmarc_failed"), ("refuse", "m3", "not_owner")])
+        self.assertEqual([a[4] for a in acts if a[0] == "label"], [{"labeled": 2, "unlabeled": 0}])
+        self.assertEqual([a[4] for a in acts if a[0] == "archive"], [{"ignored": 2}])
 
     def test_gmail_labels(self):
         """Archived mail: ra/archived (and read); refused: ra/refused, still unread; both created once."""
