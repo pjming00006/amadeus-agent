@@ -47,11 +47,11 @@ own signing domain:
 
 Which chat (approval_chat): every proposal and notice may carry "chat", the Telegram chat the owner asked from
 (RA_CHAT_ID on the host; the tool stores it with the request so the outcome notice follows). The agent sets its own
-environment, so it's untrusted: the message goes there only if it's an allowlisted user's private chat, or a group
-with an allowlisted member and no one else but the bot (getChatMember, getChatMemberCount). Otherwise, or when a
-check fails, it goes to the owner's private chat (owner_chat); a group with other people in it gets a short notice
-that the approval went there, without any of the request. Taps count in either chat (handle_callback checks the
-tapper, not the chat).
+environment, so it's untrusted: the message goes there only if it's a group with the owner in it and no one else
+but the bot (getChatMember, getChatMemberCount). Otherwise (any private chat, even another allowlisted user's), or
+when a check fails, it goes to the owner's private chat (owner_chat); a group with other people in it gets a short
+notice that the approval went there, without any of the request. Only the owner's taps count (is_owner: the first
+ALLOWED_USER_IDS entry; other allowlisted users may chat, never approve), in either chat.
 
 Google Calendar changes (host/bin/ra-calendar: add, move or delete one event) the same way, in their own signing
 domain:
@@ -189,6 +189,13 @@ def owner_chat():
     return int(ids[0]) if ids else None
 
 
+def is_owner(user_id):
+    """Whether a tap (or a signed command) comes from the owner: approvals are theirs alone, not any allowlisted
+    user's (the owner's decision of 2026-12-02)."""
+    owner = owner_chat()
+    return owner is not None and str(user_id) == str(owner)
+
+
 MEMBER_STATUSES = {"creator", "administrator", "member"}
 OWNER_ONLY_GROUP = 2  # the owner and the bot
 
@@ -211,18 +218,18 @@ def is_member(chat, user_id):
 
 def approval_chat(asked):
     """Where a request from the chat `asked` (from the host: untrusted) is shown -> (chat, moved_from).
-    chat: `asked` if it's an allowlisted user's private chat, or a group holding an allowlisted user and the
-    bot only; else the owner's private chat (owner_chat, None when there is none). moved_from: the group the
+    chat: `asked` if it's a group holding the owner and the bot only; else the owner's private chat (owner_chat,
+    None when there is none). Never another user's private chat, allowlisted or not. moved_from: the group the
     request came from when it was moved because other people are in it (it gets a content-free notice).
     The one place that decides the target chat: guests in a group (later) would be decided here too."""
     owner = owner_chat()
     chat = asked if type(asked) is int else None
     if chat is None or chat == owner:
         return owner, None
-    if chat > 0:  # a private chat: its ID is the user's
-        return (chat, None) if str(chat) in h.ALLOWED_USER_IDS else (owner, None)
-    if not any(is_member(chat, uid) for uid in sorted(h.ALLOWED_USER_IDS) if uid.isdigit()):
-        print(f"chat {chat}: no allowlisted member; using the owner's private chat")
+    if chat > 0 or owner is None:  # a private chat (its ID is the user's) that isn't the owner's
+        return owner, None
+    if not is_member(chat, owner):
+        print(f"chat {chat}: the owner isn't a member; using the owner's private chat")
         return owner, None
     count = bot_result("getChatMemberCount", chat_id=chat)
     if type(count) is int and 0 < count <= OWNER_ONLY_GROUP:
@@ -318,7 +325,7 @@ def handle_callback(cq, headers, kind="email"):
         print(f"{kind} callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
         print(f"rejected {kind} callback from {user_id}")
         record("refused", "not allowed")
         return answer(cq, "Not allowed.")
@@ -455,7 +462,7 @@ def handle_sendas_callback(cq, headers):
         print("sendas callback with a stale or wrong webhook secret")
         record("refused", "stale webhook secret")
         return h.http(401, "unauthorized")
-    if user_id not in h.ALLOWED_USER_IDS or not m or not chat_id or not user_id.isdigit():
+    if not is_owner(user_id) or not m or not chat_id or not user_id.isdigit():
         print(f"rejected sendas callback from {user_id}")
         record("refused", "not allowed")
         return answer(cq, "Not allowed.")
