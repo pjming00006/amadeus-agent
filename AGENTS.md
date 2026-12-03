@@ -43,6 +43,10 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
 host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
+                            (getChat, cached); known() groups for `agent-tasks chats`
+host/lib/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,
+                            failed-job turns; owner checked with getChatMember; fallback via chat_delivery.py)
 host/lib/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
 host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)

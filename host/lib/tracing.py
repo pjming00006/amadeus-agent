@@ -183,7 +183,8 @@ def write_turn(*args, **kwargs):
 
 def write_action(tool, action, outcome, reason=None, trace_id=None, **meta):
     """An action event written as the agent user (to turns/, so it can be forged: "writer": "agent").
-    trace_id: the caller's own (e.g. lib/pr_sync.py's scans), else RA_TRACE_ID."""
+    trace_id: the caller's own (e.g. lib/pr_sync.py's scans; the bridge's own commands make a new one), else
+    RA_TRACE_ID."""
     return append("turns", {"v": V, "ts": stamp(), "trace_id": valid_trace_id(trace_id) or current_trace_id(),
                             "type": "action",
                             "writer": "agent", "tool": tool, "action": action, "outcome": outcome,

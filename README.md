@@ -477,12 +477,13 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new [agent] [account] [message]` (as a reply) | starts the new conversation with the quote as context (in front of the message, or of your next message when there's none); never goes back to the quoted message's conversation. A later `/new` without a reply drops an unused quote |
 | `/where` | the current conversation: title, agent/account, started and last active |
 | `/chats [n]` | the 5 most recent conversations (first message, last active), numbered with a button each; tap one or send `/chats 2` to switch (not while a reply is running) |
+| `/devchat here` / `off` | (in a group) send every dev-job message to this group / back to each job's own chat; `/devchat` shows where they go (see [Dev jobs](#dev-jobs-background-dev--review-loop)) |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
 | `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
-Every command (`/new`, `/agent`, `/where`, `/chats`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
+Every command (`/new`, `/agent`, `/where`, `/chats`, `/devchat`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
 seconds even while the agent is busy with a long reply; normal messages (and `/here`) still run one at a time, in
 order. There's one current conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat
 (nothing from it is sent or saved), drops your messages still waiting for it, and starts over. Scheduled task runs and dev jobs keep
@@ -635,6 +636,14 @@ $0.20/month (about $0.75 with `task_idle_stop_minutes = 0`).
 Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
 them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
 
+**Topic groups.** Besides the private chat you can use groups with just you and the bot, one per topic (learning,
+reminders, maintenance reports, dev). Each agent turn knows which chat it's in (a `[Chat: private]` or
+`[Chat: group "<title>"]` line), and `agent-tasks chats` lists the chats the bot knows with how many tasks deliver
+to each. Before scheduling, the agent suggests a better-fitting group if there is one (say "here is fine" to keep it
+here). To move a task, ask for it in the chat it should move to: the agent runs `agent-tasks move ID`, you get
+**⏰ Move task here?** with Confirm / Cancel in that chat, and only your Confirm moves it. The agent can't name
+another chat.
+
 **Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
 replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25
 09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. They're bounded instead: one time only, 15 minutes to
@@ -738,6 +747,13 @@ allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (defa
 | `/jobs` | queued, running and recent jobs |
 | `/job ID` | details and the log tail |
 | `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
+| `/devchat here` | (in a group) all dev-job messages go there: progress and results, PR sync cards, failed-job checks |
+| `/devchat off` | back to the default: each job's messages go to the chat it was started from |
+| `/devchat` | shows the current dev chat |
+
+The dev chat is owner-only (and in the activity log). If it's gone (group deleted, bot removed), messages fall back
+to your private chat with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
+(the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
 One job at a time (more queue up; Sync jobs for conflicting PRs go first), so there are at most two
 agent sessions: your chat and one job. Jobs run at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so both fit in t4g.small's RAM.

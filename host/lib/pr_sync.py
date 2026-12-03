@@ -10,6 +10,7 @@ When (no timer, nothing that wakes the host, nothing that counts as activity for
   - the chat bridge starts, e.g. after a host wake (telegram_bridge.main -> scan_all(): every repo a job ran on):
     the safety net for missed webhooks and for repos without one (make github-webhook);
   - the owner taps Ignore on a card (the next PR's card follows).
+The card goes to the dev chat when the owner set one (/devchat, lib/dev_chat.py), else the owner's chat.
 Dev jobs don't scan when they end: a sync job's push is a pull_request "synchronize" event, a merge a push to main.
 
 scan(repo): fetch origin, list the repo's open PRs on GitHub (same-repo agent/* heads only), order the ones that
@@ -64,6 +65,7 @@ import threading
 import time
 
 import accounts  # same directory
+import dev_chat  # same directory
 import host_config  # same directory
 import tracing  # same directory
 from telegram_format import BUTTON, notice, sync_button  # same directory
@@ -348,8 +350,9 @@ def card_message(repo, base, base_sha, pr, card, waiting=0):
 
 
 def scan_all(tg, chat_id):
-    """Bridge start: scan every repo a dev job ran on. Never raises."""
+    """Bridge start: scan every repo a dev job ran on (cards to the dev chat when one is set). Never raises."""
     try:
+        chat_id = dev_chat.target(tg, chat_id, chat_id)
         repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")})
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")
@@ -413,7 +416,7 @@ def _drain(tg, chat_id):
             repo = next(iter(_rescans["pending"]))
             trace_id, trigger = _rescans["pending"].pop(repo)
         try:
-            scan(repo, tg, chat_id, trigger=trigger, trace_id=trace_id)
+            scan(repo, tg, dev_chat.target(tg, chat_id, chat_id), trigger=trigger, trace_id=trace_id)
         except Exception as e:  # noqa: BLE001  (GitHub or git down: the next event tries again)
             log(f"PR conflict rescan of {repo}: {e!r}")
 

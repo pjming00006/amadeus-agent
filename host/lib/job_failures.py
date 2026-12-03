@@ -24,7 +24,8 @@ there. Otherwise (no origin, conversation gone, other agent/account, a resume er
 conversation gets the same self-contained prompt through lib/unattended_turn.py (usage-limit fallback on the
 same account; parked as its own conversation). Either way the reply is its own labeled message
 ("🛠 Job <id> failed · <title>") with a Retry button, the owner replies to it to go on there, and which
-conversation is current never changes.
+conversation is current never changes. With a dev chat set (/devchat, lib/dev_chat.py) the turn and its notices go
+there instead (chat_of): the origin conversation is resumed only when it is in that chat.
 
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
 the job again, once, as a new job with the same task, title, repo, agent, account, chat and origin:
@@ -42,6 +43,7 @@ from datetime import datetime, timezone
 import accounts  # same directory
 import chat_delivery  # same directory
 import conversations  # same directory
+import dev_chat  # same directory
 import dev_job_recovery  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
@@ -176,9 +178,11 @@ def waiting(now=None):
 
 
 def chat_of(bridge, job):
-    """The job's chat when it's an allowlisted one (the record is the agent's), else the owner's."""
+    """The dev chat when the owner set one (/devchat, lib/dev_chat.py: checked that the owner is in it), else the
+    job's chat when it's an allowlisted one (the record is the agent's), else the owner's."""
     cid = str(job.get("chat_id") or "")
-    return cid if cid in bridge.allowed else bridge.owner
+    default = cid if cid in bridge.allowed else bridge.owner
+    return dev_chat.target(bridge.tg, default, bridge.owner)
 
 
 def tick(bridge, now=None):
