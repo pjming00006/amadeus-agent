@@ -282,10 +282,12 @@ class FakeTelegram:
         self.parts = 1
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
-             errors=None):
+             errors=None, sent=None):
         refused = self.refuse.get(str(chat_id))
         ids = [] if refused else list(range(self.next_id, self.next_id + self.parts))
         self.next_id += len(ids)
+        if sent is not None and self.ids:
+            sent.extend({"id": i, "text": text, "html": markdown} for i in ids)
         self.sent.append({"chat_id": chat_id, "text": text, "reply_to": reply_to, "buttons": buttons,
                           "markdown": markdown, "silent": silent, "title": title, "ids": ids})
         if refused:
@@ -300,6 +302,18 @@ class FakeTelegram:
     def edit(self, chat_id, message_id, text):
         """telegram_api.Telegram.edit: recorded in .edits (created on first use) as (chat_id, message_id, text)."""
         self.__dict__.setdefault("edits", []).append((chat_id, message_id, text))
+        return True
+
+    def edit_text(self, chat_id, message_id, text, html=False, buttons=None):
+        """telegram_api.Telegram.edit_text: recorded in .text_edits (created on first use) as a dict of its
+        arguments; refused (False) while .edit_ok is False."""
+        self.__dict__.setdefault("text_edits", []).append(
+            {"chat_id": chat_id, "message_id": message_id, "text": text, "html": html, "buttons": buttons})
+        return self.__dict__.get("edit_ok", True)
+
+    def edit_buttons(self, chat_id, message_id, buttons=None):
+        """telegram_api.Telegram.edit_buttons: recorded in .button_edits as (chat_id, message_id, buttons)."""
+        self.__dict__.setdefault("button_edits", []).append((chat_id, message_id, buttons))
         return True
 
     def last(self):

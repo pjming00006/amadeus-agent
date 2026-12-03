@@ -26,6 +26,9 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
   "reactions"           the owner's emoji reactions waiting for their conversation's next turn (lib/chat_reactions.py)
   "new_at", "owner_sent", "idle"   chat-level watermarks (/new; the owner's latest chat message's
                         SentTimestamp; the idle notice, lib/chat_idle.py)
+  "reply_msg"           the last part of the current conversation's latest answered reply, as sent:
+                        {"conv", "reply" (its last_reply), "id", "text", "html"}: the idle notice is
+                        appended to it (lib/chat_idle.py). Set only for chat replies (no buttons of their own)
 
 A chat from before conversations existed is migrated on first use (ensure): it becomes the current
 conversation with a new conv_id. Pruning: index entries older than MSG_DAYS or beyond MSG_MAX per
@@ -383,6 +386,15 @@ def record(chat, default_agent, first_text, ctx=None, t=None):
         stamp = max(round(time.time(), 3), round((chat.get("last_reply") or 0) + 0.001, 3))
         chat["last_reply"], chat["ctx"] = stamp, ctx
     return chat["conv_id"]
+
+
+def reply_sent(chat, conv_id, parts):
+    """A chat reply of conv_id went out (parts: Telegram.send(sent=...)): keep its last part for the idle notice,
+    if conv_id is still current. Only after record() set its last_reply."""
+    if parts and conv_id and chat.get("conv_id") == conv_id and chat.get("last_reply"):
+        last = parts[-1]
+        chat["reply_msg"] = {"conv": conv_id, "reply": chat["last_reply"], "id": last.get("id"),
+                             "text": last.get("text"), "html": bool(last.get("html"))}
 
 
 def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None):

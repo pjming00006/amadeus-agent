@@ -23,7 +23,8 @@ buttons and the idle notice.
   chat:sync:<card>:<N>  the PR conflicts card's Sync #N (lib/pr_sync.py): queues a sync job for the PR if
                         the card is still current, on a thread; only ever on this tap
   chat:syncignore:<card>  its Ignore: the PR is skipped at this main commit, the next PR's card follows
-  idle_tick()           called by the main loop: sends due idle notices (silent)
+  idle_tick()           called by the main loop: due idle notices, appended to the last reply (no
+                        notification) or else a silent new message; out-of-date ones lose their button
   {"command": "pr_rescan"}  the GitHub webhook (no user, from the Lambda): unattended() hands it to
                         lib/pr_sync.py request_rescan (own thread); never a turn, a reply or owner activity
 
@@ -46,6 +47,7 @@ import conversations  # same directory
 import dev_chat  # same directory
 import job_failures  # same directory
 import pr_sync  # same directory
+import tracing  # same directory
 from host_config import log  # same directory
 from telegram_format import notice  # same directory
 
@@ -328,7 +330,8 @@ class Controls:
         self.cmd_new(body, f"/new {agent} {account}", mid, None, sent)
 
     def idle_tick(self, t=None):
-        """Send the idle notices that are due (lib/chat_idle.py); at most every IDLE_EVERY s."""
+        """Show the idle notices that are due and remove out-of-date ones' buttons (lib/chat_idle.py); at
+        most every IDLE_EVERY s."""
         mono = time.monotonic()
         start = self.__dict__.setdefault("idle_start", mono)
         if t is None and (mono - start < chat_idle.START_GRACE or mono < self.__dict__.get("idle_next", 0)):
@@ -337,19 +340,50 @@ class Controls:
         limit = chat_idle.minutes()
         if not limit:
             return
-        t, due = int(t or time.time()), []
+        t, due, stale = int(t or time.time()), [], []
         with self.lock:
             for key, chat in self.state.items():
                 if not isinstance(chat, dict):
                     continue
+                old = chat_idle.stale_edit(chat)
+                if old:
+                    stale.append((key, old))
                 with self.cond:
                     busy = self.waiting(key)
-                text = None if busy else chat_idle.due(chat, t, limit)
-                if text:
-                    due.append((key, text, chat_idle.mark(chat, t)))
-            if due:
+                info = None if busy else chat_idle.idle_info(chat, t, limit)
+                if info:
+                    mid, text, how = chat_idle.edit_target(chat, info, t)
+                    due.append((key, info, mid, text, how, chat_idle.mark(chat, t, mid)))
+            if due or stale:
                 self.tb.save_state(self.state)
-        for key, text, data in due:
-            log(f"chat {key}: idle notice")
-            self.tg.send(int(key) if key.lstrip("-").isdigit() else key, text, buttons=[(chat_idle.BUTTON, data)],
-                         silent=True)
+        for key, mid in stale:  # an out-of-date notice on a reply: its button goes (the idle line stays)
+            self.tg.edit_buttons(chat_ref(key), mid)
+        for key, info, mid, text, how, data in due:
+            self.idle_notice(key, info, mid, text, how, data, t)
+
+    def idle_notice(self, key, info, mid, text, how, data, t):
+        """One due idle notice: appended to the last reply (an edit notifies nobody), else a silent new
+        message. Traced as metadata only: mode edit|send, the fallback's reason code."""
+        buttons, reason = [(chat_idle.BUTTON, data)], None
+        if mid:
+            if self.tg.edit_text(chat_ref(key), mid, text, html=how, buttons=buttons):
+                log(f"chat {key}: idle notice on the last reply")
+                tracing.write_action("bridge", "chat.idle_notice", "ok", None, tracing.new_trace_id(), mode="edit")
+                return
+            reason = "edit_failed"
+            with self.lock:  # not attached after all: nothing to remove later
+                sent = (self.state.get(key) or {}).get("idle") or {}
+                if sent.get("at") == t and sent.get("msg") == mid:
+                    sent.pop("msg")
+                    self.tb.save_state(self.state)
+        else:
+            reason = how
+        log(f"chat {key}: idle notice ({reason})")
+        ids = self.tg.send(chat_ref(key), chat_idle.card(info), buttons=buttons, silent=True)
+        tracing.write_action("bridge", "chat.idle_notice", "ok" if ids is None or ids else "error", reason,
+                             tracing.new_trace_id(), mode="send")
+
+
+def chat_ref(key):
+    """A state key -> the chat id Telegram takes (numeric ids as int)."""
+    return int(key) if key.lstrip("-").isdigit() else key

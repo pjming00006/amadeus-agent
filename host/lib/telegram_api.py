@@ -57,7 +57,7 @@ class Telegram:
             return None
 
     def send(self, chat_id, text, reply_to=None, buttons=None, markdown=False, silent=False, title=None,
-             errors=None):
+             errors=None, sent=None):
         """buttons: [(label, callback_data), ...] as one row of inline buttons on the last part (or a list of
         such rows).
         markdown=True (agent replies): the text is Markdown, sent as Telegram HTML split between
@@ -66,6 +66,8 @@ class Telegram:
         line is the system message's title, sent bold (telegram_format "System messages").
         errors: a list that gets each refused or failed call's answer (dict, or None when unreachable); a chat
         that's gone (chat_gone) stops the send at once.
+        sent: a list that gets each delivered part as {"id", "text", "html"} (html: sent with parse_mode HTML),
+        so the bridge can append a line to its last part later (edit_text; the idle notice, lib/chat_idle.py).
         -> the sent parts' message_ids
         (the bridge indexes them, lib/conversations.py); [] when nothing got through."""
         text = text.strip() or "(empty reply)"
@@ -87,6 +89,8 @@ class Telegram:
             mid = ((answer or {}).get("result") or {}).get("message_id") if (answer or {}).get("ok") else None
             if mid:
                 ids.append(mid)
+                if sent is not None:
+                    sent.append({"id": mid, "text": params.get("text"), "html": extra.get("parse_mode") == "HTML"})
             elif errors is not None:
                 errors.append(answer)
             if chat_gone(answer):
@@ -124,6 +128,24 @@ class Telegram:
         if bold:
             params["entities"] = bold
         answer = self.call("editMessageText", **params)
+        return bool(answer and answer.get("ok"))
+
+    def edit_text(self, chat_id, message_id, text, html=False, buttons=None):
+        """Replace a message's text as it was sent (html: parse_mode HTML, else plain) with these buttons
+        (default: none). Keeps formatting only when the caller passes it the way it was sent (send(sent=...)).
+        -> True when Telegram took it."""
+        params = self._message(chat_id, text, buttons=buttons)
+        params["message_id"] = message_id
+        if not buttons:
+            params["reply_markup"] = {"inline_keyboard": []}
+        answer = self.call("editMessageText", **params, **({"parse_mode": "HTML"} if html else {}))
+        return bool(answer and answer.get("ok"))
+
+    def edit_buttons(self, chat_id, message_id, buttons=None):
+        """Set a message's buttons (send()'s buttons format; None: remove them), text untouched.
+        -> True when Telegram took it."""
+        markup = self._message(chat_id, "", buttons=buttons).get("reply_markup") or {"inline_keyboard": []}
+        answer = self.call("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id, reply_markup=markup)
         return bool(answer and answer.get("ok"))
 
     @staticmethod
