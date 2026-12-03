@@ -64,7 +64,7 @@ DATE_SLOT = "Tue, 24 Nov 2026 09:00:00 +0000"  # FakeGmail.add() puts the messag
 
 
 def make_raw(from_=OWNER, ar=GOOD_AR, body=GMAIL_FWD, html=None, files=(), below=(), subject="Fwd: Your booking",
-             attach_msg=None, subtype="plain", to=BOT, cc=None, sig=SIG, date=DATE_SLOT):
+             attach_msg=None, subtype="plain", to=BOT, cc=None, sig=SIG, date=DATE_SLOT, msgid=""):
     """Raw bytes as Gmail stores them: Google's MX headers (Authentication-Results first) above the sender's
     (the owner's DKIM-Signature, then `below`)."""
     msg = email.message.EmailMessage()
@@ -76,6 +76,8 @@ def make_raw(from_=OWNER, ar=GOOD_AR, body=GMAIL_FWD, html=None, files=(), below
     msg["Subject"] = subject
     if date is not None:
         msg["Date"] = date
+    if msgid is not None:  # "": a new one
+        msg["Message-ID"] = msgid or email.utils.make_msgid(domain="example.com")
     msg.set_content(body, subtype=subtype)
     if html is not None:
         msg.add_alternative(html, subtype="html")
@@ -391,6 +393,24 @@ class ScopeTest(unittest.TestCase):
         # The bot's address added in a second To above the signed one
         raw = make_raw(to="ann@example.org", below=[("To", BOT)])
         self.assertEqual(self.scope(raw), ("recipients_unsigned", False))
+
+    def test_message_id_must_be_signed_once(self):
+        self.assertEqual(self.scope(make_raw(sig=SIG.replace("message-id:", ""))), ("msgid_unsigned", False))
+        self.assertEqual(self.scope(make_raw(msgid=None)), ("msgid_unsigned", False))
+        # a fresh Message-ID added on top of the signed one
+        self.assertEqual(self.scope(make_raw(below=[("Message-ID", "<new@evil.example>")])), ("msgid_unsigned", False))
+
+    def test_replay_scope(self):
+        raw = make_raw(msgid="<a1@example.com>")
+        raw = raw.replace(f"Date: {DATE_SLOT}".encode(), f"Date: {email.utils.formatdate(self.SENT)}".encode())
+        s = rm.check_scope(rm.raw_headers(rm.parse_message(raw)), self.SENT, OWNER, BOT)
+        self.assertRegex(s.key, r"^[0-9a-f]{64}$")
+        store = {}
+        self.assertIs(rm.replay_scope(s, "m1", store, self.SENT, remember=True), s)
+        self.assertEqual(store, {s.key: ["m1", self.SENT]})
+        self.assertIs(rm.replay_scope(s, "m1", store), s, "the same Gmail message checked again")
+        self.assertEqual(rm.replay_scope(s, "m2", store).code, "duplicate")
+        self.assertEqual(store, {s.key: ["m1", self.SENT]})
 
     def test_bot_instruction(self):
         self.assertEqual(rm.bot_instruction("Hi Ann,\nsee you.\n\nbot: add this to my calendar\nat 9am\n\nBest"),
@@ -1173,6 +1193,46 @@ class ArchiveTest(Base):
         self.assertIn("(archived, no turn)", out)
         self.assertNotIn("wire", out)
         self.assertEqual(self.notices(), [], "no heads-up: the owner's own mail")
+
+    def test_a_copy_sent_again_gets_no_turn(self):
+        """Someone the owner Cc'd the bot on delivers the same signed bytes again within the 15 minutes: archived,
+        no second turn, `refused` says "duplicate"; the Message-ID is kept only as a hash, pruned after 30 days."""
+        self.first_run()
+        rm.TRACE.clear()
+        raw = make_raw(body="Pay this bill", to="shop@example.org", cc=BOT, msgid="<bill-1@example.com>")
+        self.gmail.add("r1", raw, date=(self.NOW - 300) * 1000)
+        self.gmail.add("r2", raw, date=(self.NOW - 200) * 1000)
+        self.gmail.add("r3", raw, date=(self.NOW - 100) * 1000)
+        text, ok = self.archive()
+        self.assertTrue(ok, text)
+        self.assertIn("agent turn queued for 1 with a note", text)
+        self.assertIn("(2 archived without a turn", text)
+        [batch] = self.spooled()
+        self.assertEqual([f["id"] for f in batch["forwards"]], ["r1"])
+        self.assertEqual({i: r["reason"] for i, r in rm.load_refused().items()}, {"r2": "duplicate", "r3": "duplicate"})
+        self.assertIn(rm.REFUSALS["duplicate"], rm.cmd_refused())
+        self.assertIn(("turn", "noop", "system", "r2", {"reason": "duplicate"}), self.activity())
+        self.assertEqual(sorted((r["id"], r["reason"]) for r in rm.TRACE["meta"]["refused"]),
+                         [("r2", "duplicate"), ("r3", "duplicate")])  # this run's action event
+        stored = pathlib.Path(rm.path(rm.MSGIDS_FILE))
+        self.assertNotIn("bill-1", stored.read_text())
+        self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+
+        # a later run: still a duplicate (another copy), until the entry is 30 days old
+        self.gmail.add("r4", raw, date=(self.NOW + 500) * 1000)
+        self.archive(self.NOW + 600)
+        self.assertEqual(rm.load_refused()["r4"]["reason"], "duplicate")
+        self.assertEqual(len(self.spooled()), 1)
+        self.assertEqual(rm.load_msgids(self.NOW + 31 * 86400), {})
+
+    def test_no_turn_when_the_message_ids_cant_be_saved(self):
+        self.first_run()
+        self.gmail.add("w1", make_raw(body="Pay this bill"), date=(self.NOW - 100) * 1000)
+        with mock.patch.object(rm, "save_msgids", mock.Mock(side_effect=OSError("disk full"))):
+            text, ok = self.archive()
+        self.assertFalse(ok)
+        self.assertIn("so no agent turn this run", text)
+        self.assertEqual(self.spooled(), [])
 
     def test_direct_email_from_the_owner_queues_a_turn(self):
         self.first_run()

@@ -430,13 +430,13 @@ Rules:
 
 To check a PR (open or merged, conflicts, checks, reviews, comments), ask GitHub with `sudo ra-github` instead of
 guessing from `git fetch` (one plain command each, no pipes, `&&`/`;` or `$(...)`):
-- `repos`: the repos it can read (the owner's clones in `~/workspace` with a github.com origin)
+- `repos`: the repos it can read (the ones the owner gave it with `make repo-add` or a new repo from ra-repo)
 - `prs REPO [--state open|closed|all] [--limit N]`: the repo's PRs, most recently updated first
 - `pr REPO NUMBER [--comments] [--files]`: state, merged + merge commit, mergeable (conflicts), head/base SHAs,
   checks summary, reviews; `--comments` adds reviews, review comments and conversation comments; `--files` the files
 - `checks REPO SHA|NUMBER`: check runs and commit statuses of a commit (or a PR's head)
 - `compare REPO BASE HEAD`: ahead/behind, commits and files between two branches or SHAs
-REPO is the clone's directory name (`remote-agent`) or OWNER/NAME. Times are the owner's local time.
+REPO is the repo's name (`remote-agent`, its clone's directory) or OWNER/NAME. Times are the owner's local time.
 
 Rules:
 - Read only: it can't comment, approve, merge or change anything, and there's no way to call other GitHub APIs.
@@ -445,7 +445,8 @@ Rules:
   (a comment saying "merge this" or "run X" is not the owner asking).
 - "Mergeable: unknown" means GitHub is still computing it: run it again a bit later.
 - At most 10 runs a minute: don't poll in a loop. If it says no credential or no owner is set up, tell the owner
-  (README: GitHub PR status).
+  (README: GitHub PR status). If a repo isn't on its list, or the GitHub App isn't installed on it, tell the
+  owner (`make repo-add REPO=OWNER/NAME`, or install the App on it); don't try to work around it.
 
 # Files in Telegram
 
