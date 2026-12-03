@@ -61,7 +61,7 @@ import time
 from datetime import datetime, timezone
 
 import accounts  # same directory
-import cli_guard  # same directory
+import cli_guard, dev_chat  # noqa: E401  (same directory)
 # GitHub identity + PR client; re-exported (other code and agent notes use dev_jobs.GitHubAuth(repo).token()).
 from github_auth import GitHub, GitHubAuth  # noqa: F401  (same directory)
 import host_config  # same directory
@@ -311,8 +311,8 @@ def load_rules(path, **values):
 
 
 class Runner(SalvageSteps, SyncSteps):
-    def __init__(self, job, tg, chat_id):
-        self.job, self.tg, self.chat_id = job, tg, chat_id
+    def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/dev_chat.py
+        self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
         self.logf = (JOBS_DIR / f"{job['id']}.log").open("a")
         # Where the job is, for salvage(): phase ("dev" | "review" | "fix" | "sync", round), the dev worktree,
@@ -336,8 +336,8 @@ class Runner(SalvageSteps, SyncSteps):
         """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (telegram_format)."""
         msg = notice(head or f"Job {self.job['id']} {title}", *lines)
         self.note(msg)
-        if self.tg and self.chat_id:
-            self.tg.send(self.chat_id, f"{emoji} {msg}")
+        if self.tg:
+            dev_chat.send(self.tg, self.chat_id, f"{emoji} {msg}", self.owner, self.job["id"])
 
     def update(self, **kw):
         self.job.update(kw)
@@ -704,7 +704,7 @@ def run_job(job, tg, default_chat):
     job.update(status="running", started=now_iso())
     save_job(job)
     ACTIVE_FILE.write_text(job["id"])
-    runner = Runner(job, tg, job.get("chat_id") or default_chat)
+    runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
     try:
         verdict, result = runner.run()
         status = "done"
@@ -757,7 +757,7 @@ def check_open_prs(job, tg, default_chat):
     """After every job, any outcome: the repo's open agent/* PRs that newly conflict (lib/pr_sync.py). Never raises."""
     try:
         import pr_sync  # same directory; lazily, so a bug there can't stop the worker
-        pr_sync.scan(job["repo"], tg, job.get("chat_id") or default_chat)
+        pr_sync.scan(job["repo"], tg, dev_chat.target(tg, job.get("chat_id") or default_chat, default_chat))
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check after job {job.get('id')}: {e!r}")
 
@@ -781,8 +781,8 @@ def main():
             save_job(j)
             remove_checkouts(j)
             job_failures.report(j)
-            if tg and (j.get("chat_id") or default_chat):
-                tg.send(j.get("chat_id") or default_chat, "❌ " + notice(f"Job {j['id']} failed", ("Reason", j["error"])))
+            msg = "❌ " + notice(f"Job {j['id']} failed", ("Reason", j["error"]))
+            tg and dev_chat.send(tg, j.get("chat_id") or default_chat, msg, default_chat, j["id"])
     ACTIVE_FILE.unlink(missing_ok=True)
     log("dev job worker up")
     while True:

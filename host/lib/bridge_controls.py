@@ -9,6 +9,7 @@ buttons and the idle notice.
                         is queued with "here": true (never switches back); a bare /new keeps it for the
                         next message, like a bare /here
   /where                the current conversation: title, agent/account, started, last active
+  /devchat [here|off]   where dev-job messages go (lib/dev_chat.py): shows it, sets this group, or clears it
   /chats [n]            the 5 most recent conversations, numbered, with a button each; /chats <n> or a
                         tap (chat:go:<conv_id>) makes that one current. Refused while a chat turn of
                         this chat runs or waits: its reply would land in the wrong conversation
@@ -35,7 +36,9 @@ import time
 import accounts  # same directory
 import chat_idle  # same directory
 import chat_selection  # same directory
+import chat_titles  # same directory
 import conversations  # same directory
+import dev_chat  # same directory
 import job_failures  # same directory
 import pr_sync  # same directory
 from host_config import log  # same directory
@@ -62,6 +65,12 @@ class Controls:
             self.tg.send(chat_id, fn(*args))
         except Exception as e:  # noqa: BLE001
             log(f"error answering {name}: {e!r}")
+
+    def cmd_devchat(self, chat_id, text):  # the owner's (Bridge.command checked the user); getChat: own thread
+        def run():
+            name = chat_titles.title_of(chat_id, tg=self.tg) if str(chat_id).startswith("-") else None
+            return dev_chat.command(chat_id, text, name)
+        threading.Thread(target=self.answer, args=(chat_id, "/devchat", run), daemon=True).start()
 
     def cmd_report(self, chat_id, text):
         self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))

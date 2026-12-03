@@ -13,7 +13,8 @@ Two entry points on one Lambda Function URL:
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
 
-Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up);
+Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up;
+Confirm/Cancel on a move card, task:mv / task:mvno);
 "chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation", a failed
 dev job's Retry: the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
@@ -32,7 +33,7 @@ the webhook has an older list, so a new update type needs no manual `make telegr
 
 Direct invocations (no URL):
   {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
-  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel), and the bridge's
+  {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel/chats/move), and the bridge's
                             chat_gone report (a task's chat is gone or migrated: tasks.chat_gone_request)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
@@ -52,7 +53,7 @@ The host role may invoke this function, so nothing in a direct invocation is tru
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
 /sleep, /deploy, /sendas, /homeline, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
-/stopjob, /here, /chats <n> and /agent once queued: forward_command) records one event in the activity bucket,
+/stopjob, /here, /chats <n>, /devchat here|off and /agent once queued: forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
 
@@ -497,7 +498,7 @@ COMMANDS = {
     "sendas": (LAMBDA, cmd_sendas),
     "homeline": (LAMBDA, cmd_homeline),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat"), (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -589,8 +590,8 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
 # has them: the bridge runs as the agent's user, which may never write the activity log, so the Lambda records
 # the command and the bridge carries it out ("started": it may still refuse, e.g. an account that can't be
 # used, or a /stopjob for a job that's done). Metadata only, never the message text: /new's account word,
-# /stopjob's job id, /chats' number, whether text or a quote came along. /where, /jobs, /job, /chats (the
-# list), /host and /usage only report, like /status, and aren't recorded.
+# /stopjob's job id, /chats' number, /devchat's word and chat id, whether text or a quote came along. /where, /jobs,
+# /job, /chats (the list), a bare /devchat, /host and /usage only report, like /status, and aren't recorded.
 STOPJOB_ID = re.compile(r"[a-z0-9]{6}")
 ACCOUNT_WORDS = ("main", "alt")  # accounts.ACCOUNTS on the host
 
@@ -613,6 +614,11 @@ def bridge_command_event(text, msg):
         return "go", "started", None, "switch conversation (/chats)", {"pick": pick}
     if name == "agent":
         return "agent", "noop", None, "agent report", {}
+    if name == "devchat" and words and words[0].lower() in ("here", "off"):
+        word = words[0].lower()
+        chat = (msg.get("chat") or {}).get("id")
+        return ("devchat", "started", None, "dev chat here" if word == "here" else "dev chat off",
+                {"set": word, "chat": str(chat) if chat is not None else None})
     return None
 
 

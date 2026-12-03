@@ -458,6 +458,18 @@ sequenceDiagram
   You->>GH: merge, then /deploy
 ```
 
+**Dev chat.** `/devchat here` sent in a group (owner only: the Lambda's allowlist, then the bridge's; recorded
+by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/dev_chat.py`, `~/.local/state/remote-agent/
+dev-chat.json`); `/devchat off` clears it, `/devchat` shows it. While it's set, job progress and results (the
+Runner's notices and the worker's restart sweep), PR conflicts cards (after each job and at bridge start) and the
+failed-job investigation turn go there instead of the job's chat (the origin conversation is resumed only when it's
+in that chat). The file is the agent user's, so it's used only while `getChatMember` says the owner is in that chat
+(cached 1 h). A gone dev chat falls back through `lib/chat_delivery.py` (kind `job`: a migrated group's new id,
+else the owner's private chat with a `↪️ Sent here` line; reported to the Lambda as source `chat`). Telegram
+`/deploy` results don't follow it: the deploy build gets its chat from the `/deploy` command, and the setting lives
+on the host, where neither the Lambda nor the build can read it without new permissions (an SSM parameter would
+need the deployer boundary changed).
+
 Each fix round is a **new dev session** (`provider_chat` without a session id), not a resumed one. Its
 prompt is self-contained: the task, "fix round N" on branch `agent/…` in the current worktree, the
 reviewer's findings in full, `git log --oneline` and `git diff --stat` against the base (cut at 4,000
@@ -1476,16 +1488,18 @@ flowchart LR
   did (approved / discarded / confirmed / cancelled / started, or refused with why); a tap whose handler recorded
   nothing still gets a plain `tap` event, and a test taps every prefix. Commands that change something record too:
   `/wake`, `/sleep` (and the Shortcut's), `/deploy` (full SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,
-  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel (actor `agent`). The chat bridge runs
+  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel / move (actor `agent`; a move is
+  `proposed`, then the owner's tap on its card `confirmed` or `discarded`, subject `Move here: <summary>`). The chat bridge runs
   as the agent's user, which may never write the log, so the Lambda records the bridge's commands that change
   something when it queues them (`forward_command`, source `chat`, outcome `started`: the bridge may still
   refuse): `/new` (an account word, whether a message or a quote came along), `/stopjob <id>`, `/here`,
-  `/chats <n>` (action `go`, like the list's buttons) and `/agent` (`noop`: a report). Chat buttons (Continue
+  `/chats <n>` (action `go`, like the list's buttons), `/devchat here|off` (with the chat's id) and `/agent`
+  (`noop`: a report). Chat buttons (Continue
   with, Wait, Stay, New conversation, a `/chats` button, Retry) are recorded only once the queue has them
   (`failed` with the error if not; the buttons then stay). The host's `repo_discard` (ra-repo dropping its own
   request) is recorded as the agent's discard. The bridge's
   `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"). `/status`, `/bill`,
-  `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), `/host` and `/usage` change nothing and aren't
+  `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), a bare `/devchat`, `/host` and `/usage` change nothing and aren't
   recorded. One object per event,
   `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
 - **Deploy results.** The deployer's build writes one `deploy result` event (done, or failed with the stage) with
@@ -1635,7 +1649,7 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
-| `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send (agent user) | `turn` events; tg-send's `action` events (`writer: "agent"`) |
+| `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send, agent-tasks (agent user) | `turn` events; tg-send's, agent-tasks' and `/devchat`'s `action` events (`writer: "agent"`) |
 | `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
@@ -1675,14 +1689,18 @@ root-only, as before.
 The provider.sh maps its CLI's output to these keys in an optional `"metrics"` object on the `provider_chat` line
 (`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
 
-**Action event** (`type: "action"`), one per root-tool run (and per tg-send):
+**Action event** (`type: "action"`), one per root-tool run (and per tg-send, per `agent-tasks` run, and per
+`/devchat here|off` the bridge carries out):
 `{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
 
 - `action`: `email.send`, `email.propose`, `email.discard`, `email.sendas`, `email.approval` (a refused tap),
   `email.test`, `email.<owner command>`; `mail.list`, `mail.show`, `mail.mark_read`, `mail.archive`, `mail.setup`;
   `drive.ls`, `drive.find`, `drive.info`, `drive.get`, `drive.put`, `drive.mkdir`, `drive.mv`, `drive.copy`,
   `drive.trash`, `drive.share_request`, `drive.link_request`, `drive.share` / `drive.link` (an approved request
-  carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`.
+  carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
+  `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
+  writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`).
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
   `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
@@ -1693,7 +1711,8 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   `html`, `attachments`, `attachment_bytes`, `attachment_exts`, `sendas`, `draft_id`, `via`
   (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
-  tg-send: `ext`, `bytes`, `kind`, `caption_chars`.
+  tg-send: `ext`, `bytes`, `kind`, `caption_chars`; agent-tasks: `task` (id), `tasks`, `chats` (counts);
+  devchat: `replaced`.
 
 **Tool event** (`type: "tool"`), one per tool call, in `tools/`: finished, denied, or given up on:
 
@@ -1885,7 +1904,7 @@ Inside the bridge, two threads keep commands fast while an agent turn runs (up t
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"every /command: /new /agent /where /chats /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
+  main -->|"every /command: /new /agent /where /chats /devchat /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   main -->|"after each poll: forwarded-email and<br/>failed-job spools (in memory)"| pending
   main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
@@ -2400,6 +2419,32 @@ flowchart LR
   recorded as `deliver failed` by `system`, a chat Telegram still knows (e.g. no right to post) as the agent's
   report. Failed-job and decision cases are recorded under source `chat`. No new AWS permissions (the Lambda
   already updates schedules for Confirm).
+
+### Topic groups: which chat a turn is in, moving a task
+
+The owner may use several groups (each only the owner and the bot) besides the private chat, one per topic.
+
+- **Which chat.** Every agent turn the bridge runs (chat, task, follow-up, mail, failed-job check, decision) gets a
+  `[Chat: private]` or `[Chat: group "<title>"]` line under its `[Now: …]` line (`host/lib/chat_titles.py`:
+  `getChat` once per group per 6 h, cached in `~/.local/state/remote-agent/chat-titles.json`; no title: the id).
+  `lib/agent-tasks.md` tells the agent to check it before `agent-tasks create` and to suggest a better-fitting
+  group when one exists, never refusing.
+- **Which chats exist.** `agent-tasks chats` (read-only, also in read-only turns) asks the Lambda
+  (`tasks.chats_request`): the owner's private chat, every chat a task delivers to, and the groups the host has seen
+  (the bridge's state and the title cache, sent as `known`; listed only when `getChat` still answers), each with its
+  title and task count. Tasks created before titles were kept get theirs from `getChat` on every list (`with_titles`,
+  in memory: nothing is written, so a confirmed task's `active_since` doesn't move).
+- **Moving a task.** `agent-tasks move ID` sends `{"action": "move", "id", "chat_id": RA_CHAT_ID}`: the chat the
+  turn is in, set by the bridge, as for `create`; there is no argument for another chat and no fallback chat
+  (refused without `RA_CHAT_ID`, in a follow-up's run and in read-only turns). The Lambda (`tasks.move_request`)
+  refuses a task that already delivers there, a finished follow-up and a chat no allowlisted user is in
+  (`getChatMember`), then posts **⏰ Move task here?** (Task, Summary, Now delivers to) with Confirm / Cancel in
+  that chat. Nothing changes until the owner's Confirm: the Lambda checks the tap like a task Confirm (owner only,
+  the card's text re-rendered and compared, only the Confirm label, at most a day old) and moves the schedule's
+  target to the chat the tapped card is in (`retarget`, the same rewrite as a migrated group's, with the new
+  title). The agent holds the bot token, so it could copy the card into another chat the bot is in; the owner
+  would then see it there and decide there. Cancel changes nothing. Request and tap are activity events (above),
+  the request also an `agent-tasks` trace action. No new AWS permissions.
 
 If the agent hits its usage limit, the run retries on the first logged-in `chat_fallback` agent and the
 reply says so: `⏰ t1a2b · Weekdays 09:00 (claude hit its limit, ran on codex)` then `[codex] …`. If there's
