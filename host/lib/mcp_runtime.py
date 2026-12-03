@@ -24,6 +24,9 @@ Layout (MCP_HOME, root-owned, read-only to the servers):
 Package managers run as ra-mcp (never root), with install scripts off; the result is then chowned
 to root, so the running server can't modify its own code.
 
+Chromium's sandbox (server.json "chromium_sandbox"): lib/mcp_apparmor.py loads an AppArmor userns profile for
+that one pinned binary; the unit's drop-in adds mcp_registry.CHROMIUM_SANDBOX_UNIT.
+
 Secrets: /srv/agent/secrets/mcp/<name>.env (root 600, KEY=value lines). systemd reads it as root
 (EnvironmentFile); `exec` passes on only the names the server.json lists.
 
@@ -48,7 +51,8 @@ import zipfile
 
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle (root runs install)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import mcp_registry as reg  # noqa: E402  (same directory)
+import mcp_apparmor  # noqa: E402  (same directory)
+import mcp_registry as reg  # noqa: E402
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MCP_HOME = pathlib.Path(os.environ.get("RA_MCP_HOME", "/opt/ra-mcp"))
@@ -442,6 +446,26 @@ def ensure_server(server, rt, root=RA_ROOT, home=MCP_HOME):
     return d, True
 
 
+# --- Chromium's sandbox: an AppArmor userns profile for the pinned binary -------------------------
+
+def chromium_binary(server, home=MCP_HOME):
+    """The real path of a "chromium_sandbox" server's Chromium (under its download's dir), or None."""
+    target = reg.chromium_sandbox_target(server)
+    if target is None:
+        return None
+    name, rel = target
+    return download_dir(downloads_for(server)[name][1], home) / rel
+
+
+def ensure_chromium_profile(server, home=MCP_HOME):
+    """mcp_apparmor.ensure() for a "chromium_sandbox" server's binary (removes the profile without one);
+    True if it changed (the unit then restarts)."""
+    binary = chromium_binary(server, home)
+    if binary is None:
+        return mcp_apparmor.remove(server["name"], log)
+    return mcp_apparmor.ensure(server["name"], binary, write_if_changed, log)
+
+
 def unit_text(root=RA_ROOT):
     return (root / "systemd" / UNIT_TEMPLATE).read_text().replace("@RA_ROOT@", str(root))
 
@@ -456,6 +480,8 @@ def dropin_text(server, root=RA_ROOT):
         lines.append(f"StateDirectory=ra-mcp/{server['name']}")
     if server.get("outbox"):  # readable by the agent user (e.g. screenshots for tg-send)
         lines += [f"RuntimeDirectory=ra-mcp/{server['name']}", "RuntimeDirectoryMode=0755"]
+    if server.get("chromium_sandbox"):  # Chromium's own sandbox: what it needs, nothing more (mcp_registry)
+        lines += list(reg.CHROMIUM_SANDBOX_UNIT)
     for k, v in server.get("unit", {}).items():  # only reg.UNIT_SETTINGS, checked by the registry
         lines.append(f"{k}={v}")
     if server["secrets"]:
@@ -555,8 +581,9 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
             if s["apt"]:
                 ensure_apt(s["apt"])
             _, built = ensure_server(s, rt, root, home)
+            profile = ensure_chromium_profile(s, home)
             changed = write_if_changed(SYSTEMD / f"{unit(s['name'])}.d" / "50-registry.conf", dropin_text(s, root))
-            ready.append((s, built or changed))
+            ready.append((s, built or changed or profile))
         except (OSError, RuntimeError, subprocess.CalledProcessError, urllib.error.URLError, ValueError,
                 zipfile.BadZipFile) as e:
             log(f"error: installing {s['name']} failed: {e}")
@@ -568,6 +595,7 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
     for name in stale:
         systemctl("disable", "--now", unit(name))
         shutil.rmtree(SYSTEMD / f"{unit(name)}.d", ignore_errors=True)
+        mcp_apparmor.remove(name, log)
         log(f"stopped and disabled {unit(name)} (no longer in the registry or disabled)")
         deploy_note("stopped", unit(name))
     systemctl("daemon-reload", check=True)

@@ -182,6 +182,7 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `with` | no | python only: more top-level pins locked into `requirements.txt` with the package (`["mcp==1.30.0"]`), for a server whose own code is in this directory (`"bin": "python"`, `"args": ["{files}/server.py"]`) |
 | `host_lib` | no | stdlib-only modules of `host/lib` copied next to the server's files in the build (`["sandbox_net.py"]`); part of the build's hash |
 | `downloads` | no | `{"<name>": {"arm64": {"url": "https://….zip", "sha256": "…"}, "x64": …}}`: a pinned zip (e.g. a browser), checked and unpacked once into `/opt/ra-mcp/downloads/<sha256>/` at install, as `{downloads}/<name>` (its single top folder dropped; no links, no `..`) |
+| `chromium_sandbox` | no | `"{downloads}/<name>/<path>"` (also in `args`): the server runs this Chromium with its own sandbox on. Install loads an AppArmor profile that lets only that binary create user namespaces, and the drop-in adds `RestrictNamespaces=user pid net` and `SystemCallFilter=chroot seccomp`, nothing else ([Chromium sandbox](#chromium-sandbox)) |
 | `apt` | no | Ubuntu packages it needs (shared libraries, fonts), installed by root at install |
 | `unit` | no | extra systemd settings for its unit, only `CPUQuota`, `TasksMax`, `MemoryHigh`, `IPAddressDeny` (added to the template's), `SystemCallErrorNumber` |
 | `outbox` | no | `true`: `/run/ra-mcp/<name>` as `{outbox}`, readable by the agent user (e.g. screenshots for `tg-send`); emptied when the server stops |
@@ -611,9 +612,57 @@ only: no logins, no purchases.
   [BROWSER-BOT-CHECKS.md](BROWSER-BOT-CHECKS.md).
 - **Unit limits**: `MemoryMax=700M` (`MemoryHigh=600M` throttles first), `CPUQuota=80%` (of 2 vCPUs),
   `TasksMax=512` (Chromium is many threads); Chromium gets `--renderer-process-limit=2` and a 256 MB V8
-  heap. Chromium's own sandbox is off (it needs user namespaces, which the unit forbids); the systemd
-  sandbox (its own `ra-mcp-browser` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) is the
-  boundary. `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
+  heap. `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
+- **Two sandboxes**: Chromium's own (below) around each web page, and the systemd unit (its own
+  `ra-mcp-browser` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) around the whole server.
+
+### Chromium sandbox
+
+Chromium runs with its own sandbox on (`chromium_sandbox=True`; finding M6 of the 2026-12-02 nightly review).
+Each renderer (the process that runs a page's HTML and JavaScript) is in its own user, PID and network
+namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter.
+
+- **Why namespaces, not the setuid helper**: Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`,
+  so an unconfined program gets a user namespace without capabilities and Chromium stops with "No usable
+  sandbox". Two ways out: the setuid `chrome_sandbox` helper, or an AppArmor profile that allows user
+  namespaces for this one binary (what Ubuntu ships for Google Chrome, and what `agentctl` already does for
+  bwrap). The Chrome Headless Shell zip has no `chrome_sandbox`, and a setuid helper can't work under the
+  unit's `NoNewPrivileges=yes` (dropping that would let every process in the unit gain privileges through
+  any setuid binary on the host). So: the AppArmor profile, keeping `NoNewPrivileges`.
+- **What install does** (server.json `"chromium_sandbox"`, `lib/mcp_apparmor.py` from `lib/mcp_runtime.py`): when the kernel restricts
+  user namespaces, it writes `/etc/apparmor.d/ra-mcp-browser-chromium` for the binary's real path
+  (`/opt/ra-mcp/downloads/<sha256>/chrome-headless-shell`, root-owned and sha256-pinned) and loads it with
+  `apparmor_parser`. The profile is `flags=(unconfined)` plus `userns`, nothing else, like Ubuntu's
+  `chrome` profile. A new pin rewrites it for the new path (and restarts the unit); a failed load fails that
+  server's install.
+- **What the unit loosens**, in the server's drop-in only: `RestrictNamespaces=user pid net` (the template
+  has `yes`) and `SystemCallFilter=chroot seccomp` on top of `@system-service`. That's exactly what
+  Chromium 159's sandbox uses (checked with strace): new user, PID and network namespaces for its zygote and
+  renderers, `chroot` into an empty directory, and its own seccomp filters. Mount, IPC, UTS and cgroup
+  namespaces stay refused, and everything else in the template stays as it is.
+- **Self-check, fails closed**: after every Chromium start the server reads `/proc` for its own process
+  tree (`sandbox_problem()`): every renderer must have a seccomp filter (`Seccomp: 2`) and sit in a PID
+  namespace of its own, and no process may carry a sandbox-off flag (`--no-sandbox`, `--no-zygote`,
+  `--single-process` …; the server never passes one). Otherwise it closes Chromium, logs `SANDBOX OFF: …` to
+  the journal, and every tool returns "The browser is off: Chromium's own sandbox isn't active (…)" and asks
+  the agent to tell the owner. A missing AppArmor profile gets the same answer (Chromium's own "No usable
+  sandbox"). A good start logs `Chromium started, its sandbox is on`.
+- **What a compromised renderer can reach**: nothing directly. It has no files (Chromium's broker hands it
+  only what it needs), no network of its own (an empty network namespace: no loopback, no proxy, no
+  tailnet), and its syscalls are filtered. To get further it needs a second bug: a Chromium sandbox escape
+  into the browser process, or into the network service (which on Linux runs outside the sandbox).
+- **What a sandbox escape still reaches** (the `ra-mcp-browser` user, inside the systemd sandbox): the
+  home line's credential if set up (the Mac's Tailscale address, port and proxy token, a systemd credential
+  that only this user can read; Chromium's own environment never has it, and the per-load relay password is
+  random), the budget file `home-line.json` and the outbox in the state dir (so it could spend or reset the
+  home-line budget and file approval cards, but every card still needs the owner's tap), loopback services
+  (the other MCP servers' ports, see "Loopback stays open" in [Security model](#security-model)), and public websites. Not reachable:
+  `/srv/agent`, the agent's logins and secrets, other MCP servers' state and credentials, the instance
+  metadata endpoint, private networks, and the tailnet beyond the Mac's one address. Moving the home line's
+  token out of this user's reach would mean a second unit and user for the relay; not done, since the Mac's
+  proxy keeps its own caps (5-minute window, 300 connections an hour, public destinations only).
+- **Keep it current**: a renderer bug plus a sandbox escape is the usual Chrome exploit chain, and Chrome
+  security releases fix both. Bump the pin soon after one ([Upgrade Playwright and Chromium](#upgrade-playwright-and-chromium)).
 
 ### Home line (optional)
 
@@ -685,21 +734,36 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
 - **After the deploy**: `sudo agentctl mcp status` (unit `active`, `health: ok, 7 tools`), then from a
   Telegram chat: "open https://example.com with the browser tool", "take a screenshot and send it",
   "open http://169.254.169.254/" (must be refused). `journalctl -u ra-mcp@browser -n 50` shows Chromium
-  starts/stops and proxy refusals. If Chromium dies right away, look for a missing library (add it to
+  starts/stops and proxy refusals; after the first open it must say `Chromium started, its sandbox is on`
+  (`SANDBOX OFF` or "The browser is off" means it refused: check `sudo aa-status | grep ra-mcp-browser-chromium`
+  and the install log). If Chromium dies right away, look for a missing library (add it to
   `"apt"`) or a syscall the filter blocks.
 
 ### Upgrade Playwright and Chromium
 
 Dependabot doesn't see the Chrome pin (a URL in `"downloads"`), and the MCP locks get only its security
 updates. `.github/workflows/chrome-pin.yml` runs `scripts/chrome-pin-check.py` every Monday and opens one GitHub
-issue when the pinned Chrome Headless Shell is older than the latest stable Chrome for Testing. Chrome follows
-Playwright (one Chromium revision per release), so the fix is these steps once a newer Playwright is out:
+issue when the pinned Chrome Headless Shell is older than the latest stable Chrome for Testing; fix it with the
+steps below.
+
+**After a Chrome security release** (Chrome for Testing publishes every stable build;
+`https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json` lists the newest):
+
+1. `scripts/chromium-pin.sh <version>` (laptop or host clone): downloads the arm64 Chrome Headless Shell zip from
+   Google's bucket and Playwright's CDN, checks both have the same sha256, and writes the URL and sha256 into
+   `host/mcp/servers/browser/server.json` (`downloads.chromium.arm64`, the only place the version is pinned).
+2. Put the new version and date in its `source.verified` note and in "Packages" above (a test checks they
+   name the same version as the URL).
+3. `make validate`, merge, `/deploy <sha>`: install unpacks the new zip, rewrites the AppArmor profile for its
+   path and restarts `ra-mcp@browser`. Then the checks above, including `its sandbox is on` in the journal.
+
+Stay within the major version Playwright pins (its `browsers.json`, below) for a quick fix; a newer major can
+break Playwright's protocol, so move to a newer major together with Playwright:
 
 1. Set `version`, run `scripts/mcp-lock.sh browser`.
 2. In the new wheel, `playwright/driver/package/browsers.json` names the `chromium-headless-shell`
-   `browserVersion`: point the `downloads` URL at that version
-   (`https://storage.googleapis.com/chrome-for-testing-public/<version>/linux-arm64/chrome-headless-shell-linux-arm64.zip`;
-   Playwright's own copy is `https://cdn.playwright.dev/builds/cft/<version>/linux-arm64/chrome-headless-shell-linux-arm64.zip`),
-   download it from both and check the sha256 match, put it in `sha256`.
+   `browserVersion`: run `scripts/chromium-pin.sh <that version>` (it points the `downloads` URL at
+   `https://storage.googleapis.com/chrome-for-testing-public/<version>/linux-arm64/chrome-headless-shell-linux-arm64.zip`,
+   checks it against Playwright's copy at `https://cdn.playwright.dev/builds/cft/<version>/…` and sets `sha256`).
 3. Check the zip's `deb.deps` and Playwright's Ubuntu 24.04 dependency list for new libraries (`"apt"`).
 4. `make validate`, merge, `/deploy <sha>`, then the checks above.

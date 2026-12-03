@@ -488,9 +488,15 @@ class SessionTest(unittest.TestCase):
             self.proxies.append(p)
             return p, 41234
 
+        self.sandbox = [None]  # what the sandbox check finds (None: on)
+
+        def sandbox_check():
+            out = self.sandbox[0]
+            return out() if callable(out) else out
+
         self.s = core.BrowserSession("/opt/chromium/chrome-headless-shell", self.outbox, launcher=launcher,
                                      proxy_starter=proxy_starter, clock=lambda: self.now[0],
-                                     resolver=lambda url: None)
+                                     resolver=lambda url: None, sandbox_check=sandbox_check)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -517,6 +523,8 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(launch["executable_path"], "/opt/chromium/chrome-headless-shell")
         self.assertEqual(launch["proxy"], {"server": "http://127.0.0.1:41234"})
         self.assertTrue(launch["headless"])
+        self.assertIs(launch["chromium_sandbox"], True)  # Playwright adds --no-sandbox only when this is False
+        self.assertFalse(set(launch["args"]) & set(core.SANDBOX_OFF_FLAGS))
         self.assertNotIn("user_data_dir", launch)  # launch(), not launch_persistent_context(): nothing kept
         self.assertIn("--disable-extensions", launch["args"])
         self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", launch["args"])
@@ -701,12 +709,116 @@ class SessionTest(unittest.TestCase):
     async def _boom(self):
         raise RuntimeError("Target crashed")
 
+    def test_sandbox_off_refuses_to_browse(self):
+        self.sandbox[0] = "renderer 41 has no seccomp filter"
+        for _ in range(2):  # every call tries again, and refuses again
+            out = self.call(self.s.open, "https://example.com/")
+            self.assertIn("Chromium's own sandbox isn't active (renderer 41 has no seccomp filter)", out)
+            self.assertIn("Tell the owner", out)
+            self.assertNotIn("Widget", out)
+        self.assertEqual(len(self.pws), 2)
+        self.assertTrue(all(pw.stopped and pw.browsers[0].closed for pw in self.pws))
+        self.assertIsNone(self.s.browser)
+        self.sandbox[0] = None
+        self.assertIn("Widget", self.call(self.s.open, "https://example.com/"))
+
+    def test_sandbox_check_waits_for_the_first_renderer(self):
+        answers = iter([core.NO_RENDERER, core.NO_RENDERER, None])
+        self.sandbox[0] = lambda: next(answers)
+        with mock.patch.object(core.asyncio, "sleep", mock.AsyncMock()):
+            self.assertIn("Widget", self.call(self.s.open, "https://example.com/"))
+
+        def never():
+            self.now[0] += 1  # time passes while it looks
+            return core.NO_RENDERER
+        self.call(self.s.close_tool)
+        self.sandbox[0] = never
+        with mock.patch.object(core.asyncio, "sleep", mock.AsyncMock()):
+            out = self.call(self.s.open, "https://example.com/")
+        self.assertIn(f"isn't active ({core.NO_RENDERER})", out)
+
+    def test_chromium_without_a_usable_sandbox_is_reported_as_such(self):
+        async def launch(**kw):
+            raise RuntimeError("BrowserType.launch: Target page, context or browser has been closed\n"
+                               "[pid=1][err] FATAL:zygote_host_impl_linux.cc(145)] No usable sandbox! ...")
+        async def launcher():
+            pw = FakePlaywright()
+            pw.launch = launch
+            self.pws.append(pw)
+            return pw
+        self.s.launcher = launcher
+        out = self.call(self.s.open, "https://example.com/")
+        self.assertIn("Chromium's own sandbox isn't active (Chromium found no usable sandbox at launch)", out)
+
+    def test_launch_args_never_turn_the_sandbox_off(self):
+        self.assertFalse(set(core.CHROMIUM_ARGS) & set(core.SANDBOX_OFF_FLAGS))
+        self.assertEqual(core.launch_args(), core.CHROMIUM_ARGS)
+        with self.assertRaisesRegex(core.Refused, "--no-sandbox is in the launch flags"):
+            core.launch_args([*core.CHROMIUM_ARGS, "--no-sandbox"])
+
     def test_launch_failure_is_reported(self):
         async def broken():
             raise RuntimeError("Executable doesn't exist")
         self.s.launcher = broken
         self.assertIn("Couldn't start the browser", self.call(self.s.open, "https://example.com/"))
         self.assertTrue(self.proxies[0].stopped)
+
+
+class SandboxProblemTest(unittest.TestCase):
+    """sandbox_problem() against a fake /proc: the server (pid 10) -> Playwright's driver -> Chromium."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.proc = pathlib.Path(self.tmp.name)
+        self.add(10, 1, ["python3", "server.py"])
+        self.add(11, 10, ["node", "cli.js", "run-driver"])
+        self.add(12, 11, ["/opt/c/chrome-headless-shell", "--headless", "--remote-debugging-pipe"])
+        self.add(13, 12, ["/opt/c/chrome-headless-shell --type=zygote --no-zygote-sandbox"], nspid="13")
+        self.add(14, 12, ["/opt/c/chrome-headless-shell --type=zygote"], nspid="14 1")
+        self.add(15, 14, ["/opt/c/chrome-headless-shell --type=zygote"], nspid="15 3")
+
+    def add(self, pid, ppid, argv, seccomp=0, nspid=None):
+        d = self.proc / str(pid)
+        d.mkdir(exist_ok=True)
+        (d / "status").write_text(f"Name:\tx\nPPid:\t{ppid}\nNSpid:\t{nspid or pid}\nSeccomp:\t{seccomp}\n")
+        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+    def problem(self):
+        return core.sandbox_problem(10, self.proc)
+
+    def renderer(self, pid=16, seccomp=2, nspid="16 4 1", extra=""):
+        # Chromium rewrites a child's command line into one space-separated string
+        self.add(pid, 15, [f"/opt/c/chrome-headless-shell --type=renderer --lang=en-US{extra}"], seccomp, nspid)
+
+    def test_sandboxed_renderers_pass(self):
+        self.assertEqual(self.problem(), core.NO_RENDERER)
+        self.renderer()
+        self.renderer(17)
+        self.assertIsNone(self.problem())
+        self.add(99, 1, ["/opt/c/chrome-headless-shell --type=renderer"])  # not ours: ignored
+        self.assertIsNone(self.problem())
+
+    def test_renderer_without_seccomp_or_namespaces_fails(self):
+        self.renderer(seccomp=0)
+        self.assertEqual(self.problem(), "renderer 16 has no seccomp filter")
+        self.renderer(seccomp=2, nspid="16")
+        self.assertEqual(self.problem(), "renderer 16 is not in a PID namespace of its own")
+
+    def test_a_sandbox_off_flag_anywhere_fails(self):
+        self.renderer()
+        for flag in ("--no-sandbox", "--no-zygote", "--single-process", "--disable-seccomp-filter-sandbox"):
+            with self.subTest(flag=flag):
+                self.add(12, 11, ["/opt/c/chrome-headless-shell", "--headless", flag])
+                self.assertEqual(self.problem(), f"process 12 was started with {flag}")
+        self.add(12, 11, ["/opt/c/chrome-headless-shell", "--headless"])
+        self.renderer(extra=" --no-sandbox")
+        self.assertEqual(self.problem(), "process 16 was started with --no-sandbox")
+
+    def test_vanished_processes_are_skipped(self):
+        self.renderer()
+        (self.proc / "18").mkdir()  # exited between listing and reading
+        self.assertIsNone(self.problem())
 
 
 class ServerJsonTest(unittest.TestCase):
@@ -718,6 +830,7 @@ class ServerJsonTest(unittest.TestCase):
         self.assertEqual((s["runtime"], s["transport"], s["bin"]), ("python", "http", "python"))
         self.assertEqual(s["args"][0], "{files}/server.py")
         self.assertIn("{downloads}/chromium/chrome-headless-shell", s["args"])
+        self.assertEqual(s["chromium_sandbox"], "{downloads}/chromium/chrome-headless-shell")  # its own sandbox on
         self.assertIn("{outbox}", s["args"])
         self.assertEqual(s["host_lib"], ["sandbox_net.py"])
         self.assertIn("arm64", s["downloads"]["chromium"])
@@ -732,6 +845,16 @@ class ServerJsonTest(unittest.TestCase):
         req = (BROWSER_DIR / "requirements.txt").read_text()
         self.assertIn(f"playwright=={s['version']}", req)
         self.assertIn("mcp==1.30.0", req)
+
+    def test_chromium_pin_is_in_one_place_and_named_where_people_read(self):
+        """The version is only in the downloads URL (scripts/chromium-pin.sh writes it); the notes name the same one."""
+        import json
+        import re
+        data = json.loads((BROWSER_DIR / "server.json").read_text())
+        url = data["downloads"]["chromium"]["arm64"]["url"]
+        version = re.search(r"/(\d+\.\d+\.\d+\.\d+)/linux-arm64/chrome-headless-shell-linux-arm64\.zip$", url).group(1)
+        self.assertIn(version, data["source"]["verified"])
+        self.assertIn(f"Chrome Headless Shell {version}", (ROOT / "docs/MCP.md").read_text())
 
     def test_tool_descriptions_say_untrusted(self):
         text = (BROWSER_DIR / "server.py").read_text()

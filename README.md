@@ -775,7 +775,7 @@ soon as GitHub publishes them.
 - **Terraform providers** (`.terraform.lock.hcl` in `bootstrap` and `envs/*`): one PR per provider for all of them.
 - **Chrome Headless Shell** (the browser MCP server's download) isn't visible to Dependabot:
   `.github/workflows/chrome-pin.yml` checks it weekly against stable Chrome for Testing and opens one issue when
-  it's behind (it needs a Playwright bump, docs/MCP.md "Upgrade Playwright and Chromium").
+  it's behind (`scripts/chromium-pin.sh` within Playwright's major, docs/MCP.md "Upgrade Playwright and Chromium").
 
 Merge Dependabot PRs on GitHub like any other PR, after `validate` passes: Telegram `/deploy` only deploys
 GitHub-merged commits. A PR that changes only `requirements-dev.*`, `.github/` or the Terraform lock of
