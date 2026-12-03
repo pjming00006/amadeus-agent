@@ -226,8 +226,9 @@ EOF
 #   /usr/local/bin/ra-calendar (the owner's Google Calendar; event changes only after the owner taps Approve),
 #   /usr/local/bin/ra-repo (ask for a new private GitHub repo; the wake-bot Lambda creates it after the
 #   owner taps Create, the host never holds that token) and /usr/local/bin/ra-app (the owner's apps with
-#   secrets, from owner-approved commits only; apply steps only after the owner taps Approve) and
-#   /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
+#   secrets, from owner-approved commits only; apply steps only after the owner taps Approve),
+#   /usr/local/bin/ra-github (read-only PR status of the owner's clones; root reads the GitHub
+#   credential, the agent never sees it) and /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
 #   change it; ra_common/turn.py) as root, and nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
@@ -245,7 +246,7 @@ EOF
 SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
-ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-homeline ra-turn)
+ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-github ra-homeline ra-turn)
 # ra-email's, ra-mail's, ra-drive's and ra-calendar's OAuth tokens (separate files), allowlist, rate-limit and seen
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
@@ -300,7 +301,7 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-homeline/ra-turn won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-turn won't work)"
   fi
 }
 
