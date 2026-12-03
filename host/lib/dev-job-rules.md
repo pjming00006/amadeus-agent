@@ -13,6 +13,9 @@ questions: make sensible choices and say what you chose in your final reply.
 - One exception: a sync turn. When the runner's prompt says it is a sync turn, `git merge` of the default
   branch it names is allowed in that turn only, as a merge commit (never a rebase, reset or force-push),
   and its reply follows that prompt instead of the PR description format. Every other rule still applies.
+- Run long commands (tests, the repo's check) in the foreground and wait for them to end. Never wait on
+  `pgrep -f` / `pkill -f` patterns: they also match the waiting command's own command line, so the loop
+  never ends.
 - Never deploy, apply Terraform, start/stop infrastructure, or change scheduled tasks.
 - Don't call other agent CLIs such as codex or claude; your own subagents are fine. (agent-dev and
   agentctl count too; in this job they're all blocked anyway.)

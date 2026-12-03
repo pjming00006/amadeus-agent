@@ -14,7 +14,9 @@ A job (queued with bin/agent-dev):
      the owner's fine-grained token /<name>/secrets/github-pr-token; with neither, the job reports
      a compare link instead);
   4. a reviewer session with read-only tools (provider RA_READONLY) reviews the diff and answers
-     with a JSON verdict; the review is posted on the PR;
+     with a JSON verdict; the review is posted on the PR. The verdict is read from the whole review
+     turn (provider_chat's "texts", RA_REPLY_TEXTS=1), not only its final message; with none at all
+     the same review session is asked once for just the block (lib/dev_job_review.py);
   5. on "changes", a NEW dev session (fix round N) gets a self-contained prompt: the task, the
      reviewer's findings, the commits and diffstat so far and the previous PR description; it reads
      the branch with git, commits fixes, and the branch is pushed again with an updated PR
@@ -72,6 +74,8 @@ from telegram_format import notice, shorten  # same directory
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
                         has_pr_sections, parse_review, pr_body)
+# Review turns: the verdict from the whole turn or one re-ask, posted on the PR.
+from dev_job_review import ReviewSteps, format_review  # noqa: F401  (same directory)
 # Salvage/continue helpers; re-exported for bin/agent-dev and tests (dev_jobs.parse_continue_ref, ...).
 from dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, SalvageSteps,  # noqa: F401
                               check_job_branch, continue_hint, continued_comment, continued_review_prompt,
@@ -298,8 +302,10 @@ def remove_checkouts(job, note=log):
 # both agents to read.
 DEV_RULES_FILE = RA_ROOT / "lib/dev-job-rules.md"
 REVIEW_RULES_FILE = RA_ROOT / "lib/review-rules.md"
-# Prompts of the sync steps (lib/dev_job_sync.py): the sync turn and the review of a merge resolution.
-PROMPT_FILES = {"sync": RA_ROOT / "lib/dev-job-sync.md", "review_merge": RA_ROOT / "lib/review-merge.md"}
+# Prompts of the sync steps (lib/dev_job_sync.py): the sync turn, the fix turn after a failed repo check and
+# the review of a merge resolution; and the re-ask for a review turn that ended without its verdict.
+PROMPT_FILES = {"sync": RA_ROOT / "lib/dev-job-sync.md", "check_fix": RA_ROOT / "lib/dev-job-check-fix.md",
+                "review_merge": RA_ROOT / "lib/review-merge.md", "verdict": RA_ROOT / "lib/review-verdict.md"}
 
 
 def load_rules(path, **values):
@@ -310,7 +316,7 @@ def load_rules(path, **values):
     return text
 
 
-class Runner(SalvageSteps, SyncSteps):
+class Runner(SalvageSteps, SyncSteps, ReviewSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
@@ -320,6 +326,7 @@ class Runner(SalvageSteps, SyncSteps):
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
         self.dev_rules = self.review_rules = self.review_session = None
+        self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
 
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
@@ -342,6 +349,9 @@ class Runner(SalvageSteps, SyncSteps):
     def update(self, **kw):
         self.job.update(kw)
         save_job(self.job)
+
+    def fail(self, msg):
+        raise JobError(msg)
 
     def check_cancel(self):
         if cancelled(self.job["id"]):
@@ -369,25 +379,19 @@ class Runner(SalvageSteps, SyncSteps):
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000))
 
-    def _agent_turn(self, session, text, workdir, rules, readonly, state):
-        agent = self.job["agent"]
-        extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
-                     RA_READONLY="1" if readonly else "", RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="",
-                     RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)))
-        try:
-            p = accounts.start_chat(agent, job_account(self.job), session, extra, RA_ROOT)
-        except ValueError as e:
-            raise JobError(str(e)) from None
-        # communicate() in short slices: keeps draining the pipes (a full pipe would hang the
-        # agent) while checking for cancel and the job deadline in between.
+    def wait_killable(self, p, text=None, limit=None):
+        """communicate() in short slices: keeps draining the pipes (a full pipe would hang the process)
+        while checking for cancel, the job deadline and `limit` (a time.monotonic() value) in between; the
+        process group is killed on any of them. -> (stdout, stderr), or None when `limit` passed first.
+        Cancel -> Cancelled; the job deadline -> JobError reason "timeout"."""
         pending_input = text
         while True:
             try:
-                out_s, err_s = p.communicate(input=pending_input, timeout=2)
-                break
+                return p.communicate(input=pending_input, timeout=2)
             except subprocess.TimeoutExpired:
                 pending_input = None
-            if cancelled(self.job["id"]) or time.monotonic() > self.deadline:
+            late = limit is not None and time.monotonic() > limit
+            if cancelled(self.job["id"]) or time.monotonic() > self.deadline or late:
                 os.killpg(p.pid, signal.SIGTERM)
                 try:
                     p.communicate(timeout=10)
@@ -395,8 +399,26 @@ class Runner(SalvageSteps, SyncSteps):
                     os.killpg(p.pid, signal.SIGKILL)
                     p.communicate()
                 self.check_cancel()
-                state["reason"] = "timeout"
+                if time.monotonic() <= self.deadline:
+                    return None
                 raise JobError(f"job took longer than {JOB_TIMEOUT // 60} min", reason="timeout")
+
+    def _agent_turn(self, session, text, workdir, rules, readonly, state):
+        agent = self.job["agent"]
+        # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
+        extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
+                     RA_READONLY="1" if readonly else "", RA_REPLY_TEXTS="1" if readonly else "",
+                     RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)))
+        self.last_texts = []
+        try:
+            p = accounts.start_chat(agent, job_account(self.job), session, extra, RA_ROOT)
+        except ValueError as e:
+            raise JobError(str(e)) from None
+        try:
+            out_s, err_s = self.wait_killable(p, text)
+        except JobError:
+            state["reason"] = "timeout"
+            raise
         state["out"] = out_s
         lines = [ln for ln in out_s.strip().splitlines() if ln.startswith("{")]
         if not lines:
@@ -407,6 +429,8 @@ class Runner(SalvageSteps, SyncSteps):
         if out.get("error"):  # provider_chat's "limited" flag: the usage limit (as the bridge's reply_outcome)
             state.update({"outcome": "limited"} if out.get("limited") else {"reason": "provider_error"})
             raise JobError(f"{agent} error: {out['error']}", reason="limited" if out.get("limited") else None)
+        texts = out.get("texts")
+        self.last_texts = [t for t in texts if isinstance(t, str)] if isinstance(texts, list) else []
         return out.get("session_id"), out.get("text") or ""
 
     def run(self):
@@ -505,19 +529,12 @@ class Runner(SalvageSteps, SyncSteps):
                 ask = (f"Review round {rnd} of {MAX_ROUNDS}: the dev agent pushed fixes for your findings. "
                        f"Review the whole change again (git diff {base_ref}...HEAD). Dev agent says:\n{summary}")
             ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
-            self.phase = ("review", rnd)
-            self.review_session, review = self.agent_turn(self.review_session, ask, review_dir, self.review_rules,
-                                                          readonly=True)
-            self.update(review_session=self.review_session)
-            self.note(f"review {rnd}:\n{review}")
-            result = self.post_review(rnd, review)
+            result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
             verdict = result["verdict"]
             self.update(verdict=verdict)
             if verdict == "approve":
                 self.tell(f"review {rnd} approved", emoji="✅")
                 break
-            if verdict != "changes":
-                raise JobError(f"couldn't read the reviewer's verdict in round {rnd}")
             if rnd == MAX_ROUNDS:
                 self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
                 break
@@ -542,14 +559,6 @@ class Runner(SalvageSteps, SyncSteps):
         git(self.repo_dir, "worktree", "remove", "--force", str(self.review_dir), check=False)
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
-
-    def post_review(self, rnd, review):
-        """Parse a review reply, keep it for salvage() and post it on the PR. -> the parsed review."""
-        result = parse_review(review)
-        self.result = result
-        if self.gh and self.pr_number:
-            self.gh.comment(self.pr_number, format_review(rnd, result))
-        return result
 
     def checkout_continued(self, repo_dir, gh, base, dev_dir):
         """A continued job's worktree on the existing branch (job["continues"]); returns (branch, open PR or None).
@@ -671,15 +680,6 @@ class Runner(SalvageSteps, SyncSteps):
     def cleanup(self):
         remove_checkouts(self.job, self.note)
         self.logf.close()
-
-
-# --- Reviews on the PR (PR bodies and verdict parsing: lib/dev_job_pr.py) --------
-
-def format_review(rnd, result):
-    """rnd: the review round, or "merge" for a review of a merge resolution (lib/dev_job_sync.py)."""
-    head = {"approve": "✅ Approve", "changes": "🔁 Changes requested"}.get(result["verdict"], "❓ No verdict")
-    where = "merge resolution" if rnd == "merge" else f"round {rnd}/{MAX_ROUNDS}"
-    return f"**Reviewer agent, {where}: {head}**\n\n" + format_findings(result)
 
 
 # --- Worker ------------------------------------------------------------------
