@@ -1817,7 +1817,9 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
-  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `bridge.drain` (tool `bridge`, the
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `chat.idle_notice` (tool
+  `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
+  fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
   bridge stopping: meta `running`, `interrupted`, `chat`, `task` counts and `waited_ms`; reason `interrupted` when a
   turn was still running; those turns' own events say `aborted` / `stopping`); `dev_job.check` (the runner's
   repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
@@ -2282,7 +2284,7 @@ message of its own ("Got it" that queues a sync job, recorded as your choice in 
 `chat_button_ok` accepts a `chat:` tap only when the button carries the bridge's own label for that action
 (`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
 a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
-idle`, `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+idle` (or, for New Conversation, an agent reply whose last line is the idle line `💤 Idle <n> min…`), `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
 conversations` with that number); otherwise nothing is queued and the refusal is logged. Not a MAC: the bridge runs
 as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
 but then you see what the button does. A stay tap is out of date once the owner sent another chat message
@@ -2298,18 +2300,32 @@ one current, refused while a chat turn of that chat runs or waits.
 ### Idle-conversation notice
 
 `Bridge.idle_tick()` (main loop, every 30 s, not in the first 90 s after a start so a message that woke the host
-arrives first) sends one silent message (`disable_notification`) when the current conversation's last reply is
+arrives first) shows one notice when the current conversation's last reply is
 `chat_idle_notice_minutes` old (`agent_settings`, default 30, 0 = off), the owner sent no chat message since it
 (`owner_sent`, so one that hit the usage limit or ended early counts too), nothing of that chat runs or waits, it
 has a session, and the last turn's context was at least 50k tokens (`host/lib/chat_idle.py`; unknown size:
 sent without numbers). Context ≈ prompt tokens per model call of the last turn (input + cache reads + cache
 writes / `num_turns`), cost = its `total_cost_usd`, both from the `metrics` provider_chat reports. Codex reports
 `num_turns: null` and its usage sums every model call of the turn, so its size is unknown (and its cost too):
-its notices have no numbers and the 50k skip doesn't apply. The notice is
-recorded in the chat state (`idle`: time, conversation, last reply), so a restart doesn't resend it and the next
-reply starts a new idle period. Its **New conversation** button (`chat:idlenew:<time>`) is `/new <agent>
-<account>` while all three still match, the owner sent nothing since the notice and nothing runs or waits;
-otherwise "out of date".
+its notices have no numbers and the 50k skip doesn't apply.
+
+Even a silent message (`disable_notification`) still shows a banner and a badge on the owner's phone, so the
+notice goes onto the agent's last reply instead: `editMessageText` appends one line to that reply's last part
+(`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML) and adds the
+button. Edits notify nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state:
+conversation, last reply, message id, text, html; set after an answered chat reply or "Continue with" handoff,
+which never carry buttons of their own; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
+idle" card) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
+investigation's reply came last), the reply is over 48 h old, the text would pass 4096 characters, or Telegram
+refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
+`send`, the fallback's reason code (`no_message`, `too_old`, `too_long`, `edit_failed`). The notice is
+recorded in the chat state (`idle`: time, conversation, last reply, and `msg`, the edited reply), so a restart
+doesn't resend it and the next reply starts a new idle period. Its **New conversation** button
+(`chat:idlenew:<time>`) is `/new <agent> <account>` while all three still match, the owner sent nothing since
+the notice and nothing runs or waits; otherwise "out of date". Once it's out of date, the next tick removes the
+edited reply's button (`editMessageReplyMarkup`; the idle line stays). The Lambda accepts the button under the
+card or under a message whose last line is the idle line, and on such a reply removes only the button (its
+text, sent as HTML, would lose its formatting if rewritten) and shows the result as the toast.
 
 ### How agent replies look (Markdown → Telegram HTML)
 

@@ -31,6 +31,8 @@ class ConversationTestBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.environ.__setitem__, "RA_TRACES", os.environ["RA_TRACES"])
+        os.environ["RA_TRACES"] = str(pathlib.Path(self.tmp.name) / "traces")  # this test's own trace events
         self.calls = []        # (agent, session, text)
         self.limited = set()   # agents at their limit
         self.gone = set()      # sessions the provider can't resume
@@ -507,58 +509,140 @@ class BridgeControlsTest(ConversationTestBase):
         self.say("a long topic")
         return int(self.chat()["last_reply"])
 
-    def test_idle_notice_once_after_threshold(self):
+    def idle_token(self):
+        """The newest idle notice's button token (on an edited reply, or the fallback message)."""
+        edits = [e for e in self.tg.__dict__.get("text_edits", []) if e["buttons"]]
+        sends = [s for s in self.tg.sent if s["buttons"] and s["buttons"][0][1].startswith("chat:idlenew:")]
+        data = [b[0][1] for b in [e["buttons"] for e in edits] + [s["buttons"] for s in sends]]
+        return max(data, key=lambda d: int(d.split(":")[2])).split(":")[2]
+
+    def edits(self):
+        return self.tg.__dict__.get("text_edits", [])
+
+    def traced(self):
+        """The idle notice's trace events (metadata only)."""
+        events = []
+        for f in (pathlib.Path(self.tmp.name) / "traces" / "turns").glob("*.jsonl"):
+            events += [json.loads(x) for x in f.read_text().splitlines() if '"chat.idle_notice"' in x]
+        return events
+
+    def test_idle_notice_on_the_last_reply_once_after_threshold(self):
         t0 = self.idle_chat()
+        reply = self.tg.sent[-1]
         n = len(self.tg.sent)
         self.bridge.idle_tick(t0 + 29 * 60)
-        self.assertEqual(len(self.tg.sent), n, "not yet")
+        self.assertEqual(self.edits(), [], "not yet")
         self.bridge.idle_tick(t0 + 35 * 60)
-        notice = self.tg.sent[-1]
-        self.assertEqual(notice["text"], "💤 Conversation idle\nIdle: 35 min\nContext: ~170k tokens\nLast reply: $0.62\n"
-                                         "The next message re-reads all of it: reply to keep going, or start fresh.")
-        self.assertTrue(notice["silent"])
-        self.assertEqual(notice["buttons"], [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")])
-        self.assertIsNone(cv.conv_of(self.chat(), notice["ids"][0]), "the notice isn't indexed")
+        self.assertEqual(len(self.tg.sent), n, "no new message: nothing notifies the owner")
+        self.assertEqual(self.edits(), [{"chat_id": 1, "message_id": reply["ids"][-1], "html": True,
+                                         "text": "claude: a long topic\n\n💤 Idle 35 min · context ~170k · "
+                                                 "last reply $0.62",
+                                         "buttons": [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")]}])
+        self.assertEqual(self.chat()["idle"]["msg"], reply["ids"][-1])
+        self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in self.traced()],
+                         [("ok", None, {"mode": "edit"})])
         self.bridge.idle_tick(t0 + 90 * 60)
-        self.assertEqual(len(self.tg.sent), n + 1, "one per idle period")
+        self.assertEqual((len(self.tg.sent), len(self.edits())), (n, 1), "one per idle period")
         # Persisted: a new bridge on the saved state doesn't resend.
         bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, json.loads(tb.STATE_FILE.read_text()))
         bridge.idle_tick(t0 + 120 * 60)
-        self.assertEqual(len(self.tg.sent), n + 1)
-        # The next reply starts a new idle period.
+        self.assertEqual((len(self.tg.sent), len(self.edits())), (n, 1))
+        # The next reply starts a new idle period: the old reply's button goes, the new reply gets one.
         self.say("more")
         t1 = int(self.chat()["last_reply"])
+        new_reply = self.tg.sent[-1]["ids"][-1]
         self.bridge.idle_tick(t1 + 31 * 60)
-        self.assertEqual(len(self.tg.sent), n + 3)
+        self.assertEqual(self.tg.button_edits, [(1, reply["ids"][-1], None)])
+        self.assertEqual(self.edits()[-1]["message_id"], new_reply)
+        self.assertEqual(len(self.tg.sent), n + 1, "only the reply itself was sent")
+
+    def test_idle_line_on_a_split_reply_goes_on_its_last_part(self):
+        self.tg.parts = 3
+        t0 = self.idle_chat()
+        ids = self.tg.sent[-1]["ids"]
+        self.bridge.idle_tick(t0 + 40 * 60)
+        self.assertEqual(self.edits()[-1]["message_id"], ids[-1])
+
+    def test_idle_line_is_escaped_in_an_html_reply(self):
+        t0 = self.idle_chat()
+        self.chat()["reply_msg"]["text"] = "<b>done</b>"
+        self.chat()["ctx"]["cost"] = None
+        self.bridge.idle_tick(t0 + 40 * 60)
+        self.assertEqual(self.edits()[-1]["text"], "<b>done</b>\n\n💤 Idle 40 min · context ~170k")
+
+    def assert_fallback(self, n, reason, minutes):
+        self.assertEqual(len(self.tg.sent), n + 1)
+        notice = self.tg.sent[-1]
+        self.assertTrue(notice["text"].startswith(f"💤 Conversation idle\nIdle: {minutes} min"), notice["text"])
+        self.assertTrue(notice["silent"])
+        self.assertEqual(notice["buttons"][0][0], "New Conversation")
+        self.assertIsNone(cv.conv_of(self.chat(), notice["ids"][0]), "the notice isn't indexed")
+        self.assertNotIn("msg", self.chat()["idle"], "nothing to remove later")
+        self.assertEqual(self.traced()[-1]["reason"], reason)
+        self.assertEqual(self.traced()[-1]["meta"], {"mode": "send"})
+
+    def test_fallback_silent_message_when_edit_fails(self):
+        t0 = self.idle_chat()
+        n = len(self.tg.sent)
+        self.tg.edit_ok = False
+        self.bridge.idle_tick(t0 + 35 * 60)
+        self.assertEqual(len(self.edits()), 1, "tried the edit first")
+        self.assert_fallback(n, "edit_failed", 35)
+        self.assertEqual(self.tg.sent[-1]["text"], "💤 Conversation idle\nIdle: 35 min\nContext: ~170k tokens\n"
+                         "Last reply: $0.62\nThe next message re-reads all of it: reply to keep going, or start fresh.")
+        self.assertEqual(self.tg.sent[-1]["buttons"], [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")])
+
+    def test_fallback_when_the_reply_is_unknown_too_old_or_too_long(self):
+        for reason, change, after in (("no_message", lambda c: c.pop("reply_msg"), 35 * 60),
+                                      ("no_message", lambda c: c["reply_msg"].update(reply=1), 35 * 60),
+                                      ("too_old", lambda c: None, 49 * 3600),
+                                      ("too_long", lambda c: c["reply_msg"].update(text="x" * 4080), 35 * 60)):
+            with self.subTest(reason=reason):
+                self.state.clear()
+                self.tg.__dict__.pop("text_edits", None)
+                t0 = self.idle_chat()
+                change(self.chat())
+                n = len(self.tg.sent)
+                self.bridge.idle_tick(t0 + after)
+                self.assertEqual(self.edits(), [])
+                self.assert_fallback(n, reason, after // 60)
+
+    def test_no_reply_message_kept_for_a_limited_turn(self):
+        self.limited.add("claude")
+        self.say("hi")
+        self.assertNotIn("reply_msg", self.chat())
 
     def test_no_idle_notice_for_small_new_running_or_off(self):
         t0 = self.idle_chat(tokens=20_000)
         self.bridge.idle_tick(t0 + 60 * 60)
+        self.assertEqual(self.edits(), [], "small conversation")
         self.assertNotIn("idle", " ".join(self.tg.texts()), "small conversation")
         self.state.clear()
         self.state["1"] = {"agent": "claude", "account": "main", "session": None, "last_reply": t0}
         self.bridge.idle_tick(t0 + 60 * 60)
-        self.assertNotIn("idle", " ".join(self.tg.texts()), "no session yet")
+        self.assertEqual(self.edits(), [], "no session yet")
         self.state.clear()
         t0 = self.idle_chat()
         self.bridge.running["1"] = tb.Turn("1", "chat", self.bridge.lock, 1, {})
         self.bridge.idle_tick(t0 + 60 * 60)
-        self.assertNotIn("idle", " ".join(self.tg.texts()), "a turn is running")
+        self.assertEqual(self.edits(), [], "a turn is running")
         self.bridge.running.clear()
         chat_idle.minutes = lambda cfg=None: 0
         self.bridge.idle_tick(t0 + 60 * 60)
-        self.assertNotIn("idle", " ".join(self.tg.texts()), "0 = off")
+        self.assertEqual(self.edits(), [], "0 = off")
         chat_idle.minutes = lambda cfg=None: 30
         self.bridge.idle_tick(t0 + 60 * 60)
-        self.assertIn("Idle: 60 min", self.tg.texts()[-1])
+        self.assertIn("💤 Idle 60 min", self.edits()[-1]["text"])
 
-    def test_unknown_size_sends_without_numbers(self):
+    def test_unknown_size_has_no_numbers(self):
         self.metrics = {}
         self.say("codex-like turn without usage")
         t0 = int(self.chat()["last_reply"])
         self.bridge.idle_tick(t0 + 31 * 60)
-        self.assertEqual(self.tg.texts()[-1], "💤 Conversation idle\nIdle: 31 min\nThe next message re-reads all "
-                                              "of it: reply to keep going, or start fresh.")
+        self.assertTrue(self.edits()[-1]["text"].endswith("\n\n💤 Idle 31 min"))
+        self.assertEqual(chat_idle.due(self.chat() | {"idle": None}, t0 + 31 * 60, 30),
+                         "💤 Conversation idle\nIdle: 31 min\nThe next message re-reads all "
+                         "of it: reply to keep going, or start fresh.")
 
     def test_idle_button_starts_new_conversation_same_agent_and_account(self):
         home = pathlib.Path(self.tmp.name) / "home"  # claude's alt account dir must exist for /new
@@ -569,8 +653,7 @@ class BridgeControlsTest(ConversationTestBase):
         t0 = self.idle_chat(account="alt")
         old = self.chat()["conv_id"]
         self.bridge.idle_tick(t0 + 40 * 60)
-        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
-        self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 41 * 60) * 1000)
+        self.dispatch({"command": "idle_new", "token": self.idle_token(), "text": ""}, (t0 + 41 * 60) * 1000)
         chat = self.chat()
         self.assertTrue(self.tg.texts()[-1].startswith("🆕 New conversation\nAgent: claude (alt)\n"), self.tg.texts()[-1])
         self.assertIn("Reply to an old message to go back to it.", self.tg.texts()[-1])
@@ -581,24 +664,28 @@ class BridgeControlsTest(ConversationTestBase):
     def test_stale_idle_tap(self):
         t0 = self.idle_chat()
         self.bridge.idle_tick(t0 + 40 * 60)
-        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        token = self.idle_token()
         self.say("I'm back")  # the owner kept going
         conv = self.chat()["conv_id"]
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t0 + 50 * 60) * 1000)
         self.assertIn("out of date", self.tg.texts()[-1])
         self.assertEqual(self.chat()["conv_id"], conv)
-        # /new since the notice: stale too.
+        # /new since the notice: stale too, and the next tick takes the button off that reply.
         t1 = int(self.chat()["last_reply"])
         self.bridge.idle_tick(t1 + 40 * 60)
-        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        token, mid = self.idle_token(), self.chat()["idle"]["msg"]
         self.dispatch({"text": "/new"}, (t1 + 41 * 60) * 1000)
         self.dispatch({"command": "idle_new", "token": token, "text": ""}, (t1 + 42 * 60) * 1000)
         self.assertIn("out of date", self.tg.texts()[-1])
+        self.bridge.idle_tick(t1 + 43 * 60)
+        self.assertEqual(self.tg.button_edits[-1], (1, mid, None))
+        self.bridge.idle_tick(t1 + 44 * 60)
+        self.assertEqual(self.tg.button_edits.count((1, mid, None)), 1, "once")
 
     def test_limited_message_after_the_notice_makes_the_tap_stale(self):
         t0 = self.idle_chat()
         self.bridge.idle_tick(t0 + 40 * 60)
-        token = self.tg.sent[-1]["buttons"][0][1].split(":")[2]
+        token = self.idle_token()
         self.limited.add("claude")
         self.say("I'm back", sent=(t0 + 45 * 60) * 1000)  # hits the limit: no answered reply
         conv = self.chat()["conv_id"]
@@ -615,12 +702,13 @@ class BridgeControlsTest(ConversationTestBase):
         n = len(self.tg.sent)
         self.bridge.idle_tick(t0 + 35 * 60)
         self.bridge.idle_tick(t0 + 90 * 60)
-        self.assertEqual(len(self.tg.sent), n, "the owner just wrote: not idle")
+        self.assertEqual((len(self.tg.sent), self.edits()), (n, []), "the owner just wrote: not idle")
         self.limited.clear()
         self.say("again", sent=(t0 + 91 * 60) * 1000)
         self.chat()["last_reply"] = t0 + 92 * 60  # answered a minute later (record() uses the real clock)
+        self.chat()["reply_msg"]["reply"] = t0 + 92 * 60
         self.bridge.idle_tick(t0 + 92 * 60 + 31 * 60)
-        self.assertIn("idle", self.tg.texts()[-1], "an answered reply starts a new idle period")
+        self.assertIn("💤 Idle", self.edits()[-1]["text"], "an answered reply starts a new idle period")
 
     # --- stay while the switched message's file is still downloading; /here as a caption ---
 
@@ -730,6 +818,27 @@ class TelegramSendIdsTest(unittest.TestCase):
         Fake.call = lambda self, method, **p: None
         self.assertEqual(tg.send(1, "unreachable"), [])
 
+    def test_sent_parts_and_edits(self):
+        calls = []
+
+        class Fake(telegram_api.Telegram):
+            def call(self, method, **params):
+                calls.append((method, params))
+                return {"ok": True, "result": {"message_id": 100 + len(calls)}}
+
+        tg, parts = Fake("T"), []
+        tg.send(1, "**hi**", markdown=True, sent=parts)
+        self.assertEqual(parts, [{"id": 101, "text": "<b>hi</b>", "html": True}])
+        self.assertTrue(tg.edit_text(1, 101, "<b>hi</b>\n\n💤 Idle 35 min", html=True, buttons=[("A", "a")]))
+        self.assertEqual(calls[-1], ("editMessageText", {
+            "chat_id": 1, "message_id": 101, "text": "<b>hi</b>\n\n💤 Idle 35 min", "disable_web_page_preview": True,
+            "parse_mode": "HTML", "reply_markup": {"inline_keyboard": [[{"text": "A", "callback_data": "a"}]]}}))
+        self.assertTrue(tg.edit_buttons(1, 101))
+        self.assertEqual(calls[-1], ("editMessageReplyMarkup", {"chat_id": 1, "message_id": 101,
+                                                                "reply_markup": {"inline_keyboard": []}}))
+        Fake.call = lambda self, method, **p: {"ok": False, "description": "message can't be edited"}
+        self.assertFalse(tg.edit_text(1, 101, "x"))
+
 
 class LambdaButtonsTest(unittest.TestCase):
     @classmethod
@@ -778,6 +887,19 @@ class LambdaButtonsTest(unittest.TestCase):
         self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
         self.assertEqual(len(self.queued), 3)
 
+    def test_idle_new_on_an_agent_reply_keeps_its_text(self):
+        """The idle notice appended to an agent reply (lib/chat_idle.py): the tap counts by its last line, and
+        only the button goes (rewriting the text here would lose the reply's formatting)."""
+        text = "Here's the plan:\n1. Book\n\n💤 Idle 35 min · context ~170k · last reply $0.62"
+        out = self.tap("chat:idlenew:1795954437", text=text)
+        self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("idle_new", "1795954437")])
+        self.assertEqual(json.loads(out["body"]), {"method": "editMessageReplyMarkup", "chat_id": 1, "message_id": 7,
+                                                   "reply_markup": {"inline_keyboard": []}})
+        self.assertEqual(self.api[-1], ("answerCallbackQuery", {"callback_query_id": "cb",
+                                                                "text": "🆕 Starting a new conversation…"}))
+        self.tap("chat:idlenew:1", text="Done.\n\n💤 Idle 31 min")
+        self.assertEqual(len(self.queued), 2, "the line without numbers")
+
     def test_retry_is_queued_with_a_job_id_only(self):
         self.tap("chat:retry:abc123")
         self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("retry_job", "abc123")])
@@ -796,6 +918,10 @@ class LambdaButtonsTest(unittest.TestCase):
                 ("chat:stay:12", None, "OK"),
                 ("chat:stay:12", "📅 Dentist tomorrow", None),
                 ("chat:idlenew:12", "↩️ Switched conversation", "New Conversation"),
+                ("chat:idlenew:12", "Sure.\n\n💤 Idle soon", None),
+                ("chat:idlenew:12", "💤 Idle 35 min\nTap below.", None),  # not the last line
+                ("chat:idlenew:12", "Sure.\n\n💤 Idle 35 min", "OK"),
+                ("chat:stay:12", "Sure.\n\n💤 Idle 35 min", "Stay in Previous"),
                 ("chat:go:a1b2c3d4", None, "2"),  # no line 2 on that card
                 ("chat:go:a1b2c3d4", None, "Delete"),
                 ("chat:retry:abc123", "🛠 Job ffffff failed · Other", None),
