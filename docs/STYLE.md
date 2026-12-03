@@ -71,7 +71,9 @@ Reason: the hotel should have replied by then
   fields joined with ` · `; then details indented two spaces. Titles and summaries are shown in full (only
   over ~200 characters cut at a word boundary with `…`). A list too long for one message is split between
   cards, never truncated.
-  - Example: `▶️ 12/01 19:15 · ab12cd · running 26m · review round 1/3`, then `  <full title>`.
+  - Example: `▶️ 14:44 → started 19:15 · ab12cd · running 26m · review 1/3`, then `  <full title>`.
+  - Times: `HH:MM` today, `MM/DD HH:MM` on other days (per timestamp). Jobs show queued → started (running)
+    or queued → ended (finished, with `ran 38m`); queued jobs show their queued time and `waiting 1h22m`.
 - **Status marks inside a list:** `✓` / `✗` for yes/no (the `/agent` feature table), `← current` or `▶ `
   for the current choice.
 

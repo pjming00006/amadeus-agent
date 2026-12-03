@@ -186,7 +186,8 @@ def telegram_command(text, tz_name=None):
 
 
 def jobs_summary(tz_name=None, now=None):
-    """/jobs and agent-dev list: running, queued (with their place in line), the last few finished."""
+    """/jobs and agent-dev list: running, queued (with their place in line), the last few finished (newest
+    finish first)."""
     jobs = list_jobs()
     if not jobs:
         return "🛠 Dev jobs\nNo jobs yet."
