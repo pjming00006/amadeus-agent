@@ -227,6 +227,16 @@ class FieldAndClickTest(unittest.TestCase):
                      "card 4111 1111 1111 1111 exp 12/27 cvv 123", "4111x1111y1111z1111", "４１１１１１１１１１１１１１１１"):
             self.assertTrue(core.luhn_card(text), text)
         self.assertFalse(core.luhn_card("flights SFO HNL 2026-12-02"))
+        # other digits in front of or behind the card: whole groups, or glued on
+        for text in ("1 4111 1111 1111 1111", "order 12 4111111111111111", "4111 1111 1111 1111 99",
+                     "124111111111111111", "41111111111111119", "ref 9 378282246310005", "5555555555554444 0 1",
+                     "７ ４１１１１１１１１１１１１１１１", "1 2 3 6011 1111 1111 1117"):
+            self.assertTrue(core.luhn_card(text), text)
+        # ordinary numbers stay fine: no card prefix inside a long one, no Luhn match in the groups
+        for text in ("order 12 4111111111111112", "1 4111 1111 1111 1112", "tracking 9400100000000000000000",
+                     "ISBN 978-0-306-40615-7", "call 415 555 1234 or 650 555 9876", "12345678901234567890",
+                     "2026-12-02 10:30 2 adults 1 child", "00000000000000000000000000"):
+            self.assertFalse(core.luhn_card(text), text)
         self.assertTrue(core.split_card(["4111 1111"], "1111 1111"))
         self.assertTrue(core.split_card(["4111", "1111", "1111"], "1111"))
         self.assertFalse(core.split_card(["4111", "1111", "1111"], "1112"))
