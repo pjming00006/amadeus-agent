@@ -283,7 +283,8 @@ flowchart LR
   create user namespaces; the unit allows user/PID/network namespaces, `chroot` and `seccomp` for it; the server
   checks every start and refuses to browse without it), sends all of Chromium's traffic through
   `lib/sandbox_net.py`'s proxy (public addresses, ports 80/443 only), keeps no profile, refuses password/card/login fields and buy/sign-in
-  clicks, and stops Chromium after 5 idle minutes ([MCP.md, Browser](MCP.md#browser)).
+  clicks. One Chromium, a private context per MCP session (at most 3 at once), each closed after 5 idle
+  minutes, Chromium with the last one ([MCP.md, Browser](MCP.md#browser)).
 - Registration is idempotent and removes only what it added; hand-added servers, tables and rules stay
   (a alt account sharing the main `config.toml` gets the union of both accounts' servers). It runs at
   every install and after `agentctl login`. Dev-job reviewers load no MCP servers. Tool
@@ -2900,7 +2901,7 @@ us-west-2, on-demand prices, November 2026.
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), Calendar API (`ra-calendar`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
-Running costs **$0.0386/hour**. Shared MCP servers add no AWS cost (RAM: about 140 MB for Nitan, 230 MB for Google Flights, 60 MB for the browser server idle and up to 700 MB for 5 minutes after a browser call). Monthly AWS total by how much the host is on:
+Running costs **$0.0386/hour**. Shared MCP servers add no AWS cost (RAM: about 140 MB for Nitan, 230 MB for Google Flights, 60 MB for the browser server idle and up to 1.5 GB (3 conversations' tabs) for 5 minutes after a browser call). Monthly AWS total by how much the host is on:
 
 | Usage pattern | Hours on / month | AWS / month | With Claude Pro |
 |---|---|---|---|
