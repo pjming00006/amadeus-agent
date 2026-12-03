@@ -149,8 +149,7 @@ def handle(event, headers, now=None):
     if not key:
         return refuse(503, "not_setup", repo)
     if not signature_ok(body, header, key):
-        h._secrets.pop(SECRET_NAME, None)  # rotated? read it once more
-        if not signature_ok(body, header, h.secret(SECRET_NAME)):
+        if not signature_ok(body, header, h.recheck_secret(SECRET_NAME)):  # rotated? (rate-limited re-read)
             return refuse(401, "signature", repo)
 
     facts["repo"] = repo

@@ -5,7 +5,8 @@
 # tests/test_dependabot.py checks that every lock file in the repo is listed here.
 # Not covered (manual bumps): the MCP servers' server.json pins (docs/MCP.md "Upgrading and removing"),
 # Node in host/mcp/runtimes.json, and Chrome Headless Shell (.github/workflows/chrome-pin.yml opens an
-# issue when it falls behind stable).
+# issue when it falls behind stable), the agent CLIs in host/providers/<name>/cli-pin.json
+# (.github/workflows/cli-pin.yml opens an issue when one falls behind; make cli-pin bumps it).
 version: 2
 updates:
   # pip-compile pairs (.in -> .txt): Dependabot edits the .in and re-runs pip-compile, so the .txt

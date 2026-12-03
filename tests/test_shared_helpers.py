@@ -157,7 +157,9 @@ class WakeBotHelpersTest(unittest.TestCase):
     def setUp(self):
         self.ssm = FakeSSM({"/bot/secrets/wake-token": "old", "/plain": "v"})
         self.queued, self.api = [], []
-        patches = [(h, "ssm", self.ssm), (h, "_secrets", {}), (h, "CHAT_QUEUE_URL", "https://sqs/q"),
+        self.now = 1000.0
+        patches = [(h, "ssm", self.ssm), (h, "_secrets", {}), (h, "_secret_read_at", {}), (h, "_secret_rechecked", {}),
+                   (h, "_clock", lambda: self.now), (h, "SECRETS_PREFIX", "/bot/secrets"), (h, "CHAT_QUEUE_URL", "https://sqs/q"),
                    (h, "sqs", types.SimpleNamespace(send_message=lambda **kw: self.queued.append(kw))),
                    (h, "telegram_api", lambda method, **kw: self.api.append((method, kw)) or {"ok": True})]
         for mod, k, v in patches:
@@ -176,9 +178,27 @@ class WakeBotHelpersTest(unittest.TestCase):
         self.assertTrue(h.matches_secret("new", "wake-token"))  # cached "old" dropped, read again
         n = len(self.ssm.calls)
         self.assertFalse(h.matches_secret("wrong", "wake-token"))
-        self.assertEqual(len(self.ssm.calls), n + 1)  # one re-read, no loop
+        self.assertEqual(len(self.ssm.calls), n)  # re-read moments ago: rate-limited, no SSM call
+        self.now += h.SECRET_RECHECK_SECONDS
+        self.assertFalse(h.matches_secret("wrong", "wake-token"))
+        self.assertEqual(len(self.ssm.calls), n + 1)  # one re-read per window, no loop
         self.assertFalse(h.matches_secret(None, "wake-token"))
         self.assertFalse(h.matches_secret("x", "missing-secret"))
+
+    def test_bad_secret_flood_costs_one_ssm_call_per_window(self):
+        self.assertTrue(h.matches_secret("old", "wake-token"))
+        n = len(self.ssm.calls)
+        for _ in range(100):
+            self.assertFalse(h.matches_secret("guess", "wake-token"))
+        self.assertEqual(len(self.ssm.calls), n + 1)
+
+    def test_rotated_out_secret_stops_working_after_ttl(self):
+        self.assertTrue(h.matches_secret("old", "wake-token"))
+        self.ssm.params["/bot/secrets/wake-token"] = "new"
+        self.assertTrue(h.matches_secret("old", "wake-token"))  # cached: still accepted within the TTL
+        self.now += h.SECRET_TTL
+        self.assertFalse(h.matches_secret("old", "wake-token"))
+        self.assertTrue(h.matches_secret("new", "wake-token"))
 
     def test_allowed_user_ids_keep_order(self):
         self.assertEqual(h.allowed_user_ids({"ALLOWED_USER_IDS": " 9, 3 ,,1"}), ["9", "3", "1"])

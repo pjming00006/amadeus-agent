@@ -200,6 +200,10 @@ deploy-mark: host-ids ## After a laptop deploy of a rewritten main: Telegram /de
 	$(DEPLOY_SETUP) mark $(SHA)
 
 ##@ Quality
+cli-pin: ## Pin an agent CLI's version + sha256: CLI=claude|codex [VERSION=x.y.z] (default: newest; README "Agent CLI versions")
+	@[ -n "$(CLI)" ] || { echo "usage: make cli-pin CLI=claude|codex [VERSION=x.y.z]" >&2; exit 2; }
+	$(VENV)/bin/python -I scripts/cli-pin.py pin $(CLI) $(VERSION)
+
 LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
 
 lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
