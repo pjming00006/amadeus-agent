@@ -330,12 +330,56 @@ def luhn_ok(digits):
     return total % 10 == 0
 
 
+# The common card networks' issuer prefixes (inclusive ranges, same number of digits) and their usual length:
+# Visa, Mastercard, Amex, Discover, JCB, Diners, UnionPay. Only for a card hidden inside a longer number
+# (card_inside): a window of a long number then needs a real prefix at its real length, not just Luhn (1 in 10).
+CARD_IINS = (
+    ("4", "4", (16,)), ("51", "55", (16,)), ("2221", "2720", (16,)), ("34", "34", (15,)), ("37", "37", (15,)),
+    ("6011", "6011", (16,)), ("65", "65", (16,)), ("3528", "3589", (16,)), ("36", "36", (14,)), ("62", "62", (16,)),
+)
+
+
+def card_prefix(digits):
+    """Do these (ASCII) digits start with a card network's prefix, at a length that network uses?"""
+    return any(len(digits) in lengths and low <= digits[:len(low)] <= high for low, high, lengths in CARD_IINS)
+
+
+def card_inside(digits):
+    """Is a card number somewhere inside one unbroken run of (ASCII) digits ("124111111111111111")? Every 13-19
+    digit window, but only one with a card network's prefix and length (card_prefix) that passes Luhn."""
+    if len(digits) <= 13:
+        return False
+    return any(card_prefix(digits[i:i + n]) and luhn_ok(digits[i:i + n])
+               for i in range(len(digits) - 12) for n in range(13, min(19, len(digits) - i) + 1))
+
+
+def card_in_groups(groups):
+    """Do some consecutive whole digit groups of one run ("1", "4111", "1111", "1111", "1111") make 13-19 digits
+    passing Luhn? A card with other numbers before or after it, split where the separators are."""
+    for i in range(len(groups)):
+        total = ""
+        for group in groups[i:]:
+            total += group
+            if len(total) > 19:
+                break
+            if luhn_ok(total):
+                return True
+    return False
+
+
 def luhn_card(text):
     """Does text look like a payment card number? Its digits with everything else stripped (spaces, dashes,
-    dots, slashes, letters...) and each run of digits not broken by a letter, as 13-19 digits passing Luhn."""
-    text = text or ""
-    runs = [re.sub(r"\D", "", run) for run in re.findall(r"\d[\d\W_]*\d", text)]
-    return any(luhn_ok(digits) for digits in [re.sub(r"\D", "", text), *runs])
+    dots, slashes, letters...) as 13-19 digits passing Luhn; or, in a run of digits not broken by a letter, some
+    consecutive digit groups that do (card_in_groups: "order 12 4111 1111 1111 1111"), or a card inside one
+    unbroken group of digits (card_inside: "124111111111111111")."""
+    text = re.sub(r"\d", lambda m: str(int(m.group())), text or "")  # full-width and other digits -> ASCII
+    if luhn_ok(re.sub(r"\D", "", text)):
+        return True
+    for run in re.findall(r"\d[\d\W_]*\d", text):
+        groups = re.findall(r"\d+", run)
+        if card_in_groups(groups) or any(card_inside(g) for g in groups):
+            return True
+    return False
 
 
 TYPE_HISTORY = 3  # earlier texts per field that split_card() joins with the new one

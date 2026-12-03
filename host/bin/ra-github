@@ -1,8 +1,9 @@
 #!/usr/bin/python3 -I
 """ra-github: read-only GitHub PR status for the agent (open/merged, mergeable, checks, reviews, comments).
 
-  sudo ra-github repos                              the repos it may read: clones in ~/workspace whose origin is
-                                                    github.com/<owner>/... (<owner>: the chat config's github_owner)
+  sudo ra-github repos                              the repos it may read: root's list (/srv/agent/secrets/github/repos,
+                                                    written by `agentctl clone`: make repo-add, ra-repo), only the chat
+                                                    config's github_owner's
   sudo ra-github prs REPO [--state open|closed|all] [--limit N]    the repo's PRs, newest first (default open, 30)
   sudo ra-github pr REPO NUMBER [--comments] [--files]             one PR: state, merged + merge commit, mergeable,
                                                     head/base SHAs, checks summary, reviews; --comments adds reviews,
@@ -10,12 +11,14 @@
   sudo ra-github checks REPO SHA|NUMBER             check runs + commit statuses of a commit (or of a PR's head)
   sudo ra-github compare REPO BASE HEAD             ahead/behind, commits and files between two refs
 
-REPO is a clone's directory name in ~/workspace (`remote-agent`) or its OWNER/NAME. Anything else is refused,
-including names that aren't a clone there, another owner's repo, and path tricks: the argument is only compared
-with the allowlist, never used as a path or put into a URL unchecked.
+REPO is a listed repo's NAME (`remote-agent`, its clone's directory name in ~/workspace) or its OWNER/NAME.
+Anything else is refused, including repos not on root's list, another owner's repo, and path tricks: the argument
+is only compared with the allowlist, never used as a path or put into a URL unchecked. The list is root's, not
+the agent's: nothing in ~/workspace (which the agent owns) adds a repo to it.
 
 Why root: the credential. Root reads it from SSM itself (the GitHub App's id + private key, then a read-only
-installation token scoped to the one repo; else the owner's fine-grained PR token, /<name>/secrets/github-pr-token)
+installation token scoped to the one repo; only without an App the owner's fine-grained PR token,
+/<name>/secrets/github-pr-token: a repo the App isn't installed on is refused, never read with the PR token)
 and keeps it in this process. It is never printed, never put in the agent's environment, files or argv, and never
 in errors or trace events (every line this tool prints passes redact()). The same credentials the dev-jobs worker
 uses (host/lib/devjobs/github_auth.py); this tool can't import that (root, -I), so it keeps its own small client.
@@ -122,7 +125,8 @@ from ra_common.text import block_lines, one_line, untrusted_block  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
 
 SECRETS_DIR = "/srv/agent/secrets"
-STATE = "github"                       # root-only dir under SECRETS_DIR: the per-minute rate limit
+STATE = "github"                       # root-only dir under SECRETS_DIR: the per-minute rate limit, the repo list
+REPOS_FILE = "repos"                   # in STATE: the repos it may read (written by agentctl clone, as root)
 ENV_FILE = "/etc/remote-agent/env"     # AWS_REGION, RA_NAME (written by agentctl install)
 WORKSPACE = "/srv/agent/home/workspace"
 API = "https://api.github.com"
@@ -147,7 +151,6 @@ OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
 NAME = r"(?!\.\.?(?:\.git)?$)[A-Za-z0-9._-]{1,100}"
 OWNER_RE, NAME_RE = re.compile(OWNER), re.compile(NAME)
 FULL_RE = re.compile(rf"({OWNER})/({NAME})")
-ORIGIN_RE = re.compile(rf"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)({OWNER})/({NAME}?)/?")
 REF = r"(?![-/.])(?:(?!\.\.|//)[A-Za-z0-9._/-]){1,200}(?<![/.])"  # no "..", "//", leading -/. or trailing /.
 REF_RE = re.compile(REF)
 SHA_RE = re.compile(r"[0-9a-f]{7,40}")
@@ -170,7 +173,7 @@ JWT_POST = re.compile(r"/app/installations/[0-9]{1,15}/access_tokens")
 
 RUN = {}       # this run: {"repo": "owner/name" once resolved, "requests": n}
 SECRETS = []   # every credential this run holds: redact() blanks them in anything printed
-NOTES = []     # one-line notes for stderr (e.g. the App was unavailable, the PR token was used)
+NOTES = []     # one-line notes for stderr (e.g. an SSM parameter couldn't be read)
 
 
 def path(*parts):
@@ -194,7 +197,7 @@ def keep_secret(value):
     return value
 
 
-# ---- the repo allowlist: the owner's clones in ~/workspace ----------------------------------------------------
+# ---- the repo allowlist: root's list of the owner's repos ----------------------------------------------------
 
 def chat_config():
     """The bot's /<name>/chat parameter (github_owner). Tests replace this."""
@@ -208,63 +211,26 @@ def github_owner():
     return owner
 
 
-def origin_url(config_text):
-    """url of [remote "origin"] in a .git/config (the first one), or None."""
-    section = None
-    for raw in config_text.splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            m = re.fullmatch(r'\[\s*remote\s+"origin"\s*\]', line)
-            section = "origin" if m else None
-            continue
-        if section == "origin":
-            m = re.fullmatch(r"url\s*=\s*(\S+)", line)
-            if m:
-                return m.group(1)
-    return None
-
-
-def read_git_config(dirfd, name):
-    """~/workspace/<name>/.git/config's text, read as root without following a symlink anywhere below the
-    workspace and only from a regular file (the agent owns these paths), at most 64 KB. None if it isn't one."""
-    fds = []
-    try:
-        fds.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd))
-        fds.append(os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fds[-1]))
-        fds.append(os.open("config", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fds[-1]))
-        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
-            return None
-        return os.read(fds[-1], 65536).decode("utf-8", "replace")
-    except OSError:
-        return None
-    finally:
-        for fd in fds:
-            os.close(fd)
-
-
-def workspace_repos(owner):
-    """{clone directory name: "owner/name"} for the clones in WORKSPACE whose origin is a github.com repo of
-    `owner` (case-insensitive), sorted by name."""
-    out = {}
-    try:
-        dirfd = os.open(WORKSPACE, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        return out
-    try:
-        names = sorted(os.listdir(dirfd))
-        for name in names:
-            if not NAME_RE.fullmatch(name):
-                continue
-            text = read_git_config(dirfd, name)
-            m = ORIGIN_RE.fullmatch(origin_url(text) or "") if text else None
-            if not m or m.group(1).lower() != owner.lower():
-                continue
-            repo = m.group(2)[:-4] if m.group(2).lower().endswith(".git") else m.group(2)
-            if NAME_RE.fullmatch(repo):
-                out[name] = f"{m.group(1)}/{repo}"
-    finally:
-        os.close(dirfd)
+def allowed_repos(owner):
+    """{"owner/name"} from root's list (REPOS_FILE: one OWNER/NAME per line, written only by root's
+    `agentctl clone`, i.e. `make repo-add` and ra-repo's clone of a repo the owner approved), only `owner`'s,
+    in file order. Never anything the agent can write: not ~/workspace, not a clone's .git/config."""
+    p = path(STATE, REPOS_FILE)
+    if not os.path.lexists(p):
+        return []
+    text = files.read_private(p, parent=path(STATE), limit=65536).decode("utf-8", "replace")
+    out = []
+    for line in text.splitlines():
+        line = line.strip()
+        m = FULL_RE.fullmatch(line)
+        if m and m.group(1).lower() == owner.lower() and line.lower() not in (r.lower() for r in out):
+            out.append(line)
     return out
+
+
+def has_clone(repo):
+    """Whether ~/workspace/<name> exists (only shown in `repos`; never part of the allowlist)."""
+    return os.path.isdir(os.path.join(WORKSPACE, repo.split("/", 1)[1]))
 
 
 def resolve_repo(arg):
@@ -273,11 +239,13 @@ def resolve_repo(arg):
     if not (NAME_RE.fullmatch(arg) or FULL_RE.fullmatch(arg)):
         raise Refused(f"{one_line(arg, 80)!r} isn't a repo: give a clone's directory name in ~/workspace or OWNER/NAME "
                       "(sudo ra-github repos)")
-    allowed = workspace_repos(github_owner())
-    repo = allowed.get(arg) if "/" not in arg else next(
-        (r for r in allowed.values() if r.lower() == arg.lower()), None)
-    if not repo:
-        raise Refused(f"{arg!r} isn't one of the owner's GitHub clones in ~/workspace (sudo ra-github repos)")
+    allowed = allowed_repos(github_owner())
+    key = arg.lower() if "/" in arg else None
+    repos = [r for r in allowed if (r.lower() == key if key else r.split("/", 1)[1].lower() == arg.lower())]
+    if len(repos) != 1:
+        raise Refused(f"{arg!r} isn't one of the owner's repos ra-github may read (sudo ra-github repos; the owner "
+                      "adds one with make repo-add)")
+    repo = repos[0]
     RUN["repo"] = repo
     trace(repo=repo)
     return repo
@@ -397,7 +365,7 @@ def app_token(repo, app_id, private_key):
     inst = gh("GET", f"/repos/{repo}/installation", token, kind="jwt")
     inst_id = inst.get("id") if isinstance(inst, dict) else None
     if not isinstance(inst_id, int):
-        raise Failed("the GitHub App isn't installed on this repo")
+        raise Refused(f"the GitHub App isn't installed on {repo} (README: GitHub PR status)")
     have = inst.get("permissions") if isinstance(inst.get("permissions"), dict) else {}
     want = {p: "read" for p in APP_PERMISSIONS if p in have}
     out = gh("POST", f"/app/installations/{inst_id}/access_tokens", token, kind="jwt",
@@ -408,13 +376,16 @@ def app_token(repo, app_id, private_key):
 
 
 def credential(repo):
-    """(kind "app"|"pat", token) for repo: the App's read-only installation token, else the owner's PR token."""
+    """(kind "app"|"pat", token) for repo: the App's read-only installation token when the App is set up (never
+    the PR token then: a repo the installation doesn't cover stays unread), else the owner's PR token."""
     app_id, key = ssm_secret(APP_ID_PARAM), ssm_secret(APP_KEY_PARAM)
     if app_id and key:
         try:
             return "app", app_token(repo, app_id, key)
-        except (Failed, Refused) as e:
-            NOTES.append(f"GitHub App unavailable ({redact(e)}); used the PR token")
+        except GitHubFailed as e:
+            if e.status == 404:
+                raise Refused(f"the GitHub App isn't installed on {repo} (README: GitHub PR status)") from None
+            raise
     pat = ssm_secret(PAT_PARAM)
     if pat:
         return "pat", pat
@@ -587,11 +558,11 @@ def comment_lines(head, body):
 # ---- commands -------------------------------------------------------------------------------------------------
 
 def cmd_repos():
-    allowed = workspace_repos(github_owner())
+    allowed = allowed_repos(github_owner())
     if not allowed:
-        return "(no GitHub clones of the owner in ~/workspace)", {"count": 0}
-    lines = ["Repos ra-github can read (clone in ~/workspace → GitHub):"]
-    lines += [f"{d} → {r}" for d, r in allowed.items()]
+        return "(no repos yet: the owner adds one with make repo-add)", {"count": 0}
+    lines = ["Repos ra-github can read (added with make repo-add or ra-repo):"]
+    lines += [f"{r.split('/', 1)[1]} → {r}" + ("" if has_clone(r) else " (no clone in ~/workspace)") for r in allowed]
     return "\n".join(lines), {"count": len(allowed)}
 
 

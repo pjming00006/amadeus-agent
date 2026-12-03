@@ -29,6 +29,7 @@ exactly that path as root (sudoers), next to ra-email. Its files live in /srv/ag
   mail-archive.json  archive state: first run, {Gmail message id: time archived or ignored}, recent turn and
                      heads-up times, the re-check of refused messages (RECHECK_VERSION)
   mail-refused.json  {Gmail message id: Gmail's date, fixed reason code, time checked, heads-up sent}: `refused`
+  mail-msgids.json   {sha256 of a signed Message-ID: [Gmail id that first had it, time]}, 30 days: one turn per email
 
 What changes something (mark read, labels, archive runs that did something), every refusal and every agent
 turn it queues also go to the owner's activity log (`activity --source mail`; MAIL_EVENTS: Gmail ids, fixed
@@ -49,6 +50,8 @@ Replays: DKIM proves the owner wrote a message, not that they sent it to the bot
 emailed could deliver the same bytes to the bot again). check_scope(): the note counts only if the passing
 owner-domain DKIM signature covers the Date, that Date is within 15 minutes of Gmail's internalDate, and the
 bot is in a signed To/Cc, or (only Bcc'd) the owner's text has a "Bot:" line, which alone becomes the note.
+Its single Message-ID must be signed too, and seen for the first time (replay_scope: a copy of the same email
+delivered again within the 15 minutes is a "duplicate").
 Otherwise the message is archived without a turn, the owner's text inside the banner, and listed by `refused`.
 
 API surface: every HTTP request goes through api(), which refuses anything but the token endpoint,
@@ -752,8 +755,10 @@ REFUSALS = {
     "date_unsigned": "no DKIM signature of the owner's domain covering its Date",
     "recipients_unsigned": "the bot's address in To/Cc isn't covered by the owner's DKIM signature",
     "no_marker": "the bot was only Bcc'd and the owner's text has no \"Bot:\" line",
+    "msgid_unsigned": "no single Message-ID covered by the owner's DKIM signature",
+    "duplicate": "the same email (Message-ID) arrived before: a copy sent again?",
 }
-NO_TURN = ("stale", "date_unsigned", "recipients_unsigned", "no_marker")
+NO_TURN = ("stale", "date_unsigned", "recipients_unsigned", "no_marker", "msgid_unsigned", "duplicate")
 VERIFY_CODES = (("From isn't", "not_owner"), ("no Authentication-Results", "no_auth_results"),
                 ("topmost Authentication-Results not understood", "auth_results_unreadable"),
                 ("topmost Authentication-Results isn't", "auth_results_not_google"),
@@ -797,10 +802,11 @@ GMAIL_DOMAINS = ("gmail.com", "googlemail.com")
 
 
 class Scope:
-    """check_scope()'s answer. code: None, or why no turn (a NO_TURN key); bcc: the bot isn't in To/Cc."""
+    """check_scope()'s answer. code: None, or why no turn (a NO_TURN key); bcc: the bot isn't in To/Cc;
+    key: message_key() of its signed Message-ID (None when code is set before it was read)."""
 
-    def __init__(self, code=None, bcc=False):
-        self.code, self.bcc = code, bcc
+    def __init__(self, code=None, bcc=False, key=None):
+        self.code, self.bcc, self.key = code, bcc, key
 
 
 def dkim_tags(value):
@@ -866,6 +872,16 @@ def signed_date(headers, signed):
     return dt.timestamp()
 
 
+def message_key(headers, signed):
+    """sha256 (hex) of the single Message-ID header, if the signature covers it; else None. Only the hash is
+    kept (MSGIDS_FILE): a Message-ID can name the owner's domain or mail client."""
+    values = [v for k, v in headers if k.lower() == "message-id"]
+    if "message-id" not in signed or len(values) != 1:
+        return None
+    value = "".join(unfold(values[0]).split())
+    return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest() if value else None
+
+
 def check_scope(headers, received, owner, bot):
     """Scope of a message verify() accepted (headers: the raw message's, in order; received: Gmail's
     internalDate in epoch seconds; bot: the bot account's address). A header the signature covers must
@@ -878,14 +894,61 @@ def check_scope(headers, received, owner, bot):
         return Scope("date_unsigned")
     if received is None or abs(sent - received) > FRESH_WINDOW:
         return Scope("stale")
+    key = message_key(headers, signed)
+    if key is None:
+        return Scope("msgid_unsigned")
     me, named = address_key(bot), False
     for name in ("to", "cc"):
         values = [v for k, v in headers if k.lower() == name]
         if any(me in header_addresses(v) for v in values):
             if name in signed and len(values) == 1:
-                return Scope()
+                return Scope(key=key)
             named = True
-    return Scope("recipients_unsigned") if named else Scope(bcc=True)
+    return Scope("recipients_unsigned", key=key) if named else Scope(bcc=True, key=key)
+
+
+# ---- replays inside the window: one turn per Message-ID ----------------------------------------
+# check_scope() bounds a replay to FRESH_WINDOW, but within it anyone the owner sent the email to (a merchant
+# they Cc'd the bot on) could deliver the same bytes again, each a new Gmail message. The archive remembers
+# each signed Message-ID (its hash) with the Gmail id that first had it, for MSGID_KEEP_DAYS (far longer than
+# FRESH_WINDOW); another Gmail message with the same one gets no turn ("duplicate"; archived, in `refused`).
+
+MSGIDS_FILE = "mail-msgids.json"  # {sha256 of a signed Message-ID: [Gmail id that first had it, time first seen]}
+MSGID_KEEP_DAYS = 30
+MSGID_KEEP = 5000
+
+
+def load_msgids(now):
+    """MSGIDS_FILE without entries older than MSGID_KEEP_DAYS ({} when missing or unreadable)."""
+    p = path(MSGIDS_FILE)
+    if not os.path.lexists(p):
+        return {}
+    try:
+        data = json.loads(read_private(p))
+    except ValueError:
+        return {}
+    cutoff = now - MSGID_KEEP_DAYS * 86400
+    return {k: [v[0], v[1]] for k, v in (data.items() if isinstance(data, dict) else ())
+            if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) and isinstance(v, list) and len(v) == 2
+            and isinstance(v[0], str) and MSG_ID.fullmatch(v[0]) and type(v[1]) is int and v[1] >= cutoff}
+
+
+def save_msgids(store):
+    keep = dict(sorted(store.items(), key=lambda kv: kv[1][1])[-MSGID_KEEP:])
+    write_private(path(MSGIDS_FILE), json.dumps(keep, indent=0, sort_keys=True) + "\n")
+
+
+def replay_scope(scope, msg_id, store, now=None, remember=False):
+    """scope, or Scope("duplicate") when another Gmail message already had its signed Message-ID (store:
+    load_msgids()). remember: add a new one to store (the archive; the caller saves it)."""
+    if scope is None or scope.key is None:
+        return scope
+    first = store.get(scope.key)
+    if first and first[0] != msg_id:
+        return Scope("duplicate", key=scope.key)
+    if remember and not first:
+        store[scope.key] = [msg_id, int(time.time() if now is None else now)]
+    return scope
 
 
 def bot_instruction(text):
@@ -1503,6 +1566,7 @@ def cmd_list(show_all=False, limit=20):
     owner = owner_address()
     gm = Gmail(load_config())
     seen = load_seen()
+    msgids = load_msgids(int(time.time()))
     ids = gm.list_ids(owner, SCAN)
     lines, ignored, skipped_seen, refused = [], 0, 0, []
     for msg_id in ids:
@@ -1532,7 +1596,7 @@ def cmd_list(show_all=False, limit=20):
                     ignored += 1
                     continue
                 scope = check_scope(raw_headers(msg), received_at(meta, None), owner, gm.address())
-                fwd = scoped_forward(msg, scope)[0]
+                fwd = scoped_forward(msg, replay_scope(scope, msg_id, msgids))[0]
                 sender = None if fwd.direct else fwd.sender
                 if fwd.no_turn:
                     no_turn = fwd.no_turn
@@ -1568,9 +1632,10 @@ def not_verified(msg_id, why, headers, owner, meta):
     return NotVerified(msg_id, refusal_code(why), from_address(headers) == owner, received_at(meta, None))
 
 
-def fetch_verified(gm, msg_id, owner):
-    """(meta, the parsed message, verify()'s why, check_scope()'s Scope), only if both Gmail's metadata and
-    the raw headers verify as the owner's; else NotVerified (a Refused)."""
+def fetch_verified(gm, msg_id, owner, msgids=None, now=None):
+    """(meta, the parsed message, verify()'s why, check_scope()'s Scope under replay_scope()), only if both
+    Gmail's metadata and the raw headers verify as the owner's; else NotVerified (a Refused). msgids: the
+    archive's Message-ID store, which a new one is added to (None: read it, change nothing)."""
     meta = gm.metadata(msg_id)
     ok, why = verify(meta_headers(meta), owner)
     if not ok:
@@ -1583,7 +1648,10 @@ def fetch_verified(gm, msg_id, owner):
     ok, why = verify(raw_headers(msg), owner)
     if not ok:
         raise not_verified(msg_id, why, raw_headers(msg), owner, meta)
-    return meta, msg, why, check_scope(raw_headers(msg), received_at(meta, None), owner, gm.address())
+    scope = check_scope(raw_headers(msg), received_at(meta, None), owner, gm.address())
+    if msgids is None:
+        return meta, msg, why, replay_scope(scope, msg_id, load_msgids(int(time.time())))
+    return meta, msg, why, replay_scope(scope, msg_id, msgids, now, remember=True)
 
 
 def quoted(text):
@@ -2175,6 +2243,8 @@ def cmd_archive(now=None):
         state = load_archive_state()
         backfill = not state["since"]
         seen = load_seen()
+        msgids = load_msgids(now)
+        known = dict(msgids)
         capped = turns_today(state, now) >= TURNS_PER_DAY
         ids = gm.list_ids(owner, SCAN)
         rechecked = start_recheck(gm, state, ids, now, backfill)
@@ -2184,7 +2254,7 @@ def cmd_archive(now=None):
         todo = [i for i in reversed(ids) if i not in state["done"]][:ARCHIVE_PER_RUN]
         for msg_id in todo:
             try:
-                meta, msg, why, scope = fetch_verified(gm, msg_id, owner)
+                meta, msg, why, scope = fetch_verified(gm, msg_id, owner, msgids, now)
                 entry = archive_entry(msg_id, owner, meta, msg, why, ident[3], now, scope)
             except Refused as e:  # not the owner's verified mail (or too large): never archived, not checked again
                 state["done"][msg_id] = now
@@ -2220,6 +2290,12 @@ def cmd_archive(now=None):
     if labeled or unlabeled:
         log_event("labeled", labeled=labeled, unlabeled=unlabeled)
     noted = [entries[i] for i in result["done"] if entries[i]["meta"]["turn"] == "queued"]
+    if msgids != known:
+        try:
+            save_msgids(msgids)
+        except (OSError, Failed) as e:  # unremembered, a copy could start another turn: none this run
+            error = error or Failed(f"couldn't write {path(MSGIDS_FILE)}, so no agent turn this run: {e}")
+            noted = []
     turn = None
     if noted:
         try:
