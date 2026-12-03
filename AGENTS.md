@@ -203,6 +203,9 @@ host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's hom
 laptop/home-proxy/          the Mac end of the home line: home_proxy.py (stdlib CONNECT proxy on the Mac's Tailscale
                             address only; public destinations via sandbox_net.resolve; own caps), home-proxy.sh
                             (launchd agent: make home-proxy-install|uninstall|status)
+.github/dependabot.yml      weekly Dependabot updates (pip-compile pairs, actions, Terraform locks; MCP locks
+                            security-only); .github/workflows/chrome-pin.yml + scripts/chrome-pin-check.py:
+                            weekly issue when the browser's Chrome pin is behind stable. README "Dependabot"
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
@@ -235,6 +238,9 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
   `ignore_changes` on AMI and user_data so the instance isn't rebuilt by accident.
 - **Before committing:** `make validate` (fmt, validate, shellcheck) must pass. On the agent host, run `make dev` once
   in your clone first. GitHub Actions (`.github/workflows/validate.yml`) runs the same check on every push.
+- **Dependency updates:** Dependabot PRs (`.github/dependabot.yml`) are merged by the owner on GitHub like any other
+  PR; Telegram `/deploy` only deploys GitHub-merged commits. A new lock file (pip-compile pair, `requirements*.txt`,
+  `.terraform.lock.hcl`) gets a line there (tests/test_dependabot.py checks). Actions stay pinned by commit SHA.
 - **User-visible text:** read `docs/STYLE.md` before writing or changing anything the owner sees (Telegram
   messages and buttons, agent instructions about replies, email, CLI output, commit messages, PR bodies, docs).
   It is the one source for those rules; a style change edits only that file.
