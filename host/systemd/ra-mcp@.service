@@ -20,7 +20,7 @@ Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15
 
-# Small and polite: it's a sidecar to the agents on a 2 GB box. MemoryMax is per server (drop-in).
+# Small and polite: it's a sidecar to the agents on a 4 GB box. MemoryMax is per server (drop-in).
 MemoryMax=300M
 TasksMax=64
 CPUWeight=20

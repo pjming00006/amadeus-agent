@@ -3,7 +3,7 @@
 Terraform + host scripts for an always-on agent server on AWS. Read README.md for usage.
 
 ## Requirements (owner's, don't regress)
-1. **Always on, cheap, can be switched off.** Smallest workable instance (t4g.small). `make stop` and `make start` must
+1. **Always on, cheap, can be switched off.** Smallest workable instance: t4g.medium (4 GB), for room for 2 concurrent chat sessions + a dev job + Chromium. `make stop` and `make start` must
    keep the login and workspaces (persistent data volume). No NAT gateways, load balancers or other always-billing extras.
 2. **All AWS infra goes through Terraform** in the layout below. No console-created resources.
 3. **Agent provider is swappable.** Changing `agent_provider` + `make deploy` + `make login` is the whole switch.

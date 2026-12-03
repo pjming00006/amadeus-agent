@@ -40,7 +40,7 @@ flowchart LR
     end
     ssm[("SSM Parameter Store<br/>/remote-agent/config, /chat<br/>/remote-agent-wake/secrets/*")]
     s3[("S3<br/>host/ bundle")]
-    subgraph host["modules/agent-host: EC2 t4g.small, no inbound ports"]
+    subgraph host["modules/agent-host: EC2 t4g.medium, no inbound ports"]
       rc["remote-agent.service<br/>claude remote-control"]
       bridge["remote-agent-chat.service<br/>telegram_bridge.py"]
       idle["remote-agent-idle.timer"]
@@ -496,8 +496,8 @@ put `~/.local/bin` back in front. Gaps: an absolute path that dodges the pattern
 past the stubs; Codex's sandbox then only limits what that CLI can write. Telegram chats and scheduled tasks
 get the rule only (`lib/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
-One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.small fits with the 2 GB
-swapfile `agentctl install` creates. Queue order (`dev_jobs.next_job`): sync jobs (`job["sync"]`, from the
+One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.medium (4 GB) fits with room
+to spare, plus the 2 GB swapfile `agentctl install` creates. Queue order (`dev_jobs.next_job`): sync jobs (`job["sync"]`, from the
 conflicts card's Sync tap) run before every other queued job, then the rest; oldest first within each. A
 running job is never interrupted, so a PR waiting to be synced waits only for the running job. `/jobs`
 lists the queue in that order and marks queued sync jobs `priority`. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
@@ -2803,7 +2803,7 @@ us-west-2, on-demand prices, November 2026.
 
 | Item | Rate | Bills when |
 |---|---|---|
-| EC2 t4g.small | $0.0168/h | running |
+| EC2 t4g.medium (2 vCPU / 4 GiB) | $0.0336/h | running |
 | Public IPv4 address | $0.005/h | running (released when stopped) |
 | EBS gp3, 16 GB root + 20 GB data | $0.08/GB-month = **$2.88/mo** | always |
 | Lambda, Function URL | free tier: 1M requests + 400k GB-s/month | — (uses well under 1%) |
@@ -2818,22 +2818,22 @@ us-west-2, on-demand prices, November 2026.
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), Calendar API (`ra-calendar`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
-Running costs **$0.0218/hour**. Shared MCP servers add no AWS cost (RAM: about 140 MB for Nitan, 230 MB for Google Flights, 60 MB for the browser server idle and up to 700 MB for 5 minutes after a browser call). Monthly AWS total by how much the host is on:
+Running costs **$0.0386/hour**. Shared MCP servers add no AWS cost (RAM: about 140 MB for Nitan, 230 MB for Google Flights, 60 MB for the browser server idle and up to 700 MB for 5 minutes after a browser call). Monthly AWS total by how much the host is on:
 
 | Usage pattern | Hours on / month | AWS / month | With Claude Pro |
 |---|---|---|---|
-| Always on (`idle_stop_minutes = 0`) | 730 | **≈ $19** | ≈ $39 |
-| Heavy: ~6 h/day of use + 1 h idle tail | ~210 | **≈ $7.50** | ≈ $27.50 |
-| Light: ~2 h/day of use + 1 h idle tail | ~90 | **≈ $4.80** | ≈ $24.80 |
+| Always on (`idle_stop_minutes = 0`) | 730 | **≈ $31** | ≈ $51 |
+| Heavy: ~6 h/day of use + 1 h idle tail | ~210 | **≈ $11** | ≈ $31 |
+| Light: ~2 h/day of use + 1 h idle tail | ~90 | **≈ $6.35** | ≈ $26.35 |
 | Stopped all month | 0 | **≈ $2.90** | ≈ $22.90 |
-| Each daily scheduled task that has to wake the host | +~8 | **+≈ $0.20** | |
+| Each daily scheduled task that has to wake the host | +~8 | **+≈ $0.30** | |
 
 A task that wakes the host for nothing else stops it `task_idle_stop_minutes` (10 by default) after it,
-about 15 min on per run with boot and the 5-minute check (it was ~35 h/month, ≈ $0.75, with the full idle
+about 15 min on per run with boot and the 5-minute check (it was ~35 h/month, ≈ $1.35, with the full idle
 tail; `task_idle_stop_minutes = 0` brings that back). The idle tail is `idle_stop_minutes` (60 by default)
 after the last activity. A lower value saves a little
 per wake; a higher one avoids waiting for boots. `envs/account` emails you when **total** account spend
-passes $25 and $50 in a month.
+passes $25 and $50 in a month (an always-on host alone now passes $25).
 
 ## 9. Where things live
 
