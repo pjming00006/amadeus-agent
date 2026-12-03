@@ -553,9 +553,12 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
 - **Repo check after the sync** (`check_merge`). The runner, not the agent, runs `make validate` (when the
   Makefile has that target; else it notes that there's none) in the dev worktree, at most 15 min. Fails: one
   fresh dev session with the dev rules and the end of the output (`lib/dev-job-check-fix.md`), then one more
-  run; still failing: `needs attention`. Each run's duration goes to the job log and a `dev_job.check` action
-  event. Only a merge that passed is pushed; on any failure the branch is reset to before the sync turn, so
-  nothing half-done reaches the PR. The next review prompt names the merge commit and the check's result.
+  run; still failing: `needs attention`. A pass only counts when nothing is left uncommitted in the worktree
+  (only commits are pushed); leftovers count as a failure. Each run's duration goes to the job log and a
+  `dev_job.check` action event, also for a run that a cancel or the job deadline stops. Only a merge that
+  passed is pushed. Until then, any way out of the sync (needs attention, a usage limit, a timeout, a provider
+  error or a cancel, in the sync turn, the fix turn or a check run) resets the branch to before the sync turn.
+  So salvage has nothing of it to push, and a later `--continue` can't push it either. The next review prompt names the merge commit and the check's result.
   Motivation: job 13h31h (2026-12-03) resolved 3 conflicts in 3 minutes, then lost 20 to
   `while pgrep -f "make validate"`, which matches its own command line (twice up to the 10-minute tool timeout).
   The dev and review rules now say: long commands in the foreground, no `pgrep -f`/`pkill -f` waits.
@@ -1765,7 +1768,7 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
   `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `dev_job.check` (the runner's
   repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
-  `start_failed`, `refused`/`no_check`) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
+  `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
   `error`/`no_verdict`) (tool `dev_job`).
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
