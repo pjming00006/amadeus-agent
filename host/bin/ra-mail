@@ -1824,7 +1824,7 @@ def cmd_refused(limit=20):
 # under the --attachments rules, meta.json), one line is appended to ~/mail/archive/index.jsonl, and the
 # message is marked read and labeled ra/archived (a refused one gets ra/refused and stays unread; label trouble
 # is only a WARNING). A forward with an owner's note (or the owner's own email, not a forward, with text
-# of theirs) also goes into one spool file per run for the chat bridge (lib/mail_turns.py): one proactive
+# of theirs) also goes into one spool file per run for the chat bridge (lib/chat/mail_turns.py): one proactive
 # agent turn, capped per day. No LLM here. A refused message whose From is the owner's address gets one
 # heads-up notice file in the same spool (the bridge sends it to the owner; capped per day, once per id).
 # A refused message is marked done and not checked again, except once per RECHECK_VERSION (bumped when the

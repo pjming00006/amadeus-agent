@@ -1,4 +1,4 @@
-"""Dev job Runner flow and cleanup (host/lib/dev_jobs.py). No network, no GitHub, no real agent.
+"""Dev job Runner flow and cleanup (host/lib/devjobs/dev_jobs.py). No network, no GitHub, no real agent.
 
 - Runner.run(): PR opened + review posted with a GitHub identity, compare link without one, no commits
   -> failure, at most MAX_ROUNDS reviews
@@ -20,7 +20,7 @@ import support  # (sys.path, env scrub)
 from support import FakeGitHub
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES, FakeAuth, JobHarness  # noqa: E402
 
 

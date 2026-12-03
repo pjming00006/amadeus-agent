@@ -19,9 +19,9 @@
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-JOBS_ACTIVE=/srv/agent/home/.local/state/remote-agent/jobs/ACTIVE # kept by lib/dev_jobs.py while a job runs
+JOBS_ACTIVE=/srv/agent/home/.local/state/remote-agent/jobs/ACTIVE # kept by lib/devjobs/dev_jobs.py while a job runs
 JOBS_UNIT=remote-agent-jobs.service
-CHAT_UNIT=remote-agent-chat.service # the Telegram chat bridge: up to 2 turns at once (lib/telegram_bridge.py)
+CHAT_UNIT=remote-agent-chat.service # the Telegram chat bridge: up to 2 turns at once (lib/chat/telegram_bridge.py)
 SCHEDULED=/run/systemd/shutdown/scheduled # systemd-logind's pending shutdown
 DELAY_MINUTES=1
 

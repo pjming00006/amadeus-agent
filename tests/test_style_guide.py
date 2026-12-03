@@ -6,7 +6,7 @@ import unittest
 from support import ROOT
 
 STYLE = ROOT / "docs/STYLE.md"
-POINTERS = ["AGENTS.md", "host/lib/dev-job-rules.md", "host/lib/review-rules.md", "host/lib/agent-tasks.md"]
+POINTERS = ["AGENTS.md", "host/lib/prompts/dev-job-rules.md", "host/lib/prompts/review-rules.md", "host/lib/prompts/agent-tasks.md"]
 
 
 class StyleGuideTest(unittest.TestCase):

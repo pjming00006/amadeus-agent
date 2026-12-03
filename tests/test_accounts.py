@@ -23,9 +23,9 @@ from support import LIB, ROOT, FakeTelegram
 
 support.stub_boto3()
 import accounts  # noqa: E402
-import dev_jobs  # noqa: E402
-import chat_selection as cs  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from chat import chat_selection as cs  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
 
 
@@ -512,7 +512,7 @@ class BridgeAccountTest(TempHome):
             self.assertEqual({k: calls[0][k] for k in ("action", "chat_id", "in", "at", "reason", "prompt",
                                                        "origin_kind")},
                              {"action": "followup", "chat_id": "7", "in": "2d", "at": None, "reason": "hotel",
-                              "prompt": "check mail", "origin_kind": "task"})
+                              "prompt": "check mail", "origin_kind": None})  # root's record, not RA_TASK_KIND
             with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):
                 self.assertEqual(agent_tasks.main(), 1)
             self.assertEqual(len(calls), 1, "a follow-up's run never reaches the Lambda")

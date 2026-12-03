@@ -1,5 +1,5 @@
-"""Offline tests for Telegram conversations (host/lib/conversations.py, lib/chat_idle.py,
-lib/bridge_controls.py and their use in lib/telegram_bridge.py): the registry + migration, the
+"""Offline tests for Telegram conversations (host/lib/chat/conversations.py, lib/chat/chat_idle.py,
+lib/chat/bridge_controls.py and their use in lib/chat/telegram_bridge.py): the registry + migration, the
 message_id index, reply-to-switch with its notice and "stay" button, /here, /where, fallbacks,
 pruning, the idle notice, and the Lambda's new buttons. Fake Telegram, no network, no AWS.
 """
@@ -16,12 +16,12 @@ import support
 from support import ROOT, FakeTelegram
 
 support.stub_boto3()
-import bridge_controls  # noqa: E402
-import chat_idle  # noqa: E402
-import conversations as cv  # noqa: E402
+from chat import bridge_controls  # noqa: E402
+from chat import chat_idle  # noqa: E402
+from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
-import telegram_api  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_api  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
 DAY = 86400
@@ -888,7 +888,7 @@ class LambdaButtonsTest(unittest.TestCase):
         self.assertEqual(len(self.queued), 3)
 
     def test_idle_new_on_an_agent_reply_keeps_its_text(self):
-        """The idle notice appended to an agent reply (lib/chat_idle.py): the tap counts by its last line, and
+        """The idle notice appended to an agent reply (lib/chat/chat_idle.py): the tap counts by its last line, and
         only the button goes (rewriting the text here would lose the reply's formatting)."""
         text = "Here's the plan:\n1. Book\n\n💤 Idle 35 min · context ~170k · last reply $0.62"
         out = self.tap("chat:idlenew:1795954437", text=text)

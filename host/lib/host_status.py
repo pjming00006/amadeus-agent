@@ -128,9 +128,9 @@ def idle_line(cfg, jobs_active):
 
 
 def jobs_line():
-    """Running + queued dev jobs (lib/dev_jobs.py). Returns (text, a job is running)."""
+    """Running + queued dev jobs (lib/devjobs/dev_jobs.py). Returns (text, a job is running)."""
     try:
-        import dev_jobs  # same directory; lazy so a job-module bug can't break /host
+        from devjobs import dev_jobs  # lazy so a job-module bug can't break /host
         jobs = dev_jobs.list_jobs()
         active = dev_jobs.ACTIVE_FILE.exists()
     except Exception as e:  # noqa: BLE001
@@ -144,9 +144,9 @@ def jobs_line():
 
 
 def mcp_line():
-    """"MCP: nitan active" (lib/mcp_runtime.py brief; details: agentctl mcp status)."""
+    """"MCP: nitan active" (lib/mcp_host/mcp_runtime.py brief; details: agentctl mcp status)."""
     try:
-        import mcp_runtime  # same directory; lazy so an MCP bug can't break /host
+        from mcp_host import mcp_runtime  # lazy so an MCP bug can't break /host
         return mcp_runtime.brief()
     except Exception as e:  # noqa: BLE001
         return f"MCP: unavailable ({type(e).__name__})"

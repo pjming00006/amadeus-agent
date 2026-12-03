@@ -1,5 +1,5 @@
 """Expected-run counting (host/lib/task_schedule.py) and the weekly scheduled-task report
-(host/lib/task_report.py): ok vs failed vs missing from trace files. Offline: fake `agent-tasks list`.
+(host/lib/tracing/task_report.py): ok vs failed vs missing from trace files. Offline: fake `agent-tasks list`.
 """
 
 import contextlib
@@ -18,9 +18,9 @@ import support
 
 support.stub_boto3()
 import task_alerts  # noqa: E402
-import task_report  # noqa: E402
+from tracing import task_report  # noqa: E402
 import task_schedule as ts  # noqa: E402
-import tracing  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 
 def load_lambda_tasks():
@@ -263,7 +263,7 @@ class TimerUnitTest(unittest.TestCase):
         self.assertIn("Persistent=true", timer)
         service = (support.ROOT / "host/systemd/remote-agent-task-report.service").read_text()
         self.assertIn("User=@AGENT_USER@", service)
-        self.assertIn("lib/task_report.py", service)
+        self.assertIn("lib/tracing/task_report.py", service)
         agentctl = (support.ROOT / "host/bin/agentctl").read_text()
         self.assertIn("systemctl enable --now remote-agent-task-report.timer", agentctl)
 

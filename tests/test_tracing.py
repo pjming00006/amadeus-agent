@@ -1,4 +1,4 @@
-"""Offline tests for agent tracing (lib/tracing.py, docs/ARCHITECTURE.md "Tracing").
+"""Offline tests for agent tracing (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing").
 
 - trace ids reach provider_chat as RA_TRACE_ID (chat bridge, dev jobs) and each call writes one turn event
 - turn events from a sample `claude -p --output-format json` result and a sample `codex exec --json` stream
@@ -25,14 +25,14 @@ import support
 from support import ROOT
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 import test_ra_app as tra  # noqa: E402
 import test_ra_drive as trd  # noqa: E402  (module, not names: its tests aren't collected twice)
 import test_ra_email as tre  # noqa: E402
 import test_ra_mail as trm  # noqa: E402
 import test_repo_create as trc  # noqa: E402
-import tracing  # noqa: E402
+from tracing import tracing  # noqa: E402
 from ra_common import trace as rt  # noqa: E402  (host/rootlib, put on sys.path by support)
 
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
@@ -539,7 +539,7 @@ class PruneTest(unittest.TestCase):
 
     def test_cli_runs_isolated(self):
         with tempfile.TemporaryDirectory() as tmp:
-            r = subprocess.run(["python3", "-I", str(ROOT / "host/lib/tracing.py"), "prune", "--base", tmp],
+            r = subprocess.run(["python3", "-I", str(ROOT / "host/lib/tracing/tracing.py"), "prune", "--base", tmp],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stderr)
 

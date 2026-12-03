@@ -18,8 +18,8 @@ Ways to create a task:
   - Telegram /at and /every (strict syntax, parsed here): created ENABLED, since
     the allowlisted user typed it.
   - The host's `agent-tasks` tool (the agent turning plain language into a
-    schedule): created DISABLED, and a Confirm/Cancel message goes to Telegram.
-    Only a Confirm tap from an allowlisted user enables it, and only under that message as
+    schedule): created DISABLED, and a Confirm/Cancel message goes to Telegram, in a chat
+    the owner is in (owner_in, as for move). Only a Confirm tap from the owner enables it, and only under that message as
     this Lambda rendered it (confirm_text, re-rendered from the schedule at the message's
     date) with the Confirm label: the agent holds the bot token, so it could otherwise put
     a task:on button under any message or label it anything.
@@ -28,12 +28,17 @@ Ways to create a task:
     15 min..7 days ahead, at most FOLLOWUP_MAX_PENDING waiting and FOLLOWUP_MAX_PER_DAY
     created per local day; created ENABLED with an FYI + Cancel message. Its prompt starts
     with FOLLOWUP_PREAMBLE (read/check and report only), and a run started by a follow-up
-    can't set another one (no chains: the host passes RA_TASK_KIND=followup to that run).
+    can't set another one (no chains).
+
+Signed requests (verify_signed): agent-tasks create, followup and move count only when root on the host signed
+them (`sudo ra-turn sign task`, ra_common/signed.py). Root signs nothing for a failed job's read-only
+investigation turn, no followup or move for a follow-up's run, and puts its own record of the turn in
+origin_kind; the agent user can invoke this function directly, so nothing else would stop it.
 
 Which chat: chat_id is where the task was created. A group's title is kept with the task (chat_title, from getChat
 at creation) so /tasks can say where each task delivers ("private" or the group's title, else the id). When the
 host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup: host
-lib/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
+lib/chat/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
 (chat_gone_request): Telegram's getChat decides what happened; a migrated group's task gets the new chat id
 (the schedule's target is rewritten), and every report is one activity event.
 
@@ -54,6 +59,8 @@ daily limit can count them without any other storage; such finished ones are hid
 lists and deleted once they were created before today (prune).
 """
 
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -64,7 +71,8 @@ import boto3
 
 import activity
 import handler as h
-from email_approval import AUTO_ENTITIES, normalize, tapped_labels
+import email_approval
+from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
 from tgfmt import BUTTON, notice, shorten, title_entities
 
 GROUP = os.environ.get("TASK_GROUP", "")
@@ -302,7 +310,7 @@ def get(task_id):
 
 
 def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False, account=None,
-           kind=None):
+           kind=None, nonce=None):
     """account: the login the host runs it on (the creating chat's; None = personal). The
     host checks it against the agent, so here it only has to look like a name.
     kind=FOLLOWUP: an f<hex> schedule that is kept after it ran (see the module docstring)."""
@@ -328,6 +336,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         task["chat_title"] = title
     if kind == FOLLOWUP:
         task["kind"] = FOLLOWUP
+    if nonce:
+        task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if account and account != "main":
         task["account"] = account
     params = {
@@ -547,7 +557,8 @@ def followup_time(in_value=None, at_value=None, now=None):
 
 
 def create_followup(req):
-    """agent-tasks followup: ENABLED at once (bounded instead of confirmed), FYI + Cancel to Telegram."""
+    """agent-tasks followup: ENABLED at once (bounded instead of confirmed), FYI + Cancel to Telegram. req is
+    root-signed (verify_signed), so its origin_kind is root's record of the asking turn, not the client's word."""
     if req.get("origin_kind") == FOLLOWUP:
         raise ValueError("This run was started by a follow-up, and follow-ups can't set more follow-ups "
                          "(no chains). Tell the owner instead, or use `agent-tasks create` if they asked "
@@ -581,7 +592,7 @@ def create_followup(req):
                          "Use `agent-tasks create` instead (the owner confirms it).")
     task_id = create(chat_id, user_id, req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
                      f"Follow-up: {reason}", expr, enabled=True, account=req.get("account") or None,
-                     kind=FOLLOWUP)
+                     kind=FOLLOWUP, nonce=req.get("nonce"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
@@ -630,7 +641,7 @@ def as_dict(s, t, now=None):
 def active_since(s):
     """When an enabled task was switched on (ISO, local): its last change, i.e. the Confirm tap (an
     agent-tasks task: only Confirm changes it), else its creation (/at, /every, follow-ups). The host's
-    weekly report (lib/task_report.py) counts expected runs from here. None while pending/cancelled."""
+    weekly report (lib/tracing/task_report.py) counts expected runs from here. None while pending/cancelled."""
     when = s.get("LastModificationDate") or s.get("CreationDate")
     return when.astimezone(tz()).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
 
@@ -718,7 +729,7 @@ CONV_ID = re.compile(r"[0-9a-f]{8}")
 
 def request_origin(req):
     """The asking chat conversation for the activity log ("conv", "chat", "account"), so the host's chat bridge
-    can tell that conversation about the owner's Confirm/Cancel (host/lib/chat_decisions.py). Well-formed
+    can tell that conversation about the owner's Confirm/Cancel (host/lib/chat/chat_decisions.py). Well-formed
     values only; a routing hint, nothing more."""
     out = {}
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
@@ -730,15 +741,66 @@ def request_origin(req):
     return out
 
 
+# --- Root-signed requests (host: ra_common/signed.py, `sudo ra-turn sign task`) -----------------------------
+# The host's agent user can invoke this function itself, so agent-tasks' own checks stop nothing. create, followup
+# and move count only when root on the host signed them: root signs nothing for a read-only turn (a failed job's
+# investigation) and no followup/move for a follow-up's run, and sets origin_kind from its own record of the
+# turn. Shared approval key (email_approval.approval_key), own signing domain. list, chats, cancel and chat_gone
+# stay unsigned.
+SIGN_DOMAIN = "ra-tasks-request/v1"
+SIGNED_ACTIONS = ("create", FOLLOWUP, "move")
+REQUEST_TTL = 300  # ra_common.signed.TASK_TTL
+UNSIGNED = ("Not signed by the host's root, so not done: run it with agent-tasks (which asks `sudo ra-turn sign`). "
+            "A failed job's investigation turn can't ask for this, and a follow-up's run can't set follow-ups "
+            "or move tasks.")
+
+
+def canonical(obj):
+    """Same as ra_common.signed.canonical() on the host (tests/test_wake_bot_signed_requests.py)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def request_mac(key, body):
+    return hmac.new(key, f"{SIGN_DOMAIN}\n{canonical(body)}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_signed(req, now=None):
+    """ValueError unless req carries root's valid, unexpired signature over all of it, with a nonce no task has
+    used yet (create/followup)."""
+    key = email_approval.approval_key()
+    if key is None:
+        raise ValueError("The approval key isn't set up (make email-approval-key), so signed requests can't be "
+                         "checked.")
+    sig = req.get("sig")
+    body = {k: v for k, v in req.items() if k != "sig"}
+    if not (isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{64}", sig)
+            and hmac.compare_digest(sig, request_mac(key, body))):
+        raise ValueError(UNSIGNED)
+    now = int(now_local().timestamp()) if now is None else now
+    if not (body.get("v") == 1 and type(body.get("exp")) is int and now < body["exp"] <= now + REQUEST_TTL + 60):
+        raise ValueError("The signed request expired; run agent-tasks again.")
+    nonce = body.get("nonce")
+    if not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)):
+        raise ValueError(UNSIGNED)
+    if body.get("action") in ("create", FOLLOWUP) and any(t.get("nonce") == nonce for _, t in list_all()):
+        raise ValueError("This signed request was used already; run agent-tasks again.")
+    return req
+
+
 def run_request(req):
     try:
         action = req.get("action")
+        if action in SIGNED_ACTIONS:
+            verify_signed(req)
         if action == "create":
-            chat_id = int(req["chat_id"])
+            chat_id = int(chat_id_of(req.get("chat_id"), "No chat to confirm in."))
+            if not owner_in(chat_id):
+                raise ValueError("The owner isn't in this chat (or Telegram didn't say), so a task can't be "
+                                 "created here.")
             expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
             task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
                              req.get("summary"), expr, req.get("until"), enabled=False,
-                             account=req.get("account") or None)
+                             account=req.get("account") or None, nonce=req.get("nonce"))
             d = as_dict(*get(task_id))
             warning = mismatch_warning(d["summary"], d["schedule"])
             h.telegram_send(chat_id, confirm_text(d, warning),
@@ -776,7 +838,7 @@ GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "deci
 
 def chat_gone_request(req):
     """The bridge couldn't use a stored chat and sent to the owner's private chat or a migrated group's new id
-    (host lib/chat_delivery.py). The host's word is only the agent user's claim, so Telegram decides (getChat on
+    (host lib/chat/chat_delivery.py). The host's word is only the agent user's claim, so Telegram decides (getChat on
     that chat): a group that became a supergroup moves the task's schedule to the new id; a chat Telegram can't use
     either is recorded as gone (actor system); one Telegram still knows (the bot may only have lost the right to
     post) as the agent's report. One activity event each; nothing else changes."""
@@ -830,10 +892,10 @@ def owner_in(chat_id):
     return False
 
 
-def chat_id_of(value):
+def chat_id_of(value, missing="No current chat: `agent-tasks move` only works in a Telegram chat turn."):
     v = str(value if value is not None else "").strip()
     if not re.fullmatch(r"-?[0-9]{1,20}", v):
-        raise ValueError("No current chat: `agent-tasks move` only works in a Telegram chat turn.")
+        raise ValueError(missing)
     return v
 
 
@@ -890,7 +952,7 @@ def is_move_message(msg, data, task_id, t):
 
 
 def handle_move_callback(cq, verb, task_id):
-    """Confirm (task:mv) / Cancel (task:mvno) on a move card; owner-only (handle_callback checked the user)."""
+    """Confirm (task:mv) / Cancel (task:mvno) on a move card; the owner's only (handle_callback checked is_owner)."""
     user_id, msg, chat_id = h.callback_parts(cq)
     source = "followup" if is_followup_id(task_id) else "task"
 
@@ -1000,7 +1062,8 @@ def summary_of(task_id):
 
 def handle_callback(cq):
     """Confirm/Cancel buttons on a pending task, Cancel on a follow-up (f<hex>: never "on"), Confirm/Cancel on a
-    move card (task:mv / task:mvno: handle_move_callback)."""
+    move card (task:mv / task:mvno: handle_move_callback). Only the owner's taps count (email_approval.is_owner:
+    the first allowlisted user), as for every other approval."""
     user_id, msg, chat_id = h.callback_parts(cq)
     m = re.fullmatch(r"task:(on|del|mv|mvno):([tf][0-9a-f]{4})", cq.get("data") or "")
     task_id = m[2] if m else None
@@ -1010,8 +1073,8 @@ def handle_callback(cq):
         activity.record("followup" if is_followup_id(task_id) else "task", verb, outcome, task_id, h.who(user_id),
                         summary_of(task_id) if outcome in ("confirmed", "cancelled") else "", {"reason": reason})
 
-    if user_id not in h.ALLOWED_USER_IDS or not m or (m[1] == "on" and is_followup_id(m[2])):
-        record("refused", "not allowed")
+    if not is_owner(user_id) or not m or (m[1] == "on" and is_followup_id(m[2])):
+        record("refused", "not the owner" if m and not is_owner(user_id) else "not allowed")
         return h.answer_ok(cq, "Not allowed.")
     action = m[1]
     if action in ("mv", "mvno"):

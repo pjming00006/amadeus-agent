@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude Code tool trace hook: one tool event per tool call (lib/tracing.py, docs/ARCHITECTURE.md "Tracing").
+"""Claude Code tool trace hook: one tool event per tool call (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing").
 
   tool_hook.py hook                    one of EVENTS below (JSON on stdin)
   tool_hook.py install SETTINGS.json   add the hooks to the account's settings.json (idempotent;
@@ -50,8 +50,8 @@ AGENT_TOOLS = {"Task", "Agent"}
 
 def _tracing():
     sys.path.insert(0, str(HERE.parent.parent / "lib"))
-    import tool_markers
-    import tracing
+    from tracing import tool_markers
+    from tracing import tracing
     return tracing, tool_markers
 
 

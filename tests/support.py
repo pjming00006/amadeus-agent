@@ -12,12 +12,14 @@
 - lib/task_alerts.py: state files -> a temporary dir; send_email/list_tasks never run the real
   `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
   bridge test used to email the owner from every `make validate` on the host)
-- lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
-- lib/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
+- lib/chat/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
+- lib/devjobs/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
-- lib/dev_chat.py (the /devchat setting) and lib/chat_titles.py (group titles seen) -> a temporary dir
-- ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/turn_record.record never runs the real
-  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner
+- lib/chat/dev_chat.py (the /devchat setting) and lib/chat/chat_titles.py (group titles seen) -> a temporary dir
+- ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
+  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign() and check_job() run
+  ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would read it), and
+  signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY)
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
@@ -54,14 +56,14 @@ for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_D
              "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND"):
     os.environ.pop(_var, None)
 
-# Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/dev_jobs.py
+# Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/devjobs/dev_jobs.py
 # ensure_cli_guard): drop it, so provider_chat tests see the same flags everywhere and the
 # `codex execpolicy` test finds the real CLI (a local policy check, not an agent turn).
 _guard = os.environ.pop("RA_CLI_GUARD", None)
 if _guard:
     os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep) if d != _guard)
 
-# Trace events (lib/tracing.py) from code under test go to a throwaway dir, never /srv/agent/traces.
+# Trace events (lib/tracing/tracing.py) from code under test go to a throwaway dir, never /srv/agent/traces.
 TRACES = tempfile.mkdtemp(prefix="ra-traces-")
 atexit.register(shutil.rmtree, TRACES, True)
 os.environ["RA_TRACES"] = TRACES
@@ -78,7 +80,7 @@ ra_common.activity.ACTIVITY_OWNER = os.geteuid()  # the reader trusts files the 
 # Root's turn records (ra_common.turn): a throwaway dir that doesn't exist yet, so no test sees a live record of
 # the host (e.g. `make validate` from inside a read-only turn). The bridge's `sudo ra-turn begin` is recorded here.
 import ra_common.turn  # noqa: E402
-import turn_record  # noqa: E402
+from tracing import turn_record  # noqa: E402
 
 TURNS = tempfile.mkdtemp(prefix="ra-turns-")
 atexit.register(shutil.rmtree, TURNS, True)
@@ -95,6 +97,49 @@ def _record(kind, pid, run=None):
 
 
 turn_record.record = _record
+
+# Root's signatures (ra_common.signed, `sudo ra-turn sign/check`): in-process with a test key.
+import ra_common.signed  # noqa: E402
+
+SIGN_KEY = bytes(range(32))
+SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
+_real_sign, _real_check_job = turn_record.sign, turn_record.check_job
+
+
+def _sign(what, obj, run=None):
+    if run is not None:
+        return _real_sign(what, obj, run)
+    import time
+    try:
+        kind = ra_common.turn.kind_of()
+        if what == "task":
+            return ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time()), None, False
+        return ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time()), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+    except ra_common.Failed as e:
+        return None, str(e), False
+
+
+def _check_job(job, run=None):
+    if run is not None:
+        return _real_check_job(job, run)
+    import time
+    try:
+        jid = ra_common.signed.check_job(SIGN_KEY, job, int(time.time()), SIGNED_JOBS)
+    except ra_common.Refused as e:
+        return None, str(e), True
+    SIGNED_JOBS[jid] = int(time.time())
+    return True, None, False
+
+
+turn_record.sign, turn_record.check_job = _sign, _check_job
+
+
+def signed_task(req, kind=None, now=None):
+    """A task request as root would sign it for a turn of `kind` at `now` (for the Lambda's tests)."""
+    import time
+    return ra_common.signed.sign_task(SIGN_KEY, req, kind, time.time() if now is None else now)
 
 
 @contextlib.contextmanager
@@ -157,7 +202,7 @@ atexit.register(shutil.rmtree, MAIL_TURNS, True)
 
 
 def _isolate_mail_turns():
-    import mail_turns  # host/lib
+    from chat import mail_turns  # host/lib
 
     mail_turns.SPOOL = MAIL_TURNS / "spool"
     mail_turns.DONE = MAIL_TURNS / "mail-turns.json"
@@ -170,7 +215,7 @@ atexit.register(shutil.rmtree, JOB_FAILURES, True)
 
 
 def _isolate_job_failures():
-    import job_failures  # host/lib
+    from devjobs import job_failures  # host/lib
 
     job_failures.SPOOL = JOB_FAILURES / "spool"
     job_failures.DONE = JOB_FAILURES / "job-failures.json"
@@ -183,10 +228,10 @@ atexit.register(shutil.rmtree, CHAT_FILES, True)
 
 
 def _isolate_chat_files():
-    """lib/dev_chat.py's setting and lib/chat_titles.py's cache: never the host's (a dev chat the owner set
+    """lib/chat/dev_chat.py's setting and lib/chat/chat_titles.py's cache: never the host's (a dev chat the owner set
     would send test jobs' messages elsewhere)."""
-    import chat_titles  # host/lib
-    import dev_chat  # host/lib
+    from chat import chat_titles  # host/lib
+    from chat import dev_chat  # host/lib
 
     dev_chat.STATE = CHAT_FILES / "dev-chat.json"
     chat_titles.STATE = CHAT_FILES / "chat-titles.json"
@@ -197,7 +242,7 @@ _isolate_chat_files()
 
 
 def _isolate_chat_decisions():
-    import chat_decisions  # host/lib: any Bridge with an owner reads decisions after each poll
+    from chat import chat_decisions  # host/lib: any Bridge with an owner reads decisions after each poll
 
     chat_decisions.DONE = JOB_FAILURES / "decisions.json"
 
@@ -422,8 +467,8 @@ class FakeGitHub:
     by_head = {}  # branch -> PR json
     comment_text = None
     fail_comments = False
-    open_list = []  # open_prs() (lib/pr_sync.py)
-    ready_times = {}  # PR number -> ready_for_review_times() (lib/pr_sync.py)
+    open_list = []  # open_prs() (lib/devjobs/pr_sync.py)
+    ready_times = {}  # PR number -> ready_for_review_times() (lib/devjobs/pr_sync.py)
     last = None
 
     def __init__(self, auth=None, repo="owner/repo", fail_body=None):

@@ -1,10 +1,10 @@
-"""Scheduled-task failure emails (bridge) and the state the weekly report shares (lib/task_report.py).
+"""Scheduled-task failure emails (bridge) and the state the weekly report shares (lib/tracing/task_report.py).
 
 The chat bridge's run_task makes one Run per scheduled task or follow-up run. When the run doesn't
 succeed (every "❌ Not run": agent not available, usage limit with no fallback, fallback limited too; or
 a turn the trace marks "error": start_failed, timeout, provider_error such as a logged-out account), the
 Telegram notice goes out first, then Run.failed() emails the owner on a background thread. So does a run
-whose chat is gone (group deleted, bot removed: lib/chat_delivery.py sent the result to the owner's private
+whose chat is gone (group deleted, bot removed: lib/chat/chat_delivery.py sent the result to the owner's private
 chat instead; Run.chat_gone), with what the owner can do about it (/cancel, create it again elsewhere):
 
   sudo -n ra-email --subject "[remote-agent] ❌ Task t1a2b failed: <summary>" --body-file <file>
@@ -206,10 +206,10 @@ class Run:
         return self.fallback[2]
 
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
-        """The "❌ Not run" Telegram notice (lib/chat_delivery.py: a gone chat's goes to the owner's), then the
+        """The "❌ Not run" Telegram notice (lib/chat/chat_delivery.py: a gone chat's goes to the owner's), then the
         failure email."""
-        import chat_delivery  # same directory; lazy: the report doesn't need it
-        from telegram_format import notice  # same directory
+        from chat import chat_delivery  # lazy: the report doesn't need it
+        from chat.telegram_format import notice
         sent = chat_delivery.send(tg, chat_id, notice(label, "❌ Not run", ("Reason", reason), *extra), self.owner,
                                   (self.kind, self.task_id))
         self.failed(reason, trace, gone=sent if sent.reason and not sent.moved_to else None)

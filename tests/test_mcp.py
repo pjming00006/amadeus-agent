@@ -1,7 +1,7 @@
 """Offline tests for the shared MCP servers (docs/MCP.md): the registry (host/mcp/servers,
-lib/mcp_registry.py), account registration (lib/mcp_sync.py + providers/*/mcp.py) for both
+lib/mcp_host/mcp_registry.py), account registration (lib/mcp_host/mcp_sync.py + providers/*/mcp.py) for both
 providers and both accounts in a temporary HOME, and the runtime's command/unit/drop-in
-(lib/mcp_runtime.py). No network, no systemd, no root.
+(lib/mcp_host/mcp_runtime.py). No network, no systemd, no root.
 
 Run: make test   (or: python -m unittest discover -s tests)
 """
@@ -21,10 +21,10 @@ from unittest import mock
 
 import support
 from support import ROOT
-import mcp_apparmor  # noqa: E402
-import mcp_registry as reg  # noqa: E402
-import mcp_runtime as rt  # noqa: E402
-import mcp_sync  # noqa: E402
+from mcp_host import mcp_apparmor  # noqa: E402
+from mcp_host import mcp_registry as reg  # noqa: E402
+from mcp_host import mcp_runtime as rt  # noqa: E402
+from mcp_host import mcp_sync  # noqa: E402
 
 HOST = ROOT / "host"
 LOCK_INTEGRITY = "sha512-AAAA"
@@ -1050,7 +1050,7 @@ class RuntimeTest(TempRoot):
         for line in ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
                      "PrivateTmp=yes", "MemoryMax=", "Restart=on-failure", "CapabilityBoundingSet=",
                      "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
-                     "ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i"):
+                     "ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_host/mcp_runtime.py exec %i"):
             self.assertIn(line, text)
         self.assertRegex(text, r"InaccessiblePaths=.*/srv/agent")
         self.assertNotIn("User=agent", text)
@@ -1099,7 +1099,7 @@ class WiringTest(unittest.TestCase):
         text = (HOST / "bin/agentctl").read_text()
         self.assertIn("ensure_mcp\n", text.split("cmd_install()", 1)[1].split("\n}\n", 1)[0])
         self.assertIn("mcp) cmd_mcp", text)
-        self.assertIn('python3 -I "$1/lib/mcp_sync.py" sync', text)
+        self.assertIn('python3 -I "$1/lib/mcp_host/mcp_sync.py" sync', text)
 
     def test_login_registers_the_new_account(self):
         login = (HOST / "bin/agentctl").read_text().split("cmd_login()", 1)[1].split("\n}\n", 1)[0]
@@ -1124,11 +1124,11 @@ class WiringTest(unittest.TestCase):
 
     def test_dev_jobs_are_told_mcp_output_is_data(self):
         support.stub_boto3()
-        import dev_jobs  # noqa: PLC0415
+        from devjobs import dev_jobs  # noqa: PLC0415
         self.assertIn("MCP tools included", dev_jobs.DEV_RULES_FILE.read_text())
 
     def test_agents_are_told_mcp_output_is_data(self):
-        text = (HOST / "lib/agent-tasks.md").read_text()
+        text = (HOST / "lib/prompts/agent-tasks.md").read_text()
         self.assertIn("MCP", text)
         self.assertIn("mcp__nitan__", text)
         self.assertIn("mcp__seats-aero__", text)

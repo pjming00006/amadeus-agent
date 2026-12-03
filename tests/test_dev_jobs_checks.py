@@ -1,5 +1,5 @@
 """Dev jobs: the runner's repo check after a sync turn, and the reviewer's verdict read from the whole review turn
-(host/lib/dev_job_sync.py check_merge/run_check, dev_jobs.Runner.review_turn, dev_job_pr.find_review, the
+(host/lib/devjobs/dev_job_sync.py check_merge/run_check, dev_jobs.Runner.review_turn, dev_job_pr.find_review, the
 providers' "texts" with RA_REPLY_TEXTS=1). Real git and make against a local bare "origin"; fake GitHub,
 Telegram and agent turns (test_dev_jobs_salvage.GitJobTest).
 
@@ -25,9 +25,9 @@ import support
 from support import ROOT
 
 support.stub_boto3()
-import dev_job_pr  # noqa: E402
-import dev_job_sync  # noqa: E402
-import dev_jobs  # noqa: E402
+from devjobs import dev_job_pr  # noqa: E402
+from devjobs import dev_job_sync  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, jsonl, provider_call  # noqa: E402
 from test_dev_jobs_salvage import LIMITED, TIMEOUT, GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402

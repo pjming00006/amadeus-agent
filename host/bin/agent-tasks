@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-tasks: let the agent schedule, list and cancel tasks for the Telegram user.
 
-Any agent with a shell tool can run it (see host/lib/agent-tasks.md, which the
+Any agent with a shell tool can run it (see host/lib/prompts/agent-tasks.md, which the
 chat bridge hands to the agent). It asks the wake-bot Lambda to do the work;
 new tasks are created disabled and only start after the user taps Confirm in
 Telegram. The exception is `followup`: a bounded one-time check-back (15 min..7 days
@@ -22,8 +22,10 @@ followup: a one-time check-back the agent sets for itself. No Confirm: it's acti
 and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
 ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
-may only list. Both checks read root's record of the turn (lib/turn_record.py, `ra-turn`), so unsetting
-RA_TASK_KIND doesn't get around them.
+may only list. Both checks read root's record of the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting
+RA_TASK_KIND doesn't get around them, and calling the Lambda directly doesn't either: create, followup and
+move go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
+kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
 
 chats: the chats the bot knows (the owner's private chat, groups the host has seen a turn in, chats tasks deliver
 to), with titles and how many tasks deliver to each; "current": the chat this turn is in. Read-only.
@@ -52,10 +54,10 @@ import sys
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import accounts  # noqa: E402
-import chat_titles  # noqa: E402
+from chat import chat_titles  # noqa: E402
 import host_config  # noqa: E402
-import tracing  # noqa: E402
-import turn_record  # noqa: E402
+from tracing import tracing  # noqa: E402
+from tracing import turn_record  # noqa: E402
 
 
 def task_account(agent, wanted=None, environ=None):
@@ -78,6 +80,7 @@ NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and report
 NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
 NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks. Suggest it to the owner instead."
+SIGNED = ("create", "followup", "move")  # ra_common.signed.SIGNED_ACTIONS
 NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
            "so it only works in a Telegram turn.")
 
@@ -138,7 +141,7 @@ def main():
     mv = sub.add_parser("move", help="ask to move a task so it delivers to THIS chat (the owner confirms here)")
     mv.add_argument("id")
     a = p.parse_args()
-    # Root's record of this turn (lib/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.
+    # Root's record of this turn (lib/tracing/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.
     kind = turn_record.current()
     if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
             and a.action not in ("list", "chats"):
@@ -164,8 +167,7 @@ def main():
         if not chat_id:
             sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
-                   account=task_account("auto"), origin_kind=os.environ.get("RA_TASK_KIND") or None,
-                   **{"in": a.in_})
+                   account=task_account("auto"), **{"in": a.in_})
     elif a.action == "cancel":
         req["id"] = a.id
     elif a.action == "move":
@@ -178,6 +180,11 @@ def main():
     if a.action in ("create", "followup", "move") and os.environ.get("RA_CONV_ID"):
         req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
 
+    if a.action in SIGNED:
+        # Root signs it, with this turn's recorded kind as origin_kind; the Lambda refuses it unsigned.
+        req, problem, refused = turn_record.sign("task", req)
+        if problem:
+            return refuse(a.action, f"Not signed by root: {problem}", "unsigned" if refused else "sign_failed")
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")

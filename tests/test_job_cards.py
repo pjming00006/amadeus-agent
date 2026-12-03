@@ -1,4 +1,4 @@
-"""/jobs as cards (host/lib/dev_job_cards.py, dev_jobs.jobs_summary) and the list helpers in telegram_format.py:
+"""/jobs as cards (host/lib/devjobs/dev_job_cards.py, dev_jobs.jobs_summary) and the list helpers in telegram_format.py:
 local time first, compact durations, full titles, queue order, long lists split between cards."""
 
 import pathlib
@@ -10,9 +10,9 @@ from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path)
 
-import dev_job_cards as cards
-import dev_jobs
-import telegram_format as tf
+from devjobs import dev_job_cards as cards
+from devjobs import dev_jobs
+from chat import telegram_format as tf
 
 NOW = datetime(2026, 12, 2, 3, 41, tzinfo=timezone.utc)  # 12/01 19:41 in Los Angeles
 LA = "America/Los_Angeles"

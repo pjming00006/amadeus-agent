@@ -112,7 +112,7 @@ EOF
 }
 
 # Fine-grained GitHub token the host's dev jobs use to open PRs and post reviews
-# (host/lib/dev_jobs.py). Pushes still go through each repo's deploy key.
+# (host/lib/devjobs/dev_jobs.py). Pushes still go through each repo's deploy key.
 setup_github_pr_token() {
   echo "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new"
   echo "  Repository access: only the repos the agent works on (e.g. remote-agent)"
@@ -130,7 +130,7 @@ setup_github_pr_token() {
 }
 
 # GitHub App the host's dev jobs authenticate as, so PRs, reviews and commits show up as
-# "<app-slug>[bot]" instead of you (host/lib/dev_jobs.py). Takes precedence over github-pr-token.
+# "<app-slug>[bot]" instead of you (host/lib/devjobs/dev_jobs.py). Takes precedence over github-pr-token.
 setup_github_app() {
   echo "Create the App first (README: \"Dev jobs\"): GitHub Settings -> Developer settings -> GitHub Apps -> New."
   echo "  Webhook: off. Repository permissions: Pull requests = Read and write, Contents = Read-only,"

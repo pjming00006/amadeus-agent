@@ -1126,7 +1126,7 @@ class ArchiveTest(Base):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.turns, name)).st_mode), 0o640)
         self.assertEqual(stat.S_IMODE(os.stat(self.turns).st_mode), 0o750)
 
-        turn_id = f"mail-{batch['id']}"  # what lib/mail_turns.py calls the turn
+        turn_id = f"mail-{batch['id']}"  # what lib/chat/mail_turns.py calls the turn
         got = [a for a in self.activity() if a[0] != "archive" or a[4].get("archived") == 3]
         self.assertEqual([a[:4] for a in got], [("label", "done", "system", None),
                                                 ("turn", "started", "system", turn_id),

@@ -9,12 +9,12 @@ CLI output, commit messages, PRs and docs. It describes the style the code uses 
 - Code, prompts and docs may lag behind this file. They are brought in line when they're touched for
   another reason, or by a dedicated PR the owner asks for. Don't restyle unrelated messages in passing.
 - Other files point here instead of repeating rules. The one exception is the short reply summary in
-  `host/lib/agent-tasks.md` (it goes into every chat turn, so it can't just link): keep it in step.
+  `host/lib/prompts/agent-tasks.md` (it goes into every chat turn, so it can't just link): keep it in step.
 - Known gaps between this guide and the code are listed in "Known inconsistencies" at the end.
 
-Who follows it: anyone writing user-visible text (AGENTS.md), dev jobs (`host/lib/dev-job-rules.md`),
-reviewers, who flag deviations (`host/lib/review-rules.md`), and chat / scheduled agents
-(`host/lib/agent-tasks.md`).
+Who follows it: anyone writing user-visible text (AGENTS.md), dev jobs (`host/lib/prompts/dev-job-rules.md`),
+reviewers, who flag deviations (`host/lib/prompts/review-rules.md`), and chat / scheduled agents
+(`host/lib/prompts/agent-tasks.md`).
 
 ## 1. Basics
 
@@ -41,7 +41,7 @@ reviewers, who flag deviations (`host/lib/review-rules.md`), and chat / schedule
 ## 3. Telegram system messages (notices)
 
 Everything the system itself sends (command answers, notices, approvals, task / deploy / dev-job updates,
-button results; not agent replies). Built with `notice()` in `host/lib/telegram_format.py`, mirrored by
+button results; not agent replies). Built with `notice()` in `host/lib/chat/telegram_format.py`, mirrored by
 `terraform/modules/wake-bot/src/tgfmt.py` for the Lambda (keep the two in step).
 
 ```

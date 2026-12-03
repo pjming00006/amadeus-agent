@@ -1,4 +1,4 @@
-"""Open agent/* PRs that start to conflict (host/lib/pr_sync.py): one card at a time, oldest ready PR first, the
+"""Open agent/* PRs that start to conflict (host/lib/devjobs/pr_sync.py): one card at a time, oldest ready PR first, the
 Sync / Ignore taps, out-of-date cards, rescans, and when the check runs. Real git against a local bare "origin";
 fake GitHub and Telegram.
 
@@ -36,8 +36,8 @@ import support
 from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
-import pr_sync  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from devjobs import pr_sync  # noqa: E402
 
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
            "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -442,10 +442,10 @@ class WhenTest(unittest.TestCase):
     def test_a_job_end_never_scans(self):
         self.assertFalse(hasattr(dev_jobs, "check_open_prs"))
         self.assertNotIn("import pr_sync", inspect.getsource(dev_jobs.run_job))
-        self.assertNotIn("pr_sync.scan", (support.ROOT / "host/lib/dev_jobs.py").read_text())
+        self.assertNotIn("pr_sync.scan", (support.ROOT / "host/lib/devjobs/dev_jobs.py").read_text())
 
     def test_bridge_start_checks_but_never_its_loop_or_a_timer(self):
-        import telegram_bridge as tb
+        from chat import telegram_bridge as tb
         self.assertIn("pr_sync.scan_all", inspect.getsource(tb.main))
         for fn in (tb.Bridge.run, tb.Bridge.poll, tb.Bridge.idle_tick):
             self.assertNotIn("pr_sync", inspect.getsource(fn))
@@ -468,7 +468,7 @@ class WhenTest(unittest.TestCase):
 
 class BridgeTest(unittest.TestCase):
     def setUp(self):
-        import telegram_bridge as tb
+        from chat import telegram_bridge as tb
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.tg, self.sqs = FakeTelegram(), support.SQSDeletes()
@@ -521,7 +521,7 @@ class BridgeTest(unittest.TestCase):
 
 class TelegramEditTest(unittest.TestCase):
     def test_edit_keeps_the_bold_title_and_drops_the_buttons(self):
-        import telegram_api
+        from chat import telegram_api
         tg, calls = telegram_api.Telegram("x"), []
         tg.call = lambda method, **params: calls.append((method, params)) or {"ok": True}
         self.assertTrue(tg.edit(1, 5, "⚠️ PR conflicts with main\nRepo: r\n\n🗑 Out of date: #76 merges cleanly now."))

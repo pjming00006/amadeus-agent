@@ -1,4 +1,4 @@
-"""Offline tests for host/lib/telegram_format.py (agent Markdown -> Telegram HTML) and
+"""Offline tests for host/lib/chat/telegram_format.py (agent Markdown -> Telegram HTML) and
 Telegram.send(markdown=True): chunking, the plain-text fallback, buttons. No network.
 
 Run: make test   (or: python -m unittest discover -s tests)
@@ -9,8 +9,8 @@ import re
 import unittest
 
 import support  # noqa: F401  (host/lib on sys.path)
-import telegram_api  # noqa: E402
-import telegram_format as tf  # noqa: E402
+from chat import telegram_api  # noqa: E402
+from chat import telegram_format as tf  # noqa: E402
 
 TAG = re.compile(r"</?(\w+)[^>]*>")
 

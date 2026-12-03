@@ -1,4 +1,4 @@
-"""Dev jobs that outlive their deadline, and jobs that continue an existing PR (host/lib/dev_jobs.py,
+"""Dev jobs that outlive their deadline, and jobs that continue an existing PR (host/lib/devjobs/dev_jobs.py,
 host/bin/agent-dev). Real git against a local bare "origin"; fake GitHub, Telegram and agent turns.
 
 - salvage after a timeout / usage limit: commits since the last push are pushed, uncommitted files are
@@ -25,7 +25,7 @@ import support  # (sys.path, env scrub)
 from support import FakeGitHub, FakeTelegram
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 
 TIMEOUT, LIMITED = "timeout", "limited"
@@ -71,8 +71,8 @@ class GitJobTest(unittest.TestCase):
         p = mock.patch.object(dev_jobs.os, "killpg", lambda pid, sig: None)
         p.start()
         self.addCleanup(p.stop)
-        # A job's end never scans other PRs for conflicts any more (lib/pr_sync.py: GitHub webhook, bridge start).
-        p = mock.patch("pr_sync.scan", side_effect=AssertionError("a job end scanned for PR conflicts"))
+        # A job's end never scans other PRs for conflicts any more (lib/devjobs/pr_sync.py: GitHub webhook, bridge start).
+        p = mock.patch("devjobs.pr_sync.scan", side_effect=AssertionError("a job end scanned for PR conflicts"))
         p.start()
         self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()

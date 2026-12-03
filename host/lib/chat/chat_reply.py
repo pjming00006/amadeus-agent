@@ -1,0 +1,62 @@
+"""What the bridge makes of a provider_chat reply (host/lib/chat/telegram_bridge.py re-exports these).
+
+parse_reply: provider_chat's JSON line (or raw output when the CLI failed early) -> (session id,
+reply text without the echoed "[Now: …]" line, usage limit or None).
+
+NO_UPDATE: a scheduled run (task or agent-tasks follow-up) whose whole reply is NO_UPDATE has
+nothing worth telling the owner; the bridge logs it and sends nothing (lib/prompts/agent-tasks.md).
+"""
+
+import json
+import re
+
+NOW_LINE = re.compile(r"\A\s*\[Now: [^\]\n]*\][ \t]*(?:\n|\Z)")
+
+
+def usage_limit(text):
+    """Extract a provider usage-limit signal from raw CLI error output.
+
+    Some CLI versions put limit errors on stderr or fail before emitting their JSON result.
+    Keep the patterns specific enough that normal assistant text mentioning a limit is ignored.
+    """
+    text = str(text or "")
+    hit = re.search(
+        r"(?:you['’]ve|you have)\s+(?:hit|reached)\s+your\s+(?:[\w-]+\s+){0,2}limit"
+        r"|(?:usage|rate)\s+limit\s+(?:has\s+been\s+)?(?:reached|exceeded)",
+        text, re.I,
+    )
+    if not hit:
+        return None
+    resets = None
+    m = re.search(r"\b(?:resets?|try again)\s+(?:at\s+)?([^\n.]+)", text[hit.start():], re.I)
+    if m:
+        resets = m.group(1).strip().rstrip(" ,;") or None
+    return {"resets": resets}
+
+
+def parse_reply(agent, returncode, stdout, stderr):
+    lines = [ln for ln in stdout.strip().splitlines() if ln.startswith("{")]
+    raw = "\n".join(part for part in (stdout, stderr) if part)
+    if not lines:
+        tail = (stderr or stdout).strip()[-800:]
+        return None, f"{agent} failed (exit {returncode}):\n{tail}", usage_limit(raw)
+    try:
+        out = json.loads(lines[-1])
+    except (TypeError, ValueError):
+        tail = raw.strip()[-800:]
+        return None, f"{agent} returned invalid JSON (exit {returncode}):\n{tail}", usage_limit(raw)
+    limit = {"resets": out.get("resets")} if out.get("limited") else None
+    if limit is None and out.get("error"):
+        limit = usage_limit(out["error"])
+    if out.get("error"):
+        return out.get("session_id"), f"{agent} error: {out['error']}", limit
+    return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
+
+
+NO_UPDATE = "NO_UPDATE"
+
+
+def no_update(reply):
+    """A scheduled run's "nothing worth telling": the whole reply is NO_UPDATE (spaces, backticks,
+    a trailing period allowed). Error replies ("<agent> error: ...") never match."""
+    return (reply or "").strip().strip("`*").strip().rstrip(".") == NO_UPDATE
