@@ -195,10 +195,9 @@ def tick(bridge, now=None):
                 continue
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
-            bridge.pending[mid] = {"handle": None, "sent": now * 1000, "mail_name": name,
-                                   "body": {"chat_id": bridge.owner, "user_id": bridge.owner, "mail": batch}}
+            bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "mail_name": name,
+                                 "body": {"chat_id": bridge.owner, "user_id": bridge.owner, "mail": batch}})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task(batch)["id"], activity, now))
-            bridge.cond.notify()
         log(f"forwarded-email turn {name} queued ({len(batch['forwards'])} email(s))")
 
 

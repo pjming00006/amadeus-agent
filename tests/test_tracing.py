@@ -176,6 +176,22 @@ class PropagationTest(unittest.TestCase):
         self.assertEqual((e["message_chars"], e["attachments"], e["account"]), (len("hello there"), 1, "main"))
         self.assertIsInstance(e["wall_ms"], int)
 
+    def test_queue_wait_and_concurrency_from_the_workers_turn(self):
+        """A worker's turn (Bridge.next_message) carries its queue wait; unattended turns don't pass the turn,
+        so run_agent finds it on the thread. The waits go with the first call only (a fallback didn't wait)."""
+        turn = tb.Turn("1", "task")
+        turn.queue = {"queue_ms": 1500, "slot_wait_ms": 1200, "concurrency": 2}
+        tb.set_current_turn(turn)
+        self.addCleanup(tb.set_current_turn, None)
+        tb.run_agent("fake", None, "x")
+        tb.run_agent("fake", None, "x again")
+        first, second = events("turns")
+        self.assertEqual((first["queue_ms"], first["slot_wait_ms"], first["concurrency"]), (1500, 1200, 2))
+        self.assertEqual((second["queue_ms"], second["slot_wait_ms"], second["concurrency"]), (None, None, 2))
+        tb.set_current_turn(None)
+        tb.run_agent("fake", None, "no worker")
+        self.assertEqual(events("turns")[2]["concurrency"], None)
+
     def test_missing_trace_gets_a_fresh_id(self):
         tb.run_agent("fake", None, "x")
         tid = (self.tmp / "trace_id").read_text()

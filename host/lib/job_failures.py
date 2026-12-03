@@ -214,10 +214,9 @@ def _tick(bridge, now):
             continue
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
-            bridge.pending[mid] = {"handle": None, "sent": now * 1000, "jobfail_id": job_id,
-                                   "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: {"job": job_id}}}
+            bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": job_id,
+                                 "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: {"job": job_id}}})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id), activity, now))
-            bridge.cond.notify()
         log(f"investigation of failed job {job_id} queued")
 
 

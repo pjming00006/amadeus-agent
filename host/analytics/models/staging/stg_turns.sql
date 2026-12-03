@@ -6,7 +6,8 @@
   'provider': 'VARCHAR', 'account': 'VARCHAR', 'model': 'VARCHAR', 'session_id': 'VARCHAR',
   'duration_ms': 'BIGINT', 'wall_ms': 'BIGINT', 'num_turns': 'INTEGER', 'total_cost_usd': 'DOUBLE',
   'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT, cache_read_input_tokens BIGINT, cache_creation_input_tokens BIGINT)',
-  'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'fallback': 'BOOLEAN', 'message_chars': 'BIGINT', 'attachments': 'INTEGER'
+  'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'fallback': 'BOOLEAN', 'message_chars': 'BIGINT', 'attachments': 'INTEGER',
+  'queue_ms': 'BIGINT', 'slot_wait_ms': 'BIGINT', 'concurrency': 'INTEGER'
 }) %}
 
 with raw as (
@@ -42,7 +43,12 @@ select
   reason,
   coalesce(fallback, false) as is_fallback,
   message_chars,
-  coalesce(attachments, 0) as attachments
+  coalesce(attachments, 0) as attachments,
+  -- The chat bridge's scheduling (null for dev jobs and older events): wait before the turn started, the
+  -- part of it spent waiting for a free slot, turns running at its start (itself included).
+  queue_ms,
+  slot_wait_ms,
+  concurrency
 from raw
 -- Rows without a parsable time, provider or outcome are dropped: turns/ is agent-writable, and one bad
 -- line must not stop the marts from building.

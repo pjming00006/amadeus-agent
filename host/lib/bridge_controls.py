@@ -86,10 +86,9 @@ class Controls:
         threading.Thread(target=self.answer_fast, args=args, daemon=True).start()
 
     def add_pending(self, mid, receipt, sent, body):
-        """Hand a message to the worker (it runs pending messages oldest first)."""
+        """Hand a message to the workers (Bridge.pick: oldest first, one turn per chat at a time)."""
         with self.cond:
-            self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
-            self.cond.notify()
+            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
 
     def answer_fast(self, chat_id, text, note, chat):
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
@@ -205,8 +204,8 @@ class Controls:
                 self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
                 return
             with self.cond:
-                cur = self.current
-                if cur and cur.key == key and cur.kind == "chat" and not cur.committed:
+                cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
+                if cur and cur.kind == "chat" and not cur.committed:
                     cur.abort()
                     if cur.sent <= sent:
                         stopped = True
@@ -214,8 +213,7 @@ class Controls:
                         # Sent after this /new but received first (SQS doesn't keep order):
                         # it belongs to the new conversation, so run it again there. Its SQS
                         # message is already deleted, so this copy lives in memory only.
-                        self.pending[f"rerun-{mid}"] = {"handle": None, "sent": cur.sent, "body": cur.body}
-                        self.cond.notify()
+                        self.enqueue(f"rerun-{mid}", {"handle": None, "sent": cur.sent, "body": cur.body})
                 for other, item in list(self.pending.items()):
                     b = item["body"]
                     if str(b.get("chat_id")) == key and tb.turn_kind(b) == "chat" and item["sent"] <= sent:
@@ -255,8 +253,8 @@ class Controls:
 
     def waiting(self, key, after=None):
         """A chat turn of that chat is running or waiting (sent after `after`, when given). With cond held."""
-        cur = self.current
-        if cur and cur.key == key and cur.kind == "chat" and (after is None or (cur.sent or 0) > after):
+        cur = self.running.get(key)
+        if cur and cur.kind == "chat" and (after is None or (cur.sent or 0) > after):
             return True
         return any(str(i["body"].get("chat_id")) == key and self.tb.turn_kind(i["body"]) == "chat"
                    and (after is None or (i["sent"] or 0) > after) for i in self.pending.values())
@@ -296,16 +294,15 @@ class Controls:
                     # Its file is still downloading: handle() goes back once the prompt is ready.
                     later = conversations.request_stay(chat, sw)
                 elif sw:
-                    cur = self.current
-                    if cur and cur.key == key and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
+                    cur = self.running.get(key)
+                    if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
                         cur.abort()  # what /new does to a running turn: nothing from it is sent or saved
                     rerun = None if sw.get("no_turn") else {k: sw.get(k) for k in ("prompt", "brief", "images", "need")}
                     back = conversations.go_back(chat, sw["id"])
                     if rerun:
-                        self.pending[f"stay-{mid}"] = {"handle": None, "sent": sent, "body": {
+                        self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "body": {
                             "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
-                            "message_id": sw.get("message_id"), "rerun": rerun}}
-                        self.cond.notify()
+                            "message_id": sw.get("message_id"), "rerun": rerun}})
             if back or later is not None:
                 self.tb.save_state(self.state)
         if back:

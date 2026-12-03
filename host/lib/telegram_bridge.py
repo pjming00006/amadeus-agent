@@ -12,8 +12,9 @@ another talks to claude/work. /new [agent] [account] picks both (lib/chat_select
 
 Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob) are
 answered straight away, even while an agent turn runs; /new also throws away the
-chat's unfinished turn. Agent work runs in one worker thread in message order (see
-"Main loop" below). Every message to an agent starts with a fresh "[Now: …]" line.
+chat's unfinished turn. Agent work runs on MAX_TURNS worker threads: different chats run at the same
+time, one chat's turns stay in message order, one at a time (see "Main loop" below). Every message to
+an agent starts with a fresh "[Now: …]" line.
 
 Scheduled tasks arrive on the same queue with a "task" field; each run gets a
 fresh conversation and the reply is labeled with the task. Agent "auto" means the
@@ -82,6 +83,7 @@ import collections
 import json
 import pathlib
 import re
+import signal
 import sys
 import threading
 import time
@@ -93,7 +95,7 @@ import agent_memory  # same directory
 import chat_album, chat_decisions, chat_reactions  # noqa: E401  (same directory)
 import chat_idle, chat_selection, chat_titles, conversations  # noqa: E401  (same directory)
 from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
-from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
+from chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
 import email_relay  # same directory
 import host_config  # same directory
@@ -103,6 +105,7 @@ import tracing  # same directory
 import unattended_turn  # same directory
 from telegram_format import BUTTON, continue_button, notice  # same directory
 from bridge_controls import Controls  # same directory
+from bridge_workers import DRAIN_SECONDS, MAX_TURNS, TASK_TURNS, Workers, exclusive, lane  # noqa: F401  (same directory)
 from telegram_api import TG_LIMIT, Telegram  # noqa: F401  (same directory; dev_jobs uses tb.Telegram)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -211,6 +214,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     task_kind: RA_TASK_KIND (task | followup | jobfail); conv_id (else turn.conv_id): RA_CONV_ID. The caller's
     trace dict gets "trace_id", "outcome", "reason" and "error" (the reply, on outcome "error")."""
     caller, trace = trace, dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
+    trace.update(Turn.queue_of(turn or current_turn()))  # queue_ms, slot_wait_ms, concurrency (Bridge.next_message)
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     started = time.monotonic()
@@ -237,7 +241,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         turn.started(p)
     out, err, timed_out = collect(p, with_now(text, chat_id), turn, RUN_TIMEOUT, KILL_WAIT)
     if turn and turn.aborted:
-        return (None, "", None), "aborted", "new", out
+        return (None, "", None), "aborted", turn.abort_reason, out
     if timed_out:
         return (None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None), "error", \
             "timeout", out
@@ -656,20 +660,21 @@ def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
 
 
 # --- Main loop -----------------------------------------------------------------
-# Two threads, so a long agent turn doesn't hold up commands like /host or /new:
+# A main loop and MAX_TURNS workers, so a long agent turn doesn't hold up commands like /host or /new,
+# or another chat:
 #   main loop (Bridge.poll)  long-polls SQS. Slash commands (COMMANDS) are answered right
 #                            away; chat text, "Continue with" taps and scheduled tasks are
 #                            added to `pending` (and forwarded-email turns: lib/mail_turns.py).
-#   worker (Bridge.work)     runs pending messages one at a time, oldest first (by
-#                            SQS SentTimestamp). One worker = one agent turn at a time:
-#                            chat order is kept and the small host never runs two
-#                            chat turns at once.
+#   workers (Bridge.work)    MAX_TURNS threads (lib/bridge_workers.py): each takes the next pending
+#                            message pick() allows: one turn per chat at a time and in order,
+#                            different chats at once, at most MAX_TURNS in all, task-kind turns
+#                            never the last slot, a read-only turn alone. Running: `running`.
 #
 # /new (main thread) throws the chat's unfinished conversation away at once: it kills the
-# running chat turn of that chat (provider_chat's process group; Turn.aborted makes the
+# running chat turn of that chat only (provider_chat's process group; Turn.aborted makes its
 # worker send and save nothing from it), drops that chat's waiting messages, and resets the
 # chat state. Scheduled task runs aren't part of the conversation and are left alone.
-# Chat state is shared by both threads, so it's only touched under `lock`. Lock order:
+# Chat state is shared by all threads, so it's only touched under `lock`. Lock order:
 # `lock` before `cond`, never the other way round.
 #
 # SQS bookkeeping (the queue's visibility timeout is 60 s; only Receive/Delete are used):
@@ -678,14 +683,17 @@ def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
 #   - While it waits it also becomes visible every 60 s and is received again. We
 #     recognise it by MessageId and keep only the newest receipt handle (the one SQS
 #     guarantees will delete it).
-#   - The worker deletes a message just before running it, as before: a crash mid-turn
+#   - A worker deletes a message just before running it, as before: a crash mid-turn
 #     must not replay the prompt. Its MessageId goes into `done`, so a copy received in
 #     the meantime is deleted and dropped instead of run twice.
 #   - Commands are deleted on receipt, then answered. Exception: "/new <message>" stays in
 #     SQS as the pending turn for <message> (if the bridge restarts first, the /new is simply
 #     done again).
+#
+# Stopping (SIGTERM: deploy restart, power-off): Bridge.drain (lib/bridge_workers.py).
 
-class Bridge(Controls):
+
+class Bridge(Controls, Workers):
     tb = sys.modules[__name__]  # bridge_controls reaches this module's functions through it
 
     def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None):
@@ -697,20 +705,18 @@ class Bridge(Controls):
         self.marker = idle_stop.read_marker(marker_path) if marker_path else {}
         self.allowed = allowed          # replaced (not mutated) by main() on refresh
         self.state = state              # chat state: only under self.lock
-        self.lock = threading.RLock()   # guards state (main thread: /new, /agent; worker: turns)
-        self.pending = {}               # MessageId -> {"handle", "sent", "body"}
-        self.done = collections.deque(maxlen=500)  # MessageIds already taken by the worker
-        self.cond = threading.Condition()  # guards pending/done/current; wakes the worker
-        self.current = None             # Turn the worker is running, or None
-        self.busy_since = None          # monotonic start of the current worker message
+        self.lock = threading.RLock()   # guards state (main thread: /new, /agent; workers: turns)
+        self.pending = {}               # MessageId -> {"handle", "sent", "body", "at"} (enqueue)
+        self.done = collections.deque(maxlen=500)  # MessageIds already taken by a worker
+        self.cond = threading.Condition()  # guards pending/done/running/stopping; wakes the workers
+        self.running = {}               # lane (chat id) -> the Turn a worker runs there
+        self.lane_free = {}             # lane -> monotonic end of its last turn (slot wait, next_message)
+        self.stopping = False           # drain(): start nothing new
         self.album_seen = {}            # chat_album.key -> monotonic arrival of its latest photo
         # A busy marker left by a restart or power-off mid-task (nothing runs yet in a new
         # process) has a stale human_at: fall back to the normal clock from now.
         with self.cond:
             self.mark(idle_stop.on_restart(self.marker, int(time.time())))
-
-    def start(self):
-        threading.Thread(target=self.work, name="agent-worker", daemon=True).start()
 
     # Main thread ------------------------------------------------------------
 
@@ -780,11 +786,10 @@ class Bridge(Controls):
                 log(f"error answering {text.split()[0]}: {e!r}")
             return
         with self.cond:
-            self.pending[mid] = {"handle": receipt, "sent": sent, "body": body}
+            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
             chat_album.arrived(self.album_seen, body)
             if task:
                 self.mark(idle_stop.on_task_queued(self.marker, task.get("id"), activity, int(time.time())))
-            self.cond.notify()
 
     def mark(self, marker):
         """Saves the idle_stop marker. Call with self.cond held, so the main thread and the
@@ -814,15 +819,6 @@ class Bridge(Controls):
             return
         getattr(self, f"cmd_{how}")(body["chat_id"], text)
 
-    def bridge_note(self):
-        """One line for /host about the chat queue (read without the lock: display only)."""
-        waiting = len(self.pending)
-        busy = self.busy_since
-        if busy is None:
-            return f"Chat: idle{f', {waiting} waiting' if waiting else ''}"
-        mins = int((time.monotonic() - busy) // 60)
-        return f"Chat: agent turn running {mins}m{f', {waiting} waiting' if waiting else ''}"
-
     def delete(self, receipt):
         if not receipt:  # an in-memory message (a re-run): nothing in SQS
             return
@@ -830,48 +826,6 @@ class Bridge(Controls):
             self.sqs.delete_message(QueueUrl=self.queue_url, ReceiptHandle=receipt)
         except Exception as e:  # noqa: BLE001
             log(f"sqs delete failed: {e!r}")
-
-    # Worker thread ----------------------------------------------------------
-
-    def next_message(self):
-        """Blocks until something is pending; takes the oldest one as the current Turn."""
-        with self.cond:
-            while not self.pending:
-                self.cond.wait()
-            mid = min(self.pending, key=lambda k: self.pending[k]["sent"])  # dicts keep arrival order on ties
-            item = self.pending.pop(mid)
-            self.done.append(mid)
-            body = item["body"]
-            self.current = Turn(str(body.get("chat_id")), turn_kind(body), self.lock, item["sent"], body)
-            self.busy_since = time.monotonic()
-            if chat_album.key(body):  # one photo of an album: wait for the rest, run them as one turn
-                item = chat_album.gather(self, item, mid, self.current)
-            return item, self.current
-
-
-    def work(self):
-        while True:
-            item, turn = self.next_message()
-            # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
-            for h in item.get("handles") or [item["handle"]]:
-                if h:
-                    self.delete(h)
-            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn or investigation runs at most once
-            job_failures.taken(item)
-            try:
-                handle(self.tg, self.allowed, self.state, item["body"], turn)
-            except Exception as e:  # noqa: BLE001
-                log(f"error handling message: {e!r}")
-            finally:
-                with self.cond:
-                    self.current = None
-                    self.busy_since = None
-                    body = item["body"]
-                    task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else
-                                                job_failures.task_of(body) or chat_decisions.task_of(body))
-                    self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
-                                                     not self.pending, int(time.time())))
-
 
 def main():
     global TIMEZONE
@@ -896,7 +850,11 @@ def main():
         # Picks up allowlist changes from `make apply` without a restart.
         bridge.allowed = set(host_config.chat_users(load_chat_config() or cfg))
 
-    bridge.run(refresh_allowed)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())  # systemd stop: deploy restart, power-off
+    bridge.run(refresh_allowed, stop)
+    bridge.drain()
+    return 0
 
 
 if __name__ == "__main__":

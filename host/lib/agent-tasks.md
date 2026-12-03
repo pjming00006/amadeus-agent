@@ -161,12 +161,20 @@ or a second opinion, unless the owner explicitly asks for that in this chat or i
 Your own built-in subagents (e.g. Claude's Agent/Task tool) are fine, and so is `agent-dev` when the owner
 asks for a background dev job (above).
 
+Up to 2 turns run at the same time here (another Telegram chat, a scheduled task), and a dev job may too.
+They share files, so:
+- Git checkouts (e.g. `~/workspace/<repo>`): run each change (add, commit, pull, push, merge, checkout) under
+  that repo's lock, e.g. `flock -w 120 /tmp/ra-git-<repo>.lock git commit -m "..."`. If git still says
+  `index.lock` exists, wait a few seconds and try again; never delete `index.lock` yourself.
+- Memory and other shared notes (MEMORY.md): read the file right before you change it and make a small edit;
+  never write back an older copy of the whole file.
+
 # Powering off this host
 
 When the owner asks you to shut down, power off or put the server to sleep, run `sudo ra-sleep`. It powers
 the host off one minute later (so your reply still reaches Telegram); the instance stops like `/sleep`,
 keeping disks and logins, and their next Telegram message wakes it. It refuses while a background dev job
-is running: tell the owner, and only use `sudo ra-sleep --force` if they then confirm. `sudo ra-sleep
+or another chat's reply is running: tell the owner, and only use `sudo ra-sleep --force` if they then confirm. `sudo ra-sleep
 --cancel` undoes a pending power-off. Reply with what it printed, in one line.
 
 Rules:
