@@ -33,7 +33,7 @@ flowchart LR
     end
     ssm[("SSM Parameter Store<br/>/remote-agent/config, /chat<br/>/remote-agent-wake/secrets/*")]
     s3[("S3<br/>host/ bundle")]
-    subgraph host["modules/agent-host: EC2 t4g.small, no inbound ports"]
+    subgraph host["modules/agent-host: EC2 t4g.medium, no inbound ports"]
       rc["remote-agent.service<br/>claude remote-control"]
       bridge["remote-agent-chat.service<br/>telegram_bridge.py"]
       idle["remote-agent-idle.timer"]
@@ -157,19 +157,19 @@ tests/                  offline Python tests (`make test`, also run by `make val
 
 ## Cost (us-west-2, on-demand)
 
-Running costs $0.0218/hour (t4g.small + public IPv4); the 36 GB of EBS is $2.88/month whether on or off.
+Running costs $0.0386/hour (t4g.medium + public IPv4); the 36 GB of EBS is $2.88/month whether on or off.
 Lambda, SQS, EventBridge Scheduler, SSM and logs stay inside the free tier.
 
 | Usage | AWS / month |
 |---|---|
-| Always on (`idle_stop_minutes = 0`) | **≈ $19** |
-| ~6 h/day of use, idle stop at 60 min | **≈ $7.50** |
-| ~2 h/day of use, idle stop at 60 min | **≈ $4.80** |
+| Always on (`idle_stop_minutes = 0`) | **≈ $31** |
+| ~6 h/day of use, idle stop at 60 min | **≈ $11** |
+| ~2 h/day of use, idle stop at 60 min | **≈ $6.35** |
 | Stopped | **≈ $2.90** |
 
 Daily snapshots of the data volume add ≈ $0.25–0.75/month ([Data volume snapshots](#data-volume-snapshots)).
 Plus Claude Pro ($20/month, outside AWS). Breakdown and assumptions: [docs/ARCHITECTURE.md § Cost](docs/ARCHITECTURE.md#8-cost).
-Use `t4g.micro` (1 GiB) to save ~$6/mo when always on, if you only run one session at a time.
+Use `t4g.small` (2 GiB) to save ~$12/mo when always on, if you only run one chat at a time.
 
 ## Prerequisites (laptop)
 
@@ -633,7 +633,7 @@ fresh conversation, and the result arrives as **⏰ ID · summary**.
 the host is broken; they run on the default agent at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
 runs. When a task wakes the host and nothing else happens, the host stops again `task_idle_stop_minutes`
 (10) after it instead of `idle_stop_minutes` (see "Waking from your phone"), so a daily task costs about
-$0.20/month (about $0.75 with `task_idle_stop_minutes = 0`).
+$0.30/month (about $1.35 with `task_idle_stop_minutes = 0`).
 
 Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
 them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
@@ -758,7 +758,7 @@ to your private chat with a `↪️ Sent here` line. `/deploy` results still go 
 (the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
 One job at a time (more queue up; Sync jobs for conflicting PRs go first), so there are at most two
-agent sessions: your chat and one job. Jobs run at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile so both fit in t4g.small's RAM.
+agent sessions: your chat and one job. Jobs run at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile on top of t4g.medium's 4 GB RAM for peaks.
 A deploy doesn't interrupt a running job ([what restarts](docs/ARCHITECTURE.md#6-shipping-changes)). While a job runs, idle
 auto-stop counts the host as busy.
 

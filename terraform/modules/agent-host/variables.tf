@@ -33,9 +33,9 @@ variable "agent_settings" {
 }
 
 variable "instance_type" {
-  description = "EC2 instance type. Graviton (t4g) is cheapest; t4g.small = 2 vCPU / 2 GiB."
+  description = "EC2 instance type. Graviton (t4g) is cheapest; t4g.medium = 2 vCPU / 4 GiB (2 chat sessions + a dev job + Chromium), t4g.small = 2 GiB."
   type        = string
-  default     = "t4g.small"
+  default     = "t4g.medium"
 }
 
 variable "root_volume_gb" {

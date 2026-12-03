@@ -1,5 +1,5 @@
 # One target: the warehouse file on the data volume (not in the repo). Small limits for the
-# t4g.small (2 GB RAM, shared with the agent): one thread, 256 MB for DuckDB, spill to disk next to it.
+# t4g.medium (4 GB RAM, shared with the agents): one thread, 256 MB for DuckDB, spill to disk next to it.
 # No extension downloads: json, parquet and icu are built into the duckdb wheel.
 remote_agent_traces:
   target: host

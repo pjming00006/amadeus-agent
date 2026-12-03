@@ -73,7 +73,7 @@ Headless runs (`claude -p`, `codex exec`) load user-level MCP servers by themsel
 no tool call waits for a prompt nobody can answer. Agents see the tools as `mcp__<name>__<tool>` (Claude)
 or `<name>/<tool>` (Codex).
 
-**Why one shared process (and not one per agent)?** The host has 2 GB of RAM. A Node MCP server is
+**Why one shared process (and not one per agent)?** The host has 4 GB of RAM, shared by several agent sessions. A Node MCP server is
 ~90 MB; one per chat, task, dev job and Remote Control session would add up fast. One process per
 server, shared over HTTP, costs that once, keeps the package code out of the agent's sandbox and user
 account, and lets systemd harden and restart it.

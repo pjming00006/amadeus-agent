@@ -3,7 +3,7 @@
 
 Runs on the host as the agent user, via remote-agent-jobs.service, separate from
 the Telegram chat bridge so chatting isn't blocked while a job runs. One job at a
-time: chat + one job = at most two agent sessions, which is what a t4g.small fits.
+time: chat + one job = at most two agent sessions, which fits a t4g.medium with room for Chromium.
 Queue order (next_job): sync jobs (lib/pr_sync.py) first, then the rest, oldest first; never preempts the running job.
 
 A job (queued with bin/agent-dev):
