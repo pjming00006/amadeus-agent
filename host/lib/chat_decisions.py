@@ -339,11 +339,10 @@ def queue_wake(bridge, st, where, key, now):
     st["wakes"] = recent + [[now, conv]]
     seen_activity = bridge.activity()  # outside the lock: runs provider.sh
     with bridge.cond:
-        bridge.pending[f"{KIND}:{key}:{now}"] = {"handle": None, "sent": now * 1000,
-                                                 "body": {"chat_id": chat_key, "user_id": bridge.owner,
-                                                          KIND: {"conv_id": conv, "key": key}}}
+        bridge.enqueue(f"{KIND}:{key}:{now}", {"handle": None, "sent": now * 1000,
+                                               "body": {"chat_id": chat_key, "user_id": bridge.owner,
+                                                        KIND: {"conv_id": conv, "key": key}}})
         bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(conv), seen_activity, now))
-        bridge.cond.notify()
     log(f"decisions: {key}: turn queued in conversation {conv}")
     return True
 

@@ -139,7 +139,9 @@ class CommitTurnTest(unittest.TestCase):
     def test_add_pending_wakes_the_worker(self):
         bridge = tb.Bridge(types.SimpleNamespace(), None, "q", set(), {})
         bridge.add_pending("m1", "r1", 5, {"chat_id": 1, "text": "x"})
-        self.assertEqual(bridge.pending, {"m1": {"handle": "r1", "sent": 5, "body": {"chat_id": 1, "text": "x"}}})
+        item = bridge.pending["m1"]
+        self.assertEqual((item["handle"], item["sent"], item["body"]), ("r1", 5, {"chat_id": 1, "text": "x"}))
+        self.assertIsInstance(item["at"], float, "arrival time: the turn event's queue_ms")
 
 
 class EmailRelayTailTest(unittest.TestCase):

@@ -118,6 +118,7 @@ class Base(unittest.TestCase):
     def work_once(self):
         item, turn = self.bridge.next_message()
         tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        self.bridge.finished(turn, item["body"])
         return turn
 
 

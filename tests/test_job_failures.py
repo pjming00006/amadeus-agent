@@ -201,6 +201,7 @@ class BridgeBase(Isolated):
             self.bridge.mark(idle_stop.on_turn_done(self.bridge.marker, turn.kind,
                                                     job_failures.task_of(item["body"]).get("id"),
                                                     not self.bridge.pending, self.now + 60))
+            self.bridge.running.pop(turn.key, None)  # its slot and chat lane are free again
         return turn
 
     def failed(self, job_id=JOB, **kw):

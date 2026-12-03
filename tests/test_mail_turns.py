@@ -147,6 +147,7 @@ class BridgeTest(Base):
             body = item["body"]
             self.bridge.mark(idle_stop.on_turn_done(self.bridge.marker, turn.kind, mail_turns.task(body["mail"])["id"],
                                                     not self.bridge.pending, NOW + 60))
+            self.bridge.running.pop(turn.key, None)  # its slot and chat lane are free again
         return turn
 
     def test_tick_queues_once_as_a_task_not_owner_activity(self):
