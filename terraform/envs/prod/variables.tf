@@ -73,6 +73,12 @@ variable "github_owner" {
   default     = ""
 }
 
+variable "github_webhook_repos" {
+  description = "owner/name of the repos whose GitHub webhook may ask the host to re-check open agent PRs for conflicts (README \"PRs that start to conflict\"; make github-webhook). null = github_repo only."
+  type        = list(string)
+  default     = null
+}
+
 variable "github_repo" {
   description = "owner/repo of this repository, for the review links /deploy sends."
   type        = string

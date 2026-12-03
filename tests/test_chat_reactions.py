@@ -140,14 +140,6 @@ class WebhookCheckTest(unittest.TestCase):
         self.assertEqual(json.loads(listed), h.ALLOWED_UPDATES)
 
 
-class FakeSQS:
-    def __init__(self):
-        self.deleted = []
-
-    def delete_message(self, QueueUrl, ReceiptHandle):
-        self.deleted.append(ReceiptHandle)
-
-
 class BridgeReactionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -167,7 +159,7 @@ class BridgeReactionTest(unittest.TestCase):
             setattr(tb, k, v)
         self.tg = FakeTelegram(ids=True)
         self.state = {}
-        self.sqs = FakeSQS()
+        self.sqs = support.SQSDeletes()
         self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, self.state)
         self.seq = 0
 

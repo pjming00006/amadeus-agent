@@ -168,6 +168,12 @@ class GitHub:
         """This repo's open PRs (the newest 100; lib/pr_sync.py checks them for conflicts)."""
         return self.call("GET", "/pulls?state=open&per_page=100") or []
 
+    def ready_for_review_times(self, number):
+        """When PR `number` was marked ready for review (ISO times of its ready_for_review events; [] if it never
+        was a draft). The first 100 events, oldest first: plenty for an agent PR (lib/pr_sync.py orders by it)."""
+        return [e.get("created_at") or "" for e in self.call("GET", f"/issues/{int(number)}/events?per_page=100") or []
+                if isinstance(e, dict) and e.get("event") == "ready_for_review"]
+
     def last_comment(self, number):
         """Body of the newest non-empty review or conversation comment on PR `number`, or None.
         The newest 100 of each (GitHub lists them oldest first; the last page is enough for a job's PR)."""

@@ -27,7 +27,7 @@ flowchart LR
 
   subgraph aws["AWS account: all Terraform, all tagged Project=remote-agent"]
     subgraph wake["modules/wake-bot"]
-      lambda["Lambda remote-agent-wake<br/>Function URL /telegram /shortcut"]
+      lambda["Lambda remote-agent-wake<br/>Function URL /telegram /shortcut /github"]
       sqs[("SQS<br/>remote-agent-wake-chat")]
       sched["EventBridge Scheduler<br/>group remote-agent-wake-tasks"]
     end
@@ -294,6 +294,7 @@ Check after a day: `aws ec2 describe-snapshots --owner-ids self --filters Name=t
 | `make repo-add REPO=o/r` | Give the agent write access to one repo + clone it |
 | `make shell`   | Root-capable shell (then `sudo -iu agent`)              |
 | `make telegram-setup` / `make wake-shortcut` | Phone wake setup (see below) |
+| `make github-webhook REPO=o/r` | GitHub webhook for PR conflict cards (see "PRs that start to conflict") |
 | `make deploy-key` / `make deploy-sync` | Telegram `/deploy` setup (see below) |
 | `make deploy-allow SHA="<sha> ..."` | Let commits not merged on GitHub through Telegram `/deploy` (see below) |
 | `make deploy-mark SHA=<sha>` | After a laptop deploy of a rewritten `main`: Telegram `/deploy` checks commits from `<sha>` on |
@@ -704,15 +705,33 @@ itself can be continued, never the default branch. If the branch conflicts with 
 comment says so and the sync turn merges it in before the first review. `/jobs` shows such a job as
 `continues #49`.
 
-**PRs that start to conflict while they wait.** When a dev job ends (any outcome) and when the chat bridge
-starts (e.g. after a wake), the host checks the open `agent/*` PRs of the repos jobs ran on. Never on a timer:
-it doesn't wake the host or count as activity for idle stop. PRs that newly conflict with the default branch
-come on **one card**: each PR's number, title, conflicting files and the merge that likely caused it, with a
-`Sync #N` button per PR, `Sync All` (2 or more) and `Ignore`. The same PR isn't sent again for the same
-default-branch commit, and PRs with a job queued or running are skipped. `Sync #N` queues a sync job on that
-PR: the sync turn, then a review of only the merge resolution (not a full re-review). Several taps queue one
-after another. It ends with **✅ PR #N synced** (ready to merge), or ⚠️ needs attention with what needs
-deciding. Taps are owner-only and go to the activity log.
+**PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
+`agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it
+something changed (the repo's webhook: a push to the default branch, or an agent PR opened, reopened, marked
+ready, closed, pushed to or turned into a draft) and when the chat bridge starts (e.g. after a wake). Never on a
+timer, never at the end of a dev job: the webhook doesn't wake the host or count as activity for idle stop. While
+the host is off, the rescan waits in the chat queue (up to a day) and runs when it's back; a burst of events is one
+check.
+
+You get **one card at a time** per repo: for the oldest conflicting PR, by when it became ready for review (the
+"Ready for review" time, or when it was opened if it never was a draft; drafts are skipped). It shows the PR's
+number, title, conflicting files, the merge that likely caused it, the other open agent PRs that touch the same
+files (they'll likely need a sync after this one) and how many more wait. Buttons: `Sync #N` and `Ignore`.
+`Sync #N` queues a sync job: the sync turn against `main` as it is when the job runs, then a review of only the
+merge resolution (not a full re-review); it ends with **✅ PR #N synced** (ready to merge), or ⚠️ needs attention
+with what needs deciding. `Ignore` skips that PR until `main` moves again and shows the next one. When the PR is
+synced, merged, closed or ignored, or `main` moves, the host checks again and the next oldest conflicting PR gets
+the card; merge in any order you like. A card that no longer fits (the PR merges cleanly now, was merged or
+closed, or `main` moved) is edited to **🗑 Out of date** with the reason and loses its buttons; a tap on an old
+card queues nothing. A PR with a job queued or running holds the queue until its job is done. Taps are owner-only
+and go to the activity log.
+
+Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the
+webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` for a new one) and prints what to
+enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`<wake URL>/github`), content type
+`application/json`, the secret, and the events (**Pushes** and **Pull requests** only). The repo must be on the
+allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default: `github_repo` only; then
+`make apply`). Without a webhook a repo is still checked when the bridge starts, nothing more.
 
 | Command | Does |
 |---|---|
