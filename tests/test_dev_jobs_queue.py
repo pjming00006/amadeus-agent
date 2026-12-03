@@ -109,10 +109,10 @@ class QueueTest(unittest.TestCase):
                   job("done01", "done", "2026-12-02T01:00:00Z", sync=True, started="2026-12-02T01:00:00Z",
                       finished="2026-12-02T01:10:00Z"))
         lines = [b.split("\n")[0] for b in dev_jobs.jobs_summary(LA, NOW).split("\n\n")]
-        self.assertEqual(lines[1:], ["▶️ 12/01 19:00 · run001 · running 50m",
-                                     "⏳ 12/01 19:20 · sync01 · queued (#1 in line) · priority",
-                                     "⏳ 12/01 19:10 · norm01 · queued (#2 in line)",
-                                     "✅ 12/01 17:00 · done01 · done in 10m"])
+        self.assertEqual(lines[1:], ["▶️ 19:00 → started 19:00 · run001 · running 50m",
+                                     "⏳ 19:20 · sync01 · queued (#1 in line) · priority · waiting 30m",
+                                     "⏳ 19:10 · norm01 · queued (#2 in line) · waiting 40m",
+                                     "✅ 17:00 → 17:10 · done01 · ran 10m"])
 
     def test_agent_dev_start_counts_the_jobs_ahead(self):
         (self.tmp / "workspace/r/.git").mkdir(parents=True)
