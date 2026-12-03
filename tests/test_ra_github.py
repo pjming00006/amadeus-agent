@@ -14,6 +14,10 @@ import io
 import json
 import os
 import pathlib
+import re
+import shutil
+import stat
+import subprocess
 import tempfile
 import unittest
 import urllib.parse
@@ -141,6 +145,7 @@ class Base(unittest.TestCase):
         self.ws = self.tmp / "workspace"
         self.ws.mkdir()
         make_clone(self.ws, "repo", "git@github.com:owner/repo.git")
+        allow(self.tmp, "owner/repo")
         self.api = FakeGitHubAPI()
         self.ssm = {rg.APP_ID_PARAM: "12345", rg.APP_KEY_PARAM: APP_KEY, rg.PAT_PARAM: PAT}
         self.slept = []
@@ -175,23 +180,47 @@ class Base(unittest.TestCase):
         return err
 
 
+def allow(tmp, *repos):
+    d = pathlib.Path(tmp) / "secrets" / rg.STATE
+    d.mkdir(parents=True, exist_ok=True)
+    d.chmod(0o700)
+    f = d / rg.REPOS_FILE
+    f.write_text("".join(f"{r}\n" for r in repos))
+    f.chmod(0o600)
+
+
 class RepoAllowlistTest(Base):
-    def test_only_the_owners_github_clones(self):
-        make_clone(self.ws, "https-one", "https://github.com/Owner/Other")
-        make_clone(self.ws, "ssh-url", "ssh://git@github.com/owner/third.git")
-        make_clone(self.ws, "foreign", "git@github.com:someoneelse/repo.git")
-        make_clone(self.ws, "gitlab", "git@gitlab.com:owner/repo.git")
-        make_clone(self.ws, "tricky", "git@github.com:owner/../etc.git")
-        (self.ws / "linked").symlink_to(self.ws / "repo")  # a symlinked clone isn't read
-        cfg_link = self.ws / "cfglink" / ".git"
-        cfg_link.mkdir(parents=True)
-        (cfg_link / "config").symlink_to(self.ws / "repo/.git/config")
-        (self.ws / "notes").mkdir()
-        self.assertEqual(rg.workspace_repos("owner"), {"https-one": "Owner/Other", "repo": "owner/repo",
-                                                       "ssh-url": "owner/third"})
+    def test_only_roots_list_of_the_owners_repos(self):
+        allow(self.tmp, "owner/repo", "Owner/Other", "someoneelse/repo", "owner/../etc", "# note", "owner/repo")
+        self.assertEqual(rg.allowed_repos("owner"), ["owner/repo", "Owner/Other"])
         out = self.ok("repos")
-        self.assertIn("repo → owner/repo", out)
+        self.assertIn("repo → owner/repo\n", out)
+        self.assertIn("Other → Owner/Other (no clone in ~/workspace)", out)
         self.assertNotIn("someoneelse", out)
+
+    def test_a_clone_in_the_workspace_adds_nothing(self):
+        # The agent owns ~/workspace: a fake clone pointing at another private repo of the owner isn't read.
+        make_clone(self.ws, "secret", "git@github.com:owner/secret.git")
+        self.assertNotIn("owner/secret", rg.allowed_repos("owner"))
+        self.assertIn("isn't one of the owner's repos", self.refused("prs", "secret"))
+        self.assertIn("isn't one of the owner's repos", self.refused("prs", "owner/secret"))
+        self.assertEqual(self.api.calls, [])
+
+    def test_no_list_yet(self):
+        (self.tmp / "secrets" / rg.STATE / rg.REPOS_FILE).unlink()
+        self.assertIn("no repos yet", self.ok("repos"))
+        self.assertIn("isn't one of the owner's repos", self.refused("prs", "repo"))
+
+    def test_a_list_others_can_write_is_not_used(self):
+        (self.tmp / "secrets" / rg.STATE / rg.REPOS_FILE).chmod(0o666)
+        code, out, err = self.main("prs", "repo")
+        self.assertEqual(code, 1)
+        self.assertIn("not writable by others", err)
+        self.assertEqual(self.api.calls, [])
+
+    def test_name_matches_any_case(self):
+        allow(self.tmp, "owner/repo", "OWNER/Repo2")
+        self.assertEqual(rg.resolve_repo("repo2"), "OWNER/Repo2")
 
     def test_resolve(self):
         self.assertEqual(rg.resolve_repo("repo"), "owner/repo")
@@ -202,13 +231,39 @@ class RepoAllowlistTest(Base):
                 self.assertRaises(Refused, rg.resolve_repo, bad)
 
     def test_a_refused_repo_makes_no_github_call(self):
-        self.assertIn("isn't one of the owner's GitHub clones", self.refused("pr", "someoneelse/repo", "7"))
+        self.assertIn("isn't one of the owner's repos", self.refused("pr", "someoneelse/repo", "7"))
         self.assertIn("isn't a repo", self.refused("pr", "../../etc", "7"))
         self.assertEqual(self.api.calls, [])
 
     def test_no_owner_set_up(self):
         with mock.patch.object(rg, "chat_config", lambda: {"github_owner": ""}):
             self.assertIn("no GitHub owner", self.refused("prs", "repo"))
+
+
+class AgentctlAllowTest(unittest.TestCase):
+    """agentctl clone (root: make repo-add, ra-repo --created) is the only writer of the list."""
+
+    def test_clone_adds_the_repo_once(self):
+        text = (ROOT / "host/bin/agentctl").read_text()
+        body = text.split("cmd_clone() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertTrue(body.rstrip().endswith('github_repo_allow "$1"'))
+        self.assertIn("GITHUB_REPOS_FILE=$SECRETS_DIR/github/repos\n", text)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_github_repo_allow(self):
+        fn = re.search(r"^github_repo_allow\(\) \{\n.*?\n\}\n", (ROOT / "host/bin/agentctl").read_text(),
+                       re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory() as d:
+            # not root here: `install -o root` becomes a plain mkdir
+            script = (f"SECRETS_DIR='{d}/secrets'; GITHUB_REPOS_FILE=$SECRETS_DIR/github/repos\n"
+                      'die() { echo "$*" >&2; exit 1; }\ninstall() { mkdir -p -m 700 "${@: -2}"; }\n'
+                      + fn + "github_repo_allow owner/repo\ngithub_repo_allow OWNER/Repo\n"
+                      "github_repo_allow owner/two\n")
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+            f = pathlib.Path(d, "secrets/github/repos")
+            self.assertEqual(f.read_text(), "owner/repo\nowner/two\n")
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+            self.assertEqual(out.count("may now read"), 2)
 
 
 class GateTest(Base):
@@ -416,11 +471,12 @@ class CredentialTest(Base):
         self.assertTrue(all(c[3] == f"Bearer {PAT}" for c in self.api.calls))
         self.assertTrue(all(c[0] == "GET" for c in self.api.calls))
 
-    def test_app_not_installed_falls_back_with_a_note(self):
+    def test_app_not_installed_is_refused_not_read_with_the_pr_token(self):
         self.api.app_installed = False
         code, out, err = self.main("prs", "repo")
-        self.assertEqual(code, 0, err)
-        self.assertIn("ra-github: note: GitHub App unavailable (GitHub: not found (404)", err)
+        self.assertEqual(code, 3, err)
+        self.assertIn("GitHub App isn't installed on owner/repo", err)
+        self.assertFalse(any(c[3] == f"Bearer {PAT}" for c in self.api.calls))
         self.assert_no_secret(out + err)
 
     def test_no_credential(self):

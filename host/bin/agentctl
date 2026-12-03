@@ -1085,6 +1085,23 @@ cmd_repo_key() {
     cat "$KEY.pub"'
 }
 
+# Root's list of the repos ra-github may read (one owner/repo per line, root 0600 in a root 0700 dir).
+# Only this script (as root, from `agentctl clone`: make repo-add, ra-repo --created) adds to it; nothing the
+# agent writes (~/workspace, a clone's .git/config) counts.
+GITHUB_REPOS_FILE=$SECRETS_DIR/github/repos
+
+github_repo_allow() {
+  local f=$GITHUB_REPOS_FILE tmp
+  install -d -m 700 -o root -g root "$SECRETS_DIR" "$(dirname "$f")"
+  [ ! -L "$f" ] || die "$f is a symlink; not using it"
+  if [ -f "$f" ] && grep -qixF -- "$1" "$f"; then return 0; fi
+  tmp=$(mktemp "$f.XXXXXX")
+  { [ ! -f "$f" ] || cat "$f"; echo "$1"; } >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$f"
+  echo "ra-github: may now read $1"
+}
+
 # Clones (or fast-forwards) the repo into ~/workspace/<name> using its deploy key.
 cmd_clone() {
   repo_check "${1:-}"
@@ -1107,6 +1124,7 @@ cmd_clone() {
     fi
     git -C "$DEST" push --dry-run origin HEAD >/dev/null 2>&1 && echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
     echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"'
+  github_repo_allow "$1"
 }
 
 case "${1:-}" in

@@ -611,7 +611,9 @@ only: no logins, no purchases.
 - **Read and navigate only**: `browser_type` refuses `type=password`, `email` and `tel` fields, any
   `autocomplete="cc-*"`, `current-password`, `one-time-code`, `username` field, fields whose name, id,
   label or placeholder looks like a password, card, CVV, PIN, login or email field, and fields in a form
-  that has a password or card field; text that looks like a card number is refused too. `browser_click`
+  that has a password or card field; text that looks like a card number is refused too (`luhn_card`: 13-19
+  digits passing Luhn, also with other numbers before or after it: "order 12 4111 1111 1111 1111"; inside one
+  longer unbroken number only a window with a real card prefix and length, so long IDs are rarely refused). `browser_click`
   refuses buy, checkout, add-to-cart, pay, order, book, subscribe, sign-in, sign-up and register controls,
   links to cart/checkout/payment/login/account pages, and submit buttons of forms with password or card
   fields.

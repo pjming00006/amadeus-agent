@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "What's on my calendar Friday?" / "Put the dentist on Tuesday at 9": `sudo ra-calendar` (your own calendar; new, moved or deleted events only after you tap Approve, see [Google Calendar](#google-calendar-ra-calendar)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). "Is PR 12 merged? Any conflicts?": `sudo ra-github` (read-only PR status of your clones, see [GitHub PR status](#github-pr-status-ra-github)). These scripts (plus `ra-homeline` and `ra-turn`) are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "What's on my calendar Friday?" / "Put the dentist on Tuesday at 9": `sudo ra-calendar` (your own calendar; new, moved or deleted events only after you tap Approve, see [Google Calendar](#google-calendar-ra-calendar)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). "Is PR 12 merged? Any conflicts?": `sudo ra-github` (read-only PR status of the repos you gave it, see [GitHub PR status](#github-pr-status-ra-github)). These scripts (plus `ra-homeline` and `ra-turn`) are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -130,7 +130,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
   apps/<app>.json       ra-app manifests (first: exampleApp)
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
-  bin/ra-github         lets the agent read PR status (state, conflicts, checks, reviews) of your clones; read-only,
+  bin/ra-github         lets the agent read PR status (state, conflicts, checks, reviews) of the repos you gave it; read-only,
                         root holds the GitHub credential (sudo rule)
   bin/ra-homeline       the browser's home line, root side: /homeline switch, approvals, outbox → activity log, setup
   bin/ra-turn           root's record of a failed job's investigation (or follow-up) turn: during one, the ra-* tools,
@@ -1038,10 +1038,11 @@ the repo under `host/skills/<name>/`: `award-trip-search` (award round trips wit
 make repo-add REPO=pjming00006/my-vault
 ```
 
-This does three things:
+This does four things:
 1. The host creates a per-repo SSH key at `~/.ssh/deploy_<owner>__<repo>`.
 2. Your local `gh` (which needs admin on the repo) registers the key as a **write deploy key** titled "remote-agent (aws)".
 3. The host clones the repo to `~/workspace/<repo>`, with `core.sshCommand` pinned to that key.
+4. The repo goes on root's list of repos [`ra-github`](#github-pr-status-ra-github) may read.
 
 The command is idempotent: re-running it just fast-forwards the clone. Each key reaches only its own repo, never
 your whole GitHub account. To revoke access, delete the key under the repo's Settings → Deploy keys. Commits made
@@ -1105,12 +1106,15 @@ sudo ra-github compare remote-agent main agent/x
 
 - **Read only.** Only GET requests, only to a fixed list of PR, review, comment, check and compare endpoints of
   the one repo asked about. No comment, approve, merge or any other write, and no generic API passthrough.
-- **Only your clones.** A repo counts when `~/workspace/<dir>` is a clone whose origin is
-  `github.com/<github_owner>/...` (`github_owner` in the bot's chat config, the owner part of `github_repo` by
-  default). Anything else is refused.
+- **Only the repos you gave it.** `make repo-add REPO=you/name` and new repos from `ra-repo` put the repo on a
+  root-owned list (`/srv/agent/secrets/github/repos`, written by `agentctl clone`); only those of `github_owner`
+  (in the bot's chat config, the owner part of `github_repo` by default) count. A clone the agent makes or edits
+  in `~/workspace` adds nothing. Anything else is refused. A repo given before this list existed: run
+  `make repo-add REPO=you/name` again once (idempotent; it just fast-forwards the clone).
 - **The credential stays with root.** ra-github reads the dev jobs' GitHub credential from SSM itself: with the
-  [GitHub App](#dev-jobs-background-dev--review-loop) it mints an installation token limited to that one repo with read permissions only; else
-  it uses the PR token. It never prints it or hands it to the agent (not in output, errors, files or the
+  [GitHub App](#dev-jobs-background-dev--review-loop) it mints an installation token limited to that one repo with read permissions only; only
+  without an App it uses the PR token. A repo the App isn't installed on is refused (install the App on it), never
+  read with the PR token instead. It never prints it or hands it to the agent (not in output, errors, files or the
   environment). (The instance role still lets any process on the host read those SSM parameters, as for dev jobs:
   ra-github doesn't widen that, it just means the agent needs no token of its own.)
 - **Untrusted output.** Titles, bodies, comments, branch and check names come from other people and agents, so
@@ -1337,8 +1341,11 @@ You don't have to ask. Every 15 minutes while the host is up, and 2 minutes afte
   turn only if your provider's DKIM signature covers the `Date`, that date is within 15 minutes of when
   Gmail received it, and the bot is in `To`/`Cc` (also signed) or you added a `Bot:` line. Otherwise the email
   is archived without a turn (your text inside the banner, no note) and `sudo ra-mail refused` lists it with
-  a reason: `stale` (an old email sent again?), `date_unsigned`, `recipients_unsigned` or `no_marker`. Mail
-  that only passed DMARC (no DKIM signature of your domain) never starts a turn.
+  a reason: `stale` (an old email sent again?), `date_unsigned`, `msgid_unsigned`, `recipients_unsigned` or
+  `no_marker`. Mail that only passed DMARC (no DKIM signature of your domain) never starts a turn.
+- **One turn per email.** Within those 15 minutes, someone you Cc'd the bot on could send the same email to it
+  again. ra-mail remembers each email's signed `Message-ID` (as a hash, for 30 days), so a copy is archived
+  without a turn and `sudo ra-mail refused` lists it as `duplicate`.
 - **A note is an instruction.** Write what you want above the forward ("add this flight to my calendar",
   "pay this by Friday, remind me Thursday") and the agent gets one turn in your Telegram chat to follow it,
   labeled `📨 Forwarded email`. Sending, sharing, paying, deleting and scheduling still wait for your tap
