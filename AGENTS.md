@@ -82,7 +82,8 @@ host/lib/chat_decisions.py  the owner's decisions on the agent's requests (activ
                             "proposed" details) -> context lines for that conversation (chat_reactions.add_line), or
                             one rate-limited turn for --notify-agent requests / failed deploys (lib/decision-wake.md)
 host/lib/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
-host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) + its "New conversation" tap check
+host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
+                            last reply (no notification; silent message as fallback) + its "New conversation" tap check
 host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
 host/lib/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
                             at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM

@@ -76,6 +76,9 @@ Reason: the hotel should have replied by then
     or queued → ended (finished, with `ran 38m`); queued jobs show their queued time and `waiting 1h22m`.
 - **Status marks inside a list:** `✓` / `✗` for yes/no (the `/agent` feature table), `← current` or `▶ `
   for the current choice.
+- **Notices that must not notify** (the idle notice): appended to the agent's last reply as one edit (edits
+  notify nobody), a single line starting with the feature emoji, fields joined with ` · `
+  (`💤 Idle 35 min · context ~170k · last reply $0.62`). A silent card is only the fallback.
 
 ### Buttons
 

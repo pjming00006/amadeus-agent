@@ -718,6 +718,12 @@ def handle_chat_callback(cq):
     else:
         record("done")
         result = "⏳ Waiting: send your message again after the reset"
+    if verb == "idlenew" and idle_on_reply(msg):
+        # The idle notice on an agent reply (host lib/chat_idle.py): rewriting its text here would lose the
+        # reply's formatting, so only the button goes; the result shows as the toast.
+        answer_callback(cq, result + (f" {note.splitlines()[0]}" if note else ""))
+        return webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
+                            reply_markup={"inline_keyboard": []})
     answer_callback(cq, result)
     return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 
@@ -728,17 +734,28 @@ CHAT_CARD_TITLES = {
     "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
-    "idlenew": re.compile(r"💤 Conversation idle"),          # chat_idle.notice
+    "idlenew": re.compile(r"💤 Conversation idle"),          # chat_idle.card (the fallback message)
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
     "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
 
 
+# The idle notice appended to an agent reply's last line instead (host lib/chat_idle.py line()).
+IDLE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?")
+
+
+def idle_on_reply(msg):
+    """The tapped message is an agent reply carrying the idle line as its last line."""
+    text = msg.get("text") if isinstance(msg, dict) else None
+    return isinstance(text, str) and bool(IDLE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
+
+
 def chat_button_ok(msg, data, verb, arg):
     """The tapped chat: button is one the bridge made: its label says what it does (the bridge's BUTTON
     names) and it sits under that card (its first line; a job's Retry under that job's failure message;
-    a PR's Sync under the card that lists it). With the bot token the agent could put chat: data under a
+    a PR's Sync under the card that lists it; New Conversation also under an agent reply whose last line is the
+    idle line). With the bot token the agent could put chat: data under a
     look-alike button or message ("Got it" that queues a sync job and is logged as the owner's choice),
     as for the email and deploy buttons. Not a MAC: the bridge runs as the agent's user, so no key there
     would be secret from it; the agent can still copy a whole card, and then the owner sees what it does."""
@@ -750,6 +767,8 @@ def chat_button_ok(msg, data, verb, arg):
     first = text.split("\n", 1)[0]
     if verb == "retry":
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
+    elif verb == "idlenew" and idle_on_reply(msg):
+        title_ok = True  # the idle line closes the agent reply it was appended to
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
     if verb == "sync":
