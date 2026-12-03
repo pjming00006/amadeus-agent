@@ -559,26 +559,42 @@ only: no logins, no purchases.
   `browser_read(cursor)` (no cursor: a fresh copy of the current page), `browser_links` (numbered visible
   links), `browser_click(target)` (a link number or a CSS selector), `browser_type(selector, text, submit)`
   (search boxes and filters), `browser_screenshot(full_page)` → a PNG in `/run/ra-mcp/browser/` (`0644`,
-  the last 20 kept) that `tg-send` can send, `browser_close`.
-- **One shared tab**: one Chromium, one context, one tab for every agent and account; calls run one at a
-  time. Two agents browsing at once would take turns and see each other's page, which is fine at this
-  host's volume.
-- **Lifecycle**: Chromium starts on the first call and stops (with Playwright's driver) after **5 minutes**
-  without calls; the MCP server itself is ~60 MB while idle. Navigation times out after **30 s**, clicks
+  named `browser-<session tag>-…`, the last 20 per conversation and 40 in all kept) that `tg-send` can
+  send, `browser_close` (this conversation's tab only).
+- **A private tab per conversation**: one Chromium process; each MCP session (one per agent CLI process:
+  a chat turn, a scheduled task, a dev job, a Remote Control session) gets its own Playwright
+  `BrowserContext`, page and filtering proxy, so its cookies, storage, current page, `browser_read`
+  cursor, link numbers and screenshot names are its own. Sessions never see each other's pages. Calls in
+  one session run one at a time; different sessions run side by side.
+- **At most 3 tabs** (`MAX_CONTEXTS` in `browser_core.py`; memory, see Unit limits). A 4th conversation
+  takes the slot of the tab idle longest if it has had no call for **60 s** (that tab's page is closed;
+  its next call starts a fresh one); otherwise it gets "The browser is busy: … Try again in a minute or
+  two, or use another source." A tab in the middle of a call is never taken. A short-lived home-line
+  load (below) doesn't count.
+- **Lifecycle**: Chromium starts on the first call. A tab closes after **5 minutes** without calls in its
+  conversation (or at `browser_close`); Chromium (with Playwright's driver) stops when the last tab is
+  gone. The MCP server itself is ~60 MB while idle. Navigation times out after **30 s**, clicks
   and typing after 15 s, a whole call after 75 s. A browser crash (e.g. out of memory on a heavy page) is
-  reported and the next call starts a fresh one.
+  reported and the next call starts a fresh one (a crashed page takes only its own tab; Chromium itself
+  going away takes all of them).
+- **Journal**: one line per call, metadata only: `call browser_open session=<tag> outcome=ok|refused|busy|
+  timeout|crash|error ms=… tabs=…`. The session tag is a short hash of the MCP session id; no URLs, page
+  text or typed text. The agents' own tool events (trace `tool` events, ARCHITECTURE "Tracing") come from
+  the provider hooks as for any MCP tool.
 
 ### Safety
 
 - **Network**: every request Chromium makes (pages, redirects, scripts, XHR, WebSockets) goes through
   `lib/sandbox_net.py`'s proxy (the same one `ra-sandbox --net on` uses, copied into the build by
-  `"host_lib"`), on a random 127.0.0.1 port inside the server: it resolves each host itself and connects
+  `"host_lib"`), one per tab on a random 127.0.0.1 port inside the server, taking only that tab's random
+  credentials (another tab's context, or any other local process, gets `407`; the launch-wide default
+  proxy has credentials nobody holds, so a context without its own gets nothing): it resolves each host itself and connects
   only when every address is public (`is_global`), only to ports 80/443, and to the address it checked
   (no DNS rebinding). So IMDS (`169.254.169.254`), `127.0.0.0/8`, `10/8`, `172.16/12`, `192.168/16`,
   `100.64/10`, `::1`, `fc00::/7`, link-local and the host's own MCP servers are refused, however spelled
   (`0x7f000001`, `127.1`, `[::ffff:127.0.0.1]`, a DNS name pointing there). Loopback is proxied too
-  (Playwright's `<-loopback>`), QUIC is off and WebRTC can't send UDP around the proxy. The proxy holds
-  at most **256** connections and closes a tunnel idle for **60 s** (Chromium keeps keep-alive sockets
+  (Playwright's `<-loopback>`), QUIC is off and WebRTC can't send UDP around the proxy. Each tab's proxy
+  holds at most **128** connections and closes a tunnel idle for **60 s** (Chromium keeps keep-alive sockets
   pooled, and an ad-heavy page opens ~40 hosts); when it's full anyway, the tools say the browser's
   connection limit was reached (retry, or `browser_close`) instead of a bare connection reset. ra-sandbox
   keeps its own limits (32, no idle close). Before the proxy,
@@ -588,10 +604,10 @@ only: no logins, no purchases.
   subrequests, audio/video, and POST navigations to checkout/payment/login URLs. On top, the unit denies
   the private ranges at the packet level (`"unit"`: `IPAddressDeny`); DNS still works through
   systemd-resolved on 127.0.0.53.
-- **No state**: a fresh, non-persistent context every time Chromium starts (`launch()`, not a persistent
-  profile; its temp dir is in the unit's private `/tmp`): no saved cookies or logins, no extensions,
-  downloads refused, service workers blocked, no permissions granted. `browser_close` or the idle stop
-  throws everything away.
+- **No state**: a fresh, non-persistent context for every tab (`launch()` + `new_context()`, not a
+  persistent profile; Chromium's temp dir is in the unit's private `/tmp`): no saved or shared cookies or
+  logins, no extensions, downloads refused, service workers blocked, no permissions granted. `browser_close`
+  or the idle stop throws that tab's state away.
 - **Read and navigate only**: `browser_type` refuses `type=password`, `email` and `tel` fields, any
   `autocomplete="cc-*"`, `current-password`, `one-time-code`, `username` field, fields whose name, id,
   label or placeholder looks like a password, card, CVV, PIN, login or email field, and fields in a form
@@ -610,9 +626,10 @@ only: no logins, no purchases.
   shops to block this host's AWS address; agents then use another source, unless the
   [home line](#home-line-optional) is on. Why the big bot checks block it anyway, and the options:
   [BROWSER-BOT-CHECKS.md](BROWSER-BOT-CHECKS.md).
-- **Unit limits**: `MemoryMax=700M` (`MemoryHigh=600M` throttles first), `CPUQuota=80%` (of 2 vCPUs),
-  `TasksMax=512` (Chromium is many threads); Chromium gets `--renderer-process-limit=2` and a 256 MB V8
-  heap. `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
+- **Unit limits**: `MemoryMax=1536M` (`MemoryHigh=1300M` throttles first; sized for 3 tabs on the 4 GB
+  t4g.medium), `CPUQuota=80%` (of 2 vCPUs), `TasksMax=1024` (Chromium is many threads, and each proxied
+  connection takes two); Chromium gets `--renderer-process-limit=2` and a 256 MB V8 heap per renderer
+  (tabs never share a renderer, so 3 tabs run at least 3). `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
 - **Two sandboxes**: Chromium's own (below) around each web page, and the systemd unit (its own
   `ra-mcp-browser` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) around the whole server.
 
@@ -640,13 +657,13 @@ namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter
   Chromium 159's sandbox uses (checked with strace): new user, PID and network namespaces for its zygote and
   renderers, `chroot` into an empty directory, and its own seccomp filters. Mount, IPC, UTS and cgroup
   namespaces stay refused, and everything else in the template stays as it is.
-- **Self-check, fails closed**: after every Chromium start the server reads `/proc` for its own process
+- **Self-check, fails closed**: before every new tab's first page the server reads `/proc` for its own process
   tree (`sandbox_problem()`): every renderer must have a seccomp filter (`Seccomp: 2`) and sit in a PID
   namespace of its own, and no process may carry a sandbox-off flag (`--no-sandbox`, `--no-zygote`,
-  `--single-process` …; the server never passes one). Otherwise it closes Chromium, logs `SANDBOX OFF: …` to
+  `--single-process` …; the server never passes one). Otherwise it closes Chromium (every tab), logs `SANDBOX OFF: …` to
   the journal, and every tool returns "The browser is off: Chromium's own sandbox isn't active (…)" and asks
   the agent to tell the owner. A missing AppArmor profile gets the same answer (Chromium's own "No usable
-  sandbox"). A good start logs `Chromium started, its sandbox is on`.
+  sandbox"). A good check logs `session <tag>: new browser context, Chromium's sandbox is on …`.
 - **What a compromised renderer can reach**: nothing directly. It has no files (Chromium's broker hands it
   only what it needs), no network of its own (an empty network namespace: no loopback, no proxy, no
   tailnet), and its syscalls are filtered. To get further it needs a second bug: a Chromium sandbox escape
@@ -691,7 +708,9 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
   redirected to another host`). The Mac refuses the home's own addresses either way (below).
 - **Budget** (`home_line.py`, in the unit's state dir, kept across restarts; the agent can't write it): at
   most **2** automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
-  session) and **5** per day (America/Los_Angeles). Charged before the load. Over budget: the result says
+  session) and **5** per day (America/Los_Angeles) for all sessions together. Tabs run side by side, so
+  `decide()` reads, charges and saves the budget under one lock: concurrent sessions can't overspend the
+  day or use one approval twice. Charged before the load. Over budget: the result says
   `needs approval`, and the owner gets `🏠 Open this page via the home line?` with Approve / Discard (1 hour);
   an approved URL opens once within 1 hour and never counts against the automatic budget (an approval for
   the URL is used before the budget). At most 10 such cards a day.
@@ -725,7 +744,8 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
 
 ### Cost and checks
 
-- **Cost**: ~60 MB RAM idle; with a page open about 300-500 MB for up to 5 minutes (capped at 700 MB);
+- **Cost**: ~60 MB RAM idle; with a page open about 300-500 MB, plus roughly 150-300 MB per further
+  conversation's tab, for up to 5 minutes (capped at 1.5 GB);
   disk ~300 MB for the browser + ~150 MB for the Python env + ~40 MB of libraries and fonts; no AWS cost.
 - **Home line**: no AWS cost (Tailscale's free Personal plan; tailscaled ≈ 30 MB RAM on the host once set up).
 - **Not live-tested yet**: written and tested offline (fake Playwright; the proxy, URL, field, click,

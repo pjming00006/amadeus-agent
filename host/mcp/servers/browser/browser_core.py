@@ -1,14 +1,22 @@
-"""The browser MCP server's logic (docs/MCP.md, "Browser"): one headless Chromium tab, read and navigate only.
+"""The browser MCP server's logic (docs/MCP.md, "Browser"): one headless Chromium, a private tab per MCP session,
+read and navigate only.
 
-server.py wires these into MCP tools; this module has the safety rules and the session, so the offline
+server.py wires these into MCP tools; this module has the safety rules, the Browser and its Tabs, so the offline
 tests (tests/test_mcp_browser.py) can run it against a fake Playwright.
 
+Sessions: one Chromium process; each MCP session (one per agent CLI process: a chat turn, a dev job, a Remote
+Control session) gets its own Tab: a BrowserContext of its own (cookies, storage), its own filtering proxy, page,
+read cursor, links list and screenshot names, so sessions never see each other's pages. Calls within a session
+run one at a time; sessions run side by side. At most MAX_CONTEXTS tabs; a new session past that takes the slot
+of the tab idle longest if it has been idle EVICT_IDLE_SEC, else gets "The browser is busy". browser_close and
+IDLE_CLOSE_SEC without calls close only that session's tab; Chromium stops when the last tab is gone.
+
 Safety, in layers:
-- Every request Chromium makes goes through sandbox_net.Proxy (host/lib, copied into the build by
-  server.json "host_lib") on 127.0.0.1: it resolves the host itself and connects only to public
-  addresses on ports 80/443, to the address it checked (no DNS rebinding), redirects and subrequests
+- Every request Chromium makes goes through a sandbox_net.Proxy (host/lib, copied into the build by
+  server.json "host_lib"), one per tab, on 127.0.0.1 with that tab's random credentials: it resolves the
+  host itself and connects only to public addresses on ports 80/443, to the address it checked (no DNS rebinding), redirects and subrequests
   included. Playwright's proxy setup also sends loopback through it (<-loopback>), so localhost is refused.
-  It holds at most PROXY_CONNECTIONS at once and closes tunnels idle for PROXY_IDLE_SEC (Chromium's
+  Each holds at most PROXY_CONNECTIONS at once and closes tunnels idle for PROXY_IDLE_SEC (Chromium's
   pooled keep-alive sockets would fill it otherwise); when it's full, the tools say so (proxy_full()).
 - check_url() refuses anything but http(s) URLs to public-looking hosts before navigating, and
   browser_open resolves the host first for a clear message; request_refusal() aborts
@@ -17,10 +25,11 @@ Safety, in layers:
   namespaces (no files, no loopback, no network of their own) under seccomp-bpf. The unit allows exactly that
   (server.json "chromium_sandbox": an AppArmor userns profile for the pinned binary plus RestrictNamespaces=
   user pid net, chroot, seccomp; lib/mcp_apparmor.py). sandbox_problem() checks every start that it really is
-  on (renderers in nested namespaces with a seccomp filter, no sandbox-off flag anywhere); otherwise the
-  browser closes and every tool refuses (SANDBOX_OFF), loudly in the journal.
-- A fresh, non-persistent context per browser start: no cookies kept, downloads refused, service
-  workers blocked, no extensions. Chromium stops after IDLE_CLOSE_SEC without calls.
+  on (renderers in nested namespaces with a seccomp filter, no sandbox-off flag anywhere) before a new
+  context's first page; otherwise the browser (every tab) closes and every tool refuses (SANDBOX_OFF),
+  loudly in the journal.
+- A fresh, non-persistent context per tab: no cookies kept or shared, downloads refused, service
+  workers blocked, no extensions. Chromium's sandbox is checked again for every new context.
 - field_refusal() / click_refusal(): no typing into password, card or login fields, no clicks on
   buy/checkout/sign-in controls, no submitting a form that asks for a password or card.
 - Everything a page says is returned between random boundary markers, labeled untrusted.
@@ -32,11 +41,12 @@ Safety, in layers:
   redirects went elsewhere is dropped, so a site can't steer the owner's home connection to the home's own
   devices (the Mac's proxy refuses those addresses too, laptop/home-proxy/home_proxy.py).
 
-Stdlib only (Playwright is passed in: BrowserSession(launcher=...)).
+Stdlib only (Playwright is passed in: Browser(launcher=...)).
 """
 
 import asyncio
 import collections
+import hashlib
 import ipaddress
 import os
 import pathlib
@@ -55,7 +65,7 @@ PAGE_TIMEOUT_MS = 30_000  # navigation
 ACTION_TIMEOUT_MS = 15_000  # clicks, typing, screenshots
 SETTLE_MS = 4_000  # best-effort wait for JS rendering after a load (network idle)
 TOOL_TIMEOUT_SEC = 75  # a whole tool call, whatever hangs
-IDLE_CLOSE_SEC = 300  # Chromium (and Playwright's driver) stop after this long without a call
+IDLE_CLOSE_SEC = 300  # a tab closes after this long without a call (Chromium stops with the last one)
 IDLE_POLL_SEC = 30
 CHUNK = 8_000  # characters of page text per call by default
 MAX_CHUNK = 20_000
@@ -63,9 +73,13 @@ MAX_TEXT = 300_000  # characters of one page kept for browser_read
 MAX_LINKS = 300
 MAX_TYPE = 500
 MAX_URL = 2_048
-MAX_SCREENSHOTS = 20  # older ones are deleted
+MAX_SCREENSHOTS = 20  # per session; older ones are deleted
+MAX_SCREENSHOTS_TOTAL = 40  # all sessions together
 MAX_SCREENSHOT_HEIGHT = 6_000
-PROXY_CONNECTIONS = 256  # ad-heavy pages open ~40 hosts each; Chromium keeps them pooled
+MAX_CONTEXTS = 3  # tabs (MCP sessions) open at once: memory (server.json memory_max)
+EVICT_IDLE_SEC = 60  # a new session past MAX_CONTEXTS may take the slot of a tab idle at least this long
+PROXY_CONNECTIONS = 128  # per tab: ad-heavy pages open ~40 hosts each; Chromium keeps them pooled
+FALLBACK_PROXY_CONNECTIONS = 8  # the launch-wide proxy, which no context has the credentials for
 PROXY_IDLE_SEC = 60  # the proxy closes a tunnel with no bytes either way for this long, freeing its slot
 HOME_PROXY_CONNECTIONS = 48  # one home-line page load (the Mac caps it too)
 VIEWPORT = {"width": 1280, "height": 900}
@@ -608,34 +622,20 @@ def launch_args(args=CHROMIUM_ARGS):
     return list(args)
 
 
-# --- the session -----------------------------------------------------------------------------
+
+# --- the browser and its per-session tabs ------------------------------------------------------
 
 async def default_launcher():
     from playwright.async_api import async_playwright  # only on the host (requirements.txt)
     return await async_playwright().start()
 
 
-def start_proxy(refusals, resolver=sandbox_net.resolve):
-    """sandbox_net's filtering proxy on 127.0.0.1:<free port>, for Chromium only. Logs refusals
-    (each time it fills up again, too). resolver: tests only."""
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(64)
-
-    def note(line):
-        if " REFUSE " in line:
-            refusals.append(line)
-            log(f"proxy {line}")
-    proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=PROXY_CONNECTIONS,
-                              resolver=resolver, idle_timeout=PROXY_IDLE_SEC, log_each_busy=True).start()
-    return proxy, listener.getsockname()[1]
-
-
-def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
-    """A second filtering proxy for one home-line page load: same public-address check, then every connection
-    goes through the Mac (upstream: home_line.HomeLine.connector()). Fewer slots: one page only.
-    Returns (proxy, port, credentials): only the load's Chromium context gets the random credentials (Playwright's
-    proxy username/password); any other local process that finds the port gets a 407."""
+def start_proxy(refusals, max_connections=PROXY_CONNECTIONS, upstream=None, label="proxy",
+                resolver=sandbox_net.resolve):
+    """A sandbox_net filtering proxy on 127.0.0.1:<free port> that takes only its own random credentials (any
+    other local process, or a context without them, gets a 407). Logs refusals (each time it fills up again,
+    too). upstream: home_line.HomeLine.connector() for a home-line load. Returns (proxy, port, credentials) for
+    Playwright's proxy option. resolver: tests only."""
     auth = (f"ra-{secrets.token_hex(8)}", secrets.token_urlsafe(24))
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
@@ -644,15 +644,38 @@ def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
     def note(line):
         if " REFUSE " in line:
             refusals.append(line)
-            log(f"home-line proxy {line}")
-    proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=HOME_PROXY_CONNECTIONS,
-                              resolver=resolver, idle_timeout=PROXY_IDLE_SEC, log_each_busy=True,
-                              upstream=upstream, auth=auth).start()
+            log(f"{label} {line}")
+    proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=max_connections, resolver=resolver,
+                              idle_timeout=PROXY_IDLE_SEC, log_each_busy=True, upstream=upstream, auth=auth).start()
     return proxy, listener.getsockname()[1], {"username": auth[0], "password": auth[1]}
 
 
-class BrowserSession:
-    """One Chromium, one context, one tab, shared by every client; calls run one at a time."""
+def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
+    """The proxy for one home-line page load: the same public-address check, then every connection goes through
+    the Mac (upstream: home_line.HomeLine.connector()). Fewer slots: one page only."""
+    return start_proxy(refusals, HOME_PROXY_CONNECTIONS, upstream, "home-line proxy", resolver)
+
+
+def limits(context):
+    context.set_default_timeout(ACTION_TIMEOUT_MS)
+    context.set_default_navigation_timeout(PAGE_TIMEOUT_MS)
+
+
+def session_tag(key):
+    """A short, stable name for an MCP session in logs and screenshot names (not the session id itself)."""
+    return hashlib.sha256(str(key).encode()).hexdigest()[:8]
+
+
+BUSY = ("The browser is busy: {n} other conversations have a page open in it right now, the most it runs at once. "
+        "Try again in a minute or two, or use another source.")
+
+
+class Browser:
+    """One Chromium for the whole server; each MCP session (client) gets its own Tab: a context of its own
+    (cookies, storage, proxy, page, cursor, links, screenshot names). Calls in one session run one at a time;
+    sessions run side by side. At most MAX_CONTEXTS tabs: a new session then takes the slot of the tab idle the
+    longest if it has been idle EVICT_IDLE_SEC, else gets BUSY. A tab closes after IDLE_CLOSE_SEC without calls;
+    Chromium stops when the last tab closes."""
 
     def __init__(self, chromium, outbox, launcher=default_launcher, proxy_starter=start_proxy,
                  clock=time.monotonic, resolver=resolve_refusal, home_line=None, home_proxy_starter=start_home_proxy,
@@ -665,53 +688,54 @@ class BrowserSession:
         self.proxy_starter = proxy_starter
         self.clock = clock
         self.resolver = resolver
-        self.lock = asyncio.Lock()
-        self.pw = self.browser = self.context = self.page = self.proxy = None
-        self.snap = None
-        self.links = {}
-        self.snap_ids = 0
-        self.last_used = clock()
-        self.adopt_popups = False
-        self.refusals = collections.deque(maxlen=20)
-        self.busy_mark = 0  # the proxy's busy count when this tool call started
-        self.idle_task = None
-        self.home = None
         self.home_line = home_line  # home_line.HomeLine, or None when it isn't set up
         self.home_proxy_starter = home_proxy_starter
-        self.home_links = None  # the current page came via the home line: its kept links (no live page)
-        self.typed = {}  # (page url, field) -> texts typed there, for split_card()
+        self.start_lock = asyncio.Lock()  # Chromium start/stop and the tabs dict; taken after a tab's lock, never before
+        self.tabs = {}  # MCP session key -> Tab
+        self.pw = self.browser = self.proxy = self.home = None
+        self.launch_refusals = collections.deque(maxlen=20)
+        self.idle_task = None
 
-    # lifecycle
+    # Chromium
 
-    async def ensure(self):
-        if self.page is not None and not self.page.is_closed():
-            return self.page
-        await self.close()
+    def connected(self):
+        return self.browser is not None and self.browser.is_connected()
+
+    async def ensure_browser(self, keep):
+        """The running Chromium, started if needed (keep: the tab asking, which stays registered; a Chromium
+        that went away takes every other tab with it). Caller holds start_lock."""
+        if self.connected():
+            return self.browser
+        for tab in [t for t in self.tabs.values() if t is not keep]:
+            await self._drop(tab)
+        await self._stop_chromium()
         args = launch_args()
         self.home = tempfile.mkdtemp(prefix="ra-browser-home-")  # PrivateTmp: gone with the service
-        self.proxy, port = self.proxy_starter(self.refusals)
-        self.busy_mark = 0
-        self.pw = await self.launcher()
+        # The launch-wide proxy is only the default for a context without its own: nobody has its credentials,
+        # so such a context gets nothing at all. Every tab's context has its own proxy (Tab.ensure).
+        self.proxy, port, _creds = self.proxy_starter(self.launch_refusals, FALLBACK_PROXY_CONNECTIONS)
         env = {"HOME": self.home, "XDG_CONFIG_HOME": self.home, "XDG_CACHE_HOME": self.home,
                "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": self.home}
-        self.browser = await self.pw.chromium.launch(
-            executable_path=self.chromium, headless=True, chromium_sandbox=True, args=args,
-            proxy={"server": f"http://127.0.0.1:{port}"}, env=env, downloads_path=None,
-            timeout=PAGE_TIMEOUT_MS)
-        self.context = await self.browser.new_context(**CONTEXT_OPTIONS)
-        self._limits(self.context)
-        await self.context.route("**/*", self._route)
-        self.context.on("page", self._on_page)
-        self.page = await self.context.new_page()
-        await self._check_sandbox()
+        try:
+            self.pw = await self.launcher()
+            self.browser = await self.pw.chromium.launch(
+                executable_path=self.chromium, headless=True, chromium_sandbox=True, args=args,
+                proxy={"server": f"http://127.0.0.1:{port}"}, env=env, downloads_path=None,
+                timeout=PAGE_TIMEOUT_MS)
+        except BaseException:
+            await self._stop_chromium()
+            raise
+        log("Chromium started")
+        return self.browser
+
+    def watch_idle(self):
         if self.idle_task is None or self.idle_task.done():
             self.idle_task = asyncio.get_running_loop().create_task(self._idle_loop())
-        log("Chromium started, its sandbox is on (renderers: own namespaces + seccomp-bpf)")
-        return self.page
 
-    async def _check_sandbox(self):
-        """Before the first page: Chromium's sandbox must be on (sandbox_problem()), else close it and refuse."""
-        await self.page.evaluate("1")  # the tab's renderer is running
+    async def check_sandbox(self, page):
+        """Before a new context's first page: Chromium's sandbox must be on (sandbox_problem()), else Chromium
+        (every tab) is closed and the call refused. Caller holds start_lock."""
+        await page.evaluate("1")  # the tab's renderer is running
         deadline = self.clock() + SANDBOX_WAIT_SEC
         while True:
             why = await asyncio.to_thread(self.sandbox_check)
@@ -720,11 +744,24 @@ class BrowserSession:
             await asyncio.sleep(0.25)
         if why:
             log(f"SANDBOX OFF: {why}. Chromium closed; every tool refuses until it's fixed (docs/MCP.md)")
-            await self.close()
+            await self._stop_browser()
             raise Refused(SANDBOX_OFF.format(why=why))
 
-    async def close(self):
-        for obj, how in ((self.context, "close"), (self.browser, "close"), (self.pw, "stop")):
+    async def _drop(self, tab):
+        """Forget one tab and close its context. Caller holds start_lock."""
+        tab.gone = True
+        if self.tabs.get(tab.key) is tab:
+            del self.tabs[tab.key]
+        await tab.close_context()
+
+    async def _stop_browser(self):
+        """Close every tab and Chromium. Caller holds start_lock."""
+        for tab in list(self.tabs.values()):
+            await self._drop(tab)
+        await self._stop_chromium()
+
+    async def _stop_chromium(self):
+        for obj, how in ((self.browser, "close"), (self.pw, "stop")):
             if obj is not None:
                 try:
                     await getattr(obj, how)()
@@ -735,20 +772,187 @@ class BrowserSession:
         if self.home:
             shutil.rmtree(self.home, ignore_errors=True)
         was_open = self.browser is not None
-        self.pw = self.browser = self.context = self.page = self.proxy = self.home = None
-        self.snap, self.links, self.home_links, self.typed = None, {}, None, {}
+        self.pw = self.browser = self.proxy = self.home = None
         if was_open:
             log("Chromium stopped")
+
+    # tabs
+
+    async def _tab(self, key, create):
+        """This session's tab; with create, a new one if it has none (BUSY when MAX_CONTEXTS are open and none
+        has been idle EVICT_IDLE_SEC: that one's slot is taken, its page closed)."""
+        async with self.start_lock:
+            tab = self.tabs.get(key)
+            if tab is not None or not create:
+                return tab
+            if len(self.tabs) >= MAX_CONTEXTS:
+                now = self.clock()
+                idle = [t for t in self.tabs.values()
+                        if not t.lock.locked() and now - t.last_used >= EVICT_IDLE_SEC]
+                if not idle:
+                    raise Refused(BUSY.format(n=len(self.tabs)))
+                victim = min(idle, key=lambda t: t.last_used)
+                log(f"session {victim.tag}: page closed after {int(now - victim.last_used)} s idle, "
+                    f"its slot went to session {session_tag(key)} ({MAX_CONTEXTS} at most)")
+                await self._drop(victim)
+            tab = self.tabs[key] = Tab(self, key)
+            return tab
+
+    async def discard(self, tab):
+        """Close one tab (caller holds its lock, or it is idle and unlocked); Chromium too if it was the last."""
+        tab.gone = True
+        await tab.close_context()
+        async with self.start_lock:
+            if self.tabs.get(tab.key) is tab:
+                del self.tabs[tab.key]
+            if not self.tabs:
+                await self._stop_browser()
 
     async def _idle_loop(self):
         while True:
             await asyncio.sleep(IDLE_POLL_SEC)
-            if self.browser is None:
+            if self.browser is None and not self.tabs:
                 return
-            if self.clock() - self.last_used >= IDLE_CLOSE_SEC and not self.lock.locked():
-                async with self.lock:
-                    await self.close()
-                return
+            for tab in list(self.tabs.values()):
+                if self.clock() - tab.last_used >= IDLE_CLOSE_SEC and not tab.lock.locked():
+                    async with tab.lock:
+                        if not tab.gone:
+                            log(f"session {tab.tag}: page closed after {IDLE_CLOSE_SEC // 60} idle minutes")
+                            await self.discard(tab)
+            if self.browser is not None and not self.tabs and not self.start_lock.locked():
+                async with self.start_lock:
+                    if not self.tabs:
+                        await self._stop_browser()
+
+    # tool calls
+
+    async def call(self, client, tool, *args):
+        """One tool call (tool: a Tab method in TOOL_METHODS) for MCP session `client`: serialized per session,
+        time-limited, every failure turned into a message, one metadata-only journal line (tool, session tag,
+        outcome, duration, open tabs; never the URL or text)."""
+        if tool not in TOOL_METHODS:
+            raise ValueError(tool)
+        key = str(client or LOCAL)[:200]
+        started = time.monotonic()
+        out, outcome = await self._call(key, tool, args)
+        log(f"call {TOOL_METHODS[tool]} session={session_tag(key)} outcome={outcome} "
+            f"ms={int((time.monotonic() - started) * 1000)} tabs={len(self.tabs)}")
+        return out
+
+    async def _call(self, key, tool, args):
+        for _ in range(3):
+            try:
+                tab = await self._tab(key, create=tool == "open")
+            except Refused as e:
+                return str(e), "busy"
+            if tab is None:
+                if tool == "close_tool":
+                    return NOTHING_OPEN, "ok"
+                tab = Tab(self, key)  # not kept: its tools say no page is open
+            async with tab.lock:
+                if tab.gone:  # closed for idleness or its slot taken while this call waited: start afresh
+                    continue
+                result = await self._run(tab, tool, args)
+                if tab.page is None and not tab.gone:  # nothing opened (refused URL, failed start): no slot kept
+                    await self.discard(tab)
+                return result
+        return "The browser was closing this conversation's page; try again.", "error"
+
+    async def _run(self, tab, tool, args):
+        tab.last_used = self.clock()
+        tab.busy_mark = tab.proxy_busy()
+        try:
+            return await asyncio.wait_for(getattr(tab, tool)(*args), TOOL_TIMEOUT_SEC), "ok"
+        except Refused as e:
+            return str(e), "refused"
+        except asyncio.TimeoutError:
+            return (f"Timed out after {TOOL_TIMEOUT_SEC} seconds. The page may be too slow or heavy; try again "
+                    "later or another source."), "timeout"
+        except Exception as e:  # noqa: BLE001 (Playwright errors: report, reset what died)
+            msg = clean_line(str(e).split("\n", 1)[0], 300)
+            if self.browser is None:  # Chromium didn't start
+                await self.discard(tab)
+                if "No usable sandbox" in str(e):  # Chromium's own check (AppArmor profile or unit missing)
+                    log("SANDBOX OFF: Chromium found no usable sandbox (is the AppArmor profile loaded?)")
+                    return SANDBOX_OFF.format(why="Chromium found no usable sandbox at launch"), "refused"
+                return f"Couldn't start the browser: {msg}", "error"
+            if not self.connected():  # Chromium itself went away: every tab with it
+                async with self.start_lock:
+                    await self._stop_browser()
+                return (f"The browser stopped ({msg}); probably out of memory on a heavy page. It starts again "
+                        "on the next call."), "crash"
+            if tab.page is None or tab.page.is_closed() or re.search(r"crash|closed|disconnected", msg, re.I):
+                await self.discard(tab)
+                return (f"The browser stopped ({msg}); probably out of memory on a heavy page. It starts again "
+                        "on the next call."), "crash"
+            if tab.proxy_full():
+                return tab.full_message().replace("The page didn't load", f"Browser error ({msg})", 1), "error"
+            return f"Browser error: {msg}", "error"
+        finally:
+            tab.last_used = self.clock()
+
+
+LOCAL = "local"  # the session key when a call has none (tests, a client without an MCP session id)
+NOTHING_OPEN = "No browser page was open in this conversation."
+# Browser.call's tool names -> the MCP tool, for the journal line
+TOOL_METHODS = {"open": "browser_open", "read": "browser_read", "list_links": "browser_links",
+                "click": "browser_click", "type": "browser_type", "screenshot": "browser_screenshot",
+                "close_tool": "browser_close"}
+
+
+class Tab:
+    """One MCP session's part of the browser: its own context (cookies, storage, cache), its own filtering proxy
+    and refusals, one page, the read cursor, the links list, typed-text history and screenshot names. Other
+    sessions never see any of it."""
+
+    def __init__(self, owner, key):
+        self.owner, self.key, self.tag = owner, key, session_tag(key)
+        self.lock = asyncio.Lock()
+        self.context = self.page = self.proxy = None
+        self.gone = False  # closed (idle, evicted, browser_close, crash): a waiting call starts a new tab
+        self.snap = None
+        self.links = {}
+        self.snap_ids = 0
+        self.last_used = owner.clock()
+        self.adopt_popups = False
+        self.refusals = collections.deque(maxlen=20)
+        self.busy_mark = 0  # the proxy's busy count when this tool call started
+        self.home_links = None  # the current page came via the home line: its kept links (no live page)
+        self.typed = {}  # (page url, field) -> texts typed there, for split_card()
+
+    # lifecycle
+
+    async def ensure(self):
+        if self.page is not None and not self.page.is_closed():
+            return self.page
+        await self.close_context()
+        o = self.owner
+        async with o.start_lock:
+            browser = await o.ensure_browser(self)
+            self.proxy, port, creds = o.proxy_starter(self.refusals, PROXY_CONNECTIONS)
+            self.busy_mark = 0
+            self.context = await browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
+                                                     **CONTEXT_OPTIONS)
+            limits(self.context)
+            await self.context.route("**/*", self._route)
+            self.context.on("page", self._on_page)
+            self.page = await self.context.new_page()
+            await o.check_sandbox(self.page)
+            log(f"session {self.tag}: new browser context, Chromium's sandbox is on (renderers: own namespaces "
+                f"+ seccomp-bpf); {len(o.tabs)} of {MAX_CONTEXTS} open")
+        o.watch_idle()
+        return self.page
+
+    async def close_context(self):
+        if self.context is not None:
+            try:
+                await self.context.close()
+            except Exception as e:  # noqa: BLE001 (already gone with Chromium)
+                log(f"closing session {self.tag}'s context: {e}")
+        if self.proxy is not None:
+            self.proxy.stop()
+        self.context = self.page = self.proxy = None
+        self.snap, self.links, self.home_links, self.typed = None, {}, None, {}
 
     async def _route(self, route):
         req = route.request
@@ -779,42 +983,13 @@ class BrowserSession:
         await self._route(route)
 
     def _on_page(self, page):
-        """A popup or new tab: it becomes the tab during a click, otherwise it's closed."""
+        """A popup or new tab in this context: it becomes the page during a click, otherwise it's closed."""
         if self.adopt_popups and page is not self.page:
             old, self.page = self.page, page
             if old is not None:
                 asyncio.get_running_loop().create_task(old.close())
         elif page is not self.page and self.page is not None:
             asyncio.get_running_loop().create_task(page.close())
-
-    async def run(self, coro_fn):
-        """One tool call: serialized, time-limited, and every failure turned into a message."""
-        async with self.lock:
-            self.last_used = self.clock()
-            self.busy_mark = self._proxy_busy()
-            try:
-                return await asyncio.wait_for(coro_fn(), TOOL_TIMEOUT_SEC)
-            except Refused as e:
-                return str(e)
-            except asyncio.TimeoutError:
-                return f"Timed out after {TOOL_TIMEOUT_SEC} seconds. The page may be too slow or heavy; try again later or another source."
-            except Exception as e:  # noqa: BLE001 (Playwright errors: report, reset if the browser died)
-                msg = clean_line(str(e).split("\n", 1)[0], 300)
-                if self.browser is None:
-                    await self.close()
-                    if "No usable sandbox" in str(e):  # Chromium's own check (AppArmor profile or unit missing)
-                        log("SANDBOX OFF: Chromium found no usable sandbox (is the AppArmor profile loaded?)")
-                        return SANDBOX_OFF.format(why="Chromium found no usable sandbox at launch")
-                    return f"Couldn't start the browser: {msg}"
-                if self.page is None or self.page.is_closed() or re.search(r"crash|closed|disconnected", msg, re.I):
-                    await self.close()
-                    return (f"The browser stopped ({msg}); probably out of memory on a heavy page. It starts "
-                            "again on the next call.")
-                if self.proxy_full():
-                    return self._full_message().replace("The page didn't load", f"Browser error ({msg})", 1)
-                return f"Browser error: {msg}"
-            finally:
-                self.last_used = self.clock()
 
     # page helpers
 
@@ -823,10 +998,6 @@ class BrowserSession:
             await self.page.wait_for_load_state("networkidle", timeout=SETTLE_MS)
         except Exception:  # noqa: BLE001 (busy pages never go idle: use what rendered)
             pass
-
-    def _limits(self, context):
-        context.set_default_timeout(ACTION_TIMEOUT_MS)
-        context.set_default_navigation_timeout(PAGE_TIMEOUT_MS)
 
     async def _snapshot(self, status=None, page=None):
         page = page or self.page
@@ -837,17 +1008,17 @@ class BrowserSession:
         self.links = {}
         return self.snap, data.get("markers", [])
 
-    def _proxy_busy(self):
+    def proxy_busy(self):
         return getattr(self.proxy, "busy", 0) if self.proxy is not None else 0
 
     def proxy_full(self):
-        """True if the proxy refused a connection for being full during this tool call."""
-        return self._proxy_busy() > self.busy_mark
+        """True if this tab's proxy refused a connection for being full during this tool call."""
+        return self.proxy_busy() > self.busy_mark
 
-    def _full_message(self):
-        return (f"The page didn't load: the browser's proxy reached its limit of {PROXY_CONNECTIONS} open "
-                "connections, so new ones were refused (not the site blocking us). Try again in a minute, "
-                "or call browser_close and retry for a fresh browser.")
+    def full_message(self):
+        return (f"The page didn't load: this conversation's browser proxy reached its limit of {PROXY_CONNECTIONS} "
+                "open connections, so new ones were refused (not the site blocking us). Try again in a minute, "
+                "or call browser_close and retry for a fresh browser page.")
 
     def _blocked_note(self):
         recent = [r for r in self.refusals if "REFUSE" in r or ":" in r]
@@ -860,7 +1031,7 @@ class BrowserSession:
             return blocked_message(snap.url, block)
         if snap.url.startswith("chrome-error://"):
             if self.proxy_full():
-                return self._full_message()
+                return self.full_message()
             return f"The page didn't load (the connection failed or was refused).{self._blocked_note()}"
         if self.proxy_full():
             note = (f"{note} " if note else "") + (
@@ -870,10 +1041,9 @@ class BrowserSession:
 
     # tools
 
-    async def open(self, url, max_chars=CHUNK, client=""):
-        """client: the MCP session asking (the home line's per-conversation budget)."""
+    async def open(self, url, max_chars=CHUNK):
         url = check_url(url)
-        why = await asyncio.to_thread(self.resolver, url)
+        why = await asyncio.to_thread(self.owner.resolver, url)
         if why:
             raise Refused(f"Refused: {why}")
         page = await self.ensure()
@@ -884,7 +1054,7 @@ class BrowserSession:
         except Exception as e:  # noqa: BLE001
             msg = clean_line(str(e).split("\n", 1)[0], 300)
             if self.proxy_full():
-                raise Refused(self._full_message()) from None
+                raise Refused(self.full_message()) from None
             if re.search(r"ERR_(TUNNEL_CONNECTION_FAILED|BLOCKED_BY_CLIENT|PROXY_CONNECTION_FAILED)", msg):
                 raise Refused(f"The page was blocked: it (or a redirect) leads to a private, local or "
                               f"non-web address.{self._blocked_note()}") from None
@@ -895,20 +1065,20 @@ class BrowserSession:
             raise
         await self._settle()
         out = await self._show(resp.status if resp is not None else None, max_chars)
-        if self.home_line is not None and out.startswith(BLOCKED_PREFIX):
-            return await self._via_home_line(url, out, max_chars, client)
+        if self.owner.home_line is not None and out.startswith(BLOCKED_PREFIX):
+            return await self._via_home_line(url, out, max_chars)
         return out
 
     # the home line (home_line.py): one more try of a blocked page through the owner's Mac
 
-    async def _via_home_line(self, url, blocked, max_chars, client):
-        hl = self.home_line
-        decision = await asyncio.to_thread(hl.decide, url, client)
+    async def _via_home_line(self, url, blocked, max_chars):
+        hl = self.owner.home_line
+        decision = await asyncio.to_thread(hl.decide, url, self.key)  # the budget: per session + global per day
         if decision.kind == "off":
             return blocked
         if decision.kind != "go":
             return f"{blocked}\n{decision.note}"
-        log(f"home line: {decision.how} open of {urllib.parse.urlsplit(url).hostname}")
+        log(f"home line: {decision.how} open of {urllib.parse.urlsplit(url).hostname} (session {self.tag})")
         try:
             await asyncio.to_thread(hl.open_session)
             snap, links, block = await self._load_via_home_line(url)
@@ -925,13 +1095,14 @@ class BrowserSession:
 
     async def _load_via_home_line(self, url):
         """(snapshot, links, block reason) of url loaded in a fresh context whose proxy goes through the Mac.
-        The context is closed again: only the text and links stay."""
-        proxy, port, creds = self.home_proxy_starter(self.refusals, self.home_line.connector())
+        The context is closed again: only the text and links stay (in this tab). It isn't one of the
+        MAX_CONTEXTS: it lives only during this call."""
+        proxy, port, creds = self.owner.home_proxy_starter(self.refusals, self.owner.home_line.connector())
         context = None
         try:
-            context = await self.browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
-                                                     **CONTEXT_OPTIONS)
-            self._limits(context)
+            context = await self.owner.browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
+                                                           **CONTEXT_OPTIONS)
+            limits(context)
             await context.route("**/*", lambda route: self._home_route(route, url))
             page = await context.new_page()
             context.on("page", lambda p: p is page or asyncio.get_running_loop().create_task(p.close()))
@@ -995,7 +1166,7 @@ class BrowserSession:
         note = f"{what}; {'now on a new page' if moved else 'same page (its content may have changed)'}."
         return await self._show(None, max_chars, note)
 
-    async def click(self, target, max_chars=CHUNK, client=""):
+    async def click(self, target, max_chars=CHUNK):
         page = self._need_page()
         target = str(target or "").strip()
         if not target:
@@ -1006,7 +1177,7 @@ class BrowserSession:
             why = click_refusal({"href": self.links[int(target)]})
             if why:
                 raise Refused(f"Not clicking link [{target}]: {why}.")
-            return await self.open(self.links[int(target)], max_chars, client)
+            return await self.open(self.links[int(target)], max_chars)
         if target.isdigit():
             n = int(target)
             if n not in self.links:
@@ -1017,7 +1188,7 @@ class BrowserSession:
                 why = click_refusal({"href": href})
                 if why:
                     raise Refused(f"Not clicking link [{n}]: {why}.")
-                return await self.open(href, max_chars, client)
+                return await self.open(href, max_chars)
         else:
             if len(target) > 500:
                 raise Refused("That selector is too long.")
@@ -1073,8 +1244,9 @@ class BrowserSession:
         page = self._need_page()
         if self.home_links is not None:
             raise Refused(HOME_VIEW_ONLY)
-        self.outbox.mkdir(parents=True, exist_ok=True)
-        path = self.outbox / f"browser-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.png"
+        outbox = self.owner.outbox
+        outbox.mkdir(parents=True, exist_ok=True)
+        path = outbox / f"browser-{self.tag}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.png"
         kwargs = {"path": str(path), "timeout": ACTION_TIMEOUT_MS}
         if full_page:
             height = await page.evaluate("() => document.documentElement.scrollHeight")
@@ -1082,16 +1254,21 @@ class BrowserSession:
                                                 "height": max(1, min(int(height or 1), MAX_SCREENSHOT_HEIGHT))})
         await page.screenshot(**kwargs)
         os.chmod(path, 0o644)  # the agent user reads it (tg-send)
-        shots = sorted(self.outbox.glob("browser-*.png"), key=lambda p: p.stat().st_mtime)
-        for old in shots[:-MAX_SCREENSHOTS]:
+
+        def by_age(paths):
+            return sorted(paths, key=lambda p: p.stat().st_mtime)
+        for old in by_age(outbox.glob(f"browser-{self.tag}-*.png"))[:-MAX_SCREENSHOTS]:
+            old.unlink(missing_ok=True)
+        for old in by_age(outbox.glob("browser-*.png"))[:-MAX_SCREENSHOTS_TOTAL]:
             old.unlink(missing_ok=True)
         size = path.stat().st_size
         return (f"Screenshot saved: {path} ({size // 1024} KB, {'top of the page, up to 6,000 px' if full_page else 'visible part'} "
                 f"of {clean_line(page.url, 300)}). It shows untrusted third-party content. Send it with tg-send "
-                f"only if the owner asked for it. Only the last {MAX_SCREENSHOTS} screenshots are kept.")
+                f"only if the owner asked for it. Only this conversation's last {MAX_SCREENSHOTS} screenshots are "
+                "kept.")
 
     async def close_tool(self):
-        if self.browser is None:
-            return "The browser was not running."
-        await self.close()
-        return "Closed the browser: its cookies and page state are gone."
+        if self.page is None:
+            return NOTHING_OPEN
+        await self.owner.discard(self)
+        return "Closed this conversation's browser page: its cookies and page state are gone."

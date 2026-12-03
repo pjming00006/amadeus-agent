@@ -6,6 +6,7 @@ Run: make test   (or: python -m unittest discover -s tests)
 """
 
 import asyncio
+import base64
 import os
 import pathlib
 import socket
@@ -25,6 +26,12 @@ sys.path.insert(0, str(BROWSER_DIR))
 import browser_core as core  # noqa: E402
 
 PUBLIC = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
+
+
+def proxy_auth(creds):
+    """The Proxy-Authorization header line for start_proxy's credentials."""
+    token = base64.b64encode(f"{creds['username']}:{creds['password']}".encode())
+    return b"Proxy-Authorization: Basic " + token + b"\r\n"
 
 
 def addrinfo(ip):
@@ -97,29 +104,36 @@ class UrlTest(unittest.TestCase):
     def test_the_proxy_is_sandbox_nets(self):
         """Chromium's traffic goes through sandbox_net.Proxy: a refused address never gets a connection."""
         refusals = []
-        proxy, port = core.start_proxy(refusals)
+        proxy, port, creds = core.start_proxy(refusals)
+        auth = proxy_auth(creds)
         try:
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
             with mock.patch("socket.getaddrinfo", addrinfo("127.0.0.1")):  # DNS answers with loopback
-                s.sendall(b"CONNECT sneaky.example.com:443 HTTP/1.1\r\nHost: sneaky.example.com:443\r\n\r\n")
+                s.sendall(b"CONNECT sneaky.example.com:443 HTTP/1.1\r\nHost: sneaky.example.com:443\r\n" + auth
+                          + b"\r\n")
                 reply = s.recv(200)
                 s.close()
             self.assertTrue(reply.startswith(b"HTTP/1.1 403"))
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
-            s.sendall(b"GET http://example.com:8080/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            s.sendall(b"GET http://example.com:8080/ HTTP/1.1\r\nHost: example.com\r\n" + auth + b"\r\n")
             self.assertTrue(s.recv(200).startswith(b"HTTP/1.1 403"))
+            s.close()
+            # another tab's context (or any local process) without this tab's credentials: nothing
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n"
+                      b"Proxy-Authorization: Basic cmEteDp3cm9uZw==\r\n\r\n")
+            self.assertTrue(s.recv(200).startswith(b"HTTP/1.1 407"))
             s.close()
         finally:
             proxy.stop()
-        self.assertEqual(len(refusals), 2)
+        self.assertEqual(len(refusals), 3)
         self.assertEqual(proxy.max_connections, core.PROXY_CONNECTIONS)
-        self.assertEqual(core.PROXY_CONNECTIONS, 256)
+        self.assertEqual(core.PROXY_CONNECTIONS, 128)  # per tab; MAX_CONTEXTS of them (server.json TasksMax)
         self.assertEqual(proxy.idle_timeout, core.PROXY_IDLE_SEC)
         self.assertTrue(proxy.log_each_busy)
 
     @mock.patch.object(core, "log", lambda msg: None)
     @mock.patch.object(core, "PROXY_IDLE_SEC", 0.4)
-    @mock.patch.object(core, "PROXY_CONNECTIONS", 2)
     def test_idle_tunnels_are_closed_and_free_their_slots(self):
         """Chromium's pooled, idle CONNECT tunnels used to hold every slot until new hosts failed."""
         up = socket.socket()
@@ -136,13 +150,13 @@ class UrlTest(unittest.TestCase):
                     return
         threading.Thread(target=accept, daemon=True).start()
         refusals = []
-        proxy, port = core.start_proxy(refusals, resolver=lambda h, p: [(socket.AF_INET, up.getsockname())])
+        proxy, port, creds = core.start_proxy(refusals, 2, resolver=lambda h, p: [(socket.AF_INET, up.getsockname())])
         self.addCleanup(proxy.stop)
 
         def tunnel():
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
             self.addCleanup(s.close)
-            s.sendall(b"CONNECT a.example.com:443 HTTP/1.1\r\n\r\n")
+            s.sendall(b"CONNECT a.example.com:443 HTTP/1.1\r\n" + proxy_auth(creds) + b"\r\n")
             try:
                 return s, s.recv(200)
             except ConnectionResetError:  # refused with our request unread: what Chromium sees
@@ -425,6 +439,9 @@ class FakeBrowser:
     def __init__(self, kw):
         self.launch_kw, self.contexts, self.closed = kw, [], False
 
+    def is_connected(self):
+        return not self.closed
+
     async def new_context(self, **kw):
         c = FakeContext(kw)
         self.contexts.append(c)
@@ -483,10 +500,11 @@ class SessionTest(unittest.TestCase):
             self.pws.append(pw)
             return pw
 
-        def proxy_starter(refusals):
+        def proxy_starter(refusals, max_connections):
             p = FakeProxy()
+            p.max_connections = max_connections
             self.proxies.append(p)
-            return p, 41234
+            return p, 41234, {"username": f"ra-{len(self.proxies)}", "password": "pw"}
 
         self.sandbox = [None]  # what the sandbox check finds (None: on)
 
@@ -494,34 +512,46 @@ class SessionTest(unittest.TestCase):
             out = self.sandbox[0]
             return out() if callable(out) else out
 
-        self.s = core.BrowserSession("/opt/chromium/chrome-headless-shell", self.outbox, launcher=launcher,
-                                     proxy_starter=proxy_starter, clock=lambda: self.now[0],
-                                     resolver=lambda url: None, sandbox_check=sandbox_check)
+        self.client = ""  # the MCP session calls come from (core.LOCAL)
+        self.s = core.Browser("/opt/chromium/chrome-headless-shell", self.outbox, launcher=launcher,
+                              proxy_starter=proxy_starter, clock=lambda: self.now[0],
+                              resolver=lambda url: None, sandbox_check=sandbox_check)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def call(self, fn, *args):
-        return asyncio.run(self._call(fn, *args))
+    def call(self, tool, *args, client=None):
+        return asyncio.run(self._call(tool, *args, client=client))
 
-    async def _call(self, fn, *args):
-        out = await self.s.run(lambda: fn(*args))
+    async def _call(self, tool, *args, client=None):
+        out = await self.s.call(self.client if client is None else client, tool, *args)
         if self.s.idle_task:
             self.s.idle_task.cancel()
             self.s.idle_task = None
         return out
 
-    def page(self):
-        return self.s.page
+    def tab(self, client=None):
+        return self.s.tabs[(self.client if client is None else client) or core.LOCAL]
+
+    def page(self, client=None):
+        return self.tab(client).page
+
+    async def _ready_tab(self, client=None):
+        tab = await self.s._tab((self.client if client is None else client) or core.LOCAL, True)
+        await tab.ensure()
+        self.s.idle_task.cancel()
+        self.s.idle_task = None
+        return tab
 
     def test_lazy_start_with_a_fresh_locked_down_profile(self):
         self.assertEqual(self.pws, [])  # nothing runs until the first call
-        out = self.call(self.s.open, "https://example.com/item")
+        out = self.call("open", "https://example.com/item")
         self.assertIn("Widget $19.99 in stock", out)
         self.assertTrue(out.startswith(core.UNTRUSTED))
         launch = self.pws[0].browsers[0].launch_kw
         self.assertEqual(launch["executable_path"], "/opt/chromium/chrome-headless-shell")
-        self.assertEqual(launch["proxy"], {"server": "http://127.0.0.1:41234"})
+        self.assertEqual(launch["proxy"], {"server": "http://127.0.0.1:41234"})  # no credentials: nothing gets through
+        self.assertEqual(self.proxies[0].max_connections, core.FALLBACK_PROXY_CONNECTIONS)
         self.assertTrue(launch["headless"])
         self.assertIs(launch["chromium_sandbox"], True)  # Playwright adds --no-sandbox only when this is False
         self.assertFalse(set(launch["args"]) & set(core.SANDBOX_OFF_FLAGS))
@@ -534,9 +564,12 @@ class SessionTest(unittest.TestCase):
         self.assertEqual(ctx.kw["permissions"], [])
         self.assertEqual(ctx.nav_timeout, core.PAGE_TIMEOUT_MS)
         self.assertEqual(ctx.routes[0][0], "**/*")
+        # the context's own proxy, with its own credentials
+        self.assertEqual(ctx.kw["proxy"], {"server": "http://127.0.0.1:41234", "username": "ra-2", "password": "pw"})
+        self.assertEqual(self.proxies[1].max_connections, core.PROXY_CONNECTIONS)
 
     def test_route_handler_aborts_refused_requests(self):
-        self.call(self.s.open, "https://example.com/")
+        self.call("open", "https://example.com/")
         handler = self.pws[0].browsers[0].contexts[0].routes[0][1]
         for url, nav, method, rtype, want in (
                 ("https://cdn.example.com/a.js", False, "GET", "script", "continue"),
@@ -549,14 +582,14 @@ class SessionTest(unittest.TestCase):
             self.assertEqual(r.result[0], want, url)
 
     def test_a_full_proxy_is_named_not_a_generic_reset(self):
-        self.call(self.s.open, "https://example.com/")
-        page, proxy = self.s.page, self.proxies[0]
+        self.call("open", "https://example.com/")
+        page, proxy = self.page(), self.tab().proxy
 
         async def reset(url, wait_until=None, timeout=None):
             proxy.busy += 1
             raise RuntimeError("Page.goto: net::ERR_CONNECTION_RESET at https://onthesnow.example/")
         page.goto = reset
-        out = self.call(self.s.open, "https://onthesnow.example/")
+        out = self.call("open", "https://onthesnow.example/")
         self.assertIn(f"limit of {core.PROXY_CONNECTIONS} open connections", out)
         self.assertIn("browser_close", out)
 
@@ -565,7 +598,7 @@ class SessionTest(unittest.TestCase):
             page.url = url
             return FakeResponse(200)
         page.goto = partial
-        out = self.call(self.s.open, "https://example.com/ads")
+        out = self.call("open", "https://example.com/ads")
         self.assertIn("Widget", out)
         self.assertIn("connection limit was reached", out)
 
@@ -573,106 +606,108 @@ class SessionTest(unittest.TestCase):
             page.url = url
             return FakeResponse(200)
         page.goto = fine
-        self.assertNotIn("connection limit", self.call(self.s.open, "https://example.com/"))
+        self.assertNotIn("connection limit", self.call("open", "https://example.com/"))
 
     def test_refused_urls_never_start_the_browser(self):
-        out = self.call(self.s.open, "http://169.254.169.254/latest/meta-data/")
+        out = self.call("open", "http://169.254.169.254/latest/meta-data/")
         self.assertIn("private or local", out)
         self.s.resolver = lambda url: "rebind.example.com -> 10.0.0.1 is not a public address"
-        self.assertIn("not a public address", self.call(self.s.open, "https://rebind.example.com/"))
+        self.assertIn("not a public address", self.call("open", "https://rebind.example.com/"))
         self.assertEqual(self.pws, [])
 
     def test_read_with_cursor_and_stale_cursor(self):
-        self.s.ensure_text = None
         asyncio.run(self._open_long())
-        first = self.call(self.s.open, "https://example.com/long")
+        first = self.call("open", "https://example.com/long")
         cursor = first.rsplit('cursor="', 1)[1].split('"', 1)[0]
-        more = self.call(self.s.read, cursor)
+        more = self.call("read", cursor)
         self.assertIn(f"characters {cursor.split(':')[1]}-", more)
-        self.call(self.s.open, "https://example.com/other")
-        self.assertIn("earlier page", self.call(self.s.read, cursor))
-        self.assertIn("Fresh copy", self.call(self.s.read, ""))
+        self.call("open", "https://example.com/other")
+        self.assertIn("earlier page", self.call("read", cursor))
+        self.assertIn("Fresh copy", self.call("read", ""))
 
     async def _open_long(self):
-        await self.s.ensure()
-        self.s.page.text = "word " * 10000
-        self.s.idle_task.cancel()
-        self.s.idle_task = None
+        (await self._ready_tab()).page.text = "word " * 10000
 
     def test_tools_need_an_open_page(self):
-        for fn, args in ((self.s.read, ("1:0",)), (self.s.list_links, ()), (self.s.click, ("1",)),
-                         (self.s.type, ("#q", "x")), (self.s.screenshot, ())):
+        for fn, args in (("read", ("1:0",)), ("list_links", ()), ("click", ("1",)),
+                         ("type", ("#q", "x")), ("screenshot", ())):
             self.assertIn("browser_open first", self.call(fn, *args))
 
     def test_links_and_clicks(self):
-        self.call(self.s.open, "https://example.com/")
-        out = self.call(self.s.list_links)
+        self.call("open", "https://example.com/")
+        out = self.call("list_links")
         self.assertIn("[1] Next page -> https://example.com/p2", out)
         self.page().on_click = lambda sel: setattr(self.page(), "url", "https://example.com/p2")
-        out = self.call(self.s.click, "1")
+        out = self.call("click", "1")
         self.assertIn("now on a new page", out)
         self.assertIn(("click", '[data-ra-link="1"]'), self.page().actions)
-        self.assertIn("No link [2]", self.call(self.s.click, "2"))  # numbers are per listing
-        self.call(self.s.list_links)
-        out = self.call(self.s.click, "2")
+        self.assertIn("No link [2]", self.call("click", "2"))  # numbers are per listing
+        self.call("list_links")
+        out = self.call("click", "2")
         self.assertIn("Not clicking", out)
         self.assertNotIn(("click", '[data-ra-link="2"]'), self.page().actions)
-        self.assertIn("No link [9]", self.call(self.s.click, "9"))
-        self.assertIn("Nothing on the page matches", self.call(self.s.click, "#missing"))
+        self.assertIn("No link [9]", self.call("click", "9"))
+        self.assertIn("Nothing on the page matches", self.call("click", "#missing"))
 
     def test_typing(self):
-        self.call(self.s.open, "https://example.com/")
+        self.call("open", "https://example.com/")
         p = self.page()
         p.elements["#q"] = {"tag": "input", "type": "search", "name": "q", "form_sensitive": False}
         p.elements["#pw"] = {"tag": "input", "type": "password", "name": "pw"}
         p.elements["#cc"] = {"tag": "input", "type": "text", "autocomplete": "cc-number"}
-        self.assertIn("Not submitted", self.call(self.s.type, "#q", "shoes"))
-        out = self.call(self.s.type, "#q", "shoes", True)
+        self.assertIn("Not submitted", self.call("type", "#q", "shoes"))
+        out = self.call("type", "#q", "shoes", True)
         self.assertIn("Typed and pressed Enter", out)
         self.assertIn(("press", "#q", "Enter"), p.actions)
         for sel in ("#pw", "#cc"):
-            self.assertIn("Not typing there", self.call(self.s.type, sel, "hunter2"))
+            self.assertIn("Not typing there", self.call("type", sel, "hunter2"))
             self.assertFalse([a for a in p.actions if a[1] == sel])
-        self.assertIn("At most", self.call(self.s.type, "#q", "x" * (core.MAX_TYPE + 1)))
+        self.assertIn("At most", self.call("type", "#q", "x" * (core.MAX_TYPE + 1)))
 
     def test_card_split_over_typing_calls_is_refused(self):
-        self.call(self.s.open, "https://example.com/")
+        self.call("open", "https://example.com/")
         p = self.page()
         p.elements["#a"] = {"tag": "input", "type": "text", "name": "a", "field": "f1"}
         p.elements["input[name=a]"] = {"tag": "input", "type": "text", "name": "a", "field": "f1"}  # same field
         p.elements["#b"] = {"tag": "input", "type": "text", "name": "b", "field": "f2"}
-        self.assertIn("Not submitted", self.call(self.s.type, "#a", "4111 1111"))
-        self.assertIn("Not submitted", self.call(self.s.type, "#b", "1111 1111"))  # another field: alone
-        out = self.call(self.s.type, "input[name=a]", "1111.1111")
+        self.assertIn("Not submitted", self.call("type", "#a", "4111 1111"))
+        self.assertIn("Not submitted", self.call("type", "#b", "1111 1111"))  # another field: alone
+        out = self.call("type", "input[name=a]", "1111.1111")
         self.assertIn("together with what was typed into this field before", out)
         self.assertNotIn(("fill", "input[name=a]", "1111.1111"), p.actions)
-        self.call(self.s.open, "https://example.com/")  # a new page starts afresh
-        self.assertIn("Not submitted", self.call(self.s.type, "#a", "1111 1111"))
+        self.call("open", "https://example.com/")  # a new page starts afresh
+        self.assertIn("Not submitted", self.call("type", "#a", "1111 1111"))
 
     def test_blocked_by_site(self):
         asyncio.run(self._prepare_block())
-        out = self.call(self.s.open, "https://www.example.com/item")
+        out = self.call("open", "https://www.example.com/item")
         self.assertTrue(out.startswith("Blocked by site: www.example.com"))
         self.assertNotIn("Checking your browser", out)
 
     async def _prepare_block(self):
-        await self.s.ensure()
-        self.s.page.title, self.s.page.text, self.s.page.status = "Just a moment...", "Checking your browser", 403
-        self.s.idle_task.cancel()
-        self.s.idle_task = None
+        page = (await self._ready_tab()).page
+        page.title, page.text, page.status = "Just a moment...", "Checking your browser", 403
 
     def test_screenshots_are_readable_and_pruned(self):
-        self.call(self.s.open, "https://example.com/")
+        self.call("open", "https://example.com/")
         self.outbox.mkdir(parents=True)
         for i in range(core.MAX_SCREENSHOTS + 3):
-            old = self.outbox / f"browser-old-{i:02d}.png"
+            old = self.outbox / f"browser-{self.tab().tag}-old-{i:02d}.png"  # this session's
             old.write_bytes(b"x")
             os.utime(old, (i, i))
-        out = self.call(self.s.screenshot, True)
+        for i in range(core.MAX_SCREENSHOTS_TOTAL):
+            other = self.outbox / f"browser-0th3r5e5-old-{i:02d}.png"  # another session's, older still
+            other.write_bytes(b"x")
+            os.utime(other, (i - 1000, i - 1000))
+        out = self.call("screenshot", True)
         path = pathlib.Path(out.split("Screenshot saved: ", 1)[1].split(" (", 1)[0])
         self.assertTrue(path.is_file())
+        self.assertTrue(path.name.startswith(f"browser-{self.tab().tag}-"))
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
-        self.assertEqual(len(list(self.outbox.glob("browser-*.png"))), core.MAX_SCREENSHOTS)
+        self.assertEqual(len(list(self.outbox.glob(f"browser-{self.tab().tag}-*.png"))), core.MAX_SCREENSHOTS)
+        self.assertEqual(len(list(self.outbox.glob("browser-*.png"))), core.MAX_SCREENSHOTS_TOTAL)
+        self.assertEqual(len(list(self.outbox.glob("browser-0th3r5e5-*.png"))),
+                         core.MAX_SCREENSHOTS_TOTAL - core.MAX_SCREENSHOTS)  # the oldest went first
         shot = self.pws[0].browsers[0].contexts[0].shots[-1]
         self.assertTrue(shot["full_page"])
         self.assertLessEqual(shot["clip"]["height"], core.MAX_SCREENSHOT_HEIGHT)
@@ -680,7 +715,7 @@ class SessionTest(unittest.TestCase):
 
     def test_idle_close_and_restart(self):
         async def scenario():
-            await self.s.run(lambda: self.s.open("https://example.com/"))
+            await self.s.call("", "open", "https://example.com/")
             with mock.patch.object(core, "IDLE_POLL_SEC", 0):
                 self.now[0] += core.IDLE_CLOSE_SEC - 1
                 await asyncio.sleep(0.01)
@@ -690,29 +725,36 @@ class SessionTest(unittest.TestCase):
             self.assertIsNone(self.s.browser)
             self.assertTrue(self.pws[0].stopped)
             self.assertTrue(self.proxies[0].stopped)
-            await self.s.run(lambda: self.s.open("https://example.com/"))  # starts again, fresh
+            self.assertEqual(self.s.tabs, {})
+            await self.s.call("", "open", "https://example.com/")  # starts again, fresh
             self.assertEqual(len(self.pws), 2)
             self.s.idle_task.cancel()
         asyncio.run(scenario())
 
     def test_close_and_crash(self):
-        self.assertIn("was not running", self.call(self.s.close_tool))
-        self.call(self.s.open, "https://example.com/")
-        self.page().closed = True
-        out = asyncio.run(self.s.run(self._boom))
-        self.assertIn("starts again on the next call", out)
-        self.assertIsNone(self.s.browser)
-        self.call(self.s.open, "https://example.com/")
-        self.assertIn("Closed the browser", self.call(self.s.close_tool))
-        self.assertTrue(self.pws[1].stopped)
+        self.assertEqual(core.NOTHING_OPEN, self.call("close_tool"))
+        self.assertEqual(self.pws, [])
+        self.call("open", "https://example.com/")
+        page = self.page()
+        page.closed = True
 
-    async def _boom(self):
-        raise RuntimeError("Target crashed")
+        async def boom(url, wait_until=None, timeout=None):
+            raise RuntimeError("Target crashed")
+        page.goto = boom
+        out = self.call("open", "https://example.com/")  # a fresh page in the tab, the old one's handlers gone
+        self.assertIn("Widget", out)
+        self.page().goto = boom
+        out = self.call("open", "https://example.com/")
+        self.assertIn("starts again on the next call", out)
+        self.assertIsNone(self.s.browser)  # it was the only tab: Chromium stopped with it
+        self.call("open", "https://example.com/")
+        self.assertIn("Closed this conversation's browser page", self.call("close_tool"))
+        self.assertTrue(self.pws[1].stopped)
 
     def test_sandbox_off_refuses_to_browse(self):
         self.sandbox[0] = "renderer 41 has no seccomp filter"
         for _ in range(2):  # every call tries again, and refuses again
-            out = self.call(self.s.open, "https://example.com/")
+            out = self.call("open", "https://example.com/")
             self.assertIn("Chromium's own sandbox isn't active (renderer 41 has no seccomp filter)", out)
             self.assertIn("Tell the owner", out)
             self.assertNotIn("Widget", out)
@@ -720,21 +762,21 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(all(pw.stopped and pw.browsers[0].closed for pw in self.pws))
         self.assertIsNone(self.s.browser)
         self.sandbox[0] = None
-        self.assertIn("Widget", self.call(self.s.open, "https://example.com/"))
+        self.assertIn("Widget", self.call("open", "https://example.com/"))
 
     def test_sandbox_check_waits_for_the_first_renderer(self):
         answers = iter([core.NO_RENDERER, core.NO_RENDERER, None])
         self.sandbox[0] = lambda: next(answers)
         with mock.patch.object(core.asyncio, "sleep", mock.AsyncMock()):
-            self.assertIn("Widget", self.call(self.s.open, "https://example.com/"))
+            self.assertIn("Widget", self.call("open", "https://example.com/"))
 
         def never():
             self.now[0] += 1  # time passes while it looks
             return core.NO_RENDERER
-        self.call(self.s.close_tool)
+        self.call("close_tool")
         self.sandbox[0] = never
         with mock.patch.object(core.asyncio, "sleep", mock.AsyncMock()):
-            out = self.call(self.s.open, "https://example.com/")
+            out = self.call("open", "https://example.com/")
         self.assertIn(f"isn't active ({core.NO_RENDERER})", out)
 
     def test_chromium_without_a_usable_sandbox_is_reported_as_such(self):
@@ -747,7 +789,7 @@ class SessionTest(unittest.TestCase):
             self.pws.append(pw)
             return pw
         self.s.launcher = launcher
-        out = self.call(self.s.open, "https://example.com/")
+        out = self.call("open", "https://example.com/")
         self.assertIn("Chromium's own sandbox isn't active (Chromium found no usable sandbox at launch)", out)
 
     def test_launch_args_never_turn_the_sandbox_off(self):
@@ -760,8 +802,178 @@ class SessionTest(unittest.TestCase):
         async def broken():
             raise RuntimeError("Executable doesn't exist")
         self.s.launcher = broken
-        self.assertIn("Couldn't start the browser", self.call(self.s.open, "https://example.com/"))
+        self.assertIn("Couldn't start the browser", self.call("open", "https://example.com/"))
         self.assertTrue(self.proxies[0].stopped)
+        self.assertEqual(self.s.tabs, {})  # no slot kept
+
+
+class MultiSessionTest(unittest.TestCase):
+    """Each MCP session its own tab: one Chromium, a context per session (core.Browser / core.Tab)."""
+
+    setUp, tearDown, call, _call, tab, page, _ready_tab = (
+        SessionTest.setUp, SessionTest.tearDown, SessionTest.call, SessionTest._call, SessionTest.tab,
+        SessionTest.page, SessionTest._ready_tab)
+
+    def browser(self):
+        return self.pws[-1].browsers[-1]
+
+    def test_two_sessions_are_isolated(self):
+        self.call("open", "https://shop-a.example/item", client="A")
+        self.page("A").text = "Tent A " * 3000
+        self.call("open", "https://shop-b.example/item", client="B")
+        self.page("B").text = "Boots B " * 3000
+        self.assertEqual(len(self.pws), 1)  # one Chromium
+        a, b = self.browser().contexts
+        self.assertIsNot(a, b)  # cookies and storage are per context
+        self.assertNotEqual(a.kw["proxy"], b.kw["proxy"])  # each its own proxy and credentials
+        self.assertEqual(len(a.pages) + len(b.pages), 2)
+        first_a = self.call("open", "https://shop-a.example/item", client="A")
+        self.assertIn("Tent A", first_a)
+        self.assertNotIn("Boots", first_a)
+        cursor_a = first_a.rsplit('cursor="', 1)[1].split('"', 1)[0]
+        first_b = self.call("open", "https://shop-b.example/item", client="B")
+        cursor_b = first_b.rsplit('cursor="', 1)[1].split('"', 1)[0]
+        self.assertEqual(cursor_a.split(":")[0], cursor_b.split(":")[0])  # same numbers, separate cursors
+        more_a = self.call("read", cursor_a, client="A")
+        self.assertIn("Tent A", more_a)
+        self.assertNotIn("Boots", more_a)
+        self.assertIn("Boots B", self.call("read", cursor_b, client="B"))
+        self.assertIn("URL: https://shop-a.example/item", self.call("read", "", client="A"))
+        # links are per session: A listed them, B didn't
+        self.assertIn("[1] Next page", self.call("list_links", client="A"))
+        self.assertIn("No link [1]", self.call("click", "1", client="B"))
+        # a session that never opened a page sees nothing of the others
+        self.assertIn("browser_open first", self.call("read", "", client="C"))
+        self.assertIn("browser_open first", self.call("screenshot", client="C"))
+        self.assertNotIn("C", self.s.tabs)
+        shot_a = self.call("screenshot", client="A")
+        shot_b = self.call("screenshot", client="B")
+        self.assertIn(f"browser-{self.tab('A').tag}-", shot_a)
+        self.assertIn(f"browser-{self.tab('B').tag}-", shot_b)
+        self.assertNotEqual(self.tab("A").tag, self.tab("B").tag)
+        self.assertNotIn("A", self.tab("A").tag)  # a hash, not the session id
+
+    def test_close_only_closes_its_own_session(self):
+        self.call("open", "https://shop-a.example/", client="A")
+        self.call("open", "https://shop-b.example/", client="B")
+        a, b = self.browser().contexts
+        self.assertIn("Closed this conversation's browser page", self.call("close_tool", client="A"))
+        self.assertTrue(a.closed)
+        self.assertFalse(b.closed)
+        self.assertEqual(list(self.s.tabs), ["B"])
+        self.assertIsNotNone(self.s.browser)
+        self.assertIn("Widget", self.call("read", "", client="B"))
+        self.assertIn("browser_open first", self.call("read", "", client="A"))
+        self.assertEqual(core.NOTHING_OPEN, self.call("close_tool", client="A"))
+        self.call("close_tool", client="B")  # the last one: Chromium stops too
+        self.assertIsNone(self.s.browser)
+        self.assertTrue(self.pws[0].stopped)
+        self.assertTrue(all(p.stopped for p in self.proxies))
+
+    def test_cap_busy_then_the_longest_idle_tab_gives_way(self):
+        for c in "ABC":
+            self.call("open", "https://example.com/", client=c)
+            self.now[0] += 10
+        out = self.call("open", "https://example.com/", client="D")
+        self.assertEqual(out, core.BUSY.format(n=core.MAX_CONTEXTS))
+        self.assertEqual(sorted(self.s.tabs), ["A", "B", "C"])
+        self.call("read", "", client="A")  # A is in use again: B is now the longest idle
+        self.now[0] += core.EVICT_IDLE_SEC
+        self.assertIn("Widget", self.call("open", "https://example.com/", client="D"))
+        self.assertEqual(sorted(self.s.tabs), ["A", "C", "D"])
+        self.assertTrue(self.browser().contexts[1].closed)  # B's
+        self.assertIn("browser_open first", self.call("read", "", client="B"))
+        self.assertEqual(len(self.pws), 1)
+
+    def test_a_tab_in_use_is_never_taken(self):
+        async def scenario():
+            for c in "ABC":
+                await self.s.call(c, "open", "https://example.com/")
+            self.now[0] += core.EVICT_IDLE_SEC * 10
+            for t in self.s.tabs.values():
+                await t.lock.acquire()  # all three in the middle of a call
+            out = await self.s.call("D", "open", "https://example.com/")
+            for t in self.s.tabs.values():
+                t.lock.release()
+            self.s.idle_task.cancel()
+            return out
+        self.assertIn("The browser is busy", asyncio.run(scenario()))
+        self.assertEqual(sorted(self.s.tabs), ["A", "B", "C"])
+
+    def test_idle_close_per_session_then_chromium(self):
+        async def scenario():
+            with mock.patch.object(core, "IDLE_POLL_SEC", 0):
+                await self.s.call("A", "open", "https://example.com/")
+                await self.s.call("B", "open", "https://example.com/")
+                a, b = self.browser().contexts
+                self.now[0] += core.IDLE_CLOSE_SEC - 100
+                await self.s.call("B", "read", "")
+                self.now[0] += 101  # A idle 5 min, B 101 s
+                for _ in range(5):
+                    await asyncio.sleep(0.01)
+                self.assertTrue(a.closed)
+                self.assertFalse(b.closed)
+                self.assertEqual(list(self.s.tabs), ["B"])
+                self.assertIsNotNone(self.s.browser)
+                self.now[0] += core.IDLE_CLOSE_SEC
+                await asyncio.wait_for(self.s.idle_task, 1)
+            self.assertTrue(b.closed)
+            self.assertIsNone(self.s.browser)
+            self.assertTrue(self.pws[0].stopped)
+        asyncio.run(scenario())
+
+    def test_sessions_run_side_by_side_and_one_session_in_order(self):
+        async def scenario():
+            await self.s.call("A", "open", "https://slow.example/")
+            await self.s.call("B", "open", "https://example.com/")
+            gate, order = asyncio.Event(), []
+            page_a = self.tab("A").page
+
+            async def slow_goto(url, wait_until=None, timeout=None):
+                order.append(("A starts", url))
+                await gate.wait()
+                order.append(("A ends", url))
+                page_a.url = url
+                return FakeResponse(200)
+            page_a.goto = slow_goto
+            first = asyncio.create_task(self.s.call("A", "open", "https://slow.example/1"))
+            second = asyncio.create_task(self.s.call("A", "open", "https://slow.example/2"))
+            await asyncio.sleep(0.01)
+            out_b = await asyncio.wait_for(self.s.call("B", "read", ""), 1)  # B isn't held up by A
+            self.assertIn("Widget", out_b)
+            self.assertEqual(order, [("A starts", "https://slow.example/1")])  # A's second call waits its turn
+            gate.set()
+            await asyncio.gather(first, second)
+            self.assertEqual([o[0] for o in order], ["A starts", "A ends", "A starts", "A ends"])
+            self.s.idle_task.cancel()
+        asyncio.run(scenario())
+
+    def test_sandbox_is_checked_for_every_new_context(self):
+        checks = []
+        self.sandbox[0] = lambda: checks.append(1)
+        self.call("open", "https://example.com/", client="A")
+        self.call("open", "https://example.com/", client="B")
+        self.call("open", "https://example.com/", client="A")  # same context: not again
+        self.assertEqual(len(checks), 2)
+        self.sandbox[0] = "renderer 41 has no seccomp filter"
+        self.assertIn("sandbox isn't active", self.call("open", "https://example.com/", client="C"))
+        self.assertEqual(self.s.tabs, {})  # every tab closed with Chromium
+        self.assertIsNone(self.s.browser)
+        self.assertTrue(all(c.closed for c in self.browser().contexts))
+
+    def test_one_metadata_only_journal_line_per_call(self):
+        lines = []
+        with mock.patch.object(core, "log", lines.append):
+            self.call("open", "https://secret-shop.example/item?q=private", client="mcp-session-123")
+            self.call("read", "9:0", client="mcp-session-123")
+        calls = [x for x in lines if x.startswith("call ")]
+        tag = core.session_tag("mcp-session-123")
+        self.assertEqual(calls[0].split(" ms=")[0], f"call browser_open session={tag} outcome=ok")
+        self.assertEqual(calls[1].split(" ms=")[0], f"call browser_read session={tag} outcome=refused")
+        self.assertTrue(calls[0].endswith("tabs=1"))
+        for line in lines:
+            self.assertNotIn("secret-shop", line)
+            self.assertNotIn("mcp-session-123", line)
 
 
 class SandboxProblemTest(unittest.TestCase):
@@ -835,7 +1047,9 @@ class ServerJsonTest(unittest.TestCase):
         self.assertEqual(s["host_lib"], ["sandbox_net.py"])
         self.assertIn("arm64", s["downloads"]["chromium"])
         self.assertTrue(s["outbox"])
-        self.assertEqual(s["memory_max"], "700M")
+        self.assertEqual(s["memory_max"], "1536M")  # MAX_CONTEXTS tabs (t4g.medium)
+        self.assertEqual(s["unit"]["MemoryHigh"], "1300M")
+        self.assertEqual(core.MAX_CONTEXTS, 3)
         self.assertIn("CPUQuota", s["unit"])
         for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7"):
             self.assertIn(net, s["unit"]["IPAddressDeny"])

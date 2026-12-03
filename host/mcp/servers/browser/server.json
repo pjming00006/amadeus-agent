@@ -34,11 +34,11 @@
     "libxcb1", "libxcomposite1", "libxdamage1", "libxext6", "libxfixes3", "libxkbcommon0", "libxrandr2",
     "libfontconfig1", "libfreetype6", "fonts-liberation", "fonts-noto-color-emoji", "fonts-wqy-zenhei"
   ],
-  "memory_max": "700M",
+  "memory_max": "1536M",
   "unit": {
-    "MemoryHigh": "600M",
+    "MemoryHigh": "1300M",
     "CPUQuota": "80%",
-    "TasksMax": "512",
+    "TasksMax": "1024",
     "IPAddressDeny": "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10",
     "SystemCallErrorNumber": "EPERM"
   },
@@ -63,5 +63,5 @@
     "alt"
   ],
   "startup_timeout_sec": 30,
-  "notes": "Our own server on Playwright (pinned wheel) + a pinned Chrome Headless Shell zip, unpacked by agentctl install (lib/mcp_runtime.py), never fetched at first call. Chromium's traffic goes only through sandbox_net's filtering proxy (public addresses, ports 80/443); the unit also denies private ranges (unit.IPAddressDeny). Fresh profile per start, no downloads, closes after 5 idle minutes. Home line (optional, owner-switched): a blocked page may be retried once through the owner's Mac (home_line.py; its config comes as a systemd credential from ra-homeline --install, which also allows the Mac's Tailscale address in a drop-in); state (budget, outbox) in {state}. Chromium runs with its own sandbox (\"chromium_sandbox\": an AppArmor userns profile for this binary, the unit allows user/pid/net namespaces, chroot and seccomp); the browser checks it at every start and refuses to browse without it. Bump the pin after a Chrome security release: scripts/chromium-pin.sh <version>. See docs/MCP.md, Browser."
+  "notes": "Our own server on Playwright (pinned wheel) + a pinned Chrome Headless Shell zip, unpacked by agentctl install (lib/mcp_runtime.py), never fetched at first call. Chromium's traffic goes only through sandbox_net's filtering proxy (public addresses, ports 80/443); the unit also denies private ranges (unit.IPAddressDeny). One Chromium; each MCP session gets its own context (cookies, storage, page, its own filtering proxy), at most 3 at once (memory_max sized for that), each closed after 5 idle minutes, Chromium with the last one. Fresh profile per start, no downloads. Home line (optional, owner-switched): a blocked page may be retried once through the owner's Mac (home_line.py; its config comes as a systemd credential from ra-homeline --install, which also allows the Mac's Tailscale address in a drop-in); state (budget, outbox) in {state}. Chromium runs with its own sandbox (\"chromium_sandbox\": an AppArmor userns profile for this binary, the unit allows user/pid/net namespaces, chroot and seccomp); the browser checks it at every start and refuses to browse without it. Bump the pin after a Chrome security release: scripts/chromium-pin.sh <version>. See docs/MCP.md, Browser."
 }
