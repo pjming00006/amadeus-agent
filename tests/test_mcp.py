@@ -21,6 +21,7 @@ from unittest import mock
 
 import support
 from support import ROOT
+import mcp_apparmor  # noqa: E402
 import mcp_registry as reg  # noqa: E402
 import mcp_runtime as rt  # noqa: E402
 import mcp_sync  # noqa: E402
@@ -336,6 +337,7 @@ class ValidationTest(TempRoot):
                 self.assertTrue(any(e.startswith(key) for e in errs), errs)
         s, d = self.py_server("demo-mcp==0.1.0 mcp==1.30.0", **good)
         h = reg.install_hash(self.load()[0], self.root)
+        self.assertIsNone(self.load()[0]["chromium_sandbox"])
         (self.root / "lib/sandbox_net.py").write_text("# changed\n")  # shared code is part of the build
         self.assertNotEqual(h, reg.install_hash(self.load()[0], self.root))
         errs = self.errors(node_server(**{"with": ["x==1"]}))
@@ -699,6 +701,35 @@ class CodexOwnershipTest(SyncBase):
         self.assertNotIn("demo", self.codex_cfg().get("mcp_servers", {}))
 
 
+class ChromiumSandboxValidationTest(ValidationTest):
+    """server.json "chromium_sandbox": a Chromium inside one of the server's own downloads, the one it runs."""
+
+    def server(self, **extra):
+        (self.root / "lib").mkdir(exist_ok=True)
+        s = {"name": "py", "description": "x", "enabled": True, "runtime": "python", "package": "demo-mcp",
+             "version": "0.1.0", "bin": "python", "transport": "http", "port": 39160,
+             "args": ["{files}/server.py", "--chromium", "{downloads}/chromium/chrome-headless-shell"],
+             "downloads": {"chromium": {"arm64": {"url": "https://dl.example.com/c.zip", "sha256": "a" * 64}}},
+             "chromium_sandbox": "{downloads}/chromium/chrome-headless-shell"}
+        s.update(extra)
+        d = self.add(s, files=("server.py",))
+        (d / "requirements.txt").write_text(f"demo-mcp==0.1.0{HASH}\n")
+        return reg.validate(s, d, self.root)
+
+    def test_valid(self):
+        self.assertEqual(self.server(), [])
+        self.assertEqual(reg.chromium_sandbox_target(self.load()[0]), ("chromium", "chrome-headless-shell"))
+
+    def test_refused(self):
+        for value in ("/opt/chrome", "{downloads}/chromium/../../usr/bin/x", "{downloads}/other/chrome",
+                      "{downloads}/chromium/", "{downloads}/chromium/.hidden", "{files}/chrome", 3):
+            with self.subTest(value=value):
+                errs = self.server(chromium_sandbox=value)
+                self.assertTrue(any(e.startswith("chromium_sandbox") for e in errs), errs)
+        errs = self.server(args=["{files}/server.py", "--chromium", "{downloads}/chromium/other"])
+        self.assertTrue(any("must be in args" in e for e in errs), errs)
+
+
 class RuntimeTest(TempRoot):
     def setUp(self):
         super().setUp()
@@ -838,6 +869,86 @@ class RuntimeTest(TempRoot):
         self.assertEqual(rt.downloads_for(s, "arm64"), {"chromium": ("https://dl.example.com/c.zip", "b" * 64)})
         self.assertNotIn("RuntimeDirectory", rt.dropin_text(self.server, self.root))
 
+    def sandboxed_server(self):
+        self.own_code_server()
+        d = self.root / "mcp/servers/web"
+        data = json.loads((d / "server.json").read_text())
+        data["chromium_sandbox"] = "{downloads}/chromium/shell"
+        (d / "server.json").write_text(json.dumps(data))
+        return next(x for x in self.load() if x["name"] == "web")
+
+    def test_chromium_sandbox_dropin_allows_only_its_namespaces(self):
+        s = self.sandboxed_server()
+        text = rt.dropin_text(s, self.root)
+        self.assertIn("RestrictNamespaces=user pid net\n", text)
+        self.assertIn("SystemCallFilter=chroot seccomp\n", text)
+        plain = rt.dropin_text(self.own_code_server(), self.root)
+        self.assertNotIn("RestrictNamespaces", plain)
+        self.assertNotIn("SystemCallFilter", plain)
+        browser = next(x for x in reg.load(HOST) if x["name"] == "browser")  # the committed browser has it
+        self.assertIn("RestrictNamespaces=user pid net\n", rt.dropin_text(browser, HOST))
+
+    def apparmor(self, restricted="1", loaded=""):
+        base = pathlib.Path(self.tmp.name)
+        (base / "aa").mkdir(exist_ok=True)
+        (base / "restrict").write_text(restricted + "\n")
+        (base / "profiles").write_text(loaded)
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if argv[:2] == ["apparmor_parser", "-r"]:
+                name = pathlib.Path(argv[2]).name
+                (base / "profiles").write_text(f"{name} (unconfined)\n")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        patches = [mock.patch.object(mcp_apparmor, "APPARMOR_DIR", base / "aa"),
+                   mock.patch.object(mcp_apparmor, "USERNS_RESTRICTED", base / "restrict"),
+                   mock.patch.object(mcp_apparmor, "APPARMOR_LOADED", base / "profiles"),
+                   mock.patch.object(mcp_apparmor.shutil, "which", lambda name: f"/usr/sbin/{name}"),
+                   mock.patch.object(mcp_apparmor.subprocess, "run", run), contextlib.redirect_stderr(io.StringIO())]
+        stack = contextlib.ExitStack()
+        for p in patches:
+            stack.enter_context(p)
+        self.addCleanup(stack.close)
+        return base / "aa", calls
+
+    def test_chromium_profile_lets_only_the_pinned_binary_use_userns(self):
+        s = self.sandboxed_server()
+        aa, calls = self.apparmor()
+        binary = rt.download_dir("b" * 64, self.mcp_home) / "shell"
+        with self.assertRaisesRegex(RuntimeError, "not in the download"):
+            rt.ensure_chromium_profile(s, self.mcp_home)
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"ELF")
+        with mock.patch.object(rt, "arch", lambda: "arm64"):
+            self.assertTrue(rt.ensure_chromium_profile(s, self.mcp_home))
+            text = (aa / "ra-mcp-web-chromium").read_text()
+            self.assertIn(f"profile ra-mcp-web-chromium {binary} flags=(unconfined) {{\n  userns,\n}}", text)
+            self.assertEqual(calls, [["apparmor_parser", "-r", str(aa / "ra-mcp-web-chromium")]])
+            self.assertFalse(rt.ensure_chromium_profile(s, self.mcp_home))  # unchanged and loaded: nothing to do
+            self.assertEqual(len(calls), 1)
+        # The server drops "chromium_sandbox" (or is removed): the profile goes too.
+        self.assertTrue(rt.ensure_chromium_profile(self.own_code_server(), self.mcp_home))
+        self.assertFalse((aa / "ra-mcp-web-chromium").exists())
+        self.assertEqual(calls[-1], ["apparmor_parser", "-R", str(aa / "ra-mcp-web-chromium")])
+
+    def test_chromium_profile_not_needed_without_the_restriction(self):
+        s = self.sandboxed_server()
+        aa, calls = self.apparmor(restricted="0")
+        self.assertFalse(rt.ensure_chromium_profile(s, self.mcp_home))
+        self.assertEqual((list(aa.iterdir()), calls), ([], []))
+
+    def test_chromium_profile_load_failure_fails_the_install_of_that_server(self):
+        s = self.sandboxed_server()
+        self.apparmor()
+        binary = rt.download_dir("b" * 64, self.mcp_home) / "shell"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"ELF")
+        bad = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "syntax error")  # noqa: E731
+        with mock.patch.object(rt, "arch", lambda: "arm64"), mock.patch.object(mcp_apparmor.subprocess, "run", bad), \
+                self.assertRaisesRegex(RuntimeError, "syntax error"):
+            rt.ensure_chromium_profile(s, self.mcp_home)
+
     def test_download_is_checked_and_unpacked_safely(self):
         import zipfile
         src = pathlib.Path(self.tmp.name) / "c.zip"
@@ -910,6 +1021,7 @@ class RuntimeTest(TempRoot):
                 mock.patch.object(rt, "ensure_node", lambda *a: None), \
                 mock.patch.object(rt, "ensure_server", lambda *a: (None, True)), \
                 mock.patch.object(rt, "gc", lambda *a: None), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(mcp_apparmor, "APPARMOR_DIR", pathlib.Path(self.tmp.name) / "apparmor"), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(rt.cmd_install(self.root, self.mcp_home), 0)
         users = sorted(c[-1] for c in created)

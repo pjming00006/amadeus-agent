@@ -50,11 +50,11 @@ def is_behind(pin, latest):
 
 
 def issue_body(pin, latest, playwright):
-    return f"""The browser MCP server runs Chrome Headless Shell **{pin}** (pinned by Playwright {playwright}); the latest stable Chrome for Testing is **{latest}**, so the pin is missing stable's fixes.
+    return f"""The browser MCP server runs Chrome Headless Shell **{pin}** (with Playwright {playwright}); the latest stable Chrome for Testing is **{latest}**, so the pin is missing stable's fixes.
 
-Chrome can't be bumped on its own: each Playwright release supports one Chromium revision. To update:
-1. Check for a Playwright release newer than {playwright} (https://pypi.org/project/playwright/). If there's none yet, leave this issue open.
-2. Follow docs/MCP.md "Upgrade Playwright and Chromium" (new version, `scripts/mcp-lock.sh browser`, the Chrome URL and sha256 from its browsers.json).
+To update, follow docs/MCP.md "Upgrade Playwright and Chromium":
+1. Same major as {pin}: `scripts/chromium-pin.sh {latest}` and update the version notes it names.
+2. Newer major: wait for a Playwright release newer than {playwright} that pins it (https://pypi.org/project/playwright/), then bump Playwright and Chrome together. If there's none yet, leave this issue open.
 3. `make validate`, merge, `/deploy <sha>`.
 
 Opened by .github/workflows/chrome-pin.yml (weekly). Close this issue after the bump; the check opens a new one only while none is open.
