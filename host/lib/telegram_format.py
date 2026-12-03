@@ -375,7 +375,7 @@ BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
     "approve": "Approve",
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
-    "sync_all": "Sync All", "ignore": "Ignore",
+    "ignore": "Ignore",
 }
 
 

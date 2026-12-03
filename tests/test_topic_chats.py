@@ -450,8 +450,11 @@ class DevChatTest(HostBase):
                 mock.patch.object(pr_sync, "dev_jobs", lambda: type("D", (), {"list_jobs": lambda: [{"repo": "r"}]})):
             pr_sync.scan_all(tg, OWNER)
         self.assertEqual(scanned, ["-1001"])
-        src = (support.LIB / "dev_jobs.py").read_text()
-        self.assertIn("pr_sync.scan(job[\"repo\"], tg, dev_chat.target(", src)
+        scanned.clear()
+        with mock.patch.object(pr_sync, "scan", lambda repo, tg_, chat, **kw: scanned.append(chat)):
+            pr_sync.queue_rescan("r", tg, OWNER, None, "webhook")  # webhook + Ignore rescans
+            pr_sync.wait_for_rescans()
+        self.assertEqual(scanned, ["-1001"])
         dev_chat.STATE.unlink()
         self.assertEqual(job_failures.chat_of(bridge, {"chat_id": "-1005"}), OWNER, "unset: as before")
 

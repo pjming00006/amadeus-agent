@@ -20,11 +20,15 @@ buttons and the idle notice.
                         /new <same agent> <same account>; out of date once anything happened since
   chat:retry:<job id>   a failed dev job's Retry (lib/job_failures.py): re-queues it once, on a thread
                         (the branch lookup asks GitHub); only ever on this tap
-  chat:sync:<card>:<N|all>  the PR conflicts card's Sync #N / Sync All (lib/pr_sync.py): queues a sync job
-                        per PR, on a thread; only ever on this tap
+  chat:sync:<card>:<N>  the PR conflicts card's Sync #N (lib/pr_sync.py): queues a sync job for the PR if
+                        the card is still current, on a thread; only ever on this tap
+  chat:syncignore:<card>  its Ignore: the PR is skipped at this main commit, the next PR's card follows
   idle_tick()           called by the main loop: sends due idle notices (silent)
+  {"command": "pr_rescan"}  the GitHub webhook (no user, from the Lambda): unattended() hands it to
+                        lib/pr_sync.py request_rescan (own thread); never a turn, a reply or owner activity
 
-The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go"|"retry_job"|"sync_pr", "token": ...}
+The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go"|"retry_job"|"sync_pr"|"sync_ignore",
+"token": ...}
 queue messages.
 Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the bridge module, so
 tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
@@ -35,6 +39,7 @@ import time
 
 import accounts  # same directory
 import chat_idle  # same directory
+import chat_reactions  # same directory
 import chat_selection  # same directory
 import chat_titles  # same directory
 import conversations  # same directory
@@ -50,6 +55,7 @@ OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this ch
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
+    BUTTONS = ("stay", "idle_new", "go", "retry_job", "sync_pr", "sync_ignore")  # the Lambda's button messages
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -237,7 +243,15 @@ class Controls:
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
 
-    # Buttons (from the Lambda: {"command": "stay" | "idle_new" | "go" | "retry_job" | "sync_pr", "token"}) ----
+    def unattended(self, body, receipt):
+        """An emoji reaction (kept for the next turn, lib/chat_reactions.py) or a GitHub webhook rescan
+        (lib/pr_sync.py): never a turn, a reply or owner activity."""
+        self.delete(receipt)
+        if "reaction" in body:
+            return chat_reactions.receive(self, body, self.tb.save_state)
+        pr_sync.request_rescan(body.get("repo"), self.tg, getattr(self, "owner", None), body.get("trace_id"))
+
+    # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----
 
     def waiting(self, key, after=None):
         """A chat turn of that chat is running or waiting (sent after `after`, when given). With cond held."""
@@ -262,6 +276,9 @@ class Controls:
         elif body.get("command") == "sync_pr":
             threading.Thread(target=self.answer, args=(body["chat_id"], "sync", pr_sync.tap,
                                                        str(body.get("token") or ""), body["chat_id"]),
+                             daemon=True).start()
+        elif body.get("command") == "sync_ignore":  # the Lambda already said "Ignored": no reply
+            threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.tg, getattr(self, "owner", None)),
                              daemon=True).start()
         else:
             self.tap_idle_new(body, mid, receipt, sent)

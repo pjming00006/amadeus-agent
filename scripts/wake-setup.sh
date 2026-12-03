@@ -8,6 +8,8 @@
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-pr-token
 #        wake-setup.sh <aws-cli> <region> <function-url> <secrets-prefix> github-app
 #        wake-setup.sh <aws-cli> <region> <function-url> <wake-secrets-prefix> github-repo-admin-token
+#        wake-setup.sh <aws-cli> <region> <function-url> <wake-secrets-prefix> github-webhook owner/name [--rotate]
+#          (WEBHOOK_REPOS: the bot's allowlist, comma-separated, from `terraform output wake_github_webhook_repos`)
 set -euo pipefail
 
 aws=$1 region=$2 url=${3%/} prefix=$4 cmd=${5:-} flag=${6:-}
@@ -173,11 +175,55 @@ setup_github_repo_admin_token() {
   put_secret github-repo-admin-token <<<"$token"
 }
 
+# Secret GitHub signs its webhook deliveries with (X-Hub-Signature-256); the wake-bot Lambda checks it and then
+# queues one PR conflict rescan for the host (terraform/modules/wake-bot/src/github_webhook.py). Lambda-only like the
+# admin token (wake-bot chat.tf lambda_only_secrets). One secret for all repos. The fine-grained admin token
+# (github-repo-admin-token) has no Webhooks permission, so the webhook itself is added by hand in GitHub.
+setup_github_webhook() {
+  local repo=$flag rotate=$1 secret
+  case "$prefix" in */secrets) ;; *) echo "error: expected the wake bot's secrets prefix, got $prefix" >&2; exit 1 ;; esac
+  [[ "$repo" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "usage: make github-webhook REPO=owner/name [FLAGS=--rotate]" >&2; exit 2; }
+  secret=$(get_secret github-webhook-secret)
+  if [ -z "$secret" ] || [ "$rotate" = --rotate ]; then
+    secret=$(random_secret)
+    put_secret github-webhook-secret <<<"$secret"
+    if [ "$rotate" = --rotate ]; then
+      echo "rotated: paste the new secret into every repo's webhook (deliveries signed with the old one are refused)."
+    fi
+  else
+    echo "using the webhook secret already in SSM (FLAGS=--rotate makes a new one)"
+  fi
+  local lower allowed
+  lower=$(tr '[:upper:]' '[:lower:]' <<<"$repo")
+  allowed=$(tr '[:upper:]' '[:lower:]' <<<",${WEBHOOK_REPOS:-},")
+  if [[ "$allowed" != *",$lower,"* ]]; then
+    cat <<EOF
+
+NOT on the wake bot's allowlist yet: $repo (now: ${WEBHOOK_REPOS:-none}).
+Add it to github_webhook_repos in terraform/envs/prod/terraform.tfvars (the default is github_repo only),
+then make apply. Until then its deliveries are refused (403).
+EOF
+  fi
+  cat <<EOF
+
+GitHub: https://github.com/$repo/settings/hooks/new
+  Payload URL:       $url/github
+  Content type:      application/json
+  Secret:            $secret
+  SSL verification:  Enable
+  Events:            "Let me select individual events": tick Pushes and Pull requests, untick everything else
+  Active:            ticked
+Then "Recent Deliveries" shows a ping answered 200 "pong". The secret isn't stored anywhere else; clear this
+terminal's scrollback if others can see it.
+EOF
+}
+
 case "$cmd" in
   telegram) setup_telegram ;;
   shortcut) setup_shortcut ;;
   github-pr-token) setup_github_pr_token ;;
   github-app) setup_github_app ;;
   github-repo-admin-token) setup_github_repo_admin_token ;;
-  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token|github-app|github-repo-admin-token}" >&2; exit 2 ;;
+  github-webhook) setup_github_webhook "${7:-}" ;;
+  *) echo "usage: $0 <aws> <region> <url> <prefix> {telegram [--new-token]|shortcut [--rotate]|github-pr-token|github-app|github-repo-admin-token|github-webhook owner/name [--rotate]}" >&2; exit 2 ;;
 esac

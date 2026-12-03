@@ -143,8 +143,8 @@ PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds,
 the result go to the owner on Telegram (to the dev chat when the owner set one with `/devchat here`; PR sync
 cards and failed-job checks too). Jobs never merge or deploy. If the default branch moved and the
 branch conflicts with it, the job's own sync turn merges it in; when it can't, the job ends "needs
-attention" with the files. Open job PRs that start to conflict later come to the owner as one card with
-Sync buttons: suggest a tap there rather than a new job.
+attention" with the files. Open job PRs that start to conflict later come to the owner one card at a time
+(oldest PR first, Sync / Ignore): suggest a tap there rather than a new job.
 
 Rules:
 - Only start or cancel jobs because the owner asked you to in this chat.

@@ -71,9 +71,8 @@ class GitJobTest(unittest.TestCase):
         p = mock.patch.object(dev_jobs.os, "killpg", lambda pid, sig: None)
         p.start()
         self.addCleanup(p.stop)
-        # The PR conflicts check after every job (lib/pr_sync.py) has its own tests: here, only that it ran.
-        self.scans = []
-        p = mock.patch.object(dev_jobs, "check_open_prs", lambda job, tg, chat: self.scans.append(job["id"]))
+        # A job's end never scans other PRs for conflicts any more (lib/pr_sync.py: GitHub webhook, bridge start).
+        p = mock.patch("pr_sync.scan", side_effect=AssertionError("a job end scanned for PR conflicts"))
         p.start()
         self.addCleanup(p.stop)
         (self.tmp / "jobs").mkdir()

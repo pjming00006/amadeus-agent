@@ -34,7 +34,7 @@ flowchart LR
 
   subgraph aws["AWS account: all Terraform, all tagged Project=remote-agent"]
     subgraph wake["modules/wake-bot"]
-      lambda["Lambda remote-agent-wake<br/>Function URL /telegram /shortcut"]
+      lambda["Lambda remote-agent-wake<br/>Function URL /telegram /shortcut /github"]
       sqs[("SQS<br/>remote-agent-wake-chat")]
       sched["EventBridge Scheduler<br/>group remote-agent-wake-tasks"]
     end
@@ -556,34 +556,76 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   `needs attention`, the conflicting files and the reason (`⚠️ Job <id> needs attention`), never
   "Merge, then /deploy".
 
-**PR conflicts card** (`lib/pr_sync.py`): for PRs that wait for the owner after their job.
+**PR conflicts card** (`lib/pr_sync.py`): for PRs that wait for the owner after their job. Motivation: a merge
+on GitHub wasn't seen until the next job ended or the bridge restarted, so PR #96 (2026-12-02) got no card.
 
 ```mermaid
 flowchart LR
-  ev["job ends (any outcome)<br/>or bridge starts (wake)"] --> scan["fetch + git merge-tree<br/>open agent/* PRs vs origin/main"]
-  scan -->|"new: PR + base commit not sent yet,<br/>no job queued/running on it"| card["⚠️ one card: PR, files,<br/>likely cause · Sync #N / Sync All / Ignore"]
-  card -->|"tap (Lambda: owner check,<br/>activity log)"| br["bridge: pr_sync.tap"]
-  br --> job["sync job per PR (queue):<br/>sync turn + merge-only review"]
-  job --> done["✅ PR #N synced / ⚠️ needs attention"]
+  gh["GitHub webhook<br/>push to main · agent PR opened/reopened/<br/>ready/closed/synchronize/draft"] -->|"POST /github"| lam["Lambda github_webhook.py:<br/>rate cap, size, event, allowlist,<br/>then HMAC (Lambda-only secret)"]
+  lam -->|"{pr_rescan, repo, trace_id}<br/>DelaySeconds 20, coalesced;<br/>never wakes the host"| sqs[("chat queue")]
+  sqs --> br["bridge: request_rescan<br/>(local clone? coalesce, one thread)"]
+  start["bridge starts (safety net)"] --> scan
+  br --> scan["fetch + order ready agent PRs<br/>by ready-for-review time;<br/>git merge-tree vs origin/main"]
+  scan -->|"oldest conflicting PR,<br/>not handled at this main"| card["⚠️ ONE card: PR, files, cause,<br/>overlaps · Sync #N / Ignore"]
+  scan -->|"card no longer fits"| old["edit: 🗑 Out of date: why<br/>(buttons removed)"]
+  card -->|"Sync (Lambda: owner check,<br/>activity log, wakes host)"| job["sync job: sync turn vs main now<br/>+ merge-only review"]
+  card -->|"Ignore (no wake)"| ign["skip PR at this main → rescan"]
+  job -->|"push = synchronize webhook"| gh
 ```
 
-- **When.** Only on events while the host is up anyway: `dev_jobs.run_job` after every job, and the chat
-  bridge's start. No timer, no wake, and it never touches the idle marker (`lib/idle_stop.py`).
-- **Check.** A local `git merge-tree` after a fetch, not GitHub's `mergeable` (computed lazily, often
-  `null` right after a push). The likely cause is the newest first-parent commit on the default branch since
-  the PR's merge-base that touches a conflicting file (`#75 <title>` for a GitHub merge).
-- **Dedup.** `~/.local/state/remote-agent/pr-sync.json` (file lock: worker and bridge both scan) keeps the
-  base commit each PR was sent for; the same PR and base never twice; a PR that is clean, merged or closed
-  again is forgotten.
-- **Taps.** `chat:sync:<card>:<N|all>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
+- **When.** A GitHub webhook event (below) and the chat bridge's start (`scan_all`: every repo a job ran on, for
+  missed webhooks and repos without one). An Ignore tap rescans too. Not at a job's end any more (a sync job's push
+  is a `synchronize` event, a merge a push to main), no timer, no wake, and never the idle marker
+  (`lib/idle_stop.py`).
+- **Webhook** (wake-bot `src/github_webhook.py`, `POST <Function URL>/github`). Checks in this order, cheapest
+  first, nothing after a failed one: POST, at most 60 requests a minute per execution environment (429), body at
+  most 1 MB, `X-GitHub-Event` is `push`, `pull_request` or `ping`, `X-Hub-Signature-256` is well formed, the
+  body's `repository.full_name` is on the allowlist (`GITHUB_WEBHOOK_REPOS` from Terraform `github_webhook_repos`,
+  default `github_repo`); only then the secret is read (SSM `/<wake>/secrets/github-webhook-secret`, Lambda-only:
+  in the host role's `DenyLambdaOnlySecrets`) and the HMAC-SHA256 of the raw body compared with
+  `hmac.compare_digest` (a mismatch reads the secret once more, so a rotation works at once). No secret yet: 503.
+  A rescan is asked for only by a push to the repo's default branch or a `pull_request` `opened`, `reopened`,
+  `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a same-repo `agent/*` branch; `ping`
+  answers `pong`; the rest gets 202 and is dropped. The rescan goes on the chat queue with `DelaySeconds=20`, and
+  the same repo's next events within 20 s are dropped as `coalesced` (the delayed message hasn't been read, so its
+  scan sees them). `send_to_bridge`, never `queue_for_bridge`: the host isn't woken; a message waits in SQS up to
+  a day. Every request is one `github webhook` [activity](#activity-log) event; refusals carry a fixed reason
+  code and are capped at 20 records an hour per execution environment (the rest only in CloudWatch). Only
+  allowlisted repo names, known event names and the delivery GUID are recorded.
+- **Bridge.** `{"command": "pr_rescan"}` has no user: it's never a turn, a reply or owner activity
+  (`bridge_controls.unattended`). `request_rescan` maps `owner/name` to a clone in `~/workspace` (anything else is
+  refused), coalesces requests for a repo already waiting, and runs scans on one thread, one at a time.
+- **Order.** Open same-repo `agent/*` PRs that aren't drafts, by the time they became ready for review: the
+  latest `ready_for_review` event (issue events API, asked once per PR and kept in the state), else `created_at`.
+  A PR that turns into a draft loses its kept time.
+- **One card.** A local `git merge-tree` after a fetch, not GitHub's `mergeable` (computed lazily, often `null`
+  right after a push). Walking the conflicting PRs from the oldest: one with a dev job queued or running stops the
+  walk (no card; its job's push brings the next rescan); one already handled at this main commit (Sync or Ignore
+  tapped) is skipped; the first other one gets the card. The likely cause is the newest first-parent commit on
+  the default branch since the PR's merge-base that touches a conflicting file (`#75 <title>` for a GitHub
+  merge); "Overlaps" lists other open agent PRs (drafts too) whose changes touch a file this PR changes.
+- **Out of date.** The repo's live card that no longer fits (its PR merges cleanly, was merged or closed, is a
+  draft or busy, `main` moved, or an older PR comes first) is edited to `🗑 Out of date: <why>.` without buttons,
+  before the next card goes out. Only open cards are edited (a tapped one already shows the tap's result).
+- **State.** `~/.local/state/remote-agent/pr-sync.json` (file lock): per repo the live card, the PRs handled at
+  a main commit and the ready times; the last 30 cards with their status (`open`, `queued`, `busy`, `failed`,
+  `ignored`, `outdated`). Cards from before one-card-at-a-time are out of date.
+- **Taps.** `chat:sync:<card>:<N>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
   (allowlisted user, strict pattern, and `chat_button_ok`: the button's own label under a conflicts card that
-  lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` for the bridge (which checks the
-  user again) and keeps the other PRs' buttons; Ignore queues nothing. Both are recorded in the
+  lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` (waking the host) and Ignore
+  `{"command": "sync_ignore"}` (not waking it) for the bridge, which checks the user again, and the buttons go.
+  `chat:sync:<card>:all` (Sync All on old cards) is refused as out of date. All are recorded in the
   [activity log](#activity-log) (`activity.record` with `who()`; a Sync only once the queue has it, `failed` if
-  it refused, and the buttons then stay). A sync job (`job["sync"]`) continues the PR with the earlier job's task,
-  agent and account, runs only the sync turn, a merge-only review and the final check, and ends
-  `✅ PR #N synced` + "Ready to merge." (or `merges cleanly` when there was nothing to do).
+  it refused, and the buttons then stay). On the host, `pr_sync.tap` queues only from the repo's live, open card
+  (else `⚠️ Card out of date` with the reason, nothing queued). A sync job (`job["sync"]`) continues the PR with
+  the earlier job's task, agent and account, runs only the sync turn against the default branch as it is then, a
+  merge-only review and the final check, and ends `✅ PR #N synced` + "Ready to merge." (or `merges cleanly`).
   Sync jobs jump the queue: they run right after the running job, ahead of queued normal jobs.
+- **Tracing.** Every scan writes a `pr_sync.scan` action event (trigger `webhook` / `start` / `ignore`, counts,
+  `card`: sent / kept / none / refused, whether a card went out of date) under the webhook's trace id (also in its
+  activity event) or a new one; `pr_sync.rescan` (coalesced, unknown repo), `pr_sync.sync` and `pr_sync.ignore`
+  for the rest. No titles or file names. A refused webhook has no host trace (it never reaches the host): its
+  record is the activity event.
 
 **Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
@@ -1452,7 +1494,7 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat, job, homeline, mail), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job, homeline, mail, github), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
@@ -1497,7 +1539,10 @@ flowchart LR
   (`noop`: a report). Chat buttons (Continue
   with, Wait, Stay, New conversation, a `/chats` button, Retry) are recorded only once the queue has them
   (`failed` with the error if not; the buttons then stay). The host's `repo_discard` (ra-repo dropping its own
-  request) is recorded as the agent's discard. The bridge's
+  request) is recorded as the agent's discard. Every request to the GitHub webhook (`POST /github`) is one
+  `github webhook` event, actor `system`: `started` (a PR rescan queued, with its trace id), `noop` (ping, an
+  event that needs no rescan, coalesced) or `refused` with a fixed reason code (refusals capped at 20 records an
+  hour per execution environment; see [PR conflicts card](#background-dev-jobs)). The bridge's
   `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"). `/status`, `/bill`,
   `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), a bare `/devchat`, `/host` and `/usage` change nothing and aren't
   recorded. One object per event,
@@ -2129,9 +2174,9 @@ them at once (`host/lib/bridge_controls.py`).
 **Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
 message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
 `chat_button_ok` accepts a `chat:` tap only when the button carries the bridge's own label for that action
-(`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Sync All`, `Ignore`, `Wait`, `Continue with <agent>`,
+(`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
 a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
-idle`, `🛠 Job <id> failed`, `⚠️ PR(s) conflict with …` listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+idle`, `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
 conversations` with that number); otherwise nothing is queued and the refusal is logged. Not a MAC: the bridge runs
 as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
 but then you see what the button does. A stay tap is out of date once the owner sent another chat message
@@ -2681,6 +2726,7 @@ Everything after that goes through `make deploy`.
 | Who / what | Can | Can't |
 |---|---|---|
 | Anyone on the internet | reach the Function URL (gets 401/404) and message the bot (gets "not authorized") | reach the host (no inbound ports) |
+| GitHub (an allowlisted repo's webhook, signed with the Lambda-only webhook secret) | queue a PR conflict rescan of that repo (coalesced, delayed, never wakes the host) | wake the host, run anything, rescan a repo the host has no clone of |
 | Telegram | call `/telegram` with the webhook secret | call `/shortcut` |
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only), add events to the activity bucket (`s3:PutObject` on `events/*` only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
