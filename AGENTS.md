@@ -28,7 +28,7 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
                             provider_features for images/documents/usage;
                             provider_chat prints {"session_id","text","error"} (+ optional "metrics" for
-                            the turn trace event, lib/tracing.py) and, on a usage limit,
+                            the turn trace event, lib/tracing.py; "texts" with RA_REPLY_TEXTS=1) and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header;
                             ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
@@ -148,8 +148,11 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
                             continue texts + new_job/origin in dev_job_recovery.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs;
-                            lib/dev_job_sync.py: fresh-base checks, sync turns (lib/dev-job-sync.md), merge-only
+                            lib/dev_job_sync.py: fresh-base checks, sync turns (lib/dev-job-sync.md), the
+                            runner's repo check after them (+ one fix turn, lib/dev-job-check-fix.md), merge-only
                             reviews (lib/review-merge.md), final check, sync jobs;
+                            lib/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
+                            RA_REPLY_TEXTS) or one re-ask (lib/review-verdict.md), the PR review comment;
                             lib/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
                             oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
                             checked on GitHub webhook rescans and at bridge start, never at job end or on a timer)
