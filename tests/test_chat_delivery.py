@@ -1,4 +1,4 @@
-"""Unattended messages to a chat that's gone (host/lib/chat_delivery.py, telegram_api.chat_gone): which refusals
+"""Unattended messages to a chat that's gone (host/lib/chat/chat_delivery.py, telegram_api.chat_gone): which refusals
 count, the Telegram client stops at the first one, the owner's private chat gets it with a note, a migrated group
 gets it at its new id, and the Lambda hears about it. Task runs and their email: test_task_alerts.py; decision
 turns: test_chat_decisions.py. No network, no AWS.
@@ -14,9 +14,9 @@ import support
 from support import FakeTelegram
 
 support.stub_boto3()
-import chat_delivery  # noqa: E402
-import job_failures  # noqa: E402
-import telegram_api  # noqa: E402
+from chat import chat_delivery  # noqa: E402
+from devjobs import job_failures  # noqa: E402
+from chat import telegram_api  # noqa: E402
 
 OWNER = "42"
 MIGRATED = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1001234},

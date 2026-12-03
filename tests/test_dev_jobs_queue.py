@@ -1,4 +1,4 @@
-"""Dev job queue order (host/lib/dev_jobs.py next_job/queue_order/jobs_ahead): sync jobs (lib/pr_sync.py) run
+"""Dev job queue order (host/lib/devjobs/dev_jobs.py next_job/queue_order/jobs_ahead): sync jobs (lib/devjobs/pr_sync.py) run
 before other queued jobs, oldest first within each group; the running job is never interrupted; /jobs, the
 agent-dev start line and the Sync tap answer show that order."""
 
@@ -13,7 +13,7 @@ from unittest import mock
 import support  # noqa: F401  (host/lib on sys.path)
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 
 NOW = datetime(2026, 12, 2, 3, 50, tzinfo=timezone.utc)
 LA = "America/Los_Angeles"

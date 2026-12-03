@@ -1,4 +1,4 @@
-"""Claude Code: MCP server registration for lib/mcp_sync.py (contract in its docstring).
+"""Claude Code: MCP server registration for lib/mcp_host/mcp_sync.py (contract in its docstring).
 
 Servers: user scope, i.e. "mcpServers" in the account's state file: "<personal dir name>.json" in
 $HOME for the main account (CLAUDE_CONFIG_DIR unset), the same name inside the work dir for the
@@ -16,7 +16,7 @@ added. It only ever removes those, and leaves an entry the owner changed or adde
 
 import json
 
-# lib/mcp_sync.py: link the main account's settings into a alt account that has none. The
+# lib/mcp_host/mcp_sync.py: link the main account's settings into a alt account that has none. The
 # file stays shared; the per-account state below keeps each account's rules apart.
 SHARED = ("settings.json",)
 

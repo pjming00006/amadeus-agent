@@ -1,5 +1,5 @@
 # Trace analytics (docs/ARCHITECTURE.md "Tracing", "Analytics"): dbt-duckdb models over the JSONL in
-# /srv/agent/traces. Run through lib/trace_analytics.py (agentctl traces build|report), which sets the
+# /srv/agent/traces. Run through lib/tracing/trace_analytics.py (agentctl traces build|report), which sets the
 # paths below and keeps dbt's target/ and logs/ out of this (read-only, root-owned) directory.
 name: remote_agent_traces
 version: "1.0.0"
@@ -12,7 +12,7 @@ macro-paths: ["macros"]
 clean-targets: []
 
 vars:
-  # The trace base dir (turns/, actions/, tools/). RA_TRACES is the same override lib/tracing.py uses.
+  # The trace base dir (turns/, actions/, tools/). RA_TRACES is the same override lib/tracing/tracing.py uses.
   traces_dir: "{{ env_var('RA_TRACES', '/srv/agent/traces') }}"
 
 flags:

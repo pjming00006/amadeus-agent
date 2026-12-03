@@ -1,4 +1,4 @@
-"""host/lib/github_auth.py: which GitHub identity a dev job gets (App, PR token, none). No network."""
+"""host/lib/devjobs/github_auth.py: which GitHub identity a dev job gets (App, PR token, none). No network."""
 
 import unittest
 from unittest import mock
@@ -6,8 +6,8 @@ from unittest import mock
 import support  # (sys.path, env scrub)
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
-import github_auth  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from devjobs import github_auth  # noqa: E402
 
 
 class GitHubAuthTest(unittest.TestCase):

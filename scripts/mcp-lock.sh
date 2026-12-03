@@ -45,7 +45,7 @@ case "$runtime" in
       for d in /opt/ra-mcp/node/*/bin; do [ -x "$d/npm" ] && PATH="$d:$PATH"; done
     fi
     command -v npm >/dev/null || { echo "npm not found (install Node, or run this on the agent host)" >&2; exit 1; }
-    python3 -I host/lib/mcp_runtime.py package-json "$name" >"$tmp/package.json"
+    python3 -I host/lib/mcp_host/mcp_runtime.py package-json "$name" >"$tmp/package.json"
     (cd "$tmp" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null)
     cp "$tmp/package-lock.json" "$dir/package-lock.json"
     echo "wrote $dir/package-lock.json"
@@ -58,7 +58,7 @@ scripts = [k for k, v in lock.items() if v.get("hasInstallScript")]
 if scripts:
     print(f"note: install scripts (never run here, --ignore-scripts): {', '.join(scripts)}")
 EOF
-    python_pkgs=$(python3 -I host/lib/mcp_registry.py python-packages "$name")
+    python_pkgs=$(python3 -I host/lib/mcp_host/mcp_registry.py python-packages "$name")
     if [ -n "$python_pkgs" ]; then
       pip_lock "$python_pkgs" "$dir/python-requirements.txt"
     elif [ -f "$dir/python-requirements.txt" ]; then
@@ -67,11 +67,11 @@ EOF
     ;;
   python)
     # with its "extras" (flights[mcp]==0.11.1), minus its "omit" packages (declared, never imported)
-    pip_lock "$(python3 -I host/lib/mcp_registry.py requirement "$name")" "$dir/requirements.txt"
-    python3 -I host/lib/mcp_registry.py omit "$name" "$dir/requirements.txt"
+    pip_lock "$(python3 -I host/lib/mcp_host/mcp_registry.py requirement "$name")" "$dir/requirements.txt"
+    python3 -I host/lib/mcp_host/mcp_registry.py omit "$name" "$dir/requirements.txt"
     ;;
   remote) echo "$name is a remote server: nothing to pin" ;;
   *) echo "unknown runtime $runtime" >&2; exit 1 ;;
 esac
 echo "next: put the version/integrity above into $dir/server.json (if it changed); registry check:"
-python3 -I host/lib/mcp_registry.py check
+python3 -I host/lib/mcp_host/mcp_registry.py check

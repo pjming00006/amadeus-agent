@@ -10,7 +10,7 @@ from support import LIB, ROOT
 MAX_LIB_LINES = 800
 # Already over the limit when the check was added: capped at that size, so they can only shrink.
 # Drop the entry once the file is split below MAX_LIB_LINES.
-GRANDFATHERED = {"telegram_bridge.py": 904}
+GRANDFATHERED = {"chat/telegram_bridge.py": 904}
 
 
 class RepoTidyTest(unittest.TestCase):
@@ -36,11 +36,12 @@ class RepoTidyTest(unittest.TestCase):
                                  f"add host/bin/{tool} to the Layout section of AGENTS.md")
 
     def test_host_lib_modules_are_small(self):
-        for path in sorted(LIB.glob("*.py")):
-            limit = GRANDFATHERED.get(path.name, MAX_LIB_LINES)
-            with self.subTest(file=path.name):
+        for path in sorted(LIB.glob("**/*.py")):
+            name = path.relative_to(LIB).as_posix()
+            limit = GRANDFATHERED.get(name, MAX_LIB_LINES)
+            with self.subTest(file=name):
                 lines = len(path.read_text().splitlines())
-                self.assertLessEqual(lines, limit, f"host/lib/{path.name} has {lines} lines (limit {limit}): "
+                self.assertLessEqual(lines, limit, f"host/lib/{name} has {lines} lines (limit {limit}): "
                                      "split the file before adding features")
 
     def test_grandfathered_files_exist(self):

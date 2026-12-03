@@ -25,9 +25,9 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 import accounts  # noqa: E402
-import email_relay  # noqa: E402
+from chat import email_relay  # noqa: E402
 import host_config  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 h = None
 
@@ -60,7 +60,7 @@ class HostConfigSecretsTest(unittest.TestCase):
             self.assertEqual(tb.load_chat_config(), {"queue_url": "q"})
 
     def test_one_place_reads_the_bot_token(self):
-        for path in sorted(LIB.glob("*.py")) + [ROOT / "host/bin/tg-send"]:
+        for path in sorted(LIB.glob("**/*.py")) + [ROOT / "host/bin/tg-send"]:
             if path.name == "host_config.py":
                 continue
             with self.subTest(file=path.name):
@@ -103,7 +103,7 @@ class ProviderScriptTest(unittest.TestCase):
             accounts.start_chat("fake", "alt", None, {}, self.root)
 
     def test_no_hand_built_provider_scripts(self):
-        for path in sorted(LIB.glob("*.py")):
+        for path in sorted(LIB.glob("**/*.py")):
             if path.name == "accounts.py":
                 continue
             with self.subTest(file=path.name):

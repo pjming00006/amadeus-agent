@@ -1,4 +1,4 @@
-"""GitHub webhook: POST /github -> one "rescan <repo>" message for the host's PR conflict check (host lib/pr_sync.py).
+"""GitHub webhook: POST /github -> one "rescan <repo>" message for the host's PR conflict check (host lib/devjobs/pr_sync.py).
 
 Why: a merge on GitHub (the owner merging a PR) can make another open agent/* PR conflict with main. The host only
 looked again when a dev job ended or the bridge started, so such a PR could wait without a card (PR #96, 2026-12-02).
@@ -19,7 +19,7 @@ everything else is acknowledged (202) and dropped.
 
 Coalescing: the rescan goes on the chat queue with DelaySeconds=DELAY, and later events for the same repo within
 DELAY s in this execution environment are dropped ("coalesced"): the delayed message hasn't been read yet, so
-its scan sees their changes too. The bridge coalesces again (lib/pr_sync.py request_rescan), so a burst, or a
+its scan sees their changes too. The bridge coalesces again (lib/devjobs/pr_sync.py request_rescan), so a burst, or a
 backlog from while the host was off, is one scan. It never wakes the host (send_to_bridge, not
 queue_for_bridge) and adds no timer: the message waits in SQS (1 day) until the bridge runs.
 
@@ -44,7 +44,7 @@ import activity
 SECRET_NAME = "github-webhook-secret"
 EVENTS = ("push", "pull_request", "ping")
 PR_ACTIONS = ("opened", "reopened", "ready_for_review", "closed", "synchronize", "converted_to_draft")
-BRANCH_PREFIX = "agent/"  # host lib/dev_job_recovery.py JOB_BRANCH_PREFIX
+BRANCH_PREFIX = "agent/"  # host lib/devjobs/dev_job_recovery.py JOB_BRANCH_PREFIX
 MAX_BODY = 1_000_000
 RATE_WINDOW, RATE_MAX = 60, 60
 REFUSED_WINDOW, REFUSED_MAX = 3600, 20

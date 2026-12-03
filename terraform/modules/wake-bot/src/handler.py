@@ -4,7 +4,7 @@ Three entry points on one Lambda Function URL:
   POST /telegram   Telegram webhook. Checked with the webhook secret header and an
                    allowlist of Telegram user IDs. Every slash command is in the
                    COMMANDS table (answered here, or queued for the chat bridge on
-                   the host, host/lib/telegram_bridge.py); unknown ones are answered
+                   the host, host/lib/chat/telegram_bridge.py); unknown ones are answered
                    here. Plain text is queued for the bridge, waking the host if
                    it's stopped. So are photos and documents (file_of): only their
                    Telegram file_id and metadata, never the bytes; the bridge
@@ -29,7 +29,7 @@ dev job's Retry: the bridge's);
 "repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Emoji reactions (message_reaction): the owner's, in their private chat with the bot, are queued for the bridge
-(lib/chat_reactions.py: context for the next turn of that message's conversation) without waking the host or
+(lib/chat/chat_reactions.py: context for the next turn of that message's conversation) without waking the host or
 answering. Anyone else's, or any other chat's, are dropped. Not in the activity log: a reaction changes nothing.
 ALLOWED_UPDATES is the update list Telegram sends us; ensure_webhook() re-registers it once per cold start when
 the webhook has an older list, so a new update type needs no manual `make telegram-setup`.
@@ -387,7 +387,7 @@ def reaction_labels(reactions):
 
 def handle_reaction(r):
     """The owner reacted to (or un-reacted) a message in their private chat with the bot: queue it for the
-    bridge (lib/chat_reactions.py), which keeps it for the next turn. Never wakes the host and never answers;
+    bridge (lib/chat/chat_reactions.py), which keeps it for the next turn. Never wakes the host and never answers;
     while the host is off it waits in the queue (retention: 1 day). Anyone else's reaction, an anonymous one
     (actor_chat, no user) or one in another chat is dropped silently."""
     chat, user = r.get("chat") or {}, r.get("user") or {}
@@ -488,7 +488,7 @@ def cmd_reply(fn):
 #   BRIDGE_IF_UP  same, but only while the host runs; otherwise answered here: nothing queued, no wake
 # Anything else starting with "/" gets UNKNOWN right here. Plain text is chat: queued for the
 # bridge, which runs it in order (one agent turn at a time). The bridge's own table is COMMANDS
-# in host/lib/telegram_bridge.py; the menu and /help text are in commands.py.
+# in host/lib/chat/telegram_bridge.py; the menu and /help text are in commands.py.
 # tests/test_commands.py checks that all four agree.
 LAMBDA, BRIDGE, BRIDGE_IF_UP = "lambda", "bridge", "bridge-if-up"
 COMMANDS = {
@@ -531,7 +531,7 @@ def reply_of(msg):
     """The message the owner replied to (quoted), as context for the agent, or None:
     {"from": "bot"|"owner"|"other", "name": str|None, "text": str, "partial": bool, "media": str|None,
      "message_id": int|None}. message_id (a message in this chat only) lets the bridge continue the
-    conversation that message belongs to (host/lib/conversations.py).
+    conversation that message belongs to (host/lib/chat/conversations.py).
     "text" is the quote when Telegram sends one (partial=True only if the owner picked it: is_manual),
     else the replied-to message's text or caption. A forwarded message counts as its origin's ("other"). "media" describes a photo/file/etc. ("[photo]", "[file: a.pdf]").
     external_reply (a message from another chat) carries no text: only a selected quote and its media.
@@ -719,7 +719,7 @@ def handle_chat_callback(cq):
         record("done")
         result = "⏳ Waiting: send your message again after the reset"
     if verb == "idlenew" and idle_on_reply(msg):
-        # The idle notice on an agent reply (host lib/chat_idle.py): rewriting its text here would lose the
+        # The idle notice on an agent reply (host lib/chat/chat_idle.py): rewriting its text here would lose the
         # reply's formatting, so only the button goes; the result shows as the toast.
         answer_callback(cq, result + (f" {note.splitlines()[0]}" if note else ""))
         return webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
@@ -729,7 +729,7 @@ def handle_chat_callback(cq):
 
 
 NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
-# First lines of the bridge's cards (host lib/*.py; tests/test_chat_buttons.py renders the real ones).
+# First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached"),
@@ -741,7 +741,7 @@ CHAT_CARD_TITLES = {
 }
 
 
-# The idle notice appended to an agent reply's last line instead (host lib/chat_idle.py line()).
+# The idle notice appended to an agent reply's last line instead (host lib/chat/chat_idle.py line()).
 IDLE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?")
 
 
@@ -787,14 +787,14 @@ SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignor
 
 
 def handle_sync_callback(cq):
-    """The PR conflicts card (host lib/pr_sync.py: one PR per card), owner only:
+    """The PR conflicts card (host lib/devjobs/pr_sync.py: one PR per card), owner only:
     chat:sync:<card>:<N>     queue {"command": "sync_pr", "token": "<card>:<N>"} (waking the host): the bridge
                              queues a sync job for PR #N if the card is still current; the buttons go
     chat:syncignore:<card>   queue {"command": "sync_ignore", "token": "<card>"} without waking the host: the bridge
                              skips that PR at this main commit and shows the next conflicting PR; the buttons go
     chat:sync:<card>:all     (Sync All, only on cards from before one-card-at-a-time) refused: out of date
     Every tap is recorded in the activity log (source "job": the host's chat bridge tells the dev job's
-    conversation, host/lib/chat_decisions.py); a sync only once the bridge has it (failed if the queue refused)."""
+    conversation, host/lib/chat/chat_decisions.py); a sync only once the bridge has it (failed if the queue refused)."""
     user_id, msg, chat_id = callback_parts(cq)
     m = SYNC_DATA.fullmatch(cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:

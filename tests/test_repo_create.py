@@ -1,6 +1,6 @@
 """Offline tests for new private GitHub repos: the host's root-only request (host/bin/ra-repo), the wake bot's
 proposal, the owner's Create tap and the GitHub calls it makes (terraform/modules/wake-bot/src/repo_create.py),
-and the chat bridge's hand-over for the clone (host/lib/email_relay.py). No network, no AWS, no root.
+and the chat bridge's hand-over for the clone (host/lib/chat/email_relay.py). No network, no AWS, no root.
 
 The end-to-end tests wire the real pieces: ra-repo's invoke_bot calls the Lambda's handler directly, the fake
 Telegram records the proposal message, a tap on it runs the Lambda's callback against a fake GitHub, and the
@@ -32,7 +32,7 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import email_relay  # noqa: E402
+from chat import email_relay  # noqa: E402
 
 rc = h = None  # the Lambda's modules: imported in setUp (test_wake_bot_deploy brings its own boto3)
 

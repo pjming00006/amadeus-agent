@@ -1,6 +1,6 @@
 """Dev-job guard against other agent CLIs (RA_CLI_GUARD).
 
-Background dev jobs (lib/dev_jobs.py) must not hand work to other agents: the dev and reviewer
+Background dev jobs (lib/devjobs/dev_jobs.py) must not hand work to other agents: the dev and reviewer
 sessions get RA_CLI_GUARD, a directory of stubs named after the agent CLIs that print why and exit
 126. Every provider_chat puts it first on its CLI's PATH (lib/common.sh cli_guard_path, after
 resolving its own CLI), and providers that have deny rules add them per stub name (claude:
