@@ -252,7 +252,7 @@ class ActionWriterTest(unittest.TestCase):
         for mod in (tre.ra, trm.rm, trd.rd, trc.rr, tra.ra):
             self.assertIs(mod.trace_write, rt.trace_write)
             self.assertIs(mod.TRACE, rt.TRACE)
-        for tool in ("ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app"):
+        for tool in ("ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github"):
             src = (ROOT / "host/bin" / tool).read_text()
             self.assertNotIn("def trace_write(", src)
             self.assertNotIn("TRACE_REASONS", src)
@@ -485,7 +485,8 @@ class SudoersTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         text = f.read_text()
         tools = ("/usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, "
-                 "/usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-homeline, "
+                 "/usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-github, "
+                 "/usr/local/bin/ra-homeline, "
                  "/usr/local/bin/ra-turn")
         self.assertIn(f"Cmnd_Alias REMOTE_AGENT_TOOLS = {tools}\n", text)
         self.assertIn('Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"\n', text)

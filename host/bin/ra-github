@@ -1,0 +1,836 @@
+#!/usr/bin/python3 -I
+"""ra-github: read-only GitHub PR status for the agent (open/merged, mergeable, checks, reviews, comments).
+
+  sudo ra-github repos                              the repos it may read: clones in ~/workspace whose origin is
+                                                    github.com/<owner>/... (<owner>: the chat config's github_owner)
+  sudo ra-github prs REPO [--state open|closed|all] [--limit N]    the repo's PRs, newest first (default open, 30)
+  sudo ra-github pr REPO NUMBER [--comments] [--files]             one PR: state, merged + merge commit, mergeable,
+                                                    head/base SHAs, checks summary, reviews; --comments adds reviews,
+                                                    review comments and conversation comments; --files the changed files
+  sudo ra-github checks REPO SHA|NUMBER             check runs + commit statuses of a commit (or of a PR's head)
+  sudo ra-github compare REPO BASE HEAD             ahead/behind, commits and files between two refs
+
+REPO is a clone's directory name in ~/workspace (`remote-agent`) or its OWNER/NAME. Anything else is refused,
+including names that aren't a clone there, another owner's repo, and path tricks: the argument is only compared
+with the allowlist, never used as a path or put into a URL unchecked.
+
+Why root: the credential. Root reads it from SSM itself (the GitHub App's id + private key, then a read-only
+installation token scoped to the one repo; else the owner's fine-grained PR token, /<name>/secrets/github-pr-token)
+and keeps it in this process. It is never printed, never put in the agent's environment, files or argv, and never
+in errors or trace events (every line this tool prints passes redact()). The same credentials the dev-jobs worker
+uses (host/lib/github_auth.py); this tool can't import that (root, -I), so it keeps its own small client.
+
+Read only: check_request() is the one gate in front of http_open. With the repo token it allows only GET, only to
+an explicit list of REST endpoints of the one resolved repo (pulls list/get, pull files, reviews, review comments,
+issue comments, a commit's check-runs and status, compare). No generic API path, no POST/PATCH/PUT/DELETE. The one
+POST is GitHub's token mint (/app/installations/<id>/access_tokens, with the App's JWT, asking only for read
+permissions on the one repo); with the JWT the gate allows nothing else but the GET of the repo's installation.
+Redirects are never followed (urllib would resend the Authorization header). Each request has a timeout, each run
+a request cap, each response a size cap; at most RATE_LIMIT runs per minute (root-only state in
+/srv/agent/secrets/github/).
+
+Untrusted output: titles, bodies, comments, review text, commit messages, branch names, logins, check names and file
+names come from other people (and agents). They are printed only inside an "untrusted GitHub data" block with a
+fresh tag (ra_common.text.untrusted_block, as ra-calendar), hidden/control characters replaced. Outside it are only
+numbers, fixed words, validated SHAs and times (the owner's zone).
+
+Each run appends one metadata-only action event to /srv/agent/traces/actions/ (verb, repo, PR number, outcome,
+request count, duration; never PR text). Read-only, so no activity-log line (that log is for changes).
+
+`agentctl install` copies this file to /usr/local/bin/ra-github (root:root, 755) and lets the agent user run exactly
+that path as root (sudoers). Runs as root: stdlib only (plus the system python3-boto3 for SSM and python3-jwt for the
+App's JWT), isolated mode (-I); shared code (ra_common: host/rootlib) only from agentctl's root-owned copy in
+/usr/local/lib/remote-agent. Threat model: docs/ARCHITECTURE.md, "GitHub PR status (ra-github)".
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import stat
+import sys
+import time
+import urllib.parse
+
+
+# ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
+# The same block is in every root tool (tests/test_rootlib.py checks). `agentctl install` copies the package
+# to RA_LIB/ra_common (root:root, dirs 0755, files 0644) before the tools. It is imported only after RA_LIB,
+# every directory above it and everything in the package pass rootlib_problem(): owned by root, not a
+# symlink, not group/other-writable (check_private's rules), so only root could have put that code there.
+# Nothing in the environment can move it (-I stays); tests import host/rootlib's copy first, and a module
+# already imported is used as it is.
+RA_LIB = "/usr/local/lib/remote-agent"
+
+
+def rootlib_problem(lib=RA_LIB, uid=0):
+    """Why root mustn't import ra_common from lib (one line), or None when it may."""
+    def bad(p, kinds):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return f"{p} is a symlink"
+        if not any(k(st.st_mode) for k in kinds):
+            return f"{p} isn't a regular file or directory"
+        if st.st_uid != uid:
+            return f"{p} isn't owned by root"
+        if st.st_mode & 0o022:
+            return f"{p} is writable by group or others"
+        return None
+
+    def walk_error(e):
+        raise e
+
+    try:
+        chain, p = [], os.path.join(lib, "ra_common")
+        while p not in chain:
+            chain.append(p)
+            p = os.path.dirname(p)
+        for p in reversed(chain):  # / first
+            problem = bad(p, (stat.S_ISDIR,))
+            if problem:
+                return problem
+        for top, dirs, names in os.walk(chain[0], onerror=walk_error):
+            for name in dirs + names:
+                problem = bad(os.path.join(top, name), (stat.S_ISDIR, stat.S_ISREG))
+                if problem:
+                    return problem
+    except OSError as e:
+        return f"{e.filename or lib}: {e.strerror or e}"
+    return None
+
+
+def load_rootlib():
+    if "ra_common" in sys.modules:
+        return
+    problem = rootlib_problem()
+    if problem:
+        tool = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "ra-*"
+        print(f"{tool}: can't use the shared root library ({problem}); the owner runs `sudo agentctl install`",
+              file=sys.stderr)
+        sys.exit(1)
+    sys.dont_write_bytecode = True  # the installed copy stays exactly what agentctl put there
+    sys.path.insert(0, RA_LIB)
+
+
+load_rootlib()
+
+from ra_common import Failed, Refused  # noqa: E402
+from ra_common import approval, files, google, owner_tz  # noqa: E402
+from ra_common.files import is_root  # noqa: E402
+from ra_common.text import block_lines, one_line, untrusted_block  # noqa: E402
+from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
+
+SECRETS_DIR = "/srv/agent/secrets"
+STATE = "github"                       # root-only dir under SECRETS_DIR: the per-minute rate limit
+ENV_FILE = "/etc/remote-agent/env"     # AWS_REGION, RA_NAME (written by agentctl install)
+WORKSPACE = "/srv/agent/home/workspace"
+API = "https://api.github.com"
+API_HOST = "api.github.com"
+# The same SSM parameters as host/lib/github_auth.py (under /<name>/secrets/).
+PAT_PARAM, APP_ID_PARAM, APP_KEY_PARAM = "github-pr-token", "github-app-id", "github-app-private-key"
+# What the installation token asks for (only those the installation has; all read).
+APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents")
+RATE_LIMIT = 10           # runs per rolling minute
+TIMEOUT = 15              # seconds per GitHub request
+MAX_REQUESTS = 12         # GitHub requests per run (the token mint included)
+RESPONSE_LIMIT = 4 << 20  # bytes per response
+OUTPUT_LIMIT = 30000      # characters of untrusted data per run
+BODY_LIMIT = 4000         # characters of a PR body
+COMMENT_LIMIT = 1500      # characters per comment / review
+MAX_COMMENTS = 30         # newest comments shown per kind
+MAX_FILES = 100
+MAX_COMMITS = 30
+LIST_LIMIT = 100
+
+OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
+NAME = r"(?!\.\.?(?:\.git)?$)[A-Za-z0-9._-]{1,100}"
+OWNER_RE, NAME_RE = re.compile(OWNER), re.compile(NAME)
+FULL_RE = re.compile(rf"({OWNER})/({NAME})")
+ORIGIN_RE = re.compile(rf"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)({OWNER})/({NAME}?)/?")
+REF = r"(?![-/.])(?:(?!\.\.|//)[A-Za-z0-9._/-]){1,200}(?<![/.])"  # no "..", "//", leading -/. or trailing /.
+REF_RE = re.compile(REF)
+SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+NUMBER_RE = re.compile(r"[1-9][0-9]{0,8}")
+LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
+
+# The only GitHub requests: (method, credential kind, path pattern, allowed query keys). check_request() enforces it.
+REPO_PATH = re.compile(rf"/repos/({OWNER})/({NAME})(/.*)")
+REPO_GETS = (
+    (re.compile(r"/pulls"), {"state", "per_page", "sort", "direction"}),
+    (re.compile(r"/pulls/[1-9][0-9]{0,8}"), set()),
+    (re.compile(r"/pulls/[1-9][0-9]{0,8}/(?:files|reviews|comments)"), {"per_page", "page"}),
+    (re.compile(r"/issues/[1-9][0-9]{0,8}/comments"), {"per_page", "page"}),
+    (re.compile(r"/commits/[0-9a-f]{7,40}/(?:check-runs|status)"), {"per_page"}),
+    (re.compile(rf"/compare/{REF}\.\.\.{REF}"), {"per_page"}),
+)
+JWT_GET = re.compile(rf"/repos/({OWNER})/({NAME})/installation")
+JWT_POST = re.compile(r"/app/installations/[0-9]{1,15}/access_tokens")
+
+RUN = {}       # this run: {"repo": "owner/name" once resolved, "requests": n}
+SECRETS = []   # every credential this run holds: redact() blanks them in anything printed
+NOTES = []     # one-line notes for stderr (e.g. the App was unavailable, the PR token was used)
+
+
+def path(*parts):
+    return os.path.join(SECRETS_DIR, *parts)
+
+
+def redact(text):
+    text = str(text)
+    for s in SECRETS:
+        if s and len(s) >= 8:
+            text = text.replace(s, "[redacted]")
+    return text
+
+
+def keep_secret(value):
+    if isinstance(value, str) and value:
+        SECRETS.append(value)
+        for line in value.splitlines():  # a PEM key: each line of it too
+            if len(line.strip()) >= 16:
+                SECRETS.append(line.strip())
+    return value
+
+
+# ---- the repo allowlist: the owner's clones in ~/workspace ----------------------------------------------------
+
+def chat_config():
+    """The bot's /<name>/chat parameter (github_owner). Tests replace this."""
+    return approval.chat_config(ENV_FILE)
+
+
+def github_owner():
+    owner = str(chat_config().get("github_owner") or "").strip()
+    if not OWNER_RE.fullmatch(owner):
+        raise Refused("no GitHub owner is set up (github_owner in the chat config; README: GitHub PR status)")
+    return owner
+
+
+def origin_url(config_text):
+    """url of [remote "origin"] in a .git/config (the first one), or None."""
+    section = None
+    for raw in config_text.splitlines():
+        line = raw.strip()
+        if line.startswith("["):
+            m = re.fullmatch(r'\[\s*remote\s+"origin"\s*\]', line)
+            section = "origin" if m else None
+            continue
+        if section == "origin":
+            m = re.fullmatch(r"url\s*=\s*(\S+)", line)
+            if m:
+                return m.group(1)
+    return None
+
+
+def read_git_config(dirfd, name):
+    """~/workspace/<name>/.git/config's text, read as root without following a symlink anywhere below the
+    workspace and only from a regular file (the agent owns these paths), at most 64 KB. None if it isn't one."""
+    fds = []
+    try:
+        fds.append(os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd))
+        fds.append(os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fds[-1]))
+        fds.append(os.open("config", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fds[-1]))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            return None
+        return os.read(fds[-1], 65536).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def workspace_repos(owner):
+    """{clone directory name: "owner/name"} for the clones in WORKSPACE whose origin is a github.com repo of
+    `owner` (case-insensitive), sorted by name."""
+    out = {}
+    try:
+        dirfd = os.open(WORKSPACE, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return out
+    try:
+        names = sorted(os.listdir(dirfd))
+        for name in names:
+            if not NAME_RE.fullmatch(name):
+                continue
+            text = read_git_config(dirfd, name)
+            m = ORIGIN_RE.fullmatch(origin_url(text) or "") if text else None
+            if not m or m.group(1).lower() != owner.lower():
+                continue
+            repo = m.group(2)[:-4] if m.group(2).lower().endswith(".git") else m.group(2)
+            if NAME_RE.fullmatch(repo):
+                out[name] = f"{m.group(1)}/{repo}"
+    finally:
+        os.close(dirfd)
+    return out
+
+
+def resolve_repo(arg):
+    """REPO (a clone's directory name or OWNER/NAME) -> "owner/name" from the allowlist; Refused otherwise."""
+    arg = arg or ""
+    if not (NAME_RE.fullmatch(arg) or FULL_RE.fullmatch(arg)):
+        raise Refused(f"{one_line(arg, 80)!r} isn't a repo: give a clone's directory name in ~/workspace or OWNER/NAME "
+                      "(sudo ra-github repos)")
+    allowed = workspace_repos(github_owner())
+    repo = allowed.get(arg) if "/" not in arg else next(
+        (r for r in allowed.values() if r.lower() == arg.lower()), None)
+    if not repo:
+        raise Refused(f"{arg!r} isn't one of the owner's GitHub clones in ~/workspace (sudo ra-github repos)")
+    RUN["repo"] = repo
+    trace(repo=repo)
+    return repo
+
+
+# ---- GitHub: the one gate, the client, the credential ---------------------------------------------------------
+
+def check_request(method, url, kind):
+    """Refused for every request but the allowlisted ones (module docstring). The only gate to http_open."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.netloc != API_HOST or parts.fragment or "%" in parts.path:
+        raise Refused("not an allowed GitHub request")
+    query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
+    if kind == "jwt":
+        m = JWT_GET.fullmatch(parts.path)
+        if method == "GET" and m and f"{m.group(1)}/{m.group(2)}" == RUN.get("repo") and not query:
+            return
+        if method == "POST" and JWT_POST.fullmatch(parts.path) and not query:
+            return
+    elif kind == "token" and method == "GET":
+        m = REPO_PATH.fullmatch(parts.path)
+        if m and f"{m.group(1)}/{m.group(2)}" == RUN.get("repo"):
+            for pattern, keys in REPO_GETS:
+                if pattern.fullmatch(m.group(3)) and set(query) <= keys:
+                    return
+    raise Refused("not an allowed GitHub request")
+
+
+def http_open(method, url, data, headers):
+    """Tests replace this. Only gh() calls it, after check_request(). Never follows a redirect."""
+    return google.http_open(method, url, data, headers, timeout=TIMEOUT)
+
+
+class GitHubFailed(Failed):
+    """A GitHub answer other than 200/201 (status kept: a missing read permission is 403)."""
+
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
+
+
+def github_error(status, body):
+    msg = ""
+    try:
+        doc = json.loads(body or b"{}")
+        msg = doc.get("message") if isinstance(doc, dict) else ""
+    except ValueError:
+        pass
+    msg = one_line(msg or "", 200)
+    if status == 404:
+        return ("GitHub: not found (404): no such PR, commit or ref, or the credential can't see it"
+                + (f": {msg}" if msg else ""))
+    if 300 <= status < 400:
+        return f"GitHub answered with a redirect ({status}; repo renamed or moved?); not followed"
+    return f"GitHub request failed ({status}){': ' + msg if msg else ''}"
+
+
+def gh(method, api_path, secret, kind="token", body=None):
+    """One GitHub REST call -> parsed JSON. kind: "token" (the repo's) or "jwt" (the App's). Never logs `secret`."""
+    url = API + api_path
+    check_request(method, url, kind)
+    if RUN.get("requests", 0) >= MAX_REQUESTS:
+        raise Refused(f"too many GitHub requests in one run (at most {MAX_REQUESTS})")
+    RUN["requests"] = RUN.get("requests", 0) + 1
+    headers = {"Authorization": f"Bearer {secret}", "Accept": "application/vnd.github+json",
+               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "remote-agent-ra-github"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    status, _, resp = http_open(method, url, data, headers)
+    try:
+        raw = resp.read(RESPONSE_LIMIT + 1)
+    finally:
+        resp.close()
+    if status not in (200, 201):
+        raise GitHubFailed(status, github_error(status, raw[:4096]))
+    if len(raw) > RESPONSE_LIMIT:
+        raise Failed("GitHub's answer is too large")
+    try:
+        return json.loads(raw or b"null")
+    except ValueError:
+        raise Failed("GitHub's answer isn't JSON") from None
+
+
+def ssm_secret(param):
+    """/<name>/secrets/<param> (SecureString), or None if it's missing or unreadable. Tests replace this."""
+    boto3, region, name = approval.aws(ENV_FILE)
+    try:
+        from botocore.config import Config
+        ssm = boto3.client("ssm", region_name=region,
+                           config=Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2}))
+        value = ssm.get_parameter(Name=f"/{name}/secrets/{param}", WithDecryption=True)["Parameter"]["Value"]
+    except Exception as e:  # noqa: BLE001  (ParameterNotFound, no access; only the class name is kept)
+        if e.__class__.__name__ != "ParameterNotFound":
+            NOTES.append(f"couldn't read {param} ({e.__class__.__name__})")
+        return None
+    return keep_secret(value.strip()) or None
+
+
+def app_jwt(app_id, private_key):
+    """RS256 JWT for the GitHub App itself (9 min). Tests replace this."""
+    try:
+        import jwt  # python3-jwt (PyJWT), installed by agentctl install
+    except ImportError:
+        raise Failed("python3-jwt is missing (agentctl install adds it)") from None
+    now = int(time.time())
+    try:
+        return jwt.encode({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, private_key, algorithm="RS256")
+    except Exception as e:  # noqa: BLE001  (a bad key: never show it)
+        raise Failed(f"couldn't sign the GitHub App's token ({e.__class__.__name__})") from None
+
+
+def app_token(repo, app_id, private_key):
+    """A read-only installation token for exactly `repo`."""
+    token = keep_secret(app_jwt(app_id, private_key))
+    inst = gh("GET", f"/repos/{repo}/installation", token, kind="jwt")
+    inst_id = inst.get("id") if isinstance(inst, dict) else None
+    if not isinstance(inst_id, int):
+        raise Failed("the GitHub App isn't installed on this repo")
+    have = inst.get("permissions") if isinstance(inst.get("permissions"), dict) else {}
+    want = {p: "read" for p in APP_PERMISSIONS if p in have}
+    out = gh("POST", f"/app/installations/{inst_id}/access_tokens", token, kind="jwt",
+             body={"repositories": [repo.split("/", 1)[1]], "permissions": want})
+    if not isinstance(out, dict) or not isinstance(out.get("token"), str) or not out["token"]:
+        raise Failed("GitHub didn't return an installation token")
+    return keep_secret(out["token"])
+
+
+def credential(repo):
+    """(kind "app"|"pat", token) for repo: the App's read-only installation token, else the owner's PR token."""
+    app_id, key = ssm_secret(APP_ID_PARAM), ssm_secret(APP_KEY_PARAM)
+    if app_id and key:
+        try:
+            return "app", app_token(repo, app_id, key)
+        except (Failed, Refused) as e:
+            NOTES.append(f"GitHub App unavailable ({redact(e)}); used the PR token")
+    pat = ssm_secret(PAT_PARAM)
+    if pat:
+        return "pat", pat
+    raise Failed("no GitHub credential on this host (GitHub App or PR token in SSM; README: GitHub PR status)")
+
+
+class Client:
+    """The resolved repo's read calls (GET only, through gh())."""
+
+    def __init__(self, repo):
+        self.repo = repo
+        self.kind, self._token = credential(repo)
+        trace(auth=self.kind)
+
+    def get(self, rest, **query):
+        q = ("?" + urllib.parse.urlencode(query)) if query else ""
+        return gh("GET", f"/repos/{self.repo}{rest}{q}", self._token)
+
+
+# ---- formatting -----------------------------------------------------------------------------------------------
+
+def when(iso, compact=True):
+    """GitHub's UTC ISO time -> the owner's zone: "12/01 19:15" (compact) or "Tue Dec 1 19:15 PST"."""
+    try:
+        t = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(owner_tz.zone())
+    except (TypeError, ValueError):
+        return "?"
+    return t.strftime("%m/%d %H:%M") if compact else f"{t:%a %b} {t.day} {t:%H:%M %Z}"
+
+
+def sha(value):
+    return value if isinstance(value, str) and FULL_SHA.fullmatch(value) else "?"
+
+
+def login(user):
+    name = user.get("login") if isinstance(user, dict) else None
+    return name if isinstance(name, str) and LOGIN_RE.fullmatch(name) else one_line(name or "?", 40)
+
+
+def num(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def as_list(value):
+    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+
+
+def wrap(lines):
+    """Untrusted lines inside the marker block, cut to OUTPUT_LIMIT characters (the end marker always stays)."""
+    out, size = [], 0
+    for line in lines:
+        size += len(line) + 1
+        if size > OUTPUT_LIMIT:
+            out.append("  | ... (cut: output limit)")
+            break
+        out.append(line)
+    return untrusted_block(out, "GitHub data", "titles, bodies, comments, reviews, commit messages, branch, check, "
+                           "file and user names come from GitHub users and agents")
+
+
+def branches(pr, limit):
+    """"head → base" branch names (untrusted)."""
+    return f"{one_line((pr.get('head') or {}).get('ref'), limit)} → {one_line((pr.get('base') or {}).get('ref'), limit)}"
+
+
+def pr_state(pr):
+    if pr.get("merged_at") or pr.get("merged") is True:
+        return f"merged {when(pr.get('merged_at'))}"
+    if pr.get("state") == "closed":
+        return f"closed {when(pr.get('closed_at'))}"
+    return "open (draft)" if pr.get("draft") is True else "open"
+
+
+MERGEABLE_STATES = {"clean", "dirty", "blocked", "behind", "unstable", "has_hooks", "draft", "unknown"}
+PASSED, FAILED, SKIPPED = {"success"}, {"failure", "timed_out", "cancelled", "action_required", "startup_failure",
+                                        "stale"}, {"neutral", "skipped"}
+
+
+def run_bucket(run):
+    if run.get("status") != "completed":
+        return "running"
+    c = run.get("conclusion")
+    return "passed" if c in PASSED else "failed" if c in FAILED else "skipped" if c in SKIPPED else "other"
+
+
+NO_CHECKS = "not readable (the credential lacks Checks / Commit statuses: Read; README: GitHub PR status)"
+
+
+def commit_checks(c, ref):
+    """(check runs, combined status, problem): a check API the credential can't read (403/404) leaves its part
+    empty and says so in `problem` instead of failing the whole run."""
+    runs, status, missing = [], {}, []
+    try:
+        got = c.get(f"/commits/{ref}/check-runs", per_page=100)
+        runs = as_list(got.get("check_runs")) if isinstance(got, dict) else []
+    except GitHubFailed as e:
+        if e.status not in (403, 404):
+            raise
+        missing.append("check runs")
+    try:
+        got = c.get(f"/commits/{ref}/status", per_page=100)
+        status = got if isinstance(got, dict) else {}
+    except GitHubFailed as e:
+        if e.status not in (403, 404):
+            raise
+        missing.append("commit statuses")
+    if missing:
+        trace(checks_unreadable=len(missing))
+    return runs, status, (f"{' and '.join(missing)} {NO_CHECKS}" if missing else None)
+
+
+def checks_summary(runs, status, problem=None):
+    if problem and not runs and not status:
+        return problem
+    counts = {}
+    for r in runs:
+        b = run_bucket(r)
+        counts[b] = counts.get(b, 0) + 1
+    parts = [f"{counts[k]} {k}" for k in ("passed", "failed", "running", "skipped", "other") if counts.get(k)]
+    text = ", ".join(parts) or "no check runs"
+    state = status.get("state") if isinstance(status, dict) else None
+    statuses = as_list(status.get("statuses")) if isinstance(status, dict) else []
+    if statuses and state in ("success", "failure", "pending", "error"):
+        text += f"; commit status: {state} ({len(statuses)} contexts)"
+    return text + (f"; {problem}" if problem else "")
+
+
+def check_lines(runs, status):
+    lines = []
+    for r in runs:
+        detail = r.get("conclusion") if r.get("status") == "completed" else r.get("status")
+        lines.append(f"{run_bucket(r)}: {one_line(r.get('name'), 120)} ({one_line(detail or '?', 30)}, "
+                     f"{when(r.get('completed_at') or r.get('started_at'))})")
+    for s in as_list(status.get("statuses")) if isinstance(status, dict) else []:
+        lines.append(f"status {one_line(s.get('state') or '?', 20)}: {one_line(s.get('context'), 120)}"
+                     f"{' - ' + one_line(s.get('description'), 200) if s.get('description') else ''}")
+    return lines
+
+
+def latest_reviews(reviews):
+    """{login: (state, time)} with each reviewer's latest decisive review (APPROVED, CHANGES_REQUESTED,
+    DISMISSED), plus the number of COMMENTED reviews."""
+    latest, comments = {}, 0
+    for r in reviews:
+        st = r.get("state")
+        if st == "COMMENTED":
+            comments += 1
+        elif st in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            latest[login(r.get("user"))] = (st, r.get("submitted_at") or "")
+    return latest, comments
+
+
+def reviews_summary(latest, comments):
+    n = {s: sum(1 for v in latest.values() if v[0] == s) for s in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")}
+    parts = [f"{n['APPROVED']} approved" if n["APPROVED"] else "",
+             f"{n['CHANGES_REQUESTED']} changes requested" if n["CHANGES_REQUESTED"] else "",
+             f"{n['DISMISSED']} dismissed" if n["DISMISSED"] else "", f"{comments} comment-only" if comments else ""]
+    return ", ".join(p for p in parts if p) or "none"
+
+
+def newest(items, stamp, limit=MAX_COMMENTS):
+    """The newest `limit` items, oldest first."""
+    return sorted(items, key=lambda c: str(c.get(stamp) or ""))[-limit:]
+
+
+def comment_lines(head, body):
+    return [head] + block_lines(body, COMMENT_LIMIT, "    | ")
+
+
+# ---- commands -------------------------------------------------------------------------------------------------
+
+def cmd_repos():
+    allowed = workspace_repos(github_owner())
+    if not allowed:
+        return "(no GitHub clones of the owner in ~/workspace)", {"count": 0}
+    lines = ["Repos ra-github can read (clone in ~/workspace → GitHub):"]
+    lines += [f"{d} → {r}" for d, r in allowed.items()]
+    return "\n".join(lines), {"count": len(allowed)}
+
+
+def cmd_prs(repo, state="open", limit=30):
+    c = Client(repo)
+    prs = as_list(c.get("/pulls", state=state, per_page=limit, sort="updated", direction="desc"))
+    data = []
+    for pr in prs:
+        data.append(f"#{num(pr.get('number'))} {pr_state(pr)} · updated {when(pr.get('updated_at'))} · "
+                    f"{branches(pr, 120)}"
+                    f" · by {login(pr.get('user'))}")
+        data.append("  | " + one_line(pr.get("title"), 300))
+    head = f"{repo}: {len(prs)} PRs, state {state} (most recently updated first, up to {limit})"
+    return "\n".join([head] + (wrap(data) if data else [])), {"count": len(prs)}
+
+
+def get_pr(c, number):
+    pr = c.get(f"/pulls/{number}")
+    if not isinstance(pr, dict):
+        raise Failed("GitHub returned no PR")
+    if pr.get("state") == "open" and pr.get("mergeable") is None:
+        pause(2)  # GitHub computes mergeability in the background after a push; one more look
+        again = c.get(f"/pulls/{number}")
+        pr = again if isinstance(again, dict) else pr
+    return pr
+
+
+def pause(seconds):
+    """Tests replace this."""
+    time.sleep(seconds)
+
+
+def cmd_pr(repo, number, comments=False, show_files=False):
+    c = Client(repo)
+    pr = get_pr(c, number)
+    head_sha, base_sha = sha((pr.get("head") or {}).get("sha")), sha((pr.get("base") or {}).get("sha"))
+    reviews = as_list(c.get(f"/pulls/{number}/reviews", per_page=100))
+    latest, n_comment_reviews = latest_reviews(reviews)
+    runs, status, problem = commit_checks(c, head_sha) if head_sha != "?" else ([], {}, None)
+    mergeable = pr.get("mergeable")
+    mstate = pr.get("mergeable_state") if pr.get("mergeable_state") in MERGEABLE_STATES else "other"
+    lines = [f"PR #{number} in {repo}",
+             f"State: {pr_state(pr)}"]
+    if pr.get("merged") is True or pr.get("merged_at"):
+        lines.append(f"Merge commit: {sha(pr.get('merge_commit_sha'))}")
+    if pr.get("state") == "open":
+        lines.append("Mergeable: " + ("yes" if mergeable is True else "no (conflicts)" if mergeable is False
+                                      else "unknown (GitHub is still computing it; run again)") + f" · state {mstate}")
+    lines += [f"Head: {head_sha}", f"Base: {base_sha}",
+              f"Checks: {checks_summary(runs, status, problem)}",
+              f"Reviews: {reviews_summary(latest, n_comment_reviews)}",
+              f"Commits: {num(pr.get('commits'))} · Files: {num(pr.get('changed_files'))} · "
+              f"+{num(pr.get('additions'))} -{num(pr.get('deletions'))}",
+              f"Comments: {num(pr.get('comments'))} conversation, {num(pr.get('review_comments'))} review",
+              f"Created: {when(pr.get('created_at'), False)} · updated {when(pr.get('updated_at'), False)}",
+              f"Link: https://github.com/{repo}/pull/{number}"]
+    data = [f"Title: {one_line(pr.get('title'), 300)}", f"Author: {login(pr.get('user'))}",
+            f"Branch: {branches(pr, 200)}"]
+    data += [f"Review: {who} {st} {when(t)}" for who, (st, t) in latest.items()]
+    data += ["Checks:"] + ["  " + x for x in check_lines(runs, status)] if runs or status.get("statuses") else []
+    data += ["Body:"] + block_lines(pr.get("body") or "(empty)", BODY_LIMIT)
+    n_comments = 0
+    if comments:
+        conv = newest(as_list(c.get(f"/issues/{number}/comments", per_page=100)), "created_at")
+        inline = newest(as_list(c.get(f"/pulls/{number}/comments", per_page=100)), "created_at")
+        bodies = newest([r for r in reviews if (r.get("body") or "").strip()], "submitted_at")
+        n_comments = len(conv) + len(inline) + len(bodies)
+        data.append(f"Reviews with text ({len(bodies)}, newest {MAX_COMMENTS} at most):")
+        for r in bodies:
+            data += comment_lines(f"  {when(r.get('submitted_at'))} {login(r.get('user'))} "
+                                  f"{one_line(r.get('state') or '?', 20)}:", r.get("body"))
+        data.append(f"Review comments ({len(inline)}):")
+        for r in inline:
+            where = f"{one_line(r.get('path'), 200)}:{num(r.get('line') or r.get('original_line'))}"
+            data += comment_lines(f"  {when(r.get('created_at'))} {login(r.get('user'))} on {where}:", r.get("body"))
+        data.append(f"Conversation comments ({len(conv)}):")
+        for r in conv:
+            data += comment_lines(f"  {when(r.get('created_at'))} {login(r.get('user'))}:", r.get("body"))
+    if show_files:
+        got = as_list(c.get(f"/pulls/{number}/files", per_page=MAX_FILES))
+        data.append(f"Files ({len(got)}, first {MAX_FILES} at most):")
+        data += [f"  {one_line(f.get('status') or '?', 20)} +{num(f.get('additions'))} -{num(f.get('deletions'))} "
+                 f"{one_line(f.get('filename'), 300)}" for f in got]
+    return "\n".join(lines + wrap(data)), {"pr": number, "checks": len(runs), "reviews": len(reviews),
+                                           "comments": n_comments}
+
+
+def cmd_checks(repo, target):
+    c = Client(repo)
+    label = target
+    if NUMBER_RE.fullmatch(target):
+        pr = get_pr(c, target)
+        target = sha((pr.get("head") or {}).get("sha"))
+        if target == "?":
+            raise Failed(f"PR #{label} has no head commit")
+        label = f"{target} (head of PR #{label})"
+    runs, status, problem = commit_checks(c, target)
+    lines = [f"Checks for {label} in {repo}: {checks_summary(runs, status, problem)}"]
+    data = check_lines(runs, status)
+    return "\n".join(lines + (wrap(data) if data else [])), {"checks": len(runs)}
+
+
+def cmd_compare(repo, base, head):
+    c = Client(repo)
+    got = c.get(f"/compare/{base}...{head}", per_page=MAX_COMMITS)
+    got = got if isinstance(got, dict) else {}
+    commits, changed = as_list(got.get("commits")), as_list(got.get("files"))
+    st = got.get("status") if got.get("status") in ("ahead", "behind", "identical", "diverged") else "other"
+    lines = [f"{repo}: head is {num(got.get('ahead_by'))} ahead, {num(got.get('behind_by'))} behind base ({st})",
+             f"Merge base: {sha((got.get('merge_base_commit') or {}).get('sha'))}",
+             f"Commits: {num(got.get('total_commits'))} · Files: {len(changed)}"]
+    data = [f"Base: {base}", f"Head: {head}", f"Commits (first {MAX_COMMITS} at most):"]
+    for cm in commits[:MAX_COMMITS]:
+        msg = ((cm.get("commit") or {}).get("message") or "").split("\n", 1)[0]
+        data.append(f"  {sha(cm.get('sha'))[:12]} {one_line(msg, 200)}")
+    data.append(f"Files (first {MAX_FILES} at most):")
+    data += [f"  {one_line(f.get('status') or '?', 20)} +{num(f.get('additions'))} -{num(f.get('deletions'))} "
+             f"{one_line(f.get('filename'), 300)}" for f in changed[:MAX_FILES]]
+    return "\n".join(lines + wrap(data)), {"commits": len(commits)}
+
+
+# ---- main -----------------------------------------------------------------------------------------------------
+
+def check_number(value):
+    if not NUMBER_RE.fullmatch(value or ""):
+        raise Refused(f"{one_line(value, 40)!r} isn't a PR number")
+    return value
+
+
+def check_ref(value, what):
+    if not REF_RE.fullmatch(value or ""):
+        raise Refused(f"{one_line(value, 80)!r} isn't a usable {what}: letters, digits, '.', '_', '-', '/' "
+                      "(no '..' or '//', not starting with '-', '/' or '.', not ending in '/' or '.')")
+    return value
+
+
+def rate_slot():
+    d = files.ensure_dir(path(STATE))
+    with approval.Lock(os.path.join(d, ".lock")):
+        approval.take_slot(os.path.join(d, "rate.json"), d, time.time(), RATE_LIMIT, "ra-github runs",
+                           window=60, per="minute")
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="ra-github", description="Read-only GitHub PR status for the owner's repos.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("repos", help="the repos ra-github may read")
+    s = sub.add_parser("prs", help="a repo's PRs")
+    s.add_argument("repo")
+    s.add_argument("--state", choices=("open", "closed", "all"), default="open")
+    s.add_argument("--limit", type=int, default=30, help=f"1-{LIST_LIMIT} (default 30)")
+    s = sub.add_parser("pr", help="one PR")
+    s.add_argument("repo")
+    s.add_argument("number")
+    s.add_argument("--comments", action="store_true", help="reviews, review comments and conversation comments")
+    s.add_argument("--files", action="store_true", help="the changed files")
+    s = sub.add_parser("checks", help="check runs and statuses of a commit or a PR's head")
+    s.add_argument("repo")
+    s.add_argument("target", metavar="SHA|NUMBER")
+    s = sub.add_parser("compare", help="ahead/behind, commits and files between two refs")
+    s.add_argument("repo")
+    s.add_argument("base")
+    s.add_argument("head")
+    return p
+
+
+def run(argv):
+    args = parser().parse_args(argv)
+    if not is_root():
+        raise Failed("needs root; run: sudo ra-github " + " ".join(argv))
+    trace(f"github.{args.cmd}")
+    rate_slot()
+    if args.cmd == "repos":
+        text, details = cmd_repos()
+    else:
+        # Input first (no network for a bad argument), then the allowlist.
+        if args.cmd == "prs" and not 1 <= args.limit <= LIST_LIMIT:
+            raise Refused(f"--limit must be 1-{LIST_LIMIT}")
+        if args.cmd == "pr":
+            check_number(args.number)
+            trace(pr=int(args.number))
+        if args.cmd == "checks":
+            if NUMBER_RE.fullmatch(args.target):
+                trace(pr=int(args.target))
+            elif not SHA_RE.fullmatch(args.target):
+                raise Refused(f"{one_line(args.target, 60)!r} isn't a commit SHA (7-40 lowercase hex) or a PR number")
+        if args.cmd == "compare":
+            check_ref(args.base, "base ref")
+            check_ref(args.head, "head ref")
+        repo = resolve_repo(args.repo)
+        if args.cmd == "prs":
+            text, details = cmd_prs(repo, args.state, args.limit)
+        elif args.cmd == "pr":
+            text, details = cmd_pr(repo, args.number, args.comments, args.files)
+        elif args.cmd == "checks":
+            text, details = cmd_checks(repo, args.target)
+        else:
+            text, details = cmd_compare(repo, args.base, args.head)
+    trace(**{k: v for k, v in details.items() if k != "pr"})
+    print(redact(text))
+    return 0
+
+
+def main(argv=None):
+    TRACE.clear()
+    RUN.clear()
+    SECRETS.clear()
+    NOTES.clear()
+    started = time.monotonic()
+    code, error = 1, None
+
+    def finish():
+        trace(requests=RUN.get("requests", 0), duration_ms=int((time.monotonic() - started) * 1000))
+        for note in NOTES:
+            print(f"ra-github: note: {redact(note)}", file=sys.stderr)
+
+    try:
+        code = run(sys.argv[1:] if argv is None else argv) or 0
+    except Refused as e:
+        print(f"ra-github: refused: {redact(e)}", file=sys.stderr)
+        code, error = 3, e
+    except Failed as e:
+        print(f"ra-github: {redact(e)}", file=sys.stderr)
+        code, error = 1, e
+    except (KeyboardInterrupt, EOFError) as e:
+        print("\nra-github: cancelled", file=sys.stderr)
+        code, error = 1, e
+    except BaseException as e:  # a crash (or argparse's exit) still gets its event, then goes on as before
+        finish()
+        trace_write("ra-github", e.code if isinstance(e, SystemExit) and isinstance(e.code, int) else 1, e)
+        if isinstance(e, SystemExit):
+            raise
+        # An unexpected error: never let a traceback (with locals or a URL) carry a credential.
+        print(f"ra-github: unexpected error ({e.__class__.__name__})", file=sys.stderr)
+        return 1
+    finish()
+    trace_write("ra-github", code, error)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
