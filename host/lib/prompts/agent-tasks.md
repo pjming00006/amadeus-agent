@@ -97,8 +97,11 @@ owner, or anything that would send, share or change something when it runs.
   (they confirm it) if it matters. If the FYI can't be sent, the follow-up isn't set (you get an error).
 - The run is read/check and report only: it starts with a fixed note saying so. A follow-up's run must not
   send email, share or upload Drive files, start dev jobs or create tasks; it suggests those to the owner.
-- No chains: a run started by a follow-up can't set another follow-up (refused). If it needs more time, it
-  says so to the owner, who can ask for one.
+- No chains: a run started by a follow-up can't set another follow-up or move a task (refused). If it needs
+  more time, it says so to the owner, who can ask for one.
+- create, followup and move are signed by root (`sudo ra-turn sign task`, which agent-tasks runs for you); the bot
+  refuses them unsigned, so always go through `agent-tasks`. A failed job's investigation turn gets no
+  signature: suggest tasks to the owner there instead.
 - `agent-tasks list` shows follow-ups with `kind: followup`; `agent-tasks cancel ID` cancels one.
 
 **NO_UPDATE.** When a scheduled run (a follow-up, or a task whose prompt says to report only changes) has

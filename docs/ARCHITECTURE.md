@@ -686,9 +686,11 @@ flowchart LR
   and is parked like a task result. Either way it is its own labeled message, which conversation is current
   never changes, and the owner replies to it to go on there.
 - **Read and report only.** The prompt says so, and the host enforces most of it with a turn record the agent
-  can't change ([Read-only turns](#read-only-turns)): during the turn `agent-dev start|cancel`, `agent-tasks`
-  (except `list`) and every side effect of the root ra-* tools are refused, whatever `RA_TASK_KIND` says. So an
-  investigation can't queue a job (no chains), and a job whose origin kind is `jobfail` is never spooled.
+  can't change ([Read-only turns](#read-only-turns)): during the turn every side effect of the root ra-* tools
+  is refused, and root signs no `agent-tasks` create/followup/move request and no dev job, which the wake-bot
+  Lambda and the job runner require, whatever `RA_TASK_KIND` says and even if the agent skips `agent-tasks` /
+  `agent-dev`. So an investigation can't queue a job or a follow-up (no chains), and a job whose origin kind is
+  `jobfail` is never spooled.
 
 #### Read-only turns
 
@@ -698,13 +700,15 @@ record:
 
 - **Record.** `accounts.start_chat` starts `provider_chat` with its stdin still empty, then runs
   `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail` and `followup` turns. `ra-turn` (root)
-  checks that the pid is the caller's own child and writes `/run/remote-agent/turns/<pid>-<start>.json`
+  checks that the process that ran sudo is the chat bridge (`remote-agent-chat.service`'s `MainPID`, from
+  `systemctl show`) and the pid its direct child, and writes `/run/remote-agent/turns/<pid>-<start>.json`
   (root:root 0644 in a root 0755 dir on tmpfs): kind, pid, start time, its parent (the bridge) and the cgroup. Only then does
-  the bridge write the prompt, so the agent never acts before the record exists. A `jobfail` turn that can't
-  be recorded is stopped and doesn't run (fail closed); a `followup` one runs and logs it.
+  the bridge write the prompt, so the agent never acts before the record exists. A turn that can't be
+  recorded is stopped and doesn't run (fail closed, both kinds).
 - **Lifetime.** A record counts while that process (same pid and start time) lives, then it's ignored and
-  pruned. There's no verb to end or change one, so the agent can't lift it; it can only add records, which only
-  take rights away.
+  pruned. There's no verb to end or change one, so the agent can't lift it. It can't add one either: a turn's
+  own `sudo ra-turn begin` comes from the turn's processes, not the bridge's main process, so it can't mark a
+  detached `sleep` (and through the cgroup rule the whole service) read-only.
 - **Match** (`ra_common/turn.py` `kind_of()`, from `/proc`, never the environment). A caller belongs to the
   turn when the recorded process is the caller or one of its ancestors. For a read-only kind also when the
   caller is in the same systemd service cgroup (`/system.slice/*.service`): the bridge runs a read-only turn
@@ -715,16 +719,38 @@ record:
   put/mkdir/mv/copy/trash/share/link/--discard, `ra-calendar` add/move/delete/--discard, `ra-repo`
   request/--discard, `ra-app` everything but `--list`, `--list-pending`, `--status`, `--history` and an app's
   `status` (even a "read" verb runs the app with its secrets); `agent-dev start|cancel`; `agent-tasks` except
-  `list`. Still allowed: the read commands, and `--approval` / `ra-repo --created` (the owner's signed taps).
-  Refusals exit 3 with "this turn investigates a failed dev job and is read-only: …", trace reason
-  `read_only_turn`.
-- **Follow-ups** use the same record for "no follow-up from a follow-up" in `agent-tasks` (the Lambda's
-  `origin_kind` check stays); they keep every other tool. Another kind is one entry in `ra_common/turn.py`
-  `KINDS` (and `READ_ONLY` if it should be read-only).
+  `list` and `chats`; root's signatures below. Still allowed: the read commands, and `--approval` /
+  `ra-repo --created` (the owner's signed taps). Refusals exit 3 with "this turn investigates a failed dev job
+  and is read-only: …", trace reason `read_only_turn`.
+- **Signed requests** (`ra_common/signed.py`). The agent user has the instance role (it can invoke the wake-bot
+  Lambda) and owns the dev-job queue, so a refusal in `agent-tasks` / `agent-dev` alone would stop nothing.
+  Root signs instead, with the shared approval key (`/srv/agent/secrets/approval.key`, Lambda-only in SSM), each
+  use in its own signing domain:
+  - `sudo ra-turn sign task` (`agent-tasks` create, followup, move): refused in a `jobfail` turn, followup and
+    move refused in a follow-up's run (no chains, trace reason `followup_chain`). It drops whatever the client
+    sent for `origin_kind`, `exp`, `nonce` and `sig`, sets `origin_kind` to the turn's recorded kind, `exp` 5
+    min ahead and a fresh nonce, and signs the canonical JSON (`ra-tasks-request/v1`). The Lambda
+    (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
+    task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
+  - `sudo ra-turn sign job` (`dev_jobs.queue_job`: `agent-dev start`, the bridge's Retry and Sync taps):
+    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v1`). Before the runner
+    starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
+    valid stamp, unchanged record (except `status`), at most 14 days old, and an id root hasn't checked before
+    (root-only `/srv/agent/secrets/dev-jobs-checked.json`), so a finished job set back to `queued` doesn't run
+    again. A job that fails the check is marked failed with `not run: …` and the owner is told; no
+    investigation turn.
+  Every begin/sign/check writes a root action event (`ra-turn`, `turn.begin|sign_task|sign_job|check_job`,
+  kind and action only); a refusal also an activity event (`task sign`, `job queue`, `job run`, `chat turn`).
+  The Lambda's own refusals (unsigned, expired, replayed) are its usual `refused` activity events.
+- **Follow-ups** use the same record for "no follow-up from a follow-up": root won't sign their followup or
+  move requests, and the Lambda refuses a signed `origin_kind: followup`. They keep every other tool. Another
+  kind is one entry in `ra_common/turn.py` `KINDS` (and `READ_ONLY` if it should be read-only).
 - **Not covered** (a second layer under the prompt, not a sandbox): a process that leaves the service's cgroup
   (e.g. `systemd-run --user`, if the agent has a user manager) or waits until the turn is over; `git push` with
   the agent's own deploy keys; `tg-send` (only to the owner's chat); `ra-mail` (marks forwards read); MCP tools;
-  calling the wake-bot Lambda or writing job files directly instead of using `agent-tasks` / `agent-dev`.
+  `agent-tasks cancel` straight to the Lambda (unsigned by design); running an agent CLI itself as the agent
+  user. A signed task request could be replayed within its 5 minutes by a process that got hold of it (a
+  create still needs the owner's Confirm; the nonce stops a second task from the same request).
 - **Retry.** The reply (and any "not investigated" notice) has a `Retry` button (`chat:retry:<job id>`; the
   Lambda queues `{"command": "retry_job"}` only for a `Retry` label under that job's `🛠 Job <id> failed` message). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
   same task, title, repo, agent, account, chat and origin; `--continue` its branch when `git ls-remote` finds
@@ -1521,9 +1547,11 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   read once per run with the instance role and short timeouts, like `approval.invoke_bot`), `America/Los_Angeles`
   (`DEFAULT_TZ`, the same constant as `host_config.DEFAULT_TZ`) only when that can't be read. Used by ra-mail;
   `trace.py` names its day files with the zone a run already resolved (`cached()`), never asking SSM itself.
-- `turn.py`: root's turn records ([Read-only turns](#read-only-turns)): `ra-turn begin` writes them,
-  `kind_of()` / `refuse_side_effect()` read them (the root tools as root; `agent-dev`, `agent-tasks` and the
-  bridge through `lib/tracing/turn_record.py`, as the agent).
+- `turn.py`: root's turn records ([Read-only turns](#read-only-turns)): `ra-turn begin` writes them (only from
+  the chat bridge's main process), `kind_of()` / `refuse_side_effect()` read them (the root tools as root;
+  `agent-dev`, `agent-tasks` and the bridge through `lib/tracing/turn_record.py`, as the agent).
+- `signed.py`: root-signed `agent-tasks` requests and dev jobs (`ra-turn sign|check`): what a turn may ask for,
+  enforced where the agent can't skip it ([Read-only turns](#read-only-turns), "Signed requests").
 - `activity.py` + `activity_event.py`: the [activity log](#activity-log)'s host writer (`record()`,
   `from_audit()` from each tool's `log_event`, a `record` entry point for ra-sleep and agentctl), its reader and
   its schema (`activity_event.py` is byte-identical with the wake-bot Lambda's copy).
@@ -2435,7 +2463,7 @@ sequenceDiagram
   L-->>B: {"ok", "id", "next_run", "warning"?}
   Note over B: agent checks next_run against what the owner meant
   B-->>U: "Created, tap Confirm to activate"
-  U->>L: taps Confirm (callback_query, allowlisted user)
+  U->>L: taps Confirm (callback_query, the owner only)
   Note over L: label is Confirm, text equals the confirmation re-rendered from the schedule at the message's date
   L->>S: UpdateSchedule, State ENABLED
   L-->>U: message edited: "Active"
@@ -2464,9 +2492,9 @@ it, so it's bounded instead, all in `tasks.py` (`create_followup`):
   ra-drive approvals still gate the risky actions whatever a run does.
 - **No chains:** the Lambda passes `kind` with the queued task, the bridge sets `RA_TASK_KIND=followup`
   for that run (`task` for other task runs, unset in chat) and has root record it
-  ([Read-only turns](#read-only-turns)), and both `agent-tasks followup` (from that record, or the variable)
-  and the Lambda (`origin_kind`) refuse a follow-up from it. Plain `create` still works (it needs Confirm).
-  Like the other rules here, this is policy, not a security boundary: the host can invoke the Lambda directly.
+  ([Read-only turns](#read-only-turns)). Root signs no followup (or move) request for that run, and the Lambda
+  acts only on root-signed requests and refuses a signed `origin_kind: followup`, so invoking the Lambda directly
+  doesn't get around it. Plain `create` still works (it needs Confirm).
 - **Daily count without extra storage:** follow-ups use `ActionAfterCompletion: NONE` and cancel
   disables them instead of deleting, so the day's ones stay in the group (by `CreationDate`). Finished ones
   are hidden from `/tasks` and `list`, and deleted (`prune`) once created before today and either cancelled
@@ -2855,8 +2883,8 @@ Everything after that goes through `make deploy`.
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only), add events to the activity bucket (`s3:PutObject` on `events/*` only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
-| Host role (and so the agent) | read and decrypt `/remote-agent/*` and the bot token (no other SSM parameter in the shared account), read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, report a task's chat as gone (Telegram's `getChat` decides; only a migrated group moves a task), read `/deploy` build logs, list and read the activity bucket | read any other SSM parameter, e.g. the webhook or Shortcut secrets, the email approval key or other teams' (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), read PR status (state, conflicts, checks, reviews, comments) of the owner's clones with `sudo ra-github` (GET only, a fixed endpoint list), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off`, record its own child as a turn with `sudo ra-turn` (only ever takes rights away) (these ten scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, send, share or request anything through the ra-* tools during a failed job's investigation turn ([Read-only turns](#read-only-turns)), delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
+| Host role (and so the agent) | read and decrypt `/remote-agent/*` and the bot token (no other SSM parameter in the shared account), read the chat queue, ask the Lambda (create, followup and move only root-signed: `ra-turn sign task`) to create **disabled** tasks in a chat you're in, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, report a task's chat as gone (Telegram's `getChat` decides; only a migrated group moves a task), read `/deploy` build logs, list and read the activity bucket | read any other SSM parameter, e.g. the webhook or Shortcut secrets, the email approval key or other teams' (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
+| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), read PR status (state, conflicts, checks, reviews, comments) of the owner's clones with `sudo ra-github` (GET only, a fixed endpoint list), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off`, have root sign its task requests and dev jobs with `sudo ra-turn` (refused in a failed job's investigation turn; only the chat bridge records turns) (these ten scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, send, share or request anything through the ra-* tools, or create follow-ups, tasks or dev jobs (even straight through the Lambda or the job queue), during a failed job's investigation turn ([Read-only turns](#read-only-turns)), delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN, the home's other devices or the tailnet (the Mac refuses non-public destinations, the home's public IPv4 and its IPv6 prefixes), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
 | MCP servers (`ra-mcp-<name>`, one user per server, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets, connect to other 127.0.0.1 ports (systemd can't filter by port) | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, another server's state or credentials (the home-line token), write to disk, gain privileges, listen beyond localhost, reach the tailnet (the browser alone may reach the Mac's proxy), use the browser's home-line relay without its per-load password ([MCP.md, Security model](MCP.md#security-model)) |

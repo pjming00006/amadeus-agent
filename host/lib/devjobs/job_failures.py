@@ -388,7 +388,10 @@ def retry(job_id, branch_on_origin=None):
             pass
         new = dj.new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), account, job.get("chat_id"),
                          origin=job.get("origin"), continues=cont, retry_of=job_id)
-        dj.save_job(new)
+        try:
+            dj.queue_job(new)
+        except ValueError as e:
+            return notice("⚠️ Not retried", ("Job", job_id), ("Reason", str(e)))
         job["retried_as"] = new["id"]
         dj.save_job(job)
     log(f"job {job_id} retried as {new['id']}" + (f", continuing {branch}" if cont else ""))

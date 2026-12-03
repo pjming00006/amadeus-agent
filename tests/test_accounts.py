@@ -512,7 +512,7 @@ class BridgeAccountTest(TempHome):
             self.assertEqual({k: calls[0][k] for k in ("action", "chat_id", "in", "at", "reason", "prompt",
                                                        "origin_kind")},
                              {"action": "followup", "chat_id": "7", "in": "2d", "at": None, "reason": "hotel",
-                              "prompt": "check mail", "origin_kind": "task"})
+                              "prompt": "check mail", "origin_kind": None})  # root's record, not RA_TASK_KIND
             with mock.patch.dict(os.environ, {"RA_TASK_KIND": "followup"}):
                 self.assertEqual(agent_tasks.main(), 1)
             self.assertEqual(len(calls), 1, "a follow-up's run never reaches the Lambda")

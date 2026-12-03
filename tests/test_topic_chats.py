@@ -75,18 +75,23 @@ class LambdaBase(unittest.TestCase):
 
         for mod, k, v in ((tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                           (tasks, "now_local", lambda: self.now), (h, "telegram_api", api),
-                          (h, "ALLOWED_USER_IDS", {OWNER})):
+                          (h, "ALLOWED_USER_IDS", {OWNER}),
+                          (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY)):
             p = mock.patch.object(mod, k, v)
             p.start()
             self.addCleanup(p.stop)
 
     def create(self, chat_id="42", **req):
-        out = tasks.handle_request(dict({"action": "create", "chat_id": chat_id, "user_id": OWNER,
+        out = self.request(dict({"action": "create", "chat_id": chat_id, "user_id": OWNER,
                                          "prompt": "Summarize the day", "schedule": "cron(0 9 ? * MON-FRI *)",
                                          "summary": "Weekdays 09:00"}, **req))
         self.assertTrue(out["ok"], out)
         tasks.set_state(out["id"], "ENABLED")
         return out["id"]
+
+    def request(self, req):
+        """An agent-tasks request as root signs it (ra_common.signed) -> the Lambda's answer."""
+        return tasks.handle_request(support.signed_task(req, None, self.now.timestamp()))
 
     def task(self, tid):
         return json.loads(self.sched.schedules[tid]["Target"]["Input"])["scheduled_task"]
@@ -95,7 +100,7 @@ class LambdaBase(unittest.TestCase):
         return [e for e in support.LAMBDA_ACTIVITY if action is None or e["action"] == action]
 
     def move(self, tid, chat_id, **extra):
-        return tasks.handle_request(dict({"action": "move", "id": tid, "chat_id": chat_id, "user_id": OWNER,
+        return self.request(dict({"action": "move", "id": tid, "chat_id": chat_id, "user_id": OWNER,
                                           "conv_id": "a1b2c3d4"}, **extra))
 
     def card(self):
@@ -189,7 +194,7 @@ class MoveTest(LambdaBase):
                          ["refused", "refused", "refused", "noop", "refused", "refused"])
 
     def test_a_followup_moves_too_and_a_finished_one_doesnt(self):
-        out = tasks.handle_request({"action": "followup", "chat_id": OWNER, "user_id": OWNER, "in": "2d",
+        out = self.request({"action": "followup", "chat_id": OWNER, "user_id": OWNER, "in": "2d",
                                     "reason": "hotel reply", "prompt": "check mail"})
         fid = out["id"]
         self.assertTrue(self.move(fid, "-1002")["ok"])
@@ -335,8 +340,10 @@ class AgentTasksTest(HostBase):
                                                              "RA_TRACE_ID": "t_0123456789abcdef"},
                                          b'{"ok": true, "id": "t1a2b"}')
         self.assertEqual(code, 0)
+        stamp = {k: calls[0].pop(k) for k in ("v", "origin_kind", "exp", "nonce", "sig")}  # root's signature
         self.assertEqual(calls, [{"action": "move", "id": "t1a2b", "chat_id": "-1001", "user_id": OWNER,
                                   "conv_id": "a1b2c3d4"}])
+        self.assertEqual((stamp["v"], stamp["origin_kind"]), (1, None))
         ev = trace_events()[before:]
         self.assertEqual([(e["tool"], e["action"], e["outcome"], e["meta"], e["trace_id"]) for e in ev],
                          [("agent-tasks", "tasks.move", "ok", {"task": "t1a2b"}, "t_0123456789abcdef")])

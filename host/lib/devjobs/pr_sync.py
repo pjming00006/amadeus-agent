@@ -550,7 +550,8 @@ def card_origins(card_id, pr=None):
 
 def queue_sync(card, pr, chat_id):
     """Queue one sync job for PR `pr` of the card: the earlier job's task, agent and account when there is one
-    (else the host's default agent, personal). ValueError when that account isn't logged in."""
+    (else the host's default agent, personal). ValueError when that account isn't logged in or root didn't sign
+    the job (dev_jobs.queue_job)."""
     dj = dev_jobs()
     cont = {"pr": pr["number"], "branch": pr["branch"]}
     earlier = dj.find_earlier_job(dj.list_jobs(), card["repo"], cont) or {}
@@ -560,6 +561,6 @@ def queue_sync(card, pr, chat_id):
     task = earlier.get("task") or f"PR #{pr['number']}: {pr['title']}"
     job = dj.new_job(card["repo"], task, f"Sync #{pr['number']} with {card['base']}", agent, account, chat_id,
                      continues=cont, sync=True)
-    dj.save_job(job)
+    dj.queue_job(job)
     log(f"sync job {job['id']} queued for {card['repo']} #{pr['number']}")
     return job

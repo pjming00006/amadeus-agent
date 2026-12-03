@@ -473,9 +473,12 @@ class CommandTest(LambdaBase):
         import test_wake_bot_tasks as twt
         sched = twt.FakeScheduler()
         with mock.patch.object(tasks, "sched", sched), mock.patch.object(tasks, "TZ_NAME", "America/Los_Angeles"), \
-                mock.patch.object(tasks, "now_local", lambda: twt.NOW):
-            r = tasks.handle_request({"action": "create", "chat_id": 42, "user_id": OWNER, "prompt": "p",
-                                      "summary": "Daily digest", "schedule": "cron(0 9 * * ? *)"})
+                mock.patch.object(tasks, "now_local", lambda: twt.NOW), \
+                mock.patch.object(tasks.email_approval, "approval_key", lambda: support.SIGN_KEY):
+            r = tasks.handle_request(support.signed_task({"action": "create", "chat_id": 42, "user_id": OWNER,
+                                                          "prompt": "p", "summary": "Daily digest",
+                                                          "schedule": "cron(0 9 * * ? *)"}, None,
+                                                         twt.NOW.timestamp()))
             h.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
             h.handle_callback_query(tap(f"task:del:{r['id']}", 42), {})
             tasks.handle_request({"action": "cancel", "id": "t0000"})

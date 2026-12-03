@@ -14,12 +14,15 @@ the environment:
     that detached itself (setsid, nohup) still counts. Except the bridge's
     own calls (the turn's parent is an ancestor, the turn isn't): its owner-tap relays and task-failure emails.
 A record counts only while its process lives: nobody ends it, so the agent can't either. ra-turn has no
-verb that removes a live one.
+verb that removes a live one. Only the chat bridge itself can make one (begin(): the process that ran sudo is
+the bridge unit's MainPID and the turn is its own child), so a turn can't record a sibling, a detached process
+or itself as read-only and with it, through the cgroup rule, the whole service.
 
 Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/devjobs/job_failures.py): the root tools refuse
-anything with a side effect (refuse_side_effect()), and agent-dev / agent-tasks refuse to queue. Follow-up
-runs ("followup") are recorded too, so agent-tasks' "no follow-up from a follow-up" rule doesn't rest on the
-environment either; they keep every other tool.
+anything with a side effect (refuse_side_effect()), and root won't sign an agent-tasks request or a dev job
+(ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. Follow-up
+runs ("followup") are recorded too, so "no follow-up from a follow-up" doesn't rest on the environment either:
+root signs no followup or move request for them; they keep every other tool.
 
 Limits (docs/ARCHITECTURE.md "Read-only turns"): a process that leaves the service's cgroup (e.g.
 `systemd-run --user`) or waits until the turn is over isn't covered; git push uses the agent's own keys and
@@ -42,6 +45,7 @@ from ra_common import Failed, Refused
 
 TURNS_DIR = "/run/remote-agent/turns"
 PROC = "/proc"
+BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 ROOT_UID = 0
 KINDS = ("jobfail", "followup")
 READ_ONLY = ("jobfail",)
@@ -76,6 +80,14 @@ def proc_session(pid, proc=None):
 def proc_uid(pid, proc=None):
     try:
         return os.stat(os.path.join(proc or PROC, str(int(pid)))).st_uid
+    except (OSError, ValueError):
+        return None
+
+
+def proc_comm(pid, proc=None):
+    try:
+        with open(os.path.join(proc or PROC, str(int(pid)), "comm"), encoding="utf-8", errors="replace") as f:
+            return f.read(64).strip()
     except (OSError, ValueError):
         return None
 
@@ -132,6 +144,27 @@ def other_turns(main_pid, pid=None, proc=None):
     """How many chat-bridge turns run besides the one process `pid` (default: this one) is part of."""
     chain = set(ancestry(os.getpid() if pid is None else pid, proc))
     return len([t for t in bridge_turns(main_pid, proc) if t not in chain])
+
+
+def sudo_caller(pid=None, proc=None):
+    """The process that ran sudo to start `pid` (default: this one): the first ancestor above it that isn't a
+    root-owned "sudo" (sudo may run as one or two processes). None when there's none."""
+    pid = os.getpid() if pid is None else pid
+    for p, _ in ancestry(pid, proc)[1:]:
+        if not (proc_uid(p, proc) == ROOT_UID and proc_comm(p, proc) == "sudo"):
+            return p
+    return None
+
+
+def bridge_main_pid(run=None):
+    """The chat bridge unit's MainPID from systemd (0 when it isn't running or systemd can't say)."""
+    import subprocess
+    try:
+        out = (run or subprocess.run)(["systemctl", "show", "-p", "MainPID", "--value", BRIDGE_UNIT],
+                                      capture_output=True, text=True, timeout=10).stdout
+        return int(out.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
 
 
 # ---- records ----------------------------------------------------------------------------------------------
@@ -211,9 +244,10 @@ def refuse_side_effect(what, pid=None, turns_dir=None, proc=None):
         raise Refused(f"{WHY[k]}: {what} is not allowed here. Suggest it to the owner instead")
 
 
-def begin(kind, pid, caller_uid, turns_dir=None, proc=None, now=None):
+def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=None, now=None):
     """Root: record `pid` (a child of the process that ran sudo, owned by caller_uid) as a turn of `kind`.
-    -> the record. Prunes records of turns that are over."""
+    Only for the chat bridge: the caller (sudo_caller(), or `caller`) must be bridge_pid (bridge_main_pid())
+    and pid its direct child. -> the record. Prunes records of turns that are over."""
     if kind not in KINDS:
         raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
     try:
@@ -228,6 +262,13 @@ def begin(kind, pid, caller_uid, turns_dir=None, proc=None, now=None):
     mine = {p for p, _ in ancestry(os.getpid(), proc)}
     if st[0] not in mine:
         raise Refused(f"process {pid} isn't a child of the caller")
+    caller = sudo_caller(proc=proc) if caller is None else caller
+    try:
+        bridge_pid = int(bridge_pid or 0)
+    except (TypeError, ValueError):
+        bridge_pid = 0
+    if bridge_pid <= 1 or caller != bridge_pid or st[0] != bridge_pid:
+        raise Refused("only the chat bridge records turns (its own provider_chat, from its main process)")
     d = turns_dir or TURNS_DIR
     parent = os.path.dirname(d)
     for p in (parent, d):
