@@ -36,7 +36,7 @@ agent_settings = {
   # chat_fallback = "codex"
 }
 
-instance_type = "t4g.small"
+instance_type = "t4g.medium"
 
 # Stop the instance after this many minutes without agent activity (0 = always on).
 # Wake it again from Telegram or the iOS Shortcut (README: "Waking from your phone").
