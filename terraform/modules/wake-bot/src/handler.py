@@ -1,6 +1,6 @@
 """Wake bot: start/stop/inspect the agent host from a phone, and chat with it.
 
-Two entry points on one Lambda Function URL:
+Three entry points on one Lambda Function URL:
   POST /telegram   Telegram webhook. Checked with the webhook secret header and an
                    allowlist of Telegram user IDs. Every slash command is in the
                    COMMANDS table (answered here, or queued for the chat bridge on
@@ -12,6 +12,9 @@ Two entry points on one Lambda Function URL:
                    /bill (Cost Explorer) in bill.py.
   GET  /shortcut   For an iOS Shortcut / Siri. ?action=wake|status|sleep, with the
                    X-Wake-Token header.
+  POST /github     GitHub webhook of an allowlisted repo (github_webhook.py): signed with its own
+                   Lambda-only secret; a push to main or an agent PR's change queues one coalesced
+                   "pr_rescan" for the bridge (never wakes the host).
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up;
 Confirm/Cancel on a move card, task:mv / task:mvno);
@@ -727,8 +730,8 @@ CHAT_CARD_TITLES = {
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
     "idlenew": re.compile(r"💤 Conversation idle"),          # chat_idle.notice
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
-    "sync": re.compile(r"⚠️ PRs? conflict with \S.*"),      # pr_sync.card_message
-    "syncignore": re.compile(r"⚠️ PRs? conflict with \S.*"),
+    "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
+    "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
 
 
@@ -749,7 +752,7 @@ def chat_button_ok(msg, data, verb, arg):
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
-    if verb == "sync" and arg != "all":
+    if verb == "sync":
         want = lambda x: x == f"Sync #{arg}" and f"\n#{arg} · " in text  # noqa: E731
     elif verb == "go":
         want = lambda x: x.isdigit() and f"\n{x}. " in text  # noqa: E731
@@ -757,7 +760,7 @@ def chat_button_ok(msg, data, verb, arg):
         want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
     else:
         want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
-                "retry": BUTTON["retry"], "sync": BUTTON["sync_all"], "syncignore": BUTTON["ignore"]}[verb].__eq__
+                "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
 
@@ -765,12 +768,12 @@ SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignor
 
 
 def handle_sync_callback(cq):
-    """The PR conflicts card (host lib/pr_sync.py), owner only:
-    chat:sync:<card>:<N>     queue {"command": "sync_pr", "token": "<card>:<N>"}: the bridge queues a sync job for
-                             PR #N; the card keeps the other PRs' buttons
-    chat:sync:<card>:all     the same for every PR on the card; the buttons go
-    chat:syncignore:<card>   nothing is queued (the host doesn't send the card again for the same base); the
-                             buttons go
+    """The PR conflicts card (host lib/pr_sync.py: one PR per card), owner only:
+    chat:sync:<card>:<N>     queue {"command": "sync_pr", "token": "<card>:<N>"} (waking the host): the bridge
+                             queues a sync job for PR #N if the card is still current; the buttons go
+    chat:syncignore:<card>   queue {"command": "sync_ignore", "token": "<card>"} without waking the host: the bridge
+                             skips that PR at this main commit and shows the next conflicting PR; the buttons go
+    chat:sync:<card>:all     (Sync All, only on cards from before one-card-at-a-time) refused: out of date
     Every tap is recorded in the activity log (source "job": the host's chat bridge tells the dev job's
     conversation, host/lib/chat_decisions.py); a sync only once the bridge has it (failed if the queue refused)."""
     user_id, msg, chat_id = callback_parts(cq)
@@ -779,6 +782,10 @@ def handle_sync_callback(cq):
         activity.record("job", "ignore" if m and m[3] else "sync", "refused", m and (m[3] or m[1]), who(user_id),
                         "Not allowed")
         return answer_ok(cq, "Not allowed.")
+    if m[2] == "all":
+        activity.record("job", "sync", "refused", m[1], who(user_id), "Sync All: card out of date")
+        answer_callback(cq, CARD_OUT_OF_DATE)
+        return append_result(chat_id, msg, f"🗑 {CARD_OUT_OF_DATE}")
     if not chat_button_ok(msg, cq.get("data"), "syncignore" if m[3] else "sync", m[2]):
         print(f"sync callback {cq.get('data')} on a message that isn't the PR conflicts card")
         activity.record("job", "ignore" if m[3] else "sync", "refused", m[3] or m[1], who(user_id),
@@ -786,10 +793,15 @@ def handle_sync_callback(cq):
         return answer_ok(cq, NOT_OWN_CARD)
     if m[3]:
         activity.record("job", "ignore", "discarded", m[3], who(user_id), "PR conflicts card")
+        if CHAT_QUEUE_URL:
+            try:  # the host shows the next conflicting PR; it doesn't need to wake for that
+                send_to_bridge(chat_body(chat_id, user_id, msg, "", command="sync_ignore", token=m[3]))
+            except Exception as e:  # noqa: BLE001 (the next scan sends the same card again; nothing else lost)
+                print(f"sync ignore {m[3]}: not queued: {e!r}")
         answer_callback(cq, "Ignored")
         return append_result(chat_id, msg, "🗑 Ignored. No sync job queued.")
     card, which = m[1], m[2]
-    subject, details = f"sync {'all PRs' if which == 'all' else '#' + which}", {"card": card, "pr": which}
+    subject, details = f"sync #{which}", {"card": card, "pr": which}
     if not CHAT_QUEUE_URL:
         activity.record("job", "sync", "failed", card, who(user_id), subject, dict(details, reason="chat not set up"))
         return append_result(chat_id, msg, "⚠️ Telegram chat isn't set up")
@@ -801,19 +813,12 @@ def handle_sync_callback(cq):
                         dict(details, reason=e.__class__.__name__))
         return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
     activity.record("job", "sync", "started", card, who(user_id), subject, details)
-    result = "🛠 Queuing sync jobs…" if which == "all" else f"🛠 Queuing a sync job for #{which}…"
+    result = f"🛠 Queuing a sync job for #{which}…"
     answer_callback(cq, result)
-    extra = {}
-    if which != "all":  # the other PRs' buttons stay
-        keep = [b for row in (msg.get("reply_markup") or {}).get("inline_keyboard") or [] for b in row
-                if b.get("callback_data") != cq.get("data")]
-        syncs = [b for b in keep if re.fullmatch(r"chat:sync:[0-9a-f]{8}:[0-9]{1,6}", b.get("callback_data") or "")]
-        if syncs:
-            last = ([b for b in keep if (b.get("callback_data") or "").endswith(":all")] if len(syncs) > 1 else []) + \
-                [b for b in keep if (b.get("callback_data") or "").startswith("chat:syncignore:")]
-            extra["reply_markup"] = {"inline_keyboard": [syncs[i:i + 3] for i in range(0, len(syncs), 3)] +
-                                     ([last] if last else [])}
-    return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""), **extra)
+    return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))
+
+
+CARD_OUT_OF_DATE = "Card out of date. Nothing was queued; a new card comes if a PR still conflicts."
 
 
 def host_report(chat_id, user_id, msg, text):
@@ -963,6 +968,9 @@ def handler(event, context):
             return handle_telegram(event, headers)
         if path == "/shortcut":
             return handle_shortcut(event, headers)
+        if path == "/github":
+            import github_webhook
+            return github_webhook.handle(event, headers)
     except Exception as e:  # noqa: BLE001
         print(f"error: {e!r}")
         # 200 for Telegram so it doesn't retry the same update forever.

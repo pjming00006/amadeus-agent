@@ -297,6 +297,11 @@ class FakeTelegram:
     def texts(self):
         return [s["text"] for s in self.sent]
 
+    def edit(self, chat_id, message_id, text):
+        """telegram_api.Telegram.edit: recorded in .edits (created on first use) as (chat_id, message_id, text)."""
+        self.__dict__.setdefault("edits", []).append((chat_id, message_id, text))
+        return True
+
     def last(self):
         """(text, buttons) of the newest message."""
         return self.sent[-1]["text"], self.sent[-1]["buttons"]
@@ -309,6 +314,16 @@ class FakeTelegram:
             raise ValueError("getFile failed: Bad Request: file not found")
         out.write(self.files[file_id])
         return len(self.files[file_id])
+
+
+class SQSDeletes:
+    """The bridge's SQS client for tests that call Bridge.dispatch directly: only deletes, recorded in .deleted."""
+
+    def __init__(self):
+        self.deleted = []
+
+    def delete_message(self, QueueUrl, ReceiptHandle):
+        self.deleted.append(ReceiptHandle)
 
 
 class FakeBotAPI:
@@ -394,6 +409,7 @@ class FakeGitHub:
     comment_text = None
     fail_comments = False
     open_list = []  # open_prs() (lib/pr_sync.py)
+    ready_times = {}  # PR number -> ready_for_review_times() (lib/pr_sync.py)
     last = None
 
     def __init__(self, auth=None, repo="owner/repo", fail_body=None):
@@ -427,6 +443,10 @@ class FakeGitHub:
     def open_prs(self):
         self.calls.append(("open_prs",))
         return list(self.open_list)
+
+    def ready_for_review_times(self, number):
+        self.calls.append(("ready_for_review_times", number))
+        return list(self.ready_times.get(number, []))
 
     def comments(self):
         return [c[2] for c in self.calls if c[0] == "comment"]

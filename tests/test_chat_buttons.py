@@ -87,9 +87,9 @@ class RealCardsTest(unittest.TestCase):
         self.assertFalse(h.chat_button_ok(other, "chat:retry:ab12cd", "retry", "ab12cd"))
 
     def test_pr_conflicts_card(self):
-        for prs in ([{"number": 7, "title": "One", "files": ["a"]}],
-                    [{"number": 7, "title": "One", "files": ["a"]}, {"number": 8, "title": "Two", "files": ["b"]}]):
-            text, rows = pr_sync.card_message("o/r", "main", "f" * 40, prs, "abcd1234")
+        for pr, waiting in (({"number": 7, "title": "One", "files": ["a"]}, 0),
+                            ({"number": 7, "title": "One", "files": ["a"], "cause": "#6 x", "overlaps": [8, 9]}, 2)):
+            text, rows = pr_sync.card_message("o/r", "main", "f" * 40, pr, "abcd1234", waiting)
             self.ok(text, rows)
 
 

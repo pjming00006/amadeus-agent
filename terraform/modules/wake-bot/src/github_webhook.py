@@ -1,0 +1,187 @@
+"""GitHub webhook: POST /github -> one "rescan <repo>" message for the host's PR conflict check (host lib/pr_sync.py).
+
+Why: a merge on GitHub (the owner merging a PR) can make another open agent/* PR conflict with main. The host only
+looked again when a dev job ended or the bridge started, so such a PR could wait without a card (PR #96, 2026-12-02).
+
+Checks, cheapest first (nothing past a failed one runs; no SSM read before step 5):
+  1. POST only; at most RATE_MAX requests per RATE_WINDOW s in this execution environment (429 past that);
+     a body of at most MAX_BODY bytes
+  2. X-GitHub-Event is push, pull_request or ping; X-Hub-Signature-256 looks like "sha256=<64 hex>"
+  3. the JSON body's repository.full_name is on the allowlist (GITHUB_WEBHOOK_REPOS: Terraform
+     github_webhook_repos, default the github_repo of this repo)
+  4. (nothing else from the body is trusted before step 5)
+  5. the HMAC-SHA256 of the raw body under the Lambda-only secret (SSM <SECRETS_PREFIX>/github-webhook-secret,
+     make github-webhook) matches, compared with hmac.compare_digest; a mismatch reads the secret once more
+     (a rotation works at once). No secret yet: 503, "not_setup" (the host then relies on its bridge-start scan)
+Then only these events ask for a rescan: push to the repo's default branch; pull_request opened / reopened /
+ready_for_review / closed / synchronize / converted_to_draft on a same-repo agent/* branch. ping answers "pong";
+everything else is acknowledged (202) and dropped.
+
+Coalescing: the rescan goes on the chat queue with DelaySeconds=DELAY, and later events for the same repo within
+DELAY s in this execution environment are dropped ("coalesced"): the delayed message hasn't been read yet, so
+its scan sees their changes too. The bridge coalesces again (lib/pr_sync.py request_rescan), so a burst, or a
+backlog from while the host was off, is one scan. It never wakes the host (send_to_bridge, not
+queue_for_bridge) and adds no timer: the message waits in SQS (1 day) until the bridge runs.
+
+Activity log: every request is one "github" / "webhook" event (actor system): started (rescan queued), noop
+(ping, an event we don't act on, coalesced), refused (with a fixed reason code), failed (the queue refused it).
+Only allowlisted repo names, known event names and GitHub's delivery GUID are recorded, never anything else
+from an unverified body. Refusals are capped at REFUSED_MAX records per hour per execution environment (the
+rest are printed to CloudWatch only), so junk traffic can't flood the log. Tracing: an accepted rescan carries
+a new trace id (also in its activity event); the bridge writes the scan's action event under it.
+"""
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+
+import activity
+
+SECRET_NAME = "github-webhook-secret"
+EVENTS = ("push", "pull_request", "ping")
+PR_ACTIONS = ("opened", "reopened", "ready_for_review", "closed", "synchronize", "converted_to_draft")
+BRANCH_PREFIX = "agent/"  # host lib/dev_job_recovery.py JOB_BRANCH_PREFIX
+MAX_BODY = 1_000_000
+RATE_WINDOW, RATE_MAX = 60, 60
+REFUSED_WINDOW, REFUSED_MAX = 3600, 20
+DELAY = 20  # s: SQS DelaySeconds of a rescan, and the coalescing window
+SIGNATURE = re.compile(r"sha256=([0-9a-f]{64})")
+DELIVERY = re.compile(r"[0-9A-Fa-f-]{8,64}")
+REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
+
+_hits, _refused, _last_rescan = [], [], {}
+
+
+def allowed_repos(environ=None):
+    """GITHUB_WEBHOOK_REPOS ("owner/name,...") as a set of lower-case names (GitHub names ignore case)."""
+    raw = (os.environ if environ is None else environ).get("GITHUB_WEBHOOK_REPOS", "")
+    return {r.strip().lower() for r in raw.split(",") if REPO.fullmatch(r.strip())}
+
+
+def raw_body(event):
+    """The request body as the bytes GitHub signed."""
+    body = event.get("body") or ""
+    if event.get("isBase64Encoded"):
+        import base64
+        return base64.b64decode(body)
+    return body.encode()
+
+
+def signature_ok(body, header, key):
+    """header ("sha256=<hex>") is the HMAC-SHA256 of body under key. Constant-time compare."""
+    m = SIGNATURE.fullmatch(header or "")
+    if not (m and key):
+        return False
+    want = hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(want, m[1])
+
+
+def _within(stamps, window, cap, now):
+    """Sliding-window counter: True (and counted) while fewer than `cap` stamps are younger than `window`."""
+    stamps[:] = [t for t in stamps if now - t < window]
+    if len(stamps) >= cap:
+        return False
+    stamps.append(now)
+    return True
+
+
+def wanted(kind, payload):
+    """(True, action) when this verified event should trigger a rescan, else (False, reason code)."""
+    repo = payload.get("repository") or {}
+    if kind == "push":
+        default = repo.get("default_branch") or ""
+        return (True, None) if default and payload.get("ref") == f"refs/heads/{default}" else (False, "not_default")
+    pr = payload.get("pull_request") or {}
+    action = payload.get("action")
+    if action not in PR_ACTIONS:
+        return False, "action"
+    head = pr.get("head") or {}
+    if not str(head.get("ref") or "").startswith(BRANCH_PREFIX):
+        return False, "not_agent_branch"
+    if ((head.get("repo") or {}).get("full_name") or "").lower() != (repo.get("full_name") or "").lower():
+        return False, "fork"
+    return True, action
+
+
+def handle(event, headers, now=None):
+    """The /github route (handler.handler). -> the Function URL response."""
+    import handler as h  # lazily: handler imports this module on first use
+    now = time.time() if now is None else now
+    kind = headers.get("x-github-event") or ""
+    kind = kind if kind in EVENTS else None
+    delivery = headers.get("x-github-delivery") or ""
+    delivery = delivery if DELIVERY.fullmatch(delivery) else None
+    facts = {"event": kind or "other", "delivery": delivery}
+
+    def refuse(status, reason, repo=None):
+        print(f"github webhook refused: {reason} (event {kind or 'other'}, delivery {delivery})")
+        if _within(_refused, REFUSED_WINDOW, REFUSED_MAX, now):
+            activity.record("github", "webhook", "refused", delivery, "system", f"webhook refused: {reason}",
+                            dict(facts, reason=reason, repo=repo))
+        return h.http(status, reason)
+
+    method = ((event.get("requestContext") or {}).get("http") or {}).get("method") or "POST"
+    if method != "POST":
+        return refuse(405, "method")
+    if not _within(_hits, RATE_WINDOW, RATE_MAX, now):
+        return refuse(429, "rate_limit")
+    body = raw_body(event)
+    if len(body) > MAX_BODY:
+        return refuse(413, "too_large")
+    if not kind:
+        return refuse(400, "event")
+    header = headers.get("x-hub-signature-256") or ""
+    if not SIGNATURE.fullmatch(header):
+        return refuse(401, "signature")
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return refuse(400, "payload")
+    full_name = str(((payload if isinstance(payload, dict) else {}).get("repository") or {}).get("full_name") or "")
+    if full_name.lower() not in allowed_repos():
+        return refuse(403, "repo")
+    repo = full_name  # allowlisted: safe to record
+    key = h.secret(SECRET_NAME)
+    if not key:
+        return refuse(503, "not_setup", repo)
+    if not signature_ok(body, header, key):
+        h._secrets.pop(SECRET_NAME, None)  # rotated? read it once more
+        if not signature_ok(body, header, h.secret(SECRET_NAME)):
+            return refuse(401, "signature", repo)
+
+    facts["repo"] = repo
+    if kind == "ping":
+        activity.record("github", "webhook", "noop", delivery, "system", f"ping from {repo}", facts)
+        return h.http(200, "pong")
+    ok, why = wanted(kind, payload)
+    facts["action"] = why if ok else (payload.get("action") if payload.get("action") in PR_ACTIONS else None)
+    label = f"{kind}{'.' + facts['action'] if facts.get('action') else ''} on {repo}"
+    if not ok:
+        activity.record("github", "webhook", "noop", delivery, "system", f"{label}: nothing to check",
+                        dict(facts, reason=why))
+        return h.http(202, "ignored")
+    if now - _last_rescan.get(repo.lower(), -DELAY) < DELAY:
+        activity.record("github", "webhook", "noop", delivery, "system", f"{label}: rescan already queued",
+                        dict(facts, reason="coalesced"))
+        return h.http(202, "coalesced")
+    if not h.CHAT_QUEUE_URL:
+        activity.record("github", "webhook", "failed", delivery, "system", f"{label}: chat not set up",
+                        dict(facts, reason="not_setup"))
+        return h.http(503, "chat not set up")
+    trace_id = "t_" + secrets.token_hex(8)
+    try:
+        h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=DELAY, MessageBody=json.dumps(
+            {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}))
+    except Exception as e:  # noqa: BLE001 (SQS trouble: GitHub shows the delivery failed; redeliver from there)
+        print(f"github webhook: rescan not queued: {e!r}")
+        activity.record("github", "webhook", "failed", delivery, "system", f"{label}: not queued",
+                        dict(facts, reason=e.__class__.__name__))
+        return h.http(502, "not queued")
+    _last_rescan[repo.lower()] = now
+    activity.record("github", "webhook", "started", delivery, "system", f"{label}: rescan queued",
+                    dict(facts, trace_id=trace_id))
+    return h.http(202, "queued")

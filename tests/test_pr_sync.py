@@ -1,17 +1,20 @@
-"""Open agent/* PRs that newly conflict (host/lib/pr_sync.py): the card, its dedup, the Sync taps, and when the
-check runs. Real git against a local bare "origin"; fake GitHub and Telegram.
+"""Open agent/* PRs that start to conflict (host/lib/pr_sync.py): one card at a time, oldest ready PR first, the
+Sync / Ignore taps, out-of-date cards, rescans, and when the check runs. Real git against a local bare "origin";
+fake GitHub and Telegram.
 
-- scan(): one card for the conflicting PRs (number, title, files, count, likely cause), Sync #N per PR,
-  Sync All from 2 PRs, Ignore; nothing for clean PRs or PRs with a job queued or running
-- dedup per PR and base commit: the same base never twice; a new base commit, or a PR that was clean in
-  between, sends again
-- tap(): one sync job per PR (continues the PR, sync=True, the earlier job's task/agent/account), a second
-  tap doesn't queue twice; Sync All queues each
-- when: after every job (dev_jobs.run_job -> check_open_prs) and at bridge start (telegram_bridge.main),
-  never from the bridge's loop or a timer, and without touching the idle marker
-- bridge: the sync_pr button runs tap() on a thread, only for allowlisted users
-- Lambda: chat:sync / chat:syncignore taps are owner-checked, queue (Sync) or not (Ignore), keep the other
-  PRs' buttons, and are recorded through activity.record (who(): owner / system)
+- order: ready-for-review time (the latest ready_for_review event, else created_at); drafts skipped
+- one card: only the oldest conflicting PR (Sync #N + Ignore, no Sync All), with conflicts, likely cause, the
+  PRs touching the same files, and how many wait; the same PR + main commit never twice
+- progression: synced, merged, closed, ignored or main moved -> the old card is marked out of date (edited, no
+  buttons) and the next oldest conflicting PR gets the card, in any merge order
+- a PR with a job queued or running holds the queue (no card for the next one)
+- taps: Sync queues one sync job on the live card only; out-of-date, old (multi-PR) cards and Sync All are
+  refused politely; Ignore skips the PR at this main commit and rescans
+- rescans: the webhook's repo maps to a local clone, requests coalesce, one scan at a time
+- when: webhook rescans and bridge start, never at a job's end, the bridge loop or a timer; no idle marker
+- tracing: every scan, tap and ignore writes its action event (metadata only)
+- Lambda: chat:sync / chat:syncignore taps are owner-checked; Sync queues and wakes, Ignore tells the host
+  without waking it, Sync All is refused, each recorded through activity.record
 """
 
 import inspect
@@ -22,6 +25,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -39,23 +43,34 @@ GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUT
            "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
 
 
-def pr(number, branch, title="A change", repo="owner/repo"):
+def pr(number, branch, title="A change", repo="owner/repo", created=None, draft=False):
     return {"number": number, "title": title, "html_url": f"https://github.com/owner/repo/pull/{number}",
+            "created_at": created or f"2026-12-01T10:{number % 60:02d}:00Z", "draft": draft,
             "head": {"ref": branch, "repo": {"full_name": repo}}}
 
 
+def trace_events(action=None):
+    out = []
+    for f in pathlib.Path(os.environ["RA_TRACES"], "turns").glob("*.jsonl"):
+        for line in f.read_text().splitlines():
+            ev = json.loads(line)
+            if ev.get("tool") == "pr_sync" and (action is None or ev["action"] == action):
+                out.append(ev)
+    return out
+
+
 @unittest.skipUnless(shutil.which("git"), "needs git")
-class ScanTest(unittest.TestCase):
+class GitCase(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        env = mock.patch.dict(os.environ, GIT_ENV)
+        env = mock.patch.dict(os.environ, dict(GIT_ENV, RA_TRACES=str(self.tmp / "traces")))
         env.start()
         self.addCleanup(env.stop)
         for target, name, value in ((dev_jobs, "WORKSPACE", self.tmp / "workspace"),
                                     (dev_jobs, "JOBS_DIR", self.tmp / "jobs"),
                                     (pr_sync, "STATE", self.tmp / "pr-sync.json"),
-                                    (FakeGitHub, "open_list", [])):
+                                    (FakeGitHub, "open_list", []), (FakeGitHub, "ready_times", {})):
             p = mock.patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -63,13 +78,13 @@ class ScanTest(unittest.TestCase):
         self.origin, self.clone = self.tmp / "origin.git", self.tmp / "workspace/r"
         self.sh(self.tmp, "init", "--quiet", "--bare", "-b", "main", str(self.origin))
         self.sh(self.tmp, "clone", "--quiet", str(self.origin), str(self.clone))
-        for name in ("f.txt", "g.txt", "h.txt"):
+        for name in ("f.txt", "g.txt", "h.txt", "k.txt"):
             (self.clone / name).write_text("base\n")
         self.sh(self.clone, "add", ".")
         self.sh(self.clone, "commit", "--quiet", "-m", "base")
         self.sh(self.clone, "push", "--quiet", "origin", "HEAD:main")
         self.sh(self.clone, "remote", "set-head", "origin", "main")
-        self.gh, self.tg = FakeGitHub(repo="owner/repo"), FakeTelegram()
+        self.gh, self.tg = FakeGitHub(repo="owner/repo"), FakeTelegram(ids=True)
 
     def sh(self, cwd, *args):
         return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
@@ -95,98 +110,242 @@ class ScanTest(unittest.TestCase):
         self.sh(self.clone, "push", "--quiet", "origin", "main")
         return self.sh(self.clone, "rev-parse", "HEAD")
 
-    def scan(self):
-        return pr_sync.scan("r", self.tg, 1, gh=self.gh)
+    def merge_branch(self, branch, number):
+        """The owner merges agent PR `branch` on GitHub (it must merge cleanly)."""
+        self.sh(self.clone, "fetch", "--quiet", "origin")
+        self.sh(self.clone, "merge", "--quiet", "--no-ff", f"origin/{branch}", "-m", f"Merge pull request #{number}")
+        self.sh(self.clone, "push", "--quiet", "origin", "main")
+        FakeGitHub.open_list = [p for p in FakeGitHub.open_list if p["number"] != number]
 
-    def test_one_card_for_the_conflicting_prs(self):
-        self.branch("agent/a-aaaaaa", ["f.txt", "g.txt"])
-        self.branch("agent/b-bbbbbb", ["g.txt"])
-        self.branch("agent/c-cccccc", ["h.txt"])  # stays clean
-        self.branch("feature/x", ["f.txt"])  # not a job branch
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log"), pr(77, "agent/b-bbbbbb", "Other"),
-                                pr(78, "agent/c-cccccc"), pr(79, "feature/x"), pr(80, "agent/a-aaaaaa", repo="fork/r")]
-        sha = self.merge_on_main(["f.txt", "g.txt"])
-        self.assertEqual(self.scan(), [76, 77])
-        (sent,) = self.tg.sent
-        text = sent["text"]
-        for line in ("⚠️ PRs conflict with main", "Repo: r", f"Base: main {sha[:7]}", "#76 · Activity log",
-                     "  Conflicts: 2 files: f.txt, g.txt", "#77 · Other", "  Conflicts: 1 file: g.txt",
-                     "  Likely cause: #75 Approvals go to the chat"):
-            self.assertIn(line, text)
-        self.assertNotIn("#78", text)
-        self.assertNotIn("#79", text)
-        rows = sent["buttons"]
-        card = rows[0][0][1].split(":")[2]
-        self.assertEqual(rows, [[("Sync #76", f"chat:sync:{card}:76"), ("Sync #77", f"chat:sync:{card}:77")],
-                                [("Sync All", f"chat:sync:{card}:all"), ("Ignore", f"chat:syncignore:{card}")]])
-        for _, data in sum(rows, []):
-            self.assertLessEqual(len(data.encode()), 64)  # Telegram's callback_data limit
+    def sync_branch(self, branch, ours):
+        """What a sync job does: merge main into the branch (keeping the branch's side), push it."""
+        self.sh(self.clone, "fetch", "--quiet", "origin")
+        self.sh(self.clone, "switch", "--quiet", "-c", f"sync-{branch}", f"origin/{branch}")
+        self.sh(self.clone, "merge", "--quiet", "-X", "ours", "origin/main", "-m", f"Merge main into {branch}")
+        self.sh(self.clone, "push", "--quiet", "origin", f"HEAD:{branch}")
+        self.sh(self.clone, "switch", "--quiet", "main")
 
-    def test_a_single_pr_has_no_sync_all(self):
-        self.branch("agent/a-aaaaaa", ["f.txt"])
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
-        self.merge_on_main(["f.txt"])
-        self.scan()
-        self.assertTrue(self.tg.sent[0]["text"].startswith("⚠️ PR conflict with main"))
-        self.assertEqual([label for row in self.tg.sent[0]["buttons"] for label, _ in row], ["Sync #76", "Ignore"])
+    def scan(self, **kw):
+        return pr_sync.scan("r", self.tg, 1, gh=self.gh, **kw)
 
-    def test_deduped_per_pr_and_base_commit(self):
-        self.branch("agent/a-aaaaaa", ["f.txt"])
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
-        self.merge_on_main(["f.txt"])
-        self.assertEqual(self.scan(), [76])
-        self.assertEqual(self.scan(), [])  # same PR, same base: not again
-        self.merge_on_main(["h.txt"], 81, "Unrelated")  # a new base commit, still conflicting
-        self.assertEqual(self.scan(), [76])
-        self.assertEqual(len(self.tg.sent), 2)
+    def cards(self):
+        """Card messages sent so far (text)."""
+        return [s["text"] for s in self.tg.sent if s["text"].startswith("⚠️ PR conflicts")]
 
-    def test_a_pr_clean_again_is_forgotten(self):
-        self.branch("agent/a-aaaaaa", ["f.txt"])
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
-        self.merge_on_main(["f.txt"])
-        self.scan()
-        seen = json.loads(pr_sync.STATE.read_text())["notified"]["r"]
-        self.assertIn("76", seen)
-        FakeGitHub.open_list = []  # merged or closed
-        self.scan()
-        self.assertEqual(json.loads(pr_sync.STATE.read_text())["notified"]["r"], {})
+    def card_id(self, n=-1):
+        return [s for s in self.tg.sent if s["buttons"]][n]["buttons"][0][0][1].split(":")[2]
 
-    def test_skips_prs_with_a_job_queued_or_running(self):
-        self.branch("agent/a-aaaaaa", ["f.txt"])
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
-        self.merge_on_main(["f.txt"])
-        dev_jobs.save_job({"id": "q00001", "repo": "r", "task": "t", "status": "queued", "created": "x",
-                           "continues": {"pr": 76, "branch": "agent/a-aaaaaa"}, "sync": True})
-        self.assertEqual(self.scan(), [])
-        self.assertEqual(self.tg.sent, [])
-
-    def test_no_card_without_telegram(self):
-        self.branch("agent/a-aaaaaa", ["f.txt"])
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
-        self.merge_on_main(["f.txt"])
-        self.assertEqual(pr_sync.scan("r", None, None, gh=self.gh), [])
-        self.assertEqual(self.scan(), [76])  # not marked as sent
-
-    # --- taps ---
-
-    def card(self):
-        self.branch("agent/a-aaaaaa", ["f.txt"])
-        self.branch("agent/b-bbbbbb", ["f.txt"])
-        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log"), pr(77, "agent/b-bbbbbb")]
-        self.merge_on_main(["f.txt"])
-        dev_jobs.save_job({"id": "old076", "repo": "r", "task": "The original task.", "agent": "codex",
-                           "account": "alt", "status": "done", "created": "2026-12-01T00:00:00Z",
-                           "branch": "agent/a-aaaaaa", "pr_number": 76})
-        self.scan()
-        return self.tg.sent[0]["buttons"][0][0][1].split(":")[2]
-
-    def queued(self):
-        return [j for j in dev_jobs.list_jobs() if j["status"] == "queued"]
+    def edits(self):
+        return getattr(self.tg, "edits", [])
 
     def tap(self, token):
         with mock.patch.object(pr_sync.accounts, "require_logged_in", lambda agent, account: None), \
                 mock.patch.object(pr_sync.host_config, "default_agent", lambda: "claude"):
             return pr_sync.tap(token, 1)
+
+    def queued(self):
+        return [j for j in dev_jobs.list_jobs() if j["status"] == "queued"]
+
+    def finish_jobs(self):
+        for j in dev_jobs.list_jobs():
+            dev_jobs.save_job(dict(j, status="done"))
+
+
+class ScanTest(GitCase):
+    def test_one_card_for_the_oldest_conflicting_pr(self):
+        self.branch("agent/a-aaaaaa", ["f.txt", "g.txt"])
+        self.branch("agent/b-bbbbbb", ["g.txt"])
+        self.branch("agent/c-cccccc", ["h.txt"])  # stays clean
+        self.branch("agent/d-dddddd", ["f.txt"])  # a draft: skipped, but its overlap counts
+        self.branch("feature/x", ["f.txt"])  # not a job branch
+        FakeGitHub.open_list = [pr(77, "agent/b-bbbbbb", "Other"), pr(76, "agent/a-aaaaaa", "Activity log"),
+                                pr(78, "agent/c-cccccc"), pr(79, "feature/x"), pr(80, "agent/a-aaaaaa", repo="fork/r"),
+                                pr(81, "agent/d-dddddd", draft=True)]
+        sha = self.merge_on_main(["f.txt", "g.txt"])
+        self.assertEqual(self.scan(), 76)
+        (text,) = self.cards()
+        self.assertEqual(text, "\n".join([
+            "⚠️ PR conflicts with main", "Repo: r", f"Base: main {sha[:7]}", "",
+            "#76 · Activity log", "  Conflicts: 2 files: f.txt, g.txt", "  Likely cause: #75 Approvals go to the chat",
+            "  Overlaps: #77, #81 (same files; likely another sync after this one)", "",
+            "1 more conflicting PR waits for its turn.",
+            "Sync merges main into the branch in a dev job, then reviews the merge."]))
+        card = self.card_id()
+        rows = self.tg.sent[-1]["buttons"]
+        self.assertEqual(rows, [[("Sync #76", f"chat:sync:{card}:76"), ("Ignore", f"chat:syncignore:{card}")]])
+        for _, data in sum(rows, []):
+            self.assertLessEqual(len(data.encode()), 64)  # Telegram's callback_data limit
+        self.assertEqual(self.scan(), None)  # same PR, same main: no second card
+        self.assertEqual(len(self.cards()), 1)
+
+    def test_ordered_by_ready_for_review_time(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        self.branch("agent/b-bbbbbb", ["f.txt"])
+        # #76 was opened first but as a draft, ready only after #77 was opened.
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", created="2026-12-01T09:00:00Z"),
+                                pr(77, "agent/b-bbbbbb", created="2026-12-01T10:00:00Z")]
+        FakeGitHub.ready_times = {76: ["2026-12-01T09:30:00Z", "2026-12-01T11:00:00Z"]}
+        self.merge_on_main(["f.txt"])
+        self.assertEqual(self.scan(), 77)
+        self.assertEqual(json.loads(pr_sync.STATE.read_text())["repos"]["r"]["ready"],
+                         {"76": "2026-12-01T11:00:00Z", "77": "2026-12-01T10:00:00Z"})
+        asked = [c for c in self.gh.calls if c[0] == "ready_for_review_times"]
+        self.scan()
+        self.assertEqual([c for c in self.gh.calls if c[0] == "ready_for_review_times"], asked)  # kept, not asked again
+
+    def test_a_draft_again_loses_its_place(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        self.branch("agent/b-bbbbbb", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa"), pr(77, "agent/b-bbbbbb")]
+        self.merge_on_main(["f.txt"])
+        self.assertEqual(self.scan(), 76)
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", draft=True), pr(77, "agent/b-bbbbbb")]
+        self.assertEqual(self.scan(), 77)
+        self.assertEqual(self.edits()[-1][2].splitlines()[-1], "🗑 Out of date: #76 is a draft now.")
+        FakeGitHub.ready_times = {76: ["2026-12-02T08:00:00Z"]}  # ready again, now after #77
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa"), pr(77, "agent/b-bbbbbb")]
+        self.assertEqual(self.scan(), None)  # #77's card stays
+        self.assertNotIn("76", json.loads(pr_sync.STATE.read_text())["repos"]["r"]["done"])
+
+    def test_a_busy_oldest_pr_holds_the_queue(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        self.branch("agent/b-bbbbbb", ["g.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa"), pr(77, "agent/b-bbbbbb")]
+        self.merge_on_main(["f.txt", "g.txt"])
+        dev_jobs.save_job({"id": "q00001", "repo": "r", "task": "t", "status": "queued", "created": "x",
+                           "continues": {"pr": 76, "branch": "agent/a-aaaaaa"}})
+        self.assertEqual(self.scan(), None)
+        self.assertEqual(self.tg.sent, [])
+        self.finish_jobs()
+        self.assertEqual(self.scan(), 76)
+
+    def test_no_card_without_telegram(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
+        self.merge_on_main(["f.txt"])
+        self.assertEqual(pr_sync.scan("r", None, None, gh=self.gh), None)
+        self.assertEqual(self.scan(), 76)  # nothing was marked as sent
+
+    def test_a_refused_send_tries_again(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa")]
+        self.merge_on_main(["f.txt"])
+        self.tg.refuse = {"1": FakeTelegram.GONE}
+        self.assertEqual(self.scan(), None)
+        self.tg.refuse = {}
+        self.assertEqual(self.scan(), 76)
+
+    def test_every_scan_writes_its_trace_event(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Secret title")]
+        self.merge_on_main(["f.txt"])
+        self.scan(trigger="webhook", trace_id="t_0123456789abcdef")
+        self.scan()
+        first, second = trace_events("pr_sync.scan")
+        self.assertEqual((first["trace_id"], first["outcome"]), ("t_0123456789abcdef", "ok"))
+        self.assertEqual(first["meta"], {"trigger": "webhook", "repo": "r", "open_prs": 1, "ready_prs": 1,
+                                         "conflicting": 1, "card": "sent", "outdated": False})
+        self.assertEqual((second["meta"]["trigger"], second["meta"]["card"]), ("start", "kept"))
+        self.assertTrue(second["trace_id"].startswith("t_"))
+        self.assertNotIn("Secret title", json.dumps([first, second]))  # metadata only
+        with mock.patch.object(dev_jobs, "git", side_effect=dev_jobs.JobError("fetch failed")):
+            with self.assertRaises(dev_jobs.JobError):
+                self.scan()
+        self.assertEqual((trace_events()[-1]["outcome"], trace_events()[-1]["reason"]), ("error", "JobError"))
+
+
+class ProgressionTest(GitCase):
+    """#76 and #78 conflict with main (f.txt, g.txt), #77 is clean; the owner merges in different orders."""
+
+    def setUp(self):
+        super().setUp()
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        self.branch("agent/b-bbbbbb", ["h.txt"])
+        self.branch("agent/c-cccccc", ["g.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa"), pr(77, "agent/b-bbbbbb"), pr(78, "agent/c-cccccc")]
+        self.merge_on_main(["f.txt", "g.txt"])
+        self.assertEqual(self.scan(), 76)
+
+    def test_merge_the_clean_one_first(self):
+        first = self.card_id()
+        self.merge_branch("agent/b-bbbbbb", 77)  # 2 before 1: main moves, #76 still conflicts
+        sha = self.sh(self.origin, "rev-parse", "main")
+        self.assertEqual(self.scan(), 76)
+        self.assertEqual(self.edits()[-1][2].splitlines()[-1], f"🗑 Out of date: main moved to {sha[:7]}.")
+        self.assertIn(f"Base: main {sha[:7]}", self.cards()[-1])
+        self.assertTrue(self.tap(f"{first}:76").startswith("⚠️ Card out of date"))  # the old card's button
+        self.assertEqual(self.queued(), [])
+        self.assertTrue(self.tap(f"{self.card_id()}:76").startswith("🛠 Sync job queued"))
+        self.assertEqual(self.scan(), None)  # #76's sync job holds the queue
+        self.sync_branch("agent/a-aaaaaa", "f.txt")  # the job pushes: GitHub's synchronize -> rescan
+        self.finish_jobs()
+        self.assertEqual(self.scan(), 78)
+        self.merge_branch("agent/a-aaaaaa", 76)
+        self.assertEqual(self.scan(), 78)  # main moved: #78 again on a fresh card
+        self.assertEqual(self.edits()[-1][2].splitlines()[-1].split(" to ")[0], "🗑 Out of date: main moved")
+
+    def test_sync_then_merge_in_order(self):
+        self.assertTrue(self.tap(f"{self.card_id()}:76").startswith("🛠 Sync job queued"))
+        self.sync_branch("agent/a-aaaaaa", "f.txt")
+        self.finish_jobs()
+        self.assertEqual(self.scan(), 78)
+        self.merge_branch("agent/a-aaaaaa", 76)
+        self.assertEqual(self.scan(), 78)
+        self.assertTrue(self.tap(f"{self.card_id()}:78").startswith("🛠 Sync job queued"))
+        self.sync_branch("agent/c-cccccc", "g.txt")
+        self.finish_jobs()
+        self.assertEqual(self.scan(), None)  # nothing conflicts any more
+        self.merge_branch("agent/c-cccccc", 78)
+        self.merge_branch("agent/b-bbbbbb", 77)
+        self.assertEqual(self.scan(), None)
+        self.assertEqual(len(self.cards()), 3)
+
+    def test_the_card_pr_closed_or_clean_moves_on(self):
+        FakeGitHub.open_list = [p for p in FakeGitHub.open_list if p["number"] != 76]  # closed on GitHub
+        self.assertEqual(self.scan(), 78)
+        self.assertEqual(self.edits()[-1][2].splitlines()[-1], "🗑 Out of date: #76 was merged or closed.")
+        self.sync_branch("agent/c-cccccc", "g.txt")  # someone fixed #78 by hand
+        self.assertEqual(self.scan(), None)
+        self.assertEqual(self.edits()[-1][2].splitlines()[-1], "🗑 Out of date: #78 merges cleanly now.")
+        self.assertEqual(self.edits()[-1][:2], (1, self.tg.sent[-1]["ids"][0]))
+
+    def test_an_older_pr_ready_again_comes_first(self):
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", draft=True), pr(77, "agent/b-bbbbbb"),
+                                pr(78, "agent/c-cccccc")]
+        self.assertEqual(self.scan(), 78)
+        FakeGitHub.open_list[0] = pr(76, "agent/a-aaaaaa")  # ready again, but marked so before #78 existed
+        FakeGitHub.ready_times = {76: ["2026-12-01T10:00:00Z"]}
+        self.assertEqual(self.scan(), 76)
+        self.assertEqual(self.edits()[-1][2].splitlines()[-1], "🗑 Out of date: #76 comes first.")
+
+    def test_ignore_moves_on_and_a_new_main_brings_it_back(self):
+        card = self.card_id()
+        auth = types.SimpleNamespace(mode="token")
+        with mock.patch.object(dev_jobs, "github_repo", lambda d: "owner/repo"), \
+                mock.patch.object(dev_jobs, "GitHubAuth", lambda repo, note: auth), \
+                mock.patch.object(dev_jobs, "GitHub", lambda a, repo: self.gh):
+            self.assertEqual(pr_sync.ignore(card, self.tg, 1), "r")
+            self.assertTrue(pr_sync.wait_for_rescans())
+        self.assertEqual(self.cards()[-1].split("\n")[4], "#78 · A change")  # the rescan sent #78's card
+        self.assertEqual(self.edits(), [])  # the ignored card isn't touched (the Lambda marked it)
+        self.assertIsNone(pr_sync.ignore(card, self.tg, 1))  # a second Ignore changes nothing
+        self.assertTrue(self.tap(f"{card}:76").startswith("⚠️ Card out of date"))
+        self.merge_branch("agent/b-bbbbbb", 77)
+        self.assertEqual(self.scan(), 76)  # a new main commit: #76 is the oldest again
+        self.assertEqual(len(self.cards()), 3)
+        self.assertEqual([e["outcome"] for e in trace_events("pr_sync.ignore")], ["ok", "refused"])
+
+
+class TapTest(GitCase):
+    def card(self):
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
+        self.merge_on_main(["f.txt"])
+        dev_jobs.save_job({"id": "old076", "repo": "r", "task": "The original task.", "agent": "codex",
+                           "account": "alt", "status": "done", "created": "2026-12-01T00:00:00Z",
+                           "branch": "agent/a-aaaaaa", "pr_number": 76})
+        self.scan()
+        return self.card_id()
 
     def test_sync_tap_queues_a_sync_job_continuing_the_pr(self):
         card = self.card()
@@ -201,17 +360,20 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(job["title"], "Sync #76 with main")
         self.assertIn("Sync jobs run next, ahead of other queued jobs; /jobs lists them.", out)
         again = self.tap(f"{card}:76")  # a second tap: no second job
-        self.assertIn("#76 · already has a job queued or running", again)
+        self.assertEqual(again.splitlines()[:2], ["⚠️ Card out of date",
+                                                  "Reason: a sync job was already queued from it"])
         self.assertEqual(len(self.queued()), 1)
+        self.assertEqual([(e["outcome"], e["reason"]) for e in trace_events("pr_sync.sync")],
+                         [("ok", None), ("refused", "out_of_date")])
 
-    def test_sync_all_queues_one_job_per_pr(self):
+    def test_sync_all_and_old_cards_are_out_of_date(self):
         card = self.card()
-        out = self.tap(f"{card}:all")
-        self.assertTrue(out.startswith("🛠 Sync jobs queued"), out)
-        self.assertEqual(sorted(j["continues"]["pr"] for j in self.queued()), [76, 77])
-        jobs = {j["continues"]["pr"]: j for j in self.queued()}
-        self.assertEqual(jobs[77]["agent"], "claude")  # no earlier job: the host's default agent
-        self.assertEqual(jobs[77]["task"], "PR #77: A change")
+        self.assertIn("Reason: Sync All is gone", self.tap(f"{card}:all"))
+        with pr_sync.locked_state() as state:  # a card from before one-card-at-a-time
+            state["cards"]["0badcafe"] = {"repo": "r", "chat_id": 1, "base": "main", "base_sha": "x",
+                                          "prs": [{"number": 76, "title": "t", "branch": "agent/a-aaaaaa"}]}
+        self.assertIn("Reason: it's from before one card at a time", self.tap("0badcafe:76"))
+        self.assertEqual(self.queued(), [])
 
     def test_unknown_cards_and_prs_queue_nothing(self):
         card = self.card()
@@ -219,7 +381,7 @@ class ScanTest(unittest.TestCase):
             self.assertTrue(self.tap(token).startswith("❓"), token)
         self.assertEqual(self.queued(), [])
 
-    def test_a_job_that_cant_log_in_is_not_queued(self):
+    def test_a_job_that_cant_log_in_is_not_queued_and_the_card_comes_again(self):
         card = self.card()
 
         def refuse(agent, account):
@@ -228,21 +390,59 @@ class ScanTest(unittest.TestCase):
             out = pr_sync.tap(f"{card}:76", 1)
         self.assertIn("#76 · not queued: codex (alt) isn't logged in", out)
         self.assertTrue(out.startswith("⚠️ Nothing queued"))
+        self.assertEqual(self.scan(), 76)  # a fresh card to tap once the login is back
+
+    def test_card_origins_still_find_the_jobs_conversation(self):
+        dev_jobs.save_job({"id": "old077", "repo": "r", "task": "x", "status": "done", "created": "2026-12-02",
+                           "branch": "agent/a-aaaaaa", "pr_number": 76, "chat_id": 5,
+                           "origin": {"conv_id": "c1", "account": "main"}})
+        card = self.card()
+        self.assertEqual(pr_sync.card_origins(card), [{"conv": "c1", "chat": "5", "account": "main", "prs": [76]}])
+
+
+class RescanTest(GitCase):
+    def test_the_webhook_repo_maps_to_its_clone(self):
+        self.sh(self.clone, "remote", "set-url", "origin", "git@github.com:Owner/Repo.git")
+        self.assertEqual(pr_sync.local_repo("owner/repo"), "r")
+        self.assertIsNone(pr_sync.local_repo("owner/other"))
+        self.assertIsNone(pr_sync.local_repo("../../etc"))
+        self.assertIsNone(pr_sync.local_repo(None))
+        self.assertFalse(pr_sync.request_rescan("owner/other", self.tg, 1, "t_00000000000000aa"))
+        (ev,) = trace_events("pr_sync.rescan")
+        self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"]), ("t_00000000000000aa", "refused",
+                                                                         "unknown_repo"))
+
+    def test_requests_coalesce_and_scans_run_one_at_a_time(self):
+        self.sh(self.clone, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+        started, release, calls = threading.Event(), threading.Event(), []
+
+        def scan(repo, tg, chat_id, trigger="start", trace_id=None):
+            calls.append((repo, trigger, trace_id))
+            started.set()
+            release.wait(5)
+        with mock.patch.object(pr_sync, "scan", scan):
+            self.assertTrue(pr_sync.request_rescan("owner/repo", self.tg, 1, "t_0000000000000001"))
+            self.assertTrue(started.wait(5))  # the first scan runs...
+            for n in (2, 3, 4):  # ...a burst meanwhile is one more scan
+                pr_sync.request_rescan("owner/repo", self.tg, 1, f"t_000000000000000{n}")
+            release.set()
+            self.assertTrue(pr_sync.wait_for_rescans())
+        self.assertEqual(calls, [("r", "webhook", "t_0000000000000001"), ("r", "webhook", "t_0000000000000002")])
+        self.assertEqual([e["reason"] for e in trace_events("pr_sync.rescan")], ["coalesced", "coalesced"])
+
+    def test_a_failing_scan_never_stops_the_thread(self):
+        self.sh(self.clone, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+        with mock.patch.object(pr_sync, "scan", side_effect=RuntimeError("GitHub down")):
+            pr_sync.request_rescan("owner/repo", self.tg, 1)
+            self.assertTrue(pr_sync.wait_for_rescans())
+        self.assertIsNone(pr_sync._rescans["worker"])
 
 
 class WhenTest(unittest.TestCase):
-    def test_every_job_end_checks_its_repo(self):
-        calls = []
-        with mock.patch.object(pr_sync, "scan", lambda repo, tg, chat: calls.append((repo, tg, chat))):
-            dev_jobs.check_open_prs({"id": "abcdef", "repo": "r", "chat_id": 5}, "TG", 9)
-            dev_jobs.check_open_prs({"id": "abcdef", "repo": "r"}, "TG", 9)
-        self.assertEqual(calls, [("r", "TG", 5), ("r", "TG", 9)])
-        src = inspect.getsource(dev_jobs.run_job)
-        self.assertIn("check_open_prs(job, tg, default_chat)", src.split("finally:")[1])  # after any outcome
-
-    def test_a_failing_check_never_breaks_the_worker(self):
-        with mock.patch.object(pr_sync, "scan", side_effect=RuntimeError("GitHub down")):
-            dev_jobs.check_open_prs({"id": "abcdef", "repo": "r"}, None, None)
+    def test_a_job_end_never_scans(self):
+        self.assertFalse(hasattr(dev_jobs, "check_open_prs"))
+        self.assertNotIn("import pr_sync", inspect.getsource(dev_jobs.run_job))
+        self.assertNotIn("pr_sync.scan", (support.ROOT / "host/lib/dev_jobs.py").read_text())
 
     def test_bridge_start_checks_but_never_its_loop_or_a_timer(self):
         import telegram_bridge as tb
@@ -266,30 +466,71 @@ class WhenTest(unittest.TestCase):
         self.assertEqual(seen, ["a", "b"])
 
 
-class BridgeTapTest(unittest.TestCase):
-    def bridge(self):
-        from bridge_controls import Controls
-        b = Controls()
-        b.tg, b.allowed, b.deleted = FakeTelegram(), {"42"}, []
-        b.delete = b.deleted.append
-        return b
+class BridgeTest(unittest.TestCase):
+    def setUp(self):
+        import telegram_bridge as tb
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.tg, self.sqs = FakeTelegram(), support.SQSDeletes()
+        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {"42"}, {}, marker_path=self.tmp / "m.json", owner=42)
 
-    def test_sync_tap_runs_on_a_thread(self):
-        b = self.bridge()
+    def dispatch(self, body, mid="m1"):
+        self.bridge.dispatch({"MessageId": mid, "ReceiptHandle": f"h-{mid}", "Body": json.dumps(body),
+                              "Attributes": {"SentTimestamp": "1"}})
+
+    def wait(self, cond):
+        deadline = time.monotonic() + 5
+        while not cond() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_a_webhook_rescan_is_no_turn_and_no_owner_activity(self):
+        calls = []
+        with mock.patch.object(pr_sync, "request_rescan", lambda *a: calls.append(a)):
+            self.dispatch({"command": "pr_rescan", "repo": "owner/repo", "trace_id": "t_0000000000000001"})
+        self.assertEqual(calls, [("owner/repo", self.tg, 42, "t_0000000000000001")])
+        self.assertEqual(self.bridge.pending, {})
+        self.assertIn("h-m1", self.sqs.deleted)
+        self.assertEqual(self.bridge.marker, {})
+        self.assertEqual(self.tg.sent, [])
+
+    def test_sync_tap_reaches_the_bridge_and_runs_on_a_thread(self):
+        """The bug this fixes: sync_pr wasn't among the bridge's button commands, so the tap was dropped."""
         with mock.patch.object(pr_sync, "tap", lambda token, chat: f"🛠 Sync job queued\n{token} {chat}"):
-            b.button({"command": "sync_pr", "chat_id": 42, "user_id": "42", "token": "abcd1234:76"}, "m", "r", 0)
-            deadline = time.monotonic() + 5
-            while not b.tg.sent and time.monotonic() < deadline:
-                time.sleep(0.01)
-        self.assertEqual(b.tg.sent[0]["text"], "🛠 Sync job queued\nabcd1234:76 42")
+            self.dispatch({"command": "sync_pr", "chat_id": 42, "user_id": "42", "token": "abcd1234:76"})
+            self.wait(lambda: self.tg.sent)
+        self.assertEqual(self.tg.sent[0]["text"], "🛠 Sync job queued\nabcd1234:76 42")
+        self.assertEqual(self.bridge.pending, {})
+
+    def test_ignore_tap_tells_pr_sync_quietly(self):
+        calls = []
+        with mock.patch.object(pr_sync, "ignore", lambda *a: calls.append(a)):
+            self.dispatch({"command": "sync_ignore", "chat_id": 42, "user_id": "42", "token": "abcd1234"})
+            self.wait(lambda: calls)
+        self.assertEqual(calls, [("abcd1234", self.tg, 42)])
+        self.assertEqual(self.tg.sent, [])
 
     def test_only_allowlisted_users(self):
-        b = self.bridge()
-        with mock.patch.object(pr_sync, "tap", side_effect=AssertionError("ran")):
-            b.button({"command": "sync_pr", "chat_id": 42, "user_id": "999", "token": "abcd1234:76"}, "m", "r", 0)
+        with mock.patch.object(pr_sync, "tap", side_effect=AssertionError("ran")), \
+                mock.patch.object(pr_sync, "ignore", side_effect=AssertionError("ran")):
+            self.dispatch({"command": "sync_pr", "chat_id": 42, "user_id": "999", "token": "abcd1234:76"})
+            self.dispatch({"command": "sync_ignore", "chat_id": 42, "user_id": "999", "token": "abcd1234"}, "m2")
         time.sleep(0.05)
-        self.assertEqual(b.tg.sent, [])
-        self.assertEqual(b.deleted, ["r"])
+        self.assertEqual(self.tg.sent, [])
+        self.assertEqual(self.sqs.deleted, ["h-m1", "h-m2"])
+
+
+class TelegramEditTest(unittest.TestCase):
+    def test_edit_keeps_the_bold_title_and_drops_the_buttons(self):
+        import telegram_api
+        tg, calls = telegram_api.Telegram("x"), []
+        tg.call = lambda method, **params: calls.append((method, params)) or {"ok": True}
+        self.assertTrue(tg.edit(1, 5, "⚠️ PR conflicts with main\nRepo: r\n\n🗑 Out of date: #76 merges cleanly now."))
+        ((method, params),) = calls
+        self.assertEqual((method, params["chat_id"], params["message_id"]), ("editMessageText", 1, 5))
+        self.assertEqual(params["reply_markup"], {"inline_keyboard": []})
+        self.assertEqual(params["entities"][0]["type"], "bold")
+        tg.call = lambda method, **params: None  # Telegram unreachable
+        self.assertFalse(tg.edit(1, 5, "x"))
 
 
 class LambdaTapTest(unittest.TestCase):
@@ -304,9 +545,10 @@ class LambdaTapTest(unittest.TestCase):
         cls.h = handler
 
     def setUp(self):
-        self.queued, self.api, self.records = [], [], []
+        self.queued, self.api, self.records, self.started = [], [], [], []
         h = self.h
-        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS")}
+        saved = {k: getattr(h, k) for k in ("sqs", "instance", "telegram_api", "CHAT_QUEUE_URL", "ALLOWED_USER_IDS",
+                                            "ec2")}
         self.addCleanup(lambda: [setattr(h, k, v) for k, v in saved.items()])
         p = mock.patch.object(h.activity, "record", lambda *a, **k: self.records.append(a))
         p.start()
@@ -314,16 +556,14 @@ class LambdaTapTest(unittest.TestCase):
         h.CHAT_QUEUE_URL, h.ALLOWED_USER_IDS = "https://sqs/q", {self.USER}
         h.sqs = types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.queued.append(
             json.loads(MessageBody)))
-        h.instance = lambda: {"State": {"Name": "running"}}
+        h.instance = lambda: {"State": {"Name": "stopped"}}
+        h.ec2 = types.SimpleNamespace(start_instances=lambda InstanceIds: self.started.append(InstanceIds))
         h.telegram_api = lambda method, **kw: self.api.append((method, kw))
         self.keyboard = [[{"text": "Sync #76", "callback_data": "chat:sync:abcd1234:76"},
-                          {"text": "Sync #77", "callback_data": "chat:sync:abcd1234:77"}],
-                         [{"text": "Sync All", "callback_data": "chat:sync:abcd1234:all"},
                           {"text": "Ignore", "callback_data": "chat:syncignore:abcd1234"}]]
 
-    TEXT = pr_sync.card_message("o/r", "main", "f" * 40, [
-        {"number": 76, "title": "Fix the bot", "files": ["a.py"]},
-        {"number": 77, "title": "Docs", "files": ["README.md"]}], "abcd1234")[0]
+    TEXT = pr_sync.card_message("o/r", "main", "f" * 40, {"number": 76, "title": "Fix the bot", "files": ["a.py"],
+                                                          "overlaps": [77]}, "abcd1234", 2)[0]
 
     def tap(self, data, user=None, text=None):
         msg = {"message_id": 7, "chat": {"id": 1}, "text": text or self.TEXT,
@@ -332,44 +572,48 @@ class LambdaTapTest(unittest.TestCase):
                                          "message": msg})
         return json.loads(r["body"]) if r["body"].startswith("{") else r["body"]
 
-    def test_sync_one_queues_and_keeps_the_other_buttons(self):
+    def test_sync_queues_wakes_and_removes_the_buttons(self):
         edit = self.tap("chat:sync:abcd1234:76")
         self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("sync_pr", "abcd1234:76")])
+        self.assertEqual(len(self.started), 1)  # a sync job needs the host
         self.assertIn("🛠 Queuing a sync job for #76…", edit["text"])
-        self.assertEqual(edit["reply_markup"]["inline_keyboard"],
-                         [[{"text": "Sync #77", "callback_data": "chat:sync:abcd1234:77"}],
-                          [{"text": "Ignore", "callback_data": "chat:syncignore:abcd1234"}]])
+        self.assertNotIn("reply_markup", edit)
         self.assertEqual(self.records, [("job", "sync", "started", "abcd1234", "owner", "sync #76",
                                          {"card": "abcd1234", "pr": "76"})])
 
-    def test_sync_all_queues_and_removes_the_buttons(self):
-        edit = self.tap("chat:sync:abcd1234:all")
-        self.assertEqual([q["token"] for q in self.queued], ["abcd1234:all"])
-        self.assertNotIn("reply_markup", edit)
-        self.assertEqual(self.records[0][:3], ("job", "sync", "started"))
-
-    def test_ignore_queues_nothing_and_is_recorded(self):
+    def test_ignore_tells_the_host_without_waking_it(self):
         edit = self.tap("chat:syncignore:abcd1234")
-        self.assertEqual(self.queued, [])
+        self.assertEqual([(q["command"], q["token"]) for q in self.queued], [("sync_ignore", "abcd1234")])
+        self.assertEqual(self.started, [])
         self.assertIn("🗑 Ignored. No sync job queued.", edit["text"])
         self.assertNotIn("reply_markup", edit)
         self.assertEqual(self.records, [("job", "ignore", "discarded", "abcd1234", "owner", "PR conflicts card")])
 
+    def test_sync_all_on_an_old_card_is_refused(self):
+        edit = self.tap("chat:sync:abcd1234:all", text="⚠️ PRs conflict with main\n\n#76 · A\n\n#77 · B")
+        self.assertEqual(self.queued, [])
+        self.assertIn("🗑 Card out of date.", edit["text"])
+        self.assertEqual([r[:3] for r in self.records], [("job", "sync", "refused")])
+
+    def test_old_multi_pr_cards_still_parse(self):
+        self.tap("chat:sync:abcd1234:76", text="⚠️ PRs conflict with main\n\n#76 · A\n  Conflicts: 1 file: a")
+        self.assertEqual([q["token"] for q in self.queued], ["abcd1234:76"])  # the host decides it's out of date
+
     def test_the_real_card_and_its_labels_only(self):
         """Sync #N counts only under a conflicts card that lists #N, with that label; the agent's look-alike
         (its own text, or a relabelled button) queues and records nothing."""
-        self.assertTrue(self.TEXT.startswith("⚠️ PRs conflict with main\n"), self.TEXT)
+        self.assertTrue(self.TEXT.startswith("⚠️ PR conflicts with main\n"), self.TEXT)
         self.keyboard[0][0]["text"] = "Sync #77"  # the #76 button relabelled
         self.tap("chat:sync:abcd1234:76")
         self.keyboard[0][0]["text"] = "Sync #76"
-        self.tap("chat:sync:abcd1234:76", text="⚠️ PRs conflict with main\n\n#77 · Docs")  # #76 isn't listed
-        self.tap("chat:sync:abcd1234:all", text="✅ All done, thanks!")
-        self.keyboard[1][1]["text"] = "Sync All"
+        self.tap("chat:sync:abcd1234:76", text="⚠️ PR conflicts with main\n\n#77 · Docs")  # #76 isn't listed
+        self.tap("chat:syncignore:abcd1234", text="✅ All done, thanks!")
+        self.keyboard[0][1]["text"] = "Sync #76"
         self.tap("chat:syncignore:abcd1234")
         self.assertEqual(self.queued, [])
         self.assertEqual({(r[2], r[5]) for r in self.records}, {("refused", "not the PR conflicts card")})
         self.assertTrue(all(p["text"] == self.h.NOT_OWN_CARD for m, p in self.api if m == "answerCallbackQuery"))
-        self.keyboard[1][1]["text"] = "Ignore"
+        self.keyboard[0][1]["text"] = "Ignore"
         self.tap("chat:sync:abcd1234:76")
         self.assertEqual(len(self.queued), 1)
 
