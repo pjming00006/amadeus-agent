@@ -24,6 +24,11 @@ output "wake_secrets_prefix" {
   value = module.wake_bot.secrets_prefix
 }
 
+output "wake_github_webhook_repos" {
+  description = "Repos whose GitHub webhook the wake bot accepts (make github-webhook)."
+  value       = module.wake_bot.github_webhook_repos
+}
+
 output "wake_function_name" {
   value = module.wake_bot.function_name
 }

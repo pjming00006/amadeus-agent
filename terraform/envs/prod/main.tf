@@ -43,6 +43,8 @@ module "wake_bot" {
   permissions_boundary = local.permissions_boundary
   # New private repos from Telegram (ra-repo): this account, default the owner of github_repo.
   github_owner = var.github_owner != "" ? var.github_owner : split("/", var.github_repo)[0]
+  # GitHub webhooks that ask the host to re-check its open agent PRs for conflicts (make github-webhook).
+  github_webhook_repos = var.github_webhook_repos != null ? var.github_webhook_repos : compact([var.github_repo])
   deploy = var.telegram_deploy ? {
     project          = "${var.name}-deploy"
     parameter_prefix = "/${var.name}-deploy"

@@ -115,6 +115,17 @@ class Telegram:
                                    buttons if last and k == len(pieces) - 1 else None),
                      **({"entities": bold} if bold else {}))
 
+    def edit(self, chat_id, message_id, text):
+        """Replace a system message's text (first line bold, as send() makes it) and remove its buttons
+        (lib/pr_sync.py marks an out-of-date card). -> True when Telegram took it."""
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:TG_LIMIT],
+                  "disable_web_page_preview": True, "reply_markup": {"inline_keyboard": []}}
+        bold = telegram_format.title_entities(params["text"])
+        if bold:
+            params["entities"] = bold
+        answer = self.call("editMessageText", **params)
+        return bool(answer and answer.get("ok"))
+
     @staticmethod
     def _message(chat_id, text, reply_to=None, buttons=None):
         params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": True}
