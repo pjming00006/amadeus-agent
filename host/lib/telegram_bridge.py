@@ -405,13 +405,15 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
                                     chat_idle.context_of(turn.metrics) if limit is None else None)
     if not commit_turn(state, key, turn, agent, account, session, "turn", update):
         return
+    parts = []  # an answered reply's sent parts: its last one carries the idle notice (lib/chat_idle.py)
     if limit is not None:
         offer_fallback(tg, msg, agent, limit, fb, account)
         ids = []
     else:
-        ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True)
+        ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True,
+                      sent=parts)
     index_messages(state, key, turn.lock, conv, [msg.get("message_id")])
-    index_messages(state, key, turn.lock, conv, ids or [], reply)
+    index_messages(state, key, turn.lock, conv, ids or [], reply, parts)
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
@@ -432,13 +434,16 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
     return True
 
 
-def index_messages(state, key, lock, conv, ids, reply=None):
-    """Index a conversation's Telegram messages (lib/conversations.py); reply: the bot's text they carry."""
+def index_messages(state, key, lock, conv, ids, reply=None, parts=None):
+    """Index a conversation's Telegram messages (lib/conversations.py); reply: the bot's text they carry;
+    parts: an answered reply's sent parts (Telegram.send(sent=...)), its last kept for the idle notice."""
     ids = [i for i in ids if i]
     if ids:
         with lock:
             chat = state.setdefault(key, {})
             conversations.index(chat, ids, conv, text=reply)
+            if parts:
+                conversations.reply_sent(chat, conv, parts)
             save_state(state)
 
 
@@ -552,8 +557,9 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
                                     if limit is None else None)
     if not commit_turn(state, key, turn, agent, account, session, "handoff", update):
         return
-    ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True)
-    index_messages(state, key, turn.lock, conv, ids or [], reply)
+    parts = []
+    ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True, sent=parts)
+    index_messages(state, key, turn.lock, conv, ids or [], reply, parts if limit is None else None)
 
 
 def older_than_new(state, key, turn):
