@@ -1,5 +1,5 @@
 """needrestart must never restart our services (docs/ARCHITECTURE.md §6, "needrestart"): every host apt-get
-runs with NEEDRESTART_MODE=l (agentctl apt_get, lib/mcp_runtime.py apt_get) and agentctl install puts
+runs with NEEDRESTART_MODE=l (agentctl apt_get, lib/mcp_host/mcp_runtime.py apt_get) and agentctl install puts
 lib/needrestart.conf in /etc/needrestart/conf.d. An apt install in a deploy once restarted remote-agent-jobs
 mid-job and lost the job (2026-12-01).
 
@@ -18,7 +18,7 @@ from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path)
 from support import ROOT
-import mcp_runtime as rt  # noqa: E402
+from mcp_host import mcp_runtime as rt  # noqa: E402
 
 HOST = ROOT / "host"
 AGENTCTL = HOST / "bin/agentctl"
@@ -61,7 +61,7 @@ class AgentctlAptTest(unittest.TestCase):
 
     def test_no_other_host_code_runs_apt_get(self):
         """Any other host file that calls apt-get must use one of the two helpers instead."""
-        allowed = {AGENTCTL, HOST / "lib/mcp_runtime.py"}
+        allowed = {AGENTCTL, HOST / "lib/mcp_host/mcp_runtime.py"}
         for path in HOST.rglob("*"):
             if not path.is_file() or path in allowed or path.suffix in (".md", ".json", ".txt", ".conf"):
                 continue

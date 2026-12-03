@@ -18,7 +18,7 @@ Why root: the credential. Root reads it from SSM itself (the GitHub App's id + p
 installation token scoped to the one repo; else the owner's fine-grained PR token, /<name>/secrets/github-pr-token)
 and keeps it in this process. It is never printed, never put in the agent's environment, files or argv, and never
 in errors or trace events (every line this tool prints passes redact()). The same credentials the dev-jobs worker
-uses (host/lib/github_auth.py); this tool can't import that (root, -I), so it keeps its own small client.
+uses (host/lib/devjobs/github_auth.py); this tool can't import that (root, -I), so it keeps its own small client.
 
 Read only: check_request() is the one gate in front of http_open. With the repo token it allows only GET, only to
 an explicit list of REST endpoints of the one resolved repo (pulls list/get, pull files, reviews, review comments,
@@ -127,7 +127,7 @@ ENV_FILE = "/etc/remote-agent/env"     # AWS_REGION, RA_NAME (written by agentct
 WORKSPACE = "/srv/agent/home/workspace"
 API = "https://api.github.com"
 API_HOST = "api.github.com"
-# The same SSM parameters as host/lib/github_auth.py (under /<name>/secrets/).
+# The same SSM parameters as host/lib/devjobs/github_auth.py (under /<name>/secrets/).
 PAT_PARAM, APP_ID_PARAM, APP_KEY_PARAM = "github-pr-token", "github-app-id", "github-app-private-key"
 # What the installation token asks for (only those the installation has; all read).
 APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents")

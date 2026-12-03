@@ -1,5 +1,5 @@
 # One local MCP server (host/mcp/servers/%i/server.json), shared by every agent and account.
-# Installed by host/lib/mcp_runtime.py install (from agentctl install), which also writes the
+# Installed by host/lib/mcp_host/mcp_runtime.py install (from agentctl install), which also writes the
 # per-server drop-in ra-mcp@%i.service.d/50-registry.conf (MemoryMax, state dir, secrets file).
 # docs/MCP.md explains the model.
 [Unit]
@@ -15,7 +15,7 @@ Type=simple
 # read another's state, credentials (systemd grants LoadCredential= to the unit's user) or processes.
 User=ra-mcp-%i
 Group=ra-mcp-%i
-ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_runtime.py exec %i
+ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/mcp_host/mcp_runtime.py exec %i
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

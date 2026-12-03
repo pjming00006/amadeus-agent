@@ -98,33 +98,33 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/accounts.py       main/alt accounts: (provider, account) → env (CLAUDE_CONFIG_DIR / CODEX_HOME)
   lib/host_config.py    shared Python helpers (config.json, chat_fallback, /etc/remote-agent/env, boto3 clients,
                         the /<name>/chat config, time zone, atomic JSON writes, log)
-  lib/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
-  lib/chat_turn.py      the bridge's running agent turn (so /new can stop it)
-  lib/chat_selection.py  each Telegram chat's agent + account: /new [agent] [account], /agent report
-  lib/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
-  lib/telegram_format.py agent replies' Markdown → Telegram HTML (aligned tables, bold, code, links)
-  lib/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
-  lib/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
-  lib/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
-  lib/chat_decisions.py your taps on the agent's requests (and deploy results) → a line for the asking conversation
+  lib/chat/telegram_bridge.py  Telegram chat bridge (SQS → agent → Bot API)
+  lib/chat/chat_turn.py      the bridge's running agent turn (so /new can stop it)
+  lib/chat/chat_selection.py  each Telegram chat's agent + account: /new [agent] [account], /agent report
+  lib/chat/telegram_api.py   the one Telegram Bot API client on the host (bridge, dev jobs, tg-send)
+  lib/chat/telegram_format.py agent replies' Markdown → Telegram HTML (aligned tables, bold, code, links)
+  lib/chat/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
+  lib/chat/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
+  lib/chat/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
+  lib/chat/chat_decisions.py your taps on the agent's requests (and deploy results) → a line for the asking conversation
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/task_alerts.py    emails you when a scheduled task fails (rate-limited); lib/task_schedule.py expands schedules
-  lib/unattended_turn.py  one agent turn nobody watches (scheduled task, forwarded-email note): fallback, reply
-  lib/task_report.py    weekly scheduled-task health email (systemd remote-agent-task-report.timer, no LLM)
+  lib/chat/unattended_turn.py  one agent turn nobody watches (scheduled task, forwarded-email note): fallback, reply
+  lib/tracing/task_report.py    weekly scheduled-task health email (systemd remote-agent-task-report.timer, no LLM)
   lib/host_status.py    Telegram /host report (RAM, disk, load, jobs, auto-stop)
   lib/usage_limits.py   Telegram /usage report (each chat agent's usage limits, via providers/<name>/usage.py)
   lib/shared-memory.sh  one ~/agent-memory + instructions file for all agents (run by agentctl install)
-  lib/agent_memory.py   memory rules (lib/agent-memory.md) for providers without native memory
+  lib/agent_memory.py   memory rules (lib/prompts/agent-memory.md) for providers without native memory
   lib/memory-backup.sh  nightly git backup of ~/agent-memory to a private repo (systemd timer, no LLM)
-  bin/agent-tasks       lets the agent schedule tasks (instructions: lib/agent-tasks.md)
+  bin/agent-tasks       lets the agent schedule tasks (instructions: lib/prompts/agent-tasks.md)
   bin/deploy-logs       lets the agent read Telegram /deploy build logs (read-only)
   bin/activity          lets the agent read the activity log: what you approved, tapped or triggered (read-only)
-  bin/agent-dev         queues background dev/review jobs; lib/dev_jobs.py runs them
+  bin/agent-dev         queues background dev/review jobs; lib/devjobs/dev_jobs.py runs them
   bin/ra-sleep          lets the agent power off the host when you ask (sudo rule for this one script)
   bin/ra-email          lets the agent email you / allowlisted people from a dedicated Gmail (sudo rule, send-only);
-                        anyone else only after you tap Send in Telegram (lib/email_relay.py hands the tap over)
+                        anyone else only after you tap Send in Telegram (lib/chat/email_relay.py hands the tap over)
   bin/ra-mail           lets the agent read your DKIM-verified forwards in the bot Gmail (sudo rule); its root timer
-                        archives them to ~/mail/archive/ and starts one turn when you wrote a note (lib/mail_turns.py)
+                        archives them to ~/mail/archive/ and starts one turn when you wrote a note (lib/chat/mail_turns.py)
   bin/ra-drive          lets the agent use the bot account's Google Drive; shares need your Telegram tap (sudo rule)
   bin/ra-calendar       lets the agent read your Google Calendar; event changes need your Telegram tap (sudo rule)
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
@@ -138,10 +138,10 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/tg-send           lets the agent send a file to your Telegram chat (no sudo; no scripts or secrets, max 50 MB)
   bin/ra-sandbox        third-party GitHub repos: pinned fetch, static review, run in bubblewrap with no host secrets
                         (network off, or a public-IPs-only proxy; lib/sandbox_*.py; ARCHITECTURE "Third-party repos")
-  lib/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
-  lib/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
-  lib/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
-  lib/trace_analytics.py  `agentctl traces build|report|sql`: DuckDB + dbt over the trace files
+  lib/mcp_host/mcp_registry.py   shared MCP servers: the registry (mcp/servers/<name>/server.json) + its validation
+  lib/mcp_host/mcp_runtime.py    installs and runs them (pinned Node + bridge, ra-mcp@<name>, 127.0.0.1 only), health checks
+  lib/mcp_host/mcp_sync.py       registers them in every provider account (via providers/<name>/mcp.py)
+  lib/tracing/trace_analytics.py  `agentctl traces build|report|sql`: DuckDB + dbt over the trace files
   analytics/            dbt project: stg_* → fct_traces → mart_daily_agent_metrics (pinned requirements.txt)
   mcp/                  MCP registry: servers/<name>/ (server.json + lock), runtimes.json (Node, bridge pins)
   skills/<name>/        agent skills (SKILL.md + scripts/), copied into every agent's skills dir (lib/skills.py)
@@ -676,7 +676,7 @@ if the host was stopped) `remote-agent-task-report.timer` emails *Scheduled task
 *⚠️ N issue(s)*: for last Monday–Sunday, one block per task (issues first) with its schedule, agent/account,
 `expected 7 · ok 6 · failed 1 · missing 0` and the date and reason of each run that failed or never happened.
 It's plain Python over the trace files and `agent-tasks list` (no agent turn). Preview it any time:
-`python3 /opt/remote-agent/lib/task_report.py --dry-run --no-wait` (as the agent user), or send it now with
+`python3 /opt/remote-agent/lib/tracing/task_report.py --dry-run --no-wait` (as the agent user), or send it now with
 `sudo systemctl start remote-agent-task-report.service`. Logs: `journalctl -u remote-agent-task-report`.
 
 ### Dev jobs (background dev ⇄ review loop)
@@ -909,7 +909,7 @@ For Codex, this applies to Telegram chats and dev jobs; the interactive Codex tm
 shared `INSTRUCTIONS.md` through `~/.codex/AGENTS.md`, but does not receive the memory rules/index or writable memory access.
 - `MEMORY.md`: the index, one line per memory; `<name>.md`: one fact each, with `name` / `description` /
   `metadata.type` frontmatter. Claude writes there natively (`autoMemoryDirectory`); Codex and other providers
-  get the rules and the current index with every chat turn and dev job (`host/lib/agent-memory.md`).
+  get the rules and the current index with every chat turn and dev job (`host/lib/prompts/agent-memory.md`).
 - `INSTRUCTIONS.md`: your instructions for every agent. `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md` are
   symlinks to it. It's private to the host: edit it there (`make shell`), never commit it.
 
@@ -1553,7 +1553,7 @@ sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status
 | **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; pinned, credential-free clone in `~/sandbox/OWNER__REPO`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (bubblewrap, no host secrets; see `bin/ra-sandbox` above) |
 
 A fork you modify counts as tier 0; merging upstream into it is a reviewed diff. Every agent gets these rules
-(`host/lib/agent-tasks.md`; dev jobs a short version).
+(`host/lib/prompts/agent-tasks.md`; dev jobs a short version).
 
 ### Add a new app
 

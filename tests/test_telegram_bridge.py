@@ -1,4 +1,4 @@
-"""Offline tests for host/lib/telegram_bridge.py: fake SQS and Telegram, no network, no AWS.
+"""Offline tests for host/lib/chat/telegram_bridge.py: fake SQS and Telegram, no network, no AWS.
 
 Run: make test   (or: python -m unittest discover -s tests)
 """
@@ -16,7 +16,7 @@ from support import FakeTelegram
 
 # The bridge creates boto3 clients at import time; a stub keeps the test offline.
 support.stub_boto3()
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
 
@@ -535,7 +535,7 @@ class RunAgentTest(unittest.TestCase):
 
 
 class InstructionsTest(unittest.TestCase):
-    """instructions(): lib/agent-tasks.md with its placeholders filled in."""
+    """instructions(): lib/prompts/agent-tasks.md with its placeholders filled in."""
 
     def test_placeholders_filled(self):
         files = pathlib.Path("/srv/agent/home/files")

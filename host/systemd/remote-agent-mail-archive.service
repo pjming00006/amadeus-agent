@@ -8,7 +8,7 @@ RequiresMountsFor=/srv/agent
 Type=oneshot
 # Root: the Gmail token is root-only. ra-mail writes the archive through a child that drops to the
 # agent user before the token is loaded, and spools noted forwards for the chat bridge
-# (lib/mail_turns.py). No LLM, no Telegram message. Not activity for idle-check: no agent
+# (lib/chat/mail_turns.py). No LLM, no Telegram message. Not activity for idle-check: no agent
 # transcripts, a few seconds of light work, and it never touches the bridge's last-turn marker.
 ExecStart=/usr/local/bin/ra-mail archive
 Nice=10

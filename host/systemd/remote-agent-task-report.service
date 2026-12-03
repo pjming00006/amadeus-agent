@@ -1,5 +1,5 @@
 [Unit]
-Description=Weekly scheduled-task health report by email (lib/task_report.py)
+Description=Weekly scheduled-task health report by email (lib/tracing/task_report.py)
 Wants=network-online.target
 After=network-online.target srv-agent.mount
 RequiresMountsFor=/srv/agent
@@ -10,7 +10,7 @@ User=@AGENT_USER@
 WorkingDirectory=/srv/agent/home
 Environment=HOME=/srv/agent/home
 EnvironmentFile=/etc/remote-agent/env
-ExecStart=/usr/bin/python3 @RA_ROOT@/lib/task_report.py
+ExecStart=/usr/bin/python3 @RA_ROOT@/lib/tracing/task_report.py
 # Seconds of work (one Lambda call, trace files, one email), after up to 10 min of waiting right
 # after a boot (queued tasks run first). Not activity for idle-check: no agent transcripts.
 Nice=10

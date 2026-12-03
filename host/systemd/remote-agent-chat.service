@@ -1,5 +1,5 @@
 [Unit]
-Description=Telegram chat bridge for the agent (host/lib/telegram_bridge.py)
+Description=Telegram chat bridge for the agent (host/lib/chat/telegram_bridge.py)
 Wants=network-online.target
 After=network-online.target srv-agent.mount
 RequiresMountsFor=/srv/agent
@@ -9,7 +9,7 @@ User=@AGENT_USER@
 WorkingDirectory=/srv/agent/home
 Environment=HOME=/srv/agent/home
 EnvironmentFile=/etc/remote-agent/env
-ExecStart=/usr/bin/python3 @RA_ROOT@/lib/telegram_bridge.py
+ExecStart=/usr/bin/python3 @RA_ROOT@/lib/chat/telegram_bridge.py
 Restart=always
 RestartSec=30
 # Stop (deploy restart, power-off): SIGTERM goes to the bridge only, which lets its running agent turns

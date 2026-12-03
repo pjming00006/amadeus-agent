@@ -1,6 +1,6 @@
 """What a deploy restarts, and how the owner hears about it:
 - the /deploy overview's forecast from the changed files (wake-bot src/restarts.py)
-- agentctl install's machine-readable "RA_DEPLOY <what> <unit>" lines (and lib/mcp_runtime.py's)
+- agentctl install's machine-readable "RA_DEPLOY <what> <unit>" lines (and lib/mcp_host/mcp_runtime.py's)
 - the ✅/❌ deploy result built by terraform/modules/deployer/deploy_notice.py, embedded in the build."""
 
 import importlib.util
@@ -28,7 +28,7 @@ SUMMARY = ("RA_DEPLOY restarted remote-agent-chat\nRA_DEPLOY restarted remote-ag
 class ForecastTest(unittest.TestCase):
     def test_classify(self):
         c = restarts.classify
-        self.assertEqual(c(["host/lib/dev_jobs.py", "docs/STYLE.md"], "claude"),
+        self.assertEqual(c(["host/lib/devjobs/dev_jobs.py", "docs/STYLE.md"], "claude"),
                          {"mcp": [], "agent": None, "why": ""})
         self.assertEqual(c(["host/systemd/remote-agent.service"], "claude")["agent"], "yes")
         self.assertEqual(c(["host/providers/claude/provider.sh"], "claude")["agent"], "yes")
@@ -41,7 +41,7 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(c(["host/lib/x.py"], "claude", complete=False)["agent"], "maybe")
 
     def test_forecast_says_when_now_is_worth_it(self):
-        rows = dict(restarts.forecast(["host/lib/telegram_bridge.py"], "claude"))
+        rows = dict(restarts.forecast(["host/lib/chat/telegram_bridge.py"], "claude"))
         self.assertEqual(rows["Restarts"], "chat bridge, job worker (or after its running job)")
         self.assertEqual(rows["Agent"], "keeps running (open sessions stay)")
         self.assertEqual(rows["Advice"], "plain Deploy is fine; Now changes nothing here")
@@ -68,7 +68,7 @@ class AgentctlSummaryTest(unittest.TestCase):
             ("restarted", "CHAT_UNIT"), ("restarted", "JOBS_UNIT"), ("later", "JOBS_UNIT"),
             ("restarted", "UNIT"), ("deferred", "UNIT"), ("unchanged", "UNIT"), ("not-logged-in", "UNIT")}))
         self.assertIn("deploy_note() { printf 'RA_DEPLOY %s %s\\n' \"$1\" \"$2\"; }", src)  # stdout: logs are stderr
-        mcp = (support.ROOT / "host/lib/mcp_runtime.py").read_text()
+        mcp = (support.ROOT / "host/lib/mcp_host/mcp_runtime.py").read_text()
         self.assertIn('deploy_note("restarted", u)', mcp)
         self.assertIn('print(f"RA_DEPLOY {what} {unit_name}", flush=True)', mcp)
 

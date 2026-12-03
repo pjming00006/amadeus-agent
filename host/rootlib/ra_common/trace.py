@@ -1,7 +1,7 @@
 """The action event of one root-tool run (docs/ARCHITECTURE.md "Tracing"): metadata only.
 
 Every root tool notes its action with trace() and main() appends it with trace_write(). The tools run as root
-with `python3 -I`, so this is a copy of host/lib/tracing.py's event shape, not an import of it. Written by root
+with `python3 -I`, so this is a copy of host/lib/tracing/tracing.py's event shape, not an import of it. Written by root
 to TRACE_DIR (root:root 0755, files 0644: the agent can read them, not forge or delete them). RA_TRACE_ID
 comes through sudo (env_keep in agentctl's sudoers) and only correlates (the agent could set any id); missing
 or malformed -> null. Never content: no bodies, subjects, file names or full addresses. A write failure only

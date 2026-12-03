@@ -72,7 +72,7 @@ class HostSsmBoundaryTest(unittest.TestCase):
         self.assertGreaterEqual(seen, 5)  # the regexes still find the reads (one per tool before ra_common)
         callers = [p for p in (ROOT / "host").rglob("*.py") if "secure_parameter(" in p.read_text()]
         self.assertEqual(sorted(p.name for p in callers), ["github_auth.py", "host_config.py"])
-        gh = (ROOT / "host/lib/github_auth.py").read_text()
+        gh = (ROOT / "host/lib/devjobs/github_auth.py").read_text()
         for const in re.findall(r'^[A-Z_]+_PARAM = (.*)$', gh, re.M):
             self.assertTrue(const.startswith('f"/{RA_NAME}/secrets/'), const)
         # The bot token's name comes from the chat config, which Terraform fills from the same local.

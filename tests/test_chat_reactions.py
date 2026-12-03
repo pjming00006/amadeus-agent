@@ -2,7 +2,7 @@
 
 - the Lambda's handle_reaction(): emoji / custom_emoji / paid labels, removal, owner + private-chat check,
   never wakes the host or answers; ensure_webhook() re-registers a webhook without message_reaction
-- lib/chat_reactions.py through the bridge: stored without a turn, the next turn of that conversation gets
+- lib/chat/chat_reactions.py through the bridge: stored without a turn, the next turn of that conversation gets
   the context line, removal cancels, caps (per conversation, age), unknown messages dropped
 """
 
@@ -22,9 +22,9 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import chat_reactions as cr  # noqa: E402
-import conversations as cv  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import chat_reactions as cr  # noqa: E402
+from chat import conversations as cv  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
 DAY = 86400

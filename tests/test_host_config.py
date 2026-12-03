@@ -13,10 +13,10 @@ from unittest import mock
 import support  # noqa: F401  (host/lib on sys.path, no __pycache__)
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 import host_config  # noqa: E402
 import host_status  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 
 class HostConfigTest(unittest.TestCase):
@@ -142,8 +142,8 @@ class HostConfigTest(unittest.TestCase):
         self.assertEqual(seen[-1], ("logs", None))  # boto3's own region lookup
 
     def test_one_log_helper(self):
-        import email_relay
-        import telegram_api
+        from chat import email_relay
+        from chat import telegram_api
         for mod in (tb, dev_jobs, email_relay, telegram_api):
             self.assertIs(mod.log, host_config.log, mod.__name__)
 
