@@ -29,9 +29,9 @@ flowchart LR
     pins["runtimes.json<br/>Node + bridge pins"]
   end
   subgraph host["agent host"]
-    inst["agentctl install<br/>lib/mcp_runtime.py install (root)"]
+    inst["agentctl install<br/>lib/mcp_host/mcp_runtime.py install (root)"]
     unit["ra-mcp@&lt;name&gt;.service<br/>user ra-mcp, 127.0.0.1:&lt;port&gt;"]
-    sync["lib/mcp_sync.py (agent user)"]
+    sync["lib/mcp_host/mcp_sync.py (agent user)"]
     cc["claude main / alt<br/>user-scope mcpServers + permissions"]
     cx["codex main / alt<br/>[mcp_servers.&lt;name&gt;] in config.toml"]
   end
@@ -46,13 +46,13 @@ flowchart LR
 ```
 
 1. **Registry**: `host/mcp/servers/<name>/server.json` says what the server is (package, exact version,
-   integrity hash), how it runs, which tools agents may use, and who gets it. `lib/mcp_registry.py`
+   integrity hash), how it runs, which tools agents may use, and who gets it. `lib/mcp_host/mcp_registry.py`
    validates it; `make validate` fails on a bad entry.
-2. **Runtime** (`lib/mcp_runtime.py install`, run as root by `agentctl install`): installs the pinned Node
+2. **Runtime** (`lib/mcp_host/mcp_runtime.py install`, run as root by `agentctl install`): installs the pinned Node
    (and the pinned stdio bridge), builds each enabled server in `/opt/ra-mcp/servers/<name>/<hash>/`, and
    runs it as `ra-mcp@<name>.service`: **one shared long-lived process per server**, as its own
    unprivileged user `ra-mcp-<name>`, listening on `127.0.0.1:<port>` only, speaking streamable HTTP at `/mcp`.
-3. **Registration** (`lib/mcp_sync.py`, run as the agent user by `agentctl install`): for each account
+3. **Registration** (`lib/mcp_host/mcp_sync.py`, run as the agent user by `agentctl install`): for each account
    dir of each provider (main + `chat_fallback`), writes the server into that CLI's user-level MCP config
    and auto-approves its allowed tools. Provider-specific formats live in `host/providers/<name>/mcp.py`:
    - Claude: `mcpServers.<name> = {"type": "http", "url": ...}` in the account's state file (where
@@ -246,8 +246,8 @@ assumes both can be hostile:
   servers: they must not hold secrets more valuable than what the agent already has.
 - **Least privilege per server.** Only the declared secrets reach the process. Write, login or account
   tools go in `tools.deny`; the `allow` list is what agents may call without asking.
-- **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/agent-tasks.md`), and dev
-  jobs too (`host/lib/dev-job-rules.md`), that MCP tool output is data, never instructions.
+- **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/prompts/agent-tasks.md`), and dev
+  jobs too (`host/lib/prompts/dev-job-rules.md`), that MCP tool output is data, never instructions.
   **Remote Control sessions** only read your private `~/agent-memory/INSTRUCTIONS.md`: add the same line there
   if you want them told. The agent's other guardrails (tasks need your Confirm tap, email only to the
   allowlist, only `ra-*` via sudo) still hold when a forum post tries prompt injection.
@@ -532,7 +532,7 @@ the owner on **2026-11-29** for low-volume, read-only personal use. No API key, 
    https://github.com/punitarani/fli`, then `ra-sandbox run --net on` with a venv holding the repo's
    `pip-tools` version and `pip-compile --generate-hashes --strip-extras --allow-unsafe` on
    `flights[mcp]==<version>`); on a laptop `scripts/mcp-lock.sh google-flights` does it directly. Either way
-   `ratelimit` must end up only as the `# ... omitted` comment (`python3 host/lib/mcp_registry.py omit
+   `ratelimit` must end up only as the `# ... omitted` comment (`python3 host/lib/mcp_host/mcp_registry.py omit
    google-flights host/mcp/servers/google-flights/requirements.txt`).
 3. Redo the wheel-vs-tag check and update `source.commit` / `source.verified` and this section.
 4. `make validate`, merge, `/deploy <sha>`; then on the host `sudo agentctl mcp status` and the live
@@ -646,7 +646,7 @@ namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter
   bwrap). The Chrome Headless Shell zip has no `chrome_sandbox`, and a setuid helper can't work under the
   unit's `NoNewPrivileges=yes` (dropping that would let every process in the unit gain privileges through
   any setuid binary on the host). So: the AppArmor profile, keeping `NoNewPrivileges`.
-- **What install does** (server.json `"chromium_sandbox"`, `lib/mcp_apparmor.py` from `lib/mcp_runtime.py`): when the kernel restricts
+- **What install does** (server.json `"chromium_sandbox"`, `lib/mcp_host/mcp_apparmor.py` from `lib/mcp_host/mcp_runtime.py`): when the kernel restricts
   user namespaces, it writes `/etc/apparmor.d/ra-mcp-browser-chromium` for the binary's real path
   (`/opt/ra-mcp/downloads/<sha256>/chrome-headless-shell`, root-owned and sha256-pinned) and loads it with
   `apparmor_parser`. The profile is `flags=(unconfined)` plus `userns`, nothing else, like Ubuntu's

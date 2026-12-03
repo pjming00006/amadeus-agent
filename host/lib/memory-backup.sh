@@ -6,7 +6,7 @@
 # ~/agent-memory stays the live folder every agent reads and writes; it never becomes a git tree.
 # The backup is a separate clone, ~/workspace/remote-agent-memory (made by `sudo ra-repo` after the
 # owner's Create, with a write deploy key in core.sshCommand). Each run:
-#   1. creates README.md in the memory folder if absent (lib/agent-memory-readme.md; never overwritten);
+#   1. creates README.md in the memory folder if absent (lib/prompts/agent-memory-readme.md; never overwritten);
 #   2. exits 0 with "remote not set up" when the clone doesn't exist yet;
 #   3. fast-forwards the clone to origin/main (fails, never forces, when they diverged);
 #   4. mirrors the memory folder into the clone (rsync --delete; .git, .gitignore and .migration/ kept
@@ -24,7 +24,7 @@ REPO=${RA_MEMORY_BACKUP_DIR:-$HOME/workspace/remote-agent-memory}
 STATE_DIR=$HOME/.local/state/remote-agent
 STATUS=$STATE_DIR/memory-backup.status
 RA_ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-README_TEMPLATE=$RA_ROOT/lib/agent-memory-readme.md
+README_TEMPLATE=$RA_ROOT/lib/prompts/agent-memory-readme.md
 BRANCH=main
 TZ_NAME=America/Los_Angeles
 

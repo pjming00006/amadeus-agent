@@ -1037,7 +1037,7 @@ class ServerJsonTest(unittest.TestCase):
     """The committed server.json: pinned, its own code, the browser download pinned for arm64."""
 
     def test_registry_entry(self):
-        import mcp_registry as reg
+        from mcp_host import mcp_registry as reg
         s = next(x for x in reg.load() if x["name"] == "browser")
         self.assertEqual((s["runtime"], s["transport"], s["bin"]), ("python", "http", "python"))
         self.assertEqual(s["args"][0], "{files}/server.py")

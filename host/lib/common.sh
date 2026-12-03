@@ -23,25 +23,25 @@ memory_dir() {
   printf '%s' "${RA_MEMORY_DIR:-$HOME/agent-memory}"
 }
 
-# Files the owner sends in Telegram (lib/telegram_files.py FILES_DIR: ~/files/YYYY-MM-DD/).
+# Files the owner sends in Telegram (lib/chat/telegram_files.py FILES_DIR: ~/files/YYYY-MM-DD/).
 # Agents may delete them when the owner asks, so sandboxed CLIs need it writable.
 files_dir() {
   printf '%s' "$HOME/files"
 }
 
-# Agent-written trace events (lib/tracing.py: turn events, tg-send's action events). Sandboxed CLIs
+# Agent-written trace events (lib/tracing/tracing.py: turn events, tg-send's action events). Sandboxed CLIs
 # need it writable or tg-send's event is lost (it only warns).
 turns_dir() {
   printf '%s' "${RA_TRACES:-/srv/agent/traces}/turns"
 }
 
-# The trace warehouse (lib/trace_analytics.py: warehouse.duckdb, dbt target/ and logs/, .lock).
+# The trace warehouse (lib/tracing/trace_analytics.py: warehouse.duckdb, dbt target/ and logs/, .lock).
 # Sandboxed CLIs need it writable for `agentctl traces build|report|sql`.
 warehouse_dir() {
   printf '%s' "${RA_TRACES:-/srv/agent/traces}/warehouse"
 }
 
-# Background dev jobs (lib/dev_jobs.py ensure_cli_guard) set RA_CLI_GUARD to a directory of stubs named
+# Background dev jobs (lib/devjobs/dev_jobs.py ensure_cli_guard) set RA_CLI_GUARD to a directory of stubs named
 # after the other agent CLIs (codex, claude, agent-dev, agentctl) that refuse to run. cli_guard_path
 # prints PATH with that directory in front (plain PATH without it): provider_chat resolves its own CLI
 # first, then starts it with this PATH so the agent's shell commands find the stubs, not the real CLIs.

@@ -1,9 +1,9 @@
 """Offline tests: Telegram topic groups.
 
-  - the chat a turn is in ("[Chat: …]", lib/chat_titles.py) and `agent-tasks chats` (tasks.chats_request)
+  - the chat a turn is in ("[Chat: …]", lib/chat/chat_titles.py) and `agent-tasks chats` (tasks.chats_request)
   - `agent-tasks move ID` (tasks.move_request + the owner's Confirm tap): only ever to the chat the request came
     from, and only after the owner's tap under the Lambda's own card
-  - the dev chat (/devchat, lib/dev_chat.py): where dev-job messages go
+  - the dev chat (/devchat, lib/chat/dev_chat.py): where dev-job messages go
 
 Fake Scheduler / Telegram / Lambda. No network, no AWS.
 """
@@ -23,10 +23,10 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import chat_delivery  # noqa: E402
-import chat_titles  # noqa: E402
-import dev_chat  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import chat_delivery  # noqa: E402
+from chat import chat_titles  # noqa: E402
+from chat import dev_chat  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 h = tasks = twt = None
 
@@ -295,7 +295,7 @@ class ChatContextTest(HostBase):
         self.assertEqual(tb.with_now("hello").split("\n")[1], "hello", "no chat: no line")
 
     def test_run_agent_passes_the_chat_line(self):
-        src = (support.LIB / "telegram_bridge.py").read_text()
+        src = (support.LIB / "chat/telegram_bridge.py").read_text()
         self.assertIn("with_now(text, chat_id)", src[src.index("def _run_agent("):src.index("def labeled(")])
 
 
@@ -367,7 +367,7 @@ class AgentTasksTest(HostBase):
         self.assertEqual([c.get("current") for c in chats], [None, True])
 
     def test_instructions_describe_chats_and_move(self):
-        text = (support.LIB / "agent-tasks.md").read_text()
+        text = (support.LIB / "prompts/agent-tasks.md").read_text()
         for want in ("[Chat: private]", "agent-tasks chats", "agent-tasks move ID", "Never refuse",
                      "here is fine", "/devchat"):
             self.assertIn(want, text)
@@ -403,7 +403,7 @@ class DevChatTest(HostBase):
             def start(self):
                 self.run()
 
-        p = mock.patch("bridge_controls.threading.Thread", Now)
+        p = mock.patch("chat.bridge_controls.threading.Thread", Now)
         p.start()
         self.addCleanup(p.stop)
         bridge.command({"chat_id": -1001, "user_id": OWNER}, "/devchat here", "m1", None, 0)
@@ -435,9 +435,9 @@ class DevChatTest(HostBase):
         self.assertEqual(tasks.GONE_SOURCES["job"], "chat", "the Lambda takes the report")
 
     def test_job_messages_pr_cards_and_investigations_use_it(self):
-        import dev_jobs
-        import job_failures
-        import pr_sync
+        from devjobs import dev_jobs
+        from devjobs import job_failures
+        from devjobs import pr_sync
         tg = FakeBotAPI(members={(-1001, 42): "member"})
         dev_chat.save("-1001", "Dev")
         runner = types.SimpleNamespace(job={"id": "ab12cd"}, tg=tg, chat_id=OWNER, owner=OWNER, note=lambda msg: None)

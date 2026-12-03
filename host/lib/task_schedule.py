@@ -3,7 +3,7 @@
 The wake-bot Lambda (terraform/modules/wake-bot/src/tasks.py) validates expressions and shows the next
 run; the host can't import it (separate zips: the host bundle is host/ only, the Lambda zips its src/).
 This is the host's one copy, for the failure emails (lib/task_alerts.py: Scheduled for, Next run) and
-the weekly report (lib/task_report.py: expected runs). Same AWS cron rules as tasks.py _cron_field /
+the weekly report (lib/tracing/task_report.py: expected runs). Same AWS cron rules as tasks.py _cron_field /
 next_cron; tests/test_task_schedule.py checks both agree on next runs.
 
 Expressions (EventBridge Scheduler, in the task's ScheduleExpressionTimezone):

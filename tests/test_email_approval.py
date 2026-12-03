@@ -1,6 +1,6 @@
 """Offline tests for emails to people off the ra-email allowlist: drafts (host/bin/ra-email), the owner's
 Telegram tap signed by the wake bot (terraform/modules/wake-bot/src/email_approval.py) and the chat
-bridge's hand-over (host/lib/telegram_bridge.py). No network, no AWS, no root needed.
+bridge's hand-over (host/lib/chat/telegram_bridge.py). No network, no AWS, no root needed.
 
 The end-to-end tests wire the real pieces together: ra-email's invoke_bot calls the Lambda's handlers
 directly, the fake Telegram records the proposal text, a tap on it is signed by the Lambda, and the
@@ -30,8 +30,8 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 import commands  # noqa: E402
-import email_relay  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import email_relay  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 ea = h = None  # the Lambda's modules: imported in setUp, after discovery (test_wake_bot_deploy brings its own boto3)
 

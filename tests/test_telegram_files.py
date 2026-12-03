@@ -1,5 +1,5 @@
 """Offline tests for Telegram files: the Lambda queueing photos/documents (metadata only), the
-bridge saving them under ~/files and handing the path to the agent (lib/telegram_files.py),
+bridge saving them under ~/files and handing the path to the agent (lib/chat/telegram_files.py),
 provider_features and the /agent table, codex's --image flags, and host/bin/tg-send.
 Fake Telegram, SQS and SSM; nothing talks to the network.
 """
@@ -23,9 +23,9 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import telegram_bridge as tb  # noqa: E402
-import telegram_files as tf  # noqa: E402
-import chat_album  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
+from chat import telegram_files as tf  # noqa: E402
+from chat import chat_album  # noqa: E402
 from test_chat_fallback import HAVE_SHELL, provider_call  # noqa: E402
 
 USER = "42"
@@ -181,10 +181,10 @@ class SaveTest(unittest.TestCase):
         self.assertFalse(self.base.exists())
 
     def test_download_limit_enforced_while_streaming(self):
-        from telegram_api import Telegram
+        from chat.telegram_api import Telegram
 
         import http.client
-        import telegram_api
+        from chat import telegram_api
 
         class Resp(io.BytesIO):
             headers = {}
@@ -650,8 +650,8 @@ class TgSendTest(unittest.TestCase):
         self.assertEqual(tg_send.BLOCKED_EXTENSIONS, ra.BLOCKED_EXTENSIONS)
 
     def test_upload_body(self):
-        from telegram_api import Telegram
-        import telegram_api
+        from chat.telegram_api import Telegram
+        from chat import telegram_api
         seen = {}
 
         class Resp(io.BytesIO):

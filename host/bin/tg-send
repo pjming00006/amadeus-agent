@@ -27,7 +27,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import file_policy  # noqa: E402
 import host_config  # noqa: E402
-import tracing  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 MAX_BYTES = 50 * 1024 * 1024        # Bot API upload limit for bots
 MAX_PHOTO_BYTES = 10 * 1024 * 1024  # sendPhoto limit; bigger images go as documents
@@ -109,7 +109,7 @@ def load_config():
 
 
 def telegram(token):
-    from telegram_api import Telegram  # host/lib
+    from chat.telegram_api import Telegram  # host/lib
     return Telegram(token)
 
 

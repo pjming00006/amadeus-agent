@@ -23,9 +23,9 @@ from support import LIB, ROOT, FakeTelegram
 
 support.stub_boto3()
 import accounts  # noqa: E402
-import dev_jobs  # noqa: E402
-import chat_selection as cs  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from chat import chat_selection as cs  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 import usage_limits as ul  # noqa: E402
 
 

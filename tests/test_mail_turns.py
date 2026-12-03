@@ -1,4 +1,4 @@
-"""Forwarded-email turns in the chat bridge (host/lib/mail_turns.py, lib/unattended_turn.py): reading
+"""Forwarded-email turns in the chat bridge (host/lib/chat/mail_turns.py, lib/chat/unattended_turn.py): reading
 ra-mail's spool, queueing one task-like turn per file in the owner's chat, running it once, the prompt,
 usage limits, and the idle marker (a task, never owner activity). Fake Telegram, no network, no AWS.
 """
@@ -14,8 +14,8 @@ import support
 
 support.stub_boto3()
 import idle_stop  # noqa: E402
-import mail_turns  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import mail_turns  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 from support import FakeTelegram  # noqa: E402
 
 OWNER = "42"

@@ -7,7 +7,7 @@ CLI has its own memory feature declare it in provider.sh:
     provider_native_memory() { :; }
 
 and get nothing extra. Every other provider gets memory_section(): the rules and
-file format (lib/agent-memory.md) plus the current MEMORY.md index, read fresh on
+file format (lib/prompts/agent-memory.md) plus the current MEMORY.md index, read fresh on
 each turn, appended to RA_INSTRUCTIONS by the Telegram bridge and dev jobs.
 """
 
@@ -16,7 +16,7 @@ import pathlib
 import re
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
-TEMPLATE = RA_ROOT / "lib/agent-memory.md"
+TEMPLATE = RA_ROOT / "lib/prompts/agent-memory.md"
 INDEX_MAX_CHARS = 12000  # keeps a runaway index from swamping the prompt
 
 

@@ -1,4 +1,4 @@
-"""Offline tests for the owner's decisions reaching the asking conversation (lib/chat_decisions.py):
+"""Offline tests for the owner's decisions reaching the asking conversation (lib/chat/chat_decisions.py):
 
 - origin: the root tools' "proposed" events carry RA_CONV_ID / RA_CHAT_ID / RA_ACCOUNT (well-formed only);
   the Lambda's agent-tasks events the same (tasks.request_origin); --notify-agent on ra-repo
@@ -8,7 +8,7 @@
   own lines, an unknown chat goes to the owner's
 - the Lambda's half: only the wanted sources are read; a failed deploy wakes the owner's current conversation
 - active: a notify request's final outcome queues one turn that resumes the conversation; the limits; a group
-  that's gone by then: the reply goes to the owner's private chat (lib/chat_delivery.py)
+  that's gone by then: the reply goes to the owner's private chat (lib/chat/chat_delivery.py)
 """
 
 import io
@@ -29,10 +29,10 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import chat_decisions as cd  # noqa: E402
-import chat_reactions as cr  # noqa: E402
+from chat import chat_decisions as cd  # noqa: E402
+from chat import chat_reactions as cr  # noqa: E402
 import idle_stop  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 from ra_common import activity, activity_event  # noqa: E402
 
 OWNER = "42"
@@ -363,7 +363,7 @@ class ActiveTest(Base):
                     env=dict(ORIGIN, RA_CHAT_ID=GROUP, RA_CONV_ID="0a0b0c0d"))
         self.record("repo", "discard", "discarded", "aa11bb22cc33")
         reports = []
-        with mock.patch("chat_delivery.report", lambda what, chat, reason: reports.append((what, chat, reason))):
+        with mock.patch("chat.chat_delivery.report", lambda what, chat, reason: reports.append((what, chat, reason))):
             self.tick()
             self.work_once()
         self.assertEqual([s["chat_id"] for s in self.tg.sent], [GROUP, OWNER])

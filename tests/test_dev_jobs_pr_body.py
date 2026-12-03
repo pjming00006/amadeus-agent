@@ -1,10 +1,10 @@
-"""Offline tests for the PR description handling in host/lib/dev_jobs.py. No network, no GitHub."""
+"""Offline tests for the PR description handling in host/lib/devjobs/dev_jobs.py. No network, no GitHub."""
 
 import unittest
 
 import support  # noqa: F401  (sys.path, no __pycache__ in host/)
 from support import FakeGitHub
-import dev_jobs as dj  # noqa: E402
+from devjobs import dev_jobs as dj  # noqa: E402
 
 JOB = {"id": "abc123", "task": "Make the thing do X."}
 GOOD = ("## Why\nX was missing.\n\n## What\n- host/lib/x.py: does X\n\n"

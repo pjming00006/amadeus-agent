@@ -21,7 +21,7 @@ import support
 from support import ROOT, FakeTelegram
 
 support.stub_boto3()
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))

@@ -40,7 +40,7 @@ provider_install() {
   claude_tool_hooks || echo "warning: couldn't set up the tool trace hooks (non-fatal)" >&2
 }
 
-# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): tool_hook.py on PreToolUse/PostToolUse/
+# Tool trace events (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing"): tool_hook.py on PreToolUse/PostToolUse/
 # PostToolUseFailure plus PermissionRequest/PermissionDenied/Stop/SubagentStop/SessionEnd (denied and
 # unfinished calls), added to the account's settings.json with every
 # other key kept (idempotent). install runs on the main account; a alt account's settings.json
@@ -92,7 +92,7 @@ provider_serve() {
   claude "${args[@]}"
 }
 
-# What this provider supports (vocabulary: host/lib/telegram_files.py FEATURES). Images and
+# What this provider supports (vocabulary: host/lib/chat/telegram_files.py FEATURES). Images and
 # documents: the bridge names the saved file's path in the message and Claude's Read tool opens
 # images and PDFs (text files too) from a local path. usage: providers/claude/usage.py.
 provider_features() { echo "images documents usage"; }
@@ -106,7 +106,7 @@ provider_account_setup() {
 }
 
 # Claude Code has its own auto-memory; agentctl install points its autoMemoryDirectory
-# at the shared ~/agent-memory, so the bridge doesn't add lib/agent-memory.md for it.
+# at the shared ~/agent-memory, so the bridge doesn't add lib/prompts/agent-memory.md for it.
 provider_native_memory() { :; }
 
 # Newest write to any session transcript, i.e. the last time a session did anything.
@@ -125,7 +125,7 @@ provider_chat() {
   cd "${RA_WORKDIR:-$(workdir)}" || return
   local msg; msg=$(cat)
   local args=(-p "$msg" --output-format json)
-  # RA_REPLY_TEXTS=1 (dev jobs, lib/dev_jobs.py): the line also gets "texts", every assistant message of the
+  # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): the line also gets "texts", every assistant message of the
   # turn; only the event stream has the earlier ones (claude_chat_json reads both formats).
   [ "${RA_REPLY_TEXTS:-}" = 1 ] && args=(-p "$msg" --output-format stream-json --verbose)
   if [ "${RA_READONLY:-}" = 1 ]; then
@@ -140,7 +140,7 @@ provider_chat() {
     [ "$model" != default ] && args+=(--model "$model")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
-    # Telegram files (lib/telegram_files.py): read what the owner sent, delete on request.
+    # Telegram files (lib/chat/telegram_files.py): read what the owner sent, delete on request.
     local files; files=$(files_dir)
     [ -d "$files" ] && args+=(--add-dir "$files")
   fi
@@ -155,7 +155,7 @@ provider_chat() {
   PATH=$(cli_guard_path) "$bin" "${args[@]}" | claude_chat_json
 }
 
-# Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): Bash deny rules, one per line, that keep the session
+# Dev jobs (RA_CLI_GUARD, lib/devjobs/dev_jobs.py): Bash deny rules, one per line, that keep the session
 # from running the other agent CLIs (each stub name: codex, claude, agent-dev, agentctl). Deny rules
 # hold in every permission mode (auto, dontAsk), and Claude Code checks each subcommand of
 # `cd x && codex …`, pipes, `;` and $(…), and matches past `VAR=… ` and timeout/nohup/nice/time.
@@ -175,7 +175,7 @@ claude_guard_rules() {
 # claude -p --output-format json -> the provider_chat JSON line. Adds "limited": true and
 # "resets" when the subscription's usage limit is hit, e.g. "You've hit your 5-hour limit ·
 # resets 9pm (UTC)" or the weekly one ("You've hit your weekly limit · resets Mon 9pm (UTC)").
-# "metrics" (turn trace event, lib/tracing.py): the result's cost, duration, turns and token usage;
+# "metrics" (turn trace event, lib/tracing/tracing.py): the result's cost, duration, turns and token usage;
 # model = the modelUsage entry that cost the most (the main model; helpers like Haiku cost less).
 # Input: the one result object (--output-format json) or the event stream (stream-json, RA_REPLY_TEXTS=1),
 # whose last "result" event is that same object; no result at all prints nothing (the caller's error).

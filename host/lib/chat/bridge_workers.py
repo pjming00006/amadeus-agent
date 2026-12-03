@@ -1,0 +1,181 @@
+"""The chat bridge's workers (a mixin of lib/chat/telegram_bridge.py's Bridge): MAX_TURNS threads that run agent
+turns, different chats at the same time, one chat's turns one at a time and in order.
+
+pick() chooses what a free worker starts (with bridge.cond held):
+  - one lane per chat (its chat id): a chat's turns of every kind run one at a time, in SentTimestamp order;
+    a newer message never passes an older one of the same chat;
+  - at most MAX_TURNS turns at once, across all chats (one constant: raise it when the host has the memory);
+  - task-kind turns (scheduled tasks, follow-ups, mail, jobfail and decision turns: telegram_bridge.turn_kind)
+    use at most TASK_TURNS of them, so the last slot is always there for an owner's chat;
+  - a read-only turn (turn_record.READ_ONLY: a failed job's investigation) runs alone: root treats every
+    process of the bridge's service as part of it (ra_common/turn.py), so it starts only when nothing else
+    runs, and nothing starts beside it.
+Running turns are in bridge.running (lane -> Turn); /new, the stay button, /chats, idle notices and albums look
+only at their chat's (lib/chat/bridge_controls.py). Each worker's thread knows its turn (chat_turn.current_turn()), so
+the turn trace event gets queue_ms / slot_wait_ms / concurrency even for unattended turns (lib/tracing/tracing.py).
+
+drain() (SIGTERM: a deploy restarts the bridge, or a power-off): nothing new starts (waiting messages stay in SQS
+for the next bridge), running turns get DRAIN_SECONDS to finish (the unit's KillMode=mixed leaves provider_chat
+alone meanwhile), then each chat whose turn still runs gets "⚠️ Reply interrupted" and its chat turn is stopped.
+Bridge functions (handle, turn_kind) are reached through self.tb, so tests that patch them there patch them here.
+"""
+
+import threading
+import time
+
+import idle_stop
+from chat import chat_album, chat_decisions, mail_turns
+from devjobs import job_failures
+from tracing import tracing, turn_record
+from chat.chat_turn import Turn, set_current_turn
+from host_config import log  # same directory
+from chat.telegram_format import notice
+
+MAX_TURNS = 2  # agent turns at once, across all chats (4 GB host: 2 chats + a dev job + Chromium)
+TASK_TURNS = max(1, MAX_TURNS - 1)  # task-kind turns at once: the last slot is always free for an owner chat
+DRAIN_SECONDS = 90  # on SIGTERM (deploy, power-off): how long running turns get to finish (unit: TimeoutStopSec)
+
+
+def lane(body):
+    """The serial lane a pending message runs in: its chat."""
+    return str(body.get("chat_id"))
+
+
+def exclusive(body):
+    """A read-only turn (a failed job's investigation): runs with no other turn (pick)."""
+    return any(body.get(k) for k in turn_record.READ_ONLY)
+
+
+INTERRUPTED = {"chat": "Send your message again.", "task": "It runs again at its next scheduled time, if any."}
+
+
+class Workers:
+    tb = None  # the bridge module (set by Bridge)
+
+    def start(self):
+        for i in range(MAX_TURNS):
+            threading.Thread(target=self.work, name=f"agent-worker-{i + 1}", daemon=True).start()
+
+    def enqueue(self, mid, item):
+        """Hand a pending item ({"handle", "sent", "body", ...}) to the workers. Call with self.cond held."""
+        item.setdefault("at", time.monotonic())  # arrival: the turn event's queue_ms
+        self.pending[mid] = item
+        self.cond.notify_all()  # every worker: one may be waiting inside chat_album.gather
+
+    def bridge_note(self):
+        """One line for /host about the chat queue."""
+        with self.cond:
+            waiting, starts = len(self.pending), [t.started_at for t in self.running.values()]
+        more = f", {waiting} waiting" if waiting else ""
+        if not starts:
+            return f"Chat: idle{more}"
+        mins = int((time.monotonic() - min(starts)) // 60)
+        if len(starts) == 1:
+            return f"Chat: agent turn running {mins}m{more}"
+        return f"Chat: {len(starts)} agent turns running (longest {mins}m, max {MAX_TURNS}){more}"
+
+    def pick(self):
+        """MessageId of the pending message a free worker may start now, or None (rules: module docstring). With cond held."""
+        if self.stopping or len(self.running) >= MAX_TURNS or any(t.exclusive for t in self.running.values()):
+            return None
+        tasks = sum(1 for t in self.running.values() if t.kind == "task")
+        seen = set()
+        for mid in sorted(self.pending, key=lambda k: self.pending[k]["sent"]):  # stable: arrival order on ties
+            body = self.pending[mid]["body"]
+            key = lane(body)
+            if key in self.running or key in seen:
+                continue  # one turn per chat at a time; and never pass an older message of the same chat
+            seen.add(key)
+            if exclusive(body) and self.running:
+                continue
+            if self.tb.turn_kind(body) == "task" and tasks >= TASK_TURNS:
+                continue
+            return mid
+        return None
+
+    def next_message(self):
+        """Blocks until pick() allows a pending message; takes it as a running Turn in its lane."""
+        with self.cond:
+            while True:
+                mid = self.pick()
+                if mid is not None:
+                    break
+                self.cond.wait()
+            item = self.pending.pop(mid)
+            self.done.append(mid)
+            body, now = item["body"], time.monotonic()
+            turn = Turn(lane(body), self.tb.turn_kind(body), self.lock, item["sent"], body)
+            turn.started_at, turn.exclusive = now, exclusive(body)
+            self.running[turn.key] = turn
+            at = item.get("at", now)
+            # Slot wait: the part of the queue wait after its chat's previous turn ended (cap, task
+            # reservation, a read-only turn); the rest was its own chat's earlier turns.
+            turn.queue = {"queue_ms": int((now - at) * 1000),
+                          "slot_wait_ms": int((now - max(at, self.lane_free.get(turn.key, at))) * 1000),
+                          "concurrency": len(self.running)}
+            log(f"turn started in chat {turn.key} ({turn.kind}): {len(self.running)}/{MAX_TURNS} running, "
+                f"waited {turn.queue['queue_ms']} ms ({turn.queue['slot_wait_ms']} ms for a slot)")
+            if chat_album.key(body):  # one photo of an album: wait for the rest, run them as one turn
+                item = chat_album.gather(self, item, mid, turn)
+            return item, turn
+
+    def finished(self, turn, body):
+        """A worker is done with turn: frees its lane and slot, updates the idle marker."""
+        with self.cond:
+            if self.running.get(turn.key) is turn:
+                del self.running[turn.key]
+            self.lane_free[turn.key] = time.monotonic()
+            task = body.get("task") or (mail_turns.task(body["mail"]) if body.get("mail") else
+                                        job_failures.task_of(body) or chat_decisions.task_of(body))
+            self.mark(idle_stop.on_turn_done(self.marker, turn.kind, task.get("id"),
+                                             not self.pending and not self.running, int(time.time())))
+            self.cond.notify_all()
+
+    def work(self):
+        while True:
+            item, turn = self.next_message()
+            set_current_turn(turn)
+            # Delete first: a crash mid-run shouldn't replay the prompt to the agent.
+            for h in item.get("handles") or [item["handle"]]:
+                if h:
+                    self.delete(h)
+            mail_turns.taken(item)  # likewise: a spooled forwarded-email turn or investigation runs at most once
+            job_failures.taken(item)
+            try:
+                self.tb.handle(self.tg, self.allowed, self.state, item["body"], turn)
+            except Exception as e:  # noqa: BLE001
+                log(f"error handling message: {e!r}")
+            finally:
+                set_current_turn(None)
+                self.finished(turn, item["body"])
+
+    def drain(self, seconds=DRAIN_SECONDS):
+        """Stopping (SIGTERM): start nothing new, give running turns `seconds` to finish, then tell each chat
+        whose turn is still running that it was interrupted, and stop the chat turns (task turns end with the
+        process). -> how many were interrupted."""
+        start = time.monotonic()
+        deadline = start + seconds
+        with self.cond:
+            self.stopping = True
+            running = len(self.running)
+            if self.running:
+                log(f"stopping: waiting up to {seconds} s for {len(self.running)} running turn(s)")
+            while self.running and deadline - time.monotonic() > 0:
+                self.cond.wait(deadline - time.monotonic())
+            # A turn already thrown away by /new, or whose reply is already saved and going out, isn't interrupted.
+            left = [t for t in self.running.values() if not t.aborted and not t.committed]
+        for turn in left:
+            log(f"stopping: turn in chat {turn.key} ({turn.kind}) interrupted")
+            if turn.kind == "chat":
+                turn.abort("stopping")
+            try:
+                chat = int(turn.key) if turn.key.lstrip("-").isdigit() else turn.key
+                self.tg.send(chat, notice("⚠️ Reply interrupted", "The chat bridge restarted (deploy or power-off) "
+                                          "while this was running.", INTERRUPTED[turn.kind]),
+                             reply_to=(turn.body or {}).get("message_id") if turn.kind == "chat" else None)
+            except Exception as e:  # noqa: BLE001
+                log(f"couldn't send the interrupted notice to chat {turn.key}: {e!r}")
+        tracing.write_action("bridge", "bridge.drain", "ok", "interrupted" if left else None, trace_id=tracing.new_trace_id(),
+                             running=running, interrupted=len(left), chat=sum(t.kind == "chat" for t in left),
+                             task=sum(t.kind == "task" for t in left), waited_ms=int((time.monotonic() - start) * 1000))
+        return len(left)

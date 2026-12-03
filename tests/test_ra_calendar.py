@@ -29,8 +29,8 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import email_relay  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import email_relay  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 KEY = "ab" * 32
 OWNER_TG = "42"

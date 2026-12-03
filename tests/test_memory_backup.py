@@ -203,17 +203,17 @@ class Units(unittest.TestCase):
 
 class ReadmeTemplate(unittest.TestCase):
     def test_format_matches_agent_memory_rules(self):
-        """The README's file format is the one lib/agent-memory.md teaches (copied, provider-neutral)."""
+        """The README's file format is the one lib/prompts/agent-memory.md teaches (copied, provider-neutral)."""
         block = re.compile(r"```markdown\n.*?```", re.S)
-        readme = (LIB / "agent-memory-readme.md").read_text()
-        rules = (LIB / "agent-memory.md").read_text()
+        readme = (LIB / "prompts/agent-memory-readme.md").read_text()
+        rules = (LIB / "prompts/agent-memory.md").read_text()
         self.assertEqual(block.search(readme).group(0), block.search(rules).group(0))
         self.assertNotIn("{MEMORY_DIR}", readme)
         for word in ("INSTRUCTIONS.md", "MEMORY.md", "my-vault", "nightly"):
             self.assertIn(word, readme)
 
     def test_boundary_in_agent_rules(self):
-        rules = (LIB / "agent-memory.md").read_text()
+        rules = (LIB / "prompts/agent-memory.md").read_text()
         self.assertIn("my-vault", rules)
         self.assertIn("nightly backup", rules)
         self.assertNotIn("or commit it to a repo.", rules)

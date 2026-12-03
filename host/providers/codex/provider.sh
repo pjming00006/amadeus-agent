@@ -45,7 +45,7 @@ provider_install() {
 # `ra-sandbox ...` (no sudo) also runs outside it: it is its own bubblewrap sandbox (bwrap can't nest in
 # Codex's) and writes ~/sandbox, which isn't a writable root. Not a root tool, so not in ROOT_TOOLS.
 # pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
-# hence ra-email --body-file and lib/agent-tasks.md's "one plain command" rule. It grants nothing beyond
+# hence ra-email --body-file and lib/prompts/agent-tasks.md's "one plain command" rule. It grants nothing beyond
 # sudoers (agentctl ensure_sudoers: only these root-owned tools), so chats and dev sessions get what
 # Claude chats have; read-only runs (dev-job reviewers, RA_READONLY=1) pass --ignore-rules and get no
 # sudo, like Claude reviewers. Keep the list in sync with ROOT_TOOLS in host/bin/agentctl.
@@ -132,7 +132,7 @@ provider_serve() {
   codex
 }
 
-# What this provider supports (vocabulary: host/lib/telegram_files.py FEATURES). Images: the
+# What this provider supports (vocabulary: host/lib/chat/telegram_files.py FEATURES). Images: the
 # bridge's RA_IMAGES are attached with --image (provider_chat). Documents: the path is in the
 # message and codex reads them with its shell (text-like files directly; PDFs only as far as the
 # host's tools allow, e.g. pdftotext). usage: providers/codex/usage.py.
@@ -169,21 +169,21 @@ provider_chat() {
     args+=(--sandbox "$sandbox")
     if [ "$sandbox" = workspace-write ]; then
       args+=(-c sandbox_workspace_write.network_access=true)
-      # The shared memory folder (lib/agent-memory.md) must be writable too.
+      # The shared memory folder (lib/prompts/agent-memory.md) must be writable too.
       local mem; mem=$(memory_dir)
       [ -d "$mem" ] && args+=(--add-dir "$mem")
-      # Telegram files (lib/telegram_files.py): the owner may ask to delete them.
+      # Telegram files (lib/chat/telegram_files.py): the owner may ask to delete them.
       local files; files=$(files_dir)
       [ -d "$files" ] && args+=(--add-dir "$files")
-      # tg-send's trace event (lib/tracing.py) goes there.
+      # tg-send's trace event (lib/tracing/tracing.py) goes there.
       local turns; turns=$(turns_dir)
       [ -d "$turns" ] && args+=(--add-dir "$turns")
-      # agentctl traces build|report|sql (lib/trace_analytics.py) write the warehouse there.
+      # agentctl traces build|report|sql (lib/tracing/trace_analytics.py) write the warehouse there.
       local warehouse; warehouse=$(warehouse_dir)
       [ -d "$warehouse" ] && args+=(--add-dir "$warehouse")
     fi
   fi
-  # Dev jobs (RA_CLI_GUARD, lib/dev_jobs.py): no other agent CLIs. Codex has no per-run deny rules
+  # Dev jobs (RA_CLI_GUARD, lib/devjobs/dev_jobs.py): no other agent CLIs. Codex has no per-run deny rules
   # (exec-policy .rules are per account, so they'd hit chats too), so the guard is the PATH stubs:
   # codex runs with them first on PATH, and without the shell snapshot, which would re-source
   # ~/.bashrc and put ~/.local/bin (the real codex/claude) back in front. Gap: an absolute path
@@ -213,7 +213,7 @@ provider_chat() {
   rm -f "$err"
 }
 
-# Tool trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"): Codex has no hooks, so the
+# Tool trace events (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing"): Codex has no hooks, so the
 # exec --json stream passes through tool_trace.py, which writes one tool event per finished command,
 # file change or MCP call and copies every line through unchanged. Plain cat when it's switched off
 # (agent_settings.tool_trace = "off") or can't start (it reads nothing before its imports succeed).
@@ -244,8 +244,8 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 #   {"type":"turn.completed"}                         success
 #   {"type":"turn.failed","error":{"message"}} / {"type":"error","message"}   failure
 #   {"type":"turn.completed","usage":{input_tokens,cached_input_tokens,output_tokens}}  -> "metrics"
-#                                                     (turn trace event, lib/tracing.py; the rest stays null)
-# RA_REPLY_TEXTS=1 (dev jobs, lib/dev_jobs.py): "texts", every agent_message of the turn, in order.
+#                                                     (turn trace event, lib/tracing/tracing.py; the rest stays null)
+# RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): "texts", every agent_message of the turn, in order.
 # Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
   jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '

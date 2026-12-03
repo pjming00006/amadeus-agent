@@ -10,7 +10,7 @@
 #   provider_last_activity  epoch seconds of the agent's last activity (for idle auto-stop)
 #   provider_native_memory  define it (any body, e.g. `{ :; }`) when the CLI has its own memory
 #                           and reads the shared ~/agent-memory by itself (claude: autoMemoryDirectory).
-#                           Without it, chats and dev jobs append lib/agent-memory.md (rules + the
+#                           Without it, chats and dev jobs append lib/prompts/agent-memory.md (rules + the
 #                           current MEMORY.md index) to RA_INSTRUCTIONS. Codex-style sandboxes must
 #                           make $(memory_dir) writable (see providers/codex).
 #   provider_check          extra health lines for `agentctl status` (e.g. a sandbox self-test);
@@ -24,7 +24,7 @@
 #                           provider's usage limit is hit, also "limited": true, "resets": "<text>"
 #                           (the bridge then offers to continue with a chat_fallback provider)
 #                           Optional "metrics" ({model, duration_ms, num_turns, total_cost_usd,
-#                           usage}) feeds the turn trace event (lib/tracing.py); RA_TRACE_ID is set.
+#                           usage}) feeds the turn trace event (lib/tracing/tracing.py); RA_TRACE_ID is set.
 #                           With RA_REPLY_TEXTS=1 (dev-job reviews) also "texts": the text of every
 #                           assistant message of the turn, in order (the reviewer's verdict may be in
 #                           an earlier one).
@@ -64,13 +64,13 @@ CHAT_UNIT=remote-agent-chat.service
 # Nightly git backup of ~/agent-memory (lib/memory-backup.sh, as the agent user, no LLM).
 BACKUP_UNITS=(remote-agent-memory-backup.service remote-agent-memory-backup.timer)
 BACKUP_STATUS=$AGENT_HOME/.local/state/remote-agent/memory-backup.status
-# Background dev/review jobs (lib/dev_jobs.py). The worker keeps this file while a job runs.
+# Background dev/review jobs (lib/devjobs/dev_jobs.py). The worker keeps this file while a job runs.
 JOBS_UNIT=remote-agent-jobs.service
 JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
-# Weekly scheduled-task health report by email (lib/task_report.py, as the agent user, no LLM).
+# Weekly scheduled-task health report by email (lib/tracing/task_report.py, as the agent user, no LLM).
 REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
 # Forwarded-email archive (root: `ra-mail archive` every 15 min + after boot, no LLM). Noted forwards
-# go to MAIL_TURNS (root:agent 0750) for the chat bridge (lib/mail_turns.py).
+# go to MAIL_TURNS (root:agent 0750) for the chat bridge (lib/chat/mail_turns.py).
 MAIL_UNITS=(remote-agent-mail-archive.service remote-agent-mail-archive.timer)
 MAIL_TURNS=/srv/agent/mail-turns
 # The chat bridge's "last turn" marker (lib/idle_stop.py): lets idle-check stop sooner
@@ -87,7 +87,7 @@ RESTART_QUIET_MINUTES=10
 log() { printf '[agentctl] %s\n' "$*" >&2; }
 # The restart summary of an install, on stdout for the Telegram deploy result
 # (terraform/modules/deployer/deploy_notice.py): "RA_DEPLOY <what> <unit>", what = restarted | deferred |
-# later (the job worker, after its running job) | unchanged | not-logged-in | stopped. lib/mcp_runtime.py
+# later (the job worker, after its running job) | unchanged | not-logged-in | stopped. lib/mcp_host/mcp_runtime.py
 # writes the same lines for ra-mcp@<name>.
 deploy_note() { printf 'RA_DEPLOY %s %s\n' "$1" "$2"; }
 die() { log "error: $*"; exit 1; }
@@ -96,7 +96,7 @@ need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo agentctl $1)"; }
 # Every apt-get the host runs goes through here: needrestart only lists (never restarts) services
 # with stale libraries, so an install can't restart the job worker mid-job (lib/needrestart.conf
 # covers apt runs that don't come through here, e.g. unattended-upgrades). Same env as
-# lib/mcp_runtime.py APT_ENV.
+# lib/mcp_host/mcp_runtime.py APT_ENV.
 apt_get() { NEEDRESTART_MODE=l DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
 
 # lib/needrestart.conf -> NEEDRESTART_CONF: needrestart never restarts remote-agent*, ra-mcp@* or
@@ -233,13 +233,13 @@ EOF
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
 # - for exactly those tools, sudo keeps RA_TRACE_ID (env_keep; sudo resets everything else): the
-#   request's trace id (lib/tracing.py), so their action events name the chat turn, task or job that
+#   request's trace id (lib/tracing/tracing.py), so their action events name the chat turn, task or job that
 #   ran them. Only a correlation id: the tools accept nothing but "t_" + hex and never trust it.
 #   And RA_CHAT_ID: the Telegram chat of the turn, so an approval request (and its outcome) goes back to
 #   the chat the owner asked from. Only a hint: the wake-bot Lambda checks it (email_approval.approval_chat).
 #   And RA_CONV_ID / RA_ACCOUNT: the conversation (and account) that asked, recorded with the request in the
 #   activity log (ra_common.activity.origin) so the owner's decision reaches that conversation
-#   (lib/chat_decisions.py). Only routing hints: well-formed ids or nothing, never trusted beyond that.
+#   (lib/chat/chat_decisions.py). Only routing hints: well-formed ids or nothing, never trusted beyond that.
 #   Codex's exec-policy rule (providers/codex CODEX_RULES) runs the same plain `sudo ra-*` outside its
 #   sandbox with codex's environment, so the variable gets through there too.
 # Checked with visudo before it replaces the old file: a broken sudoers file breaks all of sudo.
@@ -315,11 +315,11 @@ ensure_apps() {
   /usr/local/bin/ra-app --install || log "warning: ra-app --install reported a problem (see above)"
 }
 
-# Trace events (lib/tracing.py, docs/ARCHITECTURE.md "Tracing"), on the data volume:
+# Trace events (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing"), on the data volume:
 #   actions/  root:root 0755: the root ra-* tools' action events (the agent reads, can't forge or delete)
 #   turns/    agent 0755: the bridge's, task runner's and dev jobs' turn events, tg-send's action events
 #   tools/    agent 0755: one event per tool call (providers/claude/tool_hook.py, providers/codex/tool_trace.py)
-#   warehouse/ agent 0755: the DuckDB file + dbt target/logs of `agentctl traces` (lib/trace_analytics.py);
+#   warehouse/ agent 0755: the DuckDB file + dbt target/logs of `agentctl traces` (lib/tracing/trace_analytics.py);
 #             rebuilt from the JSONL on every build, never pruned (a few MB)
 # Retention: TRACE_KEEP_DAYS, pruned by idle-check (every 5 min) and install (stale tool markers are
 # flushed into events first, as the agent).
@@ -341,9 +341,9 @@ prune_traces() {
   # As the agent first: start markers of calls that never got a result (session killed mid-call) become
   # "unfinished" tool events after 6 h; root's prune below only deletes what is left after a day.
   # shellcheck disable=SC2016 # expanded by the agent-user shell
-  as_agent_cmd 'cd ~ && python3 -I "$1/lib/tracing.py" flush-pending --base "$2" >/dev/null' "$RA_ROOT" "$TRACES_DIR" ||
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/tracing/tracing.py" flush-pending --base "$2" >/dev/null' "$RA_ROOT" "$TRACES_DIR" ||
     log "warning: flushing stale tool markers failed"
-  python3 -I "$RA_ROOT/lib/tracing.py" prune --base "$TRACES_DIR" --keep-days "$TRACE_KEEP_DAYS" >/dev/null ||
+  python3 -I "$RA_ROOT/lib/tracing/tracing.py" prune --base "$TRACES_DIR" --keep-days "$TRACE_KEEP_DAYS" >/dev/null ||
     log "warning: pruning old trace files failed"
 }
 
@@ -356,13 +356,13 @@ ensure_shared_memory() {
 }
 
 # Shared MCP servers (docs/MCP.md): one registry (host/mcp/servers/<name>/server.json) for every
-# agent and account. lib/mcp_runtime.py install (root) installs the pinned runtimes and packages
+# agent and account. lib/mcp_host/mcp_runtime.py install (root) installs the pinned runtimes and packages
 # and runs each local server as ra-mcp@<name>.service (its own user ra-mcp-<name>, 127.0.0.1 only); then
-# lib/mcp_sync.py (as the agent, like shared-memory.sh) registers them in every account of the
+# lib/mcp_host/mcp_sync.py (as the agent, like shared-memory.sh) registers them in every account of the
 # main and chat_fallback providers. Never fatal: a broken MCP server must not fail a deploy.
 # Not activity for idle-check: idle servers write no transcripts and use no CPU.
 ensure_mcp() {
-  python3 -I "$RA_ROOT/lib/mcp_runtime.py" install ||
+  python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" install ||
     log "warning: MCP server install had errors (sudo agentctl mcp status)"
   mcp_sync || log "warning: MCP registration had errors (sudo agentctl mcp sync)"
 }
@@ -377,16 +377,16 @@ mcp_providers() {
 mcp_sync() {
   mcp_providers
   # shellcheck disable=SC2016 # expanded by the agent-user shell
-  as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
+  as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_sync.py" sync "${@:2}"' "$RA_ROOT" "${MCP_PROVIDERS[@]}"
 }
 
-# Trace analytics (lib/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB +
+# Trace analytics (lib/tracing/trace_analytics.py, docs/ARCHITECTURE.md "Tracing" > "Analytics"): DuckDB +
 # dbt-duckdb in a pinned venv of the agent user (~/.local/share/remote-agent/analytics/venv, ~200 MB,
 # on the data volume so a rebuilt instance keeps it), the warehouse in $TRACES_DIR/warehouse.
 #   agentctl traces install|build|report [--days N]|sql QUERY|status   (always as the agent user)
 cmd_traces() {
   # shellcheck disable=SC2016 # expanded by the agent-user shell
-  as_agent_cmd 'cd ~ && exec python3 -I "$1/lib/trace_analytics.py" "${@:2}"' "$RA_ROOT" "$@"
+  as_agent_cmd 'cd ~ && exec python3 -I "$1/lib/tracing/trace_analytics.py" "${@:2}"' "$RA_ROOT" "$@"
 }
 # install: only when requirements.txt changed (its hash is stamped in the venv). Never fatal.
 ensure_analytics() {
@@ -399,7 +399,7 @@ cmd_mcp() {
     status)
       mcp_providers
       # shellcheck disable=SC2016 # expanded by the agent-user shell
-      as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_runtime.py" status; python3 -I "$1/lib/mcp_sync.py" status "${@:2}"' \
+      as_agent_cmd 'cd ~ && python3 -I "$1/lib/mcp_host/mcp_runtime.py" status; python3 -I "$1/lib/mcp_host/mcp_sync.py" status "${@:2}"' \
         "$RA_ROOT" "${MCP_PROVIDERS[@]}"
       ;;
     sync) mcp_sync ;;
@@ -735,7 +735,7 @@ cmd_install() {
   ensure_needrestart_conf
   refresh_config
   set_hostname
-  # python3-jwt + python3-cryptography: dev jobs sign GitHub App JWTs (lib/dev_jobs.py).
+  # python3-jwt + python3-cryptography: dev jobs sign GitHub App JWTs (lib/devjobs/dev_jobs.py).
   dpkg -s python3-boto3 python3-jwt python3-cryptography >/dev/null 2>&1 ||
     apt_get install -y -q python3-boto3 python3-jwt python3-cryptography >/dev/null
   # make + python3-venv: let the agent run `make dev` / `make validate` in its clone of this repo.
@@ -928,7 +928,7 @@ cmd_status() {
     echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
     provider_check_status "$fb"
   done
-  python3 -I "$RA_ROOT/lib/mcp_runtime.py" brief 2>/dev/null || true
+  python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" brief 2>/dev/null || true
   memory_backup_status
   echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
