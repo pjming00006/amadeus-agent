@@ -277,8 +277,10 @@ flowchart LR
   `package-lock.json`, `npm ci --ignore-scripts` as the build user `ra-mcp`; Python servers and envs: `requirements.txt`,
   `pip --require-hashes`, wheels only), the bridge (`pip --require-hashes`), a server's `downloads`
   (sha256, e.g. the browser's Chrome Headless Shell). Builds go to `/opt/ra-mcp/`, root-owned.
-- The browser server sends all of Chromium's traffic through `lib/sandbox_net.py`'s proxy (public
-  addresses, ports 80/443 only), keeps no profile, refuses password/card/login fields and buy/sign-in
+- The browser server runs Chromium with its own sandbox on (an AppArmor profile lets only the pinned binary
+  create user namespaces; the unit allows user/PID/network namespaces, `chroot` and `seccomp` for it; the server
+  checks every start and refuses to browse without it), sends all of Chromium's traffic through
+  `lib/sandbox_net.py`'s proxy (public addresses, ports 80/443 only), keeps no profile, refuses password/card/login fields and buy/sign-in
   clicks, and stops Chromium after 5 idle minutes ([MCP.md, Browser](MCP.md#browser)).
 - Registration is idempotent and removes only what it added; hand-added servers, tables and rules stay
   (a alt account sharing the main `config.toml` gets the union of both accounts' servers). It runs at
