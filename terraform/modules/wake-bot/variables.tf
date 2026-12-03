@@ -37,6 +37,18 @@ variable "idle_stop_minutes" {
   default     = 0
 }
 
+variable "reserved_concurrency" {
+  description = "Reserved concurrency for the bot's Lambda: the most copies that run at once (a flood on the public URL gets 429s beyond it). Lambda refuses a reservation that leaves the account under 100 unreserved, so on an account with a low limit set null (no reservation)."
+  type        = number
+  default     = 10
+  nullable    = true
+
+  validation {
+    condition     = var.reserved_concurrency == null ? true : var.reserved_concurrency >= 3 && floor(var.reserved_concurrency) == var.reserved_concurrency
+    error_message = "reserved_concurrency is a whole number, at least 3 (a /wake follow-up and a scheduled task can each wait minutes), or null."
+  }
+}
+
 variable "log_retention_days" {
   description = "CloudWatch log retention for the function."
   type        = number
