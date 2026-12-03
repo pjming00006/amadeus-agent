@@ -17,6 +17,7 @@ lazily). Modules:
   owner_tz  the owner's time zone (the chat config's "timezone"; America/Los_Angeles only as a fallback)
   sealed  laptop-to-root secrets over SSM: Diffie-Hellman + an HMAC keystream (ra-homeline --setup)
   turn    which bridge turn a process is (recorded by ra-turn, read from /proc): read-only turns refuse side effects
+  signed  root-signed agent-tasks requests and dev jobs (ra-turn sign/check): what a turn may ask for, enforced
 """
 
 

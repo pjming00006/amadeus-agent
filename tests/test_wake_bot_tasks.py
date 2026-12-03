@@ -7,6 +7,7 @@ import json
 import os
 import types
 import unittest
+import unittest.mock
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -65,13 +66,18 @@ class FakeScheduler:
 
 
 class TasksTest(unittest.TestCase):
+    real_owner_in = staticmethod(tasks.owner_in)
+
     def setUp(self):
         self.now = NOW
         self.sched = FakeScheduler(lambda: self.now)
         self.sent = []
         patches = [(tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                    (tasks, "now_local", lambda: self.now),
-                   (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True})]
+                   (h, "telegram_api", lambda method, **kw: self.sent.append((method, kw)) or {"ok": True}),
+                   # root's signatures (ra_common.signed) check with the test key; the owner is in these chats
+                   (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY),
+                   (tasks, "owner_in", lambda chat_id: str(chat_id) in ("7", "42", "-1009"))]
         for mod, k, v in patches:
             self.addCleanup(setattr, mod, k, getattr(mod, k))
             setattr(mod, k, v)
@@ -155,8 +161,8 @@ class TasksTest(unittest.TestCase):
     # --- agent-tasks create (host request) ---
 
     def create(self, **req):
-        return tasks.handle_request({"action": "create", "chat_id": "7", "user_id": "42",
-                                     "prompt": "Remind the owner to call mom", **req})
+        return tasks.handle_request(self.sign({"action": "create", "chat_id": "7", "user_id": "42",
+                                                         "prompt": "Remind the owner to call mom", **req}))
 
     def test_create_with_at_shows_next_run_and_defaults_to_auto(self):
         out = self.create(at="2026-11-24 20:30", summary="Today 20:30")
@@ -406,6 +412,23 @@ class TasksTest(unittest.TestCase):
         self.confirm(out["id"], real)
         self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
 
+    def test_only_the_owner_confirms_or_cancels(self):
+        out = self.create(at="2026-11-25 09:00", summary="Tomorrow 09:00")
+        msg = self.confirmation(out)
+        with unittest.mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": "42,43"}), \
+                unittest.mock.patch.object(h, "ALLOWED_USER_IDS", {"42", "43"}):
+            support.LAMBDA_ACTIVITY.clear()
+            for data in (f"task:on:{out['id']}", f"task:del:{out['id']}"):
+                self.sent.clear()
+                r = tasks.handle_callback({"id": "cq", "from": {"id": 43}, "data": data, "message": msg})
+                self.assertEqual(r["body"], "ok")
+                self.assertEqual(self.sent[-1][1]["text"], "Not allowed.")
+            self.assertEqual([(e["outcome"], e["details"]["reason"]) for e in support.LAMBDA_ACTIVITY],
+                             [("refused", "not the owner")] * 2)
+            self.assertEqual(self.sched.schedules[out["id"]]["State"], "DISABLED")
+            self.confirm(out["id"], msg)  # the owner (42, the first allowlisted user)
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+
     def test_cancel_says_why_it_failed(self):
         out = tasks.handle_request({"action": "cancel", "id": "t9999"})
         self.assertEqual(out, {"ok": False, "id": "t9999", "not_found": True, "error":
@@ -426,7 +449,7 @@ class TasksTest(unittest.TestCase):
                 "prompt": "Look in ~/mail for a reply from the hotel and tell the owner what it says."}
         if "at" not in req:
             base["in"] = "1d"
-        return tasks.handle_request({**base, **req})
+        return tasks.handle_request(self.sign({**base, **req}))
 
     def test_duration_parsing(self):
         cases = {"90m": timedelta(minutes=90), "36h": timedelta(hours=36), "2d": timedelta(days=2),
@@ -609,12 +632,74 @@ class TasksTest(unittest.TestCase):
         self.assertIn("needs --prompt", self.followup(prompt="")["error"])
         self.assertTrue(self.followup(reason="x" * 200, prompt="y" * 2000)["ok"])
 
+    def sign(self, req, kind=None):
+        return support.signed_task(req, kind, self.now.timestamp())
+
+    def resigned(self, req, **fields):
+        """req with fields changed and signed again with root's key (what only root could make)."""
+        body = {k: v for k, v in dict(req, **fields).items() if k != "sig"}
+        return dict(body, sig=tasks.request_mac(support.SIGN_KEY, body))
+
     def test_no_followup_chains(self):
-        out = self.followup(origin_kind="followup")
+        base = self.sign({"action": "followup", "chat_id": "42", "user_id": "42", "in": "1d",
+                                    "reason": "r", "prompt": "p"})
+        out = tasks.handle_request(self.resigned(base, origin_kind="followup"))
         self.assertFalse(out["ok"])
         self.assertIn("no chains", out["error"])
         self.assertEqual((self.sched.schedules, self.sent), ({}, []))
-        self.assertTrue(self.followup(origin_kind="task")["ok"], "a normal task's run may set one")
+        self.assertTrue(self.followup(origin_kind="followup")["ok"], "the client's origin_kind is replaced by root's")
+        self.assertTrue(tasks.handle_request(self.resigned(base, origin_kind="task"))["ok"],
+                        "a normal task's run may set one")
+
+    def test_origin_kind_comes_from_roots_signature(self):
+        signed = self.sign({"action": "followup", "chat_id": "42", "user_id": "42", "in": "1d",
+                                      "reason": "r", "prompt": "p"}, kind="task")
+        self.assertEqual(signed["origin_kind"], "task")
+        out = tasks.handle_request(dict(signed, origin_kind=None))  # changed after root signed it
+        self.assertFalse(out["ok"])
+        self.assertIn("Not signed by the host's root", out["error"])
+        self.assertEqual(self.sched.schedules, {})
+
+    def test_unsigned_requests_are_refused(self):
+        reqs = {"create": {"chat_id": "42", "user_id": "42", "prompt": "p", "summary": "s", "at": "2026-11-25 09:00"},
+                "followup": {"chat_id": "42", "user_id": "42", "in": "1d", "reason": "r", "prompt": "p"},
+                "move": {"id": "t1234", "chat_id": "42", "user_id": "42"}}
+        support.LAMBDA_ACTIVITY.clear()
+        for action, req in reqs.items():
+            with self.subTest(action=action):
+                out = tasks.handle_request(dict(req, action=action))  # boto3 straight to the Lambda
+                self.assertFalse(out["ok"])
+                self.assertIn("Not signed by the host's root", out["error"])
+                bad = dict(self.sign(dict(req, action=action)), sig="0" * 64)
+                self.assertIn("Not signed", tasks.handle_request(bad)["error"])
+        self.assertEqual((self.sched.schedules, self.sent), ({}, []))
+        self.assertEqual([(e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY],
+                         [("create", "refused"), ("create", "refused"), ("followup", "refused"),
+                          ("followup", "refused"), ("move", "refused"), ("move", "refused")])
+        self.assertTrue(all("Not signed" in e["details"]["reason"] for e in support.LAMBDA_ACTIVITY))
+        for action in ("list", "chats"):  # read-only: unsigned is fine
+            self.assertTrue(tasks.handle_request({"action": action})["ok"], action)
+
+    def test_signed_requests_expire_and_run_once(self):
+        req = self.sign({"action": "followup", "chat_id": "42", "user_id": "42", "in": "1d",
+                                   "reason": "r", "prompt": "p"})
+        self.assertTrue(tasks.handle_request(req)["ok"])
+        out = tasks.handle_request(req)  # replayed
+        self.assertIn("used already", out["error"])
+        self.assertEqual(len(self.sched.schedules), 1)
+        old = self.resigned(req, nonce="1" * 32, exp=int(self.now.timestamp()) - 1)
+        self.assertIn("expired", tasks.handle_request(old)["error"])
+        with unittest.mock.patch.object(tasks.email_approval, "approval_key", lambda: None):
+            self.assertIn("approval key isn't set up", tasks.handle_request(self.resigned(req, nonce="2" * 32))["error"])
+
+    def test_create_only_in_a_chat_the_owner_is_in(self):
+        tasks.owner_in = type(self).real_owner_in
+        for chat in ("7", "-1666", "", "x"):  # someone else's private chat, a group without the owner, none
+            with self.subTest(chat=chat):
+                out = self.create(chat_id=chat, at="2026-11-25 09:00", summary="Tomorrow 09:00")
+                self.assertFalse(out["ok"])
+        self.assertEqual(self.sched.schedules, {})
+        self.assertTrue(self.create(chat_id="42", at="2026-11-25 09:00", summary="Tomorrow 09:00")["ok"])
 
     def test_scheduled_followup_carries_its_kind_to_the_host(self):
         sent = []

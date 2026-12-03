@@ -1,27 +1,38 @@
 #!/usr/bin/python3 -I
-"""ra-turn: record which bridge turn a process is, where the agent can't change it (ra_common/turn.py).
+"""ra-turn: record which bridge turn a process is, where the agent can't change it (ra_common/turn.py), and sign
+only what that turn may ask for (ra_common/signed.py).
 
-  sudo ra-turn begin KIND PID    the chat bridge, right after it starts provider_chat (PID, its own child)
-                                 and before it sends the prompt: KIND is jobfail (a failed dev job's
+  sudo ra-turn begin KIND PID    the chat bridge's main process, right after it starts provider_chat (PID, its own
+                                 child) and before it sends the prompt: KIND is jobfail (a failed dev job's
                                  read-only investigation) or followup (a follow-up's run)
   sudo ra-turn status [PID]      the recorded kind PID (default: the caller) runs in, or "none"
+  sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
+                                 wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
+                                 followup/move in a follow-up's run
+  sudo ra-turn sign job          a new dev job's record (JSON on stdin) -> its "signed" stamp; refused in a jobfail turn
+  sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
+                                 stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
 
 The record (/run/remote-agent/turns/<pid>-<start>.json, root:root 0644) lasts exactly as long as that
-process: there is no verb to end or change it. The root ra-* tools, agent-dev and agent-tasks read it with
-ra_common.turn.kind_of() instead of trusting RA_TASK_KIND: during a jobfail turn they refuse anything with
-a side effect, whatever the environment says (docs/ARCHITECTURE.md "Read-only turns"). Anyone may record
-their own child: a record only ever takes rights away.
+process: there is no verb to end or change it. Only the chat bridge records (begin: the sudo caller is
+remote-agent-chat.service's MainPID and PID its child), so a turn can't make the service read-only. The root
+ra-* tools read the record with ra_common.turn.kind_of() instead of trusting RA_TASK_KIND: during a jobfail
+turn they refuse anything with a side effect, and root signs nothing for it, whatever the environment says
+(docs/ARCHITECTURE.md "Read-only turns"). Signatures use the shared approval key (/srv/agent/secrets/approval.key,
+`make email-approval-key`), each in its own signing domain.
 
 `agentctl install` copies this file to /usr/local/bin/ra-turn (root:root, 755) and lets the agent user run
 exactly that path as root (sudoers), next to the other ra-* tools. Runs as root: stdlib only, isolated mode
 (-I); shared code (ra_common: host/rootlib) comes only from agentctl's root-owned copy in
-/usr/local/lib/remote-agent. No action events: it records no agent action, only the turn's kind (journal:
-`journalctl -t ra-turn`).
+/usr/local/lib/remote-agent. Every begin/sign/check writes one action event (tool "ra-turn", ra_common/trace.py:
+kind and action only); a refused one also an activity event (journal: `journalctl -t ra-turn`).
 """
 
+import json
 import os
 import stat
 import sys
+import time
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -86,12 +97,67 @@ def load_rootlib():
 load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import files, turn  # noqa: E402
+from ra_common import activity, approval, files, signed, trace, turn  # noqa: E402
 
 USAGE = __doc__.split("\n\n")[1]
+SECRETS_DIR = "/srv/agent/secrets"
+KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
+CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
+CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
+JOBS_CGROUP = "/system.slice/remote-agent-jobs.service"  # agentctl's JOBS_UNIT
 
 
-def run(argv):
+def load_key():
+    return approval.load_approval_key(KEY_FILE, SECRETS_DIR)
+
+
+def read_stdin(stdin):
+    return signed.parse(stdin.read(signed.MAX_REQUEST + 1))
+
+
+def cmd_sign(what, stdin, now):
+    kind = turn.kind_of()  # this process's own ancestry: the turn that ran sudo (Failed: records unreadable)
+    trace.trace(f"turn.sign_{what}", kind=kind or "none")
+    req = read_stdin(stdin)
+    if what == "task":
+        trace.trace(request=str(req.get("action"))[:16])
+        out = signed.sign_task(load_key(), req, kind, now)
+    else:
+        out = signed.sign_job(load_key(), req, kind, now)
+        trace.trace(job=req.get("id"))
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def checked_jobs(now):
+    try:
+        data = json.loads(files.read_private(CHECKED_FILE, SECRETS_DIR, text=True)) \
+            if os.path.lexists(CHECKED_FILE) else {}
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {k: v for k, v in data.items() if isinstance(v, int) and now - v < signed.JOB_MAX_AGE + 86400}
+
+
+def cmd_check_job(stdin, now):
+    trace.trace("turn.check_job")
+    caller = turn.sudo_caller()
+    if turn.proc_cgroup(caller) != JOBS_CGROUP:
+        raise Refused("only the dev-job runner (remote-agent-jobs.service) checks jobs")
+    job = read_stdin(stdin)
+    trace.trace(job=job.get("id") if signed.JOB_ID(str(job.get("id") or "")) else None)
+    key = load_key()
+    files.ensure_dir(SECRETS_DIR)
+    with approval.Lock(CHECKED_LOCK):
+        seen = checked_jobs(now)
+        jid = signed.check_job(key, job, now, seen)
+        files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
+    print(f"ok: job {jid} may run")
+    return 0
+
+
+def run(argv, stdin=None, now=None):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
         return 0 if argv else 2
@@ -104,28 +170,58 @@ def run(argv):
             raise Refused(f"not a process id: {pid!r}") from None
         print(turn.kind_of(pid) or "none")
         return 0
-    if cmd != "begin" or len(args) != 2:
+    ok = (cmd == "begin" and len(args) == 2) or (cmd == "sign" and args in (["task"], ["job"])) or \
+        (cmd == "check" and args == ["job"])
+    if not ok:
         print(USAGE, file=sys.stderr)
         return 2
     if not files.is_root():
         raise Failed("needs root; run: sudo ra-turn " + " ".join(argv))
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    now = int(time.time()) if now is None else now
+    if cmd == "sign":
+        return cmd_sign(args[0], stdin, now)
+    if cmd == "check":
+        return cmd_check_job(stdin, now)
+    trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
-    r = turn.begin(args[0], args[1], caller)
+    r = turn.begin(args[0], args[1], caller, turn.bridge_main_pid())
     files.journal("ra-turn", f"turn {r['kind']}: pid {r['pid']} (uid {caller}, {r['cgroup'] or 'no cgroup'})")
     print(f"recorded: {r['kind']} turn, process {r['pid']}")
     return 0
 
 
-def main(argv=None):
+# A refusal -> one activity event (source, action) for the owner's log: an attempt the turn wasn't allowed.
+REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "queue"),
+                  "turn.check_job": ("job", "run"), "turn.begin": ("chat", "turn")}
+
+
+def record_refusal(error):
+    event = REFUSAL_EVENTS.get(trace.TRACE.get("action"))
+    if not event:
+        return
+    meta = trace.TRACE.get("meta") or {}
+    rid = meta.get("job") if signed.JOB_ID(str(meta.get("job") or "")) else None
+    activity.record(event[0], event[1], "refused", rid, "system" if event[1] == "run" else "agent", "",
+                    {"reason": trace.trace_reason(error), "kind": meta.get("kind"), "request": meta.get("request")},
+                    tool="ra-turn")
+
+
+def main(argv=None, stdin=None, now=None):
+    code, error = 0, None
+    trace.TRACE.clear()  # one run, one event
     try:
-        return run(sys.argv[1:] if argv is None else argv)
+        code = run(sys.argv[1:] if argv is None else argv, stdin, now)
     except Refused as e:
         print(f"ra-turn: refused: {e}", file=sys.stderr)
-        return 3
+        code, error = 3, e
+        record_refusal(e)
     except (Failed, OSError) as e:
         print(f"ra-turn: {e}", file=sys.stderr)
-        return 1
+        code, error = 1, e
+    trace.trace_write("ra-turn", code, error)
+    return code
 
 
 if __name__ == "__main__":

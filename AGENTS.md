@@ -159,6 +159,8 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             reviews (lib/prompts/review-merge.md), final check, sync jobs;
                             lib/devjobs/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
                             RA_REPLY_TEXTS) or one re-ask (lib/prompts/review-verdict.md), the PR review comment;
+                            lib/devjobs/job_queue.py: queue_job (root signs every new job, `ra-turn sign job`) and
+                            root_checked (the runner runs only jobs root checks, `ra-turn check job`, once each);
                             lib/devjobs/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
                             oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
                             checked on GitHub webhook rescans and at bridge start, never at job end or on a timer)
@@ -196,7 +198,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             google.py (OAuth setup with exact scopes: ra-email, ra-mail, ra-drive, ra-calendar;
                             HTTP without redirects: ra-calendar, ra-github, the older tools still have their own), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
-                            (the owner's zone: chat config "timezone", ra-mail), turn.py (root's turn records:
+                            (the owner's zone: chat config "timezone", ra-mail), signed.py (root-signed agent-tasks
+                            requests and dev jobs: ra-turn sign/check), turn.py (root's turn records:
                             ra-turn writes, kind_of()/refuse_side_effect() read). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
@@ -210,10 +213,12 @@ host/bin/ra-github          root-owned copy in /usr/local/bin: agent may sudo it
                             from SSM and mints a read-only one-repo token; GET only through check_request's fixed
                             endpoint list; output in an untrusted-data block; ARCHITECTURE "GitHub PR status")
 host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` records a bridge turn's kind in
-                            /run/remote-agent/turns (lives exactly as long as that process; no end verb), `status`;
-                            ra_common/turn.py matches callers by /proc ancestry + service cgroup. During a jobfail
-                            turn ra-email/ra-drive/ra-calendar/ra-repo/ra-app refuse side effects (ARCHITECTURE
-                            "Read-only turns")
+                            /run/remote-agent/turns (only from the chat bridge's MainPID; lives exactly as long as
+                            that process; no end verb), `status`; ra_common/turn.py matches callers by /proc
+                            ancestry + service cgroup. During a jobfail turn ra-email/ra-drive/ra-calendar/ra-repo/
+                            ra-app refuse side effects. `sign task|job` / `check job` (ra_common/signed.py): root
+                            signs agent-tasks create/followup/move (the Lambda requires it, origin_kind from root)
+                            and new dev jobs only for turns that may ask (ARCHITECTURE "Read-only turns")
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
