@@ -174,7 +174,7 @@ host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it
 host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it (read the owner's DKIM-verified
                             forwards from the bot Gmail, mark them read; own gmail.modify token, one allowlisted
                             request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
-                            (root only, systemd/remote-agent-mail-archive.timer: every 15 min + after boot) archives
+                            (root only, systemd/remote-agent-mail-archive.timer: every 2 min + after boot) archives
                             them as the agent to ~/mail/archive/ and spools noted ones (and refusal heads-ups) for
                             lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:

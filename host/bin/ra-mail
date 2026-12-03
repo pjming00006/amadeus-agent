@@ -10,7 +10,7 @@
   sudo ra-mail refused [--limit N]         messages from the owner's address that were refused, or archived
                                            without a turn (check_scope): Gmail id, date, a fixed reason (never
                                            their subject or content)
-  ra-mail archive                          root only, from systemd (remote-agent-mail-archive.timer, every 15 min
+  ra-mail archive                          root only, from systemd (remote-agent-mail-archive.timer, every 2 min
                                            and after boot): archive new verified forwards into the agent's
                                            ~/mail/archive/ (as the agent user), mark them read, label them
                                            ra/archived (refused ones: ra/refused, still unread), and queue one
@@ -351,11 +351,17 @@ MAIL_EVENTS = {
 }
 ARCHIVE_COUNTS = ("archived", "existing", "marked_read", "ignored", "errors", "noted", "alerts", "no_turn",
                   "rechecked")
+ARCHIVE_RUN_EXTRA = ("labeled", "unlabeled", "turn", "failed")  # with ARCHIVE_COUNTS: a run worth a mail.log line
+
+
+def archive_run_empty(run):
+    """True for an archive run that did nothing: no count, no turn, no failure (not logged at all)."""
+    return not any(run.get(k) for k in ARCHIVE_COUNTS + ARCHIVE_RUN_EXTRA)
 
 
 def record_activity(event, extra):
     """mail.log's event -> the activity log (MAIL_EVENTS), or nothing (other events; an archive run that found
-    nothing, every 15 minutes, isn't news)."""
+    nothing, every 2 minutes, isn't news: archive_run_empty keeps it out of mail.log too)."""
     subject, details, outcome = "", {}, None
     if event == "refused":
         why = str(extra.get("reason") or "")
@@ -1819,7 +1825,7 @@ def cmd_refused(limit=20):
 
 
 # ---- archive (root's systemd timer, remote-agent-mail-archive.timer) -----------------------------
-# Every ~15 min while the host is up (and shortly after boot): each new verified forward is archived as the
+# Every ~2 min while the host is up (and shortly after boot): each new verified forward is archived as the
 # agent user under ~/mail/archive/YYYY-MM/<ID>/ (email.md = what `show` prints, files/ = its attachments
 # under the --attachments rules, meta.json), one line is appended to ~/mail/archive/index.jsonl, and the
 # message is marked read and labeled ra/archived (a refused one gets ra/refused and stays unread; label trouble
@@ -2313,11 +2319,14 @@ def cmd_archive(now=None):
     record_refused(refused + [(i, e) for i, e in no_turn if i in archived], now, alerted)
     prune_turns(now)
     errors = result["errors"]
-    log_event("archive", archived=len(result["done"]), existing=len(result["existing"]), ignored=ignored,
-              errors=len(errors), labeled=labeled, unlabeled=unlabeled, turn=turn, noted=len(noted), rechecked=rechecked, alerts=len(alerted),
-              no_turn=len(no_turn), marked_read=len(archived) - unread_failed, failed=bool(error),
-              turns={k: sum(e["meta"]["turn"] == k for e in entries.values())
-                     for k in {e["meta"]["turn"] for e in entries.values()}})
+    run = dict(archived=len(result["done"]), existing=len(result["existing"]), ignored=ignored,
+               errors=len(errors), labeled=labeled, unlabeled=unlabeled, turn=turn, noted=len(noted),
+               rechecked=rechecked, alerts=len(alerted), no_turn=len(no_turn),
+               marked_read=len(archived) - unread_failed, failed=bool(error),
+               turns={k: sum(e["meta"]["turn"] == k for e in entries.values())
+                      for k in {e["meta"]["turn"] for e in entries.values()}})
+    if not archive_run_empty(run):  # an empty run every 2 min would only be noise in mail.log
+        log_event("archive", **run)
     trace(archived=len(result["done"]), ignored=ignored, errors=len(errors), turn=bool(turn), noted=len(noted),
           no_turn=len(no_turn),
           backfill=backfill, rechecked=rechecked, alerts=len(alerted), labeled=labeled, unlabeled=unlabeled)
