@@ -49,7 +49,7 @@ host/lib/dev_chat.py        /devchat here|off: the one group for every dev-job m
                             failed-job turns; owner checked with getChatMember; fallback via chat_delivery.py)
 host/lib/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
 host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
-host/lib/chat_turn.py       the bridge's running Turn (so /new can stop it) + collect() (waits, gives up on a killed one)
+host/lib/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
 host/lib/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config (bot_token,
@@ -84,6 +84,8 @@ host/lib/chat_decisions.py  the owner's decisions on the agent's requests (activ
 host/lib/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes) + its "New conversation" tap check
 host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
+host/lib/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
+                            at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM
 host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with
                             host/rootlib/ra_common/trace.py; tool events -> tools/ (tool_event, shell_programs),

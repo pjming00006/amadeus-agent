@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ra-sleep: power off this host on the owner's request (like Telegram /sleep).
 #
-#   sudo ra-sleep            power off in 1 minute, unless a dev job is running
-#   sudo ra-sleep --force    same, even while a dev job runs (the job is marked failed on the next boot)
+#   sudo ra-sleep            power off in 1 minute, unless a dev job or another chat's turn is running
+#   sudo ra-sleep --force    same, even then (the job is marked failed on the next boot; the turn is cut off)
 #   sudo ra-sleep --cancel   cancel a pending power-off
 #
 # `agentctl install` copies this file to /usr/local/bin/ra-sleep (root:root, 755) and adds a
@@ -14,12 +14,14 @@
 # Runs as root: keep it self-contained (no files from the bundle or the agent's home are
 # sourced) and don't read the contents of agent-writable files. The one import is root's own copy of
 # the shared library (/usr/local/lib/remote-agent, agentctl install), for the owner's activity log, through
-# the same checked loader as the other root tools (activity_record below).
+# the same checked loader as the other root tools (rootlib_python below). Other chat turns are counted from /proc
+# (ra_common.turn.other_turns: the bridge's provider_chat children), never from a file the agent can write.
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 JOBS_ACTIVE=/srv/agent/home/.local/state/remote-agent/jobs/ACTIVE # kept by lib/dev_jobs.py while a job runs
 JOBS_UNIT=remote-agent-jobs.service
+CHAT_UNIT=remote-agent-chat.service # the Telegram chat bridge: up to 2 turns at once (lib/telegram_bridge.py)
 SCHEDULED=/run/systemd/shutdown/scheduled # systemd-logind's pending shutdown
 DELAY_MINUTES=1
 
@@ -28,8 +30,10 @@ usage() { sed -n '4,6s/^# \{0,3\}//p' "$0"; }
 # One line in the owner's activity log (ra_common.activity: `activity --source power`); never fails ra-sleep.
 # The Python carries the root tools' loader block (tests/test_rootlib.py keeps it identical): ra_common is
 # imported only from root's own copy, after the same ownership checks.
-activity_record() {
-  python3 -I - record power "$@" >/dev/null 2>&1 <<'PY' || true
+# rootlib_python record ARGS...: one activity line; rootlib_python turns MAINPID: prints how many chat-bridge turns
+# run besides the caller's own (nothing when it can't tell).
+rootlib_python() {
+  python3 -I - "$@" <<'PY' || true
 import os
 import stat
 import sys
@@ -95,10 +99,23 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import activity  # noqa: E402
+from ra_common import activity, turn  # noqa: E402
 
+if sys.argv[1:2] == ["turns"]:
+    print(turn.other_turns(sys.argv[2]))
+    sys.exit(0)
 sys.exit(activity.main())
 PY
+}
+
+activity_record() { rootlib_python record power "$@" >/dev/null 2>&1; }
+
+# Chat turns running in other chats (the caller's own turn doesn't count); 0 when the bridge isn't running.
+other_chat_turns() {
+  local main n
+  main=$(systemctl show -p MainPID --value "$CHAT_UNIT" 2>/dev/null) || main=0
+  n=$(rootlib_python turns "${main:-0}" 2>/dev/null)
+  [[ "$n" =~ ^[0-9]+$ ]] && echo "$n" || echo 0
 }
 
 pending() {
@@ -134,6 +151,13 @@ if [ "$force" -eq 0 ] && [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$
   activity_record sleep refused agent "power-off refused: a dev job is running"
   echo "Not powering off: a background dev job is running (agent-dev list). It would be cut off and marked failed." >&2
   echo "Wait for it to finish, cancel it (agent-dev cancel ID), or run: sudo ra-sleep --force" >&2
+  exit 3
+fi
+
+if [ "$force" -eq 0 ] && turns=$(other_chat_turns) && [ "$turns" -gt 0 ]; then
+  activity_record sleep refused agent "power-off refused: another chat's reply is running" "turns=$turns"
+  echo "Not powering off: $turns other chat turn(s) still running (another Telegram chat is waiting for a reply)." >&2
+  echo "Try again once they're answered, or run: sudo ra-sleep --force" >&2
   exit 3
 fi
 

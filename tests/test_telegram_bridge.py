@@ -248,7 +248,7 @@ class BridgeTest(unittest.TestCase):
 
     def idle(self):
         with self.bridge.cond:
-            return self.bridge.current is None and not self.bridge.pending
+            return not self.bridge.running and not self.bridge.pending
 
     def test_task_alone_leaves_a_task_marker(self):
         self.agent_delay = 0.3
@@ -560,6 +560,235 @@ class HostReportTest(unittest.TestCase):
         for part in ("RAM", "Disk /", "Load", "CPUs", "Dev jobs", "Chat: idle", "Auto-stop"):
             self.assertIn(part, text)
         self.assertLess(len(text), 1000)
+
+
+class SchedulerTest(unittest.TestCase):
+    """Bridge.pick: one turn per chat in order, MAX_TURNS in all, tasks never take the last slot, a read-only
+    turn alone. No workers: pending and running are set by hand."""
+
+    def setUp(self):
+        self.bridge = tb.Bridge(FakeTelegram(), None, "q", {USER}, {})
+        self.seq = 0
+
+    def add(self, chat, **body):
+        self.seq += 1
+        mid = f"m{self.seq}"
+        with self.bridge.cond:
+            self.bridge.enqueue(mid, {"handle": None, "sent": self.seq, "body": {"chat_id": chat, "user_id": USER,
+                                                                                  **body}})
+        return mid
+
+    def run_one(self, chat, kind="chat", body=None):
+        turn = tb.Turn(str(chat), kind, self.bridge.lock, 0, body or {})
+        turn.exclusive = tb.exclusive(body or {})
+        self.bridge.running[str(chat)] = turn
+        return turn
+
+    def pick(self):
+        with self.bridge.cond:
+            return self.bridge.pick()
+
+    def test_one_turn_per_chat_and_in_order(self):
+        a1, a2 = self.add(1, text="a1"), self.add(1, text="a2")
+        b1 = self.add(2, text="b1")
+        self.assertEqual(self.pick(), a1)
+        del self.bridge.pending[a1]
+        self.run_one(1)
+        self.assertEqual(self.pick(), b1, "chat 1 is busy: chat 2 runs beside it, a2 waits")
+        del self.bridge.pending[b1]
+        self.assertIsNone(self.pick(), "a2 waits for a1, never runs beside it")
+        self.bridge.running.clear()
+        self.assertEqual(self.pick(), a2)
+
+    def test_a_newer_message_never_passes_an_older_one_of_the_same_chat(self):
+        self.run_one(9, "task")  # the task slot is taken
+        t = self.add(1, text="later", task={"id": "t1"})
+        self.add(1, text="chat message after the task")
+        self.assertNotEqual(self.pick(), t)
+        self.assertIsNone(self.pick(), "chat 1's task is first in its lane and has to wait: so does its chat")
+
+    def test_cap(self):
+        self.assertEqual(tb.MAX_TURNS, 2)
+        self.run_one(1)
+        self.run_one(2)
+        self.add(3, text="c")
+        self.assertIsNone(self.pick(), "2 turns run: the third chat waits")
+        del self.bridge.running["2"]
+        self.assertIsNotNone(self.pick())
+
+    def test_tasks_never_take_the_last_slot(self):
+        self.run_one(1, "task")
+        task = self.add(2, text="t", task={"id": "t2"})
+        self.assertIsNone(self.pick(), "a second task would leave no slot for a chat")
+        chat = self.add(3, text="hi")
+        self.assertEqual(self.pick(), chat, "the owner's chat gets the free slot")
+        del self.bridge.pending[chat]
+        self.bridge.running.clear()
+        self.run_one(1)  # a chat turn: the other slot may go to a task
+        self.assertEqual(self.pick(), task)
+
+    def test_every_task_like_kind_counts_as_a_task(self):
+        self.run_one(1, "task")
+        for body in ({"mail": {"forwards": []}}, {"jobfail": {"job": "j1"}}, {"decision": {"conv_id": "c"}},
+                     {"task": {"id": "t", "kind": "followup"}}):
+            mid = self.add(2, **body)
+            self.assertIsNone(self.pick(), body)
+            del self.bridge.pending[mid]
+
+    def test_read_only_turn_runs_alone(self):
+        jobfail = {"jobfail": {"job": "j1"}}
+        self.run_one(1)
+        mid = self.add(2, **jobfail)
+        self.assertIsNone(self.pick(), "it waits until nothing else runs")
+        self.bridge.running.clear()
+        self.assertEqual(self.pick(), mid)
+        del self.bridge.pending[mid]
+        self.run_one(2, "task", jobfail)
+        self.add(3, text="hi")
+        self.assertIsNone(self.pick(), "nothing starts beside it: root counts the whole service as read-only")
+
+    def test_nothing_starts_while_stopping(self):
+        self.add(1, text="x")
+        self.bridge.stopping = True
+        self.assertIsNone(self.pick())
+
+
+def drain_events():
+    """bridge.drain action events written so far (RA_TRACES: support's temporary dir), oldest first."""
+    out = []
+    for f in sorted(pathlib.Path(os.environ["RA_TRACES"], "turns").glob("*.jsonl")):
+        out += [e for e in map(json.loads, f.read_text().splitlines()) if e.get("action") == "bridge.drain"]
+    return out
+
+
+class ConcurrencyTest(unittest.TestCase):
+    """Two chats at once through the real workers (fake SQS/Telegram/agent)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patches = {"STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json", "chat_agents": lambda: ["fake"],
+                   "default_agent": lambda: "fake", "run_agent": self.fake_agent}
+        for k, v in patches.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        self.lock = threading.Lock()
+        self.running, self.peak, self.log, self.aborted, self.queues = set(), 0, [], [], {}
+        self.release = threading.Event()
+        self.sqs, self.tg = FakeSQS(), FakeTelegram()
+        self.bridge = tb.Bridge(self.tg, self.sqs, "q", {USER}, {})
+        self.bridge.start()
+        self.addCleanup(self.release.set)
+
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
+                   task_kind=None):
+        turn = turn or tb.current_turn()
+        with self.lock:
+            self.running.add(text)
+            self.peak = max(self.peak, len(self.running))
+            self.log.append(("start", text))
+            self.queues[text] = tb.Turn.queue_of(turn)
+        while not self.release.is_set() and not turn.aborted:
+            time.sleep(0.01)
+        with self.lock:
+            self.running.discard(text)
+            self.log.append(("end", text))
+            if turn.aborted:
+                self.aborted.append(text)
+        return (None, "", None) if turn.aborted else ("sess", f"reply to {text}", None)
+
+    def pump(self, until, timeout=10):
+        end = time.monotonic() + timeout
+        while not until():
+            self.assertLess(time.monotonic(), end, f"timed out; log={self.log} sent={self.tg.texts()}")
+            self.bridge.poll(wait=0.05)
+
+    def started(self, *texts):
+        with self.lock:
+            return all(("start", t) in self.log for t in texts)
+
+    def idle(self):
+        with self.bridge.cond:
+            return not self.bridge.running and not self.bridge.pending
+
+    def test_two_chats_run_at_once_one_chat_stays_in_order(self):
+        self.sqs.send("a1", chat_id=1)
+        self.sqs.send("a2", chat_id=1)
+        self.sqs.send("b1", chat_id=2)
+        self.pump(lambda: self.started("a1", "b1"))
+        self.assertNotIn(("start", "a2"), self.log, "a2 waits behind a1")
+        self.release.set()
+        self.pump(lambda: len(self.tg.texts()) == 3 and self.idle())
+        self.assertEqual(self.peak, 2)
+        self.assertLess(self.log.index(("end", "a1")), self.log.index(("start", "a2")))
+        q = self.queues["b1"]
+        self.assertEqual(q["concurrency"], 2)
+        self.assertGreaterEqual(q["queue_ms"], 0)
+        self.assertGreaterEqual(self.queues["a2"]["queue_ms"], self.queues["a2"]["slot_wait_ms"],
+                                "a2 waited for its own chat, not for a slot")
+
+    def test_cap_holds_with_three_chats(self):
+        for chat in (1, 2, 3):
+            self.sqs.send(f"c{chat}", chat_id=chat)
+        self.pump(lambda: len(self.running) == 2)
+        time.sleep(0.2)
+        self.bridge.poll(wait=0.05)
+        self.assertEqual(len(self.running), 2, "the third chat waits for a slot")
+        self.assertIn("Chat: 2 agent turns running", self.bridge.bridge_note())
+        self.release.set()
+        self.pump(lambda: len(self.tg.texts()) == 3 and self.idle())
+        self.assertEqual(self.peak, 2)
+        waits = sorted(self.queues[t]["slot_wait_ms"] for t in ("c1", "c2", "c3"))
+        self.assertGreater(waits[-1], 100, "the third chat's wait was for a slot (traced as slot_wait_ms)")
+
+    def test_task_turns_leave_a_slot_for_chat(self):
+        self.sqs.send("task a", chat_id=1, task={"id": "ta"})
+        self.sqs.send("task b", chat_id=2, task={"id": "tb"})
+        self.pump(lambda: self.started("task a"))
+        self.sqs.send("owner chat", chat_id=3)
+        self.pump(lambda: self.started("owner chat"))
+        self.assertNotIn(("start", "task b"), self.log, "only one task at a time")
+        self.release.set()
+        self.pump(lambda: len(self.tg.texts()) == 3 and self.idle())
+
+    def test_new_stops_only_its_own_chat(self):
+        self.sqs.send("a1", chat_id=1)
+        self.sqs.send("b1", chat_id=2)
+        self.pump(lambda: self.started("a1", "b1"))
+        self.sqs.send("/new", chat_id=2)
+        self.pump(lambda: self.aborted == ["b1"])
+        self.assertIn("a1", self.running, "chat 1's turn goes on")
+        self.release.set()
+        self.pump(lambda: "reply to a1" in self.tg.texts() and self.idle())
+        self.assertNotIn("reply to b1", self.tg.texts())
+
+    def test_drain_waits_then_reports_interrupted_turns(self):
+        self.sqs.send("a1", chat_id=1)
+        self.sqs.send("t1", chat_id=2, task={"id": "t1"})
+        self.pump(lambda: self.started("a1", "t1"))
+        self.sqs.send("later", chat_id=3)
+        self.assertEqual(self.bridge.drain(0.2), 2)
+        notes = [s for s in self.tg.sent if s["text"].startswith("⚠️ Reply interrupted")]
+        self.assertEqual(sorted(n["chat_id"] for n in notes), [1, 2])
+        self.assertIn("Send your message again.", next(n["text"] for n in notes if n["chat_id"] == 1))
+        end = time.monotonic() + 5
+        while "a1" not in self.aborted and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(self.aborted, ["a1"], "the chat turn is stopped; the task ends with the process")
+        event = [e for e in drain_events() if e["reason"] == "interrupted"][-1]
+        self.assertEqual((event["outcome"], event["reason"]), ("ok", "interrupted"))
+        self.assertEqual({k: event["meta"][k] for k in ("running", "interrupted", "chat", "task")},
+                         {"running": 2, "interrupted": 2, "chat": 1, "task": 1})
+        self.bridge.poll(wait=0.05)
+        time.sleep(0.1)
+        self.assertNotIn(("start", "later"), self.log, "nothing new starts while stopping; it stays in SQS")
+        self.release.set()
+
+    def test_drain_with_nothing_running_returns_at_once(self):
+        start = time.monotonic()
+        self.assertEqual(self.bridge.drain(5), 0)
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual((drain_events()[-1]["reason"], drain_events()[-1]["meta"]["running"]), (None, 0))
 
 
 if __name__ == "__main__":

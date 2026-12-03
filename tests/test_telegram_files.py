@@ -365,6 +365,7 @@ class AlbumTest(unittest.TestCase):
         for h in item.get("handles") or [item["handle"]]:
             self.deleted.append(h)
         tb.handle(self.tg, {USER}, self.state, item["body"], turn)
+        self.bridge.finished(turn, item["body"])
         return item
 
     def saved(self):

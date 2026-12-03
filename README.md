@@ -413,7 +413,7 @@ You can also ask the agent in chat to shut the server down. It runs `sudo ra-sle
 minute later (so its reply still reaches you), the same stop as `/sleep`. The agent user's only sudo rights are
 that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl install` with a rule in
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
-unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
+or another chat's reply is still running, unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
 exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-github ...`
 outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
@@ -486,8 +486,10 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
 Every command (`/new`, `/agent`, `/where`, `/chats`, `/devchat`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
-seconds even while the agent is busy with a long reply; normal messages (and `/here`) still run one at a time, in
-order. There's one current conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat
+seconds even while the agent is busy with a long reply. Normal messages (and `/here`) run one at a time and in
+order within a chat; two different chats (e.g. a topic group and your private chat) are answered at the same
+time, at most 2 replies at once, and scheduled tasks never take the last slot from a chat. There's one current
+conversation per chat, so `/new` doesn't wait: it stops the running reply in that chat only
 (nothing from it is sent or saved), drops your messages still waiting for it, and starts over. Scheduled task runs and dev jobs keep
 running. Unknown commands get "Unknown command, send /help" at once. `/host` and `/usage` need the host
 running: when it's stopped, the bot says so (send `/wake`) instead of waking it.

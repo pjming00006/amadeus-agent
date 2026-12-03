@@ -275,7 +275,7 @@ class BridgeControlsTest(ConversationTestBase):
         while self.bridge.pending:
             item, turn = self.bridge.next_message()
             tb.handle(self.tg, {USER}, self.state, item["body"], turn)
-            self.bridge.current = None
+            self.bridge.finished(turn, item["body"])
 
     def switched(self):
         """A, /new codex -> B, then a reply to A that switched (turn not run yet). -> (stay data, turn)."""
@@ -297,7 +297,7 @@ class BridgeControlsTest(ConversationTestBase):
             if not tapped:
                 tapped.append(1)
                 data = self.tg.sent[-1]["buttons"][0][1]
-                self.bridge.current = turn
+                self.bridge.running["1"] = turn
                 self.dispatch({"command": "stay", "token": data.split(":")[2], "text": ""}, 600)
                 self.assertTrue(turn.aborted, "stay stops the switched turn")
                 return None, "", None
@@ -305,7 +305,7 @@ class BridgeControlsTest(ConversationTestBase):
 
         tb.run_agent = agent_tapping_stay
         tb.handle(self.tg, {USER}, self.state, msg, turn)
-        self.bridge.current = None
+        self.bridge.running.clear()
         self.assertNotIn("claude: more on that", self.tg.texts(), "nothing from the aborted turn")
         self.assertIn("↩️ Back to previous conversation\nConversation: \"topic B: taxes\"\nAnswering your message here.", self.tg.texts())
         self.run_pending()
@@ -541,10 +541,10 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertNotIn("idle", " ".join(self.tg.texts()), "no session yet")
         self.state.clear()
         t0 = self.idle_chat()
-        self.bridge.current = tb.Turn("1", "chat", self.bridge.lock, 1, {})
+        self.bridge.running["1"] = tb.Turn("1", "chat", self.bridge.lock, 1, {})
         self.bridge.idle_tick(t0 + 60 * 60)
         self.assertNotIn("idle", " ".join(self.tg.texts()), "a turn is running")
-        self.bridge.current = None
+        self.bridge.running.clear()
         chat_idle.minutes = lambda cfg=None: 0
         self.bridge.idle_tick(t0 + 60 * 60)
         self.assertNotIn("idle", " ".join(self.tg.texts()), "0 = off")

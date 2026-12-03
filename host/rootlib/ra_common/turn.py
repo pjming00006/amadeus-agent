@@ -10,7 +10,8 @@ the environment:
   - ancestry: the process, or one of its ancestors, is a recorded turn's provider_chat process (same pid and
     start time, so a reused pid doesn't match);
   - cgroup: for a read-only kind, the process is in the same systemd service as that turn (the chat bridge
-    runs one turn at a time), so a child that detached itself (setsid, nohup) still counts. Except the bridge's
+    runs a read-only turn alone: no other turn runs next to it, lib/telegram_bridge.py pick()), so a child
+    that detached itself (setsid, nohup) still counts. Except the bridge's
     own calls (the turn's parent is an ancestor, the turn isn't): its owner-tap relays and task-failure emails.
 A record counts only while its process lives: nobody ends it, so the agent can't either. ra-turn has no
 verb that removes a live one.
@@ -23,6 +24,9 @@ environment either; they keep every other tool.
 Limits (docs/ARCHITECTURE.md "Read-only turns"): a process that leaves the service's cgroup (e.g.
 `systemd-run --user`) or waits until the turn is over isn't covered; git push uses the agent's own keys and
 isn't gated. This is a second layer under the prompt, not a sandbox.
+
+bridge_turns()/other_turns(): how many chat-bridge turns run right now, from /proc alone (ra-sleep, agentctl
+idle-check and install): the bridge's children that lead their own session are its provider_chat processes.
 
 Stdlib only; used by the root tools (from /usr/local/lib/remote-agent) and by host/lib/turn_record.py (the
 bundle's copy, as the agent user: reading only).
@@ -55,6 +59,16 @@ def proc_stat(pid, proc=None):
         with open(os.path.join(proc or PROC, str(int(pid)), "stat"), encoding="ascii", errors="replace") as f:
             rest = f.read().rsplit(")", 1)[1].split()
         return int(rest[1]), int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_session(pid, proc=None):
+    """(ppid, session id, start time) of a live process, or None."""
+    try:
+        with open(os.path.join(proc or PROC, str(int(pid)), "stat"), encoding="ascii", errors="replace") as f:
+            rest = f.read().rsplit(")", 1)[1].split()
+        return int(rest[1]), int(rest[3]), int(rest[19])
     except (OSError, ValueError, IndexError):
         return None
 
@@ -94,6 +108,30 @@ def ancestry(pid, proc=None):
 def service_cgroup(cg):
     """Only a system service's cgroup is specific enough to stand for one turn."""
     return isinstance(cg, str) and cg.startswith("/system.slice/") and cg.endswith(".service")
+
+
+def bridge_turns(main_pid, proc=None):
+    """[(pid, start)] of the chat bridge's running turns: children of its main process (main_pid, systemd's
+    MainPID of the bridge unit) that lead their own session. provider_chat starts that way (accounts.start_chat,
+    start_new_session); the bridge's other children (sudo relays, provider_status checks) don't."""
+    try:
+        main_pid = int(main_pid)
+        names = os.listdir(proc or PROC)
+    except (TypeError, ValueError, OSError):
+        return []
+    out = []
+    for name in names:
+        if name.isdigit() and main_pid > 1:
+            st = proc_session(name, proc)
+            if st and st[0] == main_pid and st[1] == int(name):
+                out.append((int(name), st[2]))
+    return sorted(out)
+
+
+def other_turns(main_pid, pid=None, proc=None):
+    """How many chat-bridge turns run besides the one process `pid` (default: this one) is part of."""
+    chain = set(ancestry(os.getpid() if pid is None else pid, proc))
+    return len([t for t in bridge_turns(main_pid, proc) if t not in chain])
 
 
 # ---- records ----------------------------------------------------------------------------------------------
