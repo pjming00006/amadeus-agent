@@ -905,7 +905,7 @@ A third party can reach the agent only through what the owner chose to forward, 
 
 ```mermaid
 flowchart LR
-  timer["remote-agent-mail-archive.timer<br/>2 min after boot, then every 15 min"] --> svc["ra-mail archive<br/>(root, no LLM)"]
+  timer["remote-agent-mail-archive.timer<br/>2 min after boot, then every 2 min"] --> svc["ra-mail archive<br/>(root, no LLM)"]
   svc -->|"same api() allowlist:<br/>list · get · profile · modify(-UNREAD)<br/>labels.list/create · ra/archived · ra/refused"| gm["gmail.googleapis.com"]
   svc -->|"forked before the token,<br/>drops to user agent"| wr["writer child"]
   wr --> arc["~/mail/archive/YYYY-MM/ID/<br/>email.md · files/ · meta.json<br/>+ index.jsonl"]
