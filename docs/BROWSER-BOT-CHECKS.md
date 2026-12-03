@@ -60,7 +60,7 @@ Run full Chrome instead of Chrome Headless Shell, headed under Xvfb or with `--h
 - **Effort:** medium: a different pinned download, Xvfb or more libraries, a new seccomp check.
 - **Concerns:** a bigger attack surface inside the same sandbox; same terms concerns as option 1.
 - **Cost:** no AWS cost, but full Chrome needs ~150-250 MB more RAM per page, which is tight on the
-  t4g.medium (4 GB) next to the agent CLIs; it may need the 700 MB unit cap raised.
+  t4g.medium (4 GB) next to the agent CLIs; it may need the browser unit's 1.5 GB memory cap raised.
 
 ### 3. Run the browser on the owner's Mac
 

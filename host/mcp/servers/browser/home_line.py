@@ -13,7 +13,10 @@ decide() checks, in order:
 3. The Mac answers: a TCP connect within HEALTH_TIMEOUT. Otherwise "home line offline", nothing charged.
 4. The budget, kept in this unit's state dir (STATE_DIR, survives restarts; the agent can't write it): at most
    PER_SESSION automatic opens per MCP session (one per agent CLI process: a chat turn or a Remote Control
-   session) and PER_DAY per local day (TZ_NAME). Charged before the load, so a failed load still counts.
+   session; the browser's tab key) and PER_DAY per local day (TZ_NAME) for all sessions together. The browser's
+   tabs run side by side and share this one HomeLine: decide() reads, charges and saves the state under one lock,
+   so concurrent sessions can't double-spend the day's budget or a grant. Charged before the load, so a failed
+   load still counts.
 5. An owner approval for exactly this URL (GRANTS_FILE, root-written by ra-homeline after the tap, single use,
    used ids kept here) is used first, so an approved open never counts against the automatic budget (the
    approving tap usually comes in a new turn, i.e. a new MCP session with budget left). Over budget and no

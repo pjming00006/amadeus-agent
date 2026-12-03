@@ -406,6 +406,45 @@ class BudgetTest(HomeLineBase):
         again = self.line.decide(self.URL, "fresh-session")  # grant used: back to the automatic budget
         self.assertEqual((again.how, again.count), ("auto", 4))
 
+    def concurrently(self, calls):
+        """Run decide(url, client) for each pair at once, from threads (as the browser's tabs do)."""
+        gate, out = threading.Barrier(len(calls)), [None] * len(calls)
+
+        def run(i, url, client):
+            gate.wait()
+            out[i] = self.line.decide(url, client)
+        threads = [threading.Thread(target=run, args=(i, *c)) for i, c in enumerate(calls)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        return out
+
+    def test_the_daily_budget_is_global_across_concurrent_sessions(self):
+        self.switch(True)
+        # 4 sessions x 2 opens at once: 8 asks, each within its session's 2, but only 5 a day in all
+        got = self.concurrently([(f"https://x.example/{s}/{i}", f"s{s}") for s in range(4) for i in range(2)])
+        self.assertEqual(sum(d.kind == "go" for d in got), hl.PER_DAY)
+        self.assertEqual(sorted(d.count for d in got if d.kind == "go"), list(range(1, hl.PER_DAY + 1)))
+        self.assertTrue(all("5 per day" in d.note for d in got if d.kind != "go"))
+        st = json.loads((self.state / hl.STATE_NAME).read_text())
+        self.assertEqual(st["day_count"], hl.PER_DAY)
+        self.assertEqual(sum(v["n"] for v in st["sessions"].values()), hl.PER_DAY)
+        self.assertEqual(self.line.decide("https://x.example/new", "s9").kind, "needs_approval")
+
+    def test_one_grant_opens_once_even_when_sessions_race_for_it(self):
+        self.switch(True)
+        for i in range(hl.PER_DAY):  # the automatic budget is gone
+            self.line.decide(f"https://x.example/{i}", f"s{i}")
+        g = self.public / "grants.json"
+        g.write_text(json.dumps([{"id": "a" * 12, "url": self.URL, "exp": self.now[0] + 600}]))
+        os.chmod(g, 0o644)
+        got = self.concurrently([(self.URL, f"tab{i}") for i in range(3)])
+        self.assertEqual([d.how for d in got].count("approved"), 1)
+        self.assertEqual([d.kind for d in got].count("needs_approval"), 2)
+        requests = [e for e in self.outbox() if e["kind"] == "request"]
+        self.assertEqual(len(requests), 1)  # one card for the losers, not two
+
     def test_config_is_tailnet_only(self):
         p = self.dir / "cred"
         for cfg in ({"address": "192.168.1.2", "port": 8787, "token": TOKEN},
@@ -566,9 +605,9 @@ class FakeLine:
 class HomeSessionTest(unittest.TestCase):
     """test_mcp_browser's fake Playwright, with a blocked first page (its helpers borrowed, not its tests)."""
 
-    setUp, tearDown, call, _call, page, _prepare_block = (
+    setUp, tearDown, call, _call, tab, page, _ready_tab, _prepare_block = (
         tmb.SessionTest.setUp, tmb.SessionTest.tearDown, tmb.SessionTest.call, tmb.SessionTest._call,
-        tmb.SessionTest.page, tmb.SessionTest._prepare_block)
+        tmb.SessionTest.tab, tmb.SessionTest.page, tmb.SessionTest._ready_tab, tmb.SessionTest._prepare_block)
 
     def with_line(self, decision):
         self.line = FakeLine(decision)
@@ -586,22 +625,23 @@ class HomeSessionTest(unittest.TestCase):
 
     def test_off_is_exactly_todays_block(self):
         self.with_line(hl.Decision("off"))
-        out = self.call(self.s.open, "https://www.example.com/item")
+        out = self.call("open", "https://www.example.com/item")
         self.assertEqual(out, core.blocked_message("https://www.example.com/item", "bot check or block page (Just a moment...)"))
         self.assertEqual(len(self.browser().contexts), 1)
 
     def test_offline_and_needs_approval_add_a_note_only(self):
         self.with_line(hl.Decision("offline", note="Home line offline: the owner's Mac didn't answer."))
-        out = self.call(self.s.open, "https://www.example.com/item")
+        out = self.call("open", "https://www.example.com/item")
         self.assertTrue(out.startswith("Blocked by site:") and out.endswith("Mac didn't answer."), out)
         self.assertEqual(self.home_proxies, [])
         self.line.decision = hl.Decision("needs_approval", note="Home line: needs approval.")
-        self.assertIn("needs approval", self.call(self.s.open, "https://www.example.com/item"))
+        self.assertIn("needs approval", self.call("open", "https://www.example.com/item"))
         self.assertEqual((self.line.sessions, self.line.finished), (0, []))
 
     def test_blocked_page_is_retried_once_via_the_home_line(self):
+        self.client = "sess-1"  # every call below is in this MCP session
         self.with_line(hl.Decision("go", "auto", count=1))
-        out = self.call(self.s.open, "https://www.example.com/item", 8000, "sess-1")
+        out = self.call("open", "https://www.example.com/item", 8000)
         self.assertIn("Home line used", out)
         self.assertIn("automatic, 1 of 5 today", out)
         self.assertIn("Widget $19.99", out)
@@ -614,14 +654,27 @@ class HomeSessionTest(unittest.TestCase):
         self.assertEqual(self.home_proxies, ["connector"])
         self.assertEqual((self.line.sessions, self.line.finished),
                          (1, [("https://www.example.com/item", "auto", "opened")]))
-        links = self.call(self.s.list_links)
+        links = self.call("list_links")
         self.assertIn("[1] Next page -> https://example.com/p2", links)
-        for fn, args in ((self.s.type, ("#q", "tent")), (self.s.screenshot, ()), (self.s.click, ("#buy",))):
+        for fn, args in (("type", ("#q", "tent")), ("screenshot", ()), ("click", ("#buy",))):
             self.assertIn("opened once via the home line", self.call(fn, *args))
-        self.assertIn("isn't reloaded", self.call(self.s.read))
+        self.assertIn("isn't reloaded", self.call("read"))
         self.page().title, self.page().text, self.page().status = "Shop", "Page two", 200
-        self.assertIn("Page two", self.call(self.s.click, "1"))  # opens the link directly
-        self.assertIsNone(self.s.home_links)
+        self.assertIn("Page two", self.call("click", "1"))  # opens the link directly
+        self.assertIsNone(self.tab().home_links)
+
+    def test_each_session_asks_with_its_own_key_and_keeps_its_own_copy(self):
+        self.client = "A"
+        self.with_line(hl.Decision("go", "auto", count=1))
+        self.assertIn("Home line used", self.call("open", "https://www.example.com/item"))
+        self.assertEqual(self.line.client, "A")
+        self.client = "B"
+        asyncio.run(self._prepare_block())
+        self.assertIn("Home line used", self.call("open", "https://www.example.com/other"))
+        self.assertEqual(self.line.client, "B")
+        self.assertIsNotNone(self.tab("A").home_links)
+        self.call("close_tool")  # B's copy goes, A's stays
+        self.assertIn("isn't reloaded", self.call("read", "", client="A"))
 
     def test_blocked_again_via_the_home_line(self):
         self.with_line(hl.Decision("go", "approved", request="a" * 12))
@@ -638,7 +691,7 @@ class HomeSessionTest(unittest.TestCase):
             self.browser().contexts.append(c)
             return c
         self.browser().new_context = new_context
-        out = self.call(self.s.open, "https://www.reddit.com/r/x")
+        out = self.call("open", "https://www.reddit.com/r/x")
         self.assertIn("again via the home line", out)
         self.assertIn("approved by the owner", out)
         self.assertEqual(self.line.finished[-1][2], "blocked")
@@ -669,12 +722,12 @@ class HomeSessionTest(unittest.TestCase):
         for to in ("http://[2a01:4f8:aa:bb00::1]/", "http://81.2.69.160/admin", "https://evil.example.net/"):
             with self.subTest(to=to):
                 redirected["to"] = to
-                out = self.call(self.s.open, "https://www.example.com/item")
+                out = self.call("open", "https://www.example.com/item")
                 self.assertIn("redirected to another host", out)
                 self.assertNotIn("Widget", out)
                 self.assertEqual(self.line.finished[-1][2], "failed")
         redirected["to"] = "https://example.com/item?ref=1"  # the www twin is the same site
-        self.assertIn("Widget $19.99", self.call(self.s.open, "https://www.example.com/item"))
+        self.assertIn("Widget $19.99", self.call("open", "https://www.example.com/item"))
         _, handler = self.browser().contexts[-1].routes[-1]
         for url, nav, result in (("http://[2a01:4f8:aa:bb00::1]/", True, ("abort", "blockedbyclient")),
                                  ("https://shop.example.com/x", True, ("continue",)),
