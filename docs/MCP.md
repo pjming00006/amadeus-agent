@@ -256,6 +256,9 @@ assumes both can be hostile:
 
 ## Upgrading and removing
 
+- **Dependabot** (README "Dependabot"): security updates only for these locks; it can't keep `server.json` or
+  `"omit"` in step, so a security PR that bumps a pinned top-level package fails `make validate`. Re-lock with
+  `scripts/mcp-lock.sh <name>` instead (and close the PR).
 - **Upgrade a server**: change `version`, run `scripts/mcp-lock.sh <name>`, update `integrity`, check the
   changelog/diff for new tools (add them to `allow` or `deny`), `make validate`, deploy. The new version is
   built in a new directory; the old one is deleted once the new one runs.
@@ -737,6 +740,11 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](../READ
   `"apt"`) or a syscall the filter blocks.
 
 ### Upgrade Playwright and Chromium
+
+Dependabot doesn't see the Chrome pin (a URL in `"downloads"`), and the MCP locks get only its security
+updates. `.github/workflows/chrome-pin.yml` runs `scripts/chrome-pin-check.py` every Monday and opens one GitHub
+issue when the pinned Chrome Headless Shell is older than the latest stable Chrome for Testing; fix it with the
+steps below.
 
 **After a Chrome security release** (Chrome for Testing publishes every stable build;
 `https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json` lists the newest):

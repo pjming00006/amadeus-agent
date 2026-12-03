@@ -1,0 +1,40 @@
+# Weekly: is the browser MCP server's Chrome Headless Shell pin (a download URL in
+# host/mcp/servers/browser/server.json, which Dependabot can't see) behind the latest stable Chrome for
+# Testing? If so, opens one issue (only while none is open) with the bump steps from docs/MCP.md.
+#
+# Reads the repo and one public JSON file; its token may only create issues (no contents write, no
+# secrets, never AWS credentials, like validate.yml).
+name: chrome-pin
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pin with stable
+        id: check
+        run: python3 -I scripts/chrome-pin-check.py --github-output "$GITHUB_OUTPUT" --issue-body "$RUNNER_TEMP/issue.md"
+      - name: Open an issue (once)
+        if: steps.check.outputs.behind == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Browser: Chrome Headless Shell pin is behind stable"
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq length)
+          if [ "$open" = 0 ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            echo "an open issue already tracks it"
+          fi

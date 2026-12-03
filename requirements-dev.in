@@ -3,3 +3,4 @@
 shellcheck-py        # shellcheck binary for host/ scripts
 ruff                 # Python lint in make validate (pyflakes-level checks only)
 pip-tools            # pip-compile, for requirements-dev.txt
+pyyaml               # tests: parse .github/dependabot.yml and workflows
