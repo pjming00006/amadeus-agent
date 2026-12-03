@@ -245,6 +245,7 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 #   {"type":"turn.failed","error":{"message"}} / {"type":"error","message"}   failure
 #   {"type":"turn.completed","usage":{input_tokens,cached_input_tokens,output_tokens}}  -> "metrics"
 #                                                     (turn trace event, lib/tracing.py; the rest stays null)
+# RA_REPLY_TEXTS=1 (dev jobs, lib/dev_jobs.py): "texts", every agent_message of the turn, in order.
 # Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
   jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '
@@ -263,6 +264,10 @@ codex_parse() {
                  total_cost_usd: null,
                  usage: {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
                          cache_read_input_tokens: $u.cached_input_tokens, cache_creation_input_tokens: null}}}
+    | if $ENV.RA_REPLY_TEXTS == "1" then
+        . + {texts: [$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text
+                     | strings | select(. != "")]}
+      else . end
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true,
              resets: ([$error | capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first)}

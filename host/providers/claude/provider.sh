@@ -125,6 +125,9 @@ provider_chat() {
   cd "${RA_WORKDIR:-$(workdir)}" || return
   local msg; msg=$(cat)
   local args=(-p "$msg" --output-format json)
+  # RA_REPLY_TEXTS=1 (dev jobs, lib/dev_jobs.py): the line also gets "texts", every assistant message of the
+  # turn; only the event stream has the earlier ones (claude_chat_json reads both formats).
+  [ "${RA_REPLY_TEXTS:-}" = 1 ] && args=(-p "$msg" --output-format stream-json --verbose)
   if [ "${RA_READONLY:-}" = 1 ]; then
     # Read-only reviewer: only these tools exist, and dontAsk refuses every Bash command
     # that isn't on the allowlist (no editing via the shell, no commit, no push).
@@ -174,8 +177,16 @@ claude_guard_rules() {
 # resets 9pm (UTC)" or the weekly one ("You've hit your weekly limit · resets Mon 9pm (UTC)").
 # "metrics" (turn trace event, lib/tracing.py): the result's cost, duration, turns and token usage;
 # model = the modelUsage entry that cost the most (the main model; helpers like Haiku cost less).
+# Input: the one result object (--output-format json) or the event stream (stream-json, RA_REPLY_TEXTS=1),
+# whose last "result" event is that same object; no result at all prints nothing (the caller's error).
+# "texts" (RA_REPLY_TEXTS=1 only): the text of every assistant message of the turn, in order; subagents'
+# messages (parent_tool_use_id set) are left out.
 claude_chat_json() {
-  jq -c '{session_id, text: .result, error: (if .is_error then (.result // .subtype) else null end),
+  jq -nc '[inputs | objects] as $ev
+    | ([$ev[] | select(.type == "assistant" and .parent_tool_use_id == null)
+        | .message.content[]? | select(.type == "text") | .text | select(. != "")]) as $texts
+    | [$ev[] | select(.type == "result" or (has("type") | not))] | last | objects
+    | {session_id, text: .result, error: (if .is_error then (.result // .subtype) else null end),
       metrics: {
         model: (if (.modelUsage | type) == "object" then
                   (.modelUsage | to_entries | max_by(.value.costUSD // 0) | .key?) else null end),
@@ -183,6 +194,7 @@ claude_chat_json() {
         usage: ((.usage // {}) as $u | {input_tokens: $u.input_tokens, output_tokens: $u.output_tokens,
           cache_read_input_tokens: $u.cache_read_input_tokens,
           cache_creation_input_tokens: $u.cache_creation_input_tokens})}}
+    | if $ENV.RA_REPLY_TEXTS == "1" then . + {texts: $texts} else . end
     | if (.error // "" | test("hit your .*limit|usage limit reached"; "i")) then
         . + {limited: true, resets: ([.error | capture("resets? (?<r>.+?)\\.?$"; "i") | .r] | first)}
       else . end'

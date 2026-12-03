@@ -128,7 +128,9 @@ class GitJobTest(unittest.TestCase):
                 if reply == LIMITED:
                     return json.dumps({"session_id": "s", "text": "", "error": "usage limit reached",
                                        "limited": True}) + "\n", ""
-                return json.dumps({"session_id": f"s{len(test.calls)}", "text": reply, "error": None}) + "\n", ""
+                # A dict step: the provider_chat line's fields (e.g. {"text", "texts"}, RA_REPLY_TEXTS).
+                fields = reply if isinstance(reply, dict) else {"text": reply}
+                return json.dumps({"session_id": f"s{len(test.calls)}", "error": None, **fields}) + "\n", ""
         return FakePopen
 
     def run_job(self, **extra):

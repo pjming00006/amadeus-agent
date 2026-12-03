@@ -9,7 +9,8 @@ A sync turn merged `{BASE_REF}` into the branch: merge commit `{MERGE}`{LATER}. 
 - `git diff {MERGE}^2 {MERGE}`: how the result differs from `{BASE}` (should be the branch's own change).
 - Both sides keep their intent; nothing from either side was dropped or half-applied; no conflict
   markers are left; nothing unrelated was changed.
-- `make validate` (or the repo's documented check) passes.
+- The repo's check: the runner ran it after the sync turn: {VALIDATE}. Run `make validate` again only
+  if the resolution makes you doubt that, in the foreground.
 
 Merge check now: {CHECK}
 An unresolved conflict with `{BASE_REF}` is a blocker. Earlier review findings about the change itself

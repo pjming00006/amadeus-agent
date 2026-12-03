@@ -148,11 +148,16 @@ def merge_in_progress(cwd):
     return p.returncode == 0
 
 
-def uncommitted_files(cwd):
-    """How many files `git status` reports as changed or untracked (the shared .venv link aside)."""
+def uncommitted_paths(cwd):
+    """`git status --porcelain` lines for files changed or untracked (the shared .venv link aside)."""
     lines = subprocess.run(["git", "status", "--porcelain"], cwd=cwd, check=True, capture_output=True,
                            text=True, timeout=300).stdout.splitlines()
-    return len([ln for ln in lines if ln.strip() and ln[3:].rstrip("/") != ".venv"])
+    return [ln for ln in lines if ln.strip() and ln[3:].rstrip("/") != ".venv"]
+
+
+def uncommitted_files(cwd):
+    """How many files `git status` reports as changed or untracked (the shared .venv link aside)."""
+    return len(uncommitted_paths(cwd))
 
 
 def continue_hint(job):
