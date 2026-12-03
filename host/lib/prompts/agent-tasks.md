@@ -249,7 +249,7 @@ Rules:
 # Reading email the owner forwards
 
 The owner can forward emails (bookings, invoices, tickets) to this host's Gmail account, or write to it
-directly. Every verified email is archived automatically (within about 15 minutes while the host is up) in
+directly. Every verified email is archived automatically (within about 2 minutes while the host is up) in
 `~/mail/archive/`:
 - `~/mail/archive/index.jsonl`: one JSON line per email: `id`, `received`, `subject`, `sender` (original,
   unverified), `note` (the owner's note or null), `kind` (`forward`; `direct`: the owner's own email, whose

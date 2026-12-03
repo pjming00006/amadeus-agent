@@ -69,7 +69,7 @@ JOBS_UNIT=remote-agent-jobs.service
 JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
 # Weekly scheduled-task health report by email (lib/tracing/task_report.py, as the agent user, no LLM).
 REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
-# Forwarded-email archive (root: `ra-mail archive` every 15 min + after boot, no LLM). Noted forwards
+# Forwarded-email archive (root: `ra-mail archive` every 2 min + after boot, no LLM). Noted forwards
 # go to MAIL_TURNS (root:agent 0750) for the chat bridge (lib/chat/mail_turns.py).
 MAIL_UNITS=(remote-agent-mail-archive.service remote-agent-mail-archive.timer)
 MAIL_TURNS=/srv/agent/mail-turns

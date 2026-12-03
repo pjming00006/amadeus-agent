@@ -1342,7 +1342,7 @@ Locked down like ra-email:
 
 ### Archive and notes (automatic)
 
-You don't have to ask. Every 15 minutes while the host is up, and 2 minutes after it boots,
+You don't have to ask. Every 2 minutes while the host is up, and 2 minutes after it boots,
 `remote-agent-mail-archive.timer` runs `ra-mail archive` (as root, no LLM):
 
 - **Every verified forward is archived** in `~agent/mail/archive/YYYY-MM/<ID>/`: `email.md` (what `show`
@@ -1404,7 +1404,7 @@ You don't have to ask. Every 15 minutes while the host is up, and 2 minutes afte
    access, and paste back the whole `http://127.0.0.1:8765/?...` URL from the address bar. It refuses a token
    whose granted scopes aren't exactly `gmail.modify`, and doesn't touch ra-email's token.
 4. **Test:** forward any email from your own address to the bot's address, then `sudo ra-mail list` and
-   `sudo ra-mail show ID`. Within 15 minutes the timer archives it (`ls ~agent/mail/archive/`;
+   `sudo ra-mail show ID`. Within 2 minutes the timer archives it (`ls ~agent/mail/archive/`;
    `sudo systemctl start remote-agent-mail-archive.service` runs it now).
 
 If it fails with `invalid_grant`, the token was revoked or expired (often: the app was still in *Testing*):

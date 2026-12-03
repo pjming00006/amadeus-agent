@@ -1572,6 +1572,49 @@ class ArchiveTest(Base):
         self.assertEqual([r["id"] for r in self.index()], ["m1", "m2"])
         self.assertEqual(len(self.spooled()), 2, "one turn per run")
 
+    def archive_lines(self):
+        p = pathlib.Path(rm.path("mail.log"))
+        lines = [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+        return [r for r in lines if r.get("event") == "archive"]
+
+    def test_empty_runs_leave_no_mail_log_line(self):
+        """Every 2 min: a run that did nothing writes no mail.log line, but is still traced; any count or a
+        failure is logged as before."""
+        self.gmail.add("m1", make_raw(), date=(self.NOW - 60) * 1000)
+        self.first_run()
+        [line] = self.archive_lines()
+        self.assertEqual((line["archived"], line["failed"]), (1, False))
+
+        with mock.patch.object(rm, "trace", wraps=rm.trace) as traced:
+            text, ok = self.archive(self.NOW + 120)
+        self.assertTrue(ok, text)
+        self.assertIn("Archived 0 emails", text)
+        self.assertEqual(len(self.archive_lines()), 1, "an empty run isn't logged")
+        self.assertEqual(traced.call_args.kwargs["archived"], 0, "but still traced")
+        self.assertTrue(rm.archive_run_empty({"archived": 0, "turn": None, "failed": False, "turns": {}}))
+        for key, value in (("labeled", 1), ("unlabeled", 1), ("turn", "x.json"), ("failed", True),
+                           *((k, 1) for k in rm.ARCHIVE_COUNTS)):
+            self.assertFalse(rm.archive_run_empty({key: value}), key)
+
+        self.gmail.add("m2", make_raw(), date=(self.NOW + 100) * 1000)
+        real = self.gmail.__call__
+
+        def down(method, url, data, headers):
+            if "/m2?" in url:
+                raise rm.Failed("can't reach gmail.googleapis.com: timed out")
+            return real(method, url, data, headers)
+        with mock.patch.object(rm, "http_request", down), \
+                mock.patch.object(rm, "trace", wraps=rm.trace) as traced:
+            text, ok = self.archive(self.NOW + 240)
+        self.assertFalse(ok)
+        line = self.archive_lines()[-1]
+        self.assertEqual((line["archived"], line["failed"]), (0, True), "a failed run is logged with no counts")
+        self.assertEqual(traced.call_args.kwargs["archived"], 0)
+
+        self.archive(self.NOW + 360)
+        line = self.archive_lines()[-1]
+        self.assertEqual((len(self.archive_lines()), line["archived"], line["failed"]), (3, 1, False))
+
 
 class SetupTest(Base):
     def run_setup(self, answers, granted=None, token_resp=None, mangle=lambda u: u):
