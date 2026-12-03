@@ -23,7 +23,9 @@ and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7
 ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
 may only list. Both checks read root's record of the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting
-RA_TASK_KIND doesn't get around them.
+RA_TASK_KIND doesn't get around them, and calling the Lambda directly doesn't either: create, followup and
+move go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
+kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
 
 chats: the chats the bot knows (the owner's private chat, groups the host has seen a turn in, chats tasks deliver
 to), with titles and how many tasks deliver to each; "current": the chat this turn is in. Read-only.
@@ -78,6 +80,7 @@ NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and report
 NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
 NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks. Suggest it to the owner instead."
+SIGNED = ("create", "followup", "move")  # ra_common.signed.SIGNED_ACTIONS
 NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
            "so it only works in a Telegram turn.")
 
@@ -164,8 +167,7 @@ def main():
         if not chat_id:
             sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
-                   account=task_account("auto"), origin_kind=os.environ.get("RA_TASK_KIND") or None,
-                   **{"in": a.in_})
+                   account=task_account("auto"), **{"in": a.in_})
     elif a.action == "cancel":
         req["id"] = a.id
     elif a.action == "move":
@@ -178,6 +180,11 @@ def main():
     if a.action in ("create", "followup", "move") and os.environ.get("RA_CONV_ID"):
         req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
 
+    if a.action in SIGNED:
+        # Root signs it, with this turn's recorded kind as origin_kind; the Lambda refuses it unsigned.
+        req, problem, refused = turn_record.sign("task", req)
+        if problem:
+            return refuse(a.action, f"Not signed by root: {problem}", "unsigned" if refused else "sign_failed")
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
