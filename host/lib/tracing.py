@@ -181,9 +181,11 @@ def write_turn(*args, **kwargs):
 
 # ---- agent-side action events (tg-send; root tools write their own) ------------------------------
 
-def write_action(tool, action, outcome, reason=None, **meta):
-    """An action event written as the agent user (to turns/, so it can be forged: "writer": "agent")."""
-    return append("turns", {"v": V, "ts": stamp(), "trace_id": current_trace_id(), "type": "action",
+def write_action(tool, action, outcome, reason=None, trace_id=None, **meta):
+    """An action event written as the agent user (to turns/, so it can be forged: "writer": "agent").
+    trace_id: the caller's own (e.g. lib/pr_sync.py's scans), else RA_TRACE_ID."""
+    return append("turns", {"v": V, "ts": stamp(), "trace_id": valid_trace_id(trace_id) or current_trace_id(),
+                            "type": "action",
                             "writer": "agent", "tool": tool, "action": action, "outcome": outcome,
                             "reason": reason, "meta": meta})
 

@@ -146,8 +146,9 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs;
                             lib/dev_job_sync.py: fresh-base checks, sync turns (lib/dev-job-sync.md), merge-only
                             reviews (lib/review-merge.md), final check, sync jobs;
-                            lib/pr_sync.py: open agent/* PRs that newly conflict -> one card with Sync buttons,
-                            checked after every job and at bridge start, never on a timer)
+                            lib/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
+                            oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
+                            checked on GitHub webhook rescans and at bridge start, never at job end or on a timer)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
@@ -218,6 +219,8 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             restarts.py: the /deploy overview's restart forecast from the changed files;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
+                            github_webhook.py: POST /github (HMAC with a Lambda-only secret, allowlisted repos)
+                            -> one coalesced, delayed "pr_rescan" on the chat queue (no wake), lib/pr_sync.py;
                             activity.py (+ activity_event.py, the host's schema copy): every tap/command -> S3
                             (activity.tf: the Lambda puts, the host role only lists/reads; CALLBACKS in handler.py)
 ```

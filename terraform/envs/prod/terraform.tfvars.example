@@ -64,3 +64,7 @@ github_repo     = "owner/remote-agent"
 # The GitHub account the agent may ask for new private repos in (sudo ra-repo, approved in Telegram;
 # README: "New GitHub repos"). Default: the owner part of github_repo.
 # github_owner = "owner"
+
+# Repos whose GitHub webhook may ask the host to re-check open agent PRs for conflicts (README: "PRs that
+# start to conflict"; then `make github-webhook REPO=owner/name` per repo). Default: github_repo only.
+# github_webhook_repos = ["owner/remote-agent", "owner/other-repo"]

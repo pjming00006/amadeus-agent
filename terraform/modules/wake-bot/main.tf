@@ -54,6 +54,8 @@ resource "aws_lambda_function" "bot" {
       REPO_PROPOSALS_PATH = local.repo_proposals_path
       # The owner's activity log (activity.tf, src/activity.py).
       ACTIVITY_BUCKET = aws_s3_bucket.activity.id
+      # Repos whose GitHub webhook may queue a PR conflict rescan (src/github_webhook.py).
+      GITHUB_WEBHOOK_REPOS = join(",", var.github_webhook_repos)
     }
   }
 

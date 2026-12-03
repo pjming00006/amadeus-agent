@@ -1,5 +1,5 @@
 output "url" {
-  description = "Function URL base (append telegram or shortcut)."
+  description = "Function URL base (append telegram, shortcut or github)."
   value       = aws_lambda_function_url.bot.function_url
 }
 
@@ -20,4 +20,9 @@ output "activity_bucket" {
 
 output "function_name" {
   value = aws_lambda_function.bot.function_name
+}
+
+output "github_webhook_repos" {
+  description = "Repos whose GitHub webhook the bot accepts (comma-separated; make github-webhook checks REPO against it)."
+  value       = join(",", var.github_webhook_repos)
 }
