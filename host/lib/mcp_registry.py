@@ -42,6 +42,11 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   downloads     {"<name>": {"arm64": {"url": "https://...zip", "sha256": "..."}, "x64": {...}}}: a
                 pinned zip (e.g. a browser build), sha256-checked, unpacked once per hash into
                 /opt/ra-mcp/downloads/ and linked as {downloads}/<name> (its single top folder dropped)
+  chromium_sandbox  "{downloads}/<name>/<path>": the server runs this Chromium with its own sandbox on (also in
+                args). Install loads an AppArmor profile that lets exactly that binary create user namespaces
+                (Ubuntu's kernel.apparmor_restrict_unprivileged_userns=1, like Ubuntu's own chrome profile),
+                and the drop-in allows what its namespace sandbox needs and nothing more:
+                RestrictNamespaces=user pid net, SystemCallFilter=chroot seccomp (CHROMIUM_SANDBOX_UNIT)
   apt           Ubuntu packages the server needs (shared libraries, fonts), installed by root
   unit          extra systemd settings for its unit, from a fixed list (UNIT_SETTINGS): limits
                 (CPUQuota, TasksMax, MemoryHigh), more IPAddressDeny ranges, SystemCallErrorNumber
@@ -106,11 +111,18 @@ UNIT_SETTINGS = {
     "SystemCallErrorNumber": re.compile(r"^(EPERM|EACCES|ENOSYS)$"),
 }
 
+# What Chromium's namespace sandbox needs beyond the template (strace of chrome-headless-shell 159): its zygote
+# and renderers clone into new user, PID and network namespaces, chroot into an empty dir and install their
+# own seccomp-bpf filters. Only for a server with "chromium_sandbox" (mcp_runtime.dropin_text).
+CHROMIUM_SANDBOX_UNIT = ("RestrictNamespaces=user pid net", "SystemCallFilter=chroot seccomp")
+CHROMIUM_SANDBOX_RE = re.compile(r"^\{downloads\}/([a-z][a-z0-9-]{0,30})/((?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*"
+                                 r"[A-Za-z0-9_][A-Za-z0-9._-]*)$")
+
 COMMON_KEYS = {"name", "description", "enabled", "runtime", "tools", "providers", "accounts",
                "startup_timeout_sec", "source", "notes", "_comment"}
 LOCAL_KEYS = {"package", "version", "integrity", "bin", "args", "transport", "port", "env",
               "secrets", "executables", "memory_max", "state", "python", "extras", "omit", "with",
-              "host_lib", "downloads", "apt", "unit", "outbox"}
+              "host_lib", "downloads", "apt", "unit", "outbox", "chromium_sandbox"}
 REMOTE_KEYS = {"url", "headers"}
 
 
@@ -307,8 +319,23 @@ def download_specs(entry):
     return out
 
 
+def chromium_sandbox_target(entry):
+    """(download name, path inside it) of a server's "chromium_sandbox", or None; raises RegistryError."""
+    v = entry.get("chromium_sandbox")
+    if v is None:
+        return None
+    m = CHROMIUM_SANDBOX_RE.match(v) if isinstance(v, str) else None
+    if not m or ".." in v.split("/"):
+        raise RegistryError("chromium_sandbox: \"{downloads}/<name>/<path to the Chromium executable>\"")
+    if m.group(1) not in (entry.get("downloads") or {}):
+        raise RegistryError(f"chromium_sandbox: no download named {m.group(1)!r}")
+    if v not in (entry.get("args") or []):
+        raise RegistryError("chromium_sandbox: the same path must be in args (the Chromium the server runs)")
+    return m.group(1), m.group(2)
+
+
 def extra_errors(entry, directory, root=RA_ROOT):
-    """with, host_lib, downloads, apt, unit (docstring above)."""
+    """with, host_lib, downloads, chromium_sandbox, apt, unit (docstring above)."""
     errs = []
     if "with" in entry:
         if entry.get("runtime") != "python":
@@ -334,6 +361,10 @@ def extra_errors(entry, directory, root=RA_ROOT):
             download_specs(entry)
         except RegistryError as e:
             errs.append(str(e))
+    try:
+        chromium_sandbox_target(entry)
+    except RegistryError as e:
+        errs.append(str(e))
     apt = entry.get("apt", [])
     if not _strings(apt) or not all(APT_RE.match(p) for p in apt):
         errs.append("apt: a list of Ubuntu package names")
@@ -558,7 +589,8 @@ def normalize(entry, directory, root=RA_ROOT):
         s.setdefault("python", None)
         for k, v in (("args", []), ("env", {}), ("secrets", []), ("executables", []),
                      ("memory_max", DEFAULT_MEMORY), ("state", False), ("with", []), ("host_lib", []),
-                     ("downloads", {}), ("apt", []), ("unit", {}), ("outbox", False)):
+                     ("downloads", {}), ("apt", []), ("unit", {}), ("outbox", False),
+                     ("chromium_sandbox", None)):
             s.setdefault(k, v)
     return s
 

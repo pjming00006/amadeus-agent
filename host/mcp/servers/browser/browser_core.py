@@ -13,6 +13,12 @@ Safety, in layers:
 - check_url() refuses anything but http(s) URLs to public-looking hosts before navigating, and
   browser_open resolves the host first for a clear message; request_refusal() aborts
   non-http(s) and private-literal subrequests, media, and non-GET navigations to checkout/login URLs.
+- Chromium's own sandbox is on (chromium_sandbox=True): renderers run in their own user, PID and network
+  namespaces (no files, no loopback, no network of their own) under seccomp-bpf. The unit allows exactly that
+  (server.json "chromium_sandbox": an AppArmor userns profile for the pinned binary plus RestrictNamespaces=
+  user pid net, chroot, seccomp; lib/mcp_apparmor.py). sandbox_problem() checks every start that it really is
+  on (renderers in nested namespaces with a seccomp filter, no sandbox-off flag anywhere); otherwise the
+  browser closes and every tool refuses (SANDBOX_OFF), loudly in the journal.
 - A fresh, non-persistent context per browser start: no cookies kept, downloads refused, service
   workers blocked, no extensions. Chromium stops after IDLE_CLOSE_SEC without calls.
 - field_refusal() / click_refusal(): no typing into password, card or login fields, no clicks on
@@ -74,6 +80,17 @@ CHROMIUM_ARGS = [
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--renderer-process-limit=2", "--js-flags=--max-old-space-size=256",
 ]
+
+# Flags that switch Chromium's sandbox (or the process split it relies on) off: never passed, and a launched
+# process tree that has one fails sandbox_problem().
+SANDBOX_OFF_FLAGS = ("--no-sandbox", "--disable-setuid-sandbox", "--disable-namespace-sandbox",
+                     "--disable-seccomp-filter-sandbox", "--no-zygote", "--single-process", "--in-process-gpu",
+                     "--disable-gpu-sandbox")
+SANDBOX_WAIT_SEC = 5  # how long sandbox_problem() may wait for the first renderer after a start
+SANDBOX_OFF = ("The browser is off: Chromium's own sandbox isn't active ({why}), so it won't open pages without "
+               "it. Tell the owner (docs/MCP.md, Browser, \"Chromium sandbox\"); don't work around it with "
+               "another tool that renders pages.")
+NO_RENDERER = "no renderer process found"
 
 CONTEXT_OPTIONS = {"accept_downloads": False, "service_workers": "block", "viewport": VIEWPORT, "locale": "en-US",
                    "java_script_enabled": True, "ignore_https_errors": False, "permissions": []}
@@ -523,6 +540,74 @@ def render_links(snap_url, links, boundary):
     return "\n".join(lines)
 
 
+# --- Chromium's sandbox -----------------------------------------------------------------------
+
+def _proc_entry(d):
+    """(ppid, seccomp mode, NSpid depth, argv) of one /proc/<pid>, or None if it's gone or unreadable."""
+    try:
+        status = (d / "status").read_text()
+        argv = (d / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+    try:
+        ppid = int(fields.get("PPid", "0").strip())
+        seccomp = int(fields.get("Seccomp", "-1").strip())
+    except ValueError:
+        return None
+    depth = len(fields.get("NSpid", "").split())
+    # Chromium rewrites its children's command lines into one space-separated string (setproctitle): split
+    # every argument on whitespace too (a flag found inside another argument only ever fails closed).
+    return ppid, seccomp, depth, [w for a in argv for w in a.decode(errors="replace").split()]
+
+
+def sandbox_problem(root_pid, proc="/proc"):
+    """Why Chromium's sandbox isn't active in the processes under root_pid (this server: Playwright's driver,
+    Chromium and its children), or None. Reads /proc only: Seccomp and NSpid in status need no ptrace access,
+    and the unit's ProtectProc=invisible still shows Chromium's children (their user namespaces belong to the
+    unit's user). If they ever weren't visible, this finds no renderer and fails closed. Checks:
+    - no process in the tree was started with a sandbox-off flag (SANDBOX_OFF_FLAGS);
+    - there is at least one renderer (--type=renderer) and every renderer has a seccomp filter (Seccomp: 2)
+      and sits in a PID namespace of its own (NSpid has 2+ entries): the namespace sandbox plus seccomp-bpf.
+    NO_RENDERER while no renderer runs yet (the caller waits a moment and asks again)."""
+    proc = pathlib.Path(proc)
+    entries = {}
+    for d in proc.iterdir():
+        if d.name.isdigit():
+            e = _proc_entry(d)
+            if e is not None:
+                entries[int(d.name)] = e
+    children = collections.defaultdict(list)
+    for pid, (ppid, *_rest) in entries.items():
+        children[ppid].append(pid)
+    tree, todo = [], list(children.get(root_pid, []))
+    while todo:
+        pid = todo.pop()
+        tree.append(pid)
+        todo += children.get(pid, [])
+    renderers = 0
+    for pid in tree:
+        _, seccomp, depth, argv = entries[pid]
+        off = [a for a in argv[1:] if a.split("=", 1)[0] in SANDBOX_OFF_FLAGS]
+        if off:
+            return f"process {pid} was started with {off[0]}"
+        if "--type=renderer" in argv:
+            renderers += 1
+            if seccomp != 2:
+                return f"renderer {pid} has no seccomp filter"
+            if depth < 2:
+                return f"renderer {pid} is not in a PID namespace of its own"
+    return None if renderers else NO_RENDERER
+
+
+def launch_args(args=CHROMIUM_ARGS):
+    """The Chromium flags to launch with; refuses one that turns its sandbox off."""
+    off = [a for a in args if a.split("=", 1)[0] in SANDBOX_OFF_FLAGS]
+    if off:
+        raise Refused(SANDBOX_OFF.format(why=f"{off[0]} is in the launch flags"))
+    return list(args)
+
+
 # --- the session -----------------------------------------------------------------------------
 
 async def default_launcher():
@@ -570,8 +655,11 @@ class BrowserSession:
     """One Chromium, one context, one tab, shared by every client; calls run one at a time."""
 
     def __init__(self, chromium, outbox, launcher=default_launcher, proxy_starter=start_proxy,
-                 clock=time.monotonic, resolver=resolve_refusal, home_line=None, home_proxy_starter=start_home_proxy):
+                 clock=time.monotonic, resolver=resolve_refusal, home_line=None, home_proxy_starter=start_home_proxy,
+                 sandbox_check=None):
         self.chromium = chromium
+        # sandbox_problem() for this process's tree; tests pass their own.
+        self.sandbox_check = sandbox_check or (lambda: sandbox_problem(os.getpid()))
         self.outbox = pathlib.Path(outbox) if outbox else pathlib.Path(tempfile.gettempdir()) / "ra-browser-shots"
         self.launcher = launcher
         self.proxy_starter = proxy_starter
@@ -599,6 +687,7 @@ class BrowserSession:
         if self.page is not None and not self.page.is_closed():
             return self.page
         await self.close()
+        args = launch_args()
         self.home = tempfile.mkdtemp(prefix="ra-browser-home-")  # PrivateTmp: gone with the service
         self.proxy, port = self.proxy_starter(self.refusals)
         self.busy_mark = 0
@@ -606,7 +695,7 @@ class BrowserSession:
         env = {"HOME": self.home, "XDG_CONFIG_HOME": self.home, "XDG_CACHE_HOME": self.home,
                "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": self.home}
         self.browser = await self.pw.chromium.launch(
-            executable_path=self.chromium, headless=True, chromium_sandbox=False, args=CHROMIUM_ARGS,
+            executable_path=self.chromium, headless=True, chromium_sandbox=True, args=args,
             proxy={"server": f"http://127.0.0.1:{port}"}, env=env, downloads_path=None,
             timeout=PAGE_TIMEOUT_MS)
         self.context = await self.browser.new_context(**CONTEXT_OPTIONS)
@@ -614,10 +703,25 @@ class BrowserSession:
         await self.context.route("**/*", self._route)
         self.context.on("page", self._on_page)
         self.page = await self.context.new_page()
+        await self._check_sandbox()
         if self.idle_task is None or self.idle_task.done():
             self.idle_task = asyncio.get_running_loop().create_task(self._idle_loop())
-        log("Chromium started")
+        log("Chromium started, its sandbox is on (renderers: own namespaces + seccomp-bpf)")
         return self.page
+
+    async def _check_sandbox(self):
+        """Before the first page: Chromium's sandbox must be on (sandbox_problem()), else close it and refuse."""
+        await self.page.evaluate("1")  # the tab's renderer is running
+        deadline = self.clock() + SANDBOX_WAIT_SEC
+        while True:
+            why = await asyncio.to_thread(self.sandbox_check)
+            if why != NO_RENDERER or self.clock() >= deadline:
+                break
+            await asyncio.sleep(0.25)
+        if why:
+            log(f"SANDBOX OFF: {why}. Chromium closed; every tool refuses until it's fixed (docs/MCP.md)")
+            await self.close()
+            raise Refused(SANDBOX_OFF.format(why=why))
 
     async def close(self):
         for obj, how in ((self.context, "close"), (self.browser, "close"), (self.pw, "stop")):
@@ -698,6 +802,9 @@ class BrowserSession:
                 msg = clean_line(str(e).split("\n", 1)[0], 300)
                 if self.browser is None:
                     await self.close()
+                    if "No usable sandbox" in str(e):  # Chromium's own check (AppArmor profile or unit missing)
+                        log("SANDBOX OFF: Chromium found no usable sandbox (is the AppArmor profile loaded?)")
+                        return SANDBOX_OFF.format(why="Chromium found no usable sandbox at launch")
                     return f"Couldn't start the browser: {msg}"
                 if self.page is None or self.page.is_closed() or re.search(r"crash|closed|disconnected", msg, re.I):
                     await self.close()
