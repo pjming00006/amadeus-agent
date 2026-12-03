@@ -70,6 +70,7 @@ class WebhookTest(unittest.TestCase):
         for name in ("_hits", "_refused"):
             getattr(gw, name).clear()
         gw._last_rescan.clear()
+        h._secret_rechecked.clear()
         p = mock.patch.object(gw.activity, "record", lambda *a, **k: self.records.append(a))
         p.start()
         self.addCleanup(p.stop)
@@ -124,6 +125,12 @@ class WebhookTest(unittest.TestCase):
         stale = iter(["old-secret"])
         self.h.secret = lambda name: next(stale, SECRET)
         self.assertEqual(self.post(push())["statusCode"], 202)
+
+    def test_bad_signature_flood_rereads_the_secret_once(self):
+        for _ in range(5):
+            self.assertEqual(self.post(push(), signature=sign(b"other body"))["statusCode"], 401)
+        self.assertEqual(self.secret_reads, ["github-webhook-secret"] * 6)  # 5 cached reads + 1 re-read
+        self.assertEqual(len(self.h._secret_rechecked), 1)
 
     def test_no_secret_yet_is_not_setup(self):
         self.secrets = {}

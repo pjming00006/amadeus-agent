@@ -103,6 +103,10 @@ lam = boto3.client("lambda")
 sqs = boto3.client("sqs")
 
 _secrets = {}
+_secret_read_at = {}  # name -> monotonic time of the SSM read behind _secrets[name]
+_secret_rechecked = {}  # name -> monotonic time of the last re-read after a mismatch
+SECRET_TTL = 300  # a warm environment reads a secret again after 5 min: a rotated-out one stops working
+SECRET_RECHECK_SECONDS = 30  # at most one mismatch re-read per secret per 30 s: a flood can't drive SSM calls
 _webhook_checked = False  # ensure_webhook() asked for in this execution environment
 FUNCTION_ARN = ""  # set per invocation; scheduled tasks target this function
 
@@ -117,11 +121,29 @@ def ssm_value(name, decrypt=True):
         return None
 
 
+def _clock():
+    return time.monotonic()
+
+
 def secret(name):
-    """SSM SecureString value under SECRETS_PREFIX, cached for the life of the execution environment."""
-    if name not in _secrets:
+    """SSM SecureString value under SECRETS_PREFIX, cached for SECRET_TTL seconds per execution environment."""
+    now = _clock()
+    if name not in _secrets or now - _secret_read_at.setdefault(name, now) >= SECRET_TTL:
         _secrets[name] = ssm_value(f"{SECRETS_PREFIX}/{name}")
+        _secret_read_at[name] = now
     return _secrets[name]
+
+
+def recheck_secret(name):
+    """After a mismatch: secret(name) read again from SSM (a rotation?), or None when it was re-read in the
+    last SECRET_RECHECK_SECONDS. Rate-limited, so a flood of bad requests costs at most one SSM call per window."""
+    now = _clock()
+    last = _secret_rechecked.get(name)
+    if last is not None and now - last < SECRET_RECHECK_SECONDS:
+        return None
+    _secret_rechecked[name] = now
+    _secrets.pop(name, None)
+    return secret(name)
 
 
 def same(a, b):
@@ -129,12 +151,14 @@ def same(a, b):
 
 
 def matches_secret(value, name):
-    """value equals secret(name). On a mismatch the cached secret is dropped and read once more,
-    so a rotated secret (make telegram-setup, make wake-shortcut FLAGS=--rotate) works at once."""
+    """value equals secret(name). On a mismatch the secret is read once more (recheck_secret, rate-limited),
+    so a rotated secret (make telegram-setup, make wake-shortcut FLAGS=--rotate) works at once; a rotated-out
+    one stops working within SECRET_TTL."""
+    if not value:
+        return False
     if same(value, secret(name)):
         return True
-    _secrets.pop(name, None)
-    return same(value, secret(name))
+    return same(value, recheck_secret(name))
 
 
 # --- Host actions ----------------------------------------------------------

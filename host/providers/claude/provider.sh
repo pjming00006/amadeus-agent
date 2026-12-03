@@ -28,9 +28,12 @@ ACCOUNT_CREDENTIALS=.credentials.json
 # shellcheck disable=SC2034 # read by lib/skills.py
 SKILLS_DIR=skills
 
+CLAUDE_RELEASES=https://downloads.claude.ai/claude-code-releases
+CLAUDE_PIN="$(dirname "${BASH_SOURCE[0]}")/cli-pin.json"
+
 provider_install() {
   if ! command -v claude >/dev/null 2>&1; then
-    curl -fsSL https://claude.ai/install.sh | bash
+    claude_install_pinned
   fi
   claude --version
   # Remote Control refuses API-key auth; make sure none leaks in.
@@ -38,6 +41,31 @@ provider_install() {
     echo "warning: ANTHROPIC_API_KEY/AUTH_TOKEN set in shell profile; Remote Control needs subscription login" >&2
   fi
   claude_tool_hooks || echo "warning: couldn't set up the tool trace hooks (non-fatal)" >&2
+}
+
+# First install (or a reinstall after ~/.local/bin/claude is removed): the version pinned in cli-pin.json,
+# its sha256 checked before it runs (scripts/cli-pin.py; README "Agent CLI versions"). As in Anthropic's
+# install.sh, the verified binary then runs `claude install`, which sets up ~/.local/bin/claude. After
+# that Claude Code's own auto-updater keeps it current (it checks its release manifest itself), as
+# Claude Code expects: the pin fixes what a new or rebuilt host starts from, not the running version.
+claude_install_pinned() {
+  local platform version sha tmp rc=0
+  case "$(uname -m)" in
+    aarch64 | arm64) platform=linux-arm64 ;;
+    x86_64 | amd64) platform=linux-x64 ;;
+    *) echo "claude: no pinned build for $(uname -m)" >&2; return 1 ;;
+  esac
+  version=$(cli_pin "$CLAUDE_PIN" version) && sha=$(cli_pin "$CLAUDE_PIN" "$platform") || return 1
+  echo "installing claude $version (pinned, sha256 checked)"
+  tmp=$(mktemp -d)
+  if pinned_download "$CLAUDE_RELEASES/$version/$platform/claude" "$sha" "$tmp/claude"; then
+    chmod 755 "$tmp/claude"
+    (cd "$tmp" && ./claude install "$version") || rc=1
+  else
+    rc=1
+  fi
+  rm -rf "$tmp"
+  return $rc
 }
 
 # Tool trace events (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing"): tool_hook.py on PreToolUse/PostToolUse/

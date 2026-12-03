@@ -508,6 +508,21 @@ ensure_home_line() {
   /usr/local/bin/ra-homeline --install || log "warning: ra-homeline --install reported a problem (see above)"
 }
 
+# No sshd: admin access is SSM only (make shell, the SSM agent needs no sshd) and the security group has no
+# inbound rules, yet Ubuntu enables ssh.socket, which listens on 0.0.0.0:22 and [::]:22. Stop and mask it
+# (and ssh.service), so neither a package upgrade nor socket activation brings it back. Idempotent.
+SSH_UNITS=(ssh.socket ssh.service)
+ensure_no_sshd() {
+  local u state todo=()
+  for u in "${SSH_UNITS[@]}"; do
+    state=$(systemctl is-enabled "$u" 2>/dev/null) || true
+    case "$state" in masked | not-found | "") ;; *) todo+=("$u") ;; esac
+  done
+  [ "${#todo[@]}" -gt 0 ] || return 0
+  systemctl mask --now "${todo[@]}" >/dev/null 2>&1 || log "warning: masking ${todo[*]} failed; sshd may still listen on :22"
+  log "sshd off: masked ${todo[*]} (admin access is SSM only)"
+}
+
 # Swap for peaks: chat sessions + a dev job + Chromium on t4g.medium's 4 GB RAM.
 ensure_swap() {
   if [ ! -f "$SWAPFILE" ]; then
@@ -751,6 +766,7 @@ cmd_install() {
     ln -sf "$tool" "/usr/local/bin/${tool##*/}"
   done
   ensure_swap
+  ensure_no_sshd
   ensure_user
   ensure_apps
   prune_traces

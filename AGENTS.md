@@ -31,6 +31,8 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             the turn trace event, lib/tracing/tracing.py; "texts" with RA_REPLY_TEXTS=1) and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header;
                             ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
+host/providers/<name>/cli-pin.json  the CLI's pinned version + sha256s (scripts/cli-pin.py, make cli-pin; installed
+                            only through common.sh pinned_download; .github/workflows/cli-pin.yml checks weekly)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
 host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_host/mcp_sync.py)
 host/lib/                   generic helpers at the top; the rest in packages (`from chat import telegram_api`,
@@ -237,7 +239,7 @@ tests/                      offline Python tests (fake SQS/Telegram), run by `ma
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
-                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, chromium-pin.sh); ssm-exec.sh is the one way to run a
+                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
                             command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,

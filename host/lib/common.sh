@@ -91,3 +91,27 @@ share_into() {
     fi
   done
 }
+
+# Pinned agent CLIs (README "Agent CLI versions"): each provider's cli-pin.json holds the version and the
+# sha256 of every release file it installs; scripts/cli-pin.py writes it (make cli-pin).
+# cli_pin FILE KEY -> the pinned version (KEY "version") or the sha256 of release file/platform KEY.
+cli_pin() {
+  if [ "$2" = version ]; then
+    jq -er '.version | strings' "$1"
+  else
+    jq -er --arg k "$2" '.sha256[$k] | strings' "$1"
+  fi
+}
+
+# pinned_download URL SHA256 DEST: downloads URL to DEST and keeps it only if its sha256 is SHA256.
+pinned_download() {
+  local url=$1 want=$2 dest=$3 got
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || { echo "no valid pinned sha256 for $url" >&2; return 1; }
+  curl -fsSL --proto '=https' -o "$dest" "$url" || { rm -f "$dest"; echo "download failed: $url" >&2; return 1; }
+  got=$(sha256sum "$dest" | cut -d' ' -f1)
+  if [ "$got" != "$want" ]; then
+    rm -f "$dest"
+    echo "checksum mismatch, not installed: $url (got $got, pinned $want)" >&2
+    return 1
+  fi
+}

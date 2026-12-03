@@ -815,6 +815,8 @@ soon as GitHub publishes them.
   `make validate`: re-lock with the script instead.
 - **GitHub Actions**: pinned by commit SHA; Dependabot moves the SHA and the `# vX` comment together.
 - **Terraform providers** (`.terraform.lock.hcl` in `bootstrap` and `envs/*`): one PR per provider for all of them.
+- **Agent CLIs** (Claude Code, Codex) aren't visible to Dependabot: `.github/workflows/cli-pin.yml` checks their
+  pins weekly and opens one issue when one is behind (see "Agent CLI versions").
 - **Chrome Headless Shell** (the browser MCP server's download) isn't visible to Dependabot:
   `.github/workflows/chrome-pin.yml` checks it weekly against stable Chrome for Testing and opens one issue when
   it's behind (`scripts/chromium-pin.sh` within Playwright's major, docs/MCP.md "Upgrade Playwright and Chromium").
@@ -881,10 +883,36 @@ The work dirs get your non-secret setup as symlinks to the personal one: `CLAUDE
 Logins are never shared or copied. Shared memory (`~/agent-memory`) is the same for both accounts, so
 avoid putting anything there (or in `INSTRUCTIONS.md`) you don't want in a alt-account session.
 
+## Agent CLI versions
+
+The host installs each agent CLI at the version pinned in `host/providers/<name>/cli-pin.json`, with the sha256 of
+every file it downloads; a download that doesn't match is refused (`pinned_download` in `host/lib/common.sh`),
+so nothing unverified runs (no `curl | bash`, no "latest").
+
+- **Claude Code** updates itself: the pin is the version a new or rebuilt host installs (the checked binary runs
+  `claude install <version>`, like Anthropic's install script). After that Claude Code's own auto-updater keeps it
+  current, as Claude Code expects; it checks its release manifest itself. An existing install is left alone.
+- **Codex** doesn't update itself here: the host runs exactly the pinned version. `agentctl install` (every
+  deploy) reinstalls it whenever the installed version differs from the pin, with its `codex-code-mode-host`
+  helper from the same release.
+
+To upgrade (on the laptop or the host, no AWS needed):
+
+```bash
+make cli-pin CLI=codex                 # newest release; or VERSION=0.173.0
+make cli-pin CLI=claude                # the "stable" channel; or VERSION=2.1.332
+make validate                          # then PR, merge, /deploy <sha>
+```
+
+It downloads the release files, checks them against the publisher's own checksums (Claude Code's release
+manifest, GitHub's asset digests) and writes `cli-pin.json`. `.github/workflows/cli-pin.yml` checks the pins
+every Monday and opens one issue when one is behind.
+
 ## Switching agent provider
 
 1. Add `host/providers/<name>/provider.sh` with `provider_install`, `provider_login`,
-   `provider_status` and `provider_serve` (see `claude/` and `codex/`).
+   `provider_status` and `provider_serve` (see `claude/` and `codex/`). Install the CLI at a pinned version
+   (`cli-pin.json` + `pinned_download`, see "Agent CLI versions").
 2. Set `agent_provider = "<name>"` in `terraform.tfvars`.
 3. `make deploy && make login`.
 
@@ -1722,6 +1750,17 @@ agent-tasks create --schedule 'cron(0 9 ? * MON *)' --summary 'Mondays 09:00: ag
 ## Security notes
 
 - The security group has no ingress rules, IMDSv2 is required, and every volume is encrypted.
+- No sshd: admin access is SSM only (`make shell`, Run Command), so `agentctl install` stops and masks
+  `ssh.socket` and `ssh.service` (Ubuntu enables them; nothing listens on port 22 afterwards). The SSM agent
+  doesn't use them. To get sshd back for a one-off, `sudo systemctl unmask --now ssh.socket` in `make shell`
+  (the next deploy masks it again).
+- The wake bot's Function URL is public (callers authenticate with secrets in SSM), so its Lambda has a reserved
+  concurrency (`wake_bot_reserved_concurrency`, default 10): a flood of requests gets 429s instead of running up
+  the bill or the account's Lambda concurrency. A warm Lambda re-reads its secrets every 5 minutes (a rotated-out
+  webhook secret or Shortcut token stops working within 5 min), and after a wrong one at most once per 30 s, so
+  bad requests can't drive SSM calls. Lambda keeps 100 of the account's concurrency unreserved: on an account
+  with a lower limit (`aws lambda get-account-settings`), set `wake_bot_reserved_concurrency = null`.
+- Agent CLIs are installed at a pinned version with a checked sha256 (see "Agent CLI versions").
 - The instance role can read its own S3 bundle and its own `/remote-agent/*` SSM parameters, plus the
   Telegram bot token. The AWS account is shared, and `AmazonSSMManagedInstanceCore` (needed for Session
   Manager and Run Command) allows `ssm:GetParameter` on every parameter in it. So an explicit IAM Deny

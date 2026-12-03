@@ -1,0 +1,7 @@
+{
+  "version": "0.173.0",
+  "sha256": {
+    "codex-aarch64-unknown-linux-musl.tar.gz": "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc",
+    "codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz": "7cfb7a5aa5d80639a0986cb1b4efc12c73468aaf5cf8dbf381c4c1badb60305b"
+  }
+}

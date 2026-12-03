@@ -28,6 +28,11 @@ resource "aws_lambda_function" "bot" {
   memory_size      = 128
   # Covers the async follow-up: waits for "running" (up to 3 min) plus boot time.
   timeout = 300
+  # The Function URL is public (callers authenticate in src/handler.py), so cap how many copies a flood of
+  # requests can run at once: it bounds the bill and keeps the rest of the account's concurrency free.
+  # Over the cap, the URL answers 429 (Telegram and GitHub retry), async invokes wait in Lambda's queue.
+  # -1 = no reservation (shares the account's unreserved pool).
+  reserved_concurrent_executions = var.reserved_concurrency == null ? -1 : var.reserved_concurrency
 
   environment {
     variables = {

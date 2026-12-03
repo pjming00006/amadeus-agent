@@ -2877,7 +2877,7 @@ Everything after that goes through `make deploy`.
 
 | Who / what | Can | Can't |
 |---|---|---|
-| Anyone on the internet | reach the Function URL (gets 401/404) and message the bot (gets "not authorized") | reach the host (no inbound ports) |
+| Anyone on the internet | reach the Function URL (gets 401/404) and message the bot (gets "not authorized") | reach the host (no inbound ports, no sshd: `agentctl install` masks `ssh.socket`/`ssh.service`), run more than `wake_bot_reserved_concurrency` (default 10) copies of the Lambda at once (the rest get 429), make a warm Lambda read its secrets from SSM more than once per 30 s per secret with wrong ones |
 | GitHub (an allowlisted repo's webhook, signed with the Lambda-only webhook secret) | queue a PR conflict rescan of that repo (coalesced, delayed, never wakes the host) | wake the host, run anything, rescan a repo the host has no clone of |
 | Telegram | call `/telegram` with the webhook secret | call `/shortcut` |
 | Your Telegram account (allowlisted) | wake/sleep, chat, create/confirm/cancel tasks, deploy (typed SHA or 🚀 button) | — |
@@ -2912,6 +2912,20 @@ Every SSM read on the host is `/<name>/config`, `/<name>/chat`, `/<name>/host/ar
 `/<name>/secrets/github-*` or the bot token named in the chat config; `tests/test_host_iam.py` keeps the
 host code and the policy in step. The AMI lookup (`/aws/service/canonical/...`) runs in Terraform on the
 laptop or CodeBuild, not on the host.
+
+**Wake bot secrets in a warm Lambda.** `handler.secret()` caches each SSM secret for 5 minutes
+(`SECRET_TTL`), so a rotated-out webhook secret or Shortcut token stops working within 5 minutes of the
+rotation. On a mismatch (`matches_secret`, and the GitHub webhook's signature check) it reads the secret once
+more, so a fresh rotation works at once, but at most once per 30 s per secret (`recheck_secret`): a flood of
+bad requests costs at most one SSM call per window. With the reserved concurrency (`reserved_concurrent_executions`
+in `terraform/modules/wake-bot/main.tf`) that bounds what an anonymous flood on the public URL can cost.
+Long async runs (a `/wake` follow-up, a scheduled task waiting out a shutdown) hold a slot for minutes; over the
+cap Telegram and GitHub retry their webhooks (429) and async invokes wait in Lambda's queue, so 10 leaves room.
+
+**Agent CLIs are pinned.** `provider_install` downloads Claude Code and Codex only at the version in
+`host/providers/<name>/cli-pin.json` and only when the sha256 matches (`pinned_download`, `lib/common.sh`).
+Claude Code keeps its own auto-updater after the first install; Codex is reinstalled at the pin on every
+deploy where it differs. README "Agent CLI versions".
 
 Prompt injection is the main risk, since the agent reads untrusted content. That's why tasks it creates
 need your Confirm tap (the one exception, follow-ups, is bounded and announced instead: a prompt-injected
