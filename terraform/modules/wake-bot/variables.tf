@@ -104,3 +104,14 @@ variable "agent_provider" {
   type        = string
   default     = ""
 }
+
+variable "github_webhook_repos" {
+  description = "owner/name of the repos whose GitHub webhook (POST <url>/github, make github-webhook) may ask the host to re-check its open agent PRs for conflicts (src/github_webhook.py). Anything else is refused before the secret is read. [] = webhook refuses everything."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for r in var.github_webhook_repos : can(regex("^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$", r))])
+    error_message = "Each entry is owner/name, e.g. \"octocat/hello-world\"."
+  }
+}

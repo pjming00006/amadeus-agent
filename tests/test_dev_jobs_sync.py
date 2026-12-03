@@ -11,7 +11,8 @@ a local bare "origin"; fake GitHub, Telegram and agent turns (test_dev_jobs_salv
 - NEEDS DECISION from the sync turn -> needs attention with the questions
 - sync jobs (job["sync"], lib/pr_sync.py): sync turn + merge-only review, "PR #N synced"; clean already ->
   nothing runs
-- every job end runs the PR conflicts check (dev_jobs.check_open_prs)
+- a job's end no longer runs the PR conflicts check (lib/pr_sync.py: GitHub webhook + bridge start; GitJobTest
+  makes pr_sync.scan fail if anything calls it)
 """
 
 import subprocess
@@ -96,7 +97,6 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual(self.sh(self.origin, "rev-list", "--merges", "--count", f"main..{job['branch']}"), "1")
         self.assertTrue(any("merged `main` into this branch" in c for c in self.gh.comments()))
         self.assertIn("Merge, then /deploy.", self.tg.texts()[-1])
-        self.assertEqual(self.scans, ["abcdef"])
 
     def test_no_sync_when_the_base_moved_without_conflicts(self):
         self.steps = [[edit_f("branch version\n", "the change"), self.moves_main("other\n", "g.txt"),
@@ -148,7 +148,6 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertIn("Conflicts: 1 file: f.txt", msg)
         self.assertIn("Not ready to merge", msg)
         self.assertFalse([m for m in self.tg.texts() if "/deploy" in m])
-        self.assertEqual(self.scans, ["abcdef"])
 
     def test_merge_review_findings_need_attention(self):
         self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],

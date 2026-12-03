@@ -31,8 +31,8 @@ Deployment, see lib/dev-job-rules.md); a reply without it is wrapped, never a re
 It never merges, never pushes the default branch and never deploys: the owner
 merges the PR and runs /deploy.
 
-Mergeable: lib/dev_job_sync.py (sync turns against the fresh default branch, "needs attention"); after every
-job, lib/pr_sync.py checks the repo's open agent/* PRs for new conflicts.
+Mergeable: lib/dev_job_sync.py (sync turns against the fresh default branch, "needs attention"). Open agent/* PRs
+that start to conflict later are lib/pr_sync.py's (GitHub webhook + bridge start), not the job's.
 
 Deadline: JOB_TIMEOUT for the whole job (dev + every review and fix round). A timeout or usage limit in
 an agent turn is salvaged before cleanup (Runner.salvage()), and agent-dev --continue starts a job on
@@ -750,16 +750,6 @@ def run_job(job, tg, default_chat):
         runner.cleanup()
         ACTIVE_FILE.unlink(missing_ok=True)
         (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
-    check_open_prs(job, tg, default_chat)
-
-
-def check_open_prs(job, tg, default_chat):
-    """After every job, any outcome: the repo's open agent/* PRs that newly conflict (lib/pr_sync.py). Never raises."""
-    try:
-        import pr_sync  # same directory; lazily, so a bug there can't stop the worker
-        pr_sync.scan(job["repo"], tg, job.get("chat_id") or default_chat)
-    except Exception as e:  # noqa: BLE001
-        log(f"PR conflict check after job {job.get('id')}: {e!r}")
 
 
 def code_hash():

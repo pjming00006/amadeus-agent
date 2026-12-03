@@ -759,9 +759,8 @@ class Bridge(Controls):
             self.delete(receipt)
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return
-        if "reaction" in body:  # kept for the next turn: never a turn, a reply or owner activity
-            self.delete(receipt)
-            return chat_reactions.receive(self, body, save_state)
+        if "reaction" in body or body.get("command") == "pr_rescan":  # never a turn, a reply or owner activity
+            return self.unattended(body, receipt)
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()
         task = body.get("task")
@@ -770,7 +769,7 @@ class Bridge(Controls):
         elif str(body.get("user_id")) in self.allowed:
             with self.cond:
                 self.mark(idle_stop.on_owner(self.marker, int(time.time())))
-        if body.get("command") in ("stay", "idle_new", "go", "retry_job"):  # buttons: answered now
+        if body.get("command") in self.BUTTONS:  # buttons: answered now
             self.button(body, mid, receipt, sent)
             return
         if body.get("file") and text.startswith("/") and command_name(text) == "here":  # /here as a caption
@@ -891,7 +890,7 @@ def main():
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
-    threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # new PR conflicts, start only
+    threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # + webhook rescans
 
     def refresh_allowed():
         # Picks up allowlist changes from `make apply` without a restart.

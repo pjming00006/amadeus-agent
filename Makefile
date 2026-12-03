@@ -154,6 +154,13 @@ email-approval-key: host-ids ## Rotate the webhook secret, then create/rotate th
 github-repo-admin-token: host-ids ## Store the GitHub admin token the wake bot creates approved private repos with
 	$(WAKE) github-repo-admin-token
 
+# Lambda-only SecureString (the host role is denied it): GitHub signs its webhook deliveries with it, and the wake bot
+# then asks the host to re-check that repo's open agent PRs for conflicts (README: "PRs that start to conflict").
+# One secret for every repo; FLAGS=--rotate makes a new one (then update it in every repo's webhook).
+github-webhook: host-ids ## Create the GitHub webhook secret and show the webhook settings for one repo: REPO=owner/name (FLAGS=--rotate)
+	@[ -n "$(REPO)" ] || { echo "usage: make github-webhook REPO=owner/name [FLAGS=--rotate]" >&2; exit 1; }
+	WEBHOOK_REPOS="$(call tf_output,wake_github_webhook_repos)" $(WAKE) github-webhook "$(REPO)" $(FLAGS)
+
 wake-logs: host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
@@ -217,4 +224,4 @@ test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-.PHONY: home-line-setup home-proxy-install home-proxy-uninstall home-proxy-status host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token email-approval-key wake-logs deploy-key deploy-sync deploy-allow deploy-mark lock fmt validate test help
+.PHONY: home-line-setup home-proxy-install home-proxy-uninstall home-proxy-status host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token github-webhook email-approval-key wake-logs deploy-key deploy-sync deploy-allow deploy-mark lock fmt validate test help

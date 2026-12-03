@@ -53,7 +53,8 @@ data "aws_iam_policy_document" "host_chat" {
   # everything outside /<host>/* and the bot token; this named Deny stays as defense in depth. With the
   # webhook secret the host could forge the owner's Telegram taps; with the approval key it could approve
   # its own emails to anyone (ra-email); with the GitHub admin token it could create, change or delete any
-  # of the owner's repos (ra-repo). List a new Lambda-only secret here too.
+  # of the owner's repos (ra-repo); with the GitHub webhook secret it could fake GitHub events (only PR rescans,
+  # but still). List a new Lambda-only secret here too.
   statement {
     sid     = "DenyLambdaOnlySecrets"
     effect  = "Deny"
@@ -77,7 +78,8 @@ data "aws_iam_policy_document" "host_chat" {
 
 locals {
   bot_token_parameter = "/${var.name}/secrets/telegram-bot-token"
-  lambda_only_secrets = ["telegram-webhook-secret", "wake-token", "email-approval-key", "github-repo-admin-token"]
+  lambda_only_secrets = ["telegram-webhook-secret", "wake-token", "email-approval-key", "github-repo-admin-token",
+  "github-webhook-secret"]
 }
 
 resource "aws_iam_role_policy" "host_chat" {
