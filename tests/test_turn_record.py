@@ -384,5 +384,39 @@ class BridgeRecordsTest(unittest.TestCase):
         self.assertIn("couldn't record this read-only turn", str(cm.exception))
 
 
+class BridgeTurnsTest(unittest.TestCase):
+    """bridge_turns/other_turns: the chat bridge's running turns from /proc (agentctl idle-check, ra-sleep)."""
+
+    def spawn(self, **kw):
+        p = subprocess.Popen(["sleep", "60"], **kw)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def test_counts_children_that_lead_their_own_session(self):
+        turn_a, turn_b = self.spawn(start_new_session=True), self.spawn(start_new_session=True)
+        helper = self.spawn()  # like a sudo relay or provider_status check: same session as the bridge
+        pids = [pid for pid, _ in turn.bridge_turns(os.getpid())]
+        self.assertIn(turn_a.pid, pids)
+        self.assertIn(turn_b.pid, pids)
+        self.assertNotIn(helper.pid, pids)
+        self.assertEqual(turn.other_turns(os.getpid(), pid=turn_a.pid), len(pids) - 1, "the caller's own turn")
+        self.assertEqual(turn.other_turns(os.getpid(), pid=helper.pid), len(pids), "not inside any turn")
+
+    def test_no_bridge_no_turns(self):
+        for main in (0, 1, "", "nope", None):
+            self.assertEqual(turn.bridge_turns(main), [], main)
+
+    def test_idle_check_and_ra_sleep_count_them(self):
+        agentctl = (support.ROOT / "host/bin/agentctl").read_text()
+        idle = agentctl[agentctl.index("cmd_idle_check() {"):]
+        idle = idle[:idle.index("\n}\n")]
+        self.assertIn('if [ "$(bridge_turns)" -gt 0 ]; then last=$now; busy=1; fi', idle)
+        self.assertIn("turn.bridge_turns(", agentctl)
+        sleep = (support.ROOT / "host/bin/ra-sleep").read_text()
+        self.assertIn("turn.other_turns(", sleep)
+        self.assertIn('turns=$(other_chat_turns) && [ "$turns" -gt 0 ]', sleep)
+
+
 if __name__ == "__main__":
     unittest.main()

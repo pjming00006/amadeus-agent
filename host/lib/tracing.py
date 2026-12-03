@@ -124,8 +124,9 @@ def metrics_from_reply(stdout):
 
 def turn_event(trace_id, entry, provider, outcome, metrics=None, *, session_id=None, account=None, fallback=False,
                message_chars=None, attachments=0, wall_ms=None, reason=None, role=None, round=None, task_id=None,
-               job_id=None, t=None):
-    """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null."""
+               job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None):
+    """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null. queue_ms,
+    slot_wait_ms, concurrency: the chat bridge's scheduling (Bridge.next_message); null for dev jobs."""
     m = metrics if isinstance(metrics, dict) else {}
     usage = m.get("usage") if isinstance(m.get("usage"), dict) else {}
     return {
@@ -138,6 +139,7 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, session_id=N
         "usage": {k: _int(usage.get(k)) for k in USAGE_KEYS},
         "outcome": outcome if outcome in OUTCOMES else "error", "reason": _str(reason, 40),
         "fallback": bool(fallback), "message_chars": _int(message_chars), "attachments": _int(attachments) or 0,
+        "queue_ms": _int(queue_ms), "slot_wait_ms": _int(slot_wait_ms), "concurrency": _int(concurrency),
     }
 
 
@@ -160,13 +162,14 @@ def reply_outcome(stdout, limited):
 
 def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
     """The chat bridge's turn event. trace: {trace_id, entry, provider, account, fallback, attachments,
-    message_chars, task_id}; started: time.monotonic() before the call."""
+    message_chars, task_id, queue_ms, slot_wait_ms, concurrency}; started: time.monotonic() before the call."""
     trace = trace if isinstance(trace, dict) else {}
     return write_turn(trace.get("trace_id"), trace.get("entry") or "telegram", trace.get("provider"), outcome,
                       metrics_from_reply(stdout), session_id=session_id, account=trace.get("account"),
                       fallback=bool(trace.get("fallback")), message_chars=trace.get("message_chars"),
                       attachments=trace.get("attachments") or 0, reason=reason, task_id=trace.get("task_id"),
-                      wall_ms=int((time.monotonic() - started) * 1000))
+                      queue_ms=trace.get("queue_ms"), slot_wait_ms=trace.get("slot_wait_ms"),
+                      concurrency=trace.get("concurrency"), wall_ms=int((time.monotonic() - started) * 1000))
 
 
 def write_turn(*args, **kwargs):

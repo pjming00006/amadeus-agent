@@ -706,8 +706,8 @@ record:
   take rights away.
 - **Match** (`ra_common/turn.py` `kind_of()`, from `/proc`, never the environment). A caller belongs to the
   turn when the recorded process is the caller or one of its ancestors. For a read-only kind also when the
-  caller is in the same systemd service cgroup (`/system.slice/*.service`): the bridge runs one turn at a time,
-  so a child that detached itself (`setsid`, `nohup`) still counts; the bridge's own calls (the turn's parent is
+  caller is in the same systemd service cgroup (`/system.slice/*.service`): the bridge runs a read-only turn
+  alone (no other turn beside it, `Bridge.pick`), so a child that detached itself (`setsid`, `nohup`) still counts; the bridge's own calls (the turn's parent is
   an ancestor, the turn isn't: owner-tap relays, task-failure emails) don't. Records dir or file not root's, a
   symlink or writable by others: the tools refuse to act (fail closed).
 - **What's refused** in a `jobfail` turn: `ra-email` sending (and every other non-read mode), `ra-drive`
@@ -1797,9 +1797,10 @@ root-only, as before.
 | `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
 | `wall_ms` | wall time of the call measured by the caller (every provider) |
 | `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation. Not yet checked live: on a resumed Codex thread this may be the thread's running total rather than the turn's, so check before summing Codex turns |
-| `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel); reason e.g. `timeout`, `provider_error`, `start_failed` |
+| `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel; reason `new`, or `stopping` when the bridge stopped mid-turn); reason e.g. `timeout`, `provider_error`, `start_failed` |
 | `fallback` | true when this call is the chat-fallback agent after a usage limit (handoff or task fallback) |
 | `message_chars`, `attachments` | length of the prompt the caller sent, files attached (Telegram: 0 or 1) |
+| `queue_ms`, `slot_wait_ms`, `concurrency` | chat bridge turns: ms from the message reaching the bridge to its turn starting (first call of a turn only), the part of that spent waiting for a free slot (the `MAX_TURNS` cap, the task reservation or a read-only turn) rather than for the same chat's earlier turns, and how many turns ran at its start, itself included; null for dev jobs |
 
 The provider.sh maps its CLI's output to these keys in an optional `"metrics"` object on the `provider_chat` line
 (`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
@@ -1815,7 +1816,9 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
-  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `dev_job.check` (the runner's
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `bridge.drain` (tool `bridge`, the
+  bridge stopping: meta `running`, `interrupted`, `chat`, `task` counts and `waited_ms`; reason `interrupted` when a
+  turn was still running; those turns' own events say `aborted` / `stopping`); `dev_job.check` (the runner's
   repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
   `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
   `error`/`no_verdict`) (tool `dev_job`).
@@ -2018,7 +2021,8 @@ sequenceDiagram
   T-->>U: answer
 ```
 
-Inside the bridge, two threads keep commands fast while an agent turn runs (up to 30 min):
+Inside the bridge, a main loop keeps commands fast while agent turns run (up to 30 min each), and two workers
+run turns of different chats at the same time:
 
 ```mermaid
 flowchart LR
@@ -2026,8 +2030,8 @@ flowchart LR
   main -->|"every /command: /new /agent /where /chats /devchat /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   main -->|"after each poll: forwarded-email and<br/>failed-job spools (in memory)"| pending
-  main -.->|"/new: kill the chat's running turn,<br/>drop its waiting messages"| worker
-  pending --> worker["worker thread<br/>one agent turn at a time"]
+  main -.->|"/new: kill that chat's running turn,<br/>drop its waiting messages"| worker
+  pending -->|"pick(): one turn per chat,<br/>at most MAX_TURNS = 2"| worker["workers<br/>(MAX_TURNS threads)"]
   worker -->|"delete, then provider_chat<br/>(own process group)"| tg
 ```
 
@@ -2073,7 +2077,34 @@ flowchart LR
 - Waiting messages stay in SQS (not deleted) and are re-received every 60 s visibility timeout; the bridge
   matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
   still run. A message is deleted just before its turn starts, so a crash mid-turn never replays it.
-- One worker means chat messages run in order and at most one chat turn runs at a time.
+- **Concurrency** (`Bridge.pick`, `telegram_bridge.MAX_TURNS`): each chat is one lane. A chat's turns of every
+  kind (messages, taps, its scheduled tasks) run one at a time in SentTimestamp order, and a newer message never
+  passes an older one of the same chat; different chats run at the same time, at most `MAX_TURNS` (2) turns in
+  all (one constant: 3 is a one-line change once memory allows). Task-kind turns (scheduled tasks, follow-ups,
+  forwarded-email, failed-job and decision turns) use at most `TASK_TURNS` (`MAX_TURNS - 1`) slots, so the
+  last one is always free for an owner's chat. A failed job's investigation (read-only, [Read-only
+  turns](#read-only-turns)) runs alone: it starts only when nothing else runs and nothing starts beside it,
+  because root treats every process in the bridge's service as part of it. Dev jobs stay in their own
+  service, one at a time.
+- **Per-chat state:** the running turns are a map chat → Turn. `/new`, the stay button, `/chats`, the idle
+  notice and albums look only at that chat's turn; commands are still answered at once by the main loop.
+  Chat state (`telegram-chats.json`) is written under one lock by every thread.
+- **Tracing:** each turn event carries `queue_ms`, `slot_wait_ms` and `concurrency` ([Tracing](#tracing));
+  the journal has a "turn started in chat … : n/2 running, waited …" line per turn. `/host` shows the running
+  turns and the waiting messages.
+- **Busy host:** `agentctl idle-check` counts the bridge's running turns (its `provider_chat` children, read from
+  `/proc` by root: `ra_common/turn.py` `bridge_turns`) as activity, and `sudo ra-sleep` refuses while another
+  chat's turn runs (`--force` overrides), like a dev job.
+- **Stopping** (deploy restart, power-off): SIGTERM reaches only the bridge (`KillMode=mixed`). It stops polling
+  and starts nothing new (waiting messages stay in SQS for the next bridge), gives running turns 90 s
+  (`DRAIN_SECONDS`; `TimeoutStopSec=130` covers it with the last SQS poll) and sends "⚠️ Reply interrupted" to
+  each chat whose turn is still running ("Send your message again"; a task runs at its next time).
+  `agentctl install` logs how many turns were running before it restarts the bridge.
+- **Shared files:** two turns may work in the same git checkout or memory file. `agent-tasks.md` tells the
+  agent to run git changes under `flock /tmp/ra-git-<repo>.lock` and retry on `index.lock`, and to re-read a
+  memory file right before a small edit. The CLIs' own account dirs were already shared by Remote Control,
+  bridge turns and dev jobs running side by side; the host's own writes into them are atomic
+  (`codex_ensure_rules`: temp file + rename) or install-time only (`mcp_sync`, skills).
 - Commands are deleted on receipt and answered. `/new <message>` instead stays in SQS as the pending turn
   for `<message>`; if the bridge restarts before it runs, the `/new` is simply done again.
 
@@ -2099,7 +2130,7 @@ flowchart LR
 - The Lambda never touches file bytes; it queues only Telegram's `file_id` and metadata. Telegram's 20 MB
   `getFile` limit is checked there (from the update's size) and again by the bridge while downloading.
 - **Albums:** Telegram sends each photo of an album as its own update with a shared `media_group_id`, which the
-  Lambda passes on. The bridge's worker waits until 1.5 s pass without another photo of that album
+  Lambda passes on. The bridge's worker (holding that chat's lane, so no other worker takes a photo alone) waits until 1.5 s pass without another photo of that album
   (`chat_album.ALBUM_WAIT`), takes the rest of it out of the pending queue and runs one turn: every file saved, one
   `[owner sent a photo: ...]` line each, and the caption (Telegram puts it on just one photo).
 - `host/lib/telegram_files.py` sanitises names (last path component only, no control/bidi characters, no
@@ -2650,9 +2681,11 @@ The agent can power off too, without any EC2 rights: when the owner asks it in c
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
 `agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-github, /usr/local/bin/ra-homeline, /usr/local/bin/ra-turn` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-calendar: [Google Calendar](#google-calendar-ra-calendar); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app); ra-github: [GitHub PR status](#github-pr-status-ra-github)). The script refuses while a dev job runs (the jobs
-worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
+worker's `ACTIVE` file and an active `remote-agent-jobs.service`), or while a chat-bridge turn other than the
+caller's own runs (`ra_common/turn.py` `other_turns`: the bridge's `provider_chat` children, read from `/proc`),
+unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`. Its activity-log
-line imports `ra_common` through the same checked loader block as the other root tools (root-owned, no symlinks,
+line (and that turn count) imports `ra_common` through the same checked loader block as the other root tools (root-owned, no symlinks,
 not group/other-writable), never straight from `/usr/local/lib/remote-agent`.
 
 `/bill` doesn't need the host: the Lambda calls Cost Explorer (`us-east-1`) with `GetCostAndUsage`
@@ -2689,7 +2722,7 @@ flowchart LR
 
 | Service | When it restarts |
 |---|---|
-| `remote-agent-chat` (Telegram bridge) | every deploy; it only interrupts a Telegram reply in progress |
+| `remote-agent-chat` (Telegram bridge) | every deploy; running replies (up to 2) get up to 90 s to finish first (the deploy waits for them), and a chat whose reply is still running then gets "⚠️ Reply interrupted" |
 | `remote-agent-mail-archive.timer` (forwarded-email archive) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-mail`, so the next run uses the new code |
 | `remote-agent-jobs` (dev job worker) | every deploy, unless a job is running: then the worker exits by itself after the job if its code changed |
 | `remote-agent-home-line.path` (browser home line outbox) | (re)enabled on every deploy; its oneshot service runs the root copy `/usr/local/bin/ra-homeline`. `ra-homeline --install` restarts `ra-mcp@browser` only when the home line's drop-in or credential changed |
