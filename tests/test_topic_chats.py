@@ -1,9 +1,9 @@
 """Offline tests: Telegram topic groups.
 
-  - the chat a turn is in ("[Chat: …]", lib/chat_titles.py) and `agent-tasks chats` (tasks.chats_request)
+  - the chat a turn is in ("[Chat: …]", lib/chat/chat_titles.py) and `agent-tasks chats` (tasks.chats_request)
   - `agent-tasks move ID` (tasks.move_request + the owner's Confirm tap): only ever to the chat the request came
     from, and only after the owner's tap under the Lambda's own card
-  - the dev chat (/devchat, lib/dev_chat.py): where dev-job messages go
+  - the dev chat (/devchat, lib/chat/dev_chat.py): where dev-job messages go
 
 Fake Scheduler / Telegram / Lambda. No network, no AWS.
 """
@@ -23,10 +23,10 @@ support.add_wake_bot_src()
 for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED_USER_IDS": "42"}.items():
     os.environ.setdefault(k, v)
 support.stub_boto3()
-import chat_delivery  # noqa: E402
-import chat_titles  # noqa: E402
-import dev_chat  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import chat_delivery  # noqa: E402
+from chat import chat_titles  # noqa: E402
+from chat import dev_chat  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 h = tasks = twt = None
 
@@ -75,18 +75,23 @@ class LambdaBase(unittest.TestCase):
 
         for mod, k, v in ((tasks, "sched", self.sched), (tasks, "TZ_NAME", "America/Los_Angeles"),
                           (tasks, "now_local", lambda: self.now), (h, "telegram_api", api),
-                          (h, "ALLOWED_USER_IDS", {OWNER})):
+                          (h, "ALLOWED_USER_IDS", {OWNER}),
+                          (tasks.email_approval, "approval_key", lambda: support.SIGN_KEY)):
             p = mock.patch.object(mod, k, v)
             p.start()
             self.addCleanup(p.stop)
 
     def create(self, chat_id="42", **req):
-        out = tasks.handle_request(dict({"action": "create", "chat_id": chat_id, "user_id": OWNER,
+        out = self.request(dict({"action": "create", "chat_id": chat_id, "user_id": OWNER,
                                          "prompt": "Summarize the day", "schedule": "cron(0 9 ? * MON-FRI *)",
                                          "summary": "Weekdays 09:00"}, **req))
         self.assertTrue(out["ok"], out)
         tasks.set_state(out["id"], "ENABLED")
         return out["id"]
+
+    def request(self, req):
+        """An agent-tasks request as root signs it (ra_common.signed) -> the Lambda's answer."""
+        return tasks.handle_request(support.signed_task(req, None, self.now.timestamp()))
 
     def task(self, tid):
         return json.loads(self.sched.schedules[tid]["Target"]["Input"])["scheduled_task"]
@@ -95,7 +100,7 @@ class LambdaBase(unittest.TestCase):
         return [e for e in support.LAMBDA_ACTIVITY if action is None or e["action"] == action]
 
     def move(self, tid, chat_id, **extra):
-        return tasks.handle_request(dict({"action": "move", "id": tid, "chat_id": chat_id, "user_id": OWNER,
+        return self.request(dict({"action": "move", "id": tid, "chat_id": chat_id, "user_id": OWNER,
                                           "conv_id": "a1b2c3d4"}, **extra))
 
     def card(self):
@@ -189,7 +194,7 @@ class MoveTest(LambdaBase):
                          ["refused", "refused", "refused", "noop", "refused", "refused"])
 
     def test_a_followup_moves_too_and_a_finished_one_doesnt(self):
-        out = tasks.handle_request({"action": "followup", "chat_id": OWNER, "user_id": OWNER, "in": "2d",
+        out = self.request({"action": "followup", "chat_id": OWNER, "user_id": OWNER, "in": "2d",
                                     "reason": "hotel reply", "prompt": "check mail"})
         fid = out["id"]
         self.assertTrue(self.move(fid, "-1002")["ok"])
@@ -295,7 +300,7 @@ class ChatContextTest(HostBase):
         self.assertEqual(tb.with_now("hello").split("\n")[1], "hello", "no chat: no line")
 
     def test_run_agent_passes_the_chat_line(self):
-        src = (support.LIB / "telegram_bridge.py").read_text()
+        src = (support.LIB / "chat/telegram_bridge.py").read_text()
         self.assertIn("with_now(text, chat_id)", src[src.index("def _run_agent("):src.index("def labeled(")])
 
 
@@ -335,8 +340,10 @@ class AgentTasksTest(HostBase):
                                                              "RA_TRACE_ID": "t_0123456789abcdef"},
                                          b'{"ok": true, "id": "t1a2b"}')
         self.assertEqual(code, 0)
+        stamp = {k: calls[0].pop(k) for k in ("v", "origin_kind", "exp", "nonce", "sig")}  # root's signature
         self.assertEqual(calls, [{"action": "move", "id": "t1a2b", "chat_id": "-1001", "user_id": OWNER,
                                   "conv_id": "a1b2c3d4"}])
+        self.assertEqual((stamp["v"], stamp["origin_kind"]), (1, None))
         ev = trace_events()[before:]
         self.assertEqual([(e["tool"], e["action"], e["outcome"], e["meta"], e["trace_id"]) for e in ev],
                          [("agent-tasks", "tasks.move", "ok", {"task": "t1a2b"}, "t_0123456789abcdef")])
@@ -367,7 +374,7 @@ class AgentTasksTest(HostBase):
         self.assertEqual([c.get("current") for c in chats], [None, True])
 
     def test_instructions_describe_chats_and_move(self):
-        text = (support.LIB / "agent-tasks.md").read_text()
+        text = (support.LIB / "prompts/agent-tasks.md").read_text()
         for want in ("[Chat: private]", "agent-tasks chats", "agent-tasks move ID", "Never refuse",
                      "here is fine", "/devchat"):
             self.assertIn(want, text)
@@ -403,7 +410,7 @@ class DevChatTest(HostBase):
             def start(self):
                 self.run()
 
-        p = mock.patch("bridge_controls.threading.Thread", Now)
+        p = mock.patch("chat.bridge_controls.threading.Thread", Now)
         p.start()
         self.addCleanup(p.stop)
         bridge.command({"chat_id": -1001, "user_id": OWNER}, "/devchat here", "m1", None, 0)
@@ -435,9 +442,9 @@ class DevChatTest(HostBase):
         self.assertEqual(tasks.GONE_SOURCES["job"], "chat", "the Lambda takes the report")
 
     def test_job_messages_pr_cards_and_investigations_use_it(self):
-        import dev_jobs
-        import job_failures
-        import pr_sync
+        from devjobs import dev_jobs
+        from devjobs import job_failures
+        from devjobs import pr_sync
         tg = FakeBotAPI(members={(-1001, 42): "member"})
         dev_chat.save("-1001", "Dev")
         runner = types.SimpleNamespace(job={"id": "ab12cd"}, tg=tg, chat_id=OWNER, owner=OWNER, note=lambda msg: None)

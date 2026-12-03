@@ -1,4 +1,4 @@
-// Preloaded into every node MCP server (node --import, host/lib/mcp_runtime.py): every TCP listen()
+// Preloaded into every node MCP server (node --import, host/lib/mcp_host/mcp_runtime.py): every TCP listen()
 // binds 127.0.0.1, whatever host it asked for (none = all interfaces). Many servers call
 // listen(port) and offer no host option; this keeps them off the network even if a security
 // group rule is ever added. Unix sockets (listen({path})) are left as they are.

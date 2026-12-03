@@ -1,4 +1,4 @@
-"""Dev job queue order (host/lib/dev_jobs.py next_job/queue_order/jobs_ahead): sync jobs (lib/pr_sync.py) run
+"""Dev job queue order (host/lib/devjobs/dev_jobs.py next_job/queue_order/jobs_ahead): sync jobs (lib/devjobs/pr_sync.py) run
 before other queued jobs, oldest first within each group; the running job is never interrupted; /jobs, the
 agent-dev start line and the Sync tap answer show that order."""
 
@@ -13,7 +13,7 @@ from unittest import mock
 import support  # noqa: F401  (host/lib on sys.path)
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 
 NOW = datetime(2026, 12, 2, 3, 50, tzinfo=timezone.utc)
 LA = "America/Los_Angeles"
@@ -97,6 +97,7 @@ class QueueTest(unittest.TestCase):
         with mock.patch.object(dev_jobs, "run_job", run_job), mock.patch.object(dev_jobs, "telegram",
                                                                                  lambda: (None, None)), \
                 mock.patch.object(dev_jobs, "code_hash", lambda: "same"), \
+                mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
                 mock.patch.object(dev_jobs.time, "sleep", sleep), self.assertRaises(Stop):
             dev_jobs.main()
         self.assertEqual(events, [("start", "norm01"), ("end", "norm01"), ("start", "sync01"), ("end", "sync01"),

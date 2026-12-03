@@ -1,4 +1,4 @@
-"""System-message format for the wake bot: a minimal mirror of host/lib/telegram_format.py's
+"""System-message format for the wake bot: a minimal mirror of host/lib/chat/telegram_format.py's
 "System messages" section (the Lambda can't import host code; keep the two in step).
 
   <emoji> <Short title>          first line, bold (a "bold" entity: nothing to escape)
@@ -10,7 +10,7 @@ Buttons: short English Title Case words without emoji. After a tap the message g
 BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
     "approve": "Approve",
-    # The bridge's own buttons (host lib/telegram_format.py): handler.chat_button_ok checks a tap's label.
+    # The bridge's own buttons (host lib/chat/telegram_format.py): handler.chat_button_ok checks a tap's label.
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
     "ignore": "Ignore",
 }

@@ -22,8 +22,8 @@ import support  # (sys.path, env scrub)
 
 support.stub_boto3()
 import cli_guard  # noqa: E402
-import dev_jobs  # noqa: E402
-import dev_job_sync  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from devjobs import dev_job_sync  # noqa: E402
 
 ROOT = support.ROOT
 HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
@@ -57,7 +57,7 @@ class JobHarness(unittest.TestCase):
             p = mock.patch.object(dev_jobs, name, value)
             p.start()
             self.addCleanup(p.stop)
-        # No real git here: the branch always merges cleanly (lib/dev_job_sync.py; real git in test_dev_jobs_sync).
+        # No real git here: the branch always merges cleanly (lib/devjobs/dev_job_sync.py; real git in test_dev_jobs_sync).
         p = mock.patch.object(dev_job_sync, "merge_conflicts", lambda cwd, base_ref, head="HEAD": [])
         p.start()
         self.addCleanup(p.stop)
@@ -282,7 +282,7 @@ class RulesTextTest(unittest.TestCase):
             self.assertNotRegex(text, r"\{[A-Z_]+\}")
 
     def test_chat_and_task_instructions(self):
-        text = (ROOT / "host/lib/agent-tasks.md").read_text()
+        text = (ROOT / "host/lib/prompts/agent-tasks.md").read_text()
         self.assertIn("# Other agents on this host", text)
         self.assertIn("unless the owner explicitly asks", text)
         self.assertIn("built-in subagents", text)

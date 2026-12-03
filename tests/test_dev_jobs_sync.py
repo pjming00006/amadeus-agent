@@ -1,4 +1,4 @@
-"""Dev jobs stay mergeable with the default branch (host/lib/dev_job_sync.py, dev_jobs.Runner). Real git against
+"""Dev jobs stay mergeable with the default branch (host/lib/devjobs/dev_job_sync.py, dev_jobs.Runner). Real git against
 a local bare "origin"; fake GitHub, Telegram and agent turns (test_dev_jobs_salvage.GitJobTest).
 
 - the base is fetched fresh before every review round: a stale base that now conflicts is detected and a
@@ -9,9 +9,9 @@ a local bare "origin"; fake GitHub, Telegram and agent turns (test_dev_jobs_salv
 - the final check: the base moved during the last review -> one more sync + a merge-only review; can't be
   made clean -> "needs attention" with the conflicting files, never "Merge, then /deploy"
 - NEEDS DECISION from the sync turn -> needs attention with the questions
-- sync jobs (job["sync"], lib/pr_sync.py): sync turn + merge-only review, "PR #N synced"; clean already ->
+- sync jobs (job["sync"], lib/devjobs/pr_sync.py): sync turn + merge-only review, "PR #N synced"; clean already ->
   nothing runs
-- a job's end no longer runs the PR conflicts check (lib/pr_sync.py: GitHub webhook + bridge start; GitJobTest
+- a job's end no longer runs the PR conflicts check (lib/devjobs/pr_sync.py: GitHub webhook + bridge start; GitJobTest
   makes pr_sync.scan fail if anything calls it)
 """
 
@@ -23,7 +23,7 @@ import support  # noqa: F401  (sys.path, env scrub)
 from support import FakeGitHub
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 from test_dev_jobs_salvage import GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 

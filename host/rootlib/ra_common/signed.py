@@ -1,0 +1,134 @@
+"""Root-signed requests: what the agent may ask for depends on the turn it's in, and only root can tell.
+
+The agent user has the instance role (it can invoke the wake-bot Lambda) and owns the dev-job queue, so refusing
+in agent-tasks / agent-dev alone stops nothing: a turn could call the Lambda with boto3 or write a job file
+itself. So `sudo ra-turn sign` (root) looks up the caller's turn with ra_common.turn.kind_of() and signs only
+what that turn may ask for, with the shared approval key (approval.key: root here, Lambda-only in SSM; the agent
+can't read either), each in its own signing domain:
+
+  task  agent-tasks create / followup / move -> the Lambda (wake-bot src/tasks.py verify_signed()) acts only on
+        a valid signature. Refused in a read-only turn (jobfail); followup and move are refused in a follow-up's
+        run (no chains). The signed request carries origin_kind (the recorded kind, or null), exp and a nonce,
+        so the Lambda takes the origin from root, not from the client.
+  job   agent-dev start (and the bridge's Retry / Sync taps) -> a "signed" stamp in the job file; the dev-job
+        runner has root check it (`sudo ra-turn check job`, only from remote-agent-jobs.service) before it runs
+        the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn.
+
+canonical() is byte-for-byte the Lambda's (tests/test_wake_bot_signed_requests.py checks both sides). Stdlib only.
+"""
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+
+from ra_common import Refused, turn
+
+TASK_DOMAIN = "ra-tasks-request/v1"
+JOB_DOMAIN = "ra-dev-job/v1"
+TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
+JOB_MAX_AGE = 14 * 86400  # a queued job's stamp is good this long; checked ids are kept as long
+SIGNED_ACTIONS = ("create", "followup", "move")
+NO_CHAIN_ACTIONS = ("followup", "move")
+MAX_REQUEST = 256 * 1024
+HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
+NONCE = re.compile(r"[0-9a-f]{32}").fullmatch
+JOB_ID = re.compile(r"[a-z0-9]{6}").fullmatch
+# Fields root sets: whatever the client sent for them is dropped first.
+TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig")
+JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
+NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "
+            "(no chains). Suggest it to the owner instead")
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def mac(key, domain, text):
+    return hmac.new(key, f"{domain}\n{text}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def refuse_for(kind, action, what):
+    """Refused when a turn of `kind` (turn.kind_of(); None: not a recorded turn) may not ask for `action`
+    (a task action, or "job"; what: how the refusal names it)."""
+    if kind in turn.READ_ONLY:
+        raise Refused(f"{turn.WHY[kind]}: {what} is not allowed here. Suggest it to the owner instead")
+    if kind == "followup" and action in NO_CHAIN_ACTIONS:
+        raise Refused(NO_CHAIN)
+
+
+def parse(data):
+    """A JSON object from stdin's bytes, or Refused."""
+    if len(data) > MAX_REQUEST:
+        raise Refused(f"the request is larger than {MAX_REQUEST // 1024} KB")
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refused("the request isn't JSON") from None
+    if not isinstance(obj, dict):
+        raise Refused("the request isn't a JSON object")
+    return obj
+
+
+# ---- task requests (agent-tasks -> Lambda) -----------------------------------------------------------------
+
+def sign_task(key, req, kind, now, nonce=None):
+    """The request as the Lambda wants it: root's fields (TASK_STAMP) replaced, signed. Refused for an action
+    that isn't signed here or that this turn may not ask for."""
+    action = req.get("action")
+    if action not in SIGNED_ACTIONS:
+        raise Refused(f"only {', '.join(SIGNED_ACTIONS)} requests are signed")
+    refuse_for(kind, action, f"agent-tasks {action}")
+    out = {k: v for k, v in req.items() if k not in TASK_STAMP}
+    out.update(v=1, origin_kind=kind, exp=int(now) + TASK_TTL, nonce=nonce or secrets.token_hex(16))
+    out["sig"] = mac(key, TASK_DOMAIN, canonical(out))
+    return out
+
+
+def check_task(key, req, now):
+    """The Lambda's check, here for the tests (src/tasks.py verify_signed() is the one that counts)."""
+    sig = req.get("sig")
+    body = {k: v for k, v in req.items() if k != "sig"}
+    if not (isinstance(sig, str) and HEX64(sig) and hmac.compare_digest(sig, mac(key, TASK_DOMAIN, canonical(body)))):
+        raise Refused("not signed by the host's root")
+    if not (type(req.get("exp")) is int and now < req["exp"] <= now + TASK_TTL + 60):
+        raise Refused("the signature expired")
+    return req
+
+
+# ---- dev jobs (agent-dev -> the job runner) ----------------------------------------------------------------
+
+def job_text(job, iat):
+    body = {k: v for k, v in job.items() if k not in JOB_UNSIGNED}
+    return f"{iat}\n{canonical(body)}"
+
+
+def sign_job(key, job, kind, now):
+    """The stamp for a new job record ({"v", "iat", "sig"}, stored as job["signed"]). Refused in a read-only turn,
+    for a job that isn't a new queued one, or one without a proper id."""
+    refuse_for(kind, "job", "queuing a dev job")
+    if not JOB_ID(str(job.get("id") or "")) or job.get("status") != "queued":
+        raise Refused("only a new queued job with a proper id is signed")
+    iat = int(now)
+    return {"v": 1, "iat": iat, "sig": mac(key, JOB_DOMAIN, job_text(job, iat))}
+
+
+def check_job(key, job, now, checked):
+    """Refused unless job carries a valid stamp that isn't too old and whose id root hasn't checked before
+    (checked: {job id: when}). -> the job id (the caller records it)."""
+    stamp = job.get("signed")
+    jid = str(job.get("id") or "")
+    if not JOB_ID(jid):
+        raise Refused("not a job id")
+    if not (isinstance(stamp, dict) and type(stamp.get("iat")) is int and isinstance(stamp.get("sig"), str)
+            and HEX64(stamp["sig"])):
+        raise Refused("the job has no root signature (not queued through agent-dev)")
+    if not hmac.compare_digest(stamp["sig"], mac(key, JOB_DOMAIN, job_text(job, stamp["iat"]))):
+        raise Refused("the job's signature doesn't match (changed after it was queued)")
+    if not now - JOB_MAX_AGE < stamp["iat"] <= now + 60:
+        raise Refused("the job's signature expired")
+    if jid in checked:
+        raise Refused("this job already ran (a signature runs once)")
+    return jid

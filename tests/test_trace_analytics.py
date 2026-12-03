@@ -1,4 +1,4 @@
-"""Offline tests for trace analytics (host/analytics dbt project, lib/trace_analytics.py).
+"""Offline tests for trace analytics (host/analytics dbt project, lib/tracing/trace_analytics.py).
 
 Always run: the report text (bold label -> value lines, no tables), the pinned + hash-locked
 requirements, an idempotent install, dbt's environment and the agentctl wiring.
@@ -19,10 +19,10 @@ from unittest import mock
 
 from support import ROOT
 
-import trace_analytics as ta
+from tracing import trace_analytics as ta
 
 AGENTCTL = ROOT / "host/bin/agentctl"
-SCRIPT = ROOT / "host/lib/trace_analytics.py"
+SCRIPT = ROOT / "host/lib/tracing/trace_analytics.py"
 HAVE_DBT = ta.installed()
 TODAY = "2026-11-21"
 
@@ -149,7 +149,7 @@ class InstallTest(unittest.TestCase):
         body = re.search(r"^cmd_install\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1)
         self.assertIn("ensure_analytics", body)
         self.assertRegex(text, r'traces\) cmd_traces "\$\{@:2\}" ;;')
-        self.assertIn('lib/trace_analytics.py', re.search(r"^cmd_traces\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1))
+        self.assertIn('lib/tracing/trace_analytics.py', re.search(r"^cmd_traces\(\) \{\n(.*?)^\}", text, re.S | re.M).group(1))
 
 
 # ---- the dbt models on a fixture dataset -----------------------------------------------------------

@@ -1,4 +1,4 @@
-"""Failed dev jobs (host/lib/job_failures.py): the worker's spool entry on every failure path (never on
+"""Failed dev jobs (host/lib/devjobs/job_failures.py): the worker's spool entry on every failure path (never on
 cancel or done), agent-dev's origin, the bridge's one investigation turn per job (resumed in the queuing
 conversation, or fresh when that can't be), the caps, and the Retry button (continue vs fresh, only once).
 Fake Telegram, fake provider_chat, no network, no AWS.
@@ -21,10 +21,10 @@ import support
 from support import FakeTelegram
 
 support.stub_boto3()
-import dev_jobs  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
 import idle_stop  # noqa: E402
-import job_failures  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from devjobs import job_failures  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 from test_dev_jobs_sessions import JobHarness  # noqa: E402
 
 OWNER = "42"

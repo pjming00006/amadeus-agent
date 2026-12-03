@@ -1,5 +1,5 @@
 # Telegram chat: the Lambda queues non-command messages here; the chat bridge on
-# the host (host/lib/telegram_bridge.py) long-polls the queue, runs the agent and
+# the host (host/lib/chat/telegram_bridge.py) long-polls the queue, runs the agent and
 # replies. Messages sent while the host is stopped wait in the queue (and wake it).
 
 resource "aws_sqs_queue" "chat" {

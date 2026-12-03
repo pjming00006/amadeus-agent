@@ -15,9 +15,9 @@ import support
 from support import FakeTelegram
 
 support.stub_boto3()
-import chat_delivery  # noqa: E402
+from chat import chat_delivery  # noqa: E402
 import task_alerts  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 USER = "42"
 LABELS = ["Task", "Summary", "Kind", "Schedule", "Scheduled for", "Started", "Agent", "Account", "Fallback",
@@ -136,7 +136,7 @@ class AlertTest(unittest.TestCase):
         f = self.assert_one_email("provider_error: codex error: not logged in")
         self.assertEqual(f["Fallback"], "tried codex (main): error")
 
-    # --- the task's chat is gone (lib/chat_delivery.py) ---
+    # --- the task's chat is gone (lib/chat/chat_delivery.py) ---
 
     KICKED = "Forbidden: bot was kicked from the group chat"
 
