@@ -28,6 +28,7 @@ MENU = [
     ("bill", "AWS cost this month + forecast"),
     ("deploy", "Show main + one-tap deploy (or /deploy <sha> [now])"),
     ("jobs", "Background dev/review jobs (/job <id>, /stopjob <id>)"),
+    ("devchat", "Dev job messages: /devchat here | off (in a group)"),
     ("sendas", "External email From: Bot or Me"),
     ("homeline", "Browser home line: /homeline on | off | status"),
 ]
@@ -49,6 +50,8 @@ HELP = (
     "/here [text]  (sent as a reply) answer in the current conversation, with the quote as context; "
     "without text, the quote goes with your next message\n"
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
+    "/devchat here | off  (in a group) send every dev job message there: progress, results, PR sync cards, "
+    "failed-job checks; bare /devchat shows where they go\n"
     "/tasks  scheduled tasks\n"
     "/cancel <id>  delete a task\n"
     "/at in 2h: <prompt>  one-time task (also: tomorrow 18:00, 2026-12-01 09:00)\n"

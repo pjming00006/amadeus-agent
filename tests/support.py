@@ -15,6 +15,7 @@
 - lib/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - lib/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
+- lib/dev_chat.py (the /devchat setting) and lib/chat_titles.py (group titles seen) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/turn_record.record never runs the real
   `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
@@ -176,6 +177,23 @@ def _isolate_job_failures():
 
 
 _isolate_job_failures()
+
+CHAT_FILES = pathlib.Path(tempfile.mkdtemp(prefix="ra-chat-files-"))
+atexit.register(shutil.rmtree, CHAT_FILES, True)
+
+
+def _isolate_chat_files():
+    """lib/dev_chat.py's setting and lib/chat_titles.py's cache: never the host's (a dev chat the owner set
+    would send test jobs' messages elsewhere)."""
+    import chat_titles  # host/lib
+    import dev_chat  # host/lib
+
+    dev_chat.STATE = CHAT_FILES / "dev-chat.json"
+    chat_titles.STATE = CHAT_FILES / "chat-titles.json"
+    chat_titles.set_client(None)
+
+
+_isolate_chat_files()
 
 
 def _isolate_chat_decisions():

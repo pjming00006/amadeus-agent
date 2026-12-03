@@ -4,6 +4,7 @@ When (only on events while the host is up anyway; no timer, nothing that wakes t
 as activity for idle stop, lib/idle_stop.py):
   - a dev job ends, any outcome (dev_jobs.run_job -> scan(job's repo));
   - the chat bridge starts, e.g. after a host wake (telegram_bridge.main -> scan_all(): every repo a job ran on).
+The card goes to the dev chat when the owner set one (/devchat, lib/dev_chat.py), else the job's or owner's chat.
 
 scan(repo): fetch origin, list the repo's open PRs on GitHub (same-repo agent/* heads only), and check each
 with a local `git merge-tree` of origin/<head> into the fresh origin/<default> (GitHub's own "mergeable" is
@@ -42,6 +43,7 @@ import threading
 import time
 
 import accounts  # same directory
+import dev_chat  # same directory
 import host_config  # same directory
 from telegram_format import BUTTON, notice, sync_button  # same directory
 
@@ -203,8 +205,9 @@ def card_message(repo, base, base_sha, prs, card):
 
 
 def scan_all(tg, chat_id):
-    """Bridge start: scan every repo a dev job ran on. Never raises."""
+    """Bridge start: scan every repo a dev job ran on (cards to the dev chat when one is set). Never raises."""
     try:
+        chat_id = dev_chat.target(tg, chat_id, chat_id)
         repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")})
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")

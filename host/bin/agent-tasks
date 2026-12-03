@@ -15,6 +15,8 @@ gets an FYI with a Cancel button.
   agent-tasks followup --at '2026-12-02 09:00' --reason '...' --prompt '...'
   agent-tasks list
   agent-tasks cancel t1a2b
+  agent-tasks chats
+  agent-tasks move t1a2b
 
 followup: a one-time check-back the agent sets for itself. No Confirm: it's active at once
 and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
@@ -22,6 +24,14 @@ ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
 may only list. Both checks read root's record of the turn (lib/turn_record.py, `ra-turn`), so unsetting
 RA_TASK_KIND doesn't get around them.
+
+chats: the chats the bot knows (the owner's private chat, groups the host has seen a turn in, chats tasks deliver
+to), with titles and how many tasks deliver to each; "current": the chat this turn is in. Read-only.
+move ID: asks to move a task or follow-up so it delivers to THIS chat (RA_CHAT_ID, set by the bridge). There is no
+way to name another chat: the Lambda posts a Confirm/Cancel card here and only the owner's Confirm tap moves it.
+Refused in a follow-up's run and in read-only turns.
+
+Every run writes one trace action event (tool "agent-tasks", action "tasks.<subcommand>"; ids and counts only).
 
 Times are the owner's local time (the time zone in the /<name>/chat config), never
 UTC. The create reply includes "next_run" in plain local time to check against.
@@ -42,7 +52,9 @@ import sys
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import accounts  # noqa: E402
+import chat_titles  # noqa: E402
 import host_config  # noqa: E402
+import tracing  # noqa: E402
 import turn_record  # noqa: E402
 
 
@@ -65,6 +77,35 @@ NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and report
               "follow up or cancel tasks. Suggest it to the owner instead.")
 NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
+NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks. Suggest it to the owner instead."
+NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
+           "so it only works in a Telegram turn.")
+
+
+def known_chats(state_file=None):
+    """Group ids this host has seen: the bridge's chat state and chat_titles' cache (a hint for the Lambda)."""
+    state_file = state_file or pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
+    try:
+        state = json.loads(state_file.read_text())
+    except (OSError, ValueError):
+        state = {}
+    ids = [k for k in (state if isinstance(state, dict) else {}) if k.startswith("-") and k[1:].isdigit()]
+    return list(dict.fromkeys([*chat_titles.known(), *ids]))[:50]
+
+
+def trace(action, out, refused=None):
+    """One action event per run: outcome ok | refused | error, metadata only."""
+    ok = isinstance(out, dict) and out.get("ok")
+    outcome = "ok" if ok else "refused" if refused or (isinstance(out, dict) and "error" in out) else "error"
+    meta = {}
+    if isinstance(out, dict):
+        if isinstance(out.get("id"), str) and len(out["id"]) <= 8:
+            meta["task"] = out["id"]
+        if isinstance(out.get("chats"), list):
+            meta["chats"] = len(out["chats"])
+        if isinstance(out.get("tasks"), list):
+            meta["tasks"] = len(out["tasks"])
+    tracing.write_action("agent-tasks", f"tasks.{action}", outcome, refused or (None if ok else "lambda"), **meta)
 
 
 def main():
@@ -93,13 +134,17 @@ def main():
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
+    sub.add_parser("chats", help="chats the bot knows, with titles and how many tasks deliver to each")
+    mv = sub.add_parser("move", help="ask to move a task so it delivers to THIS chat (the owner confirms here)")
+    mv.add_argument("id")
     a = p.parse_args()
     # Root's record of this turn (lib/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.
     kind = turn_record.current()
     if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
-            and a.action != "list":
-        print(json.dumps({"ok": False, "error": NO_JOBFAIL}, indent=1))
-        return 1
+            and a.action not in ("list", "chats"):
+        return refuse(a.action, NO_JOBFAIL, "read_only")
+    if a.action == "move" and (kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup"):
+        return refuse(a.action, NO_MOVE_IN_FOLLOWUP, "followup")
 
     cfg = host_config.chat_config()
     users = host_config.chat_users(cfg)
@@ -115,8 +160,7 @@ def main():
                    account=task_account(a.agent, a.account))
     elif a.action == "followup":
         if kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup":
-            print(json.dumps({"ok": False, "error": NO_CHAIN}, indent=1))
-            return 1
+            return refuse(a.action, NO_CHAIN, "followup")
         if not chat_id:
             sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
@@ -124,14 +168,34 @@ def main():
                    **{"in": a.in_})
     elif a.action == "cancel":
         req["id"] = a.id
-    if a.action in ("create", "followup") and os.environ.get("RA_CONV_ID"):
+    elif a.action == "move":
+        here = os.environ.get("RA_CHAT_ID")  # the bridge's: never a fallback chat, never an argument
+        if not here:
+            return refuse(a.action, NO_CHAT, "no_chat")
+        req.update(id=a.id, chat_id=here, user_id=user_id)
+    elif a.action == "chats":
+        req["known"] = known_chats()
+    if a.action in ("create", "followup", "move") and os.environ.get("RA_CONV_ID"):
         req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
 
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
+    if a.action == "chats" and isinstance(out, dict):
+        for c in out.get("chats") or []:
+            if isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or ""):
+                c["current"] = True
+    trace(a.action, out)
     print(json.dumps(out, indent=1))
     return 0 if isinstance(out, dict) and out.get("ok") else 1
+
+
+def refuse(action, error, reason):
+    """Refused here, before asking the Lambda: the JSON answer, its trace event, exit 1."""
+    out = {"ok": False, "error": error}
+    trace(action, out, refused=reason)
+    print(json.dumps(out, indent=1))
+    return 1
 
 
 if __name__ == "__main__":
