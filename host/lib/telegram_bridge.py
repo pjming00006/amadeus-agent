@@ -58,7 +58,7 @@ never switches; /new or /here sent as a reply hands the quote on (bare: to the n
 Emoji reactions ("reaction"): stored, then context lines on that conversation's next turn (lib/chat_reactions.py).
 
 provider_chat contract (in host/providers/<name>/provider.sh):
-  provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]");
+  provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]", then "[Chat: …]");
                                     runs in its own process group (/new kills it); prints one JSON line:
                                     {"session_id": "...", "text": "...", "error": null|"..."}
                                     plus "limited": true, "resets": "<text>" when the
@@ -91,7 +91,7 @@ import boto3
 import accounts  # same directory
 import agent_memory  # same directory
 import chat_album, chat_decisions, chat_reactions  # noqa: E401  (same directory)
-import chat_idle, chat_selection, conversations  # noqa: E401  (same directory)
+import chat_idle, chat_selection, chat_titles, conversations  # noqa: E401  (same directory)
 from chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401  (same directory)
 from chat_turn import Turn, collect, kill_group  # noqa: F401  (same directory)
 from chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401  (same directory)
@@ -193,12 +193,11 @@ def instructions(agent=None):
     return agent_memory.with_memory(agent, text) if agent else text
 
 
-def with_now(text):
-    """Every message to an agent starts with a fresh "[Now: …]" line. RA_INSTRUCTIONS has
-    {NOW} too, but some CLIs apply instructions only when a conversation starts (codex's
-    developer_instructions), so on a resumed conversation the agent would see the time the
-    conversation began and get "today" or "in an hour" wrong."""
-    return f"[Now: {now_text()} {TIMEZONE}]\n{text}"
+def with_now(text, chat_id=None):
+    """Every message to an agent starts with a fresh "[Now: …]" line, then "[Chat: …]" (lib/chat_titles.py).
+    RA_INSTRUCTIONS has {NOW} too, but some CLIs apply instructions only when a conversation starts (codex's
+    developer_instructions): on a resumed one the agent would see when it began and get "today" wrong."""
+    return f"[Now: {now_text()} {TIMEZONE}]\n" + chat_titles.context_line(chat_id, end="\n") + text
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
@@ -236,7 +235,7 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
         turn.started(p)
-    out, err, timed_out = collect(p, with_now(text), turn, RUN_TIMEOUT, KILL_WAIT)
+    out, err, timed_out = collect(p, with_now(text, chat_id), turn, RUN_TIMEOUT, KILL_WAIT)
     if turn and turn.aborted:
         return (None, "", None), "aborted", "new", out
     if timed_out:
@@ -603,11 +602,11 @@ def agent_report(chat, agents, features=None, checker=None):
 #   report  local reads, well under a second: answered inline
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
 #   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
-#   chats   the recent conversations (lib/conversations.py), or switches to one: inline
+#   chats   the recent conversations (lib/conversations.py), or switches to one: inline; devchat: lib/dev_chat.py
 # (Their handlers and the conversation buttons: lib/bridge_controls.py.)
 COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
             "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
-            "chats": "chats"}
+            "chats": "chats", "devchat": "devchat"}
 
 
 def command_name(text):
@@ -887,6 +886,7 @@ def main():
                     set(host_config.chat_users(cfg)), load_state(),
                     marker_path=idle_stop.MARKER, activity=host_status.default_agent_activity,
                     owner=next(iter(host_config.chat_users(cfg)), None))
+    chat_titles.set_client(bridge.tg)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")

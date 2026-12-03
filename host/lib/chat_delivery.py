@@ -1,7 +1,8 @@
 """Unattended messages to a stored chat id: when that chat is gone, they still reach the owner.
 
 Scheduled task and follow-up runs (lib/unattended_turn.py, lib/task_alerts.py), failed-job investigations
-(lib/job_failures.py) and decision turns (lib/chat_decisions.py) send to a chat id stored long before. When
+(lib/job_failures.py), decision turns (lib/chat_decisions.py) and dev-job messages to the dev chat (lib/dev_chat.py,
+kind "job") send to a chat id stored long before. When
 Telegram refuses it because the chat itself is gone or unusable (telegram_api.chat_gone: chat not found, bot
 kicked, not a member or blocked, no right to post, a group migrated to a supergroup), send() delivers it anyway:
 
@@ -26,7 +27,7 @@ import host_config  # same directory
 from telegram_api import chat_gone  # same directory
 from telegram_format import md_escape  # same directory
 
-NOUNS = {"task": "task", "followup": "follow-up", "jobfail": "job", "decision": "conversation"}
+NOUNS = {"task": "task", "followup": "follow-up", "jobfail": "job", "decision": "conversation", "job": "job"}
 log = host_config.log
 
 

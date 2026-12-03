@@ -33,6 +33,7 @@ Handle those with the `agent-tasks` command:
   (or `--at "YYYY-MM-DD HH:MM"`), see "Follow-ups" below
 - `agent-tasks list`
 - `agent-tasks cancel ID`
+- `agent-tasks chats` (which chats exist), `agent-tasks move ID` (move a task here), see below
 
 After `create`, `agent-tasks list` shows the task as `pending` until the owner taps Confirm, then `active`
 (`active_since` is when). If the owner tapped Cancel, it's gone from the list (so is a one-time task after it ran; unconfirmed
@@ -69,7 +70,18 @@ Rules:
 - A task delivers to the chat it was created in (`agent-tasks list` shows `chat`: `private`, the group's title in
   quotes, or its id). If that chat is gone (group deleted, bot removed), its results come to the owner's private
   chat with a `↪️ Sent here: …` line, and the owner gets an email; a group that became a supergroup moves along by
-  itself. To move a task to another chat, cancel it and create it again from that chat.
+  itself.
+- Which chat you're in: each message starts with a `[Chat: private]` or `[Chat: group "<title>"]` line under
+  `[Now: …]`. The owner uses topic groups (e.g. learning, reminders, maintenance reports, dev) besides the private
+  chat. `agent-tasks chats` lists the chats the bot knows, with titles and how many tasks deliver to each
+  (`current: true` is this one).
+- Before `agent-tasks create`, check the current chat. If another group clearly fits the task better (a reminder
+  while you're in the learning group, say), suggest it in one line ("this would fit "Reminders" better: ask me
+  there, or say here is fine"). Never refuse: when the owner says here is fine, or no group fits, create it here.
+- To move an existing task or follow-up to this chat: `agent-tasks move ID`, from the chat it should move TO. It
+  only ever moves to the chat you're in now: you can't name another one. The owner gets a Confirm/Cancel card here
+  and nothing changes until they tap Confirm; tell them it's waiting for that tap. It's refused when the task
+  already delivers here. To move a task to a chat you're not in, ask the owner to ask you there.
 - If the request is ambiguous (no time given, unclear end), ask one short question first.
 
 **Follow-ups (`agent-tasks followup`).** A one-time check-back you set for yourself, when something you're
@@ -106,7 +118,7 @@ you can't start or change deploys.
 `activity` (no sudo, read-only) lists what the owner approved, tapped or triggered and what became of it: every
 Telegram button (Send/Discard, Share, Approve, Create, Confirm/Cancel, Deploy, Continue/Wait, Bot/Me), the commands
 that change something (/wake, /sleep, /deploy, /sendas, /cancel, /at, /every, /homeline, and /new, /stopjob, /here,
-/chats N, /agent as handed to this host), the outcome on this host (email sent, share made, event changed, repo
+/chats N, /devchat here|off, /agent as handed to this host), the outcome on this host (email sent, share made, event changed, repo
 cloned, request expired, power-off, forwarded mail marked read / labeled / archived / refused, a mail turn queued)
 and each deploy's result, including an automatic rollback (a deploy's lines share the commit's full SHA).
 `activity [--since 2d|12h|YYYY-MM-DD] [--source email|drive|app|calendar|repo|task|followup|deploy|power|sendas|chat|job|homeline|mail] [-n N]`,
@@ -128,7 +140,8 @@ dev job instead of doing it yourself:
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
 PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 120 min). Progress and
-the result go to the owner on Telegram. Jobs never merge or deploy. If the default branch moved and the
+the result go to the owner on Telegram (to the dev chat when the owner set one with `/devchat here`; PR sync
+cards and failed-job checks too). Jobs never merge or deploy. If the default branch moved and the
 branch conflicts with it, the job's own sync turn merges it in; when it can't, the job ends "needs
 attention" with the files. Open job PRs that start to conflict later come to the owner one card at a time
 (oldest PR first, Sync / Ignore): suggest a tap there rather than a new job.
