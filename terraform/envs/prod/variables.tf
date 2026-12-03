@@ -22,7 +22,7 @@ variable "agent_settings" {
 
 variable "instance_type" {
   type    = string
-  default = "t4g.small"
+  default = "t4g.medium"
 }
 
 variable "idle_stop_minutes" {

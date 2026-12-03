@@ -503,7 +503,7 @@ ensure_home_line() {
   /usr/local/bin/ra-homeline --install || log "warning: ra-homeline --install reported a problem (see above)"
 }
 
-# Two agent sessions (chat + a dev job) don't fit in t4g.small's 2 GB RAM without swap.
+# Swap for peaks: chat sessions + a dev job + Chromium on t4g.medium's 4 GB RAM.
 ensure_swap() {
   if [ ! -f "$SWAPFILE" ]; then
     log "creating ${SWAP_MB} MB swap at $SWAPFILE"
