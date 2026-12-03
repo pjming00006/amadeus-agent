@@ -40,11 +40,12 @@ def sleeper(test):
 class FakeProc:
     """A /proc tree: {pid: (ppid, start, cgroup)}, all owned by the test user."""
 
-    def __init__(self, procs):
+    def __init__(self, procs, comm=None):
         self.root = pathlib.Path(tempfile.mkdtemp())
         for pid, (ppid, start, cg) in procs.items():
             d = self.root / str(pid)
             d.mkdir()
+            (d / "comm").write_text((comm or {}).get(pid, "python3") + "\n")
             rest = ["S", str(ppid)] + ["0"] * 17 + [str(start)] + ["0"] * 5
             (d / "stat").write_text(f"{pid} (some (odd) name) " + " ".join(rest) + "\n")
             (d / "cgroup").write_text(f"0::{cg}\n" if cg else "")
@@ -157,9 +158,10 @@ class BeginTest(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
         self.child = sleeper(self)
+        self.bridge = (os.getpid(), os.getpid())  # (bridge_pid, caller): this test process plays the chat bridge
 
     def test_records_the_callers_child(self):
-        r = turn.begin("jobfail", str(self.child.pid), os.geteuid(), self.turns, now=5)
+        r = turn.begin("jobfail", str(self.child.pid), os.geteuid(), *self.bridge, self.turns, now=5)
         self.assertEqual((r["kind"], r["pid"], r["parent"], r["at"]), ("jobfail", self.child.pid, os.getpid(), 5))
         self.assertEqual(r["parent_start"], turn.proc_stat(os.getpid())[1])
         (name,) = os.listdir(self.turns)
@@ -170,10 +172,10 @@ class BeginTest(unittest.TestCase):
 
     def test_prunes_turns_that_are_over(self):
         old = sleeper(self)
-        turn.begin("followup", old.pid, os.geteuid(), self.turns)
+        turn.begin("followup", old.pid, os.geteuid(), *self.bridge, self.turns)
         old.kill()
         old.wait()
-        turn.begin("jobfail", self.child.pid, os.geteuid(), self.turns)
+        turn.begin("jobfail", self.child.pid, os.geteuid(), *self.bridge, self.turns)
         self.assertEqual([n.split("-")[0] for n in os.listdir(self.turns)], [str(self.child.pid)])
 
     def test_refusals(self):
@@ -182,19 +184,53 @@ class BeginTest(unittest.TestCase):
                           (("jobfail", 1, os.geteuid()), "no such process"),
                           (("jobfail", self.child.pid, os.geteuid() + 1), "isn't the caller's")):
             with self.subTest(why=why), self.assertRaises(Refused) as cm:
-                turn.begin(*args, turns_dir=self.turns)
+                turn.begin(*args, *self.bridge, turns_dir=self.turns)
             self.assertIn(why, str(cm.exception))
         fp = FakeProc({100: (50, 10, None)})
         self.addCleanup(shutil.rmtree, fp.root)
         with self.assertRaises(Refused) as cm:
-            turn.begin("jobfail", 100, os.geteuid(), self.turns, str(fp.root))
+            turn.begin("jobfail", 100, os.geteuid(), *self.bridge, self.turns, str(fp.root))
         self.assertIn("isn't a child of the caller", str(cm.exception))
         self.assertFalse(os.path.exists(self.turns))
+
+    def test_only_the_chat_bridge_records(self):
+        """A turn can't record itself, a sibling or a detached process and so make the whole service read-only."""
+        for bridge, caller, why in ((0, os.getpid(), "the bridge isn't running"),
+                                    (os.getpid() + 1, os.getpid(), "the caller isn't the bridge"),
+                                    (os.getpid(), os.getpid() + 1, "sudo was run by a turn's process")):
+            with self.subTest(why=why), self.assertRaises(Refused) as cm:
+                turn.begin("jobfail", self.child.pid, os.geteuid(), bridge, caller, self.turns)
+            self.assertIn("only the chat bridge records turns", str(cm.exception))
+        # `setsid nohup sleep infinity & sudo ra-turn begin jobfail $!` from a turn: the sleeper's parent is the
+        # turn's shell, not the bridge.
+        fp = FakeProc({50: (1, 5, None), 100: (50, 10, None), 110: (100, 11, None), 120: (110, 12, None)})
+        self.addCleanup(shutil.rmtree, fp.root)
+        with mock.patch.object(turn.os, "getpid", lambda: 120), self.assertRaises(Refused) as cm:
+            turn.begin("jobfail", 120, os.geteuid(), 50, 110, self.turns, str(fp.root))
+        self.assertIn("only the chat bridge", str(cm.exception))
+        self.assertFalse(os.path.exists(self.turns))
+
+    def test_sudo_caller_skips_roots_sudo_processes(self):
+        fp = FakeProc({50: (1, 5, None), 60: (50, 6, None), 61: (60, 7, None), 70: (61, 8, None)},
+                      comm={60: "sudo", 61: "sudo"})
+        self.addCleanup(shutil.rmtree, fp.root)
+        self.assertEqual(turn.sudo_caller(70, str(fp.root)), 50)
+        with mock.patch.object(turn, "ROOT_UID", os.geteuid() + 1):  # an agent process merely named "sudo"
+            self.assertEqual(turn.sudo_caller(70, str(fp.root)), 61)
+
+    def test_bridge_main_pid(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "1234\n", ""))
+        self.assertEqual(turn.bridge_main_pid(run), 1234)
+        self.assertEqual(run.call_args[0][0], ["systemctl", "show", "-p", "MainPID", "--value",
+                                               "remote-agent-chat.service"])
+        self.assertEqual(turn.bridge_main_pid(mock.Mock(side_effect=OSError())), 0)
 
     def test_the_ra_turn_tool(self):
         rt = support.load_tool("ra-turn")
         env = dict(os.environ, SUDO_UID=str(os.geteuid()), SUDO_GID=str(os.getegid()))
         with mock.patch.object(turn, "TURNS_DIR", self.turns), mock.patch.object(rt.files, "is_root", lambda: True), \
+                mock.patch.object(turn, "bridge_main_pid", os.getpid), \
+                mock.patch.object(turn, "sudo_caller", lambda pid=None, proc=None: os.getpid()), \
                 mock.patch.dict(os.environ, env), mock.patch("sys.stdout", io.StringIO()) as out, \
                 mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(rt.main(["begin", "jobfail", str(self.child.pid)]), 0)
@@ -353,12 +389,14 @@ class BridgeRecordsTest(unittest.TestCase):
         self.assertIn("couldn't record this read-only turn (ra-turn: refused: nope)", problem)
         self.assertIsNotNone(p.poll())  # stopped before it got a prompt
 
-    def test_a_followup_that_cannot_be_recorded_still_runs(self):
+    def test_a_followup_that_cannot_be_recorded_does_not_run_either(self):
         p = self.popen_cat()
         fail = mock.Mock(side_effect=OSError("no sudo"))
-        self.assertIsNone(turn_record.started(p, "followup", 1, run=fail))
-        self.assertIsNone(p.poll())
-        self.assertIsNone(turn_record.started(p, "task", 1, run=called))  # other kinds aren't recorded
+        self.assertIn("couldn't record this followup turn", turn_record.started(p, "followup", 1, run=fail))
+        self.assertIsNotNone(p.poll())  # no chains: it must not run unrecorded
+        q = self.popen_cat()
+        self.assertIsNone(turn_record.started(q, "task", 1, run=called))  # other kinds aren't recorded
+        self.assertIsNone(q.poll())
 
     def test_start_chat_records_before_the_prompt(self):
         tmp = pathlib.Path(tempfile.mkdtemp())

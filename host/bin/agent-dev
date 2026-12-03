@@ -23,7 +23,9 @@ the job. Refused when that account isn't logged in.
 A job queued in a Telegram chat turn records that conversation (RA_CONV_ID, RA_AGENT, RA_ACCOUNT:
 job["origin"]); if the job fails, the bridge resumes it for one read-only investigation turn
 (lib/devjobs/job_failures.py). That turn can't start or cancel jobs: no chains. The check reads root's record of
-the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting RA_TASK_KIND doesn't get around it.
+the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting RA_TASK_KIND doesn't get around it, and writing
+a job file directly doesn't either: root signs a new job (`sudo ra-turn sign job`, refused in that turn) and
+the runner runs only jobs whose signature root checks (`ra-turn check job`, once per job).
 """
 
 import argparse
@@ -74,7 +76,7 @@ def cmd_start(a):
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont)
     job_id = job["id"]
-    dj.save_job(job)
+    dj.queue_job(job)  # root signs it (refused in a read-only turn); the runner runs only signed jobs
     ahead = dj.jobs_ahead(dj.list_jobs(), job_id)  # the running job + those before it in the queue order
     where = f"{len(ahead)} job(s) ahead" if ahead else "starts within seconds"
     what = f" continuing {dj.continues_label(cont)}" if cont else ""

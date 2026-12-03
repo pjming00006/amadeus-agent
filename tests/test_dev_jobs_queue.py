@@ -97,6 +97,7 @@ class QueueTest(unittest.TestCase):
         with mock.patch.object(dev_jobs, "run_job", run_job), mock.patch.object(dev_jobs, "telegram",
                                                                                  lambda: (None, None)), \
                 mock.patch.object(dev_jobs, "code_hash", lambda: "same"), \
+                mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
                 mock.patch.object(dev_jobs.time, "sleep", sleep), self.assertRaises(Stop):
             dev_jobs.main()
         self.assertEqual(events, [("start", "norm01"), ("end", "norm01"), ("start", "sync01"), ("end", "sync01"),

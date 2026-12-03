@@ -71,6 +71,8 @@ from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
 import host_config  # same directory
 from tracing import tracing
 from devjobs import dev_job_cards
+# Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
+from devjobs.job_queue import queue_job, root_checked  # noqa: F401
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.telegram_format import notice, shorten
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
@@ -780,6 +782,8 @@ def main():
     log("dev job worker up")
     while True:
         job = next_job(list_jobs())  # only between jobs: a running job is never interrupted
+        if job and not root_checked(job, tg, default_chat):
+            continue
         if job:
             run_job(job, tg, default_chat)
             # A deploy doesn't restart this worker mid-job; pick up new code between jobs.

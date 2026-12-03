@@ -17,7 +17,9 @@
   queues an investigation on the host's bridge)
 - lib/chat/dev_chat.py (the /devchat setting) and lib/chat/chat_titles.py (group titles seen) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
-  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner
+  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign() and check_job() run
+  ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would read it), and
+  signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY)
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
@@ -95,6 +97,49 @@ def _record(kind, pid, run=None):
 
 
 turn_record.record = _record
+
+# Root's signatures (ra_common.signed, `sudo ra-turn sign/check`): in-process with a test key.
+import ra_common.signed  # noqa: E402
+
+SIGN_KEY = bytes(range(32))
+SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
+_real_sign, _real_check_job = turn_record.sign, turn_record.check_job
+
+
+def _sign(what, obj, run=None):
+    if run is not None:
+        return _real_sign(what, obj, run)
+    import time
+    try:
+        kind = ra_common.turn.kind_of()
+        if what == "task":
+            return ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time()), None, False
+        return ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time()), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+    except ra_common.Failed as e:
+        return None, str(e), False
+
+
+def _check_job(job, run=None):
+    if run is not None:
+        return _real_check_job(job, run)
+    import time
+    try:
+        jid = ra_common.signed.check_job(SIGN_KEY, job, int(time.time()), SIGNED_JOBS)
+    except ra_common.Refused as e:
+        return None, str(e), True
+    SIGNED_JOBS[jid] = int(time.time())
+    return True, None, False
+
+
+turn_record.sign, turn_record.check_job = _sign, _check_job
+
+
+def signed_task(req, kind=None, now=None):
+    """A task request as root would sign it for a turn of `kind` at `now` (for the Lambda's tests)."""
+    import time
+    return ra_common.signed.sign_task(SIGN_KEY, req, kind, time.time() if now is None else now)
 
 
 @contextlib.contextmanager
