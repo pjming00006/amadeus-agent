@@ -5,6 +5,11 @@ pr_body() adds the task and footer (and an optional note on top, e.g. after a ti
 reply without the format; extract_pr_body() drops them again, so a body read back from GitHub (a continued
 PR) can be reused. parse_review() reads the
 reviewer's fenced JSON verdict; format_findings() turns it into text for the PR and the next dev session.
+
+Where the verdict is (find_review): the review turn's final message, else the last valid block in an earlier
+assistant message of the same turn (the provider_chat line's "texts", RA_REPLY_TEXTS=1). Job 13h31h
+(2026-12-03): the reviewer wrote its block, then waited on a backgrounded `make validate`, and its final
+message had none. With no block anywhere the Runner asks the same review session once more (review_turn).
 """
 
 import json
@@ -62,18 +67,45 @@ def pr_body(reply, job, note=None):
             f"</details>\n\n{PR_FOOTER}")
 
 
-def parse_review(text):
-    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.S)
-    for raw in reversed(blocks):
+VERDICTS = ("approve", "changes")
+# How find_review found the verdict (job log, dev_job.verdict trace event).
+FINAL, EARLIER, REASK = "final message", "earlier message", "re-ask"
+
+
+def verdict_block(text):
+    """The last fenced ```json block in text with a verdict of VERDICTS, parsed; None when there is none."""
+    for raw in reversed(re.findall(r"```json\s*(\{.*?\})\s*```", text or "", re.S)):
         try:
             r = json.loads(raw)
         except ValueError:
             continue
-        verdict = str(r.get("verdict", "")).lower()
+        if not isinstance(r, dict):
+            continue
+        verdict = str(r.get("verdict", "")).strip().lower()
+        if verdict not in VERDICTS:
+            continue
         findings = r.get("findings") if isinstance(r.get("findings"), list) else []
         return {"verdict": verdict, "summary": str(r.get("summary") or ""),
                 "findings": [f for f in findings if isinstance(f, dict)]}
-    return {"verdict": "unknown", "summary": text[-1500:], "findings": []}
+    return None
+
+
+def parse_review(text):
+    """The verdict in one reply, or verdict "unknown" with the reply's tail as the summary."""
+    return verdict_block(text) or {"verdict": "unknown", "summary": (text or "")[-1500:], "findings": []}
+
+
+def find_review(final, texts=()):
+    """The verdict of a review turn: in its final message, else the last one in its earlier assistant
+    messages (`texts`, in order). -> (parsed review, FINAL | EARLIER), or (parse_review(final), None)."""
+    found = verdict_block(final)
+    if found:
+        return found, FINAL
+    for text in reversed(list(texts or [])):
+        found = verdict_block(text)
+        if found:
+            return found, EARLIER
+    return parse_review(final), None
 
 
 def format_findings(result):

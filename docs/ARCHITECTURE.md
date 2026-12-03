@@ -188,9 +188,11 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 They only serve Telegram chats; Remote Control stays on `agent_provider`. Log one in with
 `sudo agentctl login codex` (runs its `provider_login`; the main service keeps running).
 
-Dev jobs reuse `provider_chat` with three extra variables: `RA_CLI_GUARD` (stubs for the other agent CLIs,
-[Background dev jobs](#background-dev-jobs)), `RA_WORKDIR` (the job's git worktree) and
-`RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
+Dev jobs reuse `provider_chat` with four extra variables: `RA_CLI_GUARD` (stubs for the other agent CLIs,
+[Background dev jobs](#background-dev-jobs)), `RA_WORKDIR` (the job's git worktree), `RA_REPLY_TEXTS=1` for
+reviews (the reply line gets `"texts"`, every assistant message of the turn: Claude switches to
+`--output-format stream-json --verbose` for it, subagents' messages left out; Codex lists its `agent_message`
+items) and `RA_READONLY=1` for the reviewer (Claude: only Read/Grep/Glob/Bash exist, and `--permission-mode dontAsk` with an allowlist refuses every shell command except `git diff/log/show/status` and `make validate`; it runs on `claude-sonnet-5-5` to save usage, set by `review_model` in `agent_settings`).
 
 `agent_provider` in Terraform picks the agent behind Remote Control and tmux. Telegram chats can use any
 agent that has `provider_chat` (`/new AGENT`), independently of `agent_provider`.
@@ -543,13 +545,32 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   `git merge-tree` of the branch into `origin/<default>` as it is now (`job["base_sha"]`: the base it last
   checked). Every review prompt ends with a `Merge check:` line.
 - **Sync turn.** On a conflict: a fresh dev session with `lib/dev-job-sync.md`: `git merge <base_ref>` (a
-  merge commit; never rebase, reset or force-push), resolve keeping both sides' intent, run the repo's check,
-  commit. It's the only turn allowed to merge (`lib/dev-job-rules.md`). The runner checks the result itself
-  (base is an ancestor of HEAD, nothing conflicts, no half-done merge: aborted) and pushes it; on failure it
-  resets the branch to before the turn, so nothing half-done reaches the PR. A reply starting
-  `NEEDS DECISION:` stops for the owner. The next review prompt names the merge commit to check.
+  merge commit; never rebase, reset or force-push), resolve keeping both sides' intent, commit. It may run
+  targeted tests in the foreground, but not the repo's full check and no wait loops. It's the only turn
+  allowed to merge (`lib/dev-job-rules.md`). The runner checks the result itself (base is an ancestor of
+  HEAD, nothing conflicts, no half-done merge: aborted). A reply starting `NEEDS DECISION:` stops for the
+  owner.
+- **Repo check after the sync** (`check_merge`). The runner, not the agent, runs `make validate` (when the
+  Makefile has that target; else it notes that there's none) in the dev worktree, at most 15 min. Fails: one
+  fresh dev session with the dev rules and the end of the output (`lib/dev-job-check-fix.md`), then one more
+  run; still failing: `needs attention`. A pass only counts when nothing is left uncommitted in the worktree
+  (only commits are pushed); leftovers count as a failure. Each run's duration goes to the job log and a
+  `dev_job.check` action event, also for a run that a cancel or the job deadline stops. Only a merge that
+  passed is pushed. Until then, any way out of the sync (needs attention, a usage limit, a timeout, a provider
+  error or a cancel, in the sync turn, the fix turn or a check run) resets the branch to before the sync turn.
+  So salvage has nothing of it to push, and a later `--continue` can't push it either. The next review prompt names the merge commit and the check's result.
+  Motivation: job 13h31h (2026-12-03) resolved 3 conflicts in 3 minutes, then lost 20 to
+  `while pgrep -f "make validate"`, which matches its own command line (twice up to the 10-minute tool timeout).
+  The dev and review rules now say: long commands in the foreground, no `pgrep -f`/`pkill -f` waits.
 - **Reviewers** (`lib/review-rules.md`): the diff is against the fresh base; a conflict is a blocker, never
   approved.
+- **Reading the verdict** (`lib/dev_job_review.py`, `dev_job_pr.find_review`), every review incl. the merge-only
+  one: the last valid ```` ```json ```` verdict block of the turn's final message, else of its earlier
+  assistant messages (`"texts"`, `RA_REPLY_TEXTS=1`), else the same review session is asked once for only
+  the block (`lib/review-verdict.md`). No block after that: the job fails ("couldn't read the reviewer's
+  verdict"). The job log and a `dev_job.verdict` action event say where it was found (`final` / `earlier` /
+  `reask`). Motivation: in job 13h31h the reviewer wrote its block, then waited on a backgrounded
+  `make validate`, and its final message had none, so an approved job failed.
 - **Final check.** If the base moved again after the last review and conflicts: one more sync turn and a
   review of only the merge resolution (`lib/review-merge.md`: `git show --cc`, the diff against each parent,
   `make validate`). Still not clean, or findings on the merge: the job ends `done` with verdict
@@ -1745,7 +1766,10 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
-  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`).
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `dev_job.check` (the runner's
+  repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
+  `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
+  `error`/`no_verdict`) (tool `dev_job`).
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
   `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
@@ -1757,7 +1781,8 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`; agent-tasks: `task` (id), `tasks`, `chats` (counts);
-  devchat: `replaced`.
+  devchat: `replaced`; dev_job: `job_id`, `round`, `attempt`, `exit_code`, `duration_ms` (check), `source`,
+  `verdict` (verdict).
 
 **Tool event** (`type: "tool"`), one per tool call, in `tools/`: finished, denied, or given up on:
 
