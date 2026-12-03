@@ -117,10 +117,13 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
                             from scripts/mcp-lock.sh; a node server's own Python env: "python" +
                             python-requirements.txt -> {python}); runtimes.json pins Node + the stdio bridge. docs/MCP.md
                             browser/: our own server (server.py + browser_core.py; Playwright + a sha256-pinned
-                            Chrome Headless Shell via "downloads", egress through lib/sandbox_net.py via "host_lib";
+                            Chrome Headless Shell via "downloads" (scripts/chromium-pin.sh bumps it), its own sandbox
+                            on via "chromium_sandbox" (AppArmor userns profile, checked every start), egress
+                            through lib/sandbox_net.py via "host_lib";
                             home_line.py: budgets + the Mac hop for a blocked page, see host/bin/ra-homeline)
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
+host/lib/mcp_apparmor.py    AppArmor userns profile for a server's pinned Chromium ("chromium_sandbox"; mcp_runtime install)
 host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
                             ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
@@ -207,7 +210,7 @@ tests/                      offline Python tests (fake SQS/Telegram), run by `ma
 docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
-                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh); ssm-exec.sh is the one way to run a
+                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, chromium-pin.sh); ssm-exec.sh is the one way to run a
                             command on the host
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
