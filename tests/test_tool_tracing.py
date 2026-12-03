@@ -25,7 +25,7 @@ import unittest.mock
 import support  # noqa: F401  (host/lib on sys.path, RA_TRACES -> a temp dir)
 from support import ROOT
 
-import tracing  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 HOOK = ROOT / "host/providers/claude/tool_hook.py"
 CODEX_TRACE = ROOT / "host/providers/codex/tool_trace.py"
@@ -170,7 +170,7 @@ class ClaudeHookTest(TracesDir):
         (self.base / "tools/.pending/toolu_legacy").write_text("123")  # an older bare-number marker
         for name in ("toolu_old", "toolu_legacy"):
             os.utime(self.base / "tools/.pending" / name, (time.time() - 7 * 3600,) * 2)
-        p = subprocess.run(["python3", "-I", str(ROOT / "host/lib/tracing.py"), "flush-pending", "--base",
+        p = subprocess.run(["python3", "-I", str(ROOT / "host/lib/tracing/tracing.py"), "flush-pending", "--base",
                             str(self.base)], capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 0, p.stderr)
         ev = {e["tool_use_id"]: e for e in self.events()}

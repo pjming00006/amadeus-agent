@@ -1,0 +1,389 @@
+"""The chat bridge's main-thread controls (a mixin of lib/chat/telegram_bridge.py's Bridge): slash commands
+answered at once (/new, /agent, /host, /usage, /jobs..., /here, /where, /chats), the conversation
+buttons and the idle notice.
+
+  /here <text>          (sent as a reply) run <text> in the current conversation with the quote as
+                        context: queued like a chat message with "here": true, never switches.
+                        A bare /here as a reply keeps the quote for the next message (conversations.carry)
+  /new ... [message]    (sent as a reply) the quote goes to the NEW conversation as context: the message
+                        is queued with "here": true (never switches back); a bare /new keeps it for the
+                        next message, like a bare /here
+  /where                the current conversation: title, agent/account, started, last active
+  /devchat [here|off]   where dev-job messages go (lib/chat/dev_chat.py): shows it, sets this group, or clears it
+  /chats [n]            the 5 most recent conversations, numbered, with a button each; /chats <n> or a
+                        tap (chat:go:<conv_id>) makes that one current. Refused while a chat turn of
+                        this chat runs or waits: its reply would land in the wrong conversation
+  chat:stay:<id>        the reply-switch notice's "stay" button (lib/chat/conversations.py): stops the
+                        switched turn (as /new does), goes back to the previous conversation and runs
+                        the same text there; out of date once another message or switch followed
+  chat:idlenew:<at>     the idle notice's "New conversation" (lib/chat/chat_idle.py): exactly
+                        /new <same agent> <same account>; out of date once anything happened since
+  chat:retry:<job id>   a failed dev job's Retry (lib/devjobs/job_failures.py): re-queues it once, on a thread
+                        (the branch lookup asks GitHub); only ever on this tap
+  chat:sync:<card>:<N>  the PR conflicts card's Sync #N (lib/devjobs/pr_sync.py): queues a sync job for the PR if
+                        the card is still current, on a thread; only ever on this tap
+  chat:syncignore:<card>  its Ignore: the PR is skipped at this main commit, the next PR's card follows
+  idle_tick()           called by the main loop: due idle notices, appended to the last reply (no
+                        notification) or else a silent new message; out-of-date ones lose their button
+  {"command": "pr_rescan"}  the GitHub webhook (no user, from the Lambda): unattended() hands it to
+                        lib/devjobs/pr_sync.py request_rescan (own thread); never a turn, a reply or owner activity
+
+The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go"|"retry_job"|"sync_pr"|"sync_ignore",
+"token": ...}
+queue messages.
+Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the bridge module, so
+tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
+"""
+
+import threading
+import time
+
+import accounts  # same directory
+from chat import chat_idle
+from chat import chat_reactions
+from chat import chat_selection
+from chat import chat_titles
+from chat import conversations
+from chat import dev_chat
+from devjobs import job_failures
+from devjobs import pr_sync
+from tracing import tracing
+from host_config import log  # same directory
+from chat.telegram_format import notice
+
+IDLE_EVERY = 30  # s between idle checks
+OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
+
+
+class Controls:
+    tb = None  # the bridge module (set by Bridge)
+    BUTTONS = ("stay", "idle_new", "go", "retry_job", "sync_pr", "sync_ignore")  # the Lambda's button messages
+
+    def chat_copy(self, chat_id):
+        with self.lock:
+            return dict(self.state.get(str(chat_id)) or {})
+
+    def cmd_agent(self, chat_id, text):  # login checks take seconds: own thread, like /usage
+        chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
+        threading.Thread(target=self.answer, args=(chat_id, "/agent", self.tb.agent_report, chat,
+                                                   self.tb.chat_agents()), daemon=True).start()
+
+    def answer(self, chat_id, name, fn, *args):
+        try:
+            self.tg.send(chat_id, fn(*args))
+        except Exception as e:  # noqa: BLE001
+            log(f"error answering {name}: {e!r}")
+
+    def cmd_devchat(self, chat_id, text):  # the owner's (Bridge.command checked the user); getChat: own thread
+        def run():
+            name = chat_titles.title_of(chat_id, tg=self.tg) if str(chat_id).startswith("-") else None
+            return dev_chat.command(chat_id, text, name)
+        threading.Thread(target=self.answer, args=(chat_id, "/devchat", run), daemon=True).start()
+
+    def cmd_report(self, chat_id, text):
+        self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
+
+    def cmd_slow(self, chat_id, text):
+        args = (chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
+        threading.Thread(target=self.answer_fast, args=args, daemon=True).start()
+
+    def add_pending(self, mid, receipt, sent, body):
+        """Hand a message to the workers (Bridge.pick: oldest first, one turn per chat at a time)."""
+        with self.cond:
+            self.enqueue(mid, {"handle": receipt, "sent": sent, "body": body})
+
+    def answer_fast(self, chat_id, text, note, chat):
+        self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
+
+    def cmd_where(self, chat_id, text):
+        self.tg.send(chat_id, conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE,
+                                                         self.tb.default_agent()))
+
+    def cmd_chats(self, chat_id, text):
+        """/chats: the recent list; /chats <n>: switch to number n of it."""
+        arg = text.split()[1] if len(text.split()) > 1 else ""
+        if not arg:
+            with self.lock:
+                chat = self.state.get(str(chat_id))
+                text, buttons = conversations.chats_report(chat if chat is not None else {}, self.tb.TIMEZONE,
+                                                           self.tb.default_agent())
+                if chat is not None:
+                    self.tb.save_state(self.state)
+            self.tg.send(chat_id, text, buttons=buttons)
+            return
+        with self.lock:
+            chat = self.state.get(str(chat_id)) or {}
+            cid = conversations.pick_recent(chat, int(arg)) if arg.isdigit() else None
+        if not cid:
+            self.tg.send(chat_id, notice("❌ Not switched", ("Reason", f"no conversation number {arg}"),
+                                         "Send /chats for the list."))
+            return
+        self.switch_to(chat_id, cid)
+
+    def switch_to(self, chat_id, cid):
+        """Make conversation cid current (/chats <n> or its button)."""
+        tb, key = self.tb, str(chat_id)
+        with self.lock:
+            chat = self.state.get(key) or {}
+            with self.cond:
+                busy = self.waiting(key)
+            prev = conversations.current(chat)
+            if busy and cid != chat.get("conv_id"):
+                target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
+            else:
+                agents = tb.chat_agents()
+                target, why = conversations.go_to(chat, cid, agents, lambda a, acct: chat_selection.choose(
+                    None, agents, a, acct if acct != accounts.DEFAULT else None, tb.default_agent()))
+                if not why and cid != prev.get("conv_id"):
+                    tb.save_state(self.state)
+        if why:
+            self.tg.send(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
+                conversations.title(target))), ("Reason", why)))
+        elif cid == prev.get("conv_id"):
+            self.tg.send(chat_id, notice("💬 Already here", ("Conversation", conversations.quoted(
+                conversations.title(target)))))
+        else:
+            log(f"chat {key}: /chats switched to conversation {cid}")
+            self.tg.send(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
+
+    def cmd_here(self, body, text, mid, receipt, sent):
+        """/here <text>: a chat message that never switches conversations (queued like one)."""
+        rest = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        reply = body.get("reply_to")
+        if not rest and isinstance(reply, dict):  # bare /here as a reply: the quote goes with the next message
+            self.delete(receipt)
+            key = str(body["chat_id"])
+            with self.lock:
+                chat = conversations.ensure(self.state.setdefault(key, self.tb.new_chat()), self.tb.default_agent())
+                conversations.carry(chat, reply, sent)
+                self.tb.save_state(self.state)
+                where = conversations.title(conversations.current(chat))
+            log(f"chat {key}: /here kept a quote for the next message")
+            self.tg.send(body["chat_id"], notice("📎 Quote kept", ("Conversation", conversations.quoted(where)),
+                                                 "Your next message here gets it as context."))
+            return
+        if not rest:
+            self.delete(receipt)
+            self.tg.send(body["chat_id"], notice("ℹ️ /here", "Usage: reply to a message with /here [text]",
+                                                 "Answers in the current conversation (the quote as context), "
+                                                 "never switches. Without text, the quote goes with your next "
+                                                 "message."))
+            return
+        self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
+
+    def cmd_new(self, body, text, mid, receipt, sent):
+        """/new [agent] [account] [message]: a new conversation, made current, so this throws away
+        whatever is unfinished right now: the chat's running turn and its waiting messages
+        (sent before this /new). The old conversation is parked: replying to its messages goes
+        back to it. Scheduled task runs and dev jobs aren't touched. Other chats
+        aren't either: each has its own agent and account. An account that can't be used is
+        refused before anything is thrown away. Sent as a reply, the quote is context for the new
+        conversation: its message runs there with "here" (never switching back to the quoted
+        message's conversation); a bare /new keeps the quote for the next message."""
+        tb = self.tb
+        chat_id = body["chat_id"]
+        key, agents, dropped, stopped = str(chat_id), tb.chat_agents(), [], False
+        w_agent, w_account, rest = tb.parse_new(text, agents)
+        carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
+        with self.lock:
+            new_at = (self.state.get(key) or {}).get("new_at") or 0
+            if sent and sent <= new_at:
+                # Older than the chat's latest /new (SQS reordering), or this very /new again
+                # after a bridge restart: never reset a conversation a newer message started.
+                # A repeated "/new <message>" whose message hasn't run yet still queues it.
+                # Checked before the account: a replay was valid when it was applied.
+                rest = rest if sent == new_at else ""
+                if rest:
+                    self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
+                else:
+                    self.delete(receipt)
+                log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
+                return
+            try:  # before anything is stopped or dropped: a refused /new changes nothing
+                picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
+            except ValueError as e:
+                self.delete(receipt)
+                self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
+                return
+            with self.cond:
+                cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
+                if cur and cur.kind == "chat" and not cur.committed:
+                    cur.abort()
+                    if cur.sent <= sent:
+                        stopped = True
+                    else:
+                        # Sent after this /new but received first (SQS doesn't keep order):
+                        # it belongs to the new conversation, so run it again there. Its SQS
+                        # message is already deleted, so this copy lives in memory only.
+                        self.enqueue(f"rerun-{mid}", {"handle": None, "sent": cur.sent, "body": cur.body})
+                for other, item in list(self.pending.items()):
+                    b = item["body"]
+                    if str(b.get("chat_id")) == key and tb.turn_kind(b) == "chat" and item["sent"] <= sent:
+                        del self.pending[other]
+                        self.done.append(other)
+                        dropped.append(item["handle"])
+            kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
+            want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked)
+            if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
+                conversations.carry(self.state[key], carry, sent)
+                tb.save_state(self.state)
+            if rest:  # the message after /new is the conversation's first turn; a quote stays context only
+                self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
+        for h in dropped:
+            if h:  # None: an in-memory re-run (see above), nothing in SQS
+                self.delete(h)
+        if not rest:
+            self.delete(receipt)
+        reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)),
+                       carry and "The quoted message goes along with your next message.",
+                       kept and "Reply to an old message to go back to it.",
+                       stopped and "Stopped the unfinished reply.",
+                       dropped and f"Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}.")
+        log(f"chat {key}: /new with {accounts.label(want, account)}{', stopped a turn' if stopped else ''}"
+            f"{f', dropped {len(dropped)}' if dropped else ''}")
+        self.tg.send(chat_id, reply)
+
+    def unattended(self, body, receipt):
+        """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py) or a GitHub webhook rescan
+        (lib/devjobs/pr_sync.py): never a turn, a reply or owner activity."""
+        self.delete(receipt)
+        if "reaction" in body:
+            return chat_reactions.receive(self, body, self.tb.save_state)
+        pr_sync.request_rescan(body.get("repo"), self.tg, getattr(self, "owner", None), body.get("trace_id"))
+
+    # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----
+
+    def waiting(self, key, after=None):
+        """A chat turn of that chat is running or waiting (sent after `after`, when given). With cond held."""
+        cur = self.running.get(key)
+        if cur and cur.kind == "chat" and (after is None or (cur.sent or 0) > after):
+            return True
+        return any(str(i["body"].get("chat_id")) == key and self.tb.turn_kind(i["body"]) == "chat"
+                   and (after is None or (i["sent"] or 0) > after) for i in self.pending.values())
+
+    def button(self, body, mid, receipt, sent):
+        self.delete(receipt)
+        if str(body.get("user_id")) not in self.allowed:
+            log(f"ignored a button from user {body.get('user_id')}")
+            return
+        if body.get("command") == "stay":
+            self.tap_stay(body, mid, sent)
+        elif body.get("command") == "go":
+            self.switch_to(body["chat_id"], str(body.get("token") or ""))
+        elif body.get("command") == "retry_job":
+            threading.Thread(target=self.answer, args=(body["chat_id"], "retry", job_failures.retry,
+                                                       str(body.get("token") or "")), daemon=True).start()
+        elif body.get("command") == "sync_pr":
+            threading.Thread(target=self.answer, args=(body["chat_id"], "sync", pr_sync.tap,
+                                                       str(body.get("token") or ""), body["chat_id"]),
+                             daemon=True).start()
+        elif body.get("command") == "sync_ignore":  # the Lambda already said "Ignored": no reply
+            threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.tg, getattr(self, "owner", None)),
+                             daemon=True).start()
+        else:
+            self.tap_idle_new(body, mid, receipt, sent)
+
+    def tap_stay(self, body, mid, sent):
+        """Back to the conversation a reply-switch left; the switched turn is stopped (unless it's
+        already answered) and the same text runs in the previous conversation."""
+        chat_id, key, back, later, rerun = body["chat_id"], str(body["chat_id"]), None, None, None
+        with self.lock:
+            chat = self.state.get(key) or {}
+            with self.cond:
+                sw = conversations.stay_check(chat, body.get("token"),
+                                              self.waiting(key, (chat.get("switch") or {}).get("sent") or 0))
+                if sw and sw.get("prompt") is None and not sw.get("no_turn"):
+                    # Its file is still downloading: handle() goes back once the prompt is ready.
+                    later = conversations.request_stay(chat, sw)
+                elif sw:
+                    cur = self.running.get(key)
+                    if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
+                        cur.abort()  # what /new does to a running turn: nothing from it is sent or saved
+                    rerun = None if sw.get("no_turn") else {k: sw.get(k) for k in ("prompt", "brief", "images", "need")}
+                    back = conversations.go_back(chat, sw["id"])
+                    if rerun:
+                        self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "body": {
+                            "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
+                            "message_id": sw.get("message_id"), "rerun": rerun}})
+            if back or later is not None:
+                self.tb.save_state(self.state)
+        if back:
+            log(f"chat {key}: stay tapped, back to {back[1]!r}")
+            self.tg.send(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun)))
+        elif later is not None:
+            log(f"chat {key}: stay tapped while the message was being prepared")
+            self.tg.send(chat_id, conversations.stay_notice(later, later=True))
+        else:
+            self.tg.send(chat_id, OUT_OF_DATE)
+
+    def tap_idle_new(self, body, mid, receipt, sent):
+        """The idle notice's "New conversation": /new on the same agent and account, if still current."""
+        key = str(body["chat_id"])
+        with self.lock:
+            chat = self.state.get(key) or {}
+            with self.cond:
+                ok = chat_idle.tap_current(chat, body.get("token"), self.waiting(key))
+            agent, account = chat.get("agent"), chat_selection.chat_account(chat, self.tb.default_agent())
+        if not ok or agent not in self.tb.chat_agents():
+            self.tg.send(body["chat_id"], OUT_OF_DATE)
+            return
+        self.cmd_new(body, f"/new {agent} {account}", mid, None, sent)
+
+    def idle_tick(self, t=None):
+        """Show the idle notices that are due and remove out-of-date ones' buttons (lib/chat/chat_idle.py); at
+        most every IDLE_EVERY s."""
+        mono = time.monotonic()
+        start = self.__dict__.setdefault("idle_start", mono)
+        if t is None and (mono - start < chat_idle.START_GRACE or mono < self.__dict__.get("idle_next", 0)):
+            return
+        self.idle_next = mono + IDLE_EVERY
+        limit = chat_idle.minutes()
+        if not limit:
+            return
+        t, due, stale = int(t or time.time()), [], []
+        with self.lock:
+            for key, chat in self.state.items():
+                if not isinstance(chat, dict):
+                    continue
+                old = chat_idle.stale_edit(chat)
+                if old:
+                    stale.append((key, old))
+                with self.cond:
+                    busy = self.waiting(key)
+                info = None if busy else chat_idle.idle_info(chat, t, limit)
+                if info:
+                    mid, text, how = chat_idle.edit_target(chat, info, t)
+                    due.append((key, info, mid, text, how, chat_idle.mark(chat, t, mid)))
+            if due or stale:
+                self.tb.save_state(self.state)
+        for key, mid in stale:  # an out-of-date notice on a reply: its button goes (the idle line stays)
+            self.tg.edit_buttons(chat_ref(key), mid)
+        for key, info, mid, text, how, data in due:
+            self.idle_notice(key, info, mid, text, how, data, t)
+
+    def idle_notice(self, key, info, mid, text, how, data, t):
+        """One due idle notice: appended to the last reply (an edit notifies nobody), else a silent new
+        message. Traced as metadata only: mode edit|send, the fallback's reason code."""
+        buttons, reason = [(chat_idle.BUTTON, data)], None
+        if mid:
+            if self.tg.edit_text(chat_ref(key), mid, text, html=how, buttons=buttons):
+                log(f"chat {key}: idle notice on the last reply")
+                tracing.write_action("bridge", "chat.idle_notice", "ok", None, tracing.new_trace_id(), mode="edit")
+                return
+            reason = "edit_failed"
+            with self.lock:  # not attached after all: nothing to remove later
+                sent = (self.state.get(key) or {}).get("idle") or {}
+                if sent.get("at") == t and sent.get("msg") == mid:
+                    sent.pop("msg")
+                    self.tb.save_state(self.state)
+        else:
+            reason = how
+        log(f"chat {key}: idle notice ({reason})")
+        ids = self.tg.send(chat_ref(key), chat_idle.card(info), buttons=buttons, silent=True)
+        tracing.write_action("bridge", "chat.idle_notice", "ok" if ids is None or ids else "error", reason,
+                             tracing.new_trace_id(), mode="send")
+
+
+def chat_ref(key):
+    """A state key -> the chat id Telegram takes (numeric ids as int)."""
+    return int(key) if key.lstrip("-").isdigit() else key

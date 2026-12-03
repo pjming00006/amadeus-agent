@@ -24,7 +24,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 import commands  # noqa: E402
-import telegram_bridge as tb  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 
 h = None
 

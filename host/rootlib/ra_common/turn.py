@@ -10,13 +10,13 @@ the environment:
   - ancestry: the process, or one of its ancestors, is a recorded turn's provider_chat process (same pid and
     start time, so a reused pid doesn't match);
   - cgroup: for a read-only kind, the process is in the same systemd service as that turn (the chat bridge
-    runs a read-only turn alone: no other turn runs next to it, lib/telegram_bridge.py pick()), so a child
+    runs a read-only turn alone: no other turn runs next to it, lib/chat/telegram_bridge.py pick()), so a child
     that detached itself (setsid, nohup) still counts. Except the bridge's
     own calls (the turn's parent is an ancestor, the turn isn't): its owner-tap relays and task-failure emails.
 A record counts only while its process lives: nobody ends it, so the agent can't either. ra-turn has no
 verb that removes a live one.
 
-Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/job_failures.py): the root tools refuse
+Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/devjobs/job_failures.py): the root tools refuse
 anything with a side effect (refuse_side_effect()), and agent-dev / agent-tasks refuse to queue. Follow-up
 runs ("followup") are recorded too, so agent-tasks' "no follow-up from a follow-up" rule doesn't rest on the
 environment either; they keep every other tool.
@@ -28,7 +28,7 @@ isn't gated. This is a second layer under the prompt, not a sandbox.
 bridge_turns()/other_turns(): how many chat-bridge turns run right now, from /proc alone (ra-sleep, agentctl
 idle-check and install): the bridge's children that lead their own session are its provider_chat processes.
 
-Stdlib only; used by the root tools (from /usr/local/lib/remote-agent) and by host/lib/turn_record.py (the
+Stdlib only; used by the root tools (from /usr/local/lib/remote-agent) and by host/lib/tracing/turn_record.py (the
 bundle's copy, as the agent user: reading only).
 """
 

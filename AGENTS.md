@@ -28,11 +28,14 @@ host/providers/<name>/      provider.sh implementing provider_install|login|stat
                             (optional: provider_last_activity for idle stop, provider_chat for Telegram,
                             provider_features for images/documents/usage;
                             provider_chat prints {"session_id","text","error"} (+ optional "metrics" for
-                            the turn trace event, lib/tracing.py; "texts" with RA_REPLY_TEXTS=1) and, on a usage limit,
+                            the turn trace event, lib/tracing/tracing.py; "texts" with RA_REPLY_TEXTS=1) and, on a usage limit,
                             "limited": true + "resets"; see agentctl's header;
                             ACCOUNT_ENV/ACCOUNT_DIR/ACCOUNT_CREDENTIALS + provider_account_setup for a alt account)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
-host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_sync.py)
+host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_host/mcp_sync.py)
+host/lib/                   generic helpers at the top; the rest in packages (`from chat import telegram_api`,
+                            host/lib on sys.path): chat/ (bridge + Telegram), devjobs/ (dev jobs, PRs, GitHub),
+                            mcp_host/ (MCP servers), tracing/ (traces, turn records, task report), prompts/ (*.md)
 host/lib/common.sh          shell helpers every provider.sh gets (setting, workdir, memory_dir, files_dir,
                             account_dir, share_into)
 host/lib/needrestart.conf   -> /etc/needrestart/conf.d (agentctl install): needrestart never restarts our units;
@@ -42,15 +45,15 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
-host/lib/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
-host/lib/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
+host/lib/chat/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
                             (getChat, cached); known() groups for `agent-tasks chats`
-host/lib/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,
+host/lib/chat/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,
                             failed-job turns; owner checked with getChatMember; fallback via chat_delivery.py)
-host/lib/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
-host/lib/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
-host/lib/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
-host/lib/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
+host/lib/devjobs/dev_job_cards.py   /jobs, /job and agent-dev list/show: one card per job (local time, durations, full title)
+host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage_limit) + the NO_UPDATE rule for task runs
+host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
+host/lib/chat/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config (bot_token,
                             chat_users), time zone,
@@ -61,40 +64,40 @@ host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without
 host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspace/remote-agent-memory (push, never
                             force; secret-looking files held back); systemd/remote-agent-memory-backup.timer, no LLM;
                             seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)
-host/lib/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
-host/lib/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
-host/lib/chat_delivery.py   unattended sends to a stored chat id (tasks, follow-ups, job investigations, decision
+host/lib/chat/telegram_bridge.py provider-neutral Telegram chat bridge (SQS in, Bot API out; client in telegram_api.py)
+host/lib/chat/chat_history.py    rolling chat history + handoff prompt for the usage-limit fallback (bridge)
+host/lib/chat/chat_delivery.py   unattended sends to a stored chat id (tasks, follow-ups, job investigations, decision
                             turns): a gone chat -> the owner's private chat (+ note), a migrated group -> its new
                             id; reported to the Lambda (tasks.chat_gone_request: activity log, task's new chat id)
-host/lib/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
+host/lib/chat/telegram_files.py  photos/documents from Telegram -> ~/files/YYYY-MM-DD/ (untrusted, path to the agent);
                             provider_features vocabulary (images documents usage) and the /agent feature table
-host/lib/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
+host/lib/chat/email_relay.py     bridge: hands the Lambda-signed email approval to `sudo ra-email --approval`
                             (and a Drive share approval to `sudo ra-drive --approval`, an app request to
                             `sudo ra-app --approval`, a calendar change to `sudo ra-calendar --approval`,
                             /homeline and home-line taps to `sudo ra-homeline --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
-host/lib/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
-host/lib/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
-host/lib/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, no wake) -> kept per conversation,
+host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
+host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
+host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, no wake) -> kept per conversation,
                             context lines in front of its next turn
-host/lib/chat_decisions.py  the owner's decisions on the agent's requests (activity log: origin conv in the request's
+host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (activity log: origin conv in the request's
                             "proposed" details) -> context lines for that conversation (chat_reactions.add_line), or
-                            one rate-limited turn for --notify-agent requests / failed deploys (lib/decision-wake.md)
-host/lib/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
-host/lib/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
+                            one rate-limited turn for --notify-agent requests / failed deploys (lib/prompts/decision-wake.md)
+host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
+host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
-host/lib/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
-host/lib/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
+host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
+host/lib/chat/bridge_workers.py  Bridge mixin: MAX_TURNS (2) worker threads: one turn per chat in order, different chats
                             at once, task turns never the last slot, a read-only turn alone; drain() on SIGTERM
-host/lib/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
+host/lib/tracing/tracing.py         trace ids (RA_TRACE_ID, kept through sudo for ra-*), turn events + tg-send's action
                             events -> /srv/agent/traces/turns/; the root ra-* tools write actions/ with
                             host/rootlib/ra_common/trace.py; tool events -> tools/ (tool_event, shell_programs),
                             built by providers/claude/tool_hook.py (hooks) and providers/codex/tool_trace.py (exec --json),
-                            denied/unfinished calls too (lib/tool_markers.py: Claude's start markers in tools/.pending,
+                            denied/unfinished calls too (lib/tracing/tool_markers.py: Claude's start markers in tools/.pending,
                             turned into events at Stop/SessionEnd or by `tracing.py flush-pending`);
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
-host/lib/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
+host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
 host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls) ->
                             fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
@@ -102,21 +105,21 @@ host/analytics/             dbt project over the trace JSONL: staging (stg_turns
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
 host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Telegram notice first, then `sudo ra-email`
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
-host/lib/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
+host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
                             fallback on the same account, NO_UPDATE, labeled reply, parked conversation
-host/lib/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
+host/lib/chat/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
                             turn: reads ra-mail's spool (/srv/agent/mail-turns, root:agent), done-state, prompt from
-                            lib/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
-host/lib/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
+                            lib/prompts/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
+host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
-                            fresh one; prompt lib/job-failure.md (job data in an untrusted block, fresh tag per run);
+                            fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
                             per-job/per-day caps; Retry button re-queues once; read-only enforced via turn_record.py
-host/lib/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
+host/lib/tracing/turn_record.py     the bridge's side of root's turn records: accounts.start_chat has `sudo ra-turn begin`
                             record a jobfail/followup turn before the prompt goes in (a jobfail turn that can't be
                             recorded doesn't run); current()/read_only() for agent-dev and agent-tasks (not RA_TASK_KIND)
 host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firings, next run, plain words); the
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
-host/lib/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
+host/lib/tracing/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
                             expected runs vs the trace files -> ok / failed / missing per task
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
@@ -130,8 +133,8 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
                             home_line.py: budgets + the Mac hop for a blocked page, see host/bin/ra-homeline)
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
-host/lib/mcp_apparmor.py    AppArmor userns profile for a server's pinned Chromium ("chromium_sandbox"; mcp_runtime install)
-host/lib/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
+host/lib/mcp_host/mcp_apparmor.py    AppArmor userns profile for a server's pinned Chromium ("chromium_sandbox"; mcp_runtime install)
+host/lib/mcp_host/mcp_registry.py    loads + validates the registry; mcp_runtime.py installs (root) and runs them as
                             ra-mcp@<name> (systemd/ra-mcp@.service, 127.0.0.1 only); mcp_sync.py registers them
                             in every account via providers/<name>/mcp.py (sync/registered), only its own entries
 host/bin/agent-tasks        lets agents schedule tasks via the wake-bot Lambda (always disabled until Telegram Confirm;
@@ -145,18 +148,18 @@ host/bin/ra-sandbox         third-party GitHub repos (tier 1): fetch (pinned, cr
                             checklist, lib/sandbox_review.py), run in bubblewrap (no host secrets, loopback-only
                             netns; --net on = lib/sandbox_net.py proxy to public IPs :80/:443 via sandbox_relay.py)
 host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --continue an agent/* PR/branch);
-                            lib/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
-                            session per fix round; generic job rules in lib/dev-job-rules.md + lib/review-rules.md,
+                            lib/devjobs/dev_jobs.py runs them (timeout/usage-limit salvage before cleanup; a new dev
+                            session per fix round; generic job rules in lib/prompts/dev-job-rules.md + lib/prompts/review-rules.md,
                             repo rules from the target repo's AGENTS.md; GitHub App/PR-token identity + PR client
-                            in lib/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
+                            in lib/devjobs/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
                             continue texts + new_job/origin in dev_job_recovery.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs;
-                            lib/dev_job_sync.py: fresh-base checks, sync turns (lib/dev-job-sync.md), the
-                            runner's repo check after them (+ one fix turn, lib/dev-job-check-fix.md), merge-only
-                            reviews (lib/review-merge.md), final check, sync jobs;
-                            lib/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
-                            RA_REPLY_TEXTS) or one re-ask (lib/review-verdict.md), the PR review comment;
-                            lib/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
+                            lib/devjobs/dev_job_sync.py: fresh-base checks, sync turns (lib/prompts/dev-job-sync.md), the
+                            runner's repo check after them (+ one fix turn, lib/prompts/dev-job-check-fix.md), merge-only
+                            reviews (lib/prompts/review-merge.md), final check, sync jobs;
+                            lib/devjobs/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
+                            RA_REPLY_TEXTS) or one re-ask (lib/prompts/review-verdict.md), the PR review comment;
+                            lib/devjobs/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
                             oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
                             checked on GitHub webhook rescans and at bridge start, never at job end or on a timer)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
@@ -169,7 +172,7 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
                             request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
                             (root only, systemd/remote-agent-mail-archive.timer: every 15 min + after boot) archives
                             them as the agent to ~/mail/archive/ and spools noted ones (and refusal heads-ups) for
-                            lib/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
+                            lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
@@ -237,7 +240,7 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
                             restarts.py: the /deploy overview's restart forecast from the changed files;
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             github_webhook.py: POST /github (HMAC with a Lambda-only secret, allowlisted repos)
-                            -> one coalesced, delayed "pr_rescan" on the chat queue (no wake), lib/pr_sync.py;
+                            -> one coalesced, delayed "pr_rescan" on the chat queue (no wake), lib/devjobs/pr_sync.py;
                             activity.py (+ activity_event.py, the host's schema copy): every tap/command -> S3
                             (activity.tf: the Lambda puts, the host role only lists/reads; CALLBACKS in handler.py)
 ```
@@ -267,7 +270,7 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
 - **PR descriptions:** four sections, Why / What / Validation / Deployment, as in
   `.github/pull_request_template.md`. Deployment says `/deploy <sha>` vs `/deploy <sha> now`, what restarts
   ("What restarts after a host deploy" in docs/ARCHITECTURE.md §6), and any laptop-only steps (or "no deploy needed").
-  Dev jobs write the same format (`host/lib/dev-job-rules.md`; this repo's details in "Dev jobs on this repo").
+  Dev jobs write the same format (`host/lib/prompts/dev-job-rules.md`; this repo's details in "Dev jobs on this repo").
 - **CI never gets AWS access:** no secrets, OIDC roles or deploy steps in `.github/workflows/`. Deploys start
   outside GitHub (laptop or Telegram `/deploy`).
 - **New AWS permissions** for prod roles must also be allowed by `modules/deployer/boundary.tf`, or they're silently
@@ -292,19 +295,28 @@ Shared helpers already exist; use them, and extend the shared one when it's miss
 a helper (or a near-copy with a tweak) into a new file.
 - `host/lib/host_config.py`: config.json and settings, SSM parameters/secrets, boto3 clients, chat config,
   time zone, `log()`, atomic JSON writes.
-- `host/lib/telegram_api.py` (Bot API calls), `telegram_format.py` (Markdown -> Telegram HTML, `notice()`).
+- `host/lib/chat/telegram_api.py` (Bot API calls), `telegram_format.py` (Markdown -> Telegram HTML, `notice()`).
 - `host/lib/accounts.py`: provider/account env, and `provider_script`/`start_chat` for calling provider.sh.
-- `host/lib/chat_turn.py`, `chat_reply.py`: running a chat turn and parsing provider_chat replies.
-- `host/lib/tracing.py`: trace ids and events. `host/lib/github_auth.py`: GitHub identity and PR calls.
+- `host/lib/chat/chat_turn.py`, `chat_reply.py`: running a chat turn and parsing provider_chat replies.
+- `host/lib/tracing/tracing.py`: trace ids and events. `host/lib/devjobs/github_auth.py`: GitHub identity and PR calls.
 - `host/lib/common.sh`: shell helpers for provider.sh.
-- Prompts and agent rules are Markdown files next to the code that loads them (`host/lib/*.md`), not Python strings.
+- Prompts and agent rules are Markdown files in `host/lib/prompts/`, not Python strings.
+- `host/lib/` folders (each a package; import as `from chat import telegram_api`, never the flat name):
+  - top level: generic helpers (host_config, accounts, common.sh, file_policy, cli_guard, sandbox_*, skills,
+    task_schedule, task_alerts, idle_stop, host_status, usage_limits, agent_memory, the memory shell scripts).
+  - `chat/`: the Telegram bridge and its turns, conversations, Telegram API/format/files, email relay, mail turns.
+  - `devjobs/`: dev ⇄ review jobs (dev_jobs, dev_job_*), job_failures, pr_sync, github_auth.
+  - `mcp_host/`: MCP registry, runtime (ra-mcp@), account sync, AppArmor (not `mcp/`: that would hide the MCP SDK).
+  - `tracing/`: trace events, tool markers, trace analytics, turn records, the weekly task report.
+  - `prompts/`: every agent prompt and rules file the code loads.
+  A module run as a script from a package (systemd, agentctl) puts host/lib on sys.path first.
 - Root tools (`ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-app`, `ra-repo`, `ra-github`) can't import `host/lib`: they share code
   only through `host/rootlib/ra_common/` (stdlib only, imported by their loader block). Put a helper two of them
   need there, not a copy in each tool; tool-specific wording stays in the tool as arguments.
 A new module gets a line in the Layout above (tests/test_repo_tidy.py checks host/bin; keep host/lib listed too).
 
 ## Dev jobs on this repo
-Background dev jobs (`agent-dev`) follow the generic `host/lib/dev-job-rules.md` / `review-rules.md`; these are
+Background dev jobs (`agent-dev`) follow the generic `host/lib/prompts/dev-job-rules.md` / `review-rules.md`; these are
 this repo's details for them (and for anyone writing a PR here).
 - **Validation:** `make validate` (fmt, validate, ruff, shellcheck, tests) before committing. Say what was NOT
   tested (e.g. "not run against real AWS/GitHub/Telegram").

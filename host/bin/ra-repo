@@ -448,7 +448,7 @@ def parser():
     r.add_argument("name")
     r.add_argument("--description", default="")
     r.add_argument("--notify-agent", action="store_true",
-                   help="start a turn in this conversation once the owner decides (host/lib/chat_decisions.py)")
+                   help="start a turn in this conversation once the owner decides (host/lib/chat/chat_decisions.py)")
     return p
 
 

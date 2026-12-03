@@ -60,7 +60,7 @@ ACCOUNT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 def origin(environ=None):
     """Which chat conversation an agent's request came from, for the bridge's decision lines
-    (host/lib/chat_decisions.py): {"conv": RA_CONV_ID, "chat": RA_CHAT_ID, "account": RA_ACCOUNT}, each only
+    (host/lib/chat/chat_decisions.py): {"conv": RA_CONV_ID, "chat": RA_CHAT_ID, "account": RA_ACCOUNT}, each only
     when well-formed (sudo keeps them: agentctl's env_keep). Only a routing hint: the agent sets its own
     environment, so nothing trusts it beyond where a context line goes."""
     env = os.environ if environ is None else environ

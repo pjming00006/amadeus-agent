@@ -24,7 +24,7 @@ Safety, in layers:
 - Chromium's own sandbox is on (chromium_sandbox=True): renderers run in their own user, PID and network
   namespaces (no files, no loopback, no network of their own) under seccomp-bpf. The unit allows exactly that
   (server.json "chromium_sandbox": an AppArmor userns profile for the pinned binary plus RestrictNamespaces=
-  user pid net, chroot, seccomp; lib/mcp_apparmor.py). sandbox_problem() checks every start that it really is
+  user pid net, chroot, seccomp; lib/mcp_host/mcp_apparmor.py). sandbox_problem() checks every start that it really is
   on (renderers in nested namespaces with a seccomp filter, no sandbox-off flag anywhere) before a new
   context's first page; otherwise the browser (every tab) closes and every tool refuses (SANDBOX_OFF),
   loudly in the journal.

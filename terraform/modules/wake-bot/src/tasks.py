@@ -33,7 +33,7 @@ Ways to create a task:
 Which chat: chat_id is where the task was created. A group's title is kept with the task (chat_title, from getChat
 at creation) so /tasks can say where each task delivers ("private" or the group's title, else the id). When the
 host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup: host
-lib/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
+lib/chat/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
 (chat_gone_request): Telegram's getChat decides what happened; a migrated group's task gets the new chat id
 (the schedule's target is rewritten), and every report is one activity event.
 
@@ -630,7 +630,7 @@ def as_dict(s, t, now=None):
 def active_since(s):
     """When an enabled task was switched on (ISO, local): its last change, i.e. the Confirm tap (an
     agent-tasks task: only Confirm changes it), else its creation (/at, /every, follow-ups). The host's
-    weekly report (lib/task_report.py) counts expected runs from here. None while pending/cancelled."""
+    weekly report (lib/tracing/task_report.py) counts expected runs from here. None while pending/cancelled."""
     when = s.get("LastModificationDate") or s.get("CreationDate")
     return when.astimezone(tz()).isoformat(timespec="seconds") if s.get("State") == "ENABLED" and when else None
 
@@ -718,7 +718,7 @@ CONV_ID = re.compile(r"[0-9a-f]{8}")
 
 def request_origin(req):
     """The asking chat conversation for the activity log ("conv", "chat", "account"), so the host's chat bridge
-    can tell that conversation about the owner's Confirm/Cancel (host/lib/chat_decisions.py). Well-formed
+    can tell that conversation about the owner's Confirm/Cancel (host/lib/chat/chat_decisions.py). Well-formed
     values only; a routing hint, nothing more."""
     out = {}
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
@@ -776,7 +776,7 @@ GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "deci
 
 def chat_gone_request(req):
     """The bridge couldn't use a stored chat and sent to the owner's private chat or a migrated group's new id
-    (host lib/chat_delivery.py). The host's word is only the agent user's claim, so Telegram decides (getChat on
+    (host lib/chat/chat_delivery.py). The host's word is only the agent user's claim, so Telegram decides (getChat on
     that chat): a group that became a supergroup moves the task's schedule to the new id; a chat Telegram can't use
     either is recorded as gone (actor system); one Telegram still knows (the bot may only have lost the right to
     post) as the agent's report. One activity event each; nothing else changes."""

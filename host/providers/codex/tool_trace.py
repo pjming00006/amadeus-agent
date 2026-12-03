@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Codex tool trace: `codex exec --json` stdout passes through unchanged; one tool event per finished
-tool item goes to <traces>/tools/YYYY-MM-DD.jsonl (lib/tracing.py, docs/ARCHITECTURE.md "Tracing").
+tool item goes to <traces>/tools/YYYY-MM-DD.jsonl (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing").
 
   codex exec --json ... | python3 -I tool_trace.py [RESUMED_SESSION_ID]
 
@@ -32,7 +32,7 @@ import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "lib"))
-import tracing  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 TOOL_ITEMS = {"command_execution": "shell", "file_change": "file", "mcp_tool_call": "mcp", "web_search": "web"}
 

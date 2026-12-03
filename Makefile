@@ -12,7 +12,7 @@ RUFF       := $(VENV)/bin/ruff
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.
 # A host/bin file that is neither fails validate instead of going unchecked.
 HASH      := \#
-LINT_FILES = $(wildcard host/bin/* host/lib/* host/rootlib/*/* host/providers/*/* host/mcp/servers/*/* scripts/* laptop/*/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
+LINT_FILES = $(wildcard host/bin/* host/lib/* host/lib/*/* host/rootlib/*/* host/providers/*/* host/mcp/servers/*/* scripts/* laptop/*/* terraform/modules/deployer/* terraform/modules/wake-bot/src/*)
 lint_kind  = $(shell for f in $(LINT_FILES); do [ -f "$$f" ] || continue; case "$$f" in \
                (*.sh) k=sh ;; (*.py) k=py ;; \
                (*) case "$$(head -n1 "$$f")" in ('$(HASH)!'*python*) k=py ;; ('$(HASH)!'*sh | '$(HASH)!'*sh' '*) k=sh ;; (*) k=other ;; esac ;; esac; \

@@ -1,5 +1,5 @@
 [Unit]
-Description=Background dev/review jobs for the agent (host/lib/dev_jobs.py)
+Description=Background dev/review jobs for the agent (host/lib/devjobs/dev_jobs.py)
 Wants=network-online.target
 After=network-online.target srv-agent.mount
 RequiresMountsFor=/srv/agent
@@ -9,7 +9,7 @@ User=@AGENT_USER@
 WorkingDirectory=/srv/agent/home
 Environment=HOME=/srv/agent/home
 EnvironmentFile=/etc/remote-agent/env
-ExecStart=/usr/bin/python3 @RA_ROOT@/lib/dev_jobs.py
+ExecStart=/usr/bin/python3 @RA_ROOT@/lib/devjobs/dev_jobs.py
 # Jobs yield CPU to the Telegram chat and Remote Control sessions.
 Nice=10
 Restart=always

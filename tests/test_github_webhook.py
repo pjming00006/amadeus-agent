@@ -1,5 +1,5 @@
 """The wake-bot Lambda's GitHub webhook (terraform/modules/wake-bot/src/github_webhook.py): POST /github ->
-one delayed, coalesced {"command": "pr_rescan"} on the chat queue for lib/pr_sync.py.
+one delayed, coalesced {"command": "pr_rescan"} on the chat queue for lib/devjobs/pr_sync.py.
 
 - signature: X-Hub-Signature-256 good / bad / missing; a rotated secret is read again once
 - cheap refusals before any SSM read: method, rate limit, size, event name, signature format, allowlist

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Install the repo's agent skills (host/skills/<name>/) into every provider that reads skills.
 
-Run by `agentctl install` AS THE AGENT USER (like lib/mcp_sync.py); idempotent. The repo is the
+Run by `agentctl install` AS THE AGENT USER (like lib/mcp_host/mcp_sync.py); idempotent. The repo is the
 source of truth: a skill edited on the host is overwritten (after a backup) by the next deploy, so
 copy host edits back into host/skills/ first.
 

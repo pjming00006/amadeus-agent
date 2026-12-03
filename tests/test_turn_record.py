@@ -1,4 +1,4 @@
-"""Offline tests for read-only turns (ra_common/turn.py, host/bin/ra-turn, lib/turn_record.py).
+"""Offline tests for read-only turns (ra_common/turn.py, host/bin/ra-turn, lib/tracing/turn_record.py).
 
 - root's record of a turn: matched by /proc ancestry (and the service cgroup for a read-only kind), lives exactly as
   long as the process, untrusted records fail closed
@@ -24,7 +24,7 @@ import support
 from support import live_turn
 
 import accounts  # noqa: E402
-import turn_record  # noqa: E402
+from tracing import turn_record  # noqa: E402
 from ra_common import Failed, Refused, turn  # noqa: E402
 
 ENV_WITHOUT_KIND = {k: v for k, v in os.environ.items() if k != "RA_TASK_KIND"}

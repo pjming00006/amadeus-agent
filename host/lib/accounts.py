@@ -18,7 +18,7 @@ RA_ACCOUNT, RA_ACCOUNT_DIR (provider.sh reads it through common.sh account_dir),
 (where a work dir links its shared, non-secret setup from) and the CLI's own variable.
 
 Selection: there is no host-wide "active" account. Each Telegram chat picks its own
-(agent, account) with /new (lib/telegram_bridge.py keeps it in the chat state), so two chats can
+(agent, account) with /new (lib/chat/telegram_bridge.py keeps it in the chat state), so two chats can
 use claude-main and claude-alt side by side. A chat turn exports RA_ACCOUNT, and agent-dev /
 agent-tasks run from it default to that account (pick(): falls back to personal when the
 provider doesn't have it). Remote Control (agentctl serve) uses
@@ -171,7 +171,7 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
     kill all of it), stdin/stdout/stderr piped as text -> the Popen. extra_env goes on top of
     env() (a None value unsets that variable). Raises ValueError (the provider lacks the account) or OSError (couldn't start).
     Shared by the chat bridge's turns and dev jobs. A jobfail or followup turn (RA_TASK_KIND) is recorded by root
-    before the caller writes the prompt (lib/turn_record.py); OSError when a read-only one couldn't be."""
+    before the caller writes the prompt (lib/tracing/turn_record.py); OSError when a read-only one couldn't be."""
     e = env(provider, account, root=root)
     for k, v in extra_env.items():
         if v is None:
@@ -181,7 +181,7 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
     p = subprocess.Popen(["bash", "-c", provider_script(provider, 'provider_chat "$1"', root, strict=True),
                           "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=e, start_new_session=True, **popen_kw)
-    import turn_record  # same directory; lazily (it imports ra_common from host/rootlib)
+    from tracing import turn_record  # lazily (it imports ra_common from host/rootlib)
     problem = turn_record.started(p, e.get("RA_TASK_KIND"))
     if problem:
         raise OSError(problem)
