@@ -75,7 +75,7 @@ flowchart LR
 | **Scheduled tasks** | Ask in plain words (agent creates it, you tap Confirm) or `/at` / `/every` → EventBridge Scheduler → Lambda → SQS → bridge. |
 | **Wake / sleep** | Telegram `/wake` or the Shortcut → Lambda → EC2 start/stop. Chat messages and tasks also wake it. |
 | **Idle stop** | Every 5 min the host checks agent activity (main and chat-fallback agents, Telegram chat), SSM sessions and CPU, and powers off (= stop) after `idle_stop_minutes`, or after `task_idle_stop_minutes` when a scheduled task was the last thing that happened. |
-| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "What's on my calendar Friday?" / "Put the dentist on Tuesday at 9": `sudo ra-calendar` (your own calendar; new, moved or deleted events only after you tap Approve, see [Google Calendar](#google-calendar-ra-calendar)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). These seven scripts are all it may run as root. |
+| **Ask the agent** | "Shut the server down" in chat: the agent runs `sudo ra-sleep`, which powers off a minute later. "Email me the result": `sudo ra-email` (allowlisted recipients; anyone else after you tap Send in Telegram, see [Email](#email-gmail)). "Read the email I just forwarded": `sudo ra-mail` (only your own verified forwards, see [Reading forwarded email](#reading-forwarded-email-ra-mail)). "Put the report in Drive": `sudo ra-drive` (the bot account's Drive; shares only after you tap Share, see [Google Drive](#google-drive-ra-drive)). "What's on my calendar Friday?" / "Put the dentist on Tuesday at 9": `sudo ra-calendar` (your own calendar; new, moved or deleted events only after you tap Approve, see [Google Calendar](#google-calendar-ra-calendar)). "Make a new repo for this": `sudo ra-repo request NAME` (private, created by the wake bot only after you tap Create, see [New GitHub repos](#new-github-repos-ra-repo)). "Run my accounting sync": `sudo ra-app` (your apps with secrets, only commits you approved, see [Apps with secrets](#apps-with-secrets-ra-app)). "Is PR 12 merged? Any conflicts?": `sudo ra-github` (read-only PR status of your clones, see [GitHub PR status](#github-pr-status-ra-github)). These scripts (plus `ra-homeline` and `ra-turn`) are all it may run as root. |
 | **Change the host** | `make deploy` → Terraform uploads `host/` to S3 + config to SSM → SSM Run Command runs `agentctl update`. |
 | **State that survives stop/rebuild** | The `/srv/agent` EBS volume: Claude login, SSH deploy keys, `~/workspace` repos, Telegram chat state. |
 
@@ -130,6 +130,8 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
   apps/<app>.json       ra-app manifests (first: exampleApp)
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
+  bin/ra-github         lets the agent read PR status (state, conflicts, checks, reviews) of your clones; read-only,
+                        root holds the GitHub credential (sudo rule)
   bin/ra-homeline       the browser's home line, root side: /homeline switch, approvals, outbox → activity log, setup
   bin/ra-turn           root's record of a failed job's investigation (or follow-up) turn: during one, the ra-* tools,
                         agent-dev and agent-tasks refuse side effects whatever the environment says (sudo rule)
@@ -413,7 +415,7 @@ that root-owned script (`/usr/local/bin/ra-sleep`, installed by `agentctl instal
 `/etc/sudoers.d/remote-agent`) and [`ra-email`](#email-gmail); the host's IAM role still can't stop instances. It refuses while a dev job runs
 unless you confirm (`--force`), and `sudo ra-sleep --cancel` undoes it within the minute. The agent is told
 to use it only when you ask. Codex works too: its sandbox blocks sudo, so the Codex provider writes an
-exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app ...`
+exec-policy rule (`~/.codex/rules/remote-agent.rules`; the alt account has its own in `~/.codex-alt`) that runs a plain `sudo ra-sleep|ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-github ...`
 outside it (the same three tools sudoers allows). A pipeline or compound command still runs sandboxed and fails,
 so the agents are told to run these as one plain command. If it ever fails, send `/sleep`.
 
@@ -767,7 +769,8 @@ instead of you:
 1. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**. Any name (it becomes the
    bot's name), any homepage URL, **Webhook: off** (uncheck *Active*).
 2. Repository permissions: **Pull requests: Read and write**, **Contents: Read-only**,
-   **Metadata: Read-only**. Nothing else; no account permissions. *Only on this account.*
+   **Metadata: Read-only**; for `ra-github`'s checks also **Checks: Read-only** and **Commit statuses:
+   Read-only**. Nothing else; no account permissions. *Only on this account.*
 3. Create it, note the **App ID**, and **Generate a private key** (downloads a `.pem`).
 4. **Install App** → your account → *Only select repositories* → only the repos the agent works on.
 5. `make github-app`: asks for the App ID and the `.pem` path and stores both as SSM SecureStrings
@@ -787,7 +790,7 @@ reviews: the bot opened the PR, and GitHub doesn't let a PR's author approve it.
 **Fallback: PR token.** Without the App secrets (or if the App isn't installed on a job's repo), jobs use
 a fine-grained token: run `make github-pr-token` and paste a token limited to the agent's repos with only
 *Pull requests: Read and write* and *Contents: Read-only* (GitHub refuses to open a PR without it:
-`422 not all refs are readable`). It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
+`422 not all refs are readable`), plus *Checks: Read-only* and *Commit statuses: Read-only* for `ra-github`. It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
 posts show **you** as the author, and a hijacked agent could comment on, edit or close PRs in your name
 (but not push or merge with these permissions alone). Scope it to the agent's repos and keep the expiry
 short. With neither the App nor the token, jobs still run and send a compare link instead of a PR.
@@ -1082,6 +1085,37 @@ Why a forged message or button can't create anything: [docs/ARCHITECTURE.md, "Ne
 
 Revoke: delete the token on GitHub (and `aws ssm delete-parameter --name /<name>-wake/secrets/github-repo-admin-token`);
 requests then fail with "hasn't stored the admin token". Remove a repo's access: its Settings → Deploy keys.
+
+### GitHub PR status (ra-github)
+
+The agent can check a PR instead of guessing from `git fetch`: "is #12 merged?", "does it conflict?", "are the
+checks green?", "what did the reviewer say?". It runs `sudo ra-github`:
+
+```bash
+sudo ra-github repos                            # the repos it can read
+sudo ra-github prs remote-agent --state all     # PRs, most recently updated first
+sudo ra-github pr remote-agent 12 --comments    # state, merge commit, mergeable, SHAs, checks, reviews, comments
+sudo ra-github checks remote-agent 12           # check runs + commit statuses (a SHA works too)
+sudo ra-github compare remote-agent main agent/x
+```
+
+- **Read only.** Only GET requests, only to a fixed list of PR, review, comment, check and compare endpoints of
+  the one repo asked about. No comment, approve, merge or any other write, and no generic API passthrough.
+- **Only your clones.** A repo counts when `~/workspace/<dir>` is a clone whose origin is
+  `github.com/<github_owner>/...` (`github_owner` in the bot's chat config, the owner part of `github_repo` by
+  default). Anything else is refused.
+- **The credential stays with root.** ra-github reads the dev jobs' GitHub credential from SSM itself: with the
+  [GitHub App](#dev-jobs-background-dev--review-loop) it mints an installation token limited to that one repo with read permissions only; else
+  it uses the PR token. It never prints it or hands it to the agent (not in output, errors, files or the
+  environment). (The instance role still lets any process on the host read those SSM parameters, as for dev jobs:
+  ra-github doesn't widen that, it just means the agent needs no token of its own.)
+- **Untrusted output.** Titles, bodies, comments, branch and check names come from other people and agents, so
+  they're printed inside an "untrusted GitHub data" block; the agent is told to treat them as data.
+- **Limits:** 10 runs a minute, 12 GitHub requests and 15 s per request per run, capped output.
+- **Checks need read access to them:** add **Checks: Read-only** and **Commit statuses: Read-only** to the App
+  (GitHub asks you to accept the new permissions on the installation) or to the PR token. Without them `pr` and
+  `checks` say the checks aren't readable; everything else works.
+- Every run writes a metadata-only trace event (verb, repo, PR number, outcome, request count, duration).
 
 ## Email (Gmail)
 

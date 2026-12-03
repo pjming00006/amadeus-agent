@@ -168,7 +168,7 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-sleep"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-sleep", "ra-turn"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
@@ -1442,16 +1442,65 @@ anything with its own secrets and data), and no apply step runs without your tap
 the secrets, the deploy key, the data dir or another app's anything, and can't change a manifest except through
 a remote-agent PR you merge and deploy.
 
+### GitHub PR status (ra-github)
+
+Chat agents need PR facts (merged? conflicts? checks? what did the reviewer say?) without a GitHub token of their
+own. `sudo ra-github` (root, `python3 -I`, stdlib + system boto3 and python3-jwt) answers them read-only.
+
+```mermaid
+flowchart LR
+  agent["agent (user agent)"] -->|"sudo ra-github pr REPO N"| rg["/usr/local/bin/ra-github<br/>(root)"]
+  rg -->|"origin of ~/workspace/&lt;dir&gt;/.git/config<br/>(no symlinks, owner = github_owner)"| ws["allowlist"]
+  rg -->|"SSM SecureString (instance role)"| ssm["github-app-id + key<br/>or github-pr-token"]
+  rg -->|"App JWT: GET installation,<br/>POST access_tokens (read perms, 1 repo)"| gh["api.github.com"]
+  rg -->|"token: GET only, fixed endpoints"| gh
+  rg -->|"untrusted-data block"| agent
+  rg --> tr["traces/actions (metadata)"]
+```
+
+- **Repos.** Only clones in `~/workspace` whose `origin` is `github.com/<github_owner>/<name>` (chat config
+  `github_owner`). Root reads each `.git/config` with `O_NOFOLLOW` at every step below the workspace, only from a
+  regular file, at most 64 KB, and keeps only a URL that matches a strict pattern. The REPO argument (a directory
+  name or OWNER/NAME, strict patterns) is only compared with that list, never used as a path.
+- **Credential.** The dev jobs' (`lib/github_auth.py`), read by root from SSM: with the GitHub App, a JWT, the
+  repo's installation, then an installation token for exactly that repo asking only for `read` on the permissions
+  the installation has (metadata, pull_requests, checks, statuses, contents); else the PR token. It lives only in
+  the process: never printed, never in argv, files or the agent's environment; every line printed passes
+  `redact()` (all credential values, the key's lines too), and an unexpected exception prints only its class.
+- **One gate.** `check_request()` is the only way to `http_open` (no redirects followed): with the repo token only
+  `GET` on `/repos/<the resolved repo>/` + `pulls`, `pulls/N`, `pulls/N/{files,reviews,comments}`,
+  `issues/N/comments`, `commits/SHA/{check-runs,status}`, `compare/BASE...HEAD`, each with a fixed set of query
+  keys; with the JWT only `GET /repos/<repo>/installation` and `POST /app/installations/ID/access_tokens`.
+  Nothing else (no passthrough, no `PATCH`/`PUT`/`DELETE`, no other `POST`).
+- **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests and
+  15 s per request per run, 4 MB per response, about 30 KB of untrusted text per answer.
+- **Untrusted output.** Titles, bodies, comments, reviews, commit messages, branch/check/file names and logins go
+  inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced, `ra_common.text`); outside
+  it only numbers, fixed words, validated SHAs and times in the owner's zone.
+- **Missing check permissions** (the App or token without Checks / Commit statuses read): the checks line says
+  so; the rest of the answer still comes.
+- **Tracing.** One `action` event per run (`github.<verb>`; meta: repo once resolved, PR number, auth kind,
+  counts, request count, duration). Read-only, so no activity-log line.
+
+**Threat model.** Assume the agent is prompt-injected. It can run `ra-github` with any arguments and plant any
+`.git/config` or symlink in `~/workspace`. It still can't write through it (no write request passes the gate),
+can't read a repo of another owner (origin owner check; the App token is scoped to one repo, the PR token to the
+owner's chosen repos), can't get the credential out of it, and can't use it to flood GitHub (rate limit and caps).
+What it reads back from GitHub may itself be an injection attempt; the block markers and the agent rules
+(`lib/agent-tasks.md`) treat it as data. Unchanged by this tool: the instance role can read the same SSM
+parameters, so the agent could already fetch them directly (README "Dev jobs").
+
 ### Root tools' shared code (ra_common)
 
-`ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-app`, `ra-repo` and `ra-turn` run as root through sudo with `python3 -I`, so they
+`ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-app`, `ra-repo`, `ra-github` and `ra-turn` run as root through sudo with `python3 -I`, so they
 never import `host/lib` or anything else from the bundle or the agent's home. What they share lives in
 `host/rootlib/ra_common/` (stdlib only), and nowhere else:
 
 - `trace.py`: the action event of each run ([Tracing](#tracing)).
 - `files.py`: root-only files under `/srv/agent/secrets` (owner and mode checks, atomic writes), the sudo
   caller (`SUDO_UID`/`SUDO_GID`), dropping to it for good, owner-only commands, the audit log lines.
-- `text.py`: hidden characters in untrusted text, one display-safe line, sizes.
+- `text.py`: hidden characters in untrusted text, one display-safe line, the "untrusted … data" block with a
+  fresh tag (`untrusted_block`, `block_lines`: ra-calendar, ra-github), sizes.
 - `approval.py`: requests the owner approves in Telegram (lock, rolling rate slot, request hash, preview hash,
   signed-tap check per signing domain, the chat config and the wake-bot Lambda invoke). The only copy: ra-email,
   ra-drive, ra-app, ra-calendar and ra-homeline check taps with it (each in its own signing domain:
@@ -1461,7 +1510,7 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
   either way leaves nothing pending. ra-email's `/sendas` taps keep their own check (another token shape).
   `tests/test_root_approval.py` fails if a tool grows its own copy again.
 - `google.py`: Google OAuth setup (PKCE, loopback redirect, exact scope set with display-safe errors, reusing
-  ra-email's client) for ra-email, ra-mail, ra-drive and ra-calendar, and HTTP without redirects (ra-calendar;
+  ra-email's client) for ra-email, ra-mail, ra-drive and ra-calendar, and HTTP without redirects (ra-calendar, ra-github;
   ra-drive, ra-email and ra-mail still have their own HTTP helpers).
 - `history.py`: the read-only approval history (`--history [N]`, `--status ID` of ra-email, ra-drive, ra-app,
   ra-calendar; ra-repo folds activity events with it): reads the newest 8 MB of the tool's root-only log, folds
@@ -1688,7 +1737,7 @@ code](#root-tools-shared-code-ra_common); they run as `python3 -I`, so they can'
 flowchart LR
   req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
   tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
-  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app (root)"]
+  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app · ra-github (root)"]
   pc --> tg["tg-send (agent)"]
   pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
   tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
@@ -1716,7 +1765,7 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send, agent-tasks (agent user) | `turn` events; tg-send's, agent-tasks' and `/devchat`'s `action` events (`writer: "agent"`) |
-| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
@@ -2600,7 +2649,7 @@ The instance's shutdown behavior is `stop`, so powering off from inside the OS i
 The agent can power off too, without any EC2 rights: when the owner asks it in chat, it runs `sudo ra-sleep`.
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
-`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-calendar: [Google Calendar](#google-calendar-ra-calendar); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app)). The script refuses while a dev job runs (the jobs
+`agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-github, /usr/local/bin/ra-homeline, /usr/local/bin/ra-turn` (ra-email: [Email](#email-gmail-send-only); ra-mail: [Reading forwarded email](#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](#google-drive-ra-drive); ra-calendar: [Google Calendar](#google-calendar-ra-calendar); ra-repo: [New GitHub repos](#new-github-repos-ra-repo); ra-app: [Apps with secrets](#apps-with-secrets-ra-app); ra-github: [GitHub PR status](#github-pr-status-ra-github)). The script refuses while a dev job runs (the jobs
 worker's `ACTIVE` file and an active `remote-agent-jobs.service`) unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`. Its activity-log
 line imports `ra_common` through the same checked loader block as the other root tools (root-owned, no symlinks,
@@ -2757,7 +2806,7 @@ Everything after that goes through `make deploy`.
 | Lambda role | start/stop/describe **this** instance, read `/remote-agent-wake/secrets/*`, manage schedules in its group, send to the queue, read the account's cost (`ce:GetCostAndUsage`, `ce:GetCostForecast`; no resource-level permissions, read-only), add events to the activity bucket (`s3:PutObject` on `events/*` only); with Telegram deploys on: start the deploy build, read `last-sha`, and read the host's GitHub PR token (`/remote-agent/secrets/github-pr-token`, only to look up `main` for the `/deploy` buttons) | touch other instances or other parameters (e.g. the GitHub App key) |
 | Scheduler role | invoke the Lambda | anything else |
 | Host role (and so the agent) | read and decrypt `/remote-agent/*` and the bot token (no other SSM parameter in the shared account), read the chat queue, ask the Lambda to create **disabled** tasks, set bounded one-time **follow-ups** that are active at once (5 waiting, 10/day, 15 min to 7 days ahead, only in your private chat, each announced with an FYI + Cancel) or show you an email draft, report a task's chat as gone (Telegram's `getChat` decides; only a migrated group moves a task), read `/deploy` build logs, list and read the activity bucket | read any other SSM parameter, e.g. the webhook or Shortcut secrets, the email approval key or other teams' (explicit Deny), write, change or delete activity events (explicit Deny + boundary), enable a task (other than such a follow-up), approve an email, start/stop instances, start or change deploys |
-| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off`, record its own child as a turn with `sudo ra-turn` (only ever takes rights away) (these nine scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, send, share or request anything through the ra-* tools during a failed job's investigation turn ([Read-only turns](#read-only-turns)), delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
+| Agent on the host | read the activity log with `activity` (both halves, no sudo), read the files you send (`~/files`), send files to your chat with `tg-send` (not scripts or obvious secrets, max 50 MB); power off its own host with `sudo ra-sleep` (the OS stops the instance, no AWS call); email allowlisted addresses with `sudo ra-email` (20/day, send-only Gmail token) and read the owner's DKIM-verified forwards with `sudo ra-mail` (list, read, mark read), use the bot account's Google Drive with `sudo ra-drive` (list, download, upload, organise, trash), read your Google Calendar with `sudo ra-calendar`, ask for a new private GitHub repo with `sudo ra-repo` (created by the wake bot only after your Create tap), read PR status (state, conflicts, checks, reviews, comments) of the owner's clones with `sudo ra-github` (GET only, a fixed endpoint list), run your apps with secrets through `sudo ra-app` (only approved commits, only manifest verbs), see or switch off the browser's home line with `sudo ra-homeline --status|--off`, record its own child as a turn with `sudo ra-turn` (only ever takes rights away) (these ten scripts are its only sudo rights) and propose emails to anyone else (sent only after your Telegram tap, 10/day), Drive shares (made only after your tap) and calendar changes (made only after your tap, never with guests); push to repos that have a deploy key; read the GitHub App private key and so act as `<app-slug>[bot]` (open, edit, close and comment on PRs, read code) in the repos the App is installed on; with the PAT fallback, do the same in your name in the repos the token covers | write the activity log (host files are root's, the bucket is Lambda-write-only), read the Gmail tokens or the approval key, read anything in the bot's mailbox but the owner's verified forwards, send/trash/relabel mail through ra-mail's token, change the email allowlist, email anyone else without your tap, read ra-drive's or ra-calendar's token, change your calendar without your tap, send, share or request anything through the ra-* tools during a failed job's investigation turn ([Read-only turns](#read-only-turns)), delete Drive files for good, edit Docs/Sheets or share anything without your tap; read the GitHub admin token, create a repo without your tap, or touch an existing repo through ra-repo; read an app's secrets or data, run an app commit you didn't approve or an apply step without your tap; reach your whole GitHub account, merge or push through the API (neither the App nor the token has Contents write), or deploy anything (it can `git push` to `main` with a write deploy key, but Telegram `/deploy` refuses commits GitHub didn't make) |
 | App users (`ra-app-<app>`, your own approved code) | run the pinned commit with that app's secrets, write its run and data dirs, reach the internet | read `/srv/agent/home`, `/srv/agent/secrets`, other apps, the instance role (metadata endpoint blocked), gain privileges ([Apps with secrets](#apps-with-secrets-ra-app)) |
 | Browser home line (`ra-mcp@browser` with the home line set up and on) | retry a page a site blocked once through the owner's Mac, within 2 per conversation and 5 per day, more only with the owner's Approve; every use in the activity log | switch itself on, raise its budget, approve its own requests, reach the Mac's LAN, the home's other devices or the tailnet (the Mac refuses non-public destinations, the home's public IPv4 and its IPv6 prefixes), use the Mac's proxy outside a 5-minute session window or beyond 300 connections/hour ([Browser home line](#browser-home-line-optional)) |
 | MCP servers (`ra-mcp-<name>`, one user per server, third-party code) | reach the internet, answer tool calls on 127.0.0.1, read their own pinned install and declared secrets, connect to other 127.0.0.1 ports (systemd can't filter by port) | read `/srv/agent` (home, logins, repos, secrets), `/etc/remote-agent`, another server's state or credentials (the home-line token), write to disk, gain privileges, listen beyond localhost, reach the tailnet (the browser alone may reach the Mac's proxy), use the browser's home-line relay without its per-load password ([MCP.md, Security model](MCP.md#security-model)) |

@@ -54,17 +54,18 @@ class Lock:
         os.close(self.fd)
 
 
-def take_slot(p, parent, now, limit, what):
-    """Rolling 24 h window of requests, kept in the root-only file p: Refused when `limit` were made already,
-    else records `now`. Call with the tool's pending lock held."""
+def take_slot(p, parent, now, limit, what, window=86400, per="24 hours"):
+    """Rolling `window` seconds (default 24 h; `per` names it in the refusal) of requests, kept in the root-only
+    file p: Refused when `limit` were made already, else records `now`. Call with the tool's lock held."""
     try:
         times = json.loads(files.read_private(p, parent, text=True)) if os.path.lexists(p) else []
     except ValueError:
         times = []
-    times = [t for t in times if isinstance(t, (int, float)) and now - t < 86400] if isinstance(times, list) else []
+    times = [t for t in times if isinstance(t, (int, float)) and now - t < window] if isinstance(times, list) else []
     if len(times) >= limit:
-        free = datetime.datetime.fromtimestamp(min(times) + 86400).astimezone().strftime("%Y-%m-%d %H:%M")
-        raise Refused(f"rate limit: {limit} {what} per 24 hours already; next one possible after {free}")
+        free = datetime.datetime.fromtimestamp(min(times) + window).astimezone()
+        free = free.strftime("%H:%M:%S" if window < 86400 else "%Y-%m-%d %H:%M")
+        raise Refused(f"rate limit: {limit} {what} per {per} already; next one possible after {free}")
     files.write_private(p, json.dumps(times + [now]))
 
 
