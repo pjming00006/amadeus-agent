@@ -15,7 +15,11 @@ Inside a job:
     the repo's check (check_merge: `make validate` when the Makefile has that target, CHECK_TIMEOUT) in
     the dev worktree; a failure goes, with its output, to one fresh fix turn (lib/dev-job-check-fix.md,
     the dev rules), then the check runs once more; still failing: NeedsAttention. Only then is the merge
-    pushed. Each check run's duration goes to the job log and a dev_job.check trace event. Job 13h31h
+    pushed: until the check has passed, any way out of the sync (NeedsAttention, a usage limit, timeout,
+    provider error or cancel in either turn or check run) resets the branch to before the sync turn, so
+    neither salvage nor a later --continue can push an unchecked merge; and a pass only counts with nothing
+    left uncommitted in the worktree (only commits are pushed). Each check run's duration goes to the job
+    log and a dev_job.check trace event (also a run a cancel or the job deadline stops). Job 13h31h
     (2026-12-03) is why: its sync turn resolved 3 conflicts in 3 minutes, then waited 20 on
     `while pgrep -f "make validate"`, a loop that matches itself. A reply that starts with
     "NEEDS DECISION:" stops the job for the owner;
@@ -40,7 +44,7 @@ import time
 
 from dev_job_pr import format_findings  # same directory
 import tracing  # same directory
-from dev_job_recovery import is_ancestor, merge_conflicts, merge_in_progress  # same directory
+from dev_job_recovery import is_ancestor, merge_conflicts, merge_in_progress, uncommitted_paths  # same directory
 
 # A sync turn that leaves the decision to the owner starts its reply with this.
 DECISION = re.compile(r"^\s*NEEDS DECISION:", re.IGNORECASE)
@@ -133,7 +137,9 @@ class SyncSteps:
     def sync_turn(self, conflicts, rnd):
         """A fresh dev session merges the fresh base in, then the runner's repo check (module docstring). ->
         {"merge", "files", "reply", "check": one line on the check}; NeedsAttention when it didn't leave a clean
-        merge or the check still fails after the fix turn (the branch is reset to before the turn either way)."""
+        merge or the check still fails after the fix turn. Until the check has passed, any way out (NeedsAttention,
+        a usage limit or timeout in either turn or check run, a provider error, a cancel) resets the branch to
+        before the sync turn, so neither salvage nor a later --continue can push an unchecked merge."""
         job = self.job
         before = self._git(self.dev_dir, "rev-parse", "HEAD")
         self.tell(f"merging {self.base}", ("Branch", self.branch), ("Conflicts", files_line(conflicts)),
@@ -141,23 +147,28 @@ class SyncSteps:
         ask = self.load("sync", branch=self.branch, base=self.base, base_ref=self.base_ref, files=bullets(conflicts),
                         task=job["task"])
         self.phase = ("sync", rnd)
-        session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
-        self.update(dev_sessions=(job.get("dev_sessions") or []) + [session], syncs=(job.get("syncs") or 0) + 1)
-        self.note(f"sync:\n{reply}")
-        if merge_in_progress(self.dev_dir):
-            self._git(self.dev_dir, "merge", "--abort", check=False)
-            self.note("aborted the merge the sync turn left unfinished")
+        passed = False
         try:
+            session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
+            self.update(dev_sessions=(job.get("dev_sessions") or []) + [session], syncs=(job.get("syncs") or 0) + 1)
+            self.note(f"sync:\n{reply}")
+            if merge_in_progress(self.dev_dir):
+                self._git(self.dev_dir, "merge", "--abort", check=False)
+                self.note("aborted the merge the sync turn left unfinished")
             if DECISION.match(reply or ""):
                 raise NeedsAttention(f"merging {self.base} needs your decision", conflicts, reply.strip()[:1500])
             self.merge_left_clean(conflicts, "the sync turn", reply)
             merge = (self._git(self.dev_dir, "rev-list", "--merges", "--max-count=1", f"{before}..HEAD")
                      or self._git(self.dev_dir, "rev-parse", "HEAD"))
             check = self.check_merge(conflicts, merge, rnd)
-        except NeedsAttention:
-            # Whatever the turns committed stays off the PR (never pushed, and a later --continue mustn't push it).
-            self._git(self.dev_dir, "reset", "--quiet", "--hard", before)
-            raise
+            passed = True
+        finally:
+            if not passed:
+                # Whatever the turns committed stays off the PR: never pushed now, by salvage or by a later
+                # --continue (which would see no conflict and never run the check).
+                self._git(self.dev_dir, "reset", "--quiet", "--hard", before, check=False)
+                self.note(f"reset {self.branch} to {before[:7]} (before the sync turn): a merge that hasn't passed "
+                          "the repo check is never pushed")
         self._git(self.dev_dir, "push", "--quiet", "origin", self.branch)
         self.pr_comment(self.pr_number, synced_comment(job, self.base, conflicts, merge))
         return {"merge": merge, "files": conflicts, "reply": reply or "", "check": check}
@@ -203,30 +214,49 @@ class SyncSteps:
                              tail(out, 1500))
 
     def run_check(self, cmd, rnd, attempt):
-        """One run of the repo's check in the dev worktree, at most CHECK_TIMEOUT. -> (passed, output). Its
-        duration goes to the job log and a dev_job.check trace event (metadata only)."""
+        """One run of the repo's check in the dev worktree, at most CHECK_TIMEOUT. -> (passed, output). Only
+        commits are pushed, so a pass with uncommitted changes left in the worktree counts as a failure. Its
+        duration goes to the job log and a dev_job.check trace event (metadata only), also when a cancel or the
+        job deadline stops it (then re-raised)."""
         shown = " ".join(cmd)
         started = time.monotonic()
-        code, reason = None, None
+        code, reason, out = None, None, ""
+
+        def record(word):  # passed / failed / stopped (by a cancel or the job deadline)
+            secs = int(time.monotonic() - started)
+            self.note(f"repo check (`{shown}`, run {attempt}): {word} in {secs // 60} min {secs % 60} s"
+                      + (f" ({reason})" if word == "stopped" else "")
+                      + (f"\n{tail(out, 3000)}" if word == "failed" else ""))
+            tracing.write_action("dev_job", "dev_job.check", "ok" if word == "passed" else "error", reason,
+                                 self.job.get("trace_id"),
+                                 job_id=self.job.get("id"), round=str(rnd), attempt=attempt, exit_code=code,
+                                 duration_ms=int((time.monotonic() - started) * 1000))
+
         try:
             p = subprocess.Popen(cmd, cwd=self.dev_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
         except OSError as e:
             out, reason = f"couldn't start `{shown}`: {e}", "start_failed"
         else:
-            done = self.wait_killable(p, None, started + CHECK_TIMEOUT)
+            try:
+                done = self.wait_killable(p, None, started + CHECK_TIMEOUT)
+            except BaseException as e:  # Cancelled or the job deadline: still leave the duration and an event
+                reason = "job_timeout" if getattr(e, "reason", None) == "timeout" else "cancelled"
+                record("stopped")
+                raise
             if done is None:
                 out, reason = f"`{shown}` took longer than {CHECK_TIMEOUT // 60} min and was stopped", "timeout"
             else:
                 out, code = done[0], p.returncode
                 reason = None if code == 0 else "failed"
-        secs = int(time.monotonic() - started)
+        if reason is None:
+            dirty = uncommitted_paths(self.dev_dir)
+            if dirty:
+                reason = "uncommitted"
+                out = (f"`{shown}` passed, but only commits are pushed and these changes aren't committed "
+                       "(`git status --porcelain`):\n" + "\n".join(dirty[:30]) + ("\n…" if len(dirty) > 30 else ""))
         passed = reason is None
-        self.note(f"repo check (`{shown}`, run {attempt}): {'passed' if passed else 'failed'} in "
-                  f"{secs // 60} min {secs % 60} s" + ("" if passed else f"\n{tail(out, 3000)}"))
-        tracing.write_action("dev_job", "dev_job.check", "ok" if passed else "error", reason, self.job.get("trace_id"),
-                             job_id=self.job.get("id"), round=str(rnd), attempt=attempt, exit_code=code,
-                             duration_ms=int((time.monotonic() - started) * 1000))
+        record("passed" if passed else "failed")
         return passed, out
 
     def merge_note(self, sync):
