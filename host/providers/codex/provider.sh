@@ -30,10 +30,23 @@ SKILLS_DIR=skills
 
 CODEX_TARGET=aarch64-unknown-linux-musl # t4g (Graviton) host
 CODEX_RELEASES=https://github.com/openai/codex/releases
+# The one place Codex's version is pinned, with each release file's sha256 (scripts/cli-pin.py; README
+# "Agent CLI versions"). Codex doesn't update itself here, so the host runs exactly this version:
+# provider_install (re)installs it whenever the installed one differs, i.e. after a pin bump + /deploy.
+CODEX_PIN="$(dirname "${BASH_SOURCE[0]}")/cli-pin.json"
+
+# The installed codex's version ("" if none).
+codex_installed_version() {
+  command -v codex >/dev/null 2>&1 || return 0
+  codex --version 2>/dev/null | awk '{print $NF}' || true
+}
 
 provider_install() {
-  if ! command -v codex >/dev/null 2>&1; then
-    codex_download "$CODEX_RELEASES/latest/download" codex
+  local want
+  want=$(cli_pin "$CODEX_PIN" version) || { echo "codex: unreadable $CODEX_PIN" >&2; return 1; }
+  if [ "$(codex_installed_version)" != "$want" ]; then
+    echo "installing codex $want (pinned, sha256 checked)"
+    codex_download "$want" codex
   fi
   codex --version
   codex_install_helpers || echo "warning: couldn't install codex helper binaries (non-fatal)" >&2
@@ -69,11 +82,14 @@ codex_ensure_rules() {
   return 1
 }
 
-# Downloads release asset <name>-$CODEX_TARGET.tar.gz from BASE into ~/.local/bin/<name>.
+# codex_download VERSION NAME: release asset <NAME>-$CODEX_TARGET.tar.gz of rust-v<VERSION>, checked against
+# its pinned sha256, into ~/.local/bin/<NAME>.
 codex_download() {
-  local base=$1 name=$2 tmp rc=0
+  local ver=$1 name=$2 asset tmp sha rc=0
+  asset="$name-$CODEX_TARGET.tar.gz"
+  sha=$(cli_pin "$CODEX_PIN" "$asset") || { echo "codex: no pinned sha256 for $asset" >&2; return 1; }
   tmp=$(mktemp -d)
-  if ! { curl -fsSL -o "$tmp/a.tar.gz" "$base/$name-$CODEX_TARGET.tar.gz" &&
+  if ! { pinned_download "$CODEX_RELEASES/download/rust-v$ver/$asset" "$sha" "$tmp/a.tar.gz" &&
     tar -xzf "$tmp/a.tar.gz" -C "$tmp" &&
     mkdir -p ~/.local/bin &&
     install -m 755 "$tmp/$name-$CODEX_TARGET" ~/.local/bin/"$name"; }; then
@@ -84,13 +100,13 @@ codex_download() {
 }
 
 # Codex looks for codex-code-mode-host next to its own binary; without it every run
-# logs a (harmless) "Code Mode is unavailable" error item. Same release as the CLI.
+# logs a (harmless) "Code Mode is unavailable" error item. Same pinned release as the CLI.
 codex_install_helpers() {
   local ver stamp=~/.local/bin/.codex-helpers-version
-  ver=$(codex --version | awk '{print $NF}')
-  [ -n "$ver" ] || return 1
+  ver=$(cli_pin "$CODEX_PIN" version) || return 1
+  [ "$(codex_installed_version)" = "$ver" ] || return 1
   [ "$(cat "$stamp" 2>/dev/null)" = "$ver" ] && [ -x ~/.local/bin/codex-code-mode-host ] && return 0
-  codex_download "$CODEX_RELEASES/download/rust-v$ver" codex-code-mode-host || return 1
+  codex_download "$ver" codex-code-mode-host || return 1
   echo "$ver" >"$stamp"
 }
 

@@ -1,0 +1,40 @@
+# Weekly: are the agent CLI pins (host/providers/<name>/cli-pin.json: Claude Code and Codex, which Dependabot
+# can't see) behind the newest release? If so, opens one issue (only while none is open) with the bump steps
+# (README "Agent CLI versions").
+#
+# Reads the repo and public version endpoints; its token may only create issues (no contents write, no
+# secrets, never AWS credentials, like validate.yml).
+name: cli-pin
+
+on:
+  schedule:
+    - cron: "10 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pins with the newest releases
+        id: check
+        run: python3 -I scripts/cli-pin.py check --github-output "$GITHUB_OUTPUT" --issue-body "$RUNNER_TEMP/issue.md"
+      - name: Open an issue (once)
+        if: steps.check.outputs.behind == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: "Agent CLI pins are behind"
+        run: |
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq length)
+          if [ "$open" = 0 ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body-file "$RUNNER_TEMP/issue.md"
+          else
+            echo "an open issue already tracks it"
+          fi

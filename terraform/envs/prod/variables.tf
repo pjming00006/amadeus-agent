@@ -61,6 +61,12 @@ variable "timezone" {
   default     = "America/Los_Angeles"
 }
 
+variable "wake_bot_reserved_concurrency" {
+  description = "Reserved concurrency of the wake bot Lambda (cap on copies running at once; its URL is public). null = no reservation, for an account whose Lambda concurrency limit is too low to reserve any (it must keep 100 unreserved; `aws lambda get-account-settings`)."
+  type        = number
+  default     = 10
+}
+
 variable "telegram_deploy" {
   description = "Enable Telegram /deploy. Apply envs/deployer first: it creates the CodeBuild project and the permissions boundary that every prod role then carries."
   type        = bool
