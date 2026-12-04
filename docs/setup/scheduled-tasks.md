@@ -42,6 +42,10 @@ here). To move a task, ask for it in the chat it should move to: the agent runs 
 **⏰ Move task here?** with Confirm / Cancel in that chat, and only your Confirm moves it. The agent can't name
 another chat.
 
+Emoji reactions in a group reach the agent (as context for that group's next turn) only if the bot is an
+**administrator** of the group: Telegram sends reaction updates to group bots only then. Make it an admin once per
+group (group settings → Administrators → add the bot; no rights need to be ticked). Your private chat needs nothing.
+
 **Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
 replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25
 09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. They're bounded instead: one time only, 15 minutes to

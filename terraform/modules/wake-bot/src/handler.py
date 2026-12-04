@@ -28,9 +28,12 @@ dev job's Retry: the bridge's);
 "homeline:..." -> email_approval.handle_homeline_callback (Approve/Discard for a page via the home line, ra-homeline).
 "repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
-Emoji reactions (message_reaction): the owner's, in their private chat with the bot, are queued for the bridge
-(lib/chat/chat_reactions.py: context for the next turn of that message's conversation) without waking the host or
-answering. Anyone else's, or any other chat's, are dropped. Not in the activity log: a reaction changes nothing.
+Emoji reactions (message_reaction): the owner's (ALLOWED_USER_IDS), in their private chat with the bot or in a
+group/supergroup, are queued for the bridge (lib/chat/chat_reactions.py: context for the next turn of that
+message's conversation) without waking the host or answering. Groups are allowed like messages are: by the user
+(the bridge keeps only chats it knows). Telegram sends group reactions only when the bot is an administrator
+there. Anyone else's, anonymous ones and channels' are dropped. Not in the activity log: a reaction changes nothing.
+Owner decisions (task/followup/repo/deploy/job events) are also pushed to the bridge by activity.push().
 ALLOWED_UPDATES is the update list Telegram sends us; ensure_webhook() re-registers it once per cold start when
 the webhook has an older list, so a new update type needs no manual `make telegram-setup`.
 
@@ -393,6 +396,7 @@ def handle_telegram(event, headers):
     return telegram_reply(chat_id, UNKNOWN)
 
 
+REACTION_GROUPS = ("group", "supergroup")  # besides the owner's private chat; never "channel"
 REACTIONS_MAX = 5  # Telegram allows up to 3 per user (Premium); anything past this is dropped
 
 
@@ -410,13 +414,17 @@ def reaction_labels(reactions):
 
 
 def handle_reaction(r):
-    """The owner reacted to (or un-reacted) a message in their private chat with the bot: queue it for the
-    bridge (lib/chat/chat_reactions.py), which keeps it for the next turn. Never wakes the host and never answers;
-    while the host is off it waits in the queue (retention: 1 day). Anyone else's reaction, an anonymous one
-    (actor_chat, no user) or one in another chat is dropped silently."""
+    """The owner reacted to (or un-reacted) a message in their private chat with the bot or in a group: queue
+    it for the bridge (lib/chat/chat_reactions.py), which keeps it for the next turn of that chat's conversation.
+    Groups count like messages do: an allowed user's (the bridge ignores a chat it doesn't know); Telegram only
+    sends them while the bot is an administrator there. Never wakes the host and never answers; while the host is
+    off it waits in the queue (retention: 1 day). Anyone else's reaction, an anonymous one (actor_chat, no user),
+    a channel's or a private chat that isn't the user's own is dropped silently."""
     chat, user = r.get("chat") or {}, r.get("user") or {}
-    user_id, mid = str(user.get("id", "")), r.get("message_id")
-    if (chat.get("type") != "private" or user_id not in ALLOWED_USER_IDS or str(chat.get("id")) != user_id
+    user_id, mid, kind = str(user.get("id", "")), r.get("message_id"), chat.get("type")
+    where_ok = (kind == "private" and str(chat.get("id")) == user_id) or (
+        kind in REACTION_GROUPS and isinstance(chat.get("id"), int) and chat["id"] < 0)
+    if (not where_ok or user_id not in ALLOWED_USER_IDS or r.get("actor_chat")
             or not isinstance(mid, int) or not CHAT_QUEUE_URL):
         return http(200, "ok")
     send_to_bridge({"chat_id": chat["id"], "user_id": user_id, "message_id": mid, "date": r.get("date"),

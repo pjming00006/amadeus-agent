@@ -1,9 +1,10 @@
 """Offline tests for the owner's emoji reactions (docs/ARCHITECTURE.md "Emoji reactions"):
 
-- the Lambda's handle_reaction(): emoji / custom_emoji / paid labels, removal, owner + private-chat check,
+- the Lambda's handle_reaction(): emoji / custom_emoji / paid labels, removal, owner + private chat or group,
   never wakes the host or answers; ensure_webhook() re-registers a webhook without message_reaction
 - lib/chat/chat_reactions.py through the bridge: stored without a turn, the next turn of that conversation gets
-  the context line, removal cancels, caps (per conversation, age), unknown messages dropped
+  the context line, removal cancels, caps (per conversation, age), unknown messages dropped, a group's
+  reaction goes to that group's conversation
 """
 
 import json
@@ -76,10 +77,24 @@ class LambdaReactionTest(unittest.TestCase):
         self.assertEqual(self.queued[0]["reaction"]["emoji"], [])
         self.assertEqual(self.queued[0]["reaction"]["old"], ["❤️"])
 
-    def test_only_the_owner_in_their_private_chat(self):
+    def test_only_the_owner_in_their_private_chat_or_a_group(self):
         self.react([{"type": "emoji", "emoji": "👍"}], user=7, chat={"id": 7, "type": "private"})
-        self.react([{"type": "emoji", "emoji": "👍"}], chat={"id": -100, "type": "group"})
+        self.react([{"type": "emoji", "emoji": "👍"}], user=7, chat={"id": -100, "type": "group"})  # someone else
         self.react([{"type": "emoji", "emoji": "👍"}], chat={"id": 7, "type": "private"})  # owner, other chat
+        self.react([{"type": "emoji", "emoji": "👍"}], chat={"id": -1001, "type": "channel"})
+        self.assertEqual(self.queued, [])
+
+    def test_the_owners_reaction_in_a_group_is_queued(self):
+        for chat in ({"id": -100, "type": "group"}, {"id": -1009, "type": "supergroup", "is_forum": True}):
+            self.react([{"type": "emoji", "emoji": "👍"}], chat=chat)
+        self.assertEqual([(q["chat_id"], q["user_id"]) for q in self.queued], [(-100, USER), (-1009, USER)])
+        self.assertEqual((self.started, self.invoked), ([], []), "never wakes the host")
+
+    def test_an_anonymous_group_reaction_is_dropped(self):
+        update = {"message_reaction": {"chat": {"id": -100, "type": "supergroup"}, "message_id": 9,
+                                       "actor_chat": {"id": -100, "type": "supergroup"}, "date": 1700000000,
+                                       "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}]}}
+        h.handle_telegram({"body": json.dumps(update)}, {"x-telegram-bot-api-secret-token": "s3cret"})
         self.assertEqual(self.queued, [])
 
     def test_wrong_secret_refused(self):
@@ -168,15 +183,15 @@ class BridgeReactionTest(unittest.TestCase):
         return session or f"s{len(self.calls)}", "Booked the 9:10 flight to Kyoto, seat 32A, window, " \
                                                  "arriving 13:45 local time.", None
 
-    def say(self, text):
+    def say(self, text, chat=1):
         self.seq += 1
-        msg = {"chat_id": 1, "user_id": USER, "text": text, "message_id": self.seq}
-        tb.handle(self.tg, {USER}, self.state, msg, tb.Turn("1", "chat", None, self.seq * 10, msg))
+        msg = {"chat_id": chat, "user_id": USER, "text": text, "message_id": self.seq}
+        tb.handle(self.tg, {USER}, self.state, msg, tb.Turn(str(chat), "chat", None, self.seq * 10, msg))
         return self.tg.sent[-1]["ids"][-1]
 
-    def react(self, mid, emoji, old=(), user=USER):
+    def react(self, mid, emoji, old=(), user=USER, chat=1):
         self.seq += 1
-        body = {"chat_id": 1, "user_id": user, "message_id": mid,
+        body = {"chat_id": chat, "user_id": user, "message_id": mid,
                 "reaction": {"message_id": mid, "emoji": list(emoji), "old": list(old)}}
         self.bridge.dispatch({"MessageId": f"m{self.seq}", "ReceiptHandle": f"h{self.seq}", "Body": json.dumps(body),
                               "Attributes": {"SentTimestamp": str(self.seq)}})
@@ -236,6 +251,20 @@ class BridgeReactionTest(unittest.TestCase):
         self.assertEqual(self.calls[-1], "more B", "not in another conversation's turn")
         conv_a = self.state["1"]["msgs"][str(a_reply)][0]
         self.assertEqual(self.state["1"]["reactions"][0]["conv_id"], conv_a)
+
+    def test_a_group_reaction_goes_to_that_groups_conversation(self):
+        self.say("private topic")
+        group_reply = self.say("group topic", chat=-100)
+        self.react(group_reply, ["👍"], chat=-100)
+        self.say("private again")
+        self.assertEqual(self.calls[-1], "private again", "not in the private chat's turn")
+        self.say("group again", chat=-100)
+        self.assertIn('[owner reacted 👍 to your message from', self.calls[-1])
+        self.assertTrue(self.calls[-1].endswith("group again"))
+
+    def test_a_group_the_bridge_does_not_know_keeps_nothing(self):
+        self.react(5, ["👍"], chat=-555)
+        self.assertNotIn("-555", self.state)
 
     def test_gone_conversation_goes_to_current(self):
         reply = self.say("book it")

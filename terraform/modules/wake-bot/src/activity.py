@@ -10,17 +10,27 @@ raises and never changes what the caller does: a failed write is only printed (C
 handler.handle_telegram calls begin() before a button's handler and checks RECORDED after it: a tap that
 recorded nothing gets a plain "tap" event, so a new button can't go unlogged (tests/test_activity.py also
 fails for a callback prefix without its own records).
+
+push(): every event of a PUSHED source (the requests whose decisions the agent's conversation must know: tasks,
+follow-ups, repos, deploys, PR cards) also goes to the host's chat bridge on the chat queue (handler.send_to_bridge,
+the path emoji reactions use) as {"activity_event": ev}, so the asking conversation gets its line at once
+(host/lib/chat/chat_decisions.py receive) instead of at the bridge's next read of the bucket. Never wakes the host:
+while it's off the event waits in the queue; the bucket stays the record.
 """
 
 import json
 import os
 import secrets
+import sys
 
 import activity_event
 
 BUCKET = os.environ.get("ACTIVITY_BUCKET", "")
 RECORDED = []  # the events of the update being handled (begin() clears it)
 _client = []
+# = host/lib/chat/chat_decisions.py REMOTE_SOURCES (tests/test_chat_decisions.py keeps them in step)
+PUSHED = ("task", "followup", "repo", "deploy", "job")
+PUSH_KEY = "activity_event"
 
 
 def s3():
@@ -56,4 +66,19 @@ def record(source, action, outcome, request_id=None, actor="owner", subject="", 
         write(ev)
     except Exception as e:  # noqa: BLE001 (S3 trouble never breaks a tap or a command)
         print(f"activity: couldn't store {source} {action} {outcome} ({e.__class__.__name__}: {e})")
+    push(ev)
     return ev
+
+
+def push(ev):
+    """A PUSHED source's event -> the bridge's chat queue (no wake). Never raises: the bridge also reads the
+    bucket, so a lost push only means the line comes with its next read."""
+    handler = sys.modules.get("handler")  # the Lambda's entry module, which owns the chat queue
+    if ev["source"] not in PUSHED or handler is None or not getattr(handler, "CHAT_QUEUE_URL", ""):
+        return False
+    try:
+        handler.send_to_bridge({PUSH_KEY: ev})
+    except Exception as e:  # noqa: BLE001 (a queue problem never breaks a tap or a command)
+        print(f"activity: couldn't push {ev['source']} {ev['action']} {ev['outcome']} ({e.__class__.__name__}: {e})")
+        return False
+    return True
