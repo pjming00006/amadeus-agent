@@ -1,0 +1,11 @@
+# Every minute from boot: idle and daily-cap checks for the GPU box (docs/architecture/gpu-model-server.md).
+[Unit]
+Description=GPU model: idle and daily-cap check every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

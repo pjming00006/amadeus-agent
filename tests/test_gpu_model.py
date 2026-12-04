@@ -1,0 +1,410 @@
+"""GPU model box scripts (scripts/gpu-model/): lint (make validate's file list doesn't reach the
+subdirectory), settings, pins, the self-shutdown decision, model download checks and the benchmark's
+parsing and report. Offline: no GPU, no network, nothing runs as root.
+"""
+
+import hashlib
+import io
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from support import ROOT
+
+GM = ROOT / "scripts/gpu-model"
+if str(GM) not in sys.path:
+    sys.path.insert(0, str(GM))
+
+import benchmark  # noqa: E402
+import fetch_model  # noqa: E402
+import gpu_settings  # noqa: E402
+import gpu_idle  # noqa: E402
+import pins  # noqa: E402
+
+VENV = ROOT / ".venv/bin"
+DEFAULTS = gpu_settings.parse((GM / "settings.env").read_text())
+BOOT = 1_800_000_000.0  # a Tuesday afternoon UTC
+
+
+class LintTest(unittest.TestCase):
+    def test_shellcheck(self):
+        shellcheck = shutil.which("shellcheck", path=str(VENV))
+        if not shellcheck:
+            self.skipTest("no .venv/bin/shellcheck (make dev)")
+        files = sorted(str(p) for p in GM.glob("*.sh"))
+        self.assertGreaterEqual(len(files), 3)
+        out = subprocess.run([shellcheck, "-x", *files], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_ruff(self):
+        ruff = shutil.which("ruff", path=str(VENV))
+        if not ruff:
+            self.skipTest("no .venv/bin/ruff (make dev)")
+        out = subprocess.run([ruff, "check", "--quiet", "--select", "F,E9", str(GM)], cwd=ROOT,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
+    def test_box_scripts_are_executable(self):
+        for name in ("setup.sh", "push.sh", "vllm-serve.sh", "gpu_idle.py", "fetch_model.py", "benchmark.py", "pins.py"):
+            with self.subTest(name=name):
+                self.assertTrue((GM / name).stat().st_mode & 0o111, f"chmod +x scripts/gpu-model/{name}")
+
+    def test_units_point_at_installed_files(self):
+        units = {p.name: p.read_text() for p in (GM / "systemd").iterdir()}
+        self.assertEqual(set(units), {"gpu-model-vllm.service", "gpu-model-idle.service", "gpu-model-idle.timer"})
+        self.assertIn("ExecStart=/opt/gpu-model/bin/vllm-serve.sh", units["gpu-model-vllm.service"])
+        self.assertIn("LoadCredential=api-key:/etc/gpu-model/api-key", units["gpu-model-vllm.service"])
+        self.assertIn("WantedBy=multi-user.target", units["gpu-model-vllm.service"])
+        self.assertIn("ExecStart=/opt/gpu-model/bin/gpu_idle.py", units["gpu-model-idle.service"])
+        self.assertIn("OnUnitActiveSec=1min", units["gpu-model-idle.timer"])
+        setup = (GM / "setup.sh").read_text()
+        for name in units:
+            self.assertIn(name, setup)
+
+
+class SettingsTest(unittest.TestCase):
+    def test_defaults(self):
+        self.assertEqual(DEFAULTS["IDLE_STOP_MINUTES"], "10")
+        self.assertEqual(DEFAULTS["DAILY_CAP_HOURS"], "4")
+        self.assertEqual(DEFAULTS["MODEL_PORT"], "8000")
+        self.assertEqual(DEFAULTS["EXTRA_VLLM_ARGS"], "")
+        self.assertFalse([k for k in DEFAULTS if k.startswith("VLLM_")], "vLLM warns about unknown VLLM_* variables")
+
+    def test_bash_reads_the_same_values(self):
+        keys = sorted(DEFAULTS)
+        script = f". {GM / 'settings.env'}; " + "; ".join(f'printf "%s\\n" "${k}"' for k in keys)
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.splitlines(), [DEFAULTS[k] for k in keys])
+
+    def test_later_files_win_and_bad_lines_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = pathlib.Path(tmp, "a"), pathlib.Path(tmp, "b")
+            a.write_text("IDLE_STOP_MINUTES=10\nMODEL=x/y\n")
+            b.write_text("# comment\nIDLE_STOP_MINUTES=20  # longer\nnot a setting\nlower=1\nX='unclosed\n")
+            s = gpu_settings.load((a, b, pathlib.Path(tmp, "missing")))
+        self.assertEqual(s, {"IDLE_STOP_MINUTES": "20", "MODEL": "x/y"})
+
+    def test_number_never_turns_a_rule_off_by_mistake(self):
+        self.assertEqual(gpu_settings.number({"N": "abc"}, "N", 10), 10)
+        self.assertEqual(gpu_settings.number({"N": "-1"}, "N", 10), 10)
+        self.assertEqual(gpu_settings.number({}, "N", 4), 4)
+        self.assertEqual(gpu_settings.number({"N": "0"}, "N", 10), 0)
+
+    def test_model_slug(self):
+        self.assertEqual(gpu_settings.model_slug("Intel/Qwen3.6-27B-int4-AutoRound"), "Intel--Qwen3.6-27B-int4-AutoRound")
+        for bad in ("", "noslash", "../x/y", "a/b/c", "a/../b"):
+            with self.subTest(model=bad), self.assertRaises(ValueError):
+                gpu_settings.model_slug(bad)
+
+
+class PinsTest(unittest.TestCase):
+    def test_default_model_has_a_complete_manifest(self):
+        path = GM / "models" / (gpu_settings.model_slug(DEFAULTS["MODEL"]) + ".json")
+        m = json.loads(path.read_text())
+        self.assertEqual(m["repo"], DEFAULTS["MODEL"])
+        self.assertRegex(m["revision"], r"^[0-9a-f]{40}$")
+        names = {f["path"] for f in m["files"]}
+        self.assertTrue({"config.json", "tokenizer.json", "model.safetensors.index.json"} <= names)
+        for f in m["files"]:
+            self.assertRegex(f["sha256"], r"^[0-9a-f]{64}$")
+            self.assertGreater(f["size"], 0)
+            self.assertFalse(f["path"].startswith("/") or ".." in f["path"].split("/"))
+        self.assertTrue(any(n.endswith(".safetensors") for n in names))
+        self.assertIn("--language-model-only", m["vllm_args"])
+
+    def test_lock_pins_vllm_with_hashes(self):
+        text = (GM / "vllm-requirements.txt").read_text()
+        self.assertRegex(text, r"(?m)^vllm==\d+\.\d+\.\d+ \\$")
+        blocks = re.split(r"\n(?=[A-Za-z0-9])", text.split("\n", 3)[3].strip())
+        self.assertGreater(len(blocks), 50)
+        for block in blocks:
+            with self.subTest(package=block.split("==")[0]):
+                self.assertRegex(block.splitlines()[0], r"^[A-Za-z0-9_.\-]+==\S+")
+                self.assertRegex(block, r"--hash=sha256:[0-9a-f]{64}")
+
+    def test_wheel_fits_x86_64_cpython_312(self):
+        fits = pins.wheel_fits
+        self.assertTrue(fits("torch-2.14.0-cp312-cp312-manylinux_2_28_x86_64.whl"))
+        self.assertTrue(fits("vllm-0.34.0-cp38-abi3-manylinux_2_28_x86_64.whl"))
+        self.assertTrue(fits("six-1.17.0-py2.py3-none-any.whl"))
+        self.assertTrue(fits("numpy-2.3.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"))
+        self.assertFalse(fits("torch-2.14.0-cp312-cp312-manylinux_2_28_aarch64.whl"))
+        self.assertFalse(fits("torch-2.14.0-cp311-cp311-manylinux_2_28_x86_64.whl"))
+        self.assertFalse(fits("x-1.0-cp313-abi3-manylinux_2_28_x86_64.whl"))
+        self.assertFalse(fits("torch-2.14.0-cp312-cp312-win_amd64.whl"))
+        self.assertFalse(fits("x-1.0.tar.gz"))
+
+    def test_trim_lock_keeps_only_installable_hashes(self):
+        a, b, c = "a" * 64, "b" * 64, "c" * 64
+        lock = (f"torch==2.14.0 \\\n    --hash=sha256:{a} \\\n    --hash=sha256:{b}\n    # via vllm\n"
+                f"six==1.0 \\\n    --hash=sha256:{c}\n")
+        pypi = {
+            "torch": [{"filename": "torch-2.14.0-cp312-cp312-manylinux_2_28_x86_64.whl", "digests": {"sha256": a}},
+                      {"filename": "torch-2.14.0-cp312-cp312-manylinux_2_28_aarch64.whl", "digests": {"sha256": b}}],
+            "six": [{"filename": "six-1.0-py3-none-any.whl", "digests": {"sha256": c}}],
+        }
+        out = pins.trim_lock(lock, fetch=lambda url: {"urls": pypi[url.split("/")[4]]})
+        self.assertEqual(out, f"torch==2.14.0 \\\n    --hash=sha256:{a}\n    # via vllm\nsix==1.0 \\\n    --hash=sha256:{c}\n")
+        with self.assertRaises(SystemExit):
+            pins.trim_lock(f"torch==2.14.0 \\\n    --hash=sha256:{b}\n",
+                           fetch=lambda url: {"urls": pypi["torch"][1:]})
+
+
+METRICS = """# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="local-qwen"} %(running)s
+vllm:num_requests_waiting{engine="0",model_name="local-qwen"} 0.0
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="local-qwen"} %(ok)s
+vllm:request_success_total{engine="0",finished_reason="length",model_name="local-qwen"} %(length)s
+vllm:request_success_created{engine="0",finished_reason="stop",model_name="local-qwen"} 1.8e+09
+vllm:prompt_tokens_total{engine="0",model_name="local-qwen"} %(prompt)s
+vllm:generation_tokens_total{engine="0",model_name="local-qwen"} %(gen)s
+http_requests_total{handler="/health",method="GET",status="2xx"} 99.0
+"""
+
+
+def metrics(running=0, ok=2, prompt=100, length=1):
+    return gpu_idle.parse_metrics(METRICS % {"running": running, "ok": ok, "prompt": prompt, "length": length, "gen": prompt / 10})
+
+
+class IdleStopTest(unittest.TestCase):
+    settings = dict(DEFAULTS, CAP_TIMEZONE="UTC")
+
+    def tick(self, state, minutes, m=None, held=False, settings=None, boot_id="b1", boot=BOOT):
+        return gpu_idle.decide(state, boot + minutes * 60, boot_id, boot, m, held, settings or self.settings)
+
+    def run_minutes(self, state, start, end, m=None, **kw):
+        reason = None
+        for minute in range(start, end + 1):
+            state, reason = self.tick(state, minute, m, **kw)
+            if reason:
+                return state, reason, minute
+        return state, reason, None
+
+    def test_parse_metrics_sums_labels_and_ignores_the_rest(self):
+        m = metrics(running=1, ok=2, prompt=100)
+        self.assertEqual(m["vllm:num_requests_running"], 1.0)
+        self.assertEqual(m["vllm:request_success_total"], 3.0)
+        self.assertEqual(m["vllm:prompt_tokens_total"], 100.0)
+        self.assertNotIn("http_requests_total", m)
+
+    def test_no_requests_powers_off_after_idle_minutes_but_never_in_the_grace(self):
+        _, reason, minute = self.run_minutes({}, 1, 60, None)
+        self.assertEqual((reason, minute), ("idle", 10))
+        s = dict(self.settings, STARTUP_GRACE_MINUTES="15")
+        _, reason, minute = self.run_minutes({}, 1, 60, None, settings=s)
+        self.assertEqual((reason, minute), ("idle", 15))
+
+    def test_a_request_restarts_the_idle_clock(self):
+        state, reason, _ = self.run_minutes({}, 1, 7, metrics(ok=2))
+        self.assertIsNone(reason)
+        state, reason = self.tick(state, 8, metrics(ok=3))  # one more request finished
+        self.assertIsNone(reason)
+        state, reason, minute = self.run_minutes(state, 9, 60, metrics(ok=3))
+        self.assertEqual((reason, minute), ("idle", 18))
+
+    def test_a_request_in_flight_keeps_it_up(self):
+        state, reason, minute = self.run_minutes({}, 1, 30, metrics(running=1))
+        self.assertIsNone(minute)
+        self.assertEqual(state["last_active"], BOOT + 30 * 60)
+
+    def test_health_checks_and_restarts_are_not_requests(self):
+        state, _ = self.tick({}, 1, metrics(ok=5, prompt=900))  # requests before the first check count
+        self.assertEqual(state["last_active"], BOOT + 60)
+        state, _ = self.tick(state, 2, metrics(ok=5, prompt=900))
+        self.assertEqual(state["last_active"], BOOT + 60)
+        state, _ = self.tick(state, 3, metrics(ok=0, prompt=0, length=0))  # vLLM restarted: counters back at zero
+        self.assertEqual(state["last_active"], BOOT + 60)
+        self.assertEqual(state["counters"]["vllm:prompt_tokens_total"], 0.0)
+        state, _ = self.tick(state, 4, metrics(ok=1, prompt=50))
+        self.assertEqual(state["last_active"], BOOT + 240)
+
+    def test_setup_or_ssm_session_holds_it(self):
+        _, _, minute = self.run_minutes({}, 1, 40, None, held=True)
+        self.assertIsNone(minute)
+
+    def test_daily_cap_stops_even_a_busy_box(self):
+        state, reason, minute = self.run_minutes({}, 1, 300, metrics(running=1))
+        self.assertEqual((reason, minute), ("daily_cap", 240))
+        self.assertGreaterEqual(state["run_seconds"], 4 * 3600)
+
+    def test_daily_cap_counts_across_stop_and_start_but_not_the_gap(self):
+        state, _, _ = self.run_minutes({}, 1, 120, metrics(running=1))
+        self.assertAlmostEqual(state["run_seconds"], 120 * 60)
+        boot2 = BOOT + 4 * 3600  # started again two hours after it stopped, same day
+        state, reason, minute = self.run_minutes(state, 1, 200, metrics(running=1), boot_id="b2", boot=boot2)
+        self.assertEqual((reason, minute), ("daily_cap", 120))
+
+    def test_new_day_in_cap_timezone_resets_the_count(self):
+        s = dict(self.settings, CAP_TIMEZONE="America/Los_Angeles")
+        # 06:30 UTC = 22:30 PST: 90 minutes later is past midnight Los Angeles time
+        boot = 1_796_106_600.0
+        state, _, _ = self.run_minutes({}, 1, 89, metrics(running=1), settings=s, boot=boot)
+        self.assertAlmostEqual(state["run_seconds"], 89 * 60)
+        day1 = state["day"]
+        state, _ = self.tick(state, 91, metrics(running=1), settings=s, boot=boot)
+        self.assertNotEqual(state["day"], day1)
+        self.assertLessEqual(state["run_seconds"], 60)
+
+    def test_zero_turns_a_rule_off_and_bad_values_fall_back(self):
+        off = dict(self.settings, IDLE_STOP_MINUTES="0", DAILY_CAP_HOURS="0")
+        _, _, minute = self.run_minutes({}, 1, 600, None, settings=off)
+        self.assertIsNone(minute)
+        bad = dict(self.settings, IDLE_STOP_MINUTES="ten", DAILY_CAP_HOURS="-3", CAP_TIMEZONE="Mars/Base")
+        _, reason, minute = self.run_minutes({}, 1, 60, None, settings=bad)
+        self.assertEqual((reason, minute), ("idle", 10))
+
+
+class FetchModelTest(unittest.TestCase):
+    DATA = b"weights" * 1000
+
+    def setUp(self):
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch(f"sys.{stream}", io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def opener(self, served, status=None):
+        calls = []
+
+        class Resp(io.BytesIO):
+            def __init__(self, data, code):
+                super().__init__(data)
+                self.status = code
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=None):
+            rng = req.get_header("Range")
+            calls.append(rng)
+            if rng and status != 200:
+                start = int(rng.split("=")[1].rstrip("-"))
+                return Resp(served[start:], 206)
+            return Resp(served, 200)
+        return fake, calls
+
+    def manifest(self, tmp, data):
+        m = {"repo": "org/model", "revision": "a" * 40, "vllm_args": ["--language-model-only"],
+             "files": [{"path": "model.safetensors", "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}]}
+        path = pathlib.Path(tmp, "org--model.json")
+        path.write_text(json.dumps(m))
+        return path
+
+    def test_downloads_verifies_and_marks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = pathlib.Path(tmp, "models/org--model")
+            target.mkdir(parents=True)
+            (target / "stale.bin").write_text("old")
+            fake, calls = self.opener(self.DATA)
+            fetch_model.fetch(self.manifest(tmp, self.DATA), target, opener=fake)
+            self.assertEqual((target / "model.safetensors").read_bytes(), self.DATA)
+            self.assertFalse((target / "stale.bin").exists())
+            self.assertEqual((target / ".vllm-args").read_text(), "--language-model-only\n")
+            self.assertTrue((target / ".verified").read_text().strip())
+            fetch_model.fetch(self.manifest(tmp, self.DATA), target, opener=fake)  # already verified: no download
+            self.assertEqual(len(calls), 1)
+
+    def test_resumes_a_partial_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = pathlib.Path(tmp, "f")
+            pathlib.Path(tmp, "f.part").write_bytes(self.DATA[:1000])
+            fake, calls = self.opener(self.DATA)
+            fetch_model.download("http://hf.invalid/f", dest, len(self.DATA), hashlib.sha256(self.DATA).hexdigest(), opener=fake)
+            self.assertEqual(calls, ["bytes=1000-"])
+            self.assertEqual(dest.read_bytes(), self.DATA)
+
+    def test_server_ignoring_range_starts_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = pathlib.Path(tmp, "f")
+            pathlib.Path(tmp, "f.part").write_bytes(self.DATA[:1000])
+            fake, _ = self.opener(self.DATA, status=200)
+            fetch_model.download("http://hf.invalid/f", dest, len(self.DATA), hashlib.sha256(self.DATA).hexdigest(), opener=fake)
+            self.assertEqual(dest.read_bytes(), self.DATA)
+
+    def test_wrong_bytes_never_become_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = pathlib.Path(tmp, "f")
+            fake, calls = self.opener(b"x" * len(self.DATA))
+            with mock.patch.object(fetch_model.time, "sleep"), self.assertRaises(ValueError):
+                fetch_model.download("http://hf.invalid/f", dest, len(self.DATA),
+                                     hashlib.sha256(self.DATA).hexdigest(), attempts=2, opener=fake)
+            self.assertFalse(dest.exists())
+            self.assertFalse(pathlib.Path(tmp, "f.part").exists())
+            self.assertEqual(calls, [None, None])
+
+    def test_manifest_paths_stay_inside(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "m.json")
+            path.write_text(json.dumps({"repo": "o/m", "revision": "a" * 40,
+                                        "files": [{"path": "../evil", "size": 1, "sha256": "0" * 64}]}))
+            with self.assertRaises(ValueError):
+                fetch_model.fetch(path, pathlib.Path(tmp, "t"), opener=None)
+
+
+class BenchmarkTest(unittest.TestCase):
+    LOG = [
+        "1800000030.000000 box vllm-serve.sh[900]: INFO Model loading took 16.55 GiB memory and 92.413 seconds",
+        "1800000060.000000 box vllm-serve.sh[900]: INFO Available KV cache memory: 3.05 GiB",
+        "1800000061.000000 box vllm-serve.sh[900]: INFO GPU KV cache size: 99,840 tokens, Maximum concurrency for 32,768 tokens per request: 3.05x",
+        "1800000090.000000 box vllm-serve.sh[900]: INFO init engine (profile, create kv cache, warmup model) took 41.20 s",
+        "1800000101.500000 box vllm-serve.sh[900]: INFO:     Application startup complete.",
+    ]
+
+    def test_parse_vllm_log(self):
+        r = benchmark.parse_vllm_log(self.LOG)
+        self.assertEqual(r["kv_tokens"], 99840)
+        self.assertEqual(r["kv_gib"], 3.05)
+        self.assertEqual(r["weights_gib"], 16.55)
+        self.assertAlmostEqual(r["weights_load_s"], 92.413)
+        self.assertAlmostEqual(r["engine_init_s"], 41.2)
+        self.assertEqual(r["ready_ts"], 1800000101.5)
+        self.assertEqual(benchmark.parse_vllm_log(["garbage"]), {})
+
+    def test_attention_layout_of_the_pinned_model_family(self):
+        cfg = {"text_config": {"layer_types": ["linear_attention"] * 3 + ["full_attention"]}}
+        self.assertEqual(benchmark.attention_layout(cfg), (3, 1))
+        self.assertIsNone(benchmark.attention_layout({"num_hidden_layers": 64}))
+
+    def test_stream_stats(self):
+        events = [(10.0, {"choices": [{"text": ""}]}), (12.0, {"choices": [{"text": "a"}]}),
+                  (22.0, {"choices": [{"text": "b"}]}), (22.0, {"choices": [], "usage": {"prompt_tokens": 25000,
+                                                                                         "completion_tokens": 201}})]
+        s = benchmark.stream_stats(events, 7.0)
+        self.assertAlmostEqual(s["ttft_s"], 5.0)
+        self.assertAlmostEqual(s["prefill_tps"], 5000.0)
+        self.assertAlmostEqual(s["gen_tps"], 20.0)
+
+    def test_render_plain_words(self):
+        report = {"model": "Intel/Qwen3.6-27B-int4-AutoRound", "when": "Fri 2026-12-04 12:00 PST", "vllm": "0.34.0",
+                  "cold_start_s": 185, "weights_load_s": 92.4, "engine_init_s": 41.2, "weights_gib": 16.55,
+                  "max_model_len": 32768, "attention": [48, 16],
+                  "gpu": {"name": "NVIDIA L4", "driver": "580.95", "used_gib": 20.6, "total_gib": 22.5},
+                  "ram": {"used_gib": 4.1, "total_gib": 15.4},
+                  "kv": [{"dtype": "auto", "kv_tokens": 99840, "kv_gib": 3.05,
+                          "run": {"prompt_tokens": 25000, "gen_tokens": 256, "ttft_s": 12.5, "prefill_tps": 2000,
+                                  "gen_tps": 19.5, "cached_ttft_s": 0.4}},
+                         {"dtype": "fp8", "error": "vLLM did not start with it (journalctl -u gpu-model-vllm)"}]}
+        text = benchmark.render(report)
+        self.assertIn("Cold start: 3 min 5 s from boot to healthy (weights load 1 min 32 s, engine warm-up 41 s)", text)
+        self.assertIn("Context that fits with auto KV cache: 99,840 tokens", text)
+        self.assertIn("Prompt processing: 2,000 tokens/s (25,000-token prompt, first token after 12.5 s)", text)
+        self.assertIn("Generation: 19.5 tokens/s", text)
+        self.assertIn("Context with fp8 KV cache: vLLM did not start", text)
+        self.assertIn("Attention: hybrid, 48 linear-attention + 16 full-attention layers", text)
+        self.assertIn("GPU memory: 20.6 of 22.5 GiB in use", text)
+        self.assertNotRegex(text, r"[一-鿿]")
+        self.assertIn("Cold start: unknown", benchmark.render({"model": "m", "when": "now", "kv": []}))
+
+
+if __name__ == "__main__":
+    unittest.main()
