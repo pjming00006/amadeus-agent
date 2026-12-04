@@ -4,6 +4,8 @@ A low-cost AWS host that runs a coding agent (Claude Code by default) on your **
 reachable from the **Claude app** (Remote Control) and from **Telegram**. It stops itself when idle and
 wakes from your phone. No inbound ports, no SSH keys: admin access is through AWS SSM Session Manager.
 
+New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does, why it's interesting, how to talk about it.
+
 ## Architecture
 
 Full reference with routing, scheduling, power and deploy diagrams, security boundaries and costs:
