@@ -1,17 +1,19 @@
 """Wake the GPU model box before a turn whose agent needs it (docs/architecture/gpu-model.md "Wake and stop").
 
-The contract for a provider that runs on the self-hosted model (the later `local` provider):
+The contract for a provider that runs on the self-hosted model (providers/local, while its alias is self-hosted):
   - its provider_features prints the word FEATURE ("local-model") next to the others (lib/chat/telegram_files.py
     ignores words it doesn't show in /agent);
   - before every bridge turn of that agent (chat, scheduled task, follow-up, mail turn, job investigation: all go
     through telegram_bridge.run_agent), ensure_ready() checks the box with `sudo -n ra-gpu status --json`. When
     it isn't healthy, the owner gets one short notice (WARMING), then the bridge runs `sudo -n ra-gpu start
-    --wait --json` (up to WAIT_MINUTES) and the turn goes on. If it doesn't get healthy, the turn is not run: its
-    reply is the plain failure line (failure_line(); outcome "error", reason "gpu_unavailable", which the provider
-    PR can turn into its fallback);
-  - provider_chat then gets RA_GPU_READY=1. Callers outside the bridge (dev jobs, Remote Control) have no
-    notice: the provider runs `sudo -n ra-gpu start --wait` itself before calling the gateway (a no-op, one
-    status call, when the box is already healthy).
+    --wait --json` (up to WAIT_MINUTES) and the turn goes on. If it doesn't get healthy, the provider isn't called:
+    the bridge answers as provider_chat does when its model is down ("unavailable": unavailable(why); outcome
+    "error", reason "unavailable"), so the turn goes to the chat_fallback exactly like the provider's own
+    fallback (chat, scheduled task, follow-up, mail turn: lib/chat/telegram_bridge.py, unattended_turn.py);
+  - provider_chat gets RA_GPU_READY=1 when the bridge saw the box healthy (or woke it, or there is no box) and
+    then skips its own wake. When the bridge couldn't tell (no ra-gpu, no answer), and for callers outside the
+    bridge (dev jobs, Remote Control: no notice), the provider runs `sudo -n ra-gpu start --wait` itself before
+    calling the gateway (one status call when the box is already healthy).
 No box (gpu_model_enabled false) or no ra-gpu yet: nothing is checked, nothing is sent, the turn just runs.
 
 Tracing: ra-gpu writes root's action events (gpu.status, gpu.start with waited_s and result) under the turn's
@@ -34,8 +36,9 @@ STATUS_TIMEOUT = 60
 WARMING = notice("🧠 Local model warming up", "About 3 minutes; the reply follows.")
 
 
-def failure_line(why):
-    return f"The local model didn't start: {why}."
+def unavailable(why):
+    """The "unavailable" reason when the box didn't get healthy (providers/local says the same in its own wake)."""
+    return f"the GPU box didn't start: {why}"
 
 
 def needs_gpu(ra_root, agent):
@@ -60,12 +63,16 @@ def ra_gpu(args, trace_id, timeout, run=subprocess.run):
 
 
 def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
-    """None when the turn may run (healthy, woke up, or no box at all), else why not (for failure_line()).
+    """-> (ready, why). ready: the box is healthy, woke up, or doesn't exist (RA_GPU_READY=1: the provider skips its
+    own wake). why: None, or why it didn't get healthy (for unavailable()). (False, None): couldn't tell (no
+    ra-gpu, no answer); the provider's own `ra-gpu start --wait` has the last word.
     send(text): one Telegram notice to the turn's chat (None: no chat, e.g. a test)."""
     code, status = ra_gpu(["status"], trace_id, STATUS_TIMEOUT, run)
     state = status.get("state")
-    if code != 0 or state in (None, "absent", "healthy"):
-        return None  # no ra-gpu / no box / can't tell: the provider's own `ra-gpu start --wait` has the last word
+    if code != 0 or state is None:
+        return False, None
+    if state in ("absent", "healthy"):
+        return True, None
     if send:
         send(WARMING)
     began = clock()
@@ -76,7 +83,21 @@ def ensure_ready(send, trace_id, run=subprocess.run, clock=time.monotonic):
     tracing.write_action("bridge", "bridge.gpu_wake", "ok" if ok else "error", None if ok else result,
                          trace_id, from_state=state, result=result, waited_ms=waited)
     if ok:
-        return None
-    return {"timeout": f"the model server wasn't ready after {WAIT_MINUTES} min",
-            "stopped": "the GPU box stopped while the model loaded"}.get(result) or (
+        return True, None
+    return False, {"timeout": f"the model server wasn't ready after {WAIT_MINUTES} min",
+            "stopped": "it stopped while the model loaded"}.get(result) or (
         "ra-gpu refused to start it (sudo ra-gpu status)" if code == 3 else "ra-gpu couldn't start it")
+
+
+def before_turn(ra_root, agent, tg, chat_id, trace_id, extra):
+    """The bridge's hook before each provider_chat call: for an agent with FEATURE, ensure_ready() (the notice
+    goes to chat_id through tg) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
+    extra["RA_GPU_READY"] = None
+    if not needs_gpu(ra_root, agent):
+        return None
+    ready, why = ensure_ready((lambda text: tg.send(chat_id, text)) if tg is not None and chat_id else None, trace_id)
+    if why:
+        return unavailable(why)
+    if ready:
+        extra["RA_GPU_READY"] = "1"
+    return None

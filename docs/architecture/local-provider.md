@@ -29,6 +29,16 @@ flowchart LR
 - No login (`agentctl login local` only explains that). `provider_status` is "logged in" while the gateway is on;
   an alias that isn't set up is shown, and its turns fall back.
 
+#### The GPU box's warming-up notice
+
+While the alias is self-hosted, `provider_features` prints `local-model` (`images documents local-model`; with
+`luna` just `images documents`). The bridge then checks the GPU box before each turn and, when it has to start
+it, sends `🧠 Local model warming up` first and passes `RA_GPU_READY=1`, so the provider skips its own wake
+([gpu-model.md](gpu-model.md#the-local-model-turn-hook-contract-for-the-provider)). If the box doesn't get
+healthy, the bridge doesn't call the provider and the turn falls back as below, with the reason
+`the GPU box didn't start: <why>`; the provider's own wake (dev jobs, or when the bridge couldn't ask ra-gpu)
+fails with the same words.
+
 #### Settings (`agent_settings`)
 
 - `local_model_alias`: the gateway alias every turn asks for (default `local-qwen`; `luna` for the comparison).
@@ -46,8 +56,8 @@ flowchart LR
    root:agent `0640`) is readable, has the alias, and the alias is ready (the client file says why not, e.g.
    `agent_settings.local_model_base_url isn't set`).
 3. For a self-hosted alias (the client file's `self_hosted` list, from the gateway's `BACKENDS`), and only if
-   `/usr/local/bin/ra-gpu` exists (PR 4's wake tool): `sudo -n ra-gpu start --wait`, at most
-   `local_wake_timeout_minutes`. Without the tool it just tries the gateway.
+   `/usr/local/bin/ra-gpu` exists: `sudo -n ra-gpu start --wait`, at most `local_wake_timeout_minutes`. Skipped
+   when the bridge already did it (`RA_GPU_READY=1`, below). Without the tool it just tries the gateway.
 4. The gateway's liveness probe (`/health/liveliness`, no key) answers within 5 s.
 5. `gateway_config.py` keeps one marked table in the account's `config.toml` (other lines, e.g. the MCP tables,
    are left alone; a same-named table that isn't ours is never overwritten):
@@ -90,7 +100,8 @@ rules and the current `MEMORY.md` index in its instructions (`lib/agent_memory.p
 **Tracing.** The bridge's turn event as for every provider (`provider: local`); tool events from the codex stream
 tracer with `provider: local`; the gateway's `model_call` events carry the turn's trace id from the
 `x-ra-trace-id` header. A turn that fell back is `outcome: error, reason: unavailable`, followed by the fallback's
-own turn event (`fallback: true`).
+own turn event (`fallback: true`), whether the provider or the bridge's GPU wake found the model down (the
+bridge's wake adds its `bridge.gpu_wake` action with the result).
 
 #### Fallback when the model is unavailable
 
@@ -98,7 +109,7 @@ own turn event (`fallback: true`).
 the model:
 
 - the gateway is off, isn't answering, or has no such alias; the alias isn't set up;
-- the GPU box didn't become healthy, or didn't start in time;
+- the GPU box didn't become healthy, or didn't start in time (the bridge's wake reports this the same way);
 - during the turn: a 5xx from the gateway (its 503 for an alias that isn't ready, a backend failure), no
   connection, a cut stream;
 - the turn ran longer than `local_turn_timeout_minutes` (its partial work isn't kept).
@@ -131,8 +142,7 @@ bridge's handoff. Not yet run against the real gateway, LiteLLM or the GPU box:
 - Images: `--image` goes out as Responses `input_image`; a text-only served model would refuse it.
 - The exact error texts Codex prints for a 503 or a refused connection (the patterns are a best guess and are
   covered by tests).
-- `ra-gpu start --wait`'s exit codes (PR 4 is built in parallel): anything but 0 counts as "didn't become
-  healthy".
+- `ra-gpu start --wait`'s exit codes in the provider's own wake: anything but 0 counts as "didn't start".
 
 What to try first, after the gateway and the GPU box are up: `/new local`, a plain question; then one that needs
 a shell command (`ls ~/workspace`); then a file edit; then an MCP tool; then `local_model_alias = "luna"` and the

@@ -73,7 +73,7 @@ One-time setup (laptop):
 5. Run `make telegram-setup` again to add `/deploy` to the bot's menu. For the Deploy buttons, also store the PR
    token (`make github-pr-token`) if you haven't for dev jobs.
 6. Check the guardrails once: `/deploy <commit>` should work, and the IAM policy simulator
-   (`aws iam simulate-principal-policy` on the `remote-agent-wake` role) should deny `codebuild:StartBuild` when
+   (`.venv/bin/aws iam simulate-principal-policy` on the `remote-agent-wake` role) should deny `codebuild:StartBuild` when
    `codebuild:source.buildspec` is set, and deny it for the `remote-agent-host` role.
 
 Already set up before the merged-on-GitHub check? Run `make apply ENV=deployer` once to turn it on (the check

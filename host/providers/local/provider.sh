@@ -13,7 +13,8 @@
 #   local_chat_sandbox          like codex_chat_sandbox (default workspace-write)
 #   local_turn_timeout_minutes  a longer turn is stopped and falls back (default 15)
 #   local_wake_timeout_minutes  how long to wait for the GPU box (`sudo ra-gpu start --wait`, only when
-#                               /usr/local/bin/ra-gpu exists) before falling back (default 10)
+#                               /usr/local/bin/ra-gpu exists and RA_GPU_READY isn't 1, i.e. outside the
+#                               bridge's own wake) before falling back (default 10)
 #   tool_trace                  on | off, as for codex
 #
 # Not available -> fallback: when the gateway is off or not answering, the alias isn't set up (or the gateway
@@ -79,6 +80,11 @@ local_client() {
   jq -r --arg f "$1" '.[$f] // empty | strings' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null
 }
 
+# local_self_hosted ALIAS: exit 0 when the gateway serves ALIAS from the GPU box (the client file's self_hosted).
+local_self_hosted() {
+  jq -e --arg a "$1" '(.self_hosted // []) | index($a) != null' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1
+}
+
 # local_ready ALIAS: exit 0 when a turn can go to the gateway; else prints the plain reason (exit 1).
 # Wakes the GPU box first for a self-hosted alias, when the wake tool is installed.
 local_ready() {
@@ -96,15 +102,17 @@ local_ready() {
     echo "$alias isn't set up: $problem"
     return 1
   fi
-  if jq -e --arg a "$alias" '(.self_hosted // []) | index($a) != null' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1 &&
-    [ -x "$LOCAL_RA_GPU" ]; then
+  # RA_GPU_READY=1: the chat bridge already checked or woke the box, with the owner's warming-up notice
+  # (lib/chat/gpu_wake.py); don't wake it twice.
+  if [ "${RA_GPU_READY:-}" != 1 ] && local_self_hosted "$alias" && [ -x "$LOCAL_RA_GPU" ]; then
     local wake rc=0; wake=$(local_minutes local_wake_timeout_minutes 10)
     timeout --foreground -k 10 "$((wake * 60))" sudo -n ra-gpu start --wait >&2 </dev/null || rc=$?
+    # Same wording as the bridge's wake (gpu_wake.unavailable), so the fallback line reads the same.
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
-      echo "the model box didn't start within $wake min"
+      echo "the GPU box didn't start: the model server wasn't ready after $wake min"
       return 1
     elif [ "$rc" != 0 ]; then
-      echo "the model box didn't become healthy"
+      echo "the GPU box didn't start: ra-gpu couldn't start it"
       return 1
     fi
   fi
@@ -197,8 +205,17 @@ provider_serve() {
 }
 
 # Images: attached with --image like codex's (whether the model reads them depends on the alias's model).
-# No "usage": there are no plan limits (usage.py says so in /usage).
-provider_features() { echo "images documents"; }
+# No "usage": there are no plan limits (usage.py says so in /usage). "local-model" while the alias is
+# self-hosted (local-qwen, not luna): the bridge then wakes the GPU box before each turn, with the owner's
+# warming-up notice, and passes RA_GPU_READY=1 (lib/chat/gpu_wake.py).
+provider_features() {
+  local alias
+  if alias=$(local_alias) && local_self_hosted "$alias"; then
+    echo "images documents local-model"
+  else
+    echo "images documents"
+  fi
+}
 
 # One headless turn (same contract as codex's provider_chat), plus "unavailable" when it didn't reach the
 # model; then the bridge falls back.

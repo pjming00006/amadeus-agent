@@ -444,13 +444,20 @@ class GpuWakeTest(unittest.TestCase):
         for state in ("healthy", "absent"):
             run, calls = self.fake_run({"status": (0, {"state": state})})
             sent = []
-            self.assertIsNone(self.gw.ensure_ready(sent.append, "t_0123abcd", run))
+            self.assertEqual(self.gw.ensure_ready(sent.append, "t_0123abcd", run), (True, None))
             self.assertEqual((sent, [c[0][3] for c in calls]), ([], ["status"]))
+
+    def test_unknown_state_leaves_the_wake_to_the_provider(self):
+        for code, out in ((1, {}), (0, {})):
+            run, _ = self.fake_run({"status": (code, out)})
+            sent = []
+            self.assertEqual(self.gw.ensure_ready(sent.append, None, run), (False, None))
+            self.assertEqual(sent, [])
 
     def test_warms_up_with_one_notice(self):
         run, calls = self.fake_run({"status": (0, {"state": "stopped"}), "start": (0, {"result": "healthy"})})
         sent = []
-        self.assertIsNone(self.gw.ensure_ready(sent.append, "t_0123abcd", run))
+        self.assertEqual(self.gw.ensure_ready(sent.append, "t_0123abcd", run), (True, None))
         self.assertEqual(sent, [self.gw.WARMING])
         self.assertTrue(sent[0].startswith("🧠 Local model warming up\nAbout 3 minutes"))
         self.assertEqual(calls[1][0], ["sudo", "-n", self.gw.RA_GPU, "start", "--wait", "--timeout", "8", "--json"])
@@ -458,13 +465,13 @@ class GpuWakeTest(unittest.TestCase):
         ev = support_last_turns_action()
         self.assertEqual((ev["action"], ev["outcome"], ev["meta"]["result"]), ("bridge.gpu_wake", "ok", "healthy"))
 
-    def test_failure_is_a_plain_line(self):
+    def test_failure_gives_the_unavailable_reason(self):
         run, _ = self.fake_run({"status": (0, {"state": "stopped"}), "start": (1, {"result": "timeout"})})
-        why = self.gw.ensure_ready(None, "t_0123abcd", run)
-        self.assertEqual(self.gw.failure_line(why), "The local model didn't start: the model server wasn't ready "
-                                                    "after 8 min.")
+        ready, why = self.gw.ensure_ready(None, "t_0123abcd", run)
+        self.assertFalse(ready)
+        self.assertEqual(self.gw.unavailable(why), "the GPU box didn't start: the model server wasn't ready after 8 min")
         run, _ = self.fake_run({"status": (0, {"state": "stopped"}), "start": (3, {})})
-        self.assertIn("refused", self.gw.ensure_ready(None, None, run))
+        self.assertIn("refused", self.gw.ensure_ready(None, None, run)[1])
         ev = support_last_turns_action()
         self.assertEqual((ev["outcome"], ev["reason"]), ("error", "error"))
 
@@ -474,14 +481,31 @@ class GpuWakeTest(unittest.TestCase):
                          {"local-model"})
         self.assertNotIn("local-model", telegram_files.parse_features("images local-model"))  # not an /agent column
 
-    def test_bridge_skips_the_turn_when_the_box_doesnt_start(self):
+    def test_bridge_reports_unavailable_when_the_box_doesnt_start(self):
         from chat import telegram_bridge as tb
+        why = "the GPU box didn't start: it stopped while the model loaded"
         with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent: True), \
-                mock.patch.object(tb.gpu_wake, "ensure_ready", lambda send, tid: "the GPU box stopped"), \
+                mock.patch.object(tb.gpu_wake, "ensure_ready",
+                                  lambda send, tid: (False, "it stopped while the model loaded")), \
                 mock.patch.object(tb.accounts, "start_chat", side_effect=AssertionError("must not run")):
             result, outcome, reason, _ = tb._run_agent("local", None, "hi", 42, 42, None, (), None, "t_0123abcd")
-        self.assertEqual((result[1], outcome, reason),
-                         ("The local model didn't start: the GPU box stopped.", "error", "gpu_unavailable"))
+        self.assertEqual(result, (None, f"local error: local isn't available: {why}",
+                                  {"resets": None, "unavailable": why}))
+        self.assertEqual((outcome, reason), ("error", "unavailable"), "same reason as the provider's own fallback")
+
+    def test_bridge_passes_gpu_ready_only_when_it_knows(self):
+        from chat import telegram_bridge as tb
+        for answer, ready in (((True, None), "1"), ((False, None), None)):
+            seen = {}
+
+            def start(agent, account, session, extra, root, **kw):
+                seen.update(extra)
+                raise OSError("stop here")
+            with mock.patch.object(tb.gpu_wake, "needs_gpu", lambda root, agent: True), \
+                    mock.patch.object(tb.gpu_wake, "ensure_ready", lambda send, tid: answer), \
+                    mock.patch.object(tb.accounts, "start_chat", start):
+                tb._run_agent("local", None, "hi", 42, 42, None, (), None, "t_0123abcd")
+            self.assertEqual(seen["RA_GPU_READY"], ready, answer)
 
 
 def support_last_turns_action():
