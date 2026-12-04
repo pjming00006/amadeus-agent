@@ -538,9 +538,11 @@ install_report_timer() {
 # $HOME_LINE_CONFIG through `ra-homeline --setup`, then runs `agentctl homeline`). Then: Tailscale from its apt
 # repo (keyring sha256-pinned), `ra-homeline --install` (joins the tailnet as tag:ra-host with shields up, gives
 # the browser its config), and the path unit that hands the browser's outbox to `ra-homeline --spool`. The path
-# unit is always installed (it waits for files that only a set-up browser writes). Never fatal.
+# unit is always installed (it waits for files that only a set-up browser writes). Never fatal. The same pairing
+# gives the laptop browser (docs/architecture/laptop-browser.md) its config, and its outbox its own path unit.
 HOME_LINE_CONFIG=$SECRETS_DIR/home-line/config.json
-HOME_LINE_UNITS=(remote-agent-home-line.path remote-agent-home-line.service)
+HOME_LINE_UNITS=(remote-agent-home-line.path remote-agent-home-line.service remote-agent-laptop-browser.path
+  remote-agent-laptop-browser.service)
 TAILSCALE_KEYRING_URL=https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg
 TAILSCALE_KEYRING_SHA256=3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39
 TAILSCALE_KEYRING=/usr/share/keyrings/tailscale-archive-keyring.gpg
@@ -569,6 +571,8 @@ ensure_home_line() {
   done
   systemctl daemon-reload
   systemctl enable --now remote-agent-home-line.path >/dev/null || log "warning: remote-agent-home-line.path didn't start"
+  systemctl enable --now remote-agent-laptop-browser.path >/dev/null ||
+    log "warning: remote-agent-laptop-browser.path didn't start"
   if [ -f "$HOME_LINE_CONFIG" ]; then
     ensure_tailscale || log "warning: Tailscale isn't installed; the home line stays offline"
   fi

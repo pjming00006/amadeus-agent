@@ -1,0 +1,8 @@
+# Run by remote-agent-laptop-browser.path; see there.
+[Unit]
+Description=remote-agent laptop browser: record calls and sessions
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ra-homeline --spool-laptop
+TimeoutStartSec=120

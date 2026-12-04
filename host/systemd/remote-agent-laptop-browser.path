@@ -1,0 +1,14 @@
+# The laptop browser (docs/architecture/laptop-browser.md): when its MCP server (ra-mcp@laptop-browser, unprivileged)
+# drops a file in its outbox (one per tool call, and at each session's start and end; metadata only), root's
+# ra-homeline --spool-laptop writes the trace events and the session lines of the activity log, then empties the
+# outbox. Installed by agentctl.
+[Unit]
+Description=remote-agent laptop browser: hand its outbox to ra-homeline
+
+[Path]
+DirectoryNotEmpty=/var/lib/ra-mcp/laptop-browser/laptop-outbox
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=30
+
+[Install]
+WantedBy=multi-user.target
