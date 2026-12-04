@@ -16,7 +16,8 @@
 - lib/chat/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
 - lib/devjobs/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
-- lib/chat/dev_chat.py (the /devchat setting) and lib/chat/chat_titles.py (group titles seen) -> a temporary dir
+- lib/chat/dev_chat.py (the /devchat setting), lib/chat/chat_titles.py (group titles seen) and lib/chat/overview.py
+  (the pinned overview's message id and on/off) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
   `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign() and check_job() run
   ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would read it), and
@@ -242,8 +243,10 @@ def _isolate_chat_files():
     would send test jobs' messages elsewhere)."""
     from chat import chat_titles  # host/lib
     from chat import dev_chat  # host/lib
+    from chat import overview  # host/lib
 
     dev_chat.STATE = CHAT_FILES / "dev-chat.json"
+    overview.STATE = CHAT_FILES / "overview.json"
     chat_titles.STATE = CHAT_FILES / "chat-titles.json"
     chat_titles.set_client(None)
 
@@ -370,6 +373,20 @@ class FakeTelegram:
 
     def texts(self):
         return [s["text"] for s in self.sent]
+
+    def call(self, method, **params):
+        """telegram_api.Telegram.call: recorded in .calls (created on first use) as (method, params). Answers from
+        .answers (method -> a Bot API answer, or a callable(params) -> one); sendMessage: a new message id."""
+        self.__dict__.setdefault("calls", []).append((method, params))
+        answer = self.__dict__.get("answers", {}).get(method)
+        if callable(answer):
+            return answer(params)
+        if answer is not None:
+            return answer
+        if method == "sendMessage":
+            self.next_id += 1
+            return {"ok": True, "result": {"message_id": self.next_id}}
+        return {"ok": True, "result": True}
 
     def edit(self, chat_id, message_id, text):
         """telegram_api.Telegram.edit: recorded in .edits (created on first use) as (chat_id, message_id, text)."""

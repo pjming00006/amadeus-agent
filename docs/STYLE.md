@@ -134,6 +134,7 @@ Features:
 - 🤖 agents (`/agent`) and the bot as email sender (`🤖 BOT <address>`); 👤 the owner as sender (`👤 ME`)
 - 🔀 switched agent (`/new` with another agent, usage-limit fallback)
 - 🆕 new conversation, 💬 current conversation, 💤 idle conversation
+- 📌 the pinned overview (`/overview`)
 - ↩️ switched conversation by the owner's reply / back on the owner's tap; ↪️ the system kept or moved the
   turn elsewhere ("Not switched", sent back after a failure, an approval sent to the private chat instead of a
   group, a task result sent there because its chat is gone)

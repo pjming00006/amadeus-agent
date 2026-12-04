@@ -420,6 +420,9 @@ def apply(bridge, st, events, now):
             chat_elsewhere.note(st, ev, origin_for(st, ev), shown, epoch(ev["ts"]), now)
     for where, key in wakes:
         queue_wake(bridge, st, where, key, now)
+    if events:
+        from chat import overview  # the pinned overview: a task, repo or approval may have changed
+        overview.poke(bridge, events)
     return kept
 
 
