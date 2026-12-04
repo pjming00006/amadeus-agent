@@ -1,5 +1,7 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
+# Every target declares its own `.PHONY: <target>` line right above its rule: no shared list that every new
+# target edits (two PRs adding targets would conflict on it).
 
 # All tools (terraform, aws, shellcheck, session-manager-plugin) come from .venv/.
 VENV := $(CURDIR)/.venv
@@ -49,78 +51,99 @@ define ssm_run
 endef
 
 # Fails fast with a clear message instead of running aws with empty --target/--region.
+.PHONY: host-ids
 host-ids:
 	@[ -n "$(INSTANCE_ID)" ] && [ -n "$(REGION)" ] || { \
 	  echo "error: could not read instance_id/region from Terraform outputs." >&2; \
 	  echo "       check .env (AWS_PROFILE), run 'make whoami' and 'make init'." >&2; exit 1; }
 
 ##@ Dev environment
+.PHONY: dev
 dev: ## Create/refresh .venv with pinned tools (run first)
 	./scripts/dev-setup.sh
 
+.PHONY: dev-lock
 dev-lock: ## Re-pin requirements-dev.txt from requirements-dev.in
 	$(VENV)/bin/pip-compile --quiet --strip-extras --output-file requirements-dev.txt requirements-dev.in
 
+.PHONY: whoami
 whoami: ## Show which AWS identity make will use
 	$(VENV)/bin/aws sts get-caller-identity --query Arn --output text
 
 ##@ Infrastructure
+.PHONY: bootstrap
 bootstrap: ## One-time: create the S3 bucket for Terraform state
 	$(TERRAFORM) -chdir=terraform/bootstrap init
 	$(TERRAFORM) -chdir=terraform/bootstrap apply
 
+.PHONY: init
 init: ## terraform init against the remote backend (needs backend.hcl)
 	$(TF) init -backend-config=backend.hcl
 
+.PHONY: plan
 plan: ## terraform plan
 	$(TF) plan
 
+.PHONY: apply
 apply: ## terraform apply (infra + upload host/ bundle + config)
 	$(TF) apply
 	@if [ "$(ENV)" = prod ]; then $(DEPLOY_SETUP) sync --if-enabled; fi
 
+.PHONY: deploy
 deploy: apply host-ids ## Apply, then make the running host pull the new bundle/config (NOW=1: restart even mid-session)
 	$(EXEC) agentctl update $(if $(NOW),--now)
 
 ##@ Power (instance stops; data volume and logins persist)
+.PHONY: start
 start: host-ids ## Start the instance
 	$(AWS) ec2 start-instances --instance-ids $(INSTANCE_ID) --query 'StartingInstances[0].CurrentState.Name' --output text
 
+.PHONY: stop
 stop: host-ids ## Stop the instance (compute billing stops; ~$3/mo for disks remains)
 	$(AWS) ec2 stop-instances --instance-ids $(INSTANCE_ID) --query 'StoppingInstances[0].CurrentState.Name' --output text
 
+.PHONY: state
 state: host-ids ## Show instance power state
 	@$(AWS) ec2 describe-instances --instance-ids $(INSTANCE_ID) --query 'Reservations[0].Instances[0].State.Name' --output text
 
 ##@ Agent
+.PHONY: login
 login: host-ids ## Interactive one-time subscription login for the current provider
 	$(call ssm_run,sudo agentctl login)
 
+.PHONY: status
 status: host-ids ## Service + provider auth status
 	$(call ssm_run,sudo agentctl status)
 
+.PHONY: attach
 attach: host-ids ## Attach to the agent's tmux session (detach: Ctrl-b d)
 	$(call ssm_run,sudo agentctl attach)
 
+.PHONY: logs
 logs: host-ids ## Recent service logs
 	$(call ssm_run,sudo agentctl logs)
 
+.PHONY: repo-add
 repo-add: host-ids ## Give the agent one GitHub repo: REPO=owner/name (deploy key + clone)
 	@[ -n "$(REPO)" ] || { echo "usage: make repo-add REPO=owner/name" >&2; exit 1; }
 	./scripts/repo-add.sh "$(EXEC)" "$(REPO)"
 
+.PHONY: shell
 shell: host-ids ## Plain shell on the host via SSM
 	$(AWS) ssm start-session --target $(INSTANCE_ID)
 
 ##@ Apps with secrets (host/apps/<app>.json, run by ra-app; README: "Apps with secrets")
+.PHONY: app-add
 app-add: host-ids ## Read-only deploy key for an app's repo + propose its first commit: APP=name
 	@[ -n "$(APP)" ] || { echo "usage: make app-add APP=name" >&2; exit 1; }
 	./scripts/app-add.sh "$(EXEC)" "$(APP)"
 
+.PHONY: app-secret
 app-secret: host-ids ## Store one app secret, encrypted in transit: APP=name NAME=secret FILE=path
 	@[ -n "$(APP)" ] && [ -n "$(NAME)" ] && [ -n "$(FILE)" ] || { echo "usage: make app-secret APP=name NAME=secret FILE=path" >&2; exit 1; }
 	./scripts/app-secret.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(APP)" "$(NAME)" "$(FILE)"
 
+.PHONY: app-status
 app-status: host-ids ## Pinned commit, secrets (names only) and last runs of an app: APP=name
 	@[ -n "$(APP)" ] || { echo "usage: make app-status APP=name" >&2; exit 1; }
 	$(EXEC) /usr/local/bin/ra-app "$(APP)" status
@@ -128,39 +151,47 @@ app-status: host-ids ## Pinned commit, secrets (names only) and last runs of an 
 ##@ Wake from phone (Telegram bot / iOS Shortcut)
 WAKE = ./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,wake_secrets_prefix)"
 
+.PHONY: telegram-setup
 telegram-setup: host-ids ## Store the Telegram bot token in SSM and register the webhook (FLAGS=--new-token | --new-webhook-secret)
 	$(WAKE) telegram $(FLAGS)
 
+.PHONY: wake-shortcut
 wake-shortcut: host-ids ## Create the Shortcut token, copy it to the clipboard, show the URL (FLAGS=--rotate)
 	$(WAKE) shortcut $(FLAGS)
 
 # Stored under the host's own prefix (/<name>/secrets), which the host role can read. With Telegram deploys on, the
 # wake bot may read this one parameter too (for the /deploy buttons), but not the GitHub App key.
+.PHONY: github-pr-token
 github-pr-token: host-ids ## Store a fine-grained GitHub token so dev jobs can open PRs (README: "Dev jobs")
 	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-pr-token
 
+.PHONY: github-app
 github-app: host-ids ## Store a GitHub App's ID + private key so dev jobs post as the App bot (README: "Dev jobs")
 	./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,host_secrets_prefix)" github-app
 
 # Lambda-only SecureString + root-only file on the host; signs Telegram taps that approve email to people
 # off the ra-email allowlist (README: "Email to anyone else"). Rotates the webhook secret first: the host
 # could read it before the IAM Deny, and a forged tap would be signed. Re-run to rotate both.
+.PHONY: email-approval-key
 email-approval-key: host-ids ## Rotate the webhook secret, then create/rotate the key for Telegram-approved emails
 	$(WAKE) telegram --new-webhook-secret
 	./scripts/email-approval-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(call tf_output,wake_secrets_prefix)"
 
 # Lambda-only SecureString (the host role is denied it): the wake bot creates new private repos with it after
 # your Create tap under an agent's `sudo ra-repo request` (README: "New GitHub repos").
+.PHONY: github-repo-admin-token
 github-repo-admin-token: host-ids ## Store the GitHub admin token the wake bot creates approved private repos with
 	$(WAKE) github-repo-admin-token
 
 # Lambda-only SecureString (the host role is denied it): GitHub signs its webhook deliveries with it, and the wake bot
 # then asks the host to re-check that repo's open agent PRs for conflicts (README: "PRs that start to conflict").
 # One secret for every repo; FLAGS=--rotate makes a new one (then update it in every repo's webhook).
+.PHONY: github-webhook
 github-webhook: host-ids ## Create the GitHub webhook secret and show the webhook settings for one repo: REPO=owner/name (FLAGS=--rotate)
 	@[ -n "$(REPO)" ] || { echo "usage: make github-webhook REPO=owner/name [FLAGS=--rotate]" >&2; exit 1; }
 	WEBHOOK_REPOS="$(call tf_output,wake_github_webhook_repos)" $(WAKE) github-webhook "$(REPO)" $(FLAGS)
 
+.PHONY: wake-logs
 wake-logs: host-ids ## Recent wake bot logs
 	@$(AWS) logs filter-log-events --log-group-name /aws/lambda/$(call tf_output,wake_function_name) \
 	  --start-time $$(( ($$(date +%s) - 3600) * 1000 )) --query 'events[].message' --output text \
@@ -169,15 +200,19 @@ wake-logs: host-ids ## Recent wake bot logs
 ##@ Browser home line (README: "Home line"; run these on the Mac that runs the proxy)
 # Pairs the host with this Mac's proxy over SSM (Diffie-Hellman: the token and the Tailscale auth key never
 # cross in the clear) and joins the host to your tailnet; then writes the Mac proxy's config.
+.PHONY: home-line-setup
 home-line-setup: host-ids ## Join the host to your tailnet + pair it with this Mac's home-line proxy (asks for an auth key)
 	./scripts/home-line-setup.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID)
 
+.PHONY: home-proxy-install
 home-proxy-install: ## On the Mac: install/update the home-line proxy (launchd agent, starts at login)
 	./laptop/home-proxy/home-proxy.sh install
 
+.PHONY: home-proxy-uninstall
 home-proxy-uninstall: ## On the Mac: stop and remove the home-line proxy (PURGE=1 also deletes its token)
 	PURGE=$(PURGE) ./laptop/home-proxy/home-proxy.sh uninstall
 
+.PHONY: home-proxy-status
 home-proxy-status: ## On the Mac: is the home-line proxy running, its config (no token), last log lines
 	./laptop/home-proxy/home-proxy.sh status
 
@@ -186,16 +221,20 @@ home-proxy-status: ## On the Mac: is the home-line proxy running, its config (no
 DEPLOY_PREFIX = $(shell $(TF_ENV) $(TERRAFORM) -chdir=terraform/envs/deployer output -raw parameter_prefix 2>/dev/null)
 DEPLOY_SETUP  = ./scripts/deploy-setup.sh $(VENV)/bin/aws $(REGION) "$(DEPLOY_PREFIX)"
 
+.PHONY: deploy-key
 deploy-key: host-ids ## Read-only GitHub deploy key for CodeBuild, stored in SSM (FLAGS=--rotate)
 	$(DEPLOY_SETUP) key $(FLAGS)
 
+.PHONY: deploy-sync
 deploy-sync: host-ids ## Copy prod terraform.tfvars to SSM for Telegram deploys (make apply does this too)
 	$(DEPLOY_SETUP) sync
 
 # Telegram /deploy takes only commits merged on GitHub (terraform/modules/deployer/check-commits.sh).
+.PHONY: deploy-allow
 deploy-allow: host-ids ## Let commits not merged on GitHub through Telegram /deploy (SHA="<sha> ..."; no SHA clears)
 	$(DEPLOY_SETUP) allow $(SHA)
 
+.PHONY: deploy-mark
 deploy-mark: host-ids ## After a laptop deploy of a rewritten main: Telegram /deploy checks from SHA on (SHA=<sha>)
 	$(DEPLOY_SETUP) mark $(SHA)
 
@@ -206,12 +245,15 @@ cli-pin: ## Pin an agent CLI's version + sha256: CLI=claude|codex [VERSION=x.y.z
 
 LOCK_PLATFORMS = -platform=darwin_arm64 -platform=darwin_amd64 -platform=linux_arm64 -platform=linux_amd64
 
+.PHONY: lock
 lock: ## Record provider checksums for laptop, agent host, CI and CodeBuild (run after changing providers)
 	for d in terraform/bootstrap terraform/envs/*/; do $(TERRAFORM) -chdir=$$d init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$d providers lock $(LOCK_PLATFORMS) >/dev/null || exit 1; done
 
+.PHONY: fmt
 fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
+.PHONY: validate
 validate: ## fmt check + validate every root module (no backend needed), lint, offline tests
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
@@ -222,10 +264,10 @@ validate: ## fmt check + validate every root module (no backend needed), lint, o
 	RUFF_CACHE_DIR=$(CURDIR)/.build/ruff-cache $(RUFF) check --quiet --select F,E9 . $(PY_FILES)
 	$(MAKE) --no-print-directory test
 
+.PHONY: test
 test: ## Offline Python tests (fake SQS/Telegram; no AWS, no network)
 	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m unittest discover -s tests
 
+.PHONY: help
 help:
 	@awk 'BEGIN{FS=":.*##"} /^##@/{printf "\n%s\n", substr($$0,5)} /^[a-z-]+:.*##/{printf "  %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-
-.PHONY: home-line-setup home-proxy-install home-proxy-uninstall home-proxy-status host-ids dev dev-lock whoami bootstrap init plan apply deploy start stop state login status attach logs repo-add app-add app-secret app-status shell telegram-setup wake-shortcut github-pr-token github-app github-repo-admin-token github-webhook email-approval-key wake-logs deploy-key deploy-sync deploy-allow deploy-mark lock fmt validate test help

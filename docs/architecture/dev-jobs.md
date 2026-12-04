@@ -1,0 +1,332 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+### Background dev jobs
+
+```mermaid
+sequenceDiagram
+  participant You as You (Telegram)
+  participant Chat as chat agent
+  participant W as remote-agent-jobs.service
+  participant Dev as dev agent (worktree)
+  participant Rev as reviewer agent (read-only)
+  participant GH as GitHub
+  You->>Chat: "have a dev agent do X"
+  Chat->>W: agent-dev start (job file in ~/.local/state/remote-agent/jobs)
+  Chat-->>You: queued (chat stays free)
+  W->>Dev: task
+  Dev-->>W: commits on agent/<topic>-<id>
+  W->>GH: push (deploy key), open PR (App bot token, else PR token)
+  loop up to 3 rounds
+    W->>GH: fetch; conflicts with the fresh base? sync turn first (merge commit)
+    W->>Rev: review git diff base...HEAD
+    Rev-->>W: JSON verdict + findings
+    W->>GH: comment review on the PR
+    W->>Dev: new session if "changes": task + findings + diffstat + last PR body
+    Dev-->>W: fix commits, pushed
+  end
+  W-->>You: 🛠 progress, then ✅ / ⚠️ with the PR link
+  You->>GH: merge, then /deploy
+```
+
+**Dev chat.** `/devchat here` sent in a group (owner only: the Lambda's allowlist, then the bridge's; recorded
+by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/chat/dev_chat.py`, `~/.local/state/remote-agent/
+dev-chat.json`); `/devchat off` clears it, `/devchat` shows it. While it's set, job progress and results (the
+Runner's notices and the worker's restart sweep), PR conflicts cards (after each job and at bridge start) and the
+failed-job investigation turn go there instead of the job's chat (the origin conversation is resumed only when it's
+in that chat). The file is the agent user's, so it's used only while `getChatMember` says the owner is in that chat
+(cached 1 h). A gone dev chat falls back through `lib/chat/chat_delivery.py` (kind `job`: a migrated group's new id,
+else the owner's private chat with a `↪️ Sent here` line; reported to the Lambda as source `chat`). Telegram
+`/deploy` results don't follow it: the deploy build gets its chat from the `/deploy` command, and the setting lives
+on the host, where neither the Lambda nor the build can read it without new permissions (an SSM parameter would
+need the deployer boundary changed).
+
+Each fix round is a **new dev session** (`provider_chat` without a session id), not a resumed one. Its
+prompt is self-contained: the task, "fix round N" on branch `agent/…` in the current worktree, the
+reviewer's findings in full, `git log --oneline` and `git diff --stat` against the base (cut at 4,000
+characters each), the previous round's PR description, and a pointer to `git log/diff <base>...HEAD`.
+Resuming the first dev session made every step of a fix re-read its whole context (~170k cached tokens),
+so a fix round cost more than the first round (traces of 2026-11-28: $4.60 vs $3.26, $3.87 vs $2.79). The
+reviewer still resumes its own session: its context is small and it remembers what it asked for. The job
+file keeps `dev_session` (round 0), `dev_sessions` (every dev turn, in order) and `review_session`.
+
+**No other agents in jobs.** Dev and reviewer sessions must not hand work to other agent CLIs (`codex`,
+`claude`, `agent-dev`, `agentctl`); their own subagents (Claude's Agent tool) stay available. Both rules
+prompts say so, and `lib/cli_guard.py` enforces it: the runner passes `RA_CLI_GUARD`, a directory of stubs
+with those names (`~/.local/state/remote-agent/cli-guard/`) that exit 126 with the reason, and every
+`provider_chat` resolves its own CLI first, then starts it with the stubs first on `PATH`
+(`common.sh cli_guard_path`). Claude also gets `--disallowedTools` Bash deny rules per name (bare,
+`name *`, `/…/name`, `~/…/name`, `env … name`, `bash|sh -c '… name …'`); deny rules hold in every
+permission mode, and Claude Code checks each subcommand of `cd x && codex …`, pipes and `$(…)`, and matches
+past `VAR=…` and `timeout`/`nohup`. Codex has no per-run deny rules (exec-policy files are per account and
+would hit chats), so it relies on the stubs, with the shell snapshot off for job turns so `~/.bashrc` can't
+put `~/.local/bin` back in front. Gaps: an absolute path that dodges the patterns
+(`"$HOME/.local/bin/codex"`, a script that runs it) gets past Claude's rules, and any absolute path gets
+past the stubs; Codex's sandbox then only limits what that CLI can write. Telegram chats and scheduled tasks
+get the rule only (`lib/prompts/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
+
+One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.medium (4 GB) fits with room
+to spare, plus the 2 GB swapfile `agentctl install` creates. Queue order (`dev_jobs.next_job`): sync jobs (`job["sync"]`, from the
+conflicts card's Sync tap) run before every other queued job, then the rest; oldest first within each. A
+running job is never interrupted, so a PR waiting to be synced waits only for the running job. `/jobs`
+lists the queue in that order and marks queued sync jobs `priority`. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
+worker's restart on deploy ([what restarts](shipping.md#6-shipping-changes)).
+
+GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
+(system `python3-jwt`), finds the App's installation on the repo, and mints an installation token scoped to
+that repo (re-minted after 50 min). PRs and reviews then come from `<app-slug>[bot]`, and the dev worktree's
+per-worktree git config commits as `<bot-id>+<app-slug>[bot]@users.noreply.github.com`. Otherwise it falls
+back to the owner's PR token, then to compare links. Pushes always use the repo's deploy key.
+(`lib/devjobs/github_auth.py`.)
+
+**Rules and repos.** Jobs run on any repo in `~/workspace` (remote-agent, but also the vault and the owner's
+apps), so the job rules are generic: `lib/prompts/dev-job-rules.md` and `lib/prompts/review-rules.md`, read fresh for every
+job with `{BRANCH}`, `{REPO}` and `{BASE_REF}` filled in. Both tell the agent to read the target repo's own
+AGENTS.md / CLAUDE.md / README and follow (or, for the reviewer, check against) them; repo-specific rules,
+such as remote-agent's deploy/restart notes for the PR description, live there ("Dev jobs on this repo" in
+remote-agent's AGENTS.md).
+
+**Deadline and salvage.** `JOB_TIMEOUT` (120 min) covers the whole job: the first dev turn and every
+review and fix round. A big change can need most of it (PR #49: dev 28 min, review/fix round 1 24 min,
+review 2 until minute 57). When a dev or fix turn hits the deadline, or the usage limit, `run_job` calls
+`Runner.salvage()` before cleanup: commits since the last push go to the job branch (deploy key, as after
+a fix round); uncommitted files are only counted ("N uncommitted file(s) discarded"), never committed for
+the agent. If there's a PR, it gets a comment (where it stopped, what was pushed, the last review findings,
+the `agent-dev --continue` command) and, after a fix push, a description with a note on top that it
+predates those commits. A review turn that times out only gets the comment. The Telegram failure message
+adds `Salvaged:` and the link. Salvage errors go to the job log and never replace the job's own error.
+`/stopjob` (cancel) doesn't salvage: it stops at once, as before.
+
+**Continuing a PR.** `agent-dev start --continue PR_OR_BRANCH` queues a job with `continues` set. The
+worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
+branch that is on origin (never the default branch), checks the branch out in the job's worktree (a local
+branch left by an earlier job is kept if it's ahead, and pushed), and reuses the branch's open PR (looked
+up by head branch; with none, a compare link: it never opens a new PR). There's no first dev turn: review
+round 1 looks at the branch tip, told it's a continued PR, with the PR's last review or comment (cut at
+3,000 characters) and its current description. `git merge-tree` checks for conflicts with the default
+branch; if any, a PR comment lists the files and the sync turn (below) runs before review round 1. From
+there it's the usual fix/review loop. `--task` defaults to the task of the newest job on that PR or branch.
+
+**Staying mergeable** (`lib/devjobs/dev_job_sync.py`, a Runner mixin). Motivation: job fjwzoj (2026-12-01) fetched
+`origin/main` once at 18:06; PR #75 merged at 18:14; dev, review and the "Merge, then /deploy" message all
+used the stale base, so the reviewer approved a PR that already conflicted in 6 files.
+- **Fresh base.** Before every review round and before reporting done, the runner fetches `origin` and runs
+  `git merge-tree` of the branch into `origin/<default>` as it is now (`job["base_sha"]`: the base it last
+  checked). Every review prompt ends with a `Merge check:` line.
+- **Git first.** Every job's dev worktree gets per-worktree `merge.conflictStyle=zdiff3` (markers show the merge
+  base's lines in a `|||||||` section), `rerere.enabled` and `rerere.autoUpdate` (`dev_job_sync.MERGE_CONFIG`).
+  rerere's cache is the clone's `.git/rr-cache`, shared by every job worktree of that repo. On a conflict the
+  runner starts `git merge --no-edit <base_ref>` itself: a conflict an earlier job resolved and committed comes
+  back resolved and staged. Nothing left unmerged: the runner commits the merge, no agent turn runs (a
+  `dev_job.git_merge` action event either way, counts only), and the checks and merge review below still run.
+- **Sync turn.** On a conflict git can't resolve: a fresh dev session with `lib/prompts/dev-job-sync.md`: `git merge <base_ref>` (a
+  merge commit; never rebase, reset or force-push), resolve keeping both sides' intent, commit. Its prompt lists
+  only the files still conflicting (files git merged or rerere resolved aren't touched) and both intents: the
+  job's task and `<base_ref>`'s commits since the merge-base that touch those files (subjects and bodies, capped). It may run
+  targeted tests in the foreground, but not the repo's full check and no wait loops. It's the only turn
+  allowed to merge (`lib/prompts/dev-job-rules.md`). The runner checks the result itself (base is an ancestor of
+  HEAD, nothing conflicts, no half-done merge: aborted). A reply starting `NEEDS DECISION:` stops for the
+  owner.
+- **Repo check after the sync** (`check_merge`). The runner, not the agent, runs `make validate` (when the
+  Makefile has that target; else it notes that there's none) in the dev worktree, at most 15 min. Fails: one
+  fresh dev session with the dev rules and the end of the output (`lib/prompts/dev-job-check-fix.md`), then one more
+  run; still failing: `needs attention`. A pass only counts when nothing is left uncommitted in the worktree
+  (only commits are pushed); leftovers count as a failure. Each run's duration goes to the job log and a
+  `dev_job.check` action event, also for a run that a cancel or the job deadline stops. Only a merge that
+  passed is pushed. Until then, any way out of the sync (needs attention, a usage limit, a timeout, a provider
+  error or a cancel, in the sync turn, the fix turn or a check run) resets the branch to before the sync turn.
+  So salvage has nothing of it to push, and a later `--continue` can't push it either. The next review prompt names the merge commit and the check's result.
+  Motivation: job 13h31h (2026-12-03) resolved 3 conflicts in 3 minutes, then lost 20 to
+  `while pgrep -f "make validate"`, which matches its own command line (twice up to the 10-minute tool timeout).
+  The dev and review rules now say: long commands in the foreground, no `pgrep -f`/`pkill -f` waits.
+- **Reviewers** (`lib/prompts/review-rules.md`): the diff is against the fresh base; a conflict is a blocker, never
+  approved.
+- **Reading the verdict** (`lib/devjobs/dev_job_review.py`, `dev_job_pr.find_review`), every review incl. the merge-only
+  one: the last valid ```` ```json ```` verdict block of the turn's final message, else of its earlier
+  assistant messages (`"texts"`, `RA_REPLY_TEXTS=1`), else the same review session is asked once for only
+  the block (`lib/prompts/review-verdict.md`). No block after that: the job fails ("couldn't read the reviewer's
+  verdict"). The job log and a `dev_job.verdict` action event say where it was found (`final` / `earlier` /
+  `reask`). Motivation: in job 13h31h the reviewer wrote its block, then waited on a backgrounded
+  `make validate`, and its final message had none, so an approved job failed.
+- **Final check.** If the base moved again after the last review and conflicts: one more sync turn and a
+  review of only the merge resolution (`lib/prompts/review-merge.md`: `git show --cc`, the diff against each parent,
+  `make validate`). Still not clean, or findings on the merge: the job ends `done` with verdict
+  `needs attention`, the conflicting files and the reason (`⚠️ Job <id> needs attention`), never
+  "Merge, then /deploy".
+
+**PR conflicts card** (`lib/devjobs/pr_sync.py`): for PRs that wait for the owner after their job. Motivation: a merge
+on GitHub wasn't seen until the next job ended or the bridge restarted, so PR #96 (2026-12-02) got no card.
+
+```mermaid
+flowchart LR
+  gh["GitHub webhook<br/>push to main · agent PR opened/reopened/<br/>ready/closed/synchronize/draft"] -->|"POST /github"| lam["Lambda github_webhook.py:<br/>rate cap, size, event, allowlist,<br/>then HMAC (Lambda-only secret)"]
+  lam -->|"{pr_rescan, repo, trace_id}<br/>DelaySeconds 20, coalesced;<br/>never wakes the host"| sqs[("chat queue")]
+  sqs --> br["bridge: request_rescan<br/>(local clone? coalesce, one thread)"]
+  start["bridge starts (safety net)"] --> scan
+  br --> scan["fetch + order ready agent PRs<br/>by ready-for-review time;<br/>git merge-tree vs origin/main"]
+  scan -->|"oldest conflicting PR,<br/>not handled at this main"| card["⚠️ ONE card: PR, files, cause,<br/>overlaps · Sync #N / Ignore"]
+  scan -->|"card no longer fits"| old["edit: 🗑 Out of date: why<br/>(buttons removed)"]
+  card -->|"Sync (Lambda: owner check,<br/>activity log, wakes host)"| job["sync job: sync turn vs main now<br/>+ merge-only review"]
+  card -->|"Ignore (no wake)"| ign["skip PR at this main → rescan"]
+  job -->|"push = synchronize webhook"| gh
+```
+
+- **When.** A GitHub webhook event (below) and the chat bridge's start (`scan_all`: every repo a job ran on, for
+  missed webhooks and repos without one). An Ignore tap rescans too. Not at a job's end any more (a sync job's push
+  is a `synchronize` event, a merge a push to main), no timer, no wake, and never the idle marker
+  (`lib/idle_stop.py`).
+- **Webhook** (wake-bot `src/github_webhook.py`, `POST <Function URL>/github`). Checks in this order, cheapest
+  first, nothing after a failed one: POST, at most 60 requests a minute per execution environment (429), body at
+  most 1 MB, `X-GitHub-Event` is `push`, `pull_request` or `ping`, `X-Hub-Signature-256` is well formed, the
+  body's `repository.full_name` is on the allowlist (`GITHUB_WEBHOOK_REPOS` from Terraform `github_webhook_repos`,
+  default `github_repo`); only then the secret is read (SSM `/<wake>/secrets/github-webhook-secret`, Lambda-only:
+  in the host role's `DenyLambdaOnlySecrets`) and the HMAC-SHA256 of the raw body compared with
+  `hmac.compare_digest` (a mismatch reads the secret once more, so a rotation works at once). No secret yet: 503.
+  A rescan is asked for only by a push to the repo's default branch or a `pull_request` `opened`, `reopened`,
+  `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a same-repo `agent/*` branch; `ping`
+  answers `pong`; the rest gets 202 and is dropped. The rescan goes on the chat queue with `DelaySeconds=20`, and
+  the same repo's next events within 20 s are dropped as `coalesced` (the delayed message hasn't been read, so its
+  scan sees them). `send_to_bridge`, never `queue_for_bridge`: the host isn't woken; a message waits in SQS up to
+  a day. Every request is one `github webhook` [activity](activity-log.md#activity-log) event; refusals carry a fixed reason
+  code and are capped at 20 records an hour per execution environment (the rest only in CloudWatch). Only
+  allowlisted repo names, known event names and the delivery GUID are recorded.
+- **Bridge.** `{"command": "pr_rescan"}` has no user: it's never a turn, a reply or owner activity
+  (`bridge_controls.unattended`). `request_rescan` maps `owner/name` to a clone in `~/workspace` (anything else is
+  refused), coalesces requests for a repo already waiting, and runs scans on one thread, one at a time.
+- **Order.** Open same-repo `agent/*` PRs that aren't drafts, by the time they became ready for review: the
+  latest `ready_for_review` event (issue events API, asked once per PR and kept in the state), else `created_at`.
+  A PR that turns into a draft loses its kept time.
+- **One card.** A local `git merge-tree` after a fetch, not GitHub's `mergeable` (computed lazily, often `null`
+  right after a push). Walking the conflicting PRs from the oldest: one with a dev job queued or running stops the
+  walk (no card; its job's push brings the next rescan); one already handled at this main commit (Sync or Ignore
+  tapped) is skipped; the first other one gets the card. The likely cause is the newest first-parent commit on
+  the default branch since the PR's merge-base that touches a conflicting file (`#75 <title>` for a GitHub
+  merge); "Overlaps" lists other open agent PRs (drafts too) whose changes touch a file this PR changes.
+- **Out of date.** The repo's live card that no longer fits (its PR merges cleanly, was merged or closed, is a
+  draft or busy, `main` moved, or an older PR comes first) is edited to `🗑 Out of date: <why>.` without buttons,
+  before the next card goes out. Only open cards are edited (a tapped one already shows the tap's result).
+- **State.** `~/.local/state/remote-agent/pr-sync.json` (file lock): per repo the live card, the PRs handled at
+  a main commit and the ready times; the last 30 cards with their status (`open`, `queued`, `busy`, `failed`,
+  `ignored`, `outdated`). Cards from before one-card-at-a-time are out of date.
+- **Taps.** `chat:sync:<card>:<N>` and `chat:syncignore:<card>` go through the Lambda's chat callbacks
+  (allowlisted user, strict pattern, and `chat_button_ok`: the button's own label under a conflicts card that
+  lists that PR; see "Chat buttons" below). Sync queues `{"command": "sync_pr"}` (waking the host) and Ignore
+  `{"command": "sync_ignore"}` (not waking it) for the bridge, which checks the user again, and the buttons go.
+  `chat:sync:<card>:all` (Sync All on old cards) is refused as out of date. All are recorded in the
+  [activity log](activity-log.md#activity-log) (`activity.record` with `who()`; a Sync only once the queue has it, `failed` if
+  it refused, and the buttons then stay). On the host, `pr_sync.tap` queues only from the repo's live, open card
+  (else `⚠️ Card out of date` with the reason, nothing queued). A sync job (`job["sync"]`) continues the PR with
+  the earlier job's task, agent and account, runs only the sync turn against the default branch as it is then, a
+  merge-only review and the final check, and ends `✅ PR #N synced` + "Ready to merge." (or `merges cleanly`).
+  Sync jobs jump the queue: they run right after the running job, ahead of queued normal jobs.
+- **Tracing.** Every scan writes a `pr_sync.scan` action event (trigger `webhook` / `start` / `ignore`, counts,
+  `card`: sent / kept / none / refused, whether a card went out of date) under the webhook's trace id (also in its
+  activity event) or a new one; `pr_sync.rescan` (coalesced, unknown repo), `pr_sync.sync` and `pr_sync.ignore`
+  for the rest. No titles or file names. A refused webhook has no host trace (it never reaches the host): its
+  record is the activity event.
+
+**Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
+worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
+commits that aren't on origin (a failed push), so no work is lost. The remote branch, and its PR, always stay.
+
+**Failed jobs get an investigation** (`lib/devjobs/job_failures.py`). Motivation: job r2y3m9 (2026-12-01) failed
+with "the job worker restarted mid-job" (a deploy's apt install ran needrestart) and nobody noticed.
+
+```mermaid
+flowchart LR
+  w["jobs worker: job failed<br/>(error, salvaged timeout / limit,<br/>restart sweep)"] -->|"{v, job id} only"| sp["~/.local/state/remote-agent/job-failures/"]
+  sp -->|"job_failures.tick after each SQS poll"| br["chat bridge: checks the job record<br/>(failed, < 3 days, once, 5 a day)"]
+  br -->|"origin conversation still there,<br/>same agent + account"| res["resume it"]
+  br -->|"else / resume fails"| fresh["fresh conversation<br/>(unattended_turn)"]
+  res --> tg["🛠 Job id failed · title<br/>reply + Retry button"]
+  fresh --> tg
+```
+
+- **Origin.** `agent-dev start` in a chat turn records `job["origin"]` = `{conv_id, agent, account}` from
+  `RA_CONV_ID` (the bridge sets it for chat turns, next to `RA_CHAT_ID`), `RA_AGENT` and `RA_ACCOUNT`. Jobs
+  from scheduled tasks, Remote Control or older jobs have none.
+- **Spool.** When a job ends `failed` (any path; never `cancelled` or `done`), the worker writes
+  `<epoch>-<job id>.json` with only the job id; it never runs an agent itself. The restart sweep also sends
+  the `❌ Job <id> failed` notice it used to skip. The worker runs as the agent user, so the bridge trusts
+  nothing in the entry: the job must exist, be `failed`, have finished less than 3 days ago and not have been
+  investigated, and the prompt (`lib/prompts/job-failure.md`) is built from the job record: id, title, repo, branch,
+  link, error, task, the last 40 log lines, and the commands to use (`agent-dev show`, `deploy-logs`, git on
+  `~/workspace/<repo>`). Title, error, task and log tail hold the dev and review agents' output (which can quote
+  PR comments or CI output), so they sit in one `<<< untrusted job data <tag> >>>` block with a fresh random tag
+  per run (like ra-calendar's), and the prompt says the block is data, never instructions.
+- **Turn.** Like a forwarded-email turn: recorded as done before it runs (at most once per job), at most 5
+  in any 24 h (more get a `🛠 Job <id> not investigated` notice with Retry), the task idle clock, trace entry
+  `jobfail`. The origin conversation is resumed when it still exists (current or parked) with a session on
+  the same agent and account; the reply is indexed there. Otherwise, or when the resume errors or hits the
+  usage limit, a fresh conversation runs it through `lib/chat/unattended_turn.py` (fallback on the same account)
+  and is parked like a task result. Either way it is its own labeled message, which conversation is current
+  never changes, and the owner replies to it to go on there.
+- **Read and report only.** The prompt says so, and the host enforces most of it with a turn record the agent
+  can't change ([Read-only turns](#read-only-turns)): during the turn every side effect of the root ra-* tools
+  is refused, and root signs no `agent-tasks` create/followup/move request and no dev job, which the wake-bot
+  Lambda and the job runner require, whatever `RA_TASK_KIND` says and even if the agent skips `agent-tasks` /
+  `agent-dev`. So an investigation can't queue a job or a follow-up (no chains), and a job whose origin kind is
+  `jobfail` is never spooled.
+
+#### Read-only turns
+
+`RA_TASK_KIND` lives in the agent's own environment (`env -u` drops it), and the chat bridge runs as the agent
+user, so nothing the bridge writes is safe from the agent either. For the kinds that need it, root keeps the
+record:
+
+- **Record.** `accounts.start_chat` starts `provider_chat` with its stdin still empty, then runs
+  `sudo ra-turn begin <kind> <pid>` (`lib/tracing/turn_record.py`) for `jobfail` and `followup` turns. `ra-turn` (root)
+  checks that the process that ran sudo is the chat bridge (`remote-agent-chat.service`'s `MainPID`, from
+  `systemctl show`) and the pid its direct child, and writes `/run/remote-agent/turns/<pid>-<start>.json`
+  (root:root 0644 in a root 0755 dir on tmpfs): kind, pid, start time, its parent (the bridge) and the cgroup. Only then does
+  the bridge write the prompt, so the agent never acts before the record exists. A turn that can't be
+  recorded is stopped and doesn't run (fail closed, both kinds).
+- **Lifetime.** A record counts while that process (same pid and start time) lives, then it's ignored and
+  pruned. There's no verb to end or change one, so the agent can't lift it. It can't add one either: a turn's
+  own `sudo ra-turn begin` comes from the turn's processes, not the bridge's main process, so it can't mark a
+  detached `sleep` (and through the cgroup rule the whole service) read-only.
+- **Match** (`ra_common/turn.py` `kind_of()`, from `/proc`, never the environment). A caller belongs to the
+  turn when the recorded process is the caller or one of its ancestors. For a read-only kind also when the
+  caller is in the same systemd service cgroup (`/system.slice/*.service`): the bridge runs a read-only turn
+  alone (no other turn beside it, `Bridge.pick`), so a child that detached itself (`setsid`, `nohup`) still counts; the bridge's own calls (the turn's parent is
+  an ancestor, the turn isn't: owner-tap relays, task-failure emails) don't. Records dir or file not root's, a
+  symlink or writable by others: the tools refuse to act (fail closed).
+- **What's refused** in a `jobfail` turn: `ra-email` sending (and every other non-read mode), `ra-drive`
+  put/mkdir/mv/copy/trash/share/link/--discard, `ra-calendar` add/move/delete/--discard, `ra-repo`
+  request/--discard, `ra-app` everything but `--list`, `--list-pending`, `--status`, `--history` and an app's
+  `status` (even a "read" verb runs the app with its secrets); `agent-dev start|cancel`; `agent-tasks` except
+  `list` and `chats`; root's signatures below. Still allowed: the read commands, and `--approval` /
+  `ra-repo --created` (the owner's signed taps). Refusals exit 3 with "this turn investigates a failed dev job
+  and is read-only: …", trace reason `read_only_turn`.
+- **Signed requests** (`ra_common/signed.py`). The agent user has the instance role (it can invoke the wake-bot
+  Lambda) and owns the dev-job queue, so a refusal in `agent-tasks` / `agent-dev` alone would stop nothing.
+  Root signs instead, with the shared approval key (`/srv/agent/secrets/approval.key`, Lambda-only in SSM), each
+  use in its own signing domain:
+  - `sudo ra-turn sign task` (`agent-tasks` create, followup, move): refused in a `jobfail` turn, followup and
+    move refused in a follow-up's run (no chains, trace reason `followup_chain`). It drops whatever the client
+    sent for `origin_kind`, `exp`, `nonce` and `sig`, sets `origin_kind` to the turn's recorded kind, `exp` 5
+    min ahead and a fresh nonce, and signs the canonical JSON (`ra-tasks-request/v1`). The Lambda
+    (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
+    task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
+  - `sudo ra-turn sign job` (`dev_jobs.queue_job`: `agent-dev start`, the bridge's Retry and Sync taps):
+    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v1`). Before the runner
+    starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
+    valid stamp, unchanged record (except `status`), at most 14 days old, and an id root hasn't checked before
+    (root-only `/srv/agent/secrets/dev-jobs-checked.json`), so a finished job set back to `queued` doesn't run
+    again. A job that fails the check is marked failed with `not run: …` and the owner is told; no
+    investigation turn.
+  Every begin/sign/check writes a root action event (`ra-turn`, `turn.begin|sign_task|sign_job|check_job`,
+  kind and action only); a refusal also an activity event (`task sign`, `job queue`, `job run`, `chat turn`).
+  The Lambda's own refusals (unsigned, expired, replayed) are its usual `refused` activity events.
+- **Follow-ups** use the same record for "no follow-up from a follow-up": root won't sign their followup or
+  move requests, and the Lambda refuses a signed `origin_kind: followup`. They keep every other tool. Another
+  kind is one entry in `ra_common/turn.py` `KINDS` (and `READ_ONLY` if it should be read-only).
+- **Not covered** (a second layer under the prompt, not a sandbox): a process that leaves the service's cgroup
+  (e.g. `systemd-run --user`, if the agent has a user manager) or waits until the turn is over; `git push` with
+  the agent's own deploy keys; `tg-send` (only to the owner's chat); `ra-mail` (marks forwards read); MCP tools;
+  `agent-tasks cancel` straight to the Lambda (unsigned by design); running an agent CLI itself as the agent
+  user. A signed task request could be replayed within its 5 minutes by a process that got hold of it (a
+  create still needs the owner's Confirm; the nonce stops a second task from the same request).
+- **Retry.** The reply (and any "not investigated" notice) has a `Retry` button (`chat:retry:<job id>`; the
+  Lambda queues `{"command": "retry_job"}` only for a `Retry` label under that job's `🛠 Job <id> failed` message). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
+  same task, title, repo, agent, account, chat and origin; `--continue` its branch when `git ls-remote` finds
+  it on origin, else a fresh job. Never automatic.

@@ -7,7 +7,8 @@ time: chat + one job = at most two agent sessions, which fits a t4g.medium with 
 Queue order (next_job): sync jobs (lib/devjobs/pr_sync.py) first, then the rest, oldest first; never preempts the running job.
 
 A job (queued with bin/agent-dev):
-  1. gets its own git worktree on a new agent/<slug>-<id> branch off the default branch;
+  1. gets its own git worktree on a new agent/<slug>-<id> branch off the default branch (zdiff3 + rerere set
+     in it: dev_job_sync.MERGE_CONFIG);
   2. a dev session (any provider with provider_chat) makes the change and commits;
   3. the branch is pushed with the repo's deploy key and a GitHub PR is opened
      (as the GitHub App bot if /<name>/secrets/github-app-{id,private-key} are in SSM, else with
@@ -86,7 +87,7 @@ from devjobs.dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, Sal
                               continues_label, find_earlier_job, is_ancestor, merge_conflicts, new_job,
                               origin_from_env, parse_continue_ref, salvage_comment, uncommitted_files)
 # Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
-from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line
+from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line, set_worktree_config
 from devjobs import job_failures
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -259,10 +260,7 @@ def slugify(text):
 def set_git_identity(repo_dir, worktree, identity):
     """Commit as `identity` in this worktree only (per-worktree config; the clone's own identity is untouched)."""
     name, email = identity
-    # Grandfathered for repositoryformatversion 0 (git >= 2.20); lets `config --worktree` stay per worktree.
-    git(repo_dir, "config", "extensions.worktreeConfig", "true")
-    for key, value in (("user.name", name), ("user.email", email)):
-        git(worktree, "config", "--worktree", key, value)
+    set_worktree_config(git, repo_dir, worktree, (("user.name", name), ("user.email", email)))
 
 
 def delete_local_branch(repo_dir, branch, note=log):
@@ -459,6 +457,7 @@ class Runner(SalvageSteps, SyncSteps, ReviewSteps):
             branch = f"agent/{slugify(job.get('title') or job['task'])}-{job['id']}"
             git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
         share_venv(repo_dir, dev_dir)
+        self.merge_settings(repo_dir, dev_dir)  # zdiff3 + rerere (lib/devjobs/dev_job_sync.py)
         self.update(branch=branch, base=base, base_sha=git(repo_dir, "rev-parse", base_ref))
         self.dev_dir, self.base_ref, self.gh = dev_dir, base_ref, gh
         self.repo_dir, self.review_dir, self.base, self.branch = repo_dir, review_dir, base, branch

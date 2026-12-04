@@ -1,0 +1,237 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+### Tracing
+
+Who asked for what, what it cost and what the agent did with the root tools, as JSON lines on the data volume.
+This is the one place the schema is written down (`v: 1` on every event); `host/lib/tracing/tracing.py` writes the
+agent-side events, the root tools write theirs with `ra_common.trace` (their [shared
+code](#root-tools-shared-code-ra_common); they run as `python3 -I`, so they can't import `host/lib/tracing/tracing.py`).
+
+```mermaid
+flowchart LR
+  req["Telegram message / scheduled task / dev job"] --> tid["trace_id t_&lt;16 hex&gt;<br/>(bridge, task runner, dev-job runner)"]
+  tid -->|"RA_TRACE_ID"| pc["provider_chat → claude / codex<br/>→ their Bash / shell tools"]
+  pc -->|"sudo (env_keep RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT)"| root["ra-email · ra-mail · ra-drive · ra-calendar · ra-repo · ra-app · ra-github (root)"]
+  pc --> tg["tg-send (agent)"]
+  pc -->|"Claude hooks · Codex exec --json"| tools["/srv/agent/traces/tools/DATE.jsonl<br/>agent-writable"]
+  tid --> turns["/srv/agent/traces/turns/DATE.jsonl<br/>agent-writable"]
+  tg --> turns
+  root --> actions["/srv/agent/traces/actions/DATE.jsonl<br/>root:root 0755, files 0644"]
+```
+
+**trace_id.** `t_` + 16 hex, new for every Telegram chat turn (a "Continue with" handoff gets its own, with
+`fallback: true`), every scheduled task run (its fallback run shares the id) and every dev job (all dev and
+review turns of the job share one, kept in the job file). The bridge and the dev-job runner pass it to
+`provider_chat` as `RA_TRACE_ID`; the CLI and its shell tools inherit it (Codex's default environment policy only
+drops `*KEY*`/`*SECRET*`/`*TOKEN*` names, and its exec-policy `sudo ra-*` rule runs the command with that
+environment). sudo resets the environment, so agentctl's sudoers file has
+`Defaults!REMOTE_AGENT_TOOLS env_keep += "RA_TRACE_ID RA_CHAT_ID RA_CONV_ID RA_ACCOUNT"` (`RA_CHAT_ID`: the chat
+an approval goes back to, see "Email to anyone else"; `RA_CONV_ID` / `RA_ACCOUNT`: the conversation a request
+came from, see [Owner decisions reach the agent](telegram.md#owner-decisions-reach-the-agent)), scoped to the root tools (checked with
+`visudo -c` before it replaces the old file, as before). The id only correlates: the agent can set any value, so
+the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an
+SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
+
+**Files.** One file per day, named by the America/Los_Angeles date (a root tool that already looked up the
+owner's zone, `ra_common.owner_tz`, uses that one); `ts` is local time in that zone with its
+offset, to the millisecond. All of them are on the persistent EBS volume, created by `agentctl install`:
+
+| Directory | Owner | Written by | Holds |
+|---|---|---|---|
+| `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send, agent-tasks (agent user) | `turn` events; tg-send's, agent-tasks' and `/devchat`'s `action` events (`writer: "agent"`) |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
+| `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
+
+Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
+(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Before
+that, the same two run `tracing.py flush-pending` as the agent: markers older than 6 h become `unfinished` tool
+events, so a call is never dropped silently (root's prune only deletes, it never writes into agent dirs). Prune
+runs as root on agent-owned dirs, so it opens each directory with `O_NOFOLLOW` and works only fd-relative
+(regular files with the expected names): swapping a dir for a symlink can't point it anywhere else. A failed write never breaks anything: the bridge, job or tool goes on and prints one
+warning to stderr (the tool's exit code is unchanged).
+
+**Privacy rule: metadata only, never content.** No message or reply text, email bodies or subjects, file
+contents, file names (from forwarded mail or anywhere else) or full addresses. Allowed: counts, sizes, file
+extensions, recipient domains, external vs allowlisted counts, attachment count/bytes, body length, sendas
+bot/me, draft/request ids, Gmail message ids, Drive path depth, provider/model/session ids, token counts and
+cost. The root tools' own logs in `/srv/agent/secrets` (`email.log`, `mail.log`, `drive.log`) keep the details,
+root-only, as before.
+
+**Turn event** (`type: "turn"`), one per `provider_chat` call:
+
+| Field | Meaning |
+|---|---|
+| `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
+| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `jobfail` (failed dev job's investigation) \| `dev_job` |
+| `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
+| `task_id`, `job_id` | the scheduled task's or dev job's id; null otherwise |
+| `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
+| `session_id` | the CLI's conversation id |
+| `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
+| `wall_ms` | wall time of the call measured by the caller (every provider) |
+| `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation. Not yet checked live: on a resumed Codex thread this may be the thread's running total rather than the turn's, so check before summing Codex turns |
+| `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel; reason `new`, or `stopping` when the bridge stopped mid-turn); reason e.g. `timeout`, `provider_error`, `start_failed` |
+| `fallback` | true when this call is the chat-fallback agent after a usage limit (handoff or task fallback) |
+| `message_chars`, `attachments` | length of the prompt the caller sent, files attached (Telegram: 0 or 1) |
+| `queue_ms`, `slot_wait_ms`, `concurrency` | chat bridge turns: ms from the message reaching the bridge to its turn starting (first call of a turn only), the part of that spent waiting for a free slot (the `MAX_TURNS` cap, the task reservation or a read-only turn) rather than for the same chat's earlier turns, and how many turns ran at its start, itself included; null for dev jobs |
+
+The provider.sh maps its CLI's output to these keys in an optional `"metrics"` object on the `provider_chat` line
+(`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
+
+**Action event** (`type: "action"`), one per root-tool run (and per tg-send, per `agent-tasks` run, and per
+`/devchat here|off` the bridge carries out):
+`{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
+
+- `action`: `email.send`, `email.propose`, `email.discard`, `email.sendas`, `email.approval` (a refused tap),
+  `email.test`, `email.<owner command>`; `mail.list`, `mail.show`, `mail.mark_read`, `mail.archive`, `mail.setup`;
+  `drive.ls`, `drive.find`, `drive.info`, `drive.get`, `drive.put`, `drive.mkdir`, `drive.mv`, `drive.copy`,
+  `drive.trash`, `drive.share_request`, `drive.link_request`, `drive.share` / `drive.link` (an approved request
+  carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
+  `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
+  writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `chat.idle_notice` (tool
+  `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
+  fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
+  bridge stopping: meta `running`, `interrupted`, `chat`, `task` counts and `waited_ms`; reason `interrupted` when a
+  turn was still running; those turns' own events say `aborted` / `stopping`); `dev_job.check` (the runner's
+  repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
+  `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`), `dev_job.git_merge` (the merge the
+  runner starts before a sync turn: `ok` with reason `resolved` (no agent turn needed) or `conflicts`, `error`/
+  `not_started`; meta `conflicts`, `rerere`, `left` counts) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
+  `error`/`no_verdict`) (tool `dev_job`).
+- `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
+  `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
+  `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
+  first (so a file name or address can't pick the code); the text itself is never stored. Recipient domains are
+  kept only when they look like hostnames, `--export` only when it looks like a format. The writer sets 0644 on the
+  day's file whatever the caller's umask.
+- `meta` examples: email: `recipients`, `recipient_domains`, `external`, `temp_allowlisted`, `body_bytes`,
+  `html`, `attachments`, `attachment_bytes`, `attachment_exts`, `sendas`, `draft_id`, `via`
+  (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
+  drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
+  tg-send: `ext`, `bytes`, `kind`, `caption_chars`; agent-tasks: `task` (id), `tasks`, `chats` (counts);
+  devchat: `replaced`; dev_job: `job_id`, `round`, `attempt`, `exit_code`, `duration_ms` (check), `source`,
+  `verdict` (verdict).
+
+**Tool event** (`type: "tool"`), one per tool call, in `tools/`: finished, denied, or given up on:
+
+| Field | Meaning |
+|---|---|
+| `v`, `ts`, `trace_id`, `type` | 1, when the call finished (or was found denied / unfinished), the request's id (null in Remote Control sessions and SSM shells), `"tool"` |
+| `provider`, `session_id` | `claude` \| `codex`; the CLI's conversation id, the same as the turn event's `session_id` |
+| `tool_use_id` | Claude's `toolu_…` id; Codex's item id (`item_3`, unique within a session only) |
+| `tool_name`, `kind` | the CLI's tool name (`Bash`, `Edit`, `mcp__nitan__discourse_search`; Codex: `command_execution`, `file_change`, `web_search`, `mcp__<server>__<tool>`); `shell` \| `file` \| `mcp` \| `web` \| `agent` \| `other`, so both CLIs can be counted together |
+| `duration_ms` | Claude: its own `duration_ms` if the hook input has one, else PostToolUse minus PreToolUse; Codex: `item.started` to `item.completed` (null if there was no start item); null for `denied` and `unfinished` |
+| `outcome`, `reason` | `ok` \| `error` (Claude: PostToolUseFailure or an interrupted Bash; Codex: failed status, non-zero exit code or an MCP error; reason `interrupted` or null) \| `denied` (never ran; reason `classifier`: auto mode's classifier (Claude's PermissionDenied hook), `permission`: a permission prompt nobody approved (Claude) or Codex's approval policy declined it, `blocked`: no result and no prompt, so a deny rule or another hook stopped it (Claude, decided at Stop)) \| `unfinished` (reason `unfinished`: started, no result ever came: session ended or killed mid-call, Codex stream ended before `item.completed`). Reasons are fixed codes; the classifier's or user's text is never stored. Events before this change may have Codex's old reason `declined` with `error` |
+| `input_chars`, `response_chars` | size of the tool input (JSON) and of the response / error / command output in characters; never the text |
+| `meta` | shell: `program` (first program that isn't `cd`/`export`/…), `programs` (each simple command's program, up to 10), `command_chars`, `background` (Claude), `exit_code` (Codex); file: `ext`, `depth` (Claude) or `files`, `exts`, `changes` (`{add, update, delete}` counts, Codex); mcp: `mcp_server`, `mcp_tool`; agent: `subagent_type`; `in_subagent` when a Claude subagent made the call |
+
+Program names, never arguments: `sudo ra-email --to …` is `ra-email`, `X=1 timeout 5 git push` is `git`,
+Codex's `bash -lc '…'` wrapper is unwrapped. `tracing.shell_programs` is a small quote-aware scanner, not a
+shell: operators, `#` comments and heredoc markers count only outside quotes, heredoc bodies are dropped (any
+delimiter form: `<<EOF`, `<<\EOF`, `<<'END-OF-FILE'`, `<<-`), redirection targets and array assignments are
+skipped, and wrapper options (`sudo -u x`, `xargs -a f`) are matched against a known list. It fails closed,
+and the name check below backs that up:
+- text it can't parse (an unbalanced quote, a `<<` without a delimiter) is `["(other)"]`;
+- an unknown wrapper option makes that command `(other)`;
+- a name is written down only if it is a shell builtin, one of this repo's tools or on `PATH`, else `(other)`;
+- a path outside the system bin dirs (`/usr/bin`, `~/.local/bin`, `.venv/bin`, …) is `(path)`, because a
+  script's name can be a file name.
+
+Known limits: commands inside `$(…)`/backticks aren't listed; a real program name used where the scanner
+expects a command (e.g. a `case` pattern that happens to be `ls`) would be recorded as that program, never as
+any other word. Grep/Glob patterns, WebFetch URLs and search queries are content and are not stored.
+
+- **Claude:** `providers/claude/tool_hook.py` (markers: `lib/tracing/tool_markers.py`), a hook on PreToolUse, PostToolUse, PostToolUseFailure,
+  PermissionRequest, PermissionDenied, Stop, SubagentStop and SessionEnd (matcher `*`, 10 s timeout) that `provider_install` adds to the main account's `settings.json` (idempotent: only its
+  own handler is added or updated, everything else stays; `agent_settings.tool_trace = "off"` takes it out). A
+  alt account's `settings.json` is a symlink to it, so every account and Remote Control session gets it. Pre
+  writes a start marker to `tools/.pending/<tool_use_id>` (start time plus the event's metadata: session,
+  subagent id, tool name, kind, meta; never input), Post takes it and writes the event. Calls without a result
+  are written down from their marker: PermissionDenied writes `denied`/`classifier` at once (and leaves a `done`
+  stub so a later PostToolUseFailure isn't counted twice); PermissionRequest notes "asked" on the marker; Stop
+  (and SubagentStop for a subagent's calls) turns the agent's leftover markers into `denied` (`permission` if a
+  prompt came up, else `blocked`); SessionEnd turns the session's rest into `unfinished`, and `flush-pending`
+  catches sessions that died without one. A Post that never fired because the hook itself failed would read
+  as `blocked`: a known limit. It prints nothing, exits 0 on any
+  error and the settings command ends in `|| true`, so a trace can never block or fail a tool call (Python's
+  exit 2 would block one, e.g. while a deploy swaps `/opt/remote-agent`). About 55 ms per hook run, mostly Python
+  startup.
+- **Codex** has no hooks: `provider_chat` pipes `codex exec --json` through `providers/codex/tool_trace.py`, which
+  copies every line out first and then records `command_execution`, `file_change`, `mcp_tool_call` and
+  `web_search` items (codex's exit code is kept; plain `cat` if the tracer is off or can't start). Interactive
+  `codex` in tmux (`make attach`) isn't traced.
+
+**Joining.** A tool event belongs to the turn event with the same `trace_id` and `session_id` (a dev job's
+turns share one trace id, and `session_id` tells its dev and review sessions apart). Remote Control sessions
+have no trace id or turn event: group their tool events by `session_id`.
+
+#### Analytics (DuckDB + dbt)
+
+A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
+(as the agent user, `host/lib/tracing/trace_analytics.py`) runs the dbt project in `host/analytics/`.
+
+```mermaid
+flowchart LR
+  turns["turns/*.jsonl"] --> st["stg_turns"]
+  turns --> sa["stg_actions<br/>(tg-send's, writer agent)"]
+  actions["actions/*.jsonl"] --> sa
+  tools["tools/*.jsonl"] --> sc["stg_tool_calls"]
+  st --> f["fct_traces<br/>one row per trace_id"]
+  sa --> f
+  sc --> f
+  st --> m["mart_daily_agent_metrics<br/>one row per local day"]
+  sa --> m
+  sc --> m
+  f --> m
+  m --> r["agentctl traces report<br/>(Telegram text)"]
+```
+
+- **Staging** (`staging.*`): `read_json(…, union_by_name = true)` with an explicit column list per directory
+  (`macros/read_traces.sql`), so a key no event has yet is NULL and a new one is ignored; malformed lines
+  are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
+  `event_date` is the local (America/Los_Angeles) date from `ts`, the same as the file name. Codex's
+  `input_tokens` lose the cache reads they include, so `input_tokens` means the same for both CLIs (the
+  "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
+  tg-send events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
+  contributes only tg-send's own `tg.*` actions, so a line the agent writes there (an `email.send` claiming
+  `writer: "root"`) counts nowhere: root action numbers come only from the root-owned `actions/`. Rows
+  without a parsable `ts` or their key fields (provider/outcome, action/outcome) are dropped in staging, so one
+  bad line in an agent-writable file can't stop the marts from building.
+- **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none): entry,
+  first provider, turns, summed cost and tokens, `duration_ms` (summed turn wall time), tool calls and
+  failures, action counts (`action_counts` map, emails sent / waiting for approval, refused, failed),
+  `outcome` = the last turn's (`no_turn` if only actions or tools were seen, e.g. a job still running),
+  `hit_usage_limit`, `used_fallback`.
+- **`marts.mart_daily_agent_metrics`**: per day: requests by entry, turns, cost, tokens, p50/p95 latency
+  (turn `wall_ms`, all and Telegram only), error / usage-limit / fallback rates (per turn), tool calls and
+  failure rate (Remote Control's included), action counts by type (map), refused/failed actions, and the share
+  of emails needing approval (drafts proposed for a tap / those + direct sends; an approved draft's own
+  `email.send` isn't counted twice). Rates are NULL on a day with nothing to divide by; the report re-divides
+  the sums for its window and takes percentiles from `stg_turns` (they don't add up across days).
+- **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and `metric_date`, not_null on
+  the keys and outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report
+  shows "Data checks: N warnings"): a newer event schema must not stop the marts from building.
+- **Install**: `agentctl install` (every deploy) runs `trace_analytics.py install` as the agent: a venv at
+  `~/.local/share/remote-agent/analytics/venv` built with `pip --require-hashes --no-deps --only-binary=:all:`
+  from `host/analytics/requirements.txt` (dbt-duckdb 1.11.1, dbt-core 1.11.17, duckdb 2.0.1; dbt-core 1.12
+  needs a parser wheel with no linux arm64 build). The file's sha256 is stamped in the venv, so it is only
+  rebuilt when the lock changes (~20 s) or when `venv/bin/python` now runs another Python minor version
+  than it was built for (the venv is on the data volume, the system python on the rebuilt root volume; the
+  stamp records both); a failure is a warning, never a failed deploy. Re-lock with
+  `.venv/bin/pip-compile --generate-hashes --strip-extras --no-header --allow-unsafe --output-file
+  host/analytics/requirements.txt host/analytics/requirements.in`.
+- **Small box**: one dbt thread, DuckDB `memory_limit` 256 MB (`RA_DUCKDB_MEMORY`), 1 thread, spill to
+  `warehouse.duckdb.tmp`, `nice 10`; no extension downloads (json/icu/parquet are built in), no dbt
+  telemetry or version check. A build of a day of real traces: ~5 s, ~170 MB peak RSS.
+- **Disk**: the venv ~190 MB in the agent's home; `/srv/agent/traces/warehouse/` (agent 0755, made by
+  `agentctl install`, not pruned) holds `warehouse.duckdb` (a few MB for 90 days), dbt's `target/` (~2 MB)
+  and `logs/` (capped at 1 MB per file). The dbt project in `/opt/remote-agent/analytics` is never written to.
+- **Concurrency**: builds take an exclusive `flock` on `warehouse/.lock`, `report`/`sql` a shared one; `sql`
+  opens the database read-only.
+- **Sandboxes**: everything `agentctl traces` writes is under `warehouse/` (lock, database, spill, dbt
+  target/logs; nothing in `$HOME`). Codex's workspace-write sandbox gets it with `--add-dir`
+  (`lib/common.sh warehouse_dir`), so a Codex chat or scheduled task can run the report.
+
+Nothing is scheduled by default; README, "Reading traces", shows how to have a weekly report sent.

@@ -163,7 +163,9 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             in lib/devjobs/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
                             continue texts + new_job/origin in dev_job_recovery.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs;
-                            lib/devjobs/dev_job_sync.py: fresh-base checks, sync turns (lib/prompts/dev-job-sync.md), the
+                            lib/devjobs/dev_job_sync.py: fresh-base checks, git first (zdiff3 + shared rerere, runner-started
+                            merge), sync turns (lib/prompts/dev-job-sync.md: only the files still conflicting + main's
+                            commits on them), the
                             runner's repo check after them (+ one fix turn, lib/prompts/dev-job-check-fix.md), merge-only
                             reviews (lib/prompts/review-merge.md), final check, sync jobs;
                             lib/devjobs/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
@@ -248,7 +250,11 @@ laptop/home-proxy/          the Mac end of the home line: home_proxy.py (stdlib 
                             weekly issue when the browser's Chrome pin is behind stable. README "Dependabot"
 tests/                      offline Python tests (fake SQS/Telegram), run by `make validate`; shared setup in support.py
                             (load_tool for host/bin, FakeTelegram/FakeSSM/FakeGitHub: extend those, don't copy them)
-docs/ARCHITECTURE.md        diagrams + costs: update it when the architecture changes
+docs/ARCHITECTURE.md        index of the architecture reference (overview + links): update docs/architecture/<topic>.md
+                            when the architecture changes; a new subsystem gets its own file + one index line
+docs/setup/<feature>.md     setup and usage guides, indexed from README.md (keep README short: what it is, quick
+                            start, links); a new feature gets its own file + one README line
+                            tests/test_markdown_links.py: every relative Markdown link and #anchor must resolve
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
