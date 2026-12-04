@@ -59,6 +59,13 @@ is in that chat and posts a Confirm/Cancel card there (move_text); only the owne
 this Lambda rendered it, moves the schedule's target (retarget, the same rewrite as a migrated group's), to the chat
 the tapped card is in. Cancel changes nothing. Request and tap are activity events.
 
+Firing (fired, handler.handle_scheduled): the host's role may invoke this function too, so the event's
+task is never trusted. Only its id counts; the prompt, chat, user, agent, account and kind come from the stored
+schedule, which must be in GROUP, ENABLED and due now (not_due); anything else is refused with an activity
+event (fire/refused, id and reason code only). One-time schedules are therefore kept until they fire
+(ActionAfterCompletion NONE; older DELETE ones are switched by migrate_one_time) and deleted right after
+(after_fire) or by prune.
+
 Follow-ups are named f<hex> (tasks: t<hex>) and carry "kind": "followup". They are kept
 after they ran or were cancelled (ActionAfterCompletion NONE; cancel disables them), so the
 daily limit can count them without any other storage; such finished ones are hidden from
@@ -331,7 +338,7 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         raise ValueError(f"Bad account name '{account}'.")
     validate_expression(expression)
     # Follow-ups have their own limits (create_followup) and don't take the owner's task slots.
-    if kind != FOLLOWUP and sum(not is_followup(s, t) for s, t in list_all()) >= MAX_TASKS:
+    if kind != FOLLOWUP and sum(not is_followup(s, t) for s, t in live(list_all())) >= MAX_TASKS:
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
 
     task_id = new_task_id("f" if kind == FOLLOWUP else "t")
@@ -364,7 +371,9 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     if until:
         params["EndDate"] = end_of_day_utc(until)
     if expression.startswith("at("):
-        params["ActionAfterCompletion"] = "NONE" if kind == FOLLOWUP else "DELETE"
+        # Kept after it fired (not DELETE): handle_scheduled reads the stored task when it fires, so the
+        # schedule must still exist then. handle_scheduled (or prune) deletes a one-time task afterwards.
+        params["ActionAfterCompletion"] = "NONE"
     sched.create_schedule(**params)
     return task_id
 
@@ -373,12 +382,14 @@ KEEP_ON_UPDATE = ["Name", "GroupName", "ScheduleExpression", "ScheduleExpression
                   "Target", "Description", "StartDate", "EndDate", "ActionAfterCompletion", "KmsKeyArn", "State"]
 
 
-def update(task_id, state=None, task=None):
-    """Rewrite a schedule as it is, with a new State and/or task (the target's input)."""
+def update(task_id, state=None, task=None, after=None):
+    """Rewrite a schedule as it is, with a new State, task (the target's input) and/or ActionAfterCompletion."""
     s = sched.get_schedule(Name=task_id, GroupName=GROUP)
     params = {k: s[k] for k in KEEP_ON_UPDATE if s.get(k) is not None}
     if state:
         params["State"] = state
+    if after:
+        params["ActionAfterCompletion"] = after
     if task is not None:
         params["Target"] = dict(params["Target"], Input=json.dumps({"scheduled_task": task}))
     sched.update_schedule(**params)
@@ -484,10 +495,22 @@ def pending_followup(s, now=None):
     return s.get("State") == "ENABLED" and when is not None and when > (now or now_local())
 
 
+def is_one_time(s):
+    return s.get("ScheduleExpression", "").startswith("at(")
+
+
+def ran_one_time(s, t, now):
+    """A one-time task (not a follow-up) more than FOLLOWUP_RETRY_WINDOW past its time: handle_scheduled
+    deletes it once it fired, so this one was never delivered or wasn't deleted. Nothing more will come."""
+    return not is_followup(s, t) and is_one_time(s) and finished_followup(dict(s, State="ENABLED"), now)
+
+
 def live(items, now=None):
-    """Tasks, minus follow-ups that already ran or were cancelled (kept only for the daily count)."""
+    """Tasks, minus follow-ups that already ran or were cancelled (kept only for the daily count) and
+    one-time tasks past their time."""
     now = now or now_local()
-    return [(s, t) for s, t in items if not is_followup(s, t) or pending_followup(s, now)]
+    return [(s, t) for s, t in items
+            if (not is_followup(s, t) or pending_followup(s, now)) and not ran_one_time(s, t, now)]
 
 
 def start_of_today(now):
@@ -508,11 +531,13 @@ def finished_followup(s, now):
 
 
 def prune(items, now=None):
-    """Delete finished follow-ups created before today (local); returns the rest."""
+    """Delete finished follow-ups created before today (local) and one-time tasks past their time;
+    returns the rest."""
     now = now or now_local()
     keep = []
     for s, t in items:
-        if is_followup(s, t) and finished_followup(s, now) and not created_today(s, now):
+        if (is_followup(s, t) and finished_followup(s, now) and not created_today(s, now)) or \
+                ran_one_time(s, t, now):
             try:
                 sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
             except sched.exceptions.ResourceNotFoundException:
@@ -520,6 +545,106 @@ def prune(items, now=None):
             continue
         keep.append((s, t))
     return keep
+
+
+# --- A schedule firing (handler.handle_scheduled) -------------------------------------
+
+# The host's instance role may invoke this function (agent-tasks), so a {"scheduled_task": ...} event proves
+# nothing: anything on the host could send one with its own prompt and chat. Only the id counts; the task
+# that runs is the stored schedule's target input, which only this function writes (the host role can't
+# create or change schedules, chat.tf DenyChangingTaskSchedules). The schedule must also be active and due.
+FIRE_EARLY = timedelta(minutes=5)  # clock skew between Scheduler and this function
+FIRE_LATE = FOLLOWUP_RETRY_WINDOW + timedelta(minutes=10)  # Scheduler's retries + Lambda's async queue
+
+
+def is_task_id(task_id):
+    return isinstance(task_id, str) and bool(re.fullmatch(r"[tf][0-9a-f]{4}", task_id))
+
+
+def utc(dt):
+    return dt.astimezone(timezone.utc)
+
+
+def not_due(s, now):
+    """A fixed reason when schedule s can't be firing now, else None. at(): within FIRE_EARLY before to
+    FIRE_LATE after its time. cron(): a firing time in that window. rate() and cron syntax next_run can't
+    work out: not checked (the schedule still has to exist and be active)."""
+    expr = s.get("ScheduleExpression", "")
+    end = s.get("EndDate")
+    if end is not None and utc(end) < utc(now) - FIRE_LATE:
+        return "ended"
+    if expr.startswith("at("):
+        when = next_run(expr, now)
+        if when is None or not utc(when) - FIRE_EARLY <= utc(now) <= utc(when) + FIRE_LATE:
+            return "not due"
+    elif expr.startswith("cron("):
+        when = next_run(expr, now - FIRE_LATE)
+        if when is not None and utc(when) > utc(now) + FIRE_EARLY:
+            return "not due"
+    return None
+
+
+def fired(event_task, now=None):
+    """(task, None): the stored task to run for a schedule firing, or (None, reason) to refuse it. Only
+    event_task's id is used; reason is a fixed code (no prompt text)."""
+    task_id = event_task.get("id") if isinstance(event_task, dict) else None
+    if not is_task_id(task_id):
+        return None, "bad id"
+    try:
+        s, t = get(task_id)
+    except sched.exceptions.ResourceNotFoundException:
+        return None, "no such task"
+    except (KeyError, TypeError, ValueError):
+        return None, "unreadable task"
+    if t.get("id") != task_id or s.get("Name") != task_id:
+        return None, "id mismatch"
+    if s.get("State") != "ENABLED":
+        return None, "not active"
+    reason = not_due(s, now or now_local())
+    return (None, reason) if reason else ((s, t), None)
+
+
+def after_fire(s, t):
+    """A one-time task (not a follow-up: those are kept for the daily count) is deleted once queued, as
+    ActionAfterCompletion DELETE did before, so the same id can't be fired twice."""
+    if is_followup(s, t) or not is_one_time(s):
+        return
+    try:
+        sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
+    except sched.exceptions.ResourceNotFoundException:
+        pass
+
+
+def refused_fire(event_task, reason):
+    """Activity event for a refused firing: the id (when it looks like one) and the reason code only."""
+    task_id = event_task.get("id") if isinstance(event_task, dict) else None
+    task_id = task_id if is_task_id(task_id) else None
+    activity.record("followup" if is_followup_id(task_id) else "task", "fire", "refused", task_id, "system", "",
+                    {"reason": reason})
+
+
+_migrated = []
+
+
+def migrate_one_time():
+    """Schedules created before fired() existed: one-time tasks with ActionAfterCompletion DELETE may be
+    gone when this function reads them, so the run would be refused. Switch them to NONE (once per
+    execution environment; handler: on a firing and on the webhook check). Never raises."""
+    if _migrated:
+        return 0
+    _migrated.append(True)
+    n = 0
+    try:
+        for s, t in list_all():
+            if is_one_time(s) and s.get("ActionAfterCompletion") == "DELETE":
+                update(s["Name"], after="NONE")
+                n += 1
+    except Exception as e:  # noqa: BLE001 (retried in the next execution environment)
+        _migrated.clear()
+        print(f"one-time task migration failed: {e.__class__.__name__}: {e}")
+    if n:
+        print(f"one-time tasks kept until they fire: {n}")
+    return n
 
 
 DURATION = re.compile(r"(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?", re.I)

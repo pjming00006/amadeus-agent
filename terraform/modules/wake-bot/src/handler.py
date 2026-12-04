@@ -41,12 +41,14 @@ ALLOWED_UPDATES is the update list Telegram sends us; ensure_webhook() re-regist
 the webhook has an older list, so a new update type needs no manual `make telegram-setup`.
 
 Direct invocations (no URL):
-  {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py)
+  {"scheduled_task": ...}   EventBridge Scheduler firing a task (tasks.py): only its id is used, the
+                            task itself is read from the stored schedule (tasks.fired)
   {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel/chats/move), and the bridge's
                             chat_gone report (a task's chat is gone or migrated: tasks.chat_gone_request)
   {"follow_up_chat_id": n}  async: report when the host is up
   {"ensure_running": true}  async: start the host once it has finished stopping
-  {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES
+  {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES (and
+                            tasks.migrate_one_time: older one-time tasks kept until they fire)
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
   {"email_notice": ...}     host's ra-email: the outcome of an approved email
   {"drive_proposal": ...}   host's ra-drive: show a share request for approval (email_approval.py)
@@ -916,15 +918,29 @@ def ensure_running():
         print("started host")
 
 
-def handle_scheduled(task):
-    """EventBridge Scheduler fired a task: queue its prompt, then make sure the host runs."""
+def handle_scheduled(event_task):
+    """EventBridge Scheduler fired a task: queue its prompt, then make sure the host runs.
+
+    The host's role may invoke this function too, so event_task is not trusted: only its id is used, and the
+    task that runs is the stored schedule's (tasks.fired: in the task group, active, due now). Anything else
+    is refused: logged and recorded (id + reason code), nothing queued."""
+    import tasks
+    found, reason = tasks.fired(event_task)
+    if found is None:
+        print(f"refused scheduled task: {reason}")
+        tasks.refused_fire(event_task, reason)
+        tasks.migrate_one_time()
+        return
+    s, task = found
     send_to_bridge({
         "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
         "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
                  "summary": task.get("summary"), "kind": task.get("kind") or "task"},
     })
     print(f"queued task {task['id']}")
+    tasks.after_fire(s, task)
     ensure_running()
+    tasks.migrate_one_time()
 
 
 def follow_up(chat_id):
@@ -984,6 +1000,8 @@ def handler(event, context):
         return None
     if "webhook_check" in event:
         ensure_webhook()
+        import tasks
+        tasks.migrate_one_time()
         return None
     if "scheduled_task" in event:
         handle_scheduled(event["scheduled_task"])
