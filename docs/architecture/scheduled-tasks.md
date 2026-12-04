@@ -183,6 +183,22 @@ flowchart LR
   running, and its results keep coming to the private chat, until the owner cancels or moves it.
 - **Migrated group.** Telegram's answer names the new supergroup id: the message goes there (no note, no email),
   and the Lambda rewrites the schedule's target `chat_id` (and title), so later runs go straight there.
+- **Migrated group, before any run.** When a group becomes a supergroup Telegram posts a service message
+  (`migrate_to_chat_id` in the old group, `migrate_from_chat_id` in the new one; whether a bot's webhook gets
+  both is unverified). The Lambda (`handler.handle_telegram` -> `tasks.chat_migrated`) checks it with Telegram
+  (`tasks.migrated_to`, below), which must name the same new id for the old one, then moves every live task of the
+  old id there (`retarget`), one `move_chat done` activity event each (actor `system`). Not confirmed: one
+  `move_chat refused` event per task on the old id (reason `not confirmed`), nothing moves. No Confirm: Telegram itself says it's the same group, as
+  on delivery. Tasks that service message missed (the 2026-12-04 migrations) move on their next delivery.
+- **How a migration is detected.** `tasks.migrated_to`: `migrate_to_chat_id` on a `getChat` refusal, or, when
+  `getChat` still answers for a basic group (type `group`), on a `getChatMember` refusal for the owner. The only
+  shape seen live (2026-12-04, the dev chat, #131) is the `getChatMember` one; whether `getChat` refuses an old
+  group is unverified. `chats`, `chat_migrated` and `chat_gone_request` all use it.
+- **The host's record.** Whenever the host learns a migration (a send refused with `migrate_to_chat_id`, a
+  `getChat` in `chat_titles.title_of`, the dev chat's `getChatMember` refusal in `dev_chat.follow`, or the Lambda's
+  `chats` answer), `chat_titles.record_migration` keeps
+  `migrated_to` on the old entry of `chat-titles.json` (the new entry gets its title) and writes one
+  `chats.migrated` trace action. `known()` then sends the new id only.
 - **The Lambda's part.** The bridge runs as the agent user and can't write the activity log, so it reports every
   case through the agent-tasks path (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
   "reason"}}`, `tasks.chat_gone_request`). The host's word is only a claim: a task must deliver to that chat, and
@@ -204,8 +220,14 @@ The owner may use several groups (each only the owner and the bot) besides the p
 - **Which chats exist.** `agent-tasks chats` (read-only, also in read-only turns) asks the Lambda
   (`tasks.chats_request`): the owner's private chat, every chat a task delivers to, and the groups the host has seen
   (the bridge's state and the title cache, sent as `known`; listed only when `getChat` still answers), each with its
-  title and task count. Tasks created before titles were kept get theirs from `getChat` on every list (`with_titles`,
-  in memory: nothing is written, so a confirmed task's `active_since` doesn't move).
+  title and task count. Every group gets one `getChat` per call (`chat_state`): `reachable` is true only when
+  Telegram answers with the chat (false on a refusal, null when Telegram couldn't be reached); the title comes from
+  that answer, else from the tasks' kept title. A group that became a supergroup (`migrated_to` above; its old id is
+  never `reachable`) is one entry under the new id: the old id under `was`, the old id's tasks counted and
+  listed there (they still deliver to the old id until their next run or Telegram's service message moves them).
+  Still read-only: nothing is written. The host folds the same way for a pair only it knows (an older Lambda, or
+  a pair learned from a send): the old entry's tasks go onto the new one, its id under `was`; an old id whose new
+  id isn't listed gets `reachable: false` and `migrated_to`.
 - **Moving a task.** `agent-tasks move ID` sends `{"action": "move", "id", "chat_id": RA_CHAT_ID}`: the chat the
   turn is in, set by the bridge, as for `create`; there is no argument for another chat and no fallback chat
   (refused without `RA_CHAT_ID`, in a follow-up's run and in read-only turns). The Lambda (`tasks.move_request`)
@@ -220,7 +242,10 @@ The owner may use several groups (each only the owner and the bot) besides the p
 
 - **Creating a task for another chat.** `agent-tasks create ... --chat CHAT` resolves CHAT on the host against the
   Lambda's `chats` list (the same one `agent-tasks chats` prints): a group title (exact, case-insensitive, spaces
-  collapsed), `private` (the owner's private chat), or a chat id from that list. Unknown or ambiguous: an error
+  collapsed), `private` (the owner's private chat), or a chat id from that list (a migrated group's old id means
+its new one). A title that only an old/new migration pair shares (folded by the Lambda, or both listed and the host
+has the pair in `chat_titles.migrations()`) means the new id; two different groups with the same title stay
+ambiguous. Unknown or ambiguous: an error
   listing the known chats, nothing sent to the Lambda but the read-only `chats` call. Otherwise the request carries
   `chat_id` = the target and `from_chat_id` = `RA_CHAT_ID` (left out when the target is this chat), and root signs
   all of it (`sudo ra-turn sign task`), so neither can be changed afterwards; read-only turns get no signature, as
