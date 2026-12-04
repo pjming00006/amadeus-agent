@@ -56,6 +56,7 @@ import signal
 import threading
 import time
 
+from chat import dev_chat
 import host_config  # same directory
 from tracing import tracing
 from chat.telegram_format import notice
@@ -143,15 +144,16 @@ def has_check(repo_dir, base_sha):
 
 # --- Queue + worker ------------------------------------------------------------------------------------------
 
-def request(snap, tg, chat_id, trace_id=None):
+def request(snap, tg, chat_id, trace_id=None, owner=None):
     """pr_sync.scan's hand-off: validate this snapshot on the worker thread (a repo's older waiting snapshot is
-    replaced). -> True when queued; False for a repo without a check or no chat."""
+    replaced). owner: the owner's chat, the fallback for a dev chat that's gone (lib/chat/dev_chat.py deliver()).
+    -> True when queued; False for a repo without a check or no chat."""
     if not (tg and chat_id and snap and snap.get("base_sha")):
         return False
     if not has_check(snap["repo_dir"], snap["base_sha"]):
         return False
     with _lock:
-        _pending[snap["repo"]] = (snap, tg, chat_id, trace_id)
+        _pending[snap["repo"]] = (snap, tg, chat_id, trace_id, owner)
         t = _worker["thread"]
         if t is None or not t.is_alive():
             t = threading.Thread(target=_drain, name="pr-validate", daemon=True)
@@ -167,9 +169,9 @@ def _drain():
                 _worker["thread"] = None
                 return
             repo = next(iter(_pending))
-            snap, tg, chat_id, trace_id = _pending.pop(repo)
+            snap, tg, chat_id, trace_id, owner = _pending.pop(repo)
         try:
-            process(snap, tg, chat_id, trace_id)
+            process(snap, tg, chat_id, trace_id, owner)
         except Exception as e:  # noqa: BLE001  (git or Telegram down: the next scan tries again)
             log(f"pre-merge check of {repo}: {e!r}")
 
@@ -199,9 +201,10 @@ def wanted(snap, number, key):
                for p in snap["prs"])
 
 
-def process(snap, tg, chat_id, trace_id=None):
+def process(snap, tg, chat_id, trace_id=None, owner=None):
     """Show the repo's status, then run every PR that has no result for its (head, base) yet, one at a time,
-    updating the status after each. Stops early when a newer snapshot for the repo is waiting."""
+    updating the status after each. Stops early when a newer snapshot for the repo is waiting. A send that landed
+    elsewhere (a migrated or gone dev chat) moves the rest of the run there."""
     repo, trace_id = snap["repo"], tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
     state = load_state()
     rs = repo_state(state, repo)
@@ -210,7 +213,11 @@ def process(snap, tg, chat_id, trace_id=None):
     todo = [p for p in snap["prs"] if p["kind"] == "check" and p["head"]
             and (rs["results"].get(str(p["number"])) or {}).get("key") != cache_key(p["head"], snap["base_sha"])]
     running = {}
-    show(tg, chat_id, snap, state, running, trace_id)
+    where = {"chat": chat_id}  # show() and notify_failed() move it when a send landed elsewhere
+
+    def status():
+        show(tg, where, snap, state, running, trace_id, owner)
+    status()
     for p in todo:
         if newer(snap):
             break
@@ -218,16 +225,16 @@ def process(snap, tg, chat_id, trace_id=None):
         running[p["number"]] = "running"
         if not memory_ok():
             running[p["number"]] = "memory"
-            show(tg, chat_id, snap, state, running, trace_id)
+            status()
             tracing.write_action("pr_validate", "pr_validate.wait", "ok", "low_memory", trace_id, repo=repo,
                                  pr=p["number"])
             if not wait_for_memory(snap):
                 for q in todo[todo.index(p):]:
                     running[q["number"]] = "skipped"
-                show(tg, chat_id, snap, state, running, trace_id)
+                status()
                 break
             running[p["number"]] = "running"
-        show(tg, chat_id, snap, state, running, trace_id)
+        status()
         result, summary = validate(snap, p, trace_id)
         running.pop(p["number"])
         if result == "error":
@@ -238,8 +245,8 @@ def process(snap, tg, chat_id, trace_id=None):
                                                "at": int(time.time())}
             save_state(state)
             if result != "passed" and before not in ("failed", "timeout"):
-                notify_failed(tg, chat_id, snap, p, summary, trace_id)
-        show(tg, chat_id, snap, state, running, trace_id)
+                notify_failed(tg, where, snap, p, summary, trace_id, owner)
+        status()
     save_state(state)
 
 
@@ -441,9 +448,27 @@ def status_text(snap, results, running):
                   ("Base", f"{snap['base']} {snap['base_sha'][:7]}")) + "\n\n" + body
 
 
-def show(tg, chat_id, snap, state, running, trace_id):
+def chat_of(where):
+    """process()'s chat: a {"chat": id} that show() and notify_failed() move, or a plain id."""
+    return where["chat"] if isinstance(where, dict) else where
+
+
+def send(tg, where, text, owner, **kw):
+    """One message through lib/chat/dev_chat.py deliver() (a migrated dev chat: its new id; a gone one: the owner's
+    chat with a "↪️ Sent here" line). A send that landed elsewhere moves `where` (a dict) there.
+    -> (message ids, the chat that got it)."""
+    sent = dev_chat.deliver(tg, chat_of(where), text, owner, ("devchat", "validate"), **kw)
+    if not (sent.moved_to or sent.fell_back):
+        return sent.ids, chat_of(where)
+    if isinstance(where, dict) and sent.ids:
+        where["chat"] = sent.chat_id
+    return sent.ids, sent.chat_id
+
+
+def show(tg, where, snap, state, running, trace_id, owner=None):
     """Edit the repo's one status message in place (silent send if there's none in this chat yet, or the edit
-    failed). Unchanged text: nothing sent."""
+    failed). Unchanged text: nothing sent. where: chat_of()."""
+    chat_id = chat_of(where)
     rs = repo_state(state, snap["repo"])
     text = status_text(snap, rs["results"], running)
     st = rs["status"]
@@ -456,7 +481,7 @@ def show(tg, chat_id, snap, state, running, trace_id):
         except Exception as e:  # noqa: BLE001
             log(f"pre-merge status edit: {e!r}")
     if how is None:
-        ids = tg.send(chat_id, text, silent=True)
+        ids, chat_id = send(tg, where, text, owner, silent=True)
         if ids == []:
             tracing.write_action("pr_validate", "pr_validate.status", "error", "refused", trace_id,
                                  repo=snap["repo"])
@@ -469,11 +494,11 @@ def show(tg, chat_id, snap, state, running, trace_id):
     return how
 
 
-def notify_failed(tg, chat_id, snap, p, summary, trace_id):
-    """One normal (notifying) message for a PR whose check just started failing."""
+def notify_failed(tg, where, snap, p, summary, trace_id, owner=None):
+    """One normal (notifying) message for a PR whose check just started failing. where: chat_of()."""
     text = notice(f"❌ PR #{p['number']} fails validate", ("Repo", snap["repo"]),
                   ("Base", f"{snap['base']} {snap['base_sha'][:7]}"), ("Failed", summary),
                   f"{snap['base']} + this PR doesn't pass. Don't merge it as is.")
-    ids = tg.send(chat_id, text)
+    ids, _ = send(tg, where, text, owner)
     tracing.write_action("pr_validate", "pr_validate.notify", "error" if ids == [] else "ok",
                          "refused" if ids == [] else None, trace_id, repo=snap["repo"], pr=p["number"])

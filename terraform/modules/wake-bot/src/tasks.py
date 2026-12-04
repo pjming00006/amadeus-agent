@@ -832,7 +832,8 @@ def run_request(req):
         return {"ok": False, "error": f"Scheduler rejected it: {e}"}
 
 
-GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "decision": "chat", "job": "chat"}
+GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "decision": "chat", "job": "chat",
+                "devchat": "chat"}  # devchat: the /devchat group (host lib/chat/dev_chat.py), e.g. it migrated
 
 
 def chat_gone_request(req):

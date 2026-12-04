@@ -313,14 +313,17 @@ class DevChatCommandLambdaTest(unittest.TestCase):
 class FakeBotAPI(support.FakeTelegram):
     """FakeTelegram with call(): getChat titles and getChatMember answers."""
 
-    def __init__(self, chats=None, members=None, **kw):
+    def __init__(self, chats=None, members=None, member_answers=None, **kw):
         super().__init__(**kw)
         self.chats, self.members, self.calls = chats or {}, members or {}, []
+        self.member_answers = member_answers or {}  # chat id -> getChatMember's answer (a refusal, None: unreachable)
 
     def call(self, method, **kw):
         self.calls.append((method, kw))
         if method == "getChat":
             return self.chats.get(kw["chat_id"]) or {"ok": False, "description": "Bad Request: chat not found"}
+        if method == "getChatMember" and kw["chat_id"] in self.member_answers:
+            return self.member_answers[kw["chat_id"]]
         if method == "getChatMember":
             return {"ok": True, "result": {"status": self.members.get((kw["chat_id"], kw["user_id"]), "left")}}
         return {"ok": True}
@@ -719,6 +722,72 @@ class DevChatTest(HostBase):
         self.assertEqual(reports, [(("job", "ab12cd"), "-1001")])
         self.assertEqual(tasks.GONE_SOURCES["job"], "chat", "the Lambda takes the report")
 
+    # --- a dev chat that migrated, one the owner left, a getChatMember that fails ---
+
+    OLD, NEW = -1009184937176, -1007397461802
+    MIGRATED = {"ok": False, "error_code": 400, "description": "Bad Request: group chat was upgraded to a supergroup chat",
+                "parameters": {"migrate_to_chat_id": NEW}}
+
+    def reports(self):
+        reports = []
+        p = mock.patch.object(chat_delivery, "report", lambda what, chat, reason: reports.append((what, chat, reason)))
+        p.start()
+        self.addCleanup(p.stop)
+        return reports
+
+    def test_a_dev_chat_that_became_a_supergroup_is_followed(self):
+        reports = self.reports()
+        tg = FakeBotAPI(members={(self.NEW, 42): "member"}, member_answers={self.OLD: self.MIGRATED})
+        dev_chat.save(str(self.OLD), "Dev")
+        set_at = json.loads(dev_chat.STATE.read_text())["set_at"]
+        before = len(trace_events())
+        dev_chat.send(tg, OWNER, "🛠 Job ab12cd started", OWNER, "ab12cd")
+        self.assertEqual(tg.sent[-1]["chat_id"], str(self.NEW), "delivered to the supergroup")
+        self.assertEqual(tg.sent[-1]["text"], "🛠 Job ab12cd started", "no fallback line: it's the dev chat")
+        data = json.loads(dev_chat.STATE.read_text())
+        self.assertEqual((data["chat_id"], data["title"], data["set_at"], data["migrated_from"]),
+                         (str(self.NEW), "Dev", set_at, str(self.OLD)))
+        self.assertIn("migrated_at", data)
+        (ev,) = [e for e in trace_events()[before:] if e.get("action") == "devchat.migrated"]
+        self.assertEqual((ev["outcome"], ev["meta"]), ("ok", {"old": str(self.OLD), "new": str(self.NEW)}))
+        self.assertEqual(reports, [(("devchat", "migrated"), str(self.OLD), self.MIGRATED["description"])])
+        self.assertEqual(tasks.GONE_SOURCES["devchat"], "chat", "the Lambda takes the report")
+        tg.calls.clear()
+        self.assertEqual(dev_chat.target(tg, "-1009", OWNER), str(self.NEW))
+        self.assertEqual(tg.calls, [], "the new id's membership is cached")
+
+    def test_a_migration_seen_on_a_send_moves_the_dev_chat_too(self):
+        reports = self.reports()
+        tg = FakeBotAPI(members={(self.OLD, 42): "member"}, refuse={str(self.OLD): self.MIGRATED}, ids=True)
+        dev_chat.save(str(self.OLD), "Dev")
+        dev_chat.send(tg, OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
+        self.assertEqual([s["chat_id"] for s in tg.sent], [str(self.OLD), str(self.NEW)])
+        self.assertEqual(dev_chat.get(), str(self.NEW))
+        self.assertEqual(reports, [(("job", "ab12cd"), str(self.OLD), self.MIGRATED["description"])], "reported once")
+
+    def test_the_owner_not_in_the_dev_chat_gets_a_visible_line(self):
+        tg = FakeBotAPI(members={(-1001, 42): "left"})
+        dev_chat.save("-1001", "Dev")
+        dev_chat.send(tg, OWNER, "✅ Job ab12cd done\nRepo: r", OWNER, "ab12cd")
+        self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
+        self.assertEqual(tg.sent[-1]["text"], '✅ Job ab12cd done\n↪️ Sent here: you aren\'t in the dev chat "Dev"; '
+                                              '/devchat here in a group sets a new one.\nRepo: r')
+        self.assertEqual(dev_chat.route(tg, "-1001", OWNER), ("-1001", None), "the job's own chat is the dev chat")
+        tg.members[(-1001, 42)] = "kicked"
+        self.assertFalse(dev_chat._checked[("-1001", OWNER)][1], "a real answer is cached")
+
+    def test_a_failed_membership_check_keeps_the_dev_chat_and_isnt_cached(self):
+        for answer in (None, {"ok": False, "error_code": 400, "description": "Bad Request: member not found"},
+                       {"ok": True, "result": {"status": "unknown"}}):
+            dev_chat._checked.clear()
+            tg = FakeBotAPI(member_answers={-1001: answer})
+            dev_chat.save("-1001", "Dev")
+            self.assertEqual(dev_chat.route(tg, "-1009", OWNER), ("-1001", None), answer)
+            self.assertEqual(dev_chat._checked, {}, answer)
+            dev_chat.target(tg, "-1009", OWNER)
+            self.assertEqual([m for m, _ in tg.calls].count("getChatMember"), 2, "asked again next time")
+        self.assertEqual(dev_chat.get(), "-1001")
+
     def test_job_messages_pr_cards_and_investigations_use_it(self):
         from devjobs import dev_jobs
         from devjobs import job_failures
@@ -731,7 +800,7 @@ class DevChatTest(HostBase):
         bridge = type("B", (), {"tg": tg, "owner": OWNER, "allowed": {OWNER}})()
         self.assertEqual(job_failures.chat_of(bridge, {"chat_id": OWNER}), "-1001")
         scanned = []
-        with mock.patch.object(pr_sync, "scan", lambda repo, tg_, chat: scanned.append(chat)), \
+        with mock.patch.object(pr_sync, "scan", lambda repo, tg_, chat, **kw: scanned.append(chat)), \
                 mock.patch.object(pr_sync, "dev_jobs", lambda: type("D", (), {"list_jobs": lambda: [{"repo": "r"}]})):
             pr_sync.scan_all(tg, OWNER)
         self.assertEqual(scanned, ["-1001"])

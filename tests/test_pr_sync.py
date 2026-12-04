@@ -152,6 +152,41 @@ class GitCase(unittest.TestCase):
 
 
 class ScanTest(GitCase):
+    def test_a_card_to_a_migrated_dev_chat_goes_to_the_supergroup(self):
+        from chat import chat_delivery, dev_chat
+        old, new = "-1009184937176", -1007397461802
+        self.addCleanup(dev_chat.STATE.unlink, missing_ok=True)
+        dev_chat.save(old, "Dev")
+        self.tg.refuse = {old: {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": new},
+                                "description": "Bad Request: group chat was upgraded to a supergroup chat"}}
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
+        self.merge_on_main(["f.txt"])
+        reports = []
+        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason: reports.append((what, chat))):
+            self.assertEqual(pr_sync.scan("r", self.tg, old, gh=self.gh, owner=1), 76)
+        self.assertEqual([s["chat_id"] for s in self.tg.sent], [old, str(new)])
+        self.assertTrue(self.tg.sent[-1]["text"].startswith("⚠️ PR conflicts with main\nRepo: r"))
+        self.assertEqual(dev_chat.get(), str(new), "dev-chat.json follows")
+        self.assertEqual(json.loads(pr_sync.STATE.read_text())["cards"][self.card_id()]["chat_id"], str(new), "taps and edits there")
+        self.assertEqual(reports, [(("devchat", "pr76"), old)])
+        (ev,) = trace_events("pr_sync.scan")
+        self.assertEqual(ev["meta"]["delivered"], "moved")
+
+    def test_a_card_to_a_gone_dev_chat_comes_to_the_owner_with_a_line(self):
+        from chat import chat_delivery, dev_chat
+        self.addCleanup(dev_chat.STATE.unlink, missing_ok=True)
+        dev_chat.save("-1001", "Dev")
+        self.tg.refuse = {"-1001": FakeTelegram.GONE}
+        self.branch("agent/a-aaaaaa", ["f.txt"])
+        FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
+        self.merge_on_main(["f.txt"])
+        with mock.patch.object(chat_delivery, "report", lambda *a: None):
+            self.assertEqual(pr_sync.scan("r", self.tg, "-1001", gh=self.gh, owner=1), 76)
+        self.assertEqual(self.tg.sent[-1]["chat_id"], 1)
+        self.assertEqual(self.tg.sent[-1]["text"].split("\n")[1],
+                         "↪️ Sent here: the dev chat isn't reachable (Forbidden: bot was kicked from the group chat).")
+
     def test_one_card_for_the_oldest_conflicting_pr(self):
         self.branch("agent/a-aaaaaa", ["f.txt", "g.txt"])
         self.branch("agent/b-bbbbbb", ["g.txt"])
@@ -417,7 +452,7 @@ class RescanTest(GitCase):
         self.sh(self.clone, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
         started, release, calls = threading.Event(), threading.Event(), []
 
-        def scan(repo, tg, chat_id, trigger="start", trace_id=None):
+        def scan(repo, tg, chat_id, trigger="start", trace_id=None, **kw):
             calls.append((repo, trigger, trace_id))
             started.set()
             release.wait(5)
@@ -459,7 +494,7 @@ class WhenTest(unittest.TestCase):
         jobs = [{"repo": "a"}, {"repo": "b"}, {"repo": "a"}, {}]
         seen = []
 
-        def scan(repo, tg, chat):
+        def scan(repo, tg, chat, **kw):
             seen.append(repo)
             raise RuntimeError("boom")
         with mock.patch.object(dev_jobs, "list_jobs", lambda: jobs), mock.patch.object(pr_sync, "scan", scan):
