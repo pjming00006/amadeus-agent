@@ -25,9 +25,10 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
    subagents work ([how](../architecture/dev-jobs.md#background-dev-jobs)).
 5. Before every review round and again before reporting done, the job fetches `origin` and checks the
    branch against the default branch **as it is now**. If they conflict (someone merged another PR in the
-   meantime), a **sync turn** runs first: a fresh dev session merges the default branch in (a merge commit,
-   never a rebase or force-push), resolves the conflicts keeping both sides, runs `make validate` and
-   commits. It's the only turn allowed to merge. The reviewer then checks that resolution too; a branch
+   meantime), git merges the default branch in first (rerere replays conflicts some job resolved before),
+   then a **sync turn** for what git couldn't: a fresh dev session finishes the merge (a merge commit,
+   never a rebase or force-push), resolves the remaining conflicts keeping both sides and commits; the
+   runner then runs `make validate`. It's the only turn allowed to merge. The reviewer then checks that resolution too; a branch
    that still conflicts is a blocker, never approved. If it can't be made clean (or the merge needs your
    call), the job ends **⚠️ needs attention** with the conflicting files instead of "Merge, then /deploy".
 6. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left, or needs
