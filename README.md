@@ -1571,16 +1571,24 @@ never hold those secrets, and code it can edit must not run with them until you 
 [`host/apps/`](host/apps/):
 
 ```
-sudo ra-app --list                       sudo ra-app APP status            sudo ra-app APP update
+sudo ra-app --list                       sudo ra-app APP status
+sudo ra-app APP update [--summary TEXT]...   (up to 3 times, one line each)
 sudo ra-app APP VERB [OPTIONS]           sudo ra-app APP put-file NAME --file PATH
 sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status ID
 ```
 
 - **Pinned code.** The app never runs from `~/workspace`. `update` fetches `origin/main` as root with the app's
-  **own read-only deploy key** and shows you the new commit in Telegram: commit list, diffstat, a GitHub compare
-  link, warnings for a force-push or a changed `requirements.txt`. **Approve** pins exactly that commit and builds
-  its venv; until then the old commit keeps running. Review the diff before you approve: approved code can do
-  anything with its own secrets and data.
+  **own read-only deploy key** and shows you the new commit in Telegram. **Approve** pins exactly that commit and
+  builds its venv; until then the old commit keeps running. Review the diff before you approve: approved code can
+  do anything with its own secrets and data. The card:
+  - the merged PRs, newest first (`PR #7 Title`, from GitHub's merge and squash commits); without PRs, the newest
+    3 commit subjects
+  - "What changed (written by the agent, NOT checked by the system)": the agent's `--summary` lines, if it gave
+    any. Treat them as the agent's claim, not a fact
+  - "Facts the system checked": warnings ra-app found itself (dependencies changed, files that run on
+    install/import, watched paths, force-push or a vanished pinned commit), then `22 files · +410 −880`
+  - the expiry in your time zone (`Expires: Fri 20:23`) and the GitHub link to the full diff
+  If it doesn't fit one Telegram message, the agent's summary lines go first, then the oldest PR lines.
 - **Own user, own secrets.** Each app runs as `ra-app-<app>` in a systemd sandbox. It can read only its own
   secrets (handed over per run, never readable by the agent) and its data dir `/srv/agent/apps/<app>/data`, not
   `~`, `~/.ssh`, the agent logins, other apps or the instance role. Secret values in the output are replaced by
@@ -1588,9 +1596,18 @@ sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status
 - **Only the manifest's verbs.** Each verb maps to a fixed argv; options are only the declared ones, each value
   checked by a regex. `read` verbs run at once. `approve` verbs run the dry run, then send you its summary and
   approval code with **Approve / Discard**; your tap runs the real step with exactly that code (refused if the
-  pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share. A
-  long dry run shows its last lines and says how many earlier ones were left out.
+  pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share. The card
+  starts with a "Summary": up to 3 dry-run lines that match the verb's `"summary"` regex in the manifest (e.g. the
+  totals and the approval code), then the dry run's last 15 lines (it says how many earlier ones were left out).
 - `put-file` lets the agent hand the app a declared input file (e.g. a review plan JSON); nothing else.
+- **Network allowlist (`egress`).** With `"egress": ["production.plaid.com", ...]` in the manifest, the app's runs
+  have no direct network: everything goes through a proxy run by ra-app that lets through only those hostnames
+  (`*.example.com` for subdomains), so even approved code or a bad dependency can't send the secrets anywhere
+  else. Refused hosts are listed at the end of the output (`[ra-app: network: refused HOST: not on the app's
+  egress list]`): add a host to the manifest (a remote-agent PR + deploy) if the app really needs it. The venv
+  build (pip) isn't limited. Without `egress`, a run reaches any host.
+- **Watched paths (`watch`).** Paths like `plaid_integration/` or `requirements.txt`: when an update touches one,
+  its Telegram card says `⚠️ Touches watched paths: ...` under "Facts the system checked". Read that diff closely.
 
 ### Repo trust tiers
 
@@ -1643,12 +1660,20 @@ app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent
   (with `INPUT_bankStatements/`, `OUTPUT/`, `AUDIT/`, `LOGS/`), `TZ=America/Los_Angeles`
 - files `.plaid/items.json` and `.plaid/accounts.json` in the checkout, from the secrets `plaid-items.json` and
   `plaid-accounts.json`, written back after each run if the app changed them (e.g. Plaid cursors)
+  (`plaid-accounts.json` holds card labels, names and masks, no credentials: `redact: false`, so card names
+  stay readable in the output; `plaid-items.json`, with the access tokens, stays redacted)
+- egress: `production.plaid.com` (the Plaid client calls `https://$PLAID_ENV.plaid.com` with `urllib.request`;
+  switching `PLAID_ENV` to `sandbox` needs `sandbox.plaid.com` added), `oauth2.googleapis.com` (service-account
+  token), `sheets.googleapis.com` (Sheets API), `www.googleapis.com` (Drive files list: gspread's `open(name)`)
+- watch: `plaid_integration/`, `gsheets/`, `requirements.txt`, `requirements.in`
 - read verbs: `sync [--month YYYY-MM]`, `accounts`, `dry-run`, `review-pending`, `review-plan` (reads
   `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app personalAccounting put-file review_plan.json --file plan.json`)
 - approve verbs: `apply` (dry run `run_monthly.py`, then `run_monthly.py --apply --confirm CODE`) and
   `review-apply` (dry run `gsheets.review plan`, then `gsheets.review apply --confirm CODE`). CODE is taken from
   the dry run's output with the regex in the manifest (`--confirm CODE` or `Confirmation code: CODE`); adjust it
-  if the app prints its code differently.
+  if the app prints its code differently. Card summaries (`"summary"`): `apply` leads with the upload's
+  `2026 logs: N rows to append (...)` line(s) and the `Approval code:` line; `review-apply` with the
+  `... rows to change:`, `AMOUNT CHECK ...` and approval code lines.
 
 Setup, in order (laptop):
 

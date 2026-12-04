@@ -203,6 +203,81 @@ class ProxyTest(unittest.TestCase):
         self.assertEqual(s.recv(1), b"")
 
 
+class AllowlistTest(unittest.TestCase):
+    """allow_hosts (ra-app's per-app egress list): exact names and "*." subdomains; anything else is refused
+    before DNS, and on_decision gets each decision as metadata."""
+
+    def test_host_allowed(self):
+        allow = ["api.example.com", "*.plaid.com"]
+        for host in ("api.example.com", "API.Example.com", "api.example.com.", "production.plaid.com",
+                     "a.b.plaid.com"):
+            with self.subTest(host=host):
+                self.assertTrue(sandbox_net.host_allowed(host, allow))
+        for host in ("example.com", "x.api.example.com", "plaid.com", "evilplaid.com", "plaid.com.evil.net",
+                     "api.example.com.evil.net", "1.2.3.4", "::1", "", "production.plaid.com..",
+                     "api.example.co"):
+            with self.subTest(host=host):
+                self.assertFalse(sandbox_net.host_allowed(host, allow))
+        self.assertFalse(sandbox_net.host_allowed("api.example.com", []))
+
+    def test_pattern(self):
+        for ok in ("production.plaid.com", "*.googleapis.com", "a-b.c0.io", "x.co.uk"):
+            self.assertTrue(sandbox_net.ALLOW_PATTERN.fullmatch(ok), ok)
+        for bad in ("*", "*.com", "com", "localhost", "*.*.x.com", "a.*.x.com", "X.COM", "1.2.3.4", "-a.com",
+                    "a..com", "a.com.", " a.com", "a.com/x", "a_b.com"):
+            self.assertIsNone(sandbox_net.ALLOW_PATTERN.fullmatch(bad), bad)
+
+    def test_proxy_refuses_unlisted_before_dns(self):
+        d = tempfile.mkdtemp(prefix="ra-sb-allow-")
+        self.addCleanup(shutil.rmtree, d, True)
+        up = socket.socket()
+        up.bind(("127.0.0.1", 0))
+        up.listen(1)
+        self.addCleanup(up.close)
+        looked_up, decisions = [], []
+
+        def resolver(host, port):
+            looked_up.append(host)
+            return [(socket.AF_INET, ("127.0.0.1", up.getsockname()[1]))]
+
+        proxy = sandbox_net.Proxy(os.path.join(d, "p.sock"), resolver=resolver, allow_hosts=["api.example.com"],
+                                  on_decision=lambda *a: decisions.append(a)).start()
+        self.addCleanup(proxy.stop)
+
+        def ask(req):
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(10)
+            s.connect(os.path.join(d, "p.sock"))
+            s.sendall(req)
+            data = s.recv(65536)
+            s.close()
+            return data
+
+        for req in (b"CONNECT evil.example.net:443 HTTP/1.1\r\n\r\n", b"GET http://evil.example.net/x HTTP/1.1\r\n\r\n",
+                    b"CONNECT 93.184.216.34:443 HTTP/1.1\r\n\r\n"):
+            with self.subTest(req=req):
+                data = ask(req)
+                self.assertTrue(data.startswith(b"HTTP/1.1 403"), data)
+                self.assertIn(b"not on the allowlist", data)
+        self.assertEqual(looked_up, [], "an unlisted host is never even resolved")
+        self.assertIn(b"200 Connection established", ask(b"CONNECT API.example.com:443 HTTP/1.1\r\n\r\n"))
+        self.assertEqual(looked_up, ["API.example.com"])
+        ask(b"HELLO\r\n\r\n")
+        self.assertEqual(decisions, [(False, "evil.example.net", "not_listed"), (False, "evil.example.net", "not_listed"),
+                                     (False, "93.184.216.34", "not_listed"), (True, "API.example.com", "allowed"),
+                                     (False, None, "malformed")])
+        self.assertTrue(all(r in sandbox_net.DECISION_REASONS for _, _, r in decisions))
+        self.assertEqual((proxy.allowed, proxy.refused), (1, 4))
+
+    def test_without_allowlist_nothing_changes(self):
+        d = tempfile.mkdtemp(prefix="ra-sb-allow-")
+        self.addCleanup(shutil.rmtree, d, True)
+        proxy = sandbox_net.Proxy(os.path.join(d, "p.sock"))
+        proxy.stop()
+        self.assertIsNone(proxy.allow_hosts)
+        self.assertIsNone(proxy.on_decision)
+
+
 class FakeRepoMixin:
     def make_root(self):
         self.base = pathlib.Path(tempfile.mkdtemp(prefix="ra-sb-"))
