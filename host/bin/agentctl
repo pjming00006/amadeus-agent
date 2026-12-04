@@ -372,6 +372,31 @@ ensure_mcp() {
   mcp_sync || log "warning: MCP registration had errors (sudo agentctl mcp sync)"
 }
 
+# The model gateway (docs/architecture/model-gateway.md): LiteLLM on 127.0.0.1:39200 as ra-gateway.service plus
+# its egress proxy ra-gateway-egress.service, only with agent_settings.model_gateway = "on" (off: both removed).
+# lib/gateway/model_gateway.py install (root) builds the pinned venv, writes the config from the settings and the
+# root-only keys (make gateway-secret), and restarts what changed. Never fatal: a broken gateway must not fail a
+# deploy.
+GATEWAY_PY=lib/gateway/model_gateway.py
+ensure_gateway() {
+  python3 -I "$RA_ROOT/$GATEWAY_PY" install || log "warning: model gateway install had errors (sudo agentctl gateway status)"
+}
+
+# agentctl gateway status|install|transfer-key|secret NAME PEER BLOB|client-env
+#   transfer-key + secret: root only, what `make gateway-secret` runs over SSM (a sealed key, never in the clear)
+#   client-env: RA_GATEWAY_BASE_URL/RA_GATEWAY_API_KEY for a harness (as the agent: the client file is root:agent)
+cmd_gateway() {
+  case "${1:-status}" in
+    status) python3 -I "$RA_ROOT/$GATEWAY_PY" status ;;
+    install) need_root "gateway install"; ensure_gateway ;;
+    transfer-key) need_root "gateway transfer-key"; python3 -I "$RA_ROOT/$GATEWAY_PY" transfer-key ;;
+    secret) need_root "gateway secret"; [ $# -eq 4 ] || die "usage: agentctl gateway secret NAME PEER BLOB"
+      python3 -I "$RA_ROOT/$GATEWAY_PY" secret "$2" "$3" "$4" ;;
+    client-env) python3 -I "$RA_ROOT/$GATEWAY_PY" client-env ;;
+    *) die "usage: agentctl gateway [status|install|transfer-key|secret NAME PEER BLOB|client-env]" ;;
+  esac
+}
+
 # The providers whose accounts get the MCP servers: the main one and every chat_fallback one.
 mcp_providers() {
   local p
@@ -793,6 +818,7 @@ cmd_install() {
   done
   install_unit
   ensure_mcp
+  ensure_gateway
   ensure_home_line
   ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
@@ -964,6 +990,7 @@ cmd_status() {
     provider_check_status "$fb"
   done
   python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" brief 2>/dev/null || true
+  python3 -I "$RA_ROOT/$GATEWAY_PY" brief 2>/dev/null || true
   memory_backup_status
   echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
@@ -1200,6 +1227,7 @@ case "${1:-}" in
   clone) need_root clone; cmd_clone "${2:-}" ;;
   restart) need_root restart; restart_service ;;
   mcp) cmd_mcp "${@:2}" ;;
+  gateway) cmd_gateway "${@:2}" ;;
   skills) cmd_skills "${@:2}" ;;
   traces) cmd_traces "${@:2}" ;;
   # The home line, now (make home-line-setup runs this after storing its config): Tailscale, join, browser config.
@@ -1210,9 +1238,9 @@ case "${1:-}" in
     systemctl start remote-agent-memory-backup.service || true
     memory_backup_status
     ;;
-  logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -n 100 --no-pager ;;
+  logs) journalctl -u "$UNIT" -u "$CHAT_UNIT" -u "$JOBS_UNIT" -u 'ra-mcp@*' -u 'ra-gateway*' -n 100 --no-pager ;;
   *)
-    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|restart|logs}" >&2
+    echo "usage: agentctl {install [--now]|update [--now]|login [provider] [--account main|alt]|status|idle-check|attach|pubkey|repo-key <o/r>|clone <o/r>|mcp [status|sync|install]|gateway [status|install|transfer-key|secret N P B|client-env]|skills [status|install]|traces [install|build|report [--days N]|sql Q|status]|homeline|memory-backup|restart|logs}" >&2
     exit 2
     ;;
 esac

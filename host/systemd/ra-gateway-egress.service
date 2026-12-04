@@ -1,0 +1,54 @@
+# The model gateway's egress proxy on 127.0.0.1:39201 (host/lib/gateway/egress.py): hosted model APIs only,
+# by hostname (/etc/ra-gateway/egress.json). Installed with ra-gateway.service by model_gateway.py install.
+[Unit]
+Description=remote-agent model gateway egress proxy (hostname allowlist)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ra-gateway-egress
+Group=ra-gateway-egress
+SupplementaryGroups=ra-gateway
+ExecStart=/usr/bin/python3 -I @RA_ROOT@/lib/gateway/egress.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+
+MemoryMax=80M
+TasksMax=128
+CPUWeight=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/srv/agent:ro
+BindPaths=/srv/agent/traces/models
+InaccessiblePaths=-/etc/remote-agent -/opt/remote-agent.old -/opt/remote-agent.bad -/opt/ra-mcp -/opt/ra-gateway
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Public hosts only (sandbox_net checks every resolved address too): never the instance metadata.
+IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

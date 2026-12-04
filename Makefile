@@ -148,6 +148,16 @@ app-status: host-ids ## Pinned commit, secrets (names only) and last runs of an 
 	@[ -n "$(APP)" ] || { echo "usage: make app-status APP=name" >&2; exit 1; }
 	$(EXEC) /usr/local/bin/ra-app "$(APP)" status
 
+##@ Model gateway (LiteLLM on the host; docs/setup/model-gateway.md)
+.PHONY: gateway-secret
+gateway-secret: host-ids ## Store a model provider key root-only on the host, sealed in transit: NAME=openai_api_key [FILE=path]
+	@[ -n "$(NAME)" ] || { echo "usage: make gateway-secret NAME=openai_api_key|vllm_api_key [FILE=path]" >&2; exit 1; }
+	./scripts/gateway-secret.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(NAME)" "$(FILE)"
+
+.PHONY: gateway-status
+gateway-status: host-ids ## Model gateway: units, health, aliases, which keys are set (names only)
+	$(EXEC) /usr/local/bin/agentctl gateway status
+
 ##@ Wake from phone (Telegram bot / iOS Shortcut)
 WAKE = ./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,wake_secrets_prefix)"
 

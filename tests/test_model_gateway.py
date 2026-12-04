@@ -1,0 +1,363 @@
+"""The model gateway (host/lib/gateway, docs/architecture/model-gateway.md):
+
+- aliases (host/gateway/models.json) and the config generated from settings: LiteLLM's config holds no secrets,
+  an alias without its base URL or key stays listed with a clear reason, egress/direct addresses follow the aliases
+- the files install writes and their permissions: keys root-only 0600 in a 0700 dir, the client file 0640,
+  no provider key anywhere but the secrets dir
+- make gateway-secret's host side: a sealed key is opened, checked and stored; activity + trace events
+- the LiteLLM hooks: client key and routes, alias refusals, metadata-only model_call events
+- brief() for agentctl status and /host; the lock file and the units
+"""
+
+import json
+import os
+import pathlib
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+import support  # noqa: F401  (host/lib on sys.path, RA_TRACES and the activity dir in temp dirs)
+from gateway import egress, gateway_hooks, model_gateway as mg
+from ra_common import Refused, activity, sealed
+from tracing import tracing
+
+ROOT = support.ROOT
+SETTINGS_ON = {"model_gateway": "on", "local_model_base_url": "http://10.0.1.23:8000/v1"}
+ALL_KEYS = {"openai_api_key", "vllm_api_key"}
+
+
+def mode(p):
+    return stat.S_IMODE(os.stat(p).st_mode)
+
+
+class Aliases(unittest.TestCase):
+    def test_repo_models(self):
+        models = mg.load_models(ROOT / "host")
+        self.assertEqual(sorted(models), ["local-qwen", "luna"])
+        self.assertEqual(models["luna"]["model"], "gpt-6-luna")
+        self.assertEqual(models["local-qwen"]["backend"], "vllm")
+        self.assertEqual(mg.secret_names(models), ["openai_api_key", "vllm_api_key"])
+
+    def test_broken_models_refused(self):
+        bad = [
+            {"aliases": {}},
+            {"aliases": {"x": {"backend": "nope", "model": "m", "key": "k_key"}}},
+            {"aliases": {"x": {"backend": "openai", "model": "m", "key": "master_key"}}},  # generated names
+            {"aliases": {"x": {"backend": "vllm", "model": "m", "key": "k_key"}}},  # self-hosted needs its URL
+            {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "base_url_setting": "u_url"}}},
+            {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "cost_per_mtok": [1]}}},
+            {"aliases": {"Bad Alias": {"backend": "openai", "model": "m", "key": "k_key"}}},
+        ]
+        for raw in bad:
+            with tempfile.TemporaryDirectory() as d, self.subTest(raw=raw):
+                (pathlib.Path(d) / "gateway").mkdir()
+                (pathlib.Path(d) / "gateway/models.json").write_text(json.dumps(raw))
+                with self.assertRaises(mg.GatewayError):
+                    mg.load_models(pathlib.Path(d))
+
+    def test_enabled(self):
+        self.assertFalse(mg.enabled({}))
+        self.assertFalse(mg.enabled({"model_gateway": "off"}))
+        self.assertTrue(mg.enabled({"model_gateway": "on"}))
+
+
+class Config(unittest.TestCase):
+    def setUp(self):
+        self.models = mg.load_models(ROOT / "host")
+
+    def test_unset_base_url_is_a_clear_error_not_a_missing_alias(self):
+        r = mg.resolve(self.models, {}, ALL_KEYS)
+        self.assertIn("local_model_base_url isn't set", r["local-qwen"]["error"])
+        self.assertIsNone(r["luna"]["error"])
+        cfg = mg.litellm_config(r)
+        entry = next(m for m in cfg["model_list"] if m["model_name"] == "local-qwen")
+        self.assertEqual(entry["litellm_params"]["api_base"], mg.UNSET_BASE)
+        self.assertEqual(mg.hooks_config(r)["aliases"]["local-qwen"]["error"], r["local-qwen"]["error"])
+        self.assertEqual(mg.direct_ips(r), [])
+
+    def test_missing_key_names_the_make_target(self):
+        r = mg.resolve(self.models, SETTINGS_ON, set())
+        self.assertIn("make gateway-secret NAME=openai_api_key", r["luna"]["error"])
+        self.assertIn("NAME=vllm_api_key", r["local-qwen"]["error"])
+        self.assertEqual(mg.egress_hosts(r), [])
+
+    def test_ready(self):
+        r = mg.resolve(self.models, dict(SETTINGS_ON, local_model_name="qwen-test"), ALL_KEYS)
+        self.assertEqual({a: v["error"] for a, v in r.items()}, {"local-qwen": None, "luna": None})
+        cfg = mg.litellm_config(r)
+        by = {m["model_name"]: m["litellm_params"] for m in cfg["model_list"]}
+        self.assertEqual(by["local-qwen"], {"model": "hosted_vllm/qwen-test", "api_key": "os.environ/VLLM_API_KEY",
+                                            "api_base": "http://10.0.1.23:8000/v1"})
+        self.assertEqual(by["luna"], {"model": "openai/gpt-6-luna", "api_key": "os.environ/OPENAI_API_KEY"})
+        self.assertEqual(mg.egress_hosts(r), ["api.openai.com"])
+        self.assertEqual(mg.direct_ips(r), ["10.0.1.23"])
+        dropin = mg.dropin_text(pathlib.Path("/opt/ra-gateway/abc"), mg.direct_ips(r), ROOT / "host")
+        self.assertIn("IPAddressAllow=10.0.1.23/32", dropin)
+        self.assertIn("NO_PROXY=127.0.0.1,localhost,10.0.1.23", dropin)
+        self.assertIn("--host 127.0.0.1 --port 39200", dropin)
+
+    def test_config_settings(self):
+        cfg = mg.litellm_config(mg.resolve(self.models, SETTINGS_ON, ALL_KEYS))
+        ls, gs = cfg["litellm_settings"], cfg["general_settings"]
+        self.assertTrue(ls["turn_off_message_logging"])
+        self.assertTrue(ls["redact_messages_in_exceptions"])
+        self.assertEqual(ls["callbacks"], ["gateway_hooks.logger"])
+        self.assertEqual(gs["custom_auth"], "gateway_hooks.auth")
+        self.assertTrue(gs["disable_spend_logs"])
+        self.assertEqual(gs["master_key"], "os.environ/LITELLM_MASTER_KEY")
+        self.assertTrue(cfg["router_settings"]["disable_cooldowns"])
+
+    def test_bad_base_urls(self):
+        for url in ("http://3.3.3.3:8000/v1", "http://gpu.internal:8000/v1", "http://u:p@10.0.0.5/v1",
+                    "http://127.0.0.1:8000/v1", "http://169.254.169.254/v1", "ftp://10.0.0.5/v1",
+                    "http://10.0.0.5/v1?x=1"):
+            with self.subTest(url=url):
+                r = mg.resolve(self.models, {"local_model_base_url": url}, ALL_KEYS)
+                self.assertIn("local_model_base_url", r["local-qwen"]["error"])
+                self.assertIsNone(r["local-qwen"]["ip"])
+
+    def test_env_file(self):
+        text = mg.env_file({"master_key": "m" * 20, "client_key": "c" * 20, "openai_api_key": "sk-proj-abc_DEF-123"})
+        self.assertIn("LITELLM_MASTER_KEY=" + "m" * 20, text)
+        self.assertIn("RA_GATEWAY_CLIENT_KEY=" + "c" * 20, text)
+        self.assertIn("OPENAI_API_KEY=sk-proj-abc_DEF-123", text)
+        with self.assertRaises(mg.GatewayError):
+            mg.env_file({"openai_api_key": "has space in it"})
+
+
+class Files(unittest.TestCase):
+    """write_runtime() as install calls it, in temp dirs (as a non-root user: no chown, same modes)."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.tmp)])
+        for name, value in (("SECRETS", self.tmp / "secrets/model-gateway"), ("CONF_DIR", self.tmp / "etc/ra-gateway"),
+                            ("CLIENT_FILE", self.tmp / "etc/remote-agent/model-gateway.json")):
+            p = mock.patch.object(mg, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        (self.tmp / "etc/remote-agent").mkdir(parents=True)
+        (self.tmp / "secrets").mkdir(mode=0o700)
+
+    def test_permissions_and_no_key_leaks(self):
+        mg.SECRETS.mkdir(mode=0o700)
+        mg.write_secret("openai_api_key", "sk-proj-SECRETVALUE123")
+        resolved, changed = mg.write_runtime(SETTINGS_ON, ROOT / "host")
+        self.assertTrue(changed)
+        self.assertEqual(mode(mg.SECRETS), 0o700)
+        for name in ("openai_api_key", "master_key", "client_key", "gateway.env"):
+            self.assertEqual(mode(mg.SECRETS / name), 0o600, name)
+        self.assertEqual(mode(mg.CONF_DIR), 0o750)
+        for name in ("config.yaml", "aliases.json", "egress.json"):
+            self.assertEqual(mode(mg.CONF_DIR / name), 0o640, name)
+            self.assertNotIn("SECRETVALUE", (mg.CONF_DIR / name).read_text())
+        self.assertEqual(mode(mg.CLIENT_FILE), 0o640)
+        doc = json.loads(mg.CLIENT_FILE.read_text())
+        self.assertNotIn("SECRETVALUE", mg.CLIENT_FILE.read_text())
+        self.assertEqual(doc["base_url"], "http://127.0.0.1:39200/v1")
+        self.assertEqual(doc["api_key"], (mg.SECRETS / "client_key").read_text().strip())
+        self.assertNotEqual(doc["api_key"], (mg.SECRETS / "master_key").read_text().strip())
+        self.assertIsNone(doc["aliases"]["luna"])
+        self.assertIn("vllm_api_key", doc["aliases"]["local-qwen"])
+        self.assertIn("OPENAI_API_KEY=sk-proj-SECRETVALUE123", (mg.SECRETS / "gateway.env").read_text())
+        self.assertEqual(json.loads((mg.CONF_DIR / "egress.json").read_text()),
+                         {"port": 39201, "hosts": ["api.openai.com"]})
+        # Same inputs: nothing changes, the generated keys stay.
+        key = doc["api_key"]
+        _, changed = mg.write_runtime(SETTINGS_ON, ROOT / "host")
+        self.assertFalse(changed)
+        self.assertEqual(json.loads(mg.CLIENT_FILE.read_text())["api_key"], key)
+
+    def test_store_secret_roundtrip(self):
+        peer_private, peer_public = sealed.keypair()
+        _, host_public = mg.transfer_private(mg.SECRETS)
+        self.assertEqual(mode(mg.SECRETS / mg.TRANSFER), 0o600)
+        key = sealed.shared(peer_private, host_public, mg.SEAL_DOMAIN)
+        blob = sealed.seal(key, mg.SEAL_DOMAIN, "openai_api_key", b"sk-proj-abc123456\n")
+        self.assertEqual(mg.store_secret("openai_api_key", peer_public, blob, ROOT / "host", mg.SECRETS),
+                         "openai_api_key")
+        self.assertEqual((mg.SECRETS / "openai_api_key").read_text(), "sk-proj-abc123456\n")
+        self.assertEqual(mode(mg.SECRETS / "openai_api_key"), 0o600)
+        self.assertFalse((mg.SECRETS / mg.TRANSFER).exists())  # one transfer key per upload
+
+    def test_store_secret_refusals(self):
+        peer_private, peer_public = sealed.keypair()
+        _, host_public = mg.transfer_private(mg.SECRETS)
+        key = sealed.shared(peer_private, host_public, mg.SEAL_DOMAIN)
+        with self.assertRaises(mg.GatewayError):  # not a key the aliases use
+            mg.store_secret("master_key", peer_public, sealed.seal(key, mg.SEAL_DOMAIN, "master_key", b"x" * 20),
+                            ROOT / "host", mg.SECRETS)
+        with self.assertRaises(Refused):  # sealed for another name
+            mg.store_secret("openai_api_key", peer_public,
+                            sealed.seal(key, mg.SEAL_DOMAIN, "vllm_api_key", b"x" * 20), ROOT / "host", mg.SECRETS)
+        with self.assertRaises(mg.GatewayError):  # not key-shaped
+            mg.store_secret("openai_api_key", peer_public,
+                            sealed.seal(key, mg.SEAL_DOMAIN, "openai_api_key", b"two words"), ROOT / "host",
+                            mg.SECRETS)
+        self.assertFalse((mg.SECRETS / "openai_api_key").exists())
+
+    def test_cmd_secret_records_activity_and_trace(self):
+        peer_private, peer_public = sealed.keypair()
+        _, host_public = mg.transfer_private(mg.SECRETS)
+        key = sealed.shared(peer_private, host_public, mg.SEAL_DOMAIN)
+        blob = sealed.seal(key, mg.SEAL_DOMAIN, "openai_api_key", b"sk-proj-abc123456")
+        with mock.patch.object(mg, "need_root"), mock.patch.object(mg, "RA_ROOT", ROOT / "host"), \
+                mock.patch.object(mg.host_config, "settings", return_value={}), \
+                mock.patch("builtins.print"):
+            self.assertEqual(mg.cmd_secret("openai_api_key", peer_public, blob), 0)
+            self.assertEqual(mg.cmd_secret("openai_api_key", peer_public, "bm90IGEgYmxvYg=="), 3)
+        events = [e for e in activity.read_local(activity.parse_since("1d")) if e["source"] == "gateway"]
+        self.assertEqual([(e["action"], e["outcome"], e["actor"]) for e in events[-2:]],
+                         [("secret", "done", "owner"), ("secret", "refused", "owner")])
+        self.assertEqual(events[-2]["details"], {"name": "openai_api_key"})
+        self.assertNotIn("sk-proj", json.dumps(events))
+        actions = [json.loads(line) for f in pathlib.Path(support.TRACES, "actions").glob("*.jsonl")
+                   for line in f.read_text().splitlines()]
+        mine = [a for a in actions if a["tool"] == "model-gateway"]
+        self.assertEqual([a["outcome"] for a in mine[-2:]], ["ok", "refused"])
+        self.assertEqual(mine[-1]["meta"], {"name": "openai_api_key"})
+        self.assertNotIn("sk-proj", json.dumps(mine))
+
+
+class Hooks(unittest.TestCase):
+    ALIASES = {"luna": {"backend": "openai", "cost_per_mtok": [0.1, 0.5], "error": None},
+               "local-qwen": {"backend": "vllm", "cost_per_mtok": [0, 0], "error": "not configured"}}
+
+    def test_key_and_routes(self):
+        self.assertTrue(gateway_hooks.key_ok("Bearer abc123", "abc123"))
+        self.assertTrue(gateway_hooks.key_ok("abc123", "abc123"))
+        for k in ("Bearer abc124", "", None, "master"):
+            self.assertFalse(gateway_hooks.key_ok(k, "abc123"))
+        self.assertFalse(gateway_hooks.key_ok("anything", ""))  # no client key configured: nothing gets in
+        for path in ("/v1/chat/completions", "/chat/completions", "/v1/responses", "/v1/models"):
+            self.assertTrue(gateway_hooks.route_ok(path))
+        for path in ("/key/generate", "/model/info", "/config/update", "/ui", "/spend/logs", "/v1/files", ""):
+            self.assertFalse(gateway_hooks.route_ok(path))
+
+    def test_alias_refusals(self):
+        self.assertIsNone(gateway_hooks.alias_refusal("luna", self.ALIASES))
+        self.assertEqual(gateway_hooks.alias_refusal("local-qwen", self.ALIASES)[:2], (503, "not_set_up"))
+        self.assertIn("not configured", gateway_hooks.alias_refusal("local-qwen", self.ALIASES)[2])
+        self.assertEqual(gateway_hooks.alias_refusal("gpt-4o", self.ALIASES)[:2], (400, "unknown_alias"))
+
+    def test_success_event_is_metadata_only(self):
+        slo = {"model_group": "luna", "custom_llm_provider": "openai", "call_type": "acompletion", "stream": True,
+               "prompt_tokens": 1000, "completion_tokens": 200, "startTime": 100.0, "endTime": 101.5,
+               "completionStartTime": 100.25, "status": "success", "messages": [{"content": "PROMPT-TEXT"}],
+               "response": {"choices": [{"message": {"content": "COMPLETION-TEXT"}}]},
+               "api_base": "https://api.openai.com/v1", "metadata": {"user_api_key_hash": "HASH"}}
+        ev = gateway_hooks.call_event(slo, True, self.ALIASES, "t_0123456789abcdef")
+        self.assertEqual(ev["alias"], "luna")
+        self.assertEqual(ev["backend"], "openai")
+        self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200})
+        self.assertEqual((ev["latency_ms"], ev["ttft_ms"]), (1500, 250))
+        self.assertAlmostEqual(ev["cost_usd"], (1000 * 0.1 + 200 * 0.5) / 1e6)
+        self.assertEqual((ev["outcome"], ev["status"], ev["trace_id"]), ("ok", 200, "t_0123456789abcdef"))
+        text = json.dumps(ev)
+        for leak in ("PROMPT-TEXT", "COMPLETION-TEXT", "api.openai.com", "HASH"):
+            self.assertNotIn(leak, text)
+
+    def test_failure_event_reason_codes(self):
+        def fail(**err):
+            slo = {"model_group": "luna", "prompt_tokens": 0, "completion_tokens": 0, "error_information": err}
+            return gateway_hooks.call_event(slo, False, self.ALIASES, "not-a-trace-id")
+        ev = fail(error_code="401", error_class="AuthenticationError", llm_provider="openai",
+                  error_message="Incorrect API key provided: sk-...", normalized_error="401_AUTHENTICATION_FAILED")
+        self.assertEqual((ev["outcome"], ev["reason"], ev["status"], ev["trace_id"]),
+                         ("error", "backend_auth", 401, None))
+        self.assertNotIn("Incorrect", json.dumps(ev))
+        self.assertEqual(fail(error_code="500", llm_provider="openai",
+                              normalized_error="500_PROVIDER_CONNECTION_ERROR")["reason"], "unreachable")
+        self.assertEqual(fail(error_code="", error_class="ValueError", llm_provider="")["reason"], "rejected")
+        self.assertEqual(fail(error_code="429", llm_provider="openai")["reason"], "rate_limit")
+
+    def test_own_refusals_not_logged_twice(self):
+        self.assertTrue(gateway_hooks.ours({"error_class": "HTTPException",
+                                            "error_message": "401: {'error': 'x', 'by': 'ra-gateway'}"}))
+        self.assertFalse(gateway_hooks.ours({"error_class": "HTTPException", "error_message": "401: other"}))
+        self.assertFalse(gateway_hooks.ours(None))
+
+    def test_trace_header(self):
+        self.assertEqual(gateway_hooks.trace_id_from({"X-RA-Trace-Id": "t_0123456789abcdef"}), "t_0123456789abcdef")
+        self.assertIsNone(gateway_hooks.trace_id_from({"x-ra-trace-id": "evil; rm -rf"}))
+        self.assertIsNone(gateway_hooks.trace_id_from(None))
+
+    def test_events_go_to_traces_models(self):
+        ev = gateway_hooks.refusal_event("bad_key", status=401)
+        self.assertTrue(gateway_hooks.write(ev))
+        day = pathlib.Path(support.TRACES, "models", f"{tracing.now():%Y-%m-%d}.jsonl")
+        last = json.loads(day.read_text().splitlines()[-1])
+        self.assertEqual((last["type"], last["writer"], last["outcome"], last["reason"]),
+                         ("model_call", "gateway", "refused", "bad_key"))
+        self.assertTrue(egress.tracing.append("models", egress.refusal_event("evil.example", "not_listed")))
+        last = json.loads(day.read_text().splitlines()[-1])
+        self.assertEqual((last["type"], last["host"], last["reason"]), ("egress", "evil.example", "not_listed"))
+
+    def test_prune_covers_models(self):
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "models").mkdir()
+            old = pathlib.Path(d) / "models/2000-01-01.jsonl"
+            old.write_text("{}\n")
+            self.assertIn(old, tracing.prune(d, keep_days=90))
+
+
+class Status(unittest.TestCase):
+    def test_brief(self):
+        self.assertIsNone(mg.brief({}))
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / "client.json"
+            f.write_text(json.dumps({"aliases": {"local-qwen": "not set", "luna": None}}))
+            with mock.patch.object(mg, "systemctl",
+                                   return_value=subprocess.CompletedProcess([], 0, "active\n", "")):
+                self.assertEqual(mg.brief({"model_gateway": "on"}, f),
+                                 "Model gateway: active, local-qwen (not set up), luna")
+
+    def test_client_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d) / "client.json"
+            f.write_text(json.dumps({"base_url": "http://127.0.0.1:39200/v1", "api_key": "k" * 20}))
+            with mock.patch.object(mg, "CLIENT_FILE", f), mock.patch("builtins.print") as p:
+                self.assertEqual(mg.main(["client-env"]), 0)
+            self.assertEqual([c.args[0] for c in p.call_args_list],
+                             ["RA_GATEWAY_BASE_URL=http://127.0.0.1:39200/v1", "RA_GATEWAY_API_KEY=" + "k" * 20])
+            with mock.patch.object(mg, "CLIENT_FILE", pathlib.Path(d) / "missing"), mock.patch("builtins.print"):
+                self.assertEqual(mg.main(["client-env"]), 1)
+
+
+class Shipping(unittest.TestCase):
+    def test_lock_pins_litellm_with_hashes_and_omits_the_binary(self):
+        text = (ROOT / "host/gateway/requirements.txt").read_text()
+        self.assertIn("\nlitellm==1.112.1 \\\n", text)
+        self.assertIn("# litellm-proxy==1.112.1 omitted", text)
+        self.assertNotIn("\nlitellm-proxy==", text)
+        blocks = [b for b in text.split("\n") if b and b[0].isalnum() and "==" in b]
+        self.assertGreater(len(blocks), 50)
+        for line in blocks:
+            self.assertTrue(line.endswith("\\"), f"{line} has no --hash")
+        pin = json.loads((ROOT / "host/gateway/litellm.json").read_text())
+        self.assertEqual(pin["requirement"], "litellm[proxy]==1.112.1")
+        self.assertEqual(pin["omit"], ["litellm-proxy"])
+
+    def test_units(self):
+        unit = (ROOT / "host/systemd/ra-gateway.service").read_text()
+        for line in ("User=ra-gateway", "IPAddressDeny=any", "IPAddressAllow=localhost",
+                     "EnvironmentFile=/srv/agent/secrets/model-gateway/gateway.env", "LITELLM_TELEMETRY_DISABLED=true",
+                     "LITELLM_OFFLINE_MODE=true", "HTTPS_PROXY=http://127.0.0.1:39201", "TemporaryFileSystem=/srv/agent:ro",
+                     "BindPaths=/srv/agent/traces/models", "NoNewPrivileges=yes"):
+            self.assertIn(line, unit)
+        self.assertNotIn("ExecStart=", unit)  # the drop-in sets it (the pinned build's path)
+        egress_unit = (ROOT / "host/systemd/ra-gateway-egress.service").read_text()
+        self.assertIn("User=ra-gateway-egress", egress_unit)
+        self.assertIn("IPAddressDeny=169.254.169.254/32", egress_unit)
+
+    def test_agentctl_installs_it(self):
+        text = (ROOT / "host/bin/agentctl").read_text()
+        install = text[text.index("cmd_install() {"):text.index("health_check() {")]
+        self.assertIn("ensure_gateway", install)
+        self.assertIn("gateway) cmd_gateway", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

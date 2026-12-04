@@ -1,0 +1,19 @@
+{
+  "_doc": "Model gateway aliases (docs/architecture/model-gateway.md). Harnesses ask for an alias, never a model. backend: a key of BACKENDS in host/lib/gateway/model_gateway.py. model: the backend's model id (model_setting: an agent_settings key that overrides it). key: the secret name (make gateway-secret NAME=...). base_url_setting: the agent_settings key with the backend's URL (self-hosted backends only). cost_per_mtok: USD per million tokens [input, output], for the trace events.",
+  "aliases": {
+    "local-qwen": {
+      "backend": "vllm",
+      "model": "qwen3.6-27b",
+      "model_setting": "local_model_name",
+      "base_url_setting": "local_model_base_url",
+      "key": "vllm_api_key",
+      "cost_per_mtok": [0, 0]
+    },
+    "luna": {
+      "backend": "openai",
+      "model": "gpt-6-luna",
+      "key": "openai_api_key",
+      "cost_per_mtok": [0.10, 0.50]
+    }
+  }
+}
