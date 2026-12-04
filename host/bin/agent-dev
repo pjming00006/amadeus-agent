@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """agent-dev: hand a code change to a background dev job (lib/devjobs/dev_jobs.py).
 
-  agent-dev start --repo NAME --task TEXT [--title TEXT] [--agent NAME] [--account main|alt]
+  agent-dev start --repo NAME --task TEXT [--scope GLOB ...] [--title TEXT] [--agent NAME] [--account main|alt]
   agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT] [--title TEXT] [...]
   agent-dev list
   agent-dev show ID
@@ -11,6 +11,14 @@ NAME is a clone under ~/workspace (e.g. remote-agent). The job runs in
 remote-agent-jobs.service: a dev agent makes the change on a new agent/* branch,
 opens a PR, and a reviewer agent reviews it (up to 3 rounds). Progress and the
 result go to the owner on Telegram. Jobs never merge or deploy.
+
+--scope GLOB (repeatable) declares the files the job expects to change, relative to the repo root
+(`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`; a plain path covers what's under it). Jobs run up to two at a
+time: jobs in different repos always can, jobs in the same repo only when their scopes don't overlap. No
+--scope = the whole repo (it never runs next to another job of that repo). The runner widens a lease to files
+outside it that no other running job holds, and pauses the job when another one holds them; a wrong guess
+costs waiting, never a conflict (lib/devjobs/dev_job_leases.py). agent-dev list shows leases and why a queued
+job waits.
 
 --continue picks up an existing PR (number, e.g. 49 or #49) or agent/* branch, e.g. one whose job
 timed out: the job works on that branch and PR and starts with a review of the branch tip. --task
@@ -36,6 +44,7 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import accounts  # noqa: E402
 from devjobs import dev_jobs as dj  # noqa: E402
+from devjobs import dev_job_leases as leases  # noqa: E402
 import host_config  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
@@ -73,12 +82,23 @@ def cmd_start(a):
             sys.exit(f"error: no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
     elif not task:
         sys.exit("error: --task is required (or --continue an existing PR or branch)")
+    try:
+        scope = sorted({leases.normalize(g) for g in a.scope}) if a.scope else None
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+    if scope and leases.WHOLE_REPO in scope:
+        scope = None  # "**" is the default
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
-                     continues=cont)
+                     continues=cont, scope=scope)  # scope is signed with the rest of the record
     job_id = job["id"]
     dj.queue_job(job)  # root signs it (refused in a read-only turn); the runner runs only signed jobs
-    ahead = dj.jobs_ahead(dj.list_jobs(), job_id)  # the running job + those before it in the queue order
-    where = f"{len(ahead)} job(s) ahead" if ahead else "starts within seconds"
+    jobs = dj.list_jobs()
+    ahead = dj.jobs_ahead(jobs, job_id)  # the running jobs + those before it in the queue order
+    start, waits = dj.startable(jobs, leases.mem_available_mb())
+    if any(j["id"] == job_id for j in start):
+        where = "starts within seconds"
+    else:
+        where = f"{len(ahead)} job(s) ahead" + (f"; waits: {waits[job_id]}" if waits.get(job_id) else "")
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
     print(f"queued job {job_id}{what} on {accounts.label(agent, account)} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
 
@@ -92,6 +112,8 @@ def main():
                                    "the earlier job's task)")
     s.add_argument("--continue", dest="continue_ref", metavar="PR_OR_BRANCH",
                    help="continue an existing PR (number) or agent/* branch instead of starting a new one")
+    s.add_argument("--scope", action="append", metavar="GLOB",
+                   help="files the job expects to change (repeatable; default: the whole repo)")
     s.add_argument("--title", help="short PR title")
     s.add_argument("--agent", help="provider to use (default: the host's provider)")
     s.add_argument("--account", choices=accounts.ACCOUNTS,

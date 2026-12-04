@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import accounts  # same directory
 import host_config  # same directory
+from devjobs.dev_job_leases import WHOLE_REPO, lease_of, scope_of, short_lease
 from devjobs.dev_job_recovery import continues_label
 from chat.telegram_format import compact_duration, shorten
 
@@ -14,6 +15,9 @@ MAX_ROUNDS = 3  # review rounds per job (dev_jobs.MAX_ROUNDS is this)
 # "HH:MM" today and "MM/DD HH:MM" on other days (per timestamp): queued "15:20", running "14:44 → started 16:20",
 # finished "14:44 → 16:12" (queued → ended). Running first, then queued (queue order), then finished, newest
 # finish first. Durations compact: "waiting 1h22m" (queued), "running 21m", "ran 38m" (start to end).
+# Parallel jobs (lib/devjobs/dev_job_leases.py): a running job's card shows its lease ("Lease: whole repo"), and
+# "Paused: …" while it waits for another job; a queued job's card says why it waits ("Waits: lease overlap with
+# m1lke7 in remote-agent", "Waits: memory (…)") and its declared scope when it has one.
 
 JOB_EMOJI = {"running": "▶️", "queued": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
 VERDICT_WORDS = {"approve": "review approved", "changes": "findings left", "clean": "merges cleanly"}
@@ -45,7 +49,8 @@ def job_state(job, now, position=None):
     ran = compact_duration((finished - started).total_seconds()) if started and finished else None
     if status == "running":
         so_far = compact_duration((now - started).total_seconds()) if started else None
-        state = f"running {so_far}" if so_far else "running"
+        word = "paused" if job.get("waiting") else "running"
+        state = f"{word} {so_far}" if so_far else word
         if job.get("round"):
             state += f" · review {job['round']}/{MAX_ROUNDS}"
         return state
@@ -93,6 +98,8 @@ def job_times(job, now, zone):
 def job_emoji(job):
     if job.get("status") == "done" and job.get("verdict") not in (None, "approve", "clean"):
         return "⚠️"  # done, but with findings left or needing the owner
+    if job.get("status") == "running" and job.get("waiting"):
+        return "⏸️"  # paused until another job ends (lib/devjobs/dev_job_leases.py)
     return JOB_EMOJI.get(job.get("status"), "❓")
 
 
@@ -101,7 +108,8 @@ def job_title(job):
     return shorten(job.get("title") or (job.get("task") or "").strip().split("\n", 1)[0] or "(no title)")
 
 
-def job_card(job, now=None, tz_name=None, position=None):
+def job_card(job, now=None, tz_name=None, position=None, waits=None):
+    """One card; waits: why a queued job can't start yet (dev_jobs.startable)."""
     now = now or datetime.now(timezone.utc)
     times = job_times(job, now, host_config.zone(tz_name or host_config.DEFAULT_TZ))
     head = f"{job_emoji(job)} {times} ·" if times else job_emoji(job)
@@ -112,6 +120,15 @@ def job_card(job, now=None, tz_name=None, position=None):
     if job.get("continues"):
         line += f" · continues {continues_label(job['continues'])}"
     lines = [line, f"  {job_title(job)}"]
+    if job.get("status") == "running":
+        lines.append(f"  Lease: {short_lease(lease_of(job))}")
+        if job.get("waiting"):
+            lines.append(f"  Paused: waits for {job['waiting'].get('for')}: {job['waiting'].get('reason')}")
+    elif job.get("status") == "queued":
+        if WHOLE_REPO not in scope_of(job):
+            lines.append(f"  Scope: {short_lease(scope_of(job))}")
+        if waits:
+            lines.append(f"  Waits: {waits}")
     if job.get("pr_url"):
         lines.append(f"  PR #{job['pr_number']} · {job['pr_url']}" if job.get("pr_number") else f"  {job['pr_url']}")
     elif job.get("compare_url"):

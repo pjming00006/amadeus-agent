@@ -1,0 +1,592 @@
+"""Parallel dev jobs on file-scope leases (host/lib/devjobs/dev_job_leases.py, dev_jobs.main()).
+
+- glob overlap (conservative) and coverage of changed files
+- scheduler: same repo overlapping / disjoint, different repos, memory gate, sync priority, no head-of-line
+  blocking, dev_jobs_parallel = 1 is one job at a time
+- the runner's lease check: widen to unheld files, pause while another running job holds them (then resume with
+  a sync), never wait for a job that waits for this one; early merge-tree pause requests
+- per-job running markers: dev_jobs, /host, agentctl (idle check, deploy) and ra-sleep see any running job
+- the worker: two jobs at once, and the restart after a deploy waits until no job runs
+- agent-dev --scope is stored in the signed record; /jobs shows leases and why a queued job waits
+"""
+
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+import support
+
+support.stub_boto3()
+from devjobs import dev_job_leases as leases  # noqa: E402
+from devjobs import dev_jobs  # noqa: E402
+from tracing import turn_record  # noqa: E402
+
+
+def job(jid, status="queued", created="2026-12-04T01:00:00Z", repo="ra", **kw):
+    return {"id": jid, "status": status, "created": created, "repo": repo, "title": f"title {jid}", "task": "t",
+            "agent": "claude", "account": "main", **kw}
+
+
+def ids(jobs):
+    return [j["id"] for j in jobs]
+
+
+def lease_events():
+    out = []
+    for p in sorted((pathlib.Path(support.TRACES) / "turns").glob("*.jsonl")):
+        out += [e for e in map(json.loads, p.read_text().splitlines()) if e.get("action") == "dev_job.lease"]
+    return out
+
+
+class GlobTest(unittest.TestCase):
+    def test_overlap(self):
+        yes = [("**", "a.py"), ("host/lib/**", "host/lib/devjobs/dev_jobs.py"), ("host/lib", "host/lib/x.py"),
+               ("host/*/x.py", "host/lib/*.py"), ("docs/*.md", "docs/STYLE.md"), ("a/**/z", "a/b/c/z"),
+               ("**/test_*.py", "tests/test_x.py"), ("host/lib/*.py", "host/**"), ("a*b", "ab*"),
+               ("x/[ab].py", "x/a.py"), ("a/**", "**/b")]
+        no = [("host/lib/**", "docs/**"), ("docs/*.md", "docs/setup/x.md"), ("a.py", "b.py"),
+              ("host/lib/a.py", "host/lib/b.py"), ("tests/*.py", "tests/*.sh"), ("x/a*", "x/b*"),
+              ("host/lib", "host/library.py")]
+        for a, b in yes:
+            self.assertTrue(leases.globs_overlap(a, b), (a, b))
+            self.assertTrue(leases.globs_overlap(b, a), (b, a))
+        for a, b in no:
+            self.assertFalse(leases.globs_overlap(a, b), (a, b))
+            self.assertFalse(leases.globs_overlap(b, a), (b, a))
+
+    def test_covers(self):
+        self.assertTrue(leases.covers(["host/lib/**"], "host/lib/devjobs/dev_jobs.py"))
+        self.assertTrue(leases.covers(["host/lib"], "host/lib/x.py"))
+        self.assertTrue(leases.covers(["host/lib"], "host/lib"))
+        self.assertTrue(leases.covers(["docs/*.md"], "docs/STYLE.md"))
+        self.assertFalse(leases.covers(["docs/*.md"], "docs/setup/dev-jobs.md"))
+        self.assertTrue(leases.covers(["**"], "anything/at/all"))
+        self.assertFalse(leases.covers(["a.py"], "b.py"))
+
+    def test_normalize(self):
+        self.assertEqual(leases.normalize("./host//lib/"), "host/lib/**")
+        self.assertEqual(leases.normalize("/docs/*.md"), "docs/*.md")
+        for bad in ("", "  ", "../x", "a/../b"):
+            with self.assertRaises(ValueError):
+                leases.normalize(bad)
+
+    def test_short_lease(self):
+        self.assertEqual(leases.short_lease(["**"]), "whole repo")
+        self.assertEqual(leases.short_lease(["a", "b", "c", "d", "e"]), "a, b, c (+2)")
+
+
+class ScheduleTest(unittest.TestCase):
+    def schedule(self, queued, running, limit=2, mem=4000):
+        return leases.schedule(queued, running, limit, mem, 1200)
+
+    def test_same_repo_overlapping_waits(self):
+        run = job("run001", "running", lease=["host/lib/**"])
+        start, waits = self.schedule([job("q1", scope=["host/lib/devjobs/*.py"])], [run])
+        self.assertEqual(start, [])
+        self.assertEqual(waits, {"q1": "lease overlap with run001 in ra"})
+
+    def test_whole_repo_never_runs_next_to_the_same_repo(self):
+        run = job("run001", "running", lease=["docs/**"])
+        _, waits = self.schedule([job("q1")], [run])
+        self.assertIn("lease overlap", waits["q1"])
+
+    def test_same_repo_disjoint_starts(self):
+        run = job("run001", "running", lease=["host/lib/**"])
+        start, waits = self.schedule([job("q1", scope=["docs/**"])], [run])
+        self.assertEqual((ids(start), waits), (["q1"], {}))
+
+    def test_different_repos_always_start(self):
+        run = job("run001", "running")  # whole repo "ra"
+        start, _ = self.schedule([job("q1", repo="personalAccounting")], [run])
+        self.assertEqual(ids(start), ["q1"])
+
+    def test_memory_gate_only_for_a_second_job(self):
+        q = job("q1", repo="other")
+        _, waits = self.schedule([q], [job("run001", "running")], mem=800)
+        self.assertEqual(waits["q1"], "memory (800 MB free, needs 1200 MB)")
+        _, waits = self.schedule([q], [job("run001", "running")], mem=None)
+        self.assertIn("memory", waits["q1"])
+        start, _ = self.schedule([q], [], mem=100)  # nothing running: no gate
+        self.assertEqual(ids(start), ["q1"])
+
+    def test_limit(self):
+        running = [job("r1", "running", repo="a"), job("r2", "running", repo="b")]
+        _, waits = self.schedule([job("q1", repo="c")], running)
+        self.assertEqual(waits["q1"], "2 jobs running (limit 2)")
+
+    def test_parallel_1_is_one_at_a_time(self):
+        queued = dev_jobs.queue_order([job("n1", created="1"), job("s1", created="2", sync=True),
+                                       job("o1", created="3", repo="other")])
+        start, waits = leases.schedule(queued, [], 1, 4000, 1200)
+        self.assertEqual(ids(start), ["s1"])  # sync first, and only one
+        self.assertEqual(waits, {"n1": "a job is running", "o1": "a job is running"})
+        _, waits = leases.schedule(queued, [job("x", "running", repo="zzz")], 1, 4000, 1200)
+        self.assertEqual(set(waits), {"s1", "n1", "o1"})
+
+    def test_sync_priority_and_no_head_of_line_blocking(self):
+        run = job("run001", "running", lease=["host/**"])
+        queued = dev_jobs.queue_order([
+            job("old001", created="2026-12-04T00:00:00Z", scope=["host/lib/x.py"]),  # blocked by run001
+            job("new001", created="2026-12-04T00:30:00Z", scope=["docs/**"]),  # can start
+            job("sync01", created="2026-12-04T00:40:00Z", sync=True, scope=["host/bin/agent-dev"]),  # blocked
+        ])
+        self.assertEqual(ids(queued), ["sync01", "old001", "new001"])
+        start, waits = self.schedule(queued, [run])
+        self.assertEqual(ids(start), ["new001"])
+        self.assertEqual(set(waits), {"sync01", "old001"})
+        # run001 ends: the sync job goes first, then old001 keeps its place ahead of the newer job.
+        start, waits = self.schedule(queued, [], limit=2)
+        self.assertEqual(ids(start), ["sync01", "old001"])
+        self.assertEqual(waits, {"new001": "2 jobs running (limit 2)"})
+
+
+class FakeLeaseRunner(leases.LeaseSteps):
+    """LeaseSteps with a job store in a dict and git diff from self.changed."""
+
+    def __init__(self, me, store, changed):
+        self.job, self.store, self.changed = me, store, changed
+        self.notes, self.told, self.synced, self.deadline = [], [], 0, 100.0
+        self.dev_dir, self.base_ref = "/wt", "origin/main"
+        store[me["id"]] = me
+
+    def _git(self, cwd, *args, check=True):
+        assert args[:2] == ("diff", "--name-only")
+        return "\n".join(self.changed)
+
+    def _list_jobs(self):
+        return list(self.store.values())
+
+    def _load_job(self, jid):
+        return self.store[jid]
+
+    def note(self, msg):
+        self.notes.append(msg)
+
+    def tell(self, title, *lines, emoji=""):
+        self.told.append(title)
+
+    def update(self, **kw):
+        self.job.update(kw)
+
+    def check_cancel(self):
+        pass
+
+    def refresh_conflicts(self):
+        self.synced += 1
+        return []
+
+    def sync_turn(self, conflicts, rnd):
+        raise AssertionError("no conflicts here")
+
+
+class LeaseCheckTest(unittest.TestCase):
+    def setUp(self):
+        leases.PAUSES.clear()
+        self.addCleanup(leases.PAUSES.clear)
+
+    def test_widens_to_files_no_one_holds(self):
+        store = {}
+        r = FakeLeaseRunner(job("me0001", "running", lease=["host/lib/**"]), store, ["host/lib/a.py", "docs/x.md"])
+        store["oth001"] = job("oth001", "running", lease=["tests/**"])
+        store["far001"] = job("far001", "running", repo="other", lease=["**"])  # another repo never holds
+        self.assertFalse(r.lease_check("push"))
+        self.assertEqual(r.job["lease"], ["host/lib/**", "docs/x.md"])
+        self.assertIn("lease widened by 1 file(s)", r.notes[-1])
+        e = lease_events()[-1]
+        self.assertEqual((e["reason"], e["meta"]["files"], e["meta"]["stage"]), ("widen", 1, "push"))
+        self.assertNotIn("docs/x.md", json.dumps(e))  # metadata only
+
+    def test_pauses_while_another_job_holds_files_then_resumes_with_a_sync(self):
+        store = {}
+        r = FakeLeaseRunner(job("me0001", "running", lease=["host/lib/**"]), store, ["tests/test_x.py"])
+        holder = store["oth001"] = job("oth001", "running", lease=["tests/**"])
+        seen = []
+
+        def sleep(_):  # the holder ends while we wait
+            seen.append(dict(r.job.get("waiting") or {}))
+            holder["status"] = "done"
+
+        with mock.patch.object(leases.time, "sleep", sleep):
+            self.assertTrue(r.lease_check("push"))
+        self.assertEqual(seen[0]["for"], "oth001")
+        self.assertIn("tests/test_x.py", seen[0]["reason"])
+        self.assertNotIn("waiting", r.job)
+        self.assertEqual(r.told, ["paused", "resumed"])
+        self.assertEqual(r.synced, 1)  # synced with the fresh default branch after the pause
+        self.assertEqual(r.job["lease"], ["host/lib/**", "tests/test_x.py"])  # then widened: no one holds it now
+        reasons = [e["reason"] for e in lease_events()[-3:]]
+        self.assertEqual(reasons, ["pause", "resume", "widen"])
+        self.assertGreater(r.deadline, 100.0 - 1e-9)
+
+    def test_never_waits_for_a_job_that_waits_for_it(self):
+        store = {}
+        r = FakeLeaseRunner(job("me0001", "running", lease=["host/**"]), store, ["tests/a.py"])
+        store["oth001"] = job("oth001", "running", lease=["tests/**"], waiting={"for": "me0001", "reason": "x"})
+        with mock.patch.object(leases.time, "sleep", side_effect=AssertionError("waited")):
+            self.assertFalse(r.lease_check("sync"))
+        self.assertIn("tests/a.py", r.job["lease"])
+        self.assertTrue(leases.waits_on("me0001", "oth001", list(store.values())))
+
+    def test_early_pause_request(self):
+        store = {}
+        r = FakeLeaseRunner(job("young1", "running", lease=["docs/**"]), store, [])
+        older = store["old001"] = job("old001", "running", lease=["host/**"])
+        leases.request_pause("young1", "old001", "early_conflict")
+
+        def sleep(_):
+            older["status"] = "done"
+
+        with mock.patch.object(leases.time, "sleep", sleep):
+            self.assertTrue(r.lease_check("sync"))
+        self.assertEqual(r.told, ["paused", "resumed"])
+        self.assertIsNone(leases.take_pause("young1"))
+
+    def test_early_conflicts_pairs_same_repo_branches_only(self):
+        running = [job("b00001", "running", started="2", branch="agent/b"),
+                   job("a00001", "running", started="1", branch="agent/a"),
+                   job("c00001", "running", started="0", branch="agent/c", repo="other")]
+        calls = []
+
+        def conflicts(repo_dir, a, b):
+            calls.append((a, b))
+            return ["x.py"]
+
+        pairs = leases.early_conflicts(running, lambda j: "/clone", conflicts)
+        self.assertEqual(calls, [("refs/heads/agent/a", "refs/heads/agent/b")])
+        self.assertEqual([(o["id"], y["id"], n) for o, y, n in pairs], [("a00001", "b00001", 1)])
+
+
+class GitLockTest(unittest.TestCase):
+    def test_exclusive_across_threads(self):
+        name = f"test-{id(self)}"
+        self.addCleanup(lambda: pathlib.Path(leases.GIT_LOCK.format(name)).unlink(missing_ok=True))
+        with leases.git_lock(name):
+            with self.assertRaises(TimeoutError):
+                with leases.git_lock(name, wait=0.3):
+                    pass
+        with leases.git_lock(name, wait=0.3):
+            pass
+
+    def test_only_shared_git_writes_lock(self):
+        self.assertTrue(leases.needs_git_lock(("fetch", "--quiet", "origin")))
+        self.assertTrue(leases.needs_git_lock(("worktree", "add")))
+        self.assertFalse(leases.needs_git_lock(("diff", "--name-only")))
+
+
+class JobsDirTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        for name, value in (("JOBS_DIR", self.tmp / "jobs"), ("WORKSPACE", self.tmp / "workspace")):
+            p = mock.patch.object(dev_jobs, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        (self.tmp / "jobs").mkdir()
+        p = mock.patch("host_config.default_agent", return_value="claude")
+        p.start()
+        self.addCleanup(p.stop)
+        leases.PAUSES.clear()
+
+
+class MarkerTest(JobsDirTest):
+    def shell_fn(self, script, name, call):
+        text = (support.ROOT / script).read_text()
+        body = text[text.index(f"{name}() {{"):]
+        body = body[:body.index("\n}\n") + 3]
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\nJOBS_DIR={self.tmp}/jobs\n{body}\n{call}"],
+                              capture_output=True, text=True)
+
+    def test_one_marker_per_running_job(self):
+        jobs_dir = self.tmp / "jobs"
+        self.assertEqual(dev_jobs.active_ids(), [])
+        leases.mark_active(jobs_dir, "aaaaaa")
+        leases.mark_active(jobs_dir, "bbbbbb")
+        self.assertEqual(dev_jobs.active_ids(), ["aaaaaa", "bbbbbb"])
+        leases.unmark_active(jobs_dir, "aaaaaa")
+        self.assertEqual(dev_jobs.active_ids(), ["bbbbbb"])
+        import host_status
+        dev_jobs.save_job(job("bbbbbb", "running"))
+        text, busy = host_status.jobs_line()
+        self.assertTrue(busy)
+        self.assertIn("1 running", text)
+        leases.clear_active(jobs_dir)
+        self.assertEqual(dev_jobs.active_ids(), [])
+
+    def test_shell_readers_see_any_running_job(self):
+        jobs_dir = self.tmp / "jobs"
+        for script, name in (("host/bin/agentctl", "running_jobs"), ("host/bin/ra-sleep", "jobs_running")):
+            leases.clear_active(jobs_dir)
+            self.assertEqual(self.shell_fn(script, name, name).returncode, 1, script)
+            leases.mark_active(jobs_dir, "aaaaaa")
+            leases.mark_active(jobs_dir, "bbbbbb")
+            r = self.shell_fn(script, name, name)
+            self.assertEqual(r.returncode, 0, (script, r.stderr))
+            leases.clear_active(jobs_dir)
+            (jobs_dir / "ACTIVE").write_text("cccccc")  # a worker from before parallel jobs
+            self.assertEqual(self.shell_fn(script, name, name).returncode, 0, script)
+        leases.clear_active(jobs_dir)
+        leases.mark_active(jobs_dir, "aaaaaa")
+        leases.mark_active(jobs_dir, "bbbbbb")
+        self.assertEqual(self.shell_fn("host/bin/agentctl", "running_jobs", "running_jobs").stdout.strip(),
+                         "aaaaaa bbbbbb")
+
+    def test_idle_check_deploy_and_ra_sleep_use_the_markers(self):
+        agentctl = (support.ROOT / "host/bin/agentctl").read_text()
+        idle = agentctl[agentctl.index("cmd_idle_check() {"):]
+        self.assertIn("if running_jobs >/dev/null; then last=$now; busy=1; fi", idle[:idle.index("\n}\n")])
+        self.assertIn('if jobs=$(running_jobs) && systemctl is-active --quiet "$JOBS_UNIT"; then', agentctl)
+        self.assertNotIn("JOBS_ACTIVE", agentctl)
+        sleep = (support.ROOT / "host/bin/ra-sleep").read_text()
+        self.assertIn('jobs_running && systemctl is-active --quiet "$JOBS_UNIT"', sleep)
+        self.assertNotIn("cat ", sleep[sleep.index("jobs_running() {"):sleep.index("jobs_running() {") + 300])
+
+
+class Stop(Exception):
+    pass
+
+
+class WorkerTest(JobsDirTest):
+    """dev_jobs.main() with fake threads: each job runs until the test lets it end."""
+
+    def run_main(self, steps, parallel=2, mem=4000, hashes=None):
+        """steps(n, threads): called at every worker sleep; raise Stop to end."""
+        threads = {}
+        hashes = iter(hashes or [])
+
+        class FakeThread:
+            def __init__(self, j):
+                self.job, self.done = j, False
+
+            def is_alive(self):
+                return not self.done
+
+        def spawn(j, tg, chat):
+            threads[j["id"]] = FakeThread(j)
+            return threads[j["id"]]
+
+        n = [0]
+
+        def sleep(_):
+            n[0] += 1
+            steps(n[0], threads)
+
+        def finish(jid):
+            t = threads[jid]
+            t.job.update(status="done")
+            dev_jobs.save_job(t.job)
+            t.done = True
+
+        self.finish = finish
+        code = mock.Mock(side_effect=lambda: next(hashes, "same"))
+        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram", lambda: (None, None)), \
+                mock.patch.object(dev_jobs, "code_hash", code), \
+                mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
+                mock.patch.object(leases, "max_parallel", lambda cfg=None: parallel), \
+                mock.patch.object(leases, "mem_available_mb", lambda path=None: mem), \
+                mock.patch.object(leases, "START_GAP", 0), \
+                mock.patch.object(dev_jobs.time, "sleep", sleep):
+            try:
+                return dev_jobs.main(), threads
+            except Stop:
+                return None, threads
+
+    def test_two_repos_run_at_once_and_overlapping_scope_waits(self):
+        dev_jobs.save_job(job("ra0001", created="2026-12-04T01:00:00Z", scope=["host/lib/**"]))
+        dev_jobs.save_job(job("pa0001", created="2026-12-04T01:01:00Z", repo="personalAccounting"))
+        dev_jobs.save_job(job("ra0002", created="2026-12-04T01:02:00Z", scope=["host/lib/devjobs/**"]))
+        seen = {}
+
+        def steps(n, threads):
+            if n == 1:
+                seen["running"] = sorted(threads)
+                seen["markers"] = dev_jobs.active_ids()
+                seen["list"] = dev_jobs.jobs_summary("UTC")
+                raise Stop
+
+        self.run_main(steps)
+        self.assertEqual(seen["running"], ["pa0001", "ra0001"])
+        self.assertEqual(seen["markers"], ["pa0001", "ra0001"])
+        self.assertIn("Waits: 2 jobs running (limit 2)", seen["list"])
+        self.assertIn("Lease: host/lib/**", seen["list"])
+        self.assertIn("Scope: host/lib/devjobs/**", seen["list"])
+        self.assertEqual(dev_jobs.load_job("ra0002")["status"], "queued")
+
+    def test_same_repo_overlap_shows_why(self):
+        dev_jobs.save_job(job("ra0001", created="2026-12-04T01:00:00Z", scope=["host/lib/**"]))
+        dev_jobs.save_job(job("ra0002", created="2026-12-04T01:02:00Z", scope=["host/lib/devjobs/x.py"]))
+        seen = {}
+
+        def steps(n, threads):
+            seen.setdefault("running", sorted(threads))
+            seen.setdefault("list", dev_jobs.jobs_summary("UTC"))
+            if n == 1:
+                self.finish("ra0001")
+            if n == 3:
+                seen["after"] = sorted(t for t, th in threads.items() if th.is_alive())
+                raise Stop
+
+        self.run_main(steps)
+        self.assertEqual(seen["running"], ["ra0001"])
+        self.assertIn("Waits: lease overlap with ra0001 in ra", seen["list"])
+        self.assertEqual(seen["after"], ["ra0002"])  # starts once ra0001 ended
+
+    def test_parallel_1_runs_one_job_at_a_time(self):
+        dev_jobs.save_job(job("ra0001", created="2026-12-04T01:00:00Z"))
+        dev_jobs.save_job(job("pa0001", created="2026-12-04T01:01:00Z", repo="personalAccounting"))
+        seen = []
+
+        def steps(n, threads):
+            seen.append(sorted(t for t, th in threads.items() if th.is_alive()))
+            if n == 2:
+                self.finish("ra0001")
+            if n == 4:
+                raise Stop
+
+        self.run_main(steps, parallel=1)
+        self.assertEqual(seen[0], ["ra0001"])
+        self.assertEqual(seen[-1], ["pa0001"])
+
+    def test_restart_after_deploy_waits_for_every_job(self):
+        dev_jobs.save_job(job("ra0001", created="2026-12-04T01:00:00Z"))
+        dev_jobs.save_job(job("pa0001", created="2026-12-04T01:01:00Z", repo="personalAccounting"))
+        dev_jobs.save_job(job("zz0001", created="2026-12-04T01:02:00Z", repo="third"))
+        seen = []
+
+        def steps(n, threads):
+            seen.append(sorted(t for t, th in threads.items() if th.is_alive()))
+            if n == 1:
+                self.finish("ra0001")  # new code is deployed by now: code_hash() differs
+            if n == 3:
+                self.finish("pa0001")
+            if n > 10:
+                raise Stop
+
+        # started_with, then the check after ra0001 ended: new code.
+        result, threads = self.run_main(steps, hashes=["old", "new", "new", "new"])
+        self.assertEqual(result, 0)  # exited for systemd to restart it
+        self.assertEqual(seen[0], ["pa0001", "ra0001"])
+        self.assertEqual(seen[1], ["pa0001"])  # still running: no exit yet, and no new job started
+        self.assertNotIn("zz0001", threads)
+        self.assertEqual(dev_jobs.load_job("zz0001")["status"], "queued")
+
+    def test_restart_mid_job_fails_every_running_job(self):
+        dev_jobs.save_job(job("ra0001", "running", waiting={"for": "pa0001"}))
+        dev_jobs.save_job(job("pa0001", "running", repo="personalAccounting"))
+        leases.mark_active(self.tmp / "jobs", "ra0001")
+
+        def steps(n, threads):
+            raise Stop
+
+        with mock.patch.object(dev_jobs.job_failures, "report"):
+            self.run_main(steps)
+        for jid in ("ra0001", "pa0001"):
+            saved = dev_jobs.load_job(jid)
+            self.assertEqual(saved["status"], "failed")
+            self.assertNotIn("waiting", saved)
+        self.assertEqual(dev_jobs.active_ids(), [])
+
+
+class RunJobLeaseTest(JobsDirTest):
+    def test_claim_sets_lease_marker_and_grant_event(self):
+        j = job("aaaaaa", scope=["docs/**"])
+        dev_jobs.claim(j)
+        saved = dev_jobs.load_job("aaaaaa")
+        self.assertEqual((saved["status"], saved["lease"]), ("running", ["docs/**"]))
+        self.assertEqual(dev_jobs.active_ids(), ["aaaaaa"])
+        dev_jobs.claim(j)  # idempotent
+        self.assertEqual(dev_jobs.load_job("aaaaaa")["started"], saved["started"])
+
+    def test_run_job_releases_its_marker(self):
+        j = job("aaaaaa", scope=["docs/**"])
+        (self.tmp / "jobs/aaaaaa.cancel").touch()
+        (self.tmp / "workspace/ra/.git").mkdir(parents=True)
+        with mock.patch.object(dev_jobs.Runner, "run", side_effect=dev_jobs.Cancelled()):
+            dev_jobs.run_job(j, None, None)
+        self.assertEqual(dev_jobs.load_job("aaaaaa")["status"], "cancelled")
+        self.assertEqual(dev_jobs.active_ids(), [])
+        e = [e for e in lease_events() if e["meta"].get("job_id") == "aaaaaa"]
+        self.assertEqual(e[0]["reason"], "grant")
+        self.assertEqual(e[0]["meta"]["globs"], 1)
+
+    def test_spawn_runs_in_a_thread(self):
+        done = threading.Event()
+        with mock.patch.object(dev_jobs, "run_job", lambda j, tg, chat: done.set()):
+            t = dev_jobs.spawn(job("aaaaaa"), None, None)
+            t.join(5)
+        self.assertTrue(done.is_set())
+
+
+class AgentDevScopeTest(JobsDirTest):
+    def start(self, *extra):
+        (self.tmp / "workspace/ra/.git").mkdir(parents=True, exist_ok=True)
+        agent_dev = support.load_tool("agent-dev")
+        argv = ["agent-dev", "start", "--repo", "ra", "--agent", "claude", "--task", "A change.", *extra]
+        with mock.patch.object(agent_dev.accounts, "logged_in", lambda agent, account, root=None: True), \
+                mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out:
+            agent_dev.main()
+        return out.call_args[0][0], dev_jobs.list_jobs()[-1]
+
+    def test_scope_is_stored_and_signed(self):
+        _, j = self.start("--scope", "host/lib/devjobs/", "--scope", "docs/*.md")
+        self.assertEqual(j["scope"], ["docs/*.md", "host/lib/devjobs/**"])
+        ok, _, _ = turn_record.check_job(dict(j))
+        self.assertTrue(ok)
+        changed = dict(j, scope=["docs/x.md"], id="zzzzzz")  # an edited scope: no longer root's record
+        changed["signed"] = j["signed"]
+        ok, problem, _ = turn_record.check_job(changed)
+        self.assertFalse(ok)
+
+    def test_no_scope_is_the_whole_repo(self):
+        _, j = self.start()
+        self.assertNotIn("scope", j)
+        self.assertEqual(leases.scope_of(j), ["**"])
+
+    def test_start_line_says_why_it_waits(self):
+        dev_jobs.save_job(job("run001", "running", lease=["host/**"]))
+        line, _ = self.start("--scope", "host/bin/agent-dev")
+        self.assertIn("waits: lease overlap with run001 in ra", line)
+        line, _ = self.start("--scope", "docs/**")
+        self.assertIn("starts within seconds", line)
+
+    def test_bad_scope_is_refused(self):
+        with self.assertRaises(SystemExit) as e:
+            self.start("--scope", "../elsewhere")
+        self.assertIn("leaves the repo", str(e.exception))
+
+
+class SyncJobScopeTest(JobsDirTest):
+    def test_sync_job_gets_the_prs_changed_files(self):
+        from devjobs import pr_sync
+        card = {"repo": "ra", "base": "main"}
+        pr = {"number": 7, "branch": "agent/x-abcdef", "title": "X"}
+        with mock.patch.object(pr_sync, "changed_files", return_value={"b.py", "a.py"}) as cf, \
+                mock.patch.object(pr_sync.accounts, "require_logged_in"):
+            j = pr_sync.queue_sync(card, pr, None)
+        self.assertEqual(j["scope"], ["a.py", "b.py"])
+        self.assertEqual(cf.call_args[0][1:], ("origin/main", "refs/remotes/origin/agent/x-abcdef"))
+
+
+class SettingsTest(unittest.TestCase):
+    def test_settings(self):
+        self.assertEqual(leases.max_parallel({"settings": {}}), 2)
+        self.assertEqual(leases.max_parallel({"settings": {"dev_jobs_parallel": "1"}}), 1)
+        self.assertEqual(leases.max_parallel({"settings": {"dev_jobs_parallel": "0"}}), 1)
+        self.assertEqual(leases.max_parallel({"settings": {"dev_jobs_parallel": "x"}}), 2)
+        self.assertEqual(leases.min_free_mb({"settings": {"dev_jobs_min_free_mb": "900"}}), 900)
+
+    def test_mem_available(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "meminfo").write_text("MemTotal: 4000000 kB\nMemAvailable: 1536000 kB\n")
+        self.assertEqual(leases.mem_available_mb(tmp / "meminfo"), 1500)
+        self.assertIsNone(leases.mem_available_mb(tmp / "missing"))
+
+
+if __name__ == "__main__":
+    unittest.main()

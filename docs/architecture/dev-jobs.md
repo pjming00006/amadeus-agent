@@ -64,11 +64,58 @@ put `~/.local/bin` back in front. Gaps: an absolute path that dodges the pattern
 past the stubs; Codex's sandbox then only limits what that CLI can write. Telegram chats and scheduled tasks
 get the rule only (`lib/prompts/agent-tasks.md` "Other agents on this host"), since the owner may ask for it there.
 
-One job at a time, at `Nice=10`: chat + one job = two agent sessions, which t4g.medium (4 GB) fits with room
-to spare, plus the 2 GB swapfile `agentctl install` creates. Queue order (`dev_jobs.next_job`): sync jobs (`job["sync"]`, from the
-conflicts card's Sync tap) run before every other queued job, then the rest; oldest first within each. A
-running job is never interrupted, so a PR waiting to be synced waits only for the running job. `/jobs`
-lists the queue in that order and marks queued sync jobs `priority`. The job's `ACTIVE` file keeps idle auto-stop off and holds back the
+**Parallel jobs on file-scope leases** (`lib/devjobs/dev_job_leases.py`). Up to `agent_settings.dev_jobs_parallel`
+jobs (default 2; `1` = one at a time, exactly the old behaviour) run at once, each in its own thread of the
+worker, at `Nice=10`. Worst case on the t4g.medium (4 GB, plus the 2 GB swapfile `agentctl install` creates):
+two jobs plus two chat turns, hence the memory gate below.
+
+- **Declare.** `agent-dev start --scope GLOB` (repeatable) -> `job["scope"]`, a list of globs relative to the
+  repo root, signed by root with the rest of the record (`ra-turn sign job` signs every field but `status`).
+  No `--scope` = `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
+  (`git diff --name-only origin/<base>...origin/<branch>`; none known = the whole repo). Leases are keyed by
+  repo: jobs in different repos never overlap.
+- **Globs.** `*`, `?`, `[...]` within a segment, `**` for any number of segments; a plain path also covers what's
+  under it. Overlap (`globs_overlap`) is conservative: two wildcard segments overlap unless their literal
+  prefixes or suffixes differ, so "unsure" counts as overlap. A wrong guess costs waiting, never a conflict.
+- **Schedule** (`schedule`, every 5 s in `main()`). Queue order stays: sync jobs first, then oldest first. A queued
+  job may start when (a) fewer than the limit run, (b) no running job of the same repo has a lease overlapping its
+  scope, (c) if another job already runs, MemAvailable is at least `agent_settings.dev_jobs_min_free_mb` (default
+  1200 MB; UNVERIFIED, measure two real jobs and adjust), read at least 60 s after the last start so the first job's
+  sessions show in it. One start per pass. A job that can't start doesn't block a later one that can, and keeps
+  its place: it is the first one tried on every pass. The worker marks a started job `running` with
+  `job["lease"]` (its scope) before its thread starts, so the next pass already sees the lease.
+- **Enforce** (`LeaseSteps.lease_check`, in the Runner): before the first push, before every fix round's push and at
+  every sync (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. Files inside the
+  lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
+  (job log + event). Outside and held by another running job: the job pauses after the current step
+  (`job["waiting"]` = {for, reason, since}; status stays `running`, the card shows ⏸️ and "Paused: …"; the worktree
+  stays), until that job is no longer running; then it syncs with the fresh default branch (a sync turn only if
+  the branch now conflicts) and checks again. The job deadline (`JOB_TIMEOUT`) stops while it waits. Check and
+  widen run under one lock, so two jobs never take the same file at once. A job never waits for a job that waits
+  for it (directly or through others): it takes the files and the paused one syncs when it resumes.
+- **Early check** (`early_conflicts`, every 10 min while two or more jobs run): `git merge-tree` of each pair of
+  running same-repo branches; a real textual conflict asks the younger job to pause at its next check
+  (in-process `PAUSES`), until the older one ends.
+- **Plumbing.** One marker per running job, `jobs/active/<id>` (written by `claim`, removed when `run_job` ends;
+  the startup sweep clears them): agentctl's idle check and deploy, `ra-sleep` (names only, never the contents)
+  and `/host` count any of them, plus the single `jobs/ACTIVE` of a worker from before this change, so a deploy
+  during such a worker's job doesn't restart it mid-job. After a deploy the worker starts no new job and exits
+  once no job runs (`code_hash`). Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already
+  per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
+  `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
+  on the same `.git`.
+- **Visibility.** `agent-dev list` / `/jobs`: running jobs with `Lease: …` (short) and `Paused: waits for <id>: …`;
+  queued jobs with `Scope: …` (when declared) and `Waits: lease overlap with <id> in <repo>`, `Waits: memory (…)`
+  or `Waits: N jobs running (limit N)`, recomputed from the job records and `/proc/meminfo` (a queued record is
+  never edited: its signature covers it). `agent-dev start` prints the same reason. `/host` marks paused jobs.
+- **Trace events** (`dev_job.lease`, metadata only: counts, job ids, reason codes, never globs or file names):
+  `grant` (job starts: `globs`, `whole`), `widen` (`files`, `globs`, `stage` push/sync), `pause` (`holder`, `cause`
+  held/early_conflict), `resume` (`holder`, `waited_ms`), `overlap` (took files held by a job that waits for it),
+  `early_conflict` (the early check asked a job to pause: `holder`, `files` count).
+
+Queue order (`dev_jobs.queue_order`): sync jobs (`job["sync"]`, from the conflicts card's Sync tap) before every other
+queued job, then the rest; oldest first within each. A running job is never interrupted. `/jobs` lists the queue in
+that order and marks queued sync jobs `priority`. The per-job markers keep idle auto-stop off and hold back the
 worker's restart on deploy ([what restarts](shipping.md#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
@@ -217,7 +264,8 @@ flowchart LR
   (else `⚠️ Card out of date` with the reason, nothing queued). A sync job (`job["sync"]`) continues the PR with
   the earlier job's task, agent and account, runs only the sync turn against the default branch as it is then, a
   merge-only review and the final check, and ends `✅ PR #N synced` + "Ready to merge." (or `merges cleanly`).
-  Sync jobs jump the queue: they run right after the running job, ahead of queued normal jobs.
+  Sync jobs jump the queue: they start as soon as a slot and their lease (the PR's changed files) allow, ahead of
+  queued normal jobs.
 - **Tracing.** Every scan writes a `pr_sync.scan` action event (trigger `webhook` / `start` / `ignore`, counts,
   `card`: sent / kept / none / refused, whether a card went out of date) under the webhook's trace id (also in its
   activity event) or a new one; `pr_sync.rescan` (coalesced, unknown repo), `pr_sync.sync` and `pr_sync.ignore`

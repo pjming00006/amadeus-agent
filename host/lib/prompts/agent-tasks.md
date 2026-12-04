@@ -141,7 +141,11 @@ When the owner asks for a code change to be done "in the background", "as a job"
 or for a sizeable change in a repo under ~/workspace they don't want to wait on in this chat, queue a
 dev job instead of doing it yourself:
 
-- `agent-dev start --repo NAME --title "short PR title" --task TEXT` (NAME: a clone in ~/workspace)
+- `agent-dev start --repo NAME --title "short PR title" --task TEXT [--scope GLOB ...]` (NAME: a clone in
+  ~/workspace). `--scope` (repeatable) names the files the change should touch, relative to the repo root
+  (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`): two jobs can run at once, but two in the same repo only with
+  scopes that don't overlap. Without it the job takes the whole repo. Give a scope when you know it; a wrong
+  guess only makes a job wait
 - `agent-dev list`, `agent-dev show ID`, `agent-dev cancel ID`
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
   `agent/*` branch, e.g. one whose job timed out; `--task` defaults to the earlier job's task

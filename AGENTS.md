@@ -172,6 +172,12 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             RA_REPLY_TEXTS) or one re-ask (lib/prompts/review-verdict.md), the PR review comment;
                             lib/devjobs/job_queue.py: queue_job (root signs every new job, `ra-turn sign job`) and
                             root_checked (the runner runs only jobs root checks, `ra-turn check job`, once each);
+                            lib/devjobs/dev_job_worker.py: the worker loop (one thread per job, restart after a
+                            deploy once no job runs);
+                            lib/devjobs/dev_job_leases.py: parallel jobs (agent_settings.dev_jobs_parallel, default
+                            2) on file-scope leases (agent-dev --scope): scheduler (repo + glob overlap, memory gate),
+                            lease widen/pause at pushes and syncs, merge-tree early check, per-job jobs/active/<id>
+                            markers (agentctl, ra-sleep, /host), per-repo git lock /tmp/ra-git-<repo>.lock;
                             lib/devjobs/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
                             oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
                             checked on GitHub webhook rescans and at bridge start, never at job end or on a timer)
@@ -349,7 +355,7 @@ this repo's details for them (and for anyone writing a PR here).
   - Only docs, tests, `.github/` or laptop-side `scripts/` changed: "No deploy needed".
   - `host/` or `terraform/envs/prod` (or modules it uses) changed: "`/deploy <merge sha>` after merge"
     (Telegram; or `make deploy` from the laptop). Say what it restarts: the chat bridge restarts on every host
-    deploy; the jobs worker restarts after the running job; the agent service (Remote Control sessions)
+    deploy; the jobs worker restarts once no job runs; the agent service (Remote Control sessions)
     restarts only when the config/hostname, its own unit (`systemd/remote-agent.service`) or the active
     provider's `provider.sh` changed (other units don't), and waits until the agent is idle unless the owner
     uses "`/deploy <merge sha> now`". Say which one fits and why.

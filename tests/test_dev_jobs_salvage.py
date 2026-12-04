@@ -58,7 +58,7 @@ class GitJobTest(unittest.TestCase):
                 test.runner = self
 
         for name, value in (("WORKSPACE", self.tmp / "workspace"), ("WORKTREES", self.tmp / "worktrees"),
-                            ("JOBS_DIR", self.tmp / "jobs"), ("ACTIVE_FILE", self.tmp / "jobs/ACTIVE"),
+                            ("JOBS_DIR", self.tmp / "jobs"),
                             ("CLI_GUARD_DIR", self.tmp / "guard"), ("GitHubAuth", PatAuth),
                             ("GitHub", FakeGitHub), ("github_repo", lambda d: "owner/repo"), ("Runner", Runner)):
             p = mock.patch.object(dev_jobs, name, value)
