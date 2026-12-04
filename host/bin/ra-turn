@@ -9,7 +9,11 @@ only what that turn may ask for (ra_common/signed.py).
   sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
                                  wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
                                  followup/move in a follow-up's run
-  sudo ra-turn sign job          a new dev job's record (JSON on stdin) -> its "signed" stamp; refused in a jobfail turn
+  sudo ra-turn sign job          a new dev job's record (JSON on stdin) -> its "signed" stamp; refused in a jobfail turn.
+                                 Root keeps its own copy of what it signed (SECRETS_DIR/dev-jobs-signed/<id>.json)
+  sudo ra-turn verify job        the chat bridge's Retry tap, before it re-queues a failed job (its record, JSON on
+                                 stdin): root's copy of the job when the fields a Retry takes are still what root
+                                 signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
 
@@ -18,8 +22,9 @@ process: there is no verb to end or change it. Only the chat bridge records (beg
 remote-agent-chat.service's MainPID and PID its child), so a turn can't make the service read-only. The root
 ra-* tools read the record with ra_common.turn.kind_of() instead of trusting RA_TASK_KIND: during a jobfail
 turn they refuse anything with a side effect, and root signs nothing for it, whatever the environment says
-(docs/ARCHITECTURE.md "Read-only turns"). Signatures use the shared approval key (/srv/agent/secrets/approval.key,
-`make email-approval-key`), each in its own signing domain.
+(docs/ARCHITECTURE.md "Read-only turns"). Nor for a process that detached itself from its chat turn (still in
+the bridge's service, no longer under the bridge: turn.detached()). Signatures use the shared approval key
+(/srv/agent/secrets/approval.key, `make email-approval-key`), each in its own signing domain.
 
 `agentctl install` copies this file to /usr/local/bin/ra-turn (root:root, 755) and lets the agent user run
 exactly that path as root (sudoers), next to the other ra-* tools. Runs as root: stdlib only, isolated mode
@@ -104,6 +109,8 @@ SECRETS_DIR = "/srv/agent/secrets"
 KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
 CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
 CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
+KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
+KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
 JOBS_CGROUP = "/system.slice/remote-agent-jobs.service"  # agentctl's JOBS_UNIT
 
 
@@ -115,17 +122,62 @@ def read_stdin(stdin):
     return signed.parse(stdin.read(signed.MAX_REQUEST + 1))
 
 
+def job_id_of(obj):
+    """The job's id for traces and the activity log when it is one, else "other" (never the agent's raw value)."""
+    jid = obj.get("id") if isinstance(obj, dict) else None
+    return jid if isinstance(jid, str) and signed.JOB_ID(jid) else "other"
+
+
+def keep_job(job, iat, now):
+    """Root's copy of a job it just signed (KEPT_DIR/<id>.json, root 0600); copies older than KEPT_MAX_AGE go."""
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(KEPT_DIR)
+    for name in os.listdir(KEPT_DIR):
+        p = os.path.join(KEPT_DIR, name)
+        try:
+            if now - os.lstat(p).st_mtime > KEPT_MAX_AGE:
+                os.unlink(p)
+        except OSError:
+            pass
+    files.write_private(os.path.join(KEPT_DIR, f"{job['id']}.json"),
+                        json.dumps(signed.kept_copy(job, iat), ensure_ascii=False, sort_keys=True))
+
+
 def cmd_sign(what, stdin, now):
     kind = turn.kind_of()  # this process's own ancestry: the turn that ran sudo (Failed: records unreadable)
     trace.trace(f"turn.sign_{what}", kind=kind or "none")
+    if turn.detached():
+        raise Refused("this process is detached from its chat turn, so root signs nothing for it")
     req = read_stdin(stdin)
     if what == "task":
-        trace.trace(request=str(req.get("action"))[:16])
+        action = req.get("action")
+        trace.trace(request=action if action in signed.SIGNED_ACTIONS else "other")
         out = signed.sign_task(load_key(), req, kind, now)
     else:
+        trace.trace(job=job_id_of(req))
         out = signed.sign_job(load_key(), req, kind, now)
-        trace.trace(job=req.get("id"))
+        keep_job(req, out["iat"], now)
     print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def cmd_verify_job(stdin, now):
+    """Root's copy of a failed job for the bridge's Retry tap, when the record still matches it (signed.check_retry)."""
+    trace.trace("turn.verify_job")
+    if turn.sudo_caller() != turn.bridge_main_pid():
+        raise Refused("only the chat bridge verifies a job for a Retry")
+    job = read_stdin(stdin)
+    jid = job_id_of(job)
+    trace.trace(job=jid)
+    p = os.path.join(KEPT_DIR, f"{jid}.json")
+    if jid == "other" or not os.path.lexists(p):
+        raise Refused(f"root has no signed copy of this job (queued before root kept copies, or more than "
+                      f"{KEPT_MAX_AGE // 86400} days ago)")
+    try:
+        kept = json.loads(files.read_private(p, KEPT_DIR, text=True))
+    except ValueError:
+        raise Refused("root has no signed copy of this job (its copy is unreadable)") from None
+    print(json.dumps(signed.check_retry(kept, job), ensure_ascii=False))
     return 0
 
 
@@ -146,7 +198,7 @@ def cmd_check_job(stdin, now):
     if turn.proc_cgroup(caller) != JOBS_CGROUP:
         raise Refused("only the dev-job runner (remote-agent-jobs.service) checks jobs")
     job = read_stdin(stdin)
-    trace.trace(job=job.get("id") if signed.JOB_ID(str(job.get("id") or "")) else None)
+    trace.trace(job=job_id_of(job))
     key = load_key()
     files.ensure_dir(SECRETS_DIR)
     with approval.Lock(CHECKED_LOCK):
@@ -171,7 +223,7 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) == 2) or (cmd == "sign" and args in (["task"], ["job"])) or \
-        (cmd == "check" and args == ["job"])
+        (cmd in ("check", "verify") and args == ["job"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -183,6 +235,8 @@ def run(argv, stdin=None, now=None):
         return cmd_sign(args[0], stdin, now)
     if cmd == "check":
         return cmd_check_job(stdin, now)
+    if cmd == "verify":
+        return cmd_verify_job(stdin, now)
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
@@ -194,7 +248,9 @@ def run(argv, stdin=None, now=None):
 
 # A refusal -> one activity event (source, action) for the owner's log: an attempt the turn wasn't allowed.
 REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "queue"),
-                  "turn.check_job": ("job", "run"), "turn.begin": ("chat", "turn")}
+                  "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
+                  "turn.begin": ("chat", "turn")}
+REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked
 
 
 def record_refusal(error):
@@ -203,7 +259,7 @@ def record_refusal(error):
         return
     meta = trace.TRACE.get("meta") or {}
     rid = meta.get("job") if signed.JOB_ID(str(meta.get("job") or "")) else None
-    activity.record(event[0], event[1], "refused", rid, "system" if event[1] == "run" else "agent", "",
+    activity.record(event[0], event[1], "refused", rid, REFUSAL_ACTORS.get(event[1], "agent"), "",
                     {"reason": trace.trace_reason(error), "kind": meta.get("kind"), "request": meta.get("request")},
                     tool="ra-turn")
 

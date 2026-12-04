@@ -100,7 +100,11 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
   bridge stopping: meta `running`, `interrupted`, `chat`, `task` counts and `waited_ms`; reason `interrupted` when a
-  turn was still running; those turns' own events say `aborted` / `stopping`); `dev_job.check` (the runner's
+  turn was still running; those turns' own events say `aborted` / `stopping`); `bridge.kill_strays` (tool `bridge`,
+  the turn's trace id: processes a turn left detached in the bridge's service were killed at its end, meta
+  `count`); `dev_job.retry` (the owner's Retry tap, its own trace id: `ok` with meta `job_id`, `new_job`,
+  `continued`, or `refused` with a reason code), `dev_job.root_check` (a queued job root wouldn't run, the job's
+  trace id: `refused`/`root_refused`, `error`/`root_unavailable`; meta `job_id`); `dev_job.check` (the runner's
   repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
   `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`), `dev_job.git_merge` (the merge the
   runner starts before a sync turn: `ok` with reason `resolved` (no agent turn needed) or `conflicts`, `error`/

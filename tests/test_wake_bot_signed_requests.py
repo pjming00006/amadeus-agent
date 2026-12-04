@@ -84,7 +84,8 @@ class RaTurnSignTest(unittest.TestCase):
         os.chmod(os.path.join(self.tmp, "approval.key"), 0o600)
         for k, v in {"SECRETS_DIR": self.tmp, "KEY_FILE": os.path.join(self.tmp, "approval.key"),
                      "CHECKED_FILE": os.path.join(self.tmp, "checked.json"),
-                     "CHECKED_LOCK": os.path.join(self.tmp, "checked.lock")}.items():
+                     "CHECKED_LOCK": os.path.join(self.tmp, "checked.lock"),
+                     "KEPT_DIR": os.path.join(self.tmp, "dev-jobs-signed")}.items():
             p = mock.patch.object(self.rt, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -171,6 +172,83 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("already ran", err)
         self.assertEqual(os.stat(self.rt.CHECKED_FILE).st_mode & 0o777, 0o600)
+
+    def verify(self, job, caller=4321, bridge=4321):
+        with mock.patch.object(turn, "sudo_caller", lambda pid=None, proc=None: caller), \
+                mock.patch.object(turn, "bridge_main_pid", lambda run=None: bridge):
+            return self.ra_turn(["verify", "job"], job)
+
+    def test_root_keeps_a_copy_and_retry_verifies_against_it(self):
+        job = dj.new_job("remote-agent", "Fix it", "Fix", "claude", "main", "42", origin={"conv_id": "c1"})
+        code, out, _ = self.ra_turn(["sign", "job"], job)
+        self.assertEqual(code, 0)
+        kept = os.path.join(self.rt.KEPT_DIR, f"{job['id']}.json")
+        self.assertEqual(os.stat(kept).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.rt.KEPT_DIR).st_mode & 0o777, 0o700)
+        # What the runner does to the record later (status, branch, error...) doesn't matter to a Retry.
+        ran = dict(job, signed=json.loads(out), status="failed", branch=f"agent/fix-{job['id']}", error="boom")
+        code, out, _ = self.verify(ran)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {k: v for k, v in job.items() if k != "status"})
+        self.assertFalse(os.path.exists(self.rt.CHECKED_FILE), "verify never uses up the job's run-once id")
+        self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["action"], "turn.verify_job")
+
+        for field, value in (("task", "Do something else"), ("repo", "other"), ("agent", "codex"),
+                             ("chat_id", "-100999"), ("origin", None), ("continues", {"branch": "agent/x-1"})):
+            with self.subTest(field=field):
+                code, out, err = self.verify(dict(ran, **{field: value}))
+                self.assertEqual((code, out), (3, ""))
+                self.assertIn(f"changed after it was queued ({field})", err)
+                ev = last_event(ra_common.trace.TRACE_DIR)
+                self.assertEqual((ev["action"], ev["outcome"], ev["reason"], ev["meta"]),
+                                 ("turn.verify_job", "refused", "unsigned", {"job": job["id"]}))
+                act = last_event(ra_common.activity.ACTIVITY_DIR)
+                self.assertEqual((act["source"], act["action"], act["outcome"], act["request_id"], act["actor"]),
+                                 ("job", "retry", "refused", job["id"], "owner"))
+                self.assertNotIn("something else", json.dumps(act).lower() + json.dumps(ev).lower())
+
+    def test_verify_only_for_the_bridge_and_only_jobs_root_kept(self):
+        job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
+        self.assertEqual(self.ra_turn(["sign", "job"], job)[0], 0)
+        code, _, err = self.verify(job, caller=999, bridge=4321)
+        self.assertEqual(code, 3)
+        self.assertIn("only the chat bridge", err)
+        other = dj.new_job("remote-agent", "Never signed", "", "claude", "main")
+        code, _, err = self.verify(other)
+        self.assertEqual(code, 3)
+        self.assertIn("root has no signed copy", err)
+        code, _, err = self.verify(dict(job, id="../../x"))
+        self.assertEqual(code, 3)
+        self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["meta"], {"job": "other"})
+
+    def test_old_copies_are_pruned(self):
+        job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
+        self.assertEqual(self.ra_turn(["sign", "job"], job)[0], 0)
+        kept = os.path.join(self.rt.KEPT_DIR, f"{job['id']}.json")
+        old = self.now - self.rt.KEPT_MAX_AGE - 10
+        os.utime(kept, (old, old))
+        self.assertEqual(self.ra_turn(["sign", "job"], dj.new_job("r", "t", "", "claude", "main"))[0], 0)
+        self.assertFalse(os.path.exists(kept))
+
+    def test_trace_meta_is_validated(self):
+        """What the agent sends as the action or job id reaches root's trace and activity only when it is one."""
+        self.ra_turn(["sign", "task"], {"action": "list;rm", "chat_id": "42"})
+        ev = last_event(ra_common.trace.TRACE_DIR)
+        self.assertEqual(ev["meta"]["request"], "other")
+        self.assertEqual(last_event(ra_common.activity.ACTIVITY_DIR)["details"]["request"], "other")
+        self.ra_turn(["sign", "job"], dict(dj.new_job("r", "t", "", "claude", "main"), id="Evil<b>"))
+        ev = last_event(ra_common.trace.TRACE_DIR)
+        self.assertEqual((ev["outcome"], ev["meta"]["job"]), ("refused", "other"))
+        self.assertIsNone(last_event(ra_common.activity.ACTIVITY_DIR)["request_id"])
+
+    def test_a_detached_process_gets_no_signature(self):
+        with mock.patch.object(turn, "detached", lambda pid=None, bridge_pid=None, proc=None: True):
+            for argv, req in ((["sign", "task"], self.followup(action="create")),
+                              (["sign", "job"], dj.new_job("r", "t", "", "claude", "main"))):
+                code, out, err = self.ra_turn(argv, req)
+                self.assertEqual((code, out), (3, ""), argv)
+                self.assertIn("detached from its chat turn", err)
+                self.assertEqual(last_event(ra_common.trace.TRACE_DIR)["reason"], "detached")
 
     def test_an_old_stamp_expires(self):
         job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")

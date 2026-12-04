@@ -12,7 +12,9 @@ can't read either), each in its own signing domain:
         so the Lambda takes the origin from root, not from the client.
   job   agent-dev start (and the bridge's Retry / Sync taps) -> a "signed" stamp in the job file; the dev-job
         runner has root check it (`sudo ra-turn check job`, only from remote-agent-jobs.service) before it runs
-        the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn.
+        the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn. Root also
+        keeps its own copy of what it signed (kept_copy()); the bridge's Retry tap rebuilds a failed job from
+        that copy (`sudo ra-turn verify job`, check_retry()), never from the agent-owned job file alone.
 
 canonical() is byte-for-byte the Lambda's (tests/test_wake_bot_signed_requests.py checks both sides). Stdlib only.
 """
@@ -38,6 +40,9 @@ JOB_ID = re.compile(r"[a-z0-9]{6}").fullmatch
 # Fields root sets: whatever the client sent for them is dropped first.
 TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
+# What a Retry takes over from the failed job (lib/devjobs/job_failures.py retry()): these must still be what root
+# signed, and the new job is built from root's copy of them.
+RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues")
 NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "
             "(no chains). Suggest it to the owner instead")
 
@@ -132,3 +137,20 @@ def check_job(key, job, now, checked):
     if jid in checked:
         raise Refused("this job already ran (a signature runs once)")
     return jid
+
+
+def kept_copy(job, iat):
+    """Root's own record of a job it just signed (ra-turn keeps it root-only): {"iat", "job"} with the signed body."""
+    return {"iat": int(iat), "job": {k: v for k, v in job.items() if k not in JOB_UNSIGNED}}
+
+
+def check_retry(kept, job):
+    """Root's kept copy's job (see kept_copy) when the agent-owned record `job` still has the fields a Retry takes
+    (RETRY_FIELDS) as root signed them. Refused, naming the changed fields (names only), otherwise."""
+    body = kept.get("job") if isinstance(kept, dict) else None
+    if not isinstance(body, dict) or body.get("id") != job.get("id"):
+        raise Refused("root has no signed copy of this job")
+    changed = [k for k in RETRY_FIELDS if body.get(k) != job.get(k)]
+    if changed:
+        raise Refused(f"the job record changed after it was queued ({', '.join(changed)}), so it isn't retried")
+    return body
