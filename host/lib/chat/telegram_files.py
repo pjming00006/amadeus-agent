@@ -188,20 +188,21 @@ def prompt_many(saved, caption):
 
 # --- Provider features -------------------------------------------------------
 
-def parse_features(text):
+def parse_features(text, known=FEATURES):
     """provider_features output -> the known features it names (set). Unknown words are ignored."""
     words = re.split(r"[\s,]+", (text or "").strip().lower())
-    return {w for w in words if w in FEATURES}
+    return {w for w in words if w in known}
 
 
-def provider_features(ra_root, agent):
-    """Runs provider_features from providers/<agent>/provider.sh -> set (empty if missing/failing)."""
+def provider_features(ra_root, agent, known=FEATURES):
+    """Runs provider_features from providers/<agent>/provider.sh -> set (empty if missing/failing). known: the
+    words to keep (default: /agent's FEATURES; lib/chat/gpu_wake.py asks for its own)."""
     script = accounts.provider_script(agent, "provider_features", ra_root, cd_home=False, optional=True)
     try:
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=pathlib.Path.home())
     except (OSError, subprocess.TimeoutExpired):
         return set()
-    return parse_features(r.stdout) if r.returncode == 0 else set()
+    return parse_features(r.stdout, known) if r.returncode == 0 else set()
 
 
 def feature_table(agents, current, features):

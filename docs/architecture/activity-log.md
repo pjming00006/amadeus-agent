@@ -18,7 +18,7 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat, job, homeline, mail, github, gateway), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job, homeline, mail, github, gateway, gpu), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
@@ -28,6 +28,8 @@ flowchart LR
     ra-homeline's `HOMELINE_EVENTS`; `actor` / `outcome` only when the line decides them);
   - root shell scripts (ra-sleep, agentctl): `activity_record [--request-id ID] SOURCE ACTION OUTCOME ...`, the
     CLI form of the same module;
+  - `ra-gpu` (root): `ra_common.activity.record("gpu", start | stop, started | done | refused, ...)` for a start
+    or stop that changed something, a refused start, and the stop asked at the host's power-off;
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
   - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other

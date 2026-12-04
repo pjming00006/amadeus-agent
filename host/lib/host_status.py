@@ -163,6 +163,23 @@ def gateway_line():
         return f"Model gateway: unavailable ({type(e).__name__})"
 
 
+RA_GPU = "/usr/local/bin/ra-gpu"
+
+
+def gpu_line(run=subprocess.run):
+    """"GPU box: stopped · today 0.5 h of the 4 h daily cap · ~$0.40 at $0.805/h" when the GPU model box exists
+    (`sudo -n ra-gpu status --brief`: root asks the wake bot for its state), else None."""
+    if not os.path.exists(RA_GPU):
+        return None
+    try:
+        p = run(["sudo", "-n", RA_GPU, "status", "--brief"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return "GPU box: unknown (ra-gpu didn't answer)"
+    if p.returncode != 0:
+        return "GPU box: unknown (sudo ra-gpu status)"
+    return p.stdout.strip().splitlines()[0] if p.stdout.strip() else None
+
+
 def report(bridge_note=None):
     """The /host reply. bridge_note: optional line about the chat bridge's own queue."""
     lines = [f"🖥 {socket.gethostname()} · up {duration(uptime_seconds())}"]
@@ -195,6 +212,9 @@ def report(bridge_note=None):
     gateway = gateway_line()
     if gateway:
         lines.append(gateway)
+    gpu = gpu_line()
+    if gpu:
+        lines.append(gpu)
     if RESTART_FLAG.exists():
         lines.append("Agent restart pending (runs once the agent is quiet)")
     try:

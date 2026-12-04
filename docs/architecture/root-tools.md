@@ -2,7 +2,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 ### Root tools' shared code (ra_common)
 
-`ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-app`, `ra-repo`, `ra-github` and `ra-turn` run as root through sudo with `python3 -I`, so they
+`ra-email`, `ra-mail`, `ra-drive`, `ra-calendar`, `ra-app`, `ra-repo`, `ra-github`, `ra-gpu` and `ra-turn` run as root through sudo with `python3 -I`, so they
 never import `host/lib` or anything else from the bundle or the agent's home. What they share lives in
 `host/rootlib/ra_common/` (stdlib only), and nowhere else:
 

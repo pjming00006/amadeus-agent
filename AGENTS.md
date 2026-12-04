@@ -99,6 +99,8 @@ host/lib/chat/overview.py        the pinned overview in the owner's private chat
 host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
                             turn, first line of a chat turn (digest fed by chat_decisions' reads + job records; ids only)
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
+host/lib/chat/gpu_wake.py        before a turn of an agent whose provider_features says "local-model": `sudo ra-gpu
+                            status`, one warming-up notice, `sudo ra-gpu start --wait`, or a plain failure line
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
@@ -262,6 +264,11 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
                             rebuilds from it); the bridge kills a turn's detached leftovers at its end
                             (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
+host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it (the GPU model box: status/start
+                            [--wait]/stop; root signs the request the wake-bot Lambda needs, src/gpu.py, signed.py
+                            sign_gpu; no start from a read-only turn; runs ledger for today's hours; `stop
+                            --host-shutdown` from systemd/remote-agent-gpu-stop.service at power-off, `refresh` from
+                            idle-check; docs/architecture/gpu-model.md "Wake and stop")
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
@@ -284,7 +291,7 @@ docs/setup/<feature>.md     setup and usage guides, indexed from README.md (keep
                             tests/test_markdown_links.py: every relative Markdown link and #anchor must resolve
 docs/STYLE.md               style guide for everything the owner sees (Telegram, replies, email, CLI, PRs)
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
-                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
+                            email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, gpu-key.sh (box -> gateway key, sealed), chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
                             command on the host
 scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the host): setup.sh (driver, hash-locked
                             vLLM, sha256-checked weights, API key, systemd), vllm-serve.sh, gpu_idle.py (self-shutdown:

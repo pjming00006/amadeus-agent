@@ -15,6 +15,9 @@ can't read either), each in its own signing domain:
         the job, and root remembers the job id, so a stamp runs once. Refused in a read-only turn. Root also
         keeps its own copy of what it signed (kept_copy()); the bridge's Retry tap rebuilds a failed job from
         that copy (`sudo ra-turn verify job`, check_retry()), never from the agent-owned job file alone.
+  gpu   ra-gpu status / start / stop -> the Lambda (wake-bot src/gpu.py verify()) powers the GPU model box only on
+        a valid signature. ra-gpu is root itself and invokes the Lambda in-process, so the agent never holds a
+        signed request. A start from a read-only turn or a detached process isn't signed (sign_gpu()).
 
 canonical() is byte-for-byte the Lambda's (tests/test_wake_bot_signed_requests.py checks both sides). Stdlib only.
 """
@@ -29,6 +32,9 @@ from ra_common import Refused, turn
 
 TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
+GPU_DOMAIN = "ra-gpu-request/v1"
+GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
+GPU_ACTIONS = ("status", "start", "stop")
 TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
 JOB_MAX_AGE = 14 * 86400  # a queued job's stamp is good this long; checked ids are kept as long
 SIGNED_ACTIONS = ("create", "followup", "move")
@@ -154,3 +160,21 @@ def check_retry(kept, job):
     if changed:
         raise Refused(f"the job record changed after it was queued ({', '.join(changed)}), so it isn't retried")
     return body
+
+
+# ---- GPU box power (ra-gpu -> Lambda) ------------------------------------------------------------------------
+
+def sign_gpu(key, action, kind, now, detached=False, via=None, nonce=None):
+    """A signed {"v", "action", "via", "exp", "nonce", "sig"} for wake-bot src/gpu.py. kind: turn.kind_of() of the
+    caller; detached: turn.detached(). A start is refused for a read-only turn or a detached process (status and
+    stop only lower the bill or read). via: a short fixed word for the Lambda's log (bridge, agent, host_shutdown)."""
+    if action not in GPU_ACTIONS:
+        raise Refused(f"only {', '.join(GPU_ACTIONS)} are signed")
+    if action == "start":
+        refuse_for(kind, "gpu", "starting the GPU model box")
+        if detached:
+            raise Refused("this process is detached from its chat turn, so root signs nothing for it")
+    out = {"v": 1, "action": action, "via": via if isinstance(via, str) and re.fullmatch(r"[a-z_]{1,20}", via)
+           else None, "exp": int(now) + GPU_TTL, "nonce": nonce or secrets.token_hex(16)}
+    out["sig"] = mac(key, GPU_DOMAIN, canonical(out))
+    return out

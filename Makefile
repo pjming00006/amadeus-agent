@@ -154,6 +154,12 @@ gateway-secret: host-ids ## Store a model provider key root-only on the host, se
 	@[ -n "$(NAME)" ] || { echo "usage: make gateway-secret NAME=openai_api_key|vllm_api_key [FILE=path]" >&2; exit 1; }
 	./scripts/gateway-secret.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$(NAME)" "$(FILE)"
 
+.PHONY: gpu-key
+gpu-key: host-ids ## Copy the GPU box's vLLM API key to the gateway (vllm_api_key), sealed box -> host; the box must run
+	@box=$$($(TF_ENV) $(TF) output -json gpu_model 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v or {}).get("instance_id", ""))' 2>/dev/null); \
+	[ -n "$$box" ] || { echo "error: no GPU box in the Terraform outputs (gpu_model_enabled = true? make init?)" >&2; exit 1; }; \
+	./scripts/gpu-key.sh $(VENV)/bin/aws $(REGION) $(INSTANCE_ID) "$$box"
+
 .PHONY: gateway-status
 gateway-status: host-ids ## Model gateway: units, health, aliases, which keys are set (names only)
 	$(EXEC) /usr/local/bin/agentctl gateway status

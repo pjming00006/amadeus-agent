@@ -3,8 +3,9 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 ## GPU model box (on-demand, off by default)
 
 An optional, normally stopped GPU instance for a self-hosted open-weight model. It is layer 1 of three:
-the model server on this box, a model gateway on the host (later), and an agent provider that talks to the
-gateway (later). This page covers the infrastructure only (`terraform/modules/gpu-model`).
+the model server on this box, a model gateway on the host ([model-gateway.md](model-gateway.md)), and an agent
+provider that talks to the gateway (later). This page covers the infrastructure (`terraform/modules/gpu-model`)
+and how the host wakes and stops the box (`ra-gpu`); what runs on it: [gpu-model-server.md](gpu-model-server.md).
 
 **Off by default.** `gpu_model_enabled = false` (envs/prod) creates nothing: no instance, disk, role,
 security group, subnet, parameter or budget. Turning it on is a laptop `make apply` (Telegram deploys can't
@@ -44,11 +45,79 @@ SSM and call the Lambda with it, and only the `ra-app-*` users are blocked from 
 any agent turn (or a prompt injection) start a $0.805/h machine. They are **not** on the host role.
 
 Instead the wake bot Lambda, which already starts and stops the host, may also start and stop this one
-instance (`gpu_instance_id` in `modules/wake-bot`, inside the existing boundary's Project-tag rule). The
-request path comes with the wake tool (a later change): a root-owned `ra-gpu` asks the Lambda with a request
-root signs (the `ra-turn sign` pattern, approval key the agent can't read), so only root-owned tooling can
-make the Lambda start the box. Until then nothing calls it; the owner can start it with
+instance (`gpu_instance_id` in `modules/wake-bot`, inside the existing boundary's Project-tag rule), and only on
+a request root signed: the root-owned `ra-gpu` (below). The owner can still start it with
 `aws ec2 start-instances` from the laptop.
+
+### Wake and stop (ra-gpu)
+
+```mermaid
+flowchart LR
+  bridge["chat bridge<br/>(lib/chat/gpu_wake.py)"] -->|"sudo -n ra-gpu start --wait"| ragpu
+  agent["agent turn / provider"] -->|"sudo ra-gpu status, start, stop"| ragpu
+  stopunit["remote-agent-gpu-stop.service<br/>(ExecStop at power-off)"] -->|"ra-gpu stop --host-shutdown"| ragpu
+  ragpu["ra-gpu (root)<br/>signs with approval.key"] -->|"invoke gpu_request (signed)"| lambda["wake-bot Lambda<br/>src/gpu.py"]
+  lambda -->|"Describe/Start/StopInstances<br/>(this box only)"| box["GPU box"]
+  ragpu -->|"GET /health (no auth)"| box
+```
+
+- **`sudo ra-gpu status [--json|--brief]`:** the box's state in the owner's words: `stopped`, `stopping`,
+  `starting` (EC2 pending, or running without a healthy vLLM for up to 15 minutes after a start), `running`
+  (running, vLLM still not answering after that), `healthy` (vLLM's `/health` answers 200). Plus uptime,
+  today's running hours against the box's 4 h daily cap and the estimated cost today at $0.805/h. No box (the
+  SSM parameter `/<name>/gpu-model/host` is missing): "not set up", and `--brief` prints nothing.
+- **`sudo ra-gpu start [--wait] [--timeout MIN]`:** a stopped box is started; a pending or running one isn't
+  touched. `--wait` polls `/health` every 10 s (EC2's state every minute, so a box that stops itself ends the
+  wait early) for up to 8 minutes (`--timeout`, at most 30), with a progress line every 30 s. Refused: in a
+  read-only turn (a failed job's investigation) or from a process detached from its turn (root signs no start
+  for them: `ra_common/signed.py` `sign_gpu`), once today's hours reach the daily cap, after 12 starts in 24
+  hours, and while the box is still stopping. A timeout doesn't stop the box (it stops itself when idle).
+- **`sudo ra-gpu stop`:** stops it now. Always allowed.
+- **The signed request:** `{"v", "action", "via", "exp", "nonce", "sig"}`, HMAC-SHA256 with the shared approval
+  key (`/srv/agent/secrets/approval.key`, root only; the Lambda's copy is a SecureString the host role can't
+  read) in its own domain `ra-gpu-request/v1`, valid 5 minutes. ra-gpu signs and invokes in one root process,
+  so the agent never holds a signed request to replay. The Lambda (`{"gpu_request": ...}`, `src/gpu.py`)
+  checks it before any EC2 call and acts only on `GPU_INSTANCE_ID` (empty when the box is off).
+- **Hours today:** EC2 only reports the latest start (`LaunchTime`) and, once stopped, when
+  (`StateTransitionReason`). ra-gpu keeps the runs it saw in `/srv/agent/secrets/gpu-model/runs.json` (root
+  only); `agentctl idle-check` runs `ra-gpu refresh` every 5 minutes while a run is open (no AWS call
+  otherwise), so a stop the box did itself is noted. A run without an EC2 stop time ends when it was last seen
+  running and is shown as "about". A start and stop between two looks (e.g. from the laptop) isn't counted. The
+  day is the owner's time zone, like the box's `CAP_TIMEZONE`; 4 h is the box's default `DAILY_CAP_HOURS` (an
+  override in the box's `settings.local.env` isn't seen here). The box enforces the cap; this is the view of it.
+- **Where it shows:** `/host` and `agentctl status` add one line when the box exists (`GPU box: stopped · today
+  0.5 h of the 4 h daily cap · ~$0.40 at $0.805/h`), from `sudo -n ra-gpu status --brief`.
+- **Stop with the host:** [power.md](power.md) (`remote-agent-gpu-stop.service`).
+- **Tracing and activity:** one root action event per run (`gpu.status`; `gpu.start` with `from_state`,
+  `started`, `result`, `waited_s`; `gpu.stop`; `gpu.refresh` when it closed a run), metadata only, under the
+  caller's `RA_TRACE_ID`. Activity log (source `gpu`): a start or stop that changed something, a refused start,
+  and the stop asked at power-off.
+
+#### The local-model turn hook (contract for the provider)
+
+A provider whose agent runs on the self-hosted model (the later `local` provider) prints `local-model` in its
+`provider_features` (the word isn't an `/agent` column). Then, before every bridge turn of that agent (chat,
+scheduled task, follow-up, mail turn, job investigation: all go through `telegram_bridge.run_agent`),
+`lib/chat/gpu_wake.py`:
+
+1. It runs `sudo -n ra-gpu status --json`. Healthy, no box or no answer: the turn runs as usual.
+2. Otherwise it sends the turn's chat one notice, `🧠 Local model warming up` / `About 3 minutes; the reply
+   follows.`, and runs `sudo -n ra-gpu start --wait --timeout 8 --json`.
+3. Healthy: the turn runs, with `RA_GPU_READY=1` in provider_chat's environment. Not healthy: the turn doesn't
+   run; its reply is one plain line, `The local model didn't start: <why>.` (turn outcome `error`, reason
+   `gpu_unavailable`, where the provider PR's fallback to Claude can hook in). The bridge writes the action
+   `bridge.gpu_wake` (result, waited ms).
+
+Outside the bridge (dev jobs, Remote Control) there is no notice: provider_chat runs `sudo -n ra-gpu start
+--wait` itself before it calls the gateway, unless `RA_GPU_READY=1` (one status call when already healthy).
+
+#### Not verified (no GPU or AWS here)
+
+Run only against fakes: that `StateTransitionReason` carries a `(YYYY-MM-DD HH:MM:SS GMT)` time for an
+OS-initiated stop (otherwise the run ends at the last look, marked "about"), that `systemctl is-system-running`
+says `stopping` while the unit's `ExecStop` runs at power-off with the network still up, the async invoke from a
+host that is shutting down, and the real cold start behind "about 3 minutes" (the box's benchmark measures boot
+to vLLM ready, not EC2's own start).
 
 ### Cost
 
