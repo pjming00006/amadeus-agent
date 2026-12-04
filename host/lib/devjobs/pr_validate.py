@@ -31,7 +31,7 @@ What runs: per clean, ready (not draft), not busy PR, in ready-for-review order,
     ~2.1 GB of Terraform providers). The worktree is removed after every run, and leftovers at the next run;
   - the check: dev_job_sync.repo_check (`make validate` when the base's Makefile has that target; a repo without
     one gets no status message), at nice 10, killed after TIMEOUT (15 min);
-  - memory: while a dev job runs (dev_jobs.ACTIVE_FILE) and MemAvailable is under MIN_AVAILABLE_KB (1.5 GB) it
+  - memory: while a dev job runs (dev_jobs.active_ids()) and MemAvailable is under MIN_AVAILABLE_KB (1.5 GB) it
     waits (WAIT_POLL, at most WAIT_MAX) and the line says so. Measured 2026-12-04 on the 4 GB host for this repo:
     ~3 min, MemAvailable down ~520 MB at peak (the largest process ~540 MB: terraform validate), worktree 13 MB;
   - a newer snapshot that no longer wants the running pair (base or head moved) stops it at once.
@@ -262,7 +262,7 @@ def mem_available_kb():
 
 def memory_ok():
     """False while a dev job runs and MemAvailable is under MIN_AVAILABLE_KB."""
-    if not dev_jobs().ACTIVE_FILE.exists():
+    if not dev_jobs().active_ids():
         return True
     kb = mem_available_kb()
     return kb is None or kb >= MIN_AVAILABLE_KB
