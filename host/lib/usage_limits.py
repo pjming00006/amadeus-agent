@@ -19,7 +19,8 @@ and returning
      "as_of": epoch, "as_of_label": "last Codex run" # data isn't live (a cached snapshot)
      "note": "..." | absent,                         # one extra line
      "logged_out": True | absent,                    # no login in that dir (work blocks are hidden)
-     "error": "..." | None}
+     "error": "..." | None,
+     "not_applicable": "<why>" | absent}               # no usage limits at all: "usage: not applicable (why)"
 
 Each provider gets one block per account: main always, work only when its dir exists and
 it's logged in. With two blocks (or when this chat is on a non-main account) they're
@@ -157,6 +158,9 @@ def block(name, display, result, now, tz, current, fallbacks, account=None, is_c
     lines = [f"{title} ({', '.join(tags)})" if tags else title]
     if result is None:
         lines.append("usage: not available")
+        return lines
+    if result.get("not_applicable"):
+        lines.append(f"usage: not applicable ({result['not_applicable']})")
         return lines
     if result.get("error"):
         lines.append(f"{name}: {result['error']}")

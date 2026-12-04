@@ -1,0 +1,139 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+### Local model provider (`local`: Codex on the model gateway)
+
+Layer 3 of the on-demand personal LLM ([model-gateway.md](model-gateway.md)): an agent harness that talks only to
+the gateway, so the model behind it (the self-hosted `local-qwen` or OpenAI's `luna`) is a setting, not code.
+`host/providers/local/` reuses the codex provider for everything but the model: it sources
+`providers/codex/provider.sh` and wraps it. Same pinned `codex` binary, bubblewrap sandbox, exec-policy rule for
+`sudo ra-*`, MCP servers, images, tool trace events, session resume and `provider_chat` JSON contract.
+
+```mermaid
+flowchart LR
+  tg["Telegram chat<br/>/new local"] --> br["chat bridge<br/>provider_chat"]
+  br --> cx["codex exec<br/>CODEX_HOME=~/.codex-local"]
+  cx -->|"POST /v1/responses<br/>model = alias<br/>x-ra-trace-id"| gw["model gateway<br/>127.0.0.1:39200"]
+  gw --> vllm["vLLM on the GPU box<br/>(local-qwen)"]
+  gw --> oa["OpenAI (luna)"]
+  br -.->|"unavailable"| fb["chat_fallback (claude)<br/>same message, one line why"]
+```
+
+#### Picking it
+
+- Not the default agent: `/new local` in a chat, or `--agent local` on a scheduled task (`agent-tasks`). `/agent`
+  lists it with its features (images, documents; no usage).
+- It only works while the gateway is on (`agent_settings.model_gateway = "on"`). Then `agentctl install` (every
+  deploy) installs it, gives its account the MCP servers and skills, and `agentctl status` shows a line for it.
+  agentctl finds such providers by `USES_MODEL_GATEWAY=1` in their `provider.sh` (`gateway_providers`), so
+  agentctl itself stays provider-neutral.
+- No login (`agentctl login local` only explains that). `provider_status` is "logged in" while the gateway is on;
+  an alias that isn't set up is shown, and its turns fall back.
+
+#### Settings (`agent_settings`)
+
+- `local_model_alias`: the gateway alias every turn asks for (default `local-qwen`; `luna` for the comparison).
+  It's read per turn, so switching it needs a deploy but no restart; a running conversation continues on the
+  new alias.
+- `local_chat_sandbox`: like `codex_chat_sandbox` (default `workspace-write`, with network).
+- `local_turn_timeout_minutes`: a turn running longer is stopped and falls back (default 15).
+- `local_wake_timeout_minutes`: how long to wait for the GPU box to be healthy (default 10).
+- `tool_trace`: shared with codex.
+
+#### How a turn runs
+
+1. The message is read first, whatever happens next.
+2. Checks, each with a plain reason when it fails: the gateway's client file (`/etc/remote-agent/model-gateway.json`,
+   root:agent `0640`) is readable, has the alias, and the alias is ready (the client file says why not, e.g.
+   `agent_settings.local_model_base_url isn't set`).
+3. For a self-hosted alias (the client file's `self_hosted` list, from the gateway's `BACKENDS`), and only if
+   `/usr/local/bin/ra-gpu` exists (PR 4's wake tool): `sudo -n ra-gpu start --wait`, at most
+   `local_wake_timeout_minutes`. Without the tool it just tries the gateway.
+4. The gateway's liveness probe (`/health/liveliness`, no key) answers within 5 s.
+5. `gateway_config.py` keeps one marked table in the account's `config.toml` (other lines, e.g. the MCP tables,
+   are left alone; a same-named table that isn't ours is never overwritten):
+
+   ```toml
+   # remote-agent model gateway (host/providers/local; changes are overwritten)
+   [model_providers.ra-gateway]
+   name = "remote-agent model gateway"
+   base_url = "http://127.0.0.1:39200/v1"
+   env_key = "RA_GATEWAY_API_KEY"
+   wire_api = "responses"
+   env_http_headers = { "x-ra-trace-id" = "RA_TRACE_ID" }
+   request_max_retries = 1
+   stream_max_retries = 1
+   ```
+
+6. `codex exec` runs (the codex provider's `codex_chat`) with `-c model_provider="ra-gateway" -m <alias>`, the
+   client key in `RA_GATEWAY_API_KEY` for that process only, `timeout --foreground` (it stays in the turn's
+   process group, so `/new` still kills it).
+
+**Wire API: `responses`.** The pinned Codex (0.173.0) refuses `wire_api = "chat"` ("no longer supported", checked
+in the binary), so the Responses API is the only choice, and it's the one the gateway allows besides
+`/v1/chat/completions`. For `luna` LiteLLM passes it to OpenAI's own Responses API. For `local-qwen` (vLLM)
+LiteLLM bridges a Responses request to chat completions; tool calls then rely on vLLM's `qwen3_coder` tool
+parser. That path is **unverified** (see below).
+
+**The key.** The only credential is the gateway's client key. It never goes into `config.toml` (`env_key`), and
+Codex's shell commands don't get it: their environment leaves out `*KEY*` names by default, and
+`shell_environment_policy.exclude` names it as well. The real backend keys stay root-only in the gateway.
+
+**Accounts.** `ACCOUNT_DIR=.codex-local`: its own `CODEX_HOME` (`~/.codex-local`), so its sessions, config and
+rules never mix with the codex provider's ChatGPT login in `~/.codex`. lib/accounts.py leaves `CODEX_HOME`
+unset for a main account (that would be the CLI's default dir), so the provider always sets it itself.
+There is no alt login; a `work` account just gets its own empty dir.
+
+**Memory.** It does not declare `provider_native_memory`, so every chat turn and dev job gets the shared-memory
+rules and the current `MEMORY.md` index in its instructions (`lib/agent_memory.py`;
+`tests/test_local_provider.py` checks it). Memory text then goes to the model inside prompts, as for codex.
+
+**Tracing.** The bridge's turn event as for every provider (`provider: local`); tool events from the codex stream
+tracer with `provider: local`; the gateway's `model_call` events carry the turn's trace id from the
+`x-ra-trace-id` header. A turn that fell back is `outcome: error, reason: unavailable`, followed by the fallback's
+own turn event (`fallback: true`).
+
+#### Fallback when the model is unavailable
+
+`provider_chat` adds `"unavailable": "<plain reason>"` (with `"error"`) to its JSON line when the turn didn't reach
+the model:
+
+- the gateway is off, isn't answering, or has no such alias; the alias isn't set up;
+- the GPU box didn't become healthy, or didn't start in time;
+- during the turn: a 5xx from the gateway (its 503 for an alias that isn't ready, a backend failure), no
+  connection, a cut stream;
+- the turn ran longer than `local_turn_timeout_minutes` (its partial work isn't kept).
+
+A 4xx (a bad request, a full context window) stays a plain error: another agent wouldn't fix it.
+
+The bridge treats `unavailable` like a usage limit, but without asking:
+
+- **Chat:** at once, the same handoff as "Continue with" after a usage limit (new conversation with the fallback,
+  the chat's recent messages as context, then the message), after one line:
+  `local isn't available (the model gateway is off), so claude answers this. /new local switches back.`
+  With no fallback logged in: a "⚠️ Agent unavailable" notice with the reason; the message stays kept, as after a
+  usage limit.
+- **Scheduled task:** runs on the fallback on the same account, labeled `Ran on claude: local isn't available (…).`
+- **Dev job:** a provider error (no automatic fallback for jobs).
+
+There are no usage limits: `limited` is never reported (an error that merely looks like one stays an error),
+and Telegram `/usage` shows `usage: not applicable (runs on the model gateway, no plan limits)`.
+
+#### Unverified until run live
+
+Checked offline only (fake `codex`, gateway and `sudo`): config generation, settings, fallback decisions, the
+bridge's handoff. Not yet run against the real gateway, LiteLLM or the GPU box:
+
+- Codex's tool calls through LiteLLM's Responses → chat completions bridge with Qwen3.6-27B and vLLM's
+  `qwen3_coder` parser (shell, file edits, MCP calls; multi-turn with tool results).
+- Whether Codex sends Responses features this path doesn't support for an unknown model id (reasoning
+  settings, encrypted reasoning, its built-in web search tool).
+- `env_http_headers` reaching the gateway as `x-ra-trace-id` (the field is in the binary's config schema).
+- Images: `--image` goes out as Responses `input_image`; a text-only served model would refuse it.
+- The exact error texts Codex prints for a 503 or a refused connection (the patterns are a best guess and are
+  covered by tests).
+- `ra-gpu start --wait`'s exit codes (PR 4 is built in parallel): anything but 0 counts as "didn't become
+  healthy".
+
+What to try first, after the gateway and the GPU box are up: `/new local`, a plain question; then one that needs
+a shell command (`ls ~/workspace`); then a file edit; then an MCP tool; then `local_model_alias = "luna"` and the
+same four, to tell harness problems from model problems.

@@ -1,0 +1,427 @@
+"""Offline tests for the local provider (host/providers/local, docs/architecture/local-provider.md): its Codex
+config (the gateway's custom model provider), provider_chat against fake codex/curl/sudo, the "unavailable"
+decisions, settings, accounts and memory, /usage, and the bridge's automatic fallback when its model is down.
+
+Nothing talks to a real model, gateway, GPU box, AWS or Telegram.
+"""
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import threading
+import tomllib
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import support
+from support import ROOT, FakeTelegram
+
+support.stub_boto3()
+import accounts  # noqa: E402
+import agent_memory  # noqa: E402
+import usage_limits  # noqa: E402
+from chat import chat_reply  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
+from gateway import model_gateway  # noqa: E402
+from tracing import tracing  # noqa: E402
+
+HAVE_SHELL = bool(shutil.which("bash") and shutil.which("jq"))
+USER = "42"
+LOCAL = ROOT / "host/providers/local"
+
+
+def load_gateway_config():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("local_gateway_config", LOCAL / "gateway_config.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gc = load_gateway_config()
+BASE = "http://127.0.0.1:39200/v1"
+
+
+class GatewayConfigTest(unittest.TestCase):
+    def test_new_file_has_the_responses_provider(self):
+        text = gc.render("", BASE)
+        p = tomllib.loads(text)["model_providers"]["ra-gateway"]
+        self.assertEqual(p["base_url"], BASE)
+        self.assertEqual(p["wire_api"], "responses")  # Codex 0.173 refuses "chat"
+        self.assertEqual(p["env_key"], "RA_GATEWAY_API_KEY")  # the key never goes into the file
+        self.assertEqual(p["env_http_headers"], {"x-ra-trace-id": "RA_TRACE_ID"})
+        self.assertNotIn("api_key", text.lower().replace("ra_gateway_api_key", ""))
+        self.assertTrue(text.startswith(gc.MARK + "\n"))
+
+    def test_keeps_other_tables_and_is_idempotent(self):
+        old = ('model = "x"\n\n# remote-agent MCP server nitan (host/mcp/servers; changes are overwritten)\n'
+               '[mcp_servers.nitan]\nurl = "http://127.0.0.1:39101/mcp"\n\n[model_providers.other]\nname = "o"\n')
+        once = gc.render(old, BASE)
+        self.assertEqual(gc.render(once, BASE), once)
+        parsed = tomllib.loads(once)
+        self.assertEqual(parsed["model"], "x")
+        self.assertEqual(parsed["mcp_servers"]["nitan"]["url"], "http://127.0.0.1:39101/mcp")
+        self.assertEqual(parsed["model_providers"]["other"], {"name": "o"})
+        self.assertIn("# remote-agent MCP server nitan", once)
+        moved = gc.render(once, "http://127.0.0.1:39300/v1")  # a new base URL replaces ours only
+        self.assertEqual(tomllib.loads(moved)["model_providers"]["ra-gateway"]["base_url"],
+                         "http://127.0.0.1:39300/v1")
+        self.assertEqual(moved.count(gc.MARK), 1)
+
+    def test_our_table_in_the_middle_is_moved_to_the_end(self):
+        old = gc.render("", BASE) + '\n[mcp_servers.a]\nurl = "u"\n'
+        new = gc.render(old, BASE)
+        self.assertEqual(tomllib.loads(new)["mcp_servers"]["a"], {"url": "u"})
+        self.assertTrue(new.rstrip().endswith("stream_max_retries = 1"))
+
+    def test_refusals(self):
+        with self.assertRaises(gc.ConfigError):
+            gc.render('[model_providers.ra-gateway]\nname = "mine"\n', BASE)  # the owner's own: left alone
+        with self.assertRaises(gc.ConfigError):
+            gc.render("not = [toml", BASE)
+        for bad in ("http://10.0.0.5:8000/v1", "https://127.0.0.1:39200/v1", "http://127.0.0.1:39200",
+                    'http://127.0.0.1:1/v1"\nx = "y'):
+            with self.assertRaises(gc.ConfigError, msg=bad):
+                gc.render("", bad)
+
+    def test_write_goes_through_a_symlink(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "real.toml").write_text('model = "x"\n')
+        (tmp / "link.toml").symlink_to(tmp / "real.toml")
+        self.assertTrue(gc.write(tmp / "link.toml", BASE))
+        self.assertTrue((tmp / "link.toml").is_symlink())
+        self.assertIn("ra-gateway", (tmp / "real.toml").read_text())
+        self.assertFalse(gc.write(tmp / "link.toml", BASE))  # unchanged: not rewritten
+        self.assertEqual(gc.main([str(tmp / "x.toml"), "http://8.8.8.8/v1"]), 1)
+
+
+class ProviderDeclarationsTest(unittest.TestCase):
+    def test_own_account_dir_and_no_login_file(self):
+        s = accounts.spec("local")
+        self.assertEqual((s["env"], s["dir"], s["credentials"]), ("CODEX_HOME", ".codex-local", None))
+        self.assertNotEqual(s["dir"], accounts.spec("codex")["dir"])
+        home = pathlib.Path("/h")
+        self.assertNotEqual(accounts.config_dir("local", "main", home),
+                            accounts.config_dir("codex", "main", home))
+
+    def test_gets_the_shared_memory_section(self):
+        self.assertFalse(agent_memory.native_memory("local"))
+        self.assertTrue(agent_memory.native_memory("claude"))
+        self.assertIn("MEMORY.md", agent_memory.memory_section("local"))
+        self.assertIn(agent_memory.memory_section("local"), agent_memory.with_memory("local", "base"))
+
+    def test_chat_agent_but_not_the_default(self):
+        self.assertIn("local", tb.chat_agents())
+        self.assertEqual(tb.host_config.default_agent({}), "claude")  # local only when picked
+
+    def test_usage_is_not_applicable(self):
+        mod = usage_limits.load_provider("local")
+        result = usage_limits.query("local", mod, pathlib.Path("/nonexistent"), 0, None)
+        lines = usage_limits.block("local", mod.NAME, result, 0, None, "local", ())
+        self.assertEqual(lines, ["Local (current chat agent)",
+                                 "usage: not applicable (runs on the model gateway, no plan limits)"])
+
+    def test_mcp_registration_is_codex_format(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("local_mcp", LOCAL / "mcp.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(callable(mod.table))
+        self.assertEqual(mod.SHARED, ("config.toml",))
+
+    def test_tool_events_name_the_provider(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("codex_tool_trace", ROOT / "host/providers/codex/tool_trace.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.Tracer(provider="local").provider, "local")
+        self.assertEqual(mod.Tracer().provider, "codex")
+        self.assertEqual(mod.Tracer(provider="x;y").provider, "codex", "a fixed set: never free text")
+        self.assertIn('"${CODEX_TRACE_PROVIDER:-codex}"', (ROOT / "host/providers/codex/provider.sh").read_text())
+        self.assertIn("CODEX_TRACE_PROVIDER=local", (LOCAL / "provider.sh").read_text())
+
+    def test_dev_jobs_guard_codex_not_local(self):
+        from cli_guard import names
+        self.assertIn("codex", names())
+        self.assertNotIn("local", names())
+
+    def test_client_file_lists_self_hosted_aliases(self):
+        resolved = {"local-qwen": {"backend": "vllm", "error": None}, "luna": {"backend": "openai", "error": "x"}}
+        doc = model_gateway.client_doc(resolved, "k")
+        self.assertEqual(doc["self_hosted"], ["local-qwen"])
+        self.assertEqual(doc["aliases"], {"local-qwen": None, "luna": "x"})
+
+
+EVENTS_OK = [{"type": "thread.started", "thread_id": "t-new"},
+             {"type": "item.completed", "item": {"type": "agent_message", "text": "hi from qwen"}},
+             {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}]
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class LocalChatTest(unittest.TestCase):
+    """provider_chat with fake codex, curl and sudo on PATH."""
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.fake("codex", 'printf "%s\\n" "$@" >"$HOME/args"; cat >"$HOME/stdin"\n'
+                           'printf "%s\\n" "CODEX_HOME=$CODEX_HOME" "KEY=$RA_GATEWAY_API_KEY" >"$HOME/env"\n'
+                           'cat "$HOME/events"; exit "${FAKE_CODEX_RC:-0}"\n')
+        self.gateway = self.liveness_server()
+        self.fake("sudo", 'printf "%s\\n" "$@" >>"$HOME/sudo"; exit "${FAKE_SUDO_RC:-0}"\n')
+        self.gpu = self.tmp / "ra-gpu"
+        self.work = self.tmp / "alt"
+        self.work.mkdir()
+        self.events(EVENTS_OK)
+        self.client({"local-qwen": None, "luna": None})
+
+    def liveness_server(self):
+        """A stand-in for LiteLLM's /health/liveliness on a free loopback port."""
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200 if self.path == "/health/liveliness" else 404)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/v1"
+
+    def fake(self, name, body):
+        f = self.bin / name
+        f.write_text("#!/bin/bash\n" + body)
+        f.chmod(0o755)
+
+    def events(self, events):
+        (self.tmp / "events").write_text("".join(json.dumps(e) + "\n" for e in events))
+
+    def client(self, aliases, self_hosted=("local-qwen",), base=None):
+        (self.tmp / "client.json").write_text(json.dumps(
+            {"v": 1, "base_url": base or self.gateway, "api_key": "client-key-1", "aliases": aliases,
+             "self_hosted": list(self_hosted), "trace_header": "x-ra-trace-id"}))
+
+    def chat(self, settings=None, session="", **env):
+        cfg = self.tmp / "config.json"
+        cfg.write_text(json.dumps({"provider": "claude", "settings": {"tool_trace": "off", **(settings or {})}}))
+        base = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "RA_GATEWAY_API_KEY")}
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{LOCAL}/provider.sh'; provider_chat '{session}'")
+        p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hello", capture_output=True,
+                           text=True, timeout=60, env=dict(
+                               base, HOME=str(self.tmp), PATH=f"{self.bin}:{base.get('PATH', '/usr/bin:/bin')}",
+                               RA_CONFIG=str(cfg), RA_WORKDIR=str(self.work), RA_ACCOUNT_DIR=str(self.tmp / ".codex-local"),
+                               RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"), RA_GPU_TOOL=str(self.gpu),
+                               **env))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout.strip().splitlines()[-1])
+
+    def args(self):
+        return (self.tmp / "args").read_text().splitlines()
+
+    def test_turn_goes_to_the_gateway_with_the_alias(self):
+        out = self.chat()
+        self.assertEqual((out["session_id"], out["text"], out["error"]), ("t-new", "hi from qwen", None))
+        self.assertNotIn("unavailable", out)
+        args = self.args()
+        self.assertEqual(args[args.index("-m") + 1], "local-qwen")
+        self.assertIn('model_provider="ra-gateway"', args)
+        self.assertEqual(args[args.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(args[-1], "-")
+        self.assertEqual((self.tmp / "stdin").read_text().strip(), "hello")
+        env = (self.tmp / "env").read_text().splitlines()
+        self.assertIn(f"CODEX_HOME={self.tmp / '.codex-local'}", env)  # its own dir, even on personal
+        self.assertIn("KEY=client-key-1", env)
+        conf = tomllib.loads((self.tmp / ".codex-local/config.toml").read_text())
+        self.assertEqual(conf["model_providers"]["ra-gateway"]["base_url"], self.gateway)
+        self.assertNotIn("client-key-1", (self.tmp / ".codex-local/config.toml").read_text())
+        self.assertTrue((self.tmp / ".codex-local/rules/remote-agent.rules").is_file())
+        self.assertFalse((self.tmp / ".codex").exists(), "never the codex provider's dir")
+        self.assertEqual(out["metrics"]["model"], "local-qwen")
+
+    def test_luna_alias_and_settings(self):
+        self.gpu.write_text("#!/bin/sh\n")
+        self.gpu.chmod(0o755)
+        self.chat(settings={"local_model_alias": "luna", "local_chat_sandbox": "read-only"})
+        args = self.args()
+        self.assertEqual(args[args.index("-m") + 1], "luna")
+        self.assertEqual(args[args.index("--sandbox") + 1], "read-only")
+        self.assertFalse((self.tmp / "sudo").exists(), "luna isn't self-hosted: no GPU wake")
+
+    def test_resume(self):
+        self.chat(session="t-old")
+        self.assertEqual(self.args()[-3:], ["resume", "t-old", "-"])
+
+    def test_wakes_the_gpu_box_when_the_tool_exists(self):
+        self.chat()
+        self.assertFalse((self.tmp / "sudo").exists(), "no ra-gpu installed: just try the gateway")
+        self.gpu.write_text("#!/bin/sh\n")
+        self.gpu.chmod(0o755)
+        self.chat()
+        self.assertEqual((self.tmp / "sudo").read_text().split(), ["-n", "ra-gpu", "start", "--wait"])
+        out = self.chat(FAKE_SUDO_RC="1")
+        self.assertEqual(out["unavailable"], "the model box didn't become healthy")
+
+    def test_unavailable_before_the_turn(self):
+        cases = [
+            (lambda: (self.tmp / "client.json").unlink(), {}, "the model gateway is off"),
+            (lambda: self.client({"luna": None}), {}, "the model gateway has no alias local-qwen"),
+            (lambda: self.client({"local-qwen": "agent_settings.local_model_base_url isn't set"}), {},
+             "local-qwen isn't set up: agent_settings.local_model_base_url isn't set"),
+            (lambda: self.client({"local-qwen": None}, base="http://127.0.0.1:9/v1"), {},
+             "the model gateway isn't answering"),
+        ]
+        for setup, env, why in cases:
+            self.setUp()
+            setup()
+            out = self.chat(**env)
+            self.assertTrue(out["unavailable"].startswith(why), out)
+            self.assertIn("isn't available", out["error"])
+            self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+        out = self.chat(settings={"local_model_alias": "bad alias;x"})
+        self.assertIn("isn't a valid alias", out["unavailable"])
+
+    def test_gateway_errors_during_the_turn(self):
+        cases = [
+            ("unexpected status 503 Service Unavailable: local-qwen isn't set up yet", "(503)"),
+            ("unexpected status 502 Bad Gateway", "server error"),
+            ("error sending request for url (http://127.0.0.1:39200/v1/responses)", "couldn't be reached"),
+            ("stream disconnected before completion", "couldn't be reached"),
+        ]
+        for message, why in cases:
+            self.events([{"type": "thread.started", "thread_id": "t1"}, {"type": "turn.failed", "error": {"message": message}}])
+            out = self.chat(FAKE_CODEX_RC="1")
+            self.assertIn(why, out.get("unavailable", ""), message)
+        self.events([{"type": "turn.failed", "error": {"message": "unexpected status 400 Bad Request: context window"}}])
+        out = self.chat(FAKE_CODEX_RC="1")
+        self.assertNotIn("unavailable", out, "a 4xx is the turn's own error, not a down model")
+
+    def test_never_reports_a_usage_limit(self):
+        self.events([{"type": "turn.failed", "error": {"message": "You've hit your usage limit. Try again at 9pm."}}])
+        out = self.chat(FAKE_CODEX_RC="1")
+        self.assertNotIn("limited", out)
+        self.assertNotIn("resets", out)
+
+    def finish(self, line, rc, minutes="15"):
+        script = f". '{ROOT}/host/lib/common.sh'; . '{LOCAL}/provider.sh'; local_finish {rc} {minutes}"
+        p = subprocess.run(["bash", "-c", script], input=json.dumps(line), capture_output=True, text=True, timeout=30)
+        return json.loads(p.stdout)
+
+    def test_timeout_falls_back(self):
+        out = self.finish({"session_id": "t", "text": "partial", "error": "codex exited 124 without a reply"}, 124)
+        self.assertEqual(out["unavailable"], "the turn took longer than 15 min")
+        ok = self.finish({"session_id": "t", "text": "done", "error": None}, 124)
+        self.assertNotIn("unavailable", ok, "a finished turn counts even if the kill came right after")
+
+    def test_status_and_login(self):
+        def run(fn, **env):
+            script = f". '{ROOT}/host/lib/common.sh'; . '{LOCAL}/provider.sh'; {fn}"
+            cfg = self.tmp / "config.json"
+            cfg.write_text(json.dumps({"settings": {}}))
+            return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=dict(
+                os.environ, HOME=str(self.tmp), PATH=f"{self.bin}:{os.environ.get('PATH', '')}", RA_CONFIG=str(cfg),
+                RA_ACCOUNT_DIR=str(self.tmp / ".codex-local"), RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"),
+                **env))
+        p = run("provider_status")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "local (local-qwen): ready (no login needed)"))
+        self.client({"local-qwen": "its key isn't set"})
+        self.assertIn("not set up: its key isn't set", run("provider_status").stdout)
+        (self.tmp / "client.json").unlink()
+        p = run("provider_status")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("model gateway is off", p.stdout)
+        self.assertEqual(run("provider_login").returncode, 0)
+        self.assertEqual(run("provider_features").stdout.split(), ["images", "documents"])
+
+
+class ReplyParsingTest(unittest.TestCase):
+    def test_unavailable_is_a_limit_with_a_reason(self):
+        line = json.dumps({"session_id": None, "text": "", "error": "local isn't available: x",
+                           "unavailable": "the model gateway is off"})
+        sid, reply, limit = chat_reply.parse_reply("local", 0, line, "")
+        self.assertEqual(limit, {"resets": None, "unavailable": "the model gateway is off"})
+        self.assertEqual(tb.limit_note("local", limit), "local isn't available (the model gateway is off)")
+        self.assertEqual(tracing.reply_outcome(line, True), ("error", "unavailable"))
+        ok = json.dumps({"session_id": "s", "text": "hi", "error": None})
+        self.assertEqual(tracing.reply_outcome(ok, False), ("ok", None))
+
+
+class BridgeUnavailableTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.down = {"local"}
+        self.calls = []
+        self.logged = True
+        patches = {
+            "STATE_FILE": pathlib.Path(self.tmp.name) / "chats.json",
+            "chat_agents": lambda: ["claude", "codex", "local"],
+            "default_agent": lambda: "claude",
+            "fallback_agents": lambda: ["claude"],
+            "logged_in": lambda agent, account="main": self.logged,
+            "run_agent": self.fake_agent,
+        }
+        for k, v in patches.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        self.tg = FakeTelegram()
+        self.state = {}
+
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
+                   task_kind=None, **_):
+        self.calls.append((agent, session, text, dict(trace or {})))
+        if agent in self.down:
+            return None, f"{agent} error: local isn't available: the model gateway is off", \
+                {"resets": None, "unavailable": "the model gateway is off"}
+        return session or f"{agent}-s", f"{agent} says: {text[-20:]}", None
+
+    def say(self, text):
+        if text.startswith("/new"):
+            tb.new_conversation(self.state, "1", text, tb.chat_agents())
+            return
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": text, "message_id": 7})
+
+    def test_chat_falls_back_at_once_with_one_line(self):
+        self.say("/new local")
+        self.say("what is 2+2")
+        self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
+        self.assertTrue(self.calls[1][2].rstrip().endswith("what is 2+2"), "the message is never lost")
+        self.assertTrue(self.calls[1][3].get("fallback"))
+        line, answer = self.tg.texts()[-2:]
+        self.assertEqual(line, "local isn't available (the model gateway is off), so claude answers this. "
+                               "/new local switches back.")
+        self.assertNotIn("\n", line)
+        self.assertTrue(answer.startswith("claude says: "), answer)  # the default agent: no label
+        self.assertIsNone(self.tg.last()[1], "no buttons")
+        chat = self.state["1"]
+        self.assertEqual((chat["agent"], chat["session"]), ("claude", "claude-s"))
+        self.assertNotIn("stalled", chat)
+        self.say("thanks")
+        self.assertEqual(self.calls[-1][:3], ("claude", "claude-s", "thanks"))
+
+    def test_no_fallback_keeps_the_message_and_says_why(self):
+        self.logged = False
+        self.say("/new local")
+        self.say("hello")
+        text, buttons = self.tg.last()
+        self.assertIsNone(buttons)
+        self.assertTrue(text.startswith("⚠️ Agent unavailable\nAgent: local\nReason: the model gateway is off\n"), text)
+        self.assertEqual(self.state["1"]["stalled"]["text"], "hello")
+
+    def test_scheduled_task_runs_on_the_fallback(self):
+        tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it",
+                                                "task": {"id": "t1", "summary": "Daily", "agent": "local"}})
+        self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
+        self.assertEqual(self.tg.last()[0], "**⏰ t1 · Daily**\nRan on claude: local isn't available \\(the model "
+                                            "gateway is off\\)\\.\n\nclaude says: run it")
+
+
+if __name__ == "__main__":
+    unittest.main()

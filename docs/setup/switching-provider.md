@@ -3,7 +3,8 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 ## Switching agent provider
 
 1. Add `host/providers/<name>/provider.sh` with `provider_install`, `provider_login`,
-   `provider_status` and `provider_serve` (see `claude/` and `codex/`). Install the CLI at a pinned version
+   `provider_status` and `provider_serve` (see `claude/` and `codex/`; `local/` wraps `codex/` to run it on the
+   model gateway, [local-provider.md](../architecture/local-provider.md)). Install the CLI at a pinned version
    (`cli-pin.json` + `pinned_download`, see "Agent CLI versions").
 2. Set `agent_provider = "<name>"` in `terraform.tfvars`.
 3. `make deploy && make login`.

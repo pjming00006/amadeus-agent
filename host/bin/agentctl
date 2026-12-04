@@ -138,6 +138,22 @@ fallback_providers() {
   python3 -I "$RA_ROOT/lib/host_config.py" fallback-providers "$CONFIG" "$RA_ROOT" "$main" || true
 }
 
+# Providers that run on the model gateway (provider.sh: USES_MODEL_GATEWAY=1, e.g. local), only while
+# agent_settings.model_gateway = "on": installed, given the MCP servers and skills, and shown in status like
+# the chat_fallback ones (minus those and the main provider, which are handled already). Chats pick them with
+# /new <name>; they're never the default agent unless agent_provider says so.
+gateway_providers() {
+  [ "$(jq -r '.settings.model_gateway // empty' "$CONFIG" 2>/dev/null)" = on ] || return 0
+  local f p skip
+  skip=" $(provider_name) $(fallback_providers | tr '\n' ' ') "
+  for f in "$RA_ROOT"/providers/*/provider.sh; do
+    grep -qx 'USES_MODEL_GATEWAY=1' "$f" || continue
+    p=$(basename "$(dirname "$f")")
+    case "$skip" in *" $p "*) continue ;; esac
+    printf '%s\n' "$p"
+  done
+}
+
 ACCOUNTS=(main alt)
 
 # lib/accounts.py, always AS THE AGENT USER and isolated (-I): agentctl runs as root (install,
@@ -400,11 +416,12 @@ cmd_gateway() {
   esac
 }
 
-# The providers whose accounts get the MCP servers: the main one and every chat_fallback one.
+# The providers whose accounts get the MCP servers (and skills): the main one, every chat_fallback one and
+# the model gateway ones (gateway_providers).
 mcp_providers() {
   local p
   MCP_PROVIDERS=("$(provider_name)")
-  while IFS= read -r p; do [ -n "$p" ] && MCP_PROVIDERS+=("$p"); done < <(fallback_providers)
+  while IFS= read -r p; do [ -n "$p" ] && MCP_PROVIDERS+=("$p"); done < <(fallback_providers; gateway_providers)
 }
 
 mcp_sync() {
@@ -750,7 +767,7 @@ agent_last_activity() {
 all_agents_last_activity() {
   local best t fb
   best=$(agent_last_activity)
-  for fb in $(fallback_providers); do
+  for fb in $(fallback_providers) $(gateway_providers); do
     t=$(provider_activity "$fb")
     if [ "$t" -gt "$best" ]; then best=$t; fi
   done
@@ -827,6 +844,10 @@ cmd_install() {
     as_provider "$fb" provider_install || log "warning: installing $fb failed; Telegram fallback to it won't work"
     as_provider "$fb" provider_status >/dev/null 2>&1 ||
       log "$fb not logged in yet: make shell, then: sudo agentctl login $fb"
+  done
+  for fb in $(gateway_providers); do
+    log "installing model gateway provider $fb"
+    as_provider "$fb" provider_install || log "warning: installing $fb failed; chats on it will fall back"
   done
   install_unit
   ensure_mcp
@@ -1000,6 +1021,9 @@ cmd_status() {
   for fb in $(fallback_providers); do
     echo "chat fallback $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
     provider_check_status "$fb"
+  done
+  for fb in $(gateway_providers); do
+    echo "model gateway provider $fb: $(as_provider "$fb" provider_status 2>&1 | head -1)"
   done
   python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" brief 2>/dev/null || true
   python3 -I "$RA_ROOT/$GATEWAY_PY" brief 2>/dev/null || true
