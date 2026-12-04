@@ -347,10 +347,11 @@ class LambdaBase(unittest.TestCase):
         import handler as h
         import email_approval
         import repo_create
-        self.tg = []
+        self.tg, self.pushed = [], []
         support.LAMBDA_ACTIVITY.clear()
         patches = [(h, "telegram_api", lambda method, **kw: self.tg.append((method, kw)) or {"ok": True}),
                    (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
+                   (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),
                    (email_approval, "webhook_secret_now", lambda: "s"), (repo_create, "webhook_secret_now", lambda: "s")]
         for mod, k, v in patches:
@@ -360,6 +361,34 @@ class LambdaBase(unittest.TestCase):
 
     def events(self, source=None):
         return [e for e in support.LAMBDA_ACTIVITY if source is None or e["source"] == source]
+
+
+class PushTest(LambdaBase):
+    """activity.push(): the decisions the agent's conversation must know also go to the bridge at once."""
+
+    def test_pushed_sources_go_to_the_bridge_others_do_not(self):
+        with redirect_stdout(io.StringIO()):
+            lambda_activity.record("task", "confirm", "confirmed", "t3619", "owner", "One time: 20:40")
+            lambda_activity.record("email", "send", "approved", "d1", "owner", "")
+            lambda_activity.record("power", "wake", "started")
+        got, = self.pushed
+        self.assertEqual(set(got), {"activity_event"})
+        self.assertEqual(got["activity_event"], self.events("task")[0], "the same event the bucket gets")
+        self.assertEqual(lambda_activity.PUSHED, ("task", "followup", "repo", "deploy", "job"))
+
+    def test_a_task_confirm_tap_is_pushed_and_a_queue_error_breaks_nothing(self):
+        with redirect_stdout(io.StringIO()):
+            h.handle_callback_query(tap(SAMPLES["task"]), {"x-telegram-bot-api-secret-token": "s"})
+        self.assertTrue(self.pushed and all(p["activity_event"]["source"] == "task" for p in self.pushed))
+        with mock.patch.object(h, "send_to_bridge", mock.Mock(side_effect=RuntimeError("queue down"))), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertIsNotNone(lambda_activity.record("job", "ignore", "discarded", "c1", "owner", "card"))
+        self.assertIn("couldn't push", out.getvalue())
+
+    def test_no_chat_queue_no_push(self):
+        with mock.patch.object(h, "CHAT_QUEUE_URL", ""), redirect_stdout(io.StringIO()):
+            lambda_activity.record("task", "cancel", "cancelled", "t1", "owner", "")
+        self.assertEqual(self.pushed, [])
 
 
 class CallbackTest(LambdaBase):

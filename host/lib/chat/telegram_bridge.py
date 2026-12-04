@@ -56,7 +56,9 @@ a message of another conversation (agent replies, task results, the owner's own 
 message_id) switches to it: a notice with a "stay" button goes out first, then the turn runs there. /here
 never switches; /new or /here sent as a reply hands the quote on (bare: to the next message, chat "carry").
 /where shows the current one. Idle notice: lib/chat/chat_idle.py. Buttons, /new, /here, /where: lib/chat/bridge_controls.py.
-Emoji reactions ("reaction"): stored, then context lines on that conversation's next turn (lib/chat/chat_reactions.py).
+Emoji reactions ("reaction", private chats and groups): stored, then context lines on that conversation's next turn
+(lib/chat/chat_reactions.py). Owner decisions the Lambda pushes ("activity_event"): the same kind of line, at once
+(lib/chat/chat_decisions.py receive); a chat turn reads any newer ones first (catch_up) before it takes its lines.
 
 provider_chat contract (in host/providers/<name>/provider.sh):
   provider_chat [CONVERSATION_ID]   message on stdin (first line "[Now: <local time> <tz>]", then "[Chat: …]");
@@ -377,6 +379,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     agent, session, account = sel
     trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": attachments}
     turn.conv_id = (state.get(key) or {}).get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
+    chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     session, reply, limit = run_with_typing(tg, agent, session, prompt, msg, turn, images, account, trace)
     if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
@@ -773,7 +776,8 @@ class Bridge(Controls, Workers):
             self.delete(receipt)
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
             return
-        if "reaction" in body or body.get("command") == "pr_rescan":  # never a turn, a reply or owner activity
+        if ("reaction" in body or chat_decisions.PUSH_KEY in body  # never a turn, a reply or owner activity
+                or body.get("command") == "pr_rescan"):
             return self.unattended(body, receipt)
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()

@@ -2236,8 +2236,10 @@ characters, so a usage-limit handoff still shows what the owner asked.
 ### Emoji reactions
 
 The webhook's `allowed_updates` (`ALLOWED_UPDATES` in the Lambda's `handler.py`, same list in
-`scripts/wake-setup.sh`) includes `message_reaction`. The Lambda's `handle_reaction()` takes only the owner's
-reactions in their private chat (chat type `private`, chat id = an allowlisted user id) and queues
+`scripts/wake-setup.sh`) includes `message_reaction`. The Lambda's `handle_reaction()` takes only an allowlisted
+user's reactions, in their private chat (chat type `private`, chat id = that user id) or in a `group` /
+`supergroup` (allowed by the user, like messages; the bridge keeps only chats it knows). Anonymous reactions
+(`actor_chat`, no user), channels and anyone else's are dropped. It queues
 `{"reaction": {"message_id", "emoji", "old", "date"}}` with plain labels (the emoji, `[custom emoji]`,
 `[paid ⭐]`). It never wakes the host and never answers; while the host is off the update waits in the queue
 (1 day retention). Not in the activity log: a reaction changes nothing.
@@ -2257,6 +2259,11 @@ Existing installs: the Lambda checks the webhook once per cold start (async `{"w
 `getWebhookInfo`) and re-registers it with the same URL and secret when `allowed_updates` lacks a type, so a
 deploy of the Lambda is enough.
 
+Groups: Telegram sends `message_reaction` updates only to a bot that is an **administrator** of the chat (Bot
+API, `Update.message_reaction`; private chats need nothing). So the owner's reactions in a group (a topic
+group too) reach the agent only once the bot is made an admin there (no admin rights need to be ticked).
+The bridge maps them like private ones: that group's `msgs` index, that group's conversation.
+
 ### Owner decisions reach the agent
 
 When the owner decides on something the agent asked for (task Confirm/Cancel, follow-up Cancel, email
@@ -2268,7 +2275,8 @@ so it doesn't go on from stale state.
 flowchart LR
   ask["agent's request<br/>(sudo ra-*, agent-tasks)"] -->|"proposed + conv/chat/account"| log["activity log<br/>(host file + Lambda bucket)"]
   tap["owner's tap / result / deploy"] --> log
-  log -->|"bridge reads: host 15 s, bucket 5 min"| dec["chat_decisions.py"]
+  tap -->|"Lambda pushes it (chat queue)"| dec
+  log -->|"bridge reads: host 15 s, bucket 5 min,<br/>a chat turn first if > 30 s"| dec["chat_decisions.py"]
   dec -->|"context line"| conv["origin conversation's next turn"]
   dec -->|"--notify-agent, failed deploy"| turn["one turn there (rate-limited)"]
 ```
@@ -2280,6 +2288,17 @@ flowchart LR
   PR's dev job (`pr_sync.card_origins`). A deploy result or rollback has no request: it goes to the owner's
   current conversation. Only a routing hint (the agent sets its environment): it decides where a line goes,
   nothing else.
+- **Push.** The Lambda's `activity.record()` also queues every event of `task`, `followup`, `repo`, `deploy`
+  and `job` on the chat queue (`activity.push()` -> `send_to_bridge`, `{"activity_event": ev}`, the path
+  reactions use; never wakes the host, waits in the queue while it's off). The bridge's main thread runs it
+  through the same code (`chat_decisions.receive`): same line, same "seen" dedupe (the later read of the
+  bucket adds nothing), same wake rules. An owner decision on a request the bridge hasn't seen yet reads the
+  bucket first (its proposal is there). The deploy result is written to the bucket by CodeBuild, not the
+  Lambda, so it comes by reading. Trace: `decision.push` action events (source, line count; refusals too).
+- **Before a chat turn.** The worker reads both halves first when the bucket was last read more than 30 s
+  ago (`chat_decisions.catch_up`), waiting at most 5 s (a slow S3 never holds the turn; the read finishes in
+  the background). Lines are taken when the turn starts, not when its message arrived, so a message that
+  waited behind another turn gets what came in meanwhile. Trace: `decision.catch_up` (ok, or error/timeout).
 - **Reading.** The bridge's main loop reads this host's half every 15 s and the bucket every 5 min (and at
   start: a deploy restarts the bridge), only the objects of `task`, `followup`, `repo`, `deploy` and `job`
   (by key name), from its last read on (10 min overlap, at most 7 days back; a first run starts from now).
