@@ -1,0 +1,5 @@
+- [No tables in Telegram](feedback-telegram-no-tables.md) — tables wrap into mush on phone; use bold label → value lists / cards
+- [Email previews state From](feedback-email-preview-from.md) — always say BOT vs ME + From address when a draft waits
+- [Anna](anna.md) — owner's partner, anna@example.com (on the email allowlist)
+- [Language rules](feedback-language.md) — reply in the owner's language (Chinese in → Chinese out)
+- [Hotel Alma trip](hotel-alma-trip.md) — Lisbon trip Dec 12-16; late check-in requested; status in ~/workspace/hotel-alma/status.md
