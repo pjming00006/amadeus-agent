@@ -1,0 +1,610 @@
+#!/usr/bin/python3 -I
+"""ra-gpu: wake, check and stop the on-demand GPU model box (docs/architecture/gpu-model.md "Wake and stop").
+
+  sudo ra-gpu status [--json|--brief]   stopped / stopping / starting / running / healthy, uptime, today's running
+                                        hours against the box's 4 h daily cap, estimated cost today ($0.805/h)
+  sudo ra-gpu start [--wait] [--timeout MIN] [--json]
+                                        start the box (nothing to do when it already runs); --wait: poll vLLM's
+                                        /health until it answers or MIN minutes pass (default 8), plain progress
+  sudo ra-gpu stop                      stop the box now (it also stops itself after 10 idle minutes)
+  ra-gpu stop --host-shutdown           root only (remote-agent-gpu-stop.service at power-off): stop it too,
+                                        quickly, never failing or delaying the host's own shutdown
+  ra-gpu refresh                        root only (agentctl idle-check): note a stop the box did by itself
+
+Why root: the agent user has the instance role, which can invoke the wake-bot Lambda but has no EC2 rights. The
+Lambda starts and stops the box (wake-bot src/gpu.py) only on a request root signed with the shared approval key
+(ra_common/signed.py sign_gpu(); /srv/agent/secrets/approval.key, which the agent can't read). This tool signs and
+invokes in one process, so the agent never holds a signed request. Root signs no start for a read-only turn
+(a failed job's investigation) or a process detached from its chat turn; status and stop are always fine.
+Starts are rate-limited (START_LIMIT a day) and refused once today's hours reach the daily cap (the box would
+power off again within minutes).
+
+Where the box is: the SSM parameter /<name>/gpu-model/host (instance id, private IP, model port; Terraform writes
+it only when gpu_model_enabled). Missing: "not set up", exit 0 for status, refused for start.
+
+Hours today: EC2 tells only the latest start (LaunchTime) and, once stopped, when (StateTransitionReason). Root
+keeps the runs it saw in /srv/agent/secrets/gpu-model/runs.json; a run whose stop time EC2 doesn't give ends at the
+last time it was seen running (idle-check refreshes every 5 min while one is open), marked "about". A start and
+stop between two looks (e.g. from the laptop) isn't counted. The day is the owner's (chat config "timezone"),
+like the box's own CAP_TIMEZONE. The box itself enforces the cap; this is the owner's view of it.
+
+Each run appends one metadata-only action event (tool "ra-gpu": action, states, waited seconds, outcome) to
+/srv/agent/traces/actions/; a start or stop that changed something, and a refused start, one activity-log line
+(source "gpu"). `agentctl install` copies this file to /usr/local/bin/ra-gpu (root:root, 755) and lets the agent
+user run exactly that path as root (sudoers). Runs as root: stdlib only (plus the system python3-boto3), isolated
+mode (-I); shared code (ra_common: host/rootlib) only from agentctl's root-owned copy in /usr/local/lib/remote-agent.
+"""
+
+import datetime
+import ipaddress
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import urllib.request
+
+
+# ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
+# The same block is in every root tool (tests/test_rootlib.py checks). `agentctl install` copies the package
+# to RA_LIB/ra_common (root:root, dirs 0755, files 0644) before the tools. It is imported only after RA_LIB,
+# every directory above it and everything in the package pass rootlib_problem(): owned by root, not a
+# symlink, not group/other-writable (check_private's rules), so only root could have put that code there.
+# Nothing in the environment can move it (-I stays); tests import host/rootlib's copy first, and a module
+# already imported is used as it is.
+RA_LIB = "/usr/local/lib/remote-agent"
+
+
+def rootlib_problem(lib=RA_LIB, uid=0):
+    """Why root mustn't import ra_common from lib (one line), or None when it may."""
+    def bad(p, kinds):
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            return f"{p} is a symlink"
+        if not any(k(st.st_mode) for k in kinds):
+            return f"{p} isn't a regular file or directory"
+        if st.st_uid != uid:
+            return f"{p} isn't owned by root"
+        if st.st_mode & 0o022:
+            return f"{p} is writable by group or others"
+        return None
+
+    def walk_error(e):
+        raise e
+
+    try:
+        chain, p = [], os.path.join(lib, "ra_common")
+        while p not in chain:
+            chain.append(p)
+            p = os.path.dirname(p)
+        for p in reversed(chain):  # / first
+            problem = bad(p, (stat.S_ISDIR,))
+            if problem:
+                return problem
+        for top, dirs, names in os.walk(chain[0], onerror=walk_error):
+            for name in dirs + names:
+                problem = bad(os.path.join(top, name), (stat.S_ISDIR, stat.S_ISREG))
+                if problem:
+                    return problem
+    except OSError as e:
+        return f"{e.filename or lib}: {e.strerror or e}"
+    return None
+
+
+def load_rootlib():
+    if "ra_common" in sys.modules:
+        return
+    problem = rootlib_problem()
+    if problem:
+        tool = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else "ra-*"
+        print(f"{tool}: can't use the shared root library ({problem}); the owner runs `sudo agentctl install`",
+              file=sys.stderr)
+        sys.exit(1)
+    sys.dont_write_bytecode = True  # the installed copy stays exactly what agentctl put there
+    sys.path.insert(0, RA_LIB)
+
+
+load_rootlib()
+
+from ra_common import Failed, Refused  # noqa: E402
+from ra_common import activity, approval, files, owner_tz, signed, trace, turn  # noqa: E402
+
+USAGE = __doc__.split("\n\n")[1]
+ENV_FILE = "/etc/remote-agent/env"
+SECRETS_DIR = "/srv/agent/secrets"
+KEY_FILE = os.path.join(SECRETS_DIR, "approval.key")
+STATE_DIR = os.path.join(SECRETS_DIR, "gpu-model")
+RUNS_FILE = os.path.join(STATE_DIR, "runs.json")
+STARTS_FILE = os.path.join(STATE_DIR, "starts.json")
+LOCK_FILE = os.path.join(STATE_DIR, "lock")
+PRICE_PER_HOUR = 0.805  # g6.xlarge on-demand, us-west-2 (docs/architecture/gpu-model.md "Cost")
+DAILY_CAP_HOURS = 4  # the box's DAILY_CAP_HOURS default (scripts/gpu-model/settings.env)
+START_LIMIT = 12  # starts per 24 h
+WAIT_MINUTES = 8
+WAIT_MAX_MINUTES = 30
+POLL_SECONDS = 10
+EC2_POLL_SECONDS = 60
+PROGRESS_SECONDS = 30
+STARTING_GRACE = 15 * 60  # running without a healthy vLLM this long after a start: "starting", later "running"
+HEALTH_TIMEOUT = 3
+KEEP_DAYS = 3
+SHUTDOWN_BUDGET = 12  # seconds --host-shutdown may take, all in (the unit's TimeoutStopSec is 20)
+INSTANCE_ID = re.compile(r"i-[0-9a-f]{8,17}").fullmatch
+GMT_TIME = re.compile(r"\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) GMT\)")
+STATES = ("absent", "stopped", "stopping", "starting", "running", "healthy")
+
+
+def say(text):
+    print(text, flush=True)
+
+
+# ---- the box's address and the Lambda ------------------------------------------------------------------------
+
+def boto_config():
+    from botocore.config import Config
+    return Config(connect_timeout=3, read_timeout=10, retries={"max_attempts": 2})
+
+
+def box_config():
+    """{"instance_id", "private_ip", "model_port"} from /<name>/gpu-model/host, or None when there's no box.
+    Failed when SSM can't be read or the value is malformed."""
+    boto3, region, name = approval.aws(ENV_FILE)
+    ssm = boto3.client("ssm", region_name=region, config=boto_config())
+    try:
+        raw = ssm.get_parameter(Name=f"/{name}/gpu-model/host")["Parameter"]["Value"]
+    except ssm.exceptions.ParameterNotFound:
+        return None
+    except Exception as e:  # noqa: BLE001
+        raise Failed(f"couldn't read the GPU box's config ({e.__class__.__name__})") from None
+    return parse_config(raw)
+
+
+def parse_config(raw):
+    try:
+        cfg = json.loads(raw)
+        iid, ip, port = cfg["instance_id"], ipaddress.ip_address(cfg["private_ip"]), int(cfg["model_port"])
+    except (ValueError, KeyError, TypeError):
+        raise Failed("the GPU box's config (/<name>/gpu-model/host) is malformed") from None
+    if not (isinstance(iid, str) and INSTANCE_ID(iid) and ip.version == 4 and ip.is_private and 0 < port < 65536):
+        raise Failed("the GPU box's config (/<name>/gpu-model/host) is malformed")
+    return {"instance_id": iid, "private_ip": str(ip), "model_port": port}
+
+
+def caller_via():
+    """Who asked, as a fixed word: the chat bridge itself, root (a timer, shutdown), or the agent (a turn)."""
+    if not os.environ.get("SUDO_UID"):
+        return "host"
+    caller = turn.sudo_caller()
+    return "bridge" if caller and caller == turn.bridge_main_pid() else "agent"
+
+
+def actor_of(via):
+    return "agent" if via == "agent" else "system"
+
+
+def ask(action, via, now=None):
+    """Signed request -> the Lambda's reply dict (ok). Refused (a policy refusal or the Lambda said no) /
+    Failed (unreachable)."""
+    now = int(time.time()) if now is None else now
+    kind = turn.kind_of() if action == "start" else None
+    detached = turn.detached() if action == "start" else False
+    req = signed.sign_gpu(approval.load_approval_key(KEY_FILE, SECRETS_DIR), action, kind, now, detached, via)
+    return invoke({"gpu_request": req})
+
+
+def invoke(payload):
+    return approval.invoke_bot(payload, ENV_FILE)
+
+
+def invoke_async(payload):
+    """Fire-and-forget invoke: returns once Lambda queued it, within a few seconds."""
+    return approval.invoke_bot_async(payload, ENV_FILE)
+
+
+def healthy(cfg):
+    """vLLM's /health answers 200 (no auth, no request content; doesn't keep the box awake)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{cfg['private_ip']}:{cfg['model_port']}/health", timeout=HEALTH_TIMEOUT) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001 (down, loading, refused: not healthy)
+        return False
+
+
+# ---- state and the runs ledger -------------------------------------------------------------------------------
+
+def epoch(iso):
+    try:
+        return int(datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def transition_time(text):
+    """When EC2 says the box stopped: "User initiated (2026-12-04 18:03:11 GMT)" -> epoch, else None."""
+    m = GMT_TIME.search(str(text or ""))
+    if not m:
+        return None
+    dt = datetime.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp())
+
+
+def classify(ec2_state, is_healthy, launch, now):
+    """The owner's word for the box: stopped / stopping / starting / running / healthy."""
+    if ec2_state == "pending":
+        return "starting"
+    if ec2_state == "running":
+        if is_healthy:
+            return "healthy"
+        return "starting" if launch and now - launch < STARTING_GRACE else "running"
+    if ec2_state in ("stopping", "shutting-down"):
+        return "stopping"
+    return "stopped"
+
+
+def load_runs():
+    try:
+        data = json.loads(files.read_private(RUNS_FILE, STATE_DIR, text=True)) if os.path.lexists(RUNS_FILE) else {}
+    except ValueError:
+        data = {}
+    runs = data.get("runs") if isinstance(data, dict) else None
+    return [r for r in runs or [] if isinstance(r, dict) and type(r.get("start")) is int]
+
+
+def save_runs(runs):
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(STATE_DIR)
+    files.write_private(RUNS_FILE, json.dumps({"runs": runs}, sort_keys=True))
+
+
+def observe(runs, ec2_state, launch, transition, now):
+    """The ledger after one look at the box: a new run from LaunchTime, a seen mark, or the open run closed.
+    -> (runs, closed) where closed is True when this look ended a run."""
+    runs = [dict(r) for r in runs if (r.get("end") or now) >= now - KEEP_DAYS * 86400]
+    last = runs[-1] if runs and runs[-1].get("end") is None else None
+    closed = False
+    if ec2_state in ("pending", "running") and launch:
+        if last and abs(last["start"] - launch) <= 120:
+            last["seen"] = now
+        else:
+            if last:
+                last.update(end=last.get("seen") or last["start"], about=True)
+            runs.append({"start": launch, "end": None, "seen": now})
+    elif ec2_state in ("stopping", "stopped", "shutting-down", "terminated") and last:
+        t = transition if transition and last["start"] <= transition <= now else None
+        last.update(end=t or last.get("seen") or last["start"])
+        if not t:
+            last["about"] = True
+        closed = True
+    return runs, closed
+
+
+def day_start(now, tz):
+    d = datetime.datetime.fromtimestamp(now, tz)
+    return int(d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+
+def hours_today(runs, now, tz):
+    """(running hours since local midnight, any of them estimated)."""
+    start, total, about = day_start(now, tz), 0, False
+    for r in runs:
+        end = min(r.get("end") or now, now)
+        part = max(0, end - max(r["start"], start))
+        if part:
+            total += part
+            about = about or bool(r.get("about"))
+    return total / 3600, about
+
+
+def look(cfg, via, now=None, check_health=True):
+    """Ask the Lambda for the box's EC2 state, check vLLM when it runs, update the ledger.
+    -> {"state", "ec2_state", "launch", "up_seconds", "hours_today", "about", "cost_today"}"""
+    r = ask("status", via, now)
+    now = int(time.time()) if now is None else now
+    ec2_state, launch = r.get("state"), epoch(r.get("launch_time"))
+    ok = check_health and ec2_state == "running" and healthy(cfg)
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(STATE_DIR)
+    with approval.Lock(LOCK_FILE):
+        runs, _ = observe(load_runs(), ec2_state, launch, transition_time(r.get("transition")), now)
+        save_runs(runs)
+    hours, about = hours_today(runs, now, owner_tz.zone())
+    return {"state": classify(ec2_state, ok, launch, now), "ec2_state": ec2_state, "launch": launch,
+            "up_seconds": now - launch if ec2_state in ("pending", "running") and launch else 0,
+            "hours_today": round(hours, 2), "about": about, "cost_today": round(hours * PRICE_PER_HOUR, 2),
+            "cap_hours": DAILY_CAP_HOURS}
+
+
+# ---- output ---------------------------------------------------------------------------------------------------
+
+def duration(seconds):
+    m = int(seconds // 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def today_text(s):
+    about = "about " if s["about"] else ""
+    return (f"{about}{s['hours_today']:.1f} h of the {s['cap_hours']} h daily cap · "
+            f"~${s['cost_today']:.2f} at ${PRICE_PER_HOUR}/h")
+
+
+def brief(s):
+    """One line for /host and agentctl status."""
+    if s["state"] == "absent":
+        return ""
+    up = f" · up {duration(s['up_seconds'])}" if s["up_seconds"] else ""
+    return f"GPU box: {s['state']}{up} · today {today_text(s)}"
+
+
+def lines(s):
+    if s["state"] == "absent":
+        return ["GPU box: not set up (gpu_model_enabled is false in Terraform)"]
+    out = [f"State: {s['state']}"]
+    if s["up_seconds"]:
+        since = datetime.datetime.fromtimestamp(s["launch"], owner_tz.zone()).strftime("%H:%M %Z")
+        out.append(f"Up: {duration(s['up_seconds'])} (since {since})")
+    out.append(f"Today: {today_text(s)}")
+    return out
+
+
+# ---- commands -------------------------------------------------------------------------------------------------
+
+def cmd_status(fmt):
+    trace.trace("gpu.status")
+    cfg = box_config()
+    s = {"state": "absent"} if cfg is None else look(cfg, caller_via())
+    trace.trace(state=s["state"], hours_today=s.get("hours_today"))
+    if fmt == "--json":
+        print(json.dumps(s))
+    elif fmt == "--brief":
+        if brief(s):
+            print(brief(s))
+    else:
+        print("\n".join(lines(s)))
+    return 0
+
+
+def take_start_slot(now):
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(STATE_DIR)
+    with approval.Lock(LOCK_FILE):
+        approval.take_slot(STARTS_FILE, STATE_DIR, now, START_LIMIT, "GPU box starts")
+
+
+def wait_healthy(cfg, via, minutes, began, clock=time.monotonic, sleep=time.sleep):
+    """Poll /health every POLL_SECONDS (EC2's state every EC2_POLL_SECONDS) until vLLM answers, the box stops,
+    or `minutes` pass. -> "healthy" | "stopped" | "timeout"."""
+    deadline = began + minutes * 60
+    next_ec2 = began + EC2_POLL_SECONDS
+    next_note = began + PROGRESS_SECONDS
+    while True:
+        if healthy(cfg):
+            return "healthy"
+        now = clock()
+        if now >= deadline:
+            return "timeout"
+        if now >= next_ec2:
+            next_ec2 = now + EC2_POLL_SECONDS
+            try:
+                if ask("status", via).get("state") in ("stopping", "stopped"):
+                    return "stopped"
+            except (Failed, Refused):
+                pass  # keep polling /health; the deadline still holds
+        if now >= next_note:
+            next_note = now + PROGRESS_SECONDS
+            say(f"Waiting for the model server: {duration(now - began)} so far…")
+        sleep(min(POLL_SECONDS, max(1, deadline - now)))
+
+
+def cmd_start(wait, minutes, as_json, clock=time.monotonic, sleep=time.sleep):
+    trace.trace("gpu.start", wait=wait)
+    began = clock()
+    cfg = box_config()
+    if cfg is None:
+        raise Refused("there's no GPU model box (gpu_model_enabled is false in Terraform)")
+    via = caller_via()
+    trace.trace(via=via)
+    now = int(time.time())
+    s = look(cfg, via, now)
+    trace.trace(from_state=s["state"])
+    started = False
+    if s["state"] == "stopping":
+        raise Refused("the GPU box is still stopping; try again in a minute")
+    if s["state"] == "stopped":
+        if s["hours_today"] >= DAILY_CAP_HOURS:
+            raise Refused(f"the GPU box already ran its {DAILY_CAP_HOURS} h daily cap today; it would stop again "
+                          "within minutes. Try again tomorrow")
+        take_start_slot(now)
+        r = ask("start", via)
+        started = bool(r.get("changed"))
+        if started:
+            activity.record("gpu", "start", "started", None, actor_of(via), "GPU model box starting",
+                            {"via": via}, tool="ra-gpu")
+            files.journal("ra-gpu", f"start requested (via {via})")
+    trace.trace(started=started)
+    if s["state"] == "healthy":
+        result = "healthy"
+        if not as_json:
+            say("GPU box: already healthy.")
+    elif not wait:
+        result = "starting"
+        if not as_json:
+            say("GPU box: starting (EC2 boot, then vLLM loads the model; about 3 minutes). "
+                "Check with: sudo ra-gpu status" if started else f"GPU box: {s['state']}; nothing to start.")
+    else:
+        if not as_json:
+            say("Starting the GPU box; waiting for the model server (about 3 minutes)…" if started else
+                f"GPU box is {s['state']}; waiting for the model server…")
+        result = wait_healthy(cfg, via, minutes, began, clock, sleep)
+    waited = int(clock() - began)
+    trace.trace(result=result, waited_s=waited)
+    if as_json:
+        print(json.dumps({"state": "healthy" if result == "healthy" else s["state"], "result": result,
+                          "started": started, "waited_s": waited}))
+    if result == "healthy":
+        if not as_json and wait:
+            say(f"GPU box: healthy after {duration(waited) if waited >= 60 else f'{waited}s'}.")
+        return 0
+    if result == "starting":
+        return 0
+    if result == "stopped":
+        trace.trace(reason="box_stopped")
+        if not as_json:
+            print("ra-gpu: the GPU box stopped before the model server answered (journalctl -u gpu-model-vllm "
+                  "on the box)", file=sys.stderr)
+        return 1
+    trace.trace(reason="timeout")
+    if not as_json:
+        print(f"ra-gpu: the model server wasn't healthy after {minutes} min; the box stops itself when idle "
+              "(sudo ra-gpu stop to stop it now)", file=sys.stderr)
+    return 1
+
+
+def system_stopping():
+    """True while systemd is shutting the host down (`systemctl is-system-running` says "stopping")."""
+    try:
+        out = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.strip() == "stopping"
+
+
+def cmd_stop(host_shutdown=False):
+    trace.trace("gpu.stop", host_shutdown=host_shutdown)
+    if host_shutdown:
+        return stop_for_shutdown()
+    cfg = box_config()
+    if cfg is None:
+        trace.trace(outcome="noop")
+        say("GPU box: not set up; nothing to stop.")
+        return 0
+    via = caller_via()
+    r = ask("stop", via)
+    changed = bool(r.get("changed"))
+    trace.trace(from_state=r.get("state") if not changed else "running", stopped=changed, via=via)
+    if changed:
+        activity.record("gpu", "stop", "done", None, actor_of(via), "GPU model box stopping", {"via": via},
+                        tool="ra-gpu")
+        files.journal("ra-gpu", f"stop requested (via {via})")
+        say("GPU box: stopping. Its disk stays; start it again with: sudo ra-gpu start")
+    else:
+        trace.trace(outcome="noop")
+        say(f"GPU box: already {r.get('state')}; nothing to stop.")
+    return 0
+
+
+def stop_for_shutdown():
+    """The host is powering off: ask the Lambda to stop the box, without waiting for it. Never raises, never
+    takes longer than SHUTDOWN_BUDGET seconds, and does nothing when the host isn't actually shutting down
+    (a unit restart)."""
+    if not system_stopping():
+        trace.trace(outcome="noop", reason="not_shutting_down")
+        say("ra-gpu: the host isn't shutting down; nothing done.")
+        return 0
+
+    def give_up(*_):
+        raise TimeoutError("took too long")
+
+    signal.signal(signal.SIGALRM, give_up)
+    signal.alarm(SHUTDOWN_BUDGET)
+    try:
+        if box_config() is None:
+            trace.trace(outcome="noop")
+            return 0
+        req = signed.sign_gpu(approval.load_approval_key(KEY_FILE, SECRETS_DIR), "stop", None, int(time.time()),
+                              via="host_shutdown")
+        invoke_async({"gpu_request": req})
+        activity.record("gpu", "stop", "started", None, "system", "GPU model box: stop asked as the host powers off",
+                        {"via": "host_shutdown"}, tool="ra-gpu")
+        files.journal("ra-gpu", "host shutting down: asked the wake bot to stop the GPU box")
+        trace.trace(outcome="ok")
+    except BaseException as e:  # noqa: BLE001 (the host's shutdown goes on whatever happens here)
+        trace.trace(outcome="error", reason=trace.trace_reason(e))
+        files.journal("ra-gpu", f"host shutting down: couldn't ask to stop the GPU box ({e.__class__.__name__})")
+        print(f"ra-gpu: couldn't ask to stop the GPU box ({e.__class__.__name__}); it stops itself when idle",
+              file=sys.stderr)
+    finally:
+        signal.alarm(0)
+    return 0
+
+
+def cmd_refresh():
+    """idle-check, every 5 min: while root's ledger has an open run, look once, so a stop the box did by itself
+    is noted close to when it happened. Silent; one trace event only when a run closed."""
+    runs = load_runs()
+    if not (runs and runs[-1].get("end") is None):
+        return 0
+    cfg = box_config()
+    if cfg is None:
+        return 0
+    r = ask("status", "host")
+    now = int(time.time())
+    with approval.Lock(LOCK_FILE):
+        runs, closed = observe(load_runs(), r.get("state"), epoch(r.get("launch_time")),
+                               transition_time(r.get("transition")), now)
+        save_runs(runs)
+    if closed:
+        trace.trace("gpu.refresh", outcome="ok", state=r.get("state"))
+    return 0
+
+
+def run(argv, clock=time.monotonic, sleep=time.sleep):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(USAGE)
+        return 0 if argv else 2
+    cmd, args = argv[0], argv[1:]
+    if not files.is_root():
+        raise Failed("needs root; run: sudo ra-gpu " + " ".join(argv))
+    if cmd == "status" and args in ([], ["--json"], ["--brief"]):
+        return cmd_status(args[0] if args else None)
+    if cmd == "stop" and args in ([], ["--host-shutdown"]):
+        if args and os.environ.get("SUDO_UID"):
+            raise Refused("--host-shutdown is only for the host's own shutdown (root)")
+        return cmd_stop(bool(args))
+    if cmd == "refresh" and not args:
+        if os.environ.get("SUDO_UID"):
+            raise Refused("refresh is only for the host's idle-check (root)")
+        return cmd_refresh()
+    if cmd == "start":
+        wait, as_json, minutes, rest = False, False, WAIT_MINUTES, list(args)
+        while rest:
+            a = rest.pop(0)
+            if a == "--wait":
+                wait = True
+            elif a == "--json":
+                as_json = True
+            elif a == "--timeout" and rest and re.fullmatch(r"[0-9]{1,2}", rest[0]) and \
+                    1 <= int(rest[0]) <= WAIT_MAX_MINUTES:
+                minutes = int(rest.pop(0))
+            else:
+                print(USAGE, file=sys.stderr)
+                return 2
+        return cmd_start(wait, minutes, as_json, clock, sleep)
+    print(USAGE, file=sys.stderr)
+    return 2
+
+
+def main(argv=None, clock=time.monotonic, sleep=time.sleep):
+    code, error = 0, None
+    trace.TRACE.clear()  # one run, one event
+    try:
+        code = run(sys.argv[1:] if argv is None else argv, clock, sleep)
+    except Refused as e:
+        print(f"ra-gpu: refused: {e}", file=sys.stderr)
+        code, error = 3, e
+        if trace.TRACE.get("action") == "gpu.start":
+            via = (trace.TRACE.get("meta") or {}).get("via") or "agent"
+            activity.record("gpu", "start", "refused", None, actor_of(via), "GPU model box start refused",
+                            {"reason": trace.trace_reason(e), "via": via}, tool="ra-gpu")
+    except (Failed, OSError) as e:
+        print(f"ra-gpu: {e}", file=sys.stderr)
+        code, error = 1, e
+    trace.trace_write("ra-gpu", code, error)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

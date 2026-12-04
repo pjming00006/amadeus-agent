@@ -26,9 +26,11 @@ TRACE_REASONS = (("read_only_turn", r"investigates a failed dev job"),  # ra_com
                  ("followup_chain", r"no chains"),  # ra_common.signed
                  ("not_bridge", r"only the chat bridge|only the dev-job runner"),  # ra-turn
                  ("detached", r"detached from its chat turn"),  # ra-turn
+                 ("daily_cap", r"daily cap"), ("box_stopping", r"still stopping"),  # ra-gpu
                  ("unsigned", r"no root signature|no signed copy|changed after it was queued|already ran"),  # signed
                  ("not_root", r"needs root"),
-                 ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner"),
+                 ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner|"
+                               r"gpu_model_enabled is false"),
                  ("not_owner", r"only for the owner"),
                  ("blocked_file", r"\(executables, scripts\)|an executable or script|looks like a secret|"
                                   r"files under .* are never|blocked"),

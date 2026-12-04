@@ -76,8 +76,8 @@ scripts to `/opt/gpu-model/bin/`, the API key, the vLLM venv, the model, the sys
   on `0.0.0.0:MODEL_PORT`. The security group (Terraform) lets only the host in.
 - **API key:** 32 random bytes in `/etc/gpu-model/api-key` (root, 0600), made once by setup. systemd hands it
   to the service with `LoadCredential`, and it reaches vLLM as `VLLM_API_KEY`, never on a command line.
-  Every `/v1/*` call needs `Authorization: Bearer <key>`. Getting the key to the host's gateway is the
-  gateway PR's job.
+  Every `/v1/*` call needs `Authorization: Bearer <key>`. `make gpu-key` (laptop) hands it to the host's gateway
+  sealed ([GPU model box setup](../setup/gpu-model.md#give-the-gateway-the-key)).
 - **No auth on purpose:** `/health` (200 once the model is loaded) and `/metrics` (Prometheus). They show no
   request content.
 - **Privacy:** vLLM's request logging is off by default and stays off (never add `--enable-log-requests`), so
@@ -127,7 +127,7 @@ doesn't answer (loading, crashed), there is no request, so a broken server still
 Also kept awake: `gpu-model-setup` or `gpu-model-benchmark` running, or an open SSM session (a forgotten
 session keeps it up until the daily cap). Each power-off is one line in `/var/log/gpu-model/power.jsonl`
 (UTC time, reason `idle` or `daily_cap`, minutes idle, hours today, uptime; no request content) and in the
-journal (`journalctl -u gpu-model-idle`). Tracing on the host side comes with the wake tool.
+journal (`journalctl -u gpu-model-idle`). On the host, `ra-gpu` traces starts, stops and waits ([Wake and stop](gpu-model.md#wake-and-stop-ra-gpu)).
 
 To work past the cap on one day: within the startup grace, set `DAILY_CAP_HOURS` higher in
 `settings.local.env` (it is read at every check).

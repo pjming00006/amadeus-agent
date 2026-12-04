@@ -74,6 +74,8 @@ REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
 # Forwarded-email archive (root: `ra-mail archive` every 2 min + after boot, no LLM). Noted forwards
 # go to MAIL_TURNS (root:agent 0750) for the chat bridge (lib/chat/mail_turns.py).
 MAIL_UNITS=(remote-agent-mail-archive.service remote-agent-mail-archive.timer)
+# Stops the GPU model box when this host powers off (ra-gpu stop --host-shutdown; docs/architecture/power.md).
+GPU_STOP_UNIT=remote-agent-gpu-stop.service
 MAIL_TURNS=/srv/agent/mail-turns
 # The chat bridge's "last turn" marker (lib/idle_stop.py): lets idle-check stop sooner
 # (task_idle_stop_minutes) when a scheduled task was the last thing that happened.
@@ -230,7 +232,8 @@ EOF
 #   owner taps Create, the host never holds that token) and /usr/local/bin/ra-app (the owner's apps with
 #   secrets, from owner-approved commits only; apply steps only after the owner taps Approve),
 #   /usr/local/bin/ra-github (read-only PR status of the owner's clones; root reads the GitHub
-#   credential, the agent never sees it) and /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
+#   credential, the agent never sees it), /usr/local/bin/ra-gpu (status/start/stop of the GPU model box: root signs
+#   the request the wake-bot Lambda needs) and /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
 #   change it; ra_common/turn.py) as root, and nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
@@ -248,7 +251,7 @@ EOF
 SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
-ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-github ra-homeline ra-turn)
+ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-github ra-homeline ra-gpu ra-turn)
 # ra-email's, ra-mail's, ra-drive's and ra-calendar's OAuth tokens (separate files), allowlist, rate-limit and seen
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
@@ -306,7 +309,7 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-turn won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-gpu/ra-turn won't work)"
   fi
 }
 
@@ -472,6 +475,15 @@ install_unit() {
   fi
   install_report_timer
   install_mail_archive_timer
+  install_gpu_stop_unit
+}
+
+# Started once (ExecStart is /bin/true), never restarted by a deploy: its ExecStop runs at power-off. Installed
+# whether or not a GPU box exists (ra-gpu finds out at shutdown, and does nothing without one).
+install_gpu_stop_unit() {
+  sed "s#@RA_ROOT@#$RA_ROOT#g" "$RA_ROOT/systemd/$GPU_STOP_UNIT" >"/etc/systemd/system/$GPU_STOP_UNIT"
+  systemctl daemon-reload
+  systemctl enable --now "$GPU_STOP_UNIT" >/dev/null
 }
 
 # Every 15 min while up and 2 min after boot (monotonic: never wakes the host). Exits quietly
@@ -991,6 +1003,7 @@ cmd_status() {
   done
   python3 -I "$RA_ROOT/lib/mcp_host/mcp_runtime.py" brief 2>/dev/null || true
   python3 -I "$RA_ROOT/$GATEWAY_PY" brief 2>/dev/null || true
+  gpu_status
   memory_backup_status
   echo "accounts (each Telegram chat picks one with /new <agent> <account>):"
   local p a
@@ -999,6 +1012,16 @@ cmd_status() {
       account_status "$p" "$a"
     done
   done
+}
+
+# "GPU box: stopped · today 0.0 h of the 4 h daily cap · ~$0.00 at $0.805/h" when the box exists (ra-gpu, root).
+gpu_status() {
+  [ -x /usr/local/bin/ra-gpu ] || return 0
+  if [ "$(id -u)" -eq 0 ]; then
+    timeout 30 /usr/local/bin/ra-gpu status --brief 2>/dev/null || true
+  else
+    timeout 30 sudo -n /usr/local/bin/ra-gpu status --brief 2>/dev/null || true
+  fi
 }
 
 # "memory backup: <time> ok: sync 2026-11-30: 3 changed, pushed abc1234" (last run, from the status file).
@@ -1060,6 +1083,8 @@ cmd_idle_check() {
   # Before the auto-stop check: deferred restarts must also run when auto-stop is off.
   pending_restart_check
   prune_traces
+  # While the GPU box runs (by root's ledger; no AWS call otherwise), note when it stopped itself: its hours today.
+  [ -x /usr/local/bin/ra-gpu ] && { timeout 30 /usr/local/bin/ra-gpu refresh >/dev/null 2>&1 || true; }
   local minutes now last boot provider owner=0 load busy=0
   minutes=$(idle_minutes)
   [ "$minutes" -gt 0 ] 2>/dev/null || return 0

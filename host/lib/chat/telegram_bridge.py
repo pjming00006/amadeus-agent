@@ -105,7 +105,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
-from chat import email_relay
+from chat import email_relay, gpu_wake
 import host_config  # same directory
 import idle_stop, task_alerts
 from devjobs import job_failures, pr_sync
@@ -195,6 +195,9 @@ def now_text():
     return telegram_files.local_now(TIMEZONE).strftime("%A %Y-%m-%d %H:%M")
 
 
+TG = None  # the bridge's Telegram client (Bridge sets it): side notices from run_agent, e.g. gpu_wake's
+
+
 def agent_features(agent):
     return telegram_files.provider_features(RA_ROOT, agent)  # optional provider_features, as a set
 
@@ -243,7 +246,14 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
-                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None)  # None: unset, never inherited
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None,  # None: unset, never inherited
+                 RA_GPU_READY=None)
+    if gpu_wake.needs_gpu(RA_ROOT, agent):  # the self-hosted model: wake the GPU box first (lib/chat/gpu_wake.py)
+        send = (lambda text: TG.send(chat_id, text)) if TG is not None and chat_id else None
+        why = gpu_wake.ensure_ready(send, trace_id)
+        if why:
+            return (None, gpu_wake.failure_line(why), None), "error", "gpu_unavailable", ""
+        extra["RA_GPU_READY"] = "1"
     try:
         p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
     except (ValueError, OSError) as e:
@@ -718,6 +728,7 @@ class Bridge(Controls, Workers):
 
     def __init__(self, tg, sqs_client, queue_url, allowed, state, marker_path=None, activity=None, owner=None):
         self.tg, self.sqs, self.queue_url = tg, sqs_client, queue_url
+        self.tb.TG = tg  # run_agent's side notices (gpu_wake)
         self.owner = owner              # the owner's chat (= user) id for forwarded-email turns; None: off
         # idle_stop marker (None: don't keep one, e.g. tests); activity() -> the default
         # agent's last transcript write (epoch), snapshotted when a task is queued.

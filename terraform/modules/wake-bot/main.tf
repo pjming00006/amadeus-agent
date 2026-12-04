@@ -61,6 +61,8 @@ resource "aws_lambda_function" "bot" {
       ACTIVITY_BUCKET = aws_s3_bucket.activity.id
       # Repos whose GitHub webhook may queue a PR conflict rescan (src/github_webhook.py).
       GITHUB_WEBHOOK_REPOS = join(",", var.github_webhook_repos)
+      # The GPU model box (modules/gpu-model), started/stopped only on ra-gpu's root-signed request (src/gpu.py).
+      GPU_INSTANCE_ID = var.gpu_instance_id == null ? "" : var.gpu_instance_id
     }
   }
 

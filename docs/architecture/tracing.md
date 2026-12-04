@@ -39,7 +39,7 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, PR sync/validate, tg-send, agent-tasks, the pre-push guard (agent user) | `turn` events; the agent side's `action` events (`writer: "agent"`): tg-send, agent-tasks, the bridge's commands and housekeeping, the dev-job runner, PR sync/validate, refused pushes (list below) |
-| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github, ra-turn, ra-homeline (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github, ra-turn, ra-homeline, ra-gpu (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/models/` | root:ra-gateway 2775, files 0644 | the model gateway (LiteLLM hooks, its egress proxy) | `model_call` events, one per request (refusals too), and egress refusals; metadata only ([model-gateway.md](model-gateway.md#logging-tracing)) |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
@@ -122,7 +122,9 @@ runner, PR sync/validate, the pre-push guard):
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.compare`
   (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job` (ra-turn); `homeline.on`,
   `homeline.off`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
-  `homeline.setup`, `homeline.install` (ra-homeline). `mail.archive` (root's 2-minute timer) is written only
+  `homeline.setup`, `homeline.install` (ra-homeline); `gpu.status`, `gpu.start` (meta `from_state`, `started`,
+  `result` healthy / starting / timeout / stopped, `waited_s`), `gpu.stop`, `gpu.refresh` (ra-gpu; the bridge's
+  own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.
   More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
   refused `off` / `bad_event`) and `decision.catch_up` (the read of the activity log before a chat turn; `error`

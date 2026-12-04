@@ -1,5 +1,5 @@
 """ra_common: code shared by the root-owned ra-* tools (ra-email, ra-mail, ra-drive, ra-calendar,
-ra-app, ra-repo, ra-github, ra-turn).
+ra-app, ra-repo, ra-github, ra-turn, ra-gpu).
 
 They run as root through sudo with `python3 -I`, so they never import host/lib. `agentctl install` copies
 this package to /usr/local/lib/remote-agent/ra_common (root:root, dirs 0755, files 0644) before it
