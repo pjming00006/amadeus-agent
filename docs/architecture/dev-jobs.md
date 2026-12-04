@@ -224,6 +224,55 @@ flowchart LR
   for the rest. No titles or file names. A refused webhook has no host trace (it never reaches the host): its
   record is the activity event.
 
+**Pre-merge checks** (`lib/devjobs/pr_validate.py`): `make validate` on "latest default branch + PR" (the merge
+result, not the branch alone) for every open same-repo `agent/*` PR, so a semantic conflict (each side passes
+alone, the merge doesn't) shows before the owner merges. The owner still merges by hand on GitHub and taps Sync:
+no auto-merge, no auto-sync, no GitHub check or status (no new GitHub write credential).
+
+- **When.** After every PR scan above (webhook, bridge start, Ignore): `pr_sync.scan` hands its snapshot (the
+  fetched `origin/<default>` SHA, each PR's head SHA, which conflict, drafts, PRs with a dev job) to
+  `pr_validate.request`. Plain code, no agent turn, no tokens. No timer, no wake, never the idle marker. After a
+  sync job its push is a `synchronize` webhook, so the next rescan validates the synced PR like any other.
+- **What runs.** Only clean, ready PRs without a dev job, in ready-for-review order, one at a time on one worker
+  thread (`pr-validate`; a repo's newer snapshot replaces its waiting one, and stops a running check whose head or
+  base it no longer wants). A repo whose default branch has no `validate` target gets nothing.
+- **Cache.** One result per PR, keyed by (PR head SHA, base SHA): the same pair never runs twice; a push to the PR
+  or to main changes the key and it runs again. Results that can't count (git refused, superseded) aren't kept.
+- **Checkout.** `git merge-tree --write-tree <base> <head>`, a detached `--no-checkout` worktree at the base under
+  `worktrees/pr-validate/`, then `git read-tree -u --reset <tree>`: the merged files in ~0.1 s (measured: 0.07 s,
+  6 MB for this repo), no merge state or commit. The clone's `.venv` is linked in; `TF_PLUGIN_CACHE_DIR` points at
+  `~/.cache/remote-agent/terraform-plugins` (without it each run downloaded ~2.1 GB of providers into the
+  worktree). Removed after every run (and any leftover from a bridge restart before the next).
+- **Cost.** `nice -n 10 make validate`, killed after 15 min. Measured 2026-12-04 on the 4 GB host for this repo:
+  ~3 min, MemAvailable down ~520 MB at peak (largest process ~540 MB, `terraform validate`). While a dev job
+  runs and MemAvailable is under 1.5 GB (`MIN_AVAILABLE_KB`) the check waits (polls every minute, up to 3 h) and
+  its line says so.
+- **What the owner sees.** One silent message per repo in the dev chat (the cards' chat), edited in place only
+  when a line changes; a changed dev chat gets a new one:
+
+  ```
+  🛠 Pre-merge checks
+  Repo: remote-agent
+  Base: main 4a1b28c
+
+  #76 ✅ validate passed on main 4a1b28c
+  #77 ❌ failed: test_pr_sync.ScanTest.test_one_card
+  #78 ⏳ running
+  #79 ⚠️ conflicts (see Sync card)
+  ```
+
+  Other lines: `⏳ queued`, `⏳ draft: checked once it's ready`, `⏳ dev job on it: checked after its push`, the
+  low-memory wait, `⚠️ not checked: <why>`. The failure is the first failing unittest / pytest test, else the
+  last line before `make` gave up. A PR that turns to failing also gets one normal (notifying) `❌ PR #N fails
+  validate` message; a conflicting PR's Sync card says `Validate: not run (conflicts)`. The end of each run's
+  output is kept in `~/.local/state/remote-agent/pr-validate/<repo>-<N>.log`.
+- **State.** `~/.local/state/remote-agent/pr-validate.json`, written only by the worker thread: per repo the
+  status message (chat, id, text) and each open PR's last result with its key.
+- **Tracing.** `pr_validate.run` per run (repo, PR, 12-char SHAs, result `passed` / `failed` / `timeout` /
+  `superseded` / `error`, exit code, duration), `pr_validate.wait` (low memory), `pr_validate.status` (sent /
+  edited / refused) and `pr_validate.notify`, under the scan's trace id. No output, titles or test names. No
+  activity record: it changes nothing the owner owns.
+
 **Cleanup.** When a job ends (done, failed, cancelled, or found "running" after a worker restart) the
 worker removes its worktrees, then deletes the job's local `agent/…` branch, unless that branch has
 commits that aren't on origin (a failed push), so no work is lost. The remote branch, and its PR, always stay.

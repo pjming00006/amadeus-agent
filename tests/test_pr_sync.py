@@ -166,7 +166,8 @@ class ScanTest(GitCase):
         (text,) = self.cards()
         self.assertEqual(text, "\n".join([
             "⚠️ PR conflicts with main", "Repo: r", f"Base: main {sha[:7]}", "",
-            "#76 · Activity log", "  Conflicts: 2 files: f.txt, g.txt", "  Likely cause: #75 Approvals go to the chat",
+            "#76 · Activity log", "  Conflicts: 2 files: f.txt, g.txt", "  Validate: not run (conflicts)",
+            "  Likely cause: #75 Approvals go to the chat",
             "  Overlaps: #77, #81 (same files; likely another sync after this one)", "",
             "1 more conflicting PR waits for its turn.",
             "Sync merges main into the branch in a dev job, then reviews the merge."]))
