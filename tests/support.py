@@ -19,8 +19,9 @@
 - lib/chat/dev_chat.py (the /devchat setting), lib/chat/chat_titles.py (group titles seen) and lib/chat/overview.py
   (the pinned overview's message id and on/off) -> a temporary dir
 - ra_common.turn.TURNS_DIR (root's turn records) -> a temporary dir; lib/tracing/turn_record.py record() never runs the real
-  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign() and check_job() run
-  ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would read it), and
+  `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job() and
+  verify_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
+  read it; root's kept job copies in SIGNED_COPIES, keep_signed(); every call's trace id in ROOT_CALLS), and
   signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY)
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
 - agentctl_function(): one function of host/bin/agentctl as bash source
@@ -114,28 +115,39 @@ import ra_common.signed  # noqa: E402
 
 SIGN_KEY = bytes(range(32))
 SIGNED_JOBS = {}  # job id -> when root's check let it run (the root-only dev-jobs-checked.json)
-_real_sign, _real_check_job = turn_record.sign, turn_record.check_job
+SIGNED_COPIES = {}  # job id -> root's kept copy of what it signed (the root-only dev-jobs-signed/<id>.json)
+ROOT_CALLS = []  # (verb, RA_TRACE_ID) of every sign/check/verify the code under test asked root for
+_real_sign, _real_check_job, _real_verify_job = turn_record.sign, turn_record.check_job, turn_record.verify_job
 
 
-def _sign(what, obj, run=None):
+def keep_signed(job):
+    """Root's kept copy of `job`, as `ra-turn sign job` leaves it (for a job a test saves straight to the queue)."""
+    SIGNED_COPIES[job["id"]] = ra_common.signed.kept_copy(job, 0)
+
+
+def _sign(what, obj, run=None, trace_id=None):
     if run is not None:
-        return _real_sign(what, obj, run)
+        return _real_sign(what, obj, run, trace_id)
     import time
+    ROOT_CALLS.append((f"sign_{what}", trace_id))
     try:
         kind = ra_common.turn.kind_of()
         if what == "task":
             return ra_common.signed.sign_task(SIGN_KEY, obj, kind, time.time()), None, False
-        return ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time()), None, False
+        stamp = ra_common.signed.sign_job(SIGN_KEY, obj, kind, time.time())
+        keep_signed(obj)
+        return stamp, None, False
     except ra_common.Refused as e:
         return None, str(e), True
     except ra_common.Failed as e:
         return None, str(e), False
 
 
-def _check_job(job, run=None):
+def _check_job(job, run=None, trace_id=None):
     if run is not None:
-        return _real_check_job(job, run)
+        return _real_check_job(job, run, trace_id)
     import time
+    ROOT_CALLS.append(("check_job", trace_id))
     try:
         jid = ra_common.signed.check_job(SIGN_KEY, job, int(time.time()), SIGNED_JOBS)
     except ra_common.Refused as e:
@@ -144,7 +156,25 @@ def _check_job(job, run=None):
     return True, None, False
 
 
-turn_record.sign, turn_record.check_job = _sign, _check_job
+def _verify_job(job, run=None, trace_id=None):
+    if run is not None:
+        return _real_verify_job(job, run, trace_id)
+    ROOT_CALLS.append(("verify_job", trace_id))
+    try:
+        return ra_common.signed.check_retry(SIGNED_COPIES.get(job.get("id")), job), None, False
+    except ra_common.Refused as e:
+        return None, str(e), True
+
+
+turn_record.sign, turn_record.check_job, turn_record.verify_job = _sign, _check_job, _verify_job
+
+
+def agent_actions(action):
+    """The action events named `action` the code under test wrote as the agent (TRACES/turns), oldest first."""
+    out = []
+    for f in sorted(pathlib.Path(TRACES, "turns").glob("*.jsonl")):
+        out += [ev for ev in map(json.loads, f.read_text().splitlines()) if ev.get("action") == action]
+    return out
 
 
 def signed_task(req, kind=None, now=None):

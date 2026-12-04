@@ -25,7 +25,8 @@ TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main()
 TRACE_REASONS = (("read_only_turn", r"investigates a failed dev job"),  # ra_common.turn
                  ("followup_chain", r"no chains"),  # ra_common.signed
                  ("not_bridge", r"only the chat bridge|only the dev-job runner"),  # ra-turn
-                 ("unsigned", r"no root signature|changed after it was queued|already ran"),  # ra_common.signed
+                 ("detached", r"detached from its chat turn"),  # ra-turn
+                 ("unsigned", r"no root signature|no signed copy|changed after it was queued|already ran"),  # signed
                  ("not_root", r"needs root"),
                  ("not_setup", r"is missing|--setup|approval-key|no owner address|is empty: the owner"),
                  ("not_owner", r"only for the owner"),
