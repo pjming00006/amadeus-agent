@@ -1,0 +1,39 @@
+{
+  "name": "google-hotels",
+  "description": "Google Hotels cash prices (unofficial, read-only): hotel search with filters, one hotel's rooms, rates and booking sites.",
+  "enabled": true,
+  "runtime": "python",
+  "package": "stays",
+  "version": "0.1.1",
+  "omit": ["ratelimit"],
+  "source": {
+    "repo": "https://github.com/him229/stays",
+    "commit": "2b4717bed7c26401661d595046436eed77df2673",
+    "license": "MIT",
+    "verified": "2026-12-04: PyPI wheel stays-0.1.1-py3-none-any.whl (sha256 2888096b...) unpacked: its stays/ is identical to tag v0.1.1 = commit 2b4717b. Source review: talks only to www.google.com (batchexecute); reads STAYS_RPS, STAYS_MCP_* (pydantic-settings defaults) and HOST/PORT for its HTTP mode only; subprocess only in stays/mcp/setup (self-registration, never run here; server.py skips the CLI); no eval. Every tool is annotated readOnlyHint=true."
+  },
+  "bin": "python",
+  "transport": "stdio",
+  "args": ["{files}/server.py"],
+  "port": 39104,
+  "env": {"STAYS_RPS": "2"},
+  "secrets": [],
+  "memory_max": "400M",
+  "tools": {
+    "allow": [
+      "search_hotels",
+      "get_hotel_details",
+      "search_hotels_with_details"
+    ],
+    "deny": []
+  },
+  "providers": [
+    "claude",
+    "codex"
+  ],
+  "accounts": [
+    "main",
+    "alt"
+  ],
+  "notes": "Unofficial: calls Google Hotels' own web endpoint (no API key, no login, no Google account). Approved by the owner on 2026-12-03 for low-volume, read-only personal use. ratelimit is omitted (sdist-only; the install takes wheels only) and server.py provides the two names stays imports from it. STAYS_RPS 2 (upstream default 10): every agent shares one IP. Prices are cash prices as Google showed them at search time (see docs/MCP.md, Google Hotels)."
+}

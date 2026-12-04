@@ -501,6 +501,14 @@ them as `<server>/<tool>`).
   Flights or the airline's site. Round-trip results repeat the same outbound with different returns:
   group them by outbound flight instead of listing each pair. `search_explore` is sometimes refused by
   Google (`retryable`): retry once. There is no booking or fare-rules tool.
+- `google-hotels`: Google Hotels cash prices (unofficial, read-only), e.g. `mcp__google-hotels__search_hotels`
+  (city or property; dates, guests, stars, brands, amenities, price range, free cancellation) and
+  `mcp__google-hotels__get_hotel_details` (one hotel by the `entity_key` from a search: rooms, rates by
+  booking site, cancellation terms); `mcp__google-hotels__search_hotels_with_details` does both for the top
+  few. Search first, details only when the owner wants rates or cancellation terms. Say when you searched,
+  that prices are cash prices as Google showed them then and change, and whether taxes are included. The
+  results have no Google Hotels link: give a link only if the output has one, and never book. Details are
+  often thin (one room type, sometimes none): say so instead of guessing.
 - `browser`: a headless Chromium for public pages, e.g. `mcp__browser__browser_open` (title + visible
   text, with a cursor for `mcp__browser__browser_read`), `mcp__browser__browser_links`,
   `mcp__browser__browser_click`, `mcp__browser__browser_type` (search boxes, filters) and
