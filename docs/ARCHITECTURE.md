@@ -1687,6 +1687,13 @@ flowchart LR
 | 1 | third-party code from the internet | no deploy key, not on the GitHub App/PAT; pinned, credential-free clone in `~/sandbox/OWNER__REPO` | only through `ra-sandbox`: static review reported to the owner, then bubblewrap with no secrets ([Third-party repos](#third-party-repos-ra-sandbox)); never given keys or tokens |
 | 2 | third-party code the host keeps running (the shared MCP servers) | added by PR with hash-locked deps | own `ra-mcp-<name>` user per server and systemd sandbox ([MCP.md](MCP.md#security-model)) |
 
+Tier 0 clones get a pre-push guard (`host/lib/git-hooks/pre-push`, installed by `agentctl clone` and
+re-applied by every `agentctl install`): pushes to `main`/`master` are refused, so code goes on `agent/*`
+branches and PRs the owner merges (GitHub's free plan has no branch protection for private repos). Repos that
+push their main on purpose (`my-vault`, `remote-agent-memory`) are exempt (`EXEMPT` in
+`host/lib/git-hooks/install-pre-push.sh`). It guards against habit and mistakes and is not a security boundary:
+the agent owns the clone and can remove the hook or use `--no-verify`.
+
 A fork you modify is tier 0; merging upstream into it means reviewing the upstream diff like tier 1 code. The
 rule ships to every agent in `host/lib/prompts/agent-tasks.md` ("Repo trust tiers"; dev jobs get a short version in
 `lib/prompts/dev-job-rules.md`). Promoting a tier-1 repo to tier 2 means a PR, not a flag.

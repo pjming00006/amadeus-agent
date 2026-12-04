@@ -21,6 +21,7 @@
   ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would read it), and
   signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY)
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
+- agentctl_function(): one function of host/bin/agentctl as bash source
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
 """
 
@@ -31,6 +32,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
@@ -254,6 +256,15 @@ def point_traces(mod):
     """A loaded root tool writes its action events under TRACES (ra_common.trace.TRACE_DIR, set above)."""
     assert ra_common.trace.TRACE_DIR == os.path.join(TRACES, "actions")
     return mod
+
+
+def agentctl_function(name):
+    """One function of host/bin/agentctl, as bash source (one-liner or `name() {` ... `}`)."""
+    text = (ROOT / "host/bin/agentctl").read_text()
+    m = re.search(rf"^{name}\(\) \{{.*?\}}$", text, re.M) or re.search(rf"^{name}\(\) \{{\n.*?\n\}}\n", text, re.M | re.S)
+    if not m:
+        raise AssertionError(f"{name} not found in agentctl")
+    return m.group(0)
 
 
 def load_tool(name):

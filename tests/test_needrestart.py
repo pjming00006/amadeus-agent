@@ -17,21 +17,12 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path)
-from support import ROOT
+from support import ROOT, agentctl_function
 from mcp_host import mcp_runtime as rt  # noqa: E402
 
 HOST = ROOT / "host"
 AGENTCTL = HOST / "bin/agentctl"
 CONF = HOST / "lib/needrestart.conf"
-
-
-def agentctl_function(name):
-    """One function of agentctl, as bash source (one-liner or `name() {` ... `}`)."""
-    text = AGENTCTL.read_text()
-    m = re.search(rf"^{name}\(\) \{{.*?\}}$", text, re.M) or re.search(rf"^{name}\(\) \{{\n.*?\n\}}\n", text, re.M | re.S)
-    if not m:
-        raise AssertionError(f"{name} not found in agentctl")
-    return m.group(0)
 
 
 def apt_lines(text, comment="#"):
