@@ -1,0 +1,468 @@
+{
+ "started": "2026-12-04T22:55:03+00:00",
+ "playwright": "1.65.3",
+ "host": {
+  "arch": "arm64",
+  "fontconfig_fonts": 24,
+  "memory_mb": {
+   "MemTotal": 3824.0,
+   "MemAvailable": 2563.2
+  },
+  "home_line": "not used (D is not part of this runner)"
+ },
+ "pages": [
+  {
+   "id": "sannysoft",
+   "kind": "self-check",
+   "url": "https://bot.sannysoft.com/"
+  },
+  {
+   "id": "browserleaks-webgl",
+   "kind": "self-check",
+   "url": "https://browserleaks.com/webgl"
+  },
+  {
+   "id": "creepjs",
+   "kind": "self-check",
+   "url": "https://abrahamjuliot.github.io/creepjs/"
+  },
+  {
+   "id": "zocdoc",
+   "kind": "target",
+   "defense": "DataDome",
+   "url": "https://www.zocdoc.com/search?address=San%20Jose%2C%20CA&dr_specialty=153"
+  },
+  {
+   "id": "reddit",
+   "kind": "target",
+   "defense": "Reddit network security (403 from AWS)",
+   "url": "https://www.reddit.com/r/personalfinance/"
+  },
+  {
+   "id": "costco",
+   "kind": "target",
+   "defense": "Akamai (opened directly on 2026-12-02)",
+   "url": "https://www.costco.com/CatalogSearch?dept=All&keyword=airpods"
+  },
+  {
+   "id": "bestbuy",
+   "kind": "target",
+   "defense": "Akamai",
+   "url": "https://www.bestbuy.com/site/searchpage.jsp?st=airpods"
+  },
+  {
+   "id": "zillow",
+   "kind": "target",
+   "defense": "PerimeterX",
+   "url": "https://www.zillow.com/san-jose-ca/"
+  }
+ ],
+ "configs": [
+  {
+   "config": "A",
+   "label": "Chrome Headless Shell (the browser MCP today)",
+   "args": [
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-breakpad",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--no-pings",
+    "--password-store=basic",
+    "--disable-quic",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--renderer-process-limit=2",
+    "--js-flags=--max-old-space-size=256"
+   ],
+   "headless": true,
+   "launch_ms": 174,
+   "browser_version": "159.0.8154.6",
+   "idle_pss_mb": {
+    "chrome": 119.5,
+    "xvfb": 0.0,
+    "driver": 120.1
+   },
+   "pages": [
+    {
+     "page": "sannysoft",
+     "kind": "self-check",
+     "url": "https://bot.sannysoft.com/",
+     "sandbox": "on",
+     "load_ms": 3509,
+     "status": 200,
+     "settled_ms": 5347,
+     "blocked": false,
+     "block_kind": null,
+     "markers": [],
+     "phrase": null,
+     "final_host": "bot.sannysoft.com",
+     "text_chars": 11447,
+     "fingerprint": {
+      "webdriver": true,
+      "ua_headless": true,
+      "ua_brands": [
+       "HeadlessChrome",
+       "Not/A)Brand",
+       "Chromium"
+      ],
+      "ua_version": "159.0.8154.6",
+      "platform": "Linux x86_64",
+      "plugins": 0,
+      "mime_types": 0,
+      "languages": [
+       "en-US"
+      ],
+      "window_chrome": "undefined",
+      "hardware_concurrency": 2,
+      "device_memory": 4,
+      "screen": [
+       1280,
+       900,
+       24
+      ],
+      "outer": [
+       1280,
+       900
+      ],
+      "inner": [
+       1280,
+       900
+      ],
+      "timezone": "UTC",
+      "notification_permission": "denied",
+      "webgl_vendor": "Google Inc. (Google)",
+      "webgl_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver)",
+      "fonts_found": 12,
+      "fonts_tested": 50
+     },
+     "sannysoft": {
+      "failed": 10,
+      "passed": 20,
+      "warn": 1
+     },
+     "peak_pss_mb": {
+      "chrome": 260.5,
+      "xvfb": 0.0,
+      "driver": 122.5
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "browserleaks-webgl",
+     "kind": "self-check",
+     "url": "https://browserleaks.com/webgl",
+     "sandbox": "on",
+     "load_ms": 1193,
+     "status": 200,
+     "settled_ms": 1662,
+     "blocked": false,
+     "block_kind": null,
+     "markers": [],
+     "phrase": null,
+     "final_host": "browserleaks.com",
+     "text_chars": 3987,
+     "fingerprint": {
+      "webdriver": true,
+      "ua_headless": true,
+      "ua_brands": [
+       "HeadlessChrome",
+       "Not/A)Brand",
+       "Chromium"
+      ],
+      "ua_version": "159.0.8154.6",
+      "platform": "Linux x86_64",
+      "plugins": 0,
+      "mime_types": 0,
+      "languages": [
+       "en-US"
+      ],
+      "window_chrome": "undefined",
+      "hardware_concurrency": 2,
+      "device_memory": 4,
+      "screen": [
+       1280,
+       900,
+       24
+      ],
+      "outer": [
+       1280,
+       900
+      ],
+      "inner": [
+       1280,
+       900
+      ],
+      "timezone": "UTC",
+      "notification_permission": "denied",
+      "webgl_vendor": "Google Inc. (Google)",
+      "webgl_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver)",
+      "fonts_found": 12,
+      "fonts_tested": 50
+     },
+     "peak_pss_mb": {
+      "chrome": 274.7,
+      "xvfb": 0.0,
+      "driver": 123.4
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "creepjs",
+     "kind": "self-check",
+     "url": "https://abrahamjuliot.github.io/creepjs/",
+     "sandbox": "on",
+     "load_ms": 584,
+     "status": 200,
+     "settled_ms": 4586,
+     "blocked": false,
+     "block_kind": null,
+     "markers": [],
+     "phrase": null,
+     "final_host": "abrahamjuliot.github.io",
+     "text_chars": 4004,
+     "fingerprint": {
+      "webdriver": true,
+      "ua_headless": true,
+      "ua_brands": [
+       "HeadlessChrome",
+       "Not/A)Brand",
+       "Chromium"
+      ],
+      "ua_version": "159.0.8154.6",
+      "platform": "Linux x86_64",
+      "plugins": 0,
+      "mime_types": 0,
+      "languages": [
+       "en-US"
+      ],
+      "window_chrome": "undefined",
+      "hardware_concurrency": 2,
+      "device_memory": 4,
+      "screen": [
+       1280,
+       900,
+       24
+      ],
+      "outer": [
+       1280,
+       900
+      ],
+      "inner": [
+       1280,
+       900
+      ],
+      "timezone": "UTC",
+      "notification_permission": "denied",
+      "webgl_vendor": "Google Inc. (Google)",
+      "webgl_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver)",
+      "fonts_found": 12,
+      "fonts_tested": 50
+     },
+     "creepjs": {
+      "like headless": 88.0,
+      "headless": 100.0,
+      "stealth": 0.0
+     },
+     "peak_pss_mb": {
+      "chrome": 339.6,
+      "xvfb": 0.0,
+      "driver": 122.6
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "zocdoc",
+     "kind": "target",
+     "url": "https://www.zocdoc.com/search?address=San%20Jose%2C%20CA&dr_specialty=153",
+     "sandbox": "on",
+     "load_ms": 1020,
+     "status": 403,
+     "settled_ms": 1522,
+     "blocked": true,
+     "block_kind": "datadome",
+     "markers": [
+      "DataDome bot check"
+     ],
+     "phrase": null,
+     "final_host": "www.zocdoc.com",
+     "text_chars": 0,
+     "after_wait": {
+      "blocked": true,
+      "kind": "datadome",
+      "markers": [
+       "DataDome bot check"
+      ],
+      "text_chars": 0
+     },
+     "peak_pss_mb": {
+      "chrome": 259.9,
+      "xvfb": 0.0,
+      "driver": 123.1
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "reddit",
+     "kind": "target",
+     "url": "https://www.reddit.com/r/personalfinance/",
+     "sandbox": "on",
+     "load_ms": 190,
+     "status": 403,
+     "settled_ms": 688,
+     "blocked": true,
+     "block_kind": "block-page",
+     "markers": [],
+     "phrase": "you've been blocked",
+     "final_host": "www.reddit.com",
+     "text_chars": 222,
+     "after_wait": {
+      "blocked": true,
+      "kind": "block-page",
+      "markers": [],
+      "text_chars": 222
+     },
+     "peak_pss_mb": {
+      "chrome": 225.4,
+      "xvfb": 0.0,
+      "driver": 126.7
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "costco",
+     "kind": "target",
+     "url": "https://www.costco.com/CatalogSearch?dept=All&keyword=airpods",
+     "sandbox": "on",
+     "load_ms": 7231,
+     "status": 200,
+     "settled_ms": 7458,
+     "blocked": false,
+     "block_kind": null,
+     "markers": [],
+     "phrase": null,
+     "final_host": "www.costco.com",
+     "text_chars": 2555,
+     "peak_pss_mb": {
+      "chrome": 520.1,
+      "xvfb": 0.0,
+      "driver": 123.2
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "bestbuy",
+     "kind": "target",
+     "url": "https://www.bestbuy.com/site/searchpage.jsp?st=airpods",
+     "sandbox": "on",
+     "error": "TimeoutError: Page.goto: Timeout 30000ms exceeded.",
+     "status": null,
+     "settled_ms": 34100,
+     "blocked": false,
+     "block_kind": null,
+     "markers": [
+      "CAPTCHA"
+     ],
+     "phrase": null,
+     "final_host": "www.bestbuy.com",
+     "text_chars": 2749,
+     "peak_pss_mb": {
+      "chrome": 576.8,
+      "xvfb": 0.0,
+      "driver": 128.1
+     },
+     "proxy_refusals": 0
+    },
+    {
+     "page": "zillow",
+     "kind": "target",
+     "url": "https://www.zillow.com/san-jose-ca/",
+     "sandbox": "on",
+     "load_ms": 3311,
+     "status": 403,
+     "settled_ms": 3840,
+     "blocked": true,
+     "block_kind": "perimeterx",
+     "markers": [
+      "PerimeterX bot check"
+     ],
+     "phrase": "access to this page has been denied",
+     "final_host": "www.zillow.com",
+     "text_chars": 106,
+     "after_wait": {
+      "blocked": true,
+      "kind": "perimeterx",
+      "markers": [
+       "PerimeterX bot check"
+      ],
+      "text_chars": 106
+     },
+     "peak_pss_mb": {
+      "chrome": 509.6,
+      "xvfb": 0.0,
+      "driver": 113.5
+     },
+     "proxy_refusals": 0
+    }
+   ],
+   "sandbox": "on"
+  },
+  {
+   "config": "B",
+   "label": "full Chrome, new headless mode",
+   "args": [
+    "--disable-dev-shm-usage",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-breakpad",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--no-pings",
+    "--password-store=basic",
+    "--disable-quic",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--renderer-process-limit=2",
+    "--js-flags=--max-old-space-size=256"
+   ],
+   "headless": true,
+   "skipped": "full Chrome isn't installed: set agent_settings.browser_experiment = \"on\" and deploy (scripts/browser-experiment/README.md)"
+  },
+  {
+   "config": "C",
+   "label": "full Chrome, headed under Xvfb",
+   "args": [
+    "--disable-dev-shm-usage",
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-breakpad",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--no-pings",
+    "--password-store=basic",
+    "--disable-quic",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--renderer-process-limit=2",
+    "--js-flags=--max-old-space-size=256"
+   ],
+   "headless": false,
+   "skipped": "full Chrome isn't installed: set agent_settings.browser_experiment = \"on\" and deploy (scripts/browser-experiment/README.md)"
+  }
+ ],
+ "finished": "2026-12-04T22:57:46+00:00"
+}

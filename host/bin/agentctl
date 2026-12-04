@@ -401,6 +401,13 @@ ensure_gateway() {
   python3 -I "$RA_ROOT/$GATEWAY_PY" install || log "warning: model gateway install had errors (sudo agentctl gateway status)"
 }
 
+# The headed-Chromium experiment (scripts/browser-experiment/README.md), only with
+# agent_settings.browser_experiment = "on": Xvfb, fonts, GTK and a pinned full Chrome for Testing + its AppArmor
+# userns profile (off: Chrome and profile removed). No service; the runner starts everything itself. Never fatal.
+ensure_browser_experiment() {
+  python3 -I "$RA_ROOT/lib/browser_experiment.py" install || log "warning: browser experiment install had errors"
+}
+
 # agentctl gateway status|install|transfer-key|secret NAME PEER BLOB|client-env
 #   transfer-key + secret: root only, what `make gateway-secret` runs over SSM (a sealed key, never in the clear)
 #   client-env: RA_GATEWAY_BASE_URL/RA_GATEWAY_API_KEY for a harness (as the agent: the client file is root:agent)
@@ -852,6 +859,7 @@ cmd_install() {
   install_unit
   ensure_mcp
   ensure_gateway
+  ensure_browser_experiment
   ensure_home_line
   ensure_analytics
   if ! as_agent provider_status >/dev/null 2>&1; then
