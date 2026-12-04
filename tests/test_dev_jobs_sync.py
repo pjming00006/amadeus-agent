@@ -18,6 +18,8 @@ a local bare "origin"; fake GitHub, Telegram and agent turns (test_dev_jobs_salv
   makes pr_sync.scan fail if anything calls it)
 """
 
+import json
+import pathlib
 import subprocess
 import shutil
 import unittest
@@ -51,6 +53,14 @@ def merge_main(resolution="branch + main\n"):
         run(cwd, "add", "f.txt")
         run(cwd, "commit", "--quiet", "--no-edit")
     return step
+
+
+def git_merge_events():
+    """The runner's dev_job.git_merge trace events so far (support.TRACES), oldest first."""
+    out = []
+    for p in sorted((pathlib.Path(support.TRACES) / "turns").glob("*.jsonl")):
+        out += [e for e in map(json.loads, p.read_text().splitlines()) if e.get("action") == "dev_job.git_merge"]
+    return out
 
 
 def merge_config(seen):
@@ -276,6 +286,11 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.assertIn("No agent turn", self.calls[0][0])
         self.assertIn("rerere resolved f.txt", self.calls[0][0])
         self.assertEqual(self.sh(self.origin, "show", f"{other}:f.txt"), "both, as resolved once")
+        events = git_merge_events()[-2:]  # metadata only: counts, no file names
+        self.assertEqual([(e["outcome"], e["reason"]) for e in events], [("ok", "conflicts"), ("ok", "resolved")])
+        self.assertEqual({k: events[1]["meta"][k] for k in ("conflicts", "rerere", "left")},
+                         {"conflicts": 1, "rerere": 1, "left": 0})
+        self.assertNotIn("f.txt", json.dumps(events))
         self.assertEqual(self.sh(self.origin, "rev-list", "--merges", "--count", f"main..{other}"), "1")
 
     def test_sync_job_on_a_clean_branch_runs_nothing(self):
