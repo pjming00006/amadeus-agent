@@ -85,9 +85,10 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
-host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, no wake) -> kept per conversation,
+host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, private + groups, no wake) -> kept per conversation,
                             context lines in front of its next turn
-host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (activity log: origin conv in the request's
+host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (pushed by the Lambda's activity.push(), plus
+                            reads of the activity log, and a catch-up read before each chat turn; origin conv in the request's
                             "proposed" details) -> context lines for that conversation (chat_reactions.add_line), or
                             one rate-limited turn for --notify-agent requests / failed deploys (lib/prompts/decision-wake.md)
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch

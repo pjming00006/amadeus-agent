@@ -108,7 +108,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   lib/chat/telegram_files.py photos/documents from Telegram → ~/files/YYYY-MM-DD/; provider features for /agent
   lib/chat/telegram_reply.py the message you replied to / quoted, as a prefix on the agent's prompt
   lib/chat/chat_history.py   rolling chat history + handoff prompt for the usage-limit fallback
-  lib/chat/chat_decisions.py your taps on the agent's requests (and deploy results) → a line for the asking conversation
+  lib/chat/chat_decisions.py your taps on the agent's requests (and deploy results) → a line for the asking conversation (pushed at once)
   lib/idle_stop.py      bridge last-turn marker: owner activity + shorter idle stop after a task
   lib/task_alerts.py    emails you when a scheduled task fails (rate-limited); lib/task_schedule.py expands schedules
   lib/chat/unattended_turn.py  one agent turn nobody watches (scheduled task, forwarded-email note): fallback, reply
@@ -651,6 +651,10 @@ to each. Before scheduling, the agent suggests a better-fitting group if there i
 here). To move a task, ask for it in the chat it should move to: the agent runs `agent-tasks move ID`, you get
 **⏰ Move task here?** with Confirm / Cancel in that chat, and only your Confirm moves it. The agent can't name
 another chat.
+
+Emoji reactions in a group reach the agent (as context for that group's next turn) only if the bot is an
+**administrator** of the group: Telegram sends reaction updates to group bots only then. Make it an admin once per
+group (group settings → Administrators → add the bot; no rights need to be ticked). Your private chat needs nothing.
 
 **Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
 replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25

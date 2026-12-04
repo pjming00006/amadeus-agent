@@ -39,6 +39,7 @@ import threading
 import time
 
 import accounts  # same directory
+from chat import chat_decisions
 from chat import chat_idle
 from chat import chat_reactions
 from chat import chat_selection
@@ -244,11 +245,14 @@ class Controls:
         self.tg.send(chat_id, reply)
 
     def unattended(self, body, receipt):
-        """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py) or a GitHub webhook rescan
-        (lib/devjobs/pr_sync.py): never a turn, a reply or owner activity."""
+        """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
+        pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
+        a turn, a reply or owner activity."""
         self.delete(receipt)
         if "reaction" in body:
             return chat_reactions.receive(self, body, self.tb.save_state)
+        if chat_decisions.PUSH_KEY in body:
+            return chat_decisions.receive(self, body)
         pr_sync.request_rescan(body.get("repo"), self.tg, getattr(self, "owner", None), body.get("trace_id"))
 
     # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----

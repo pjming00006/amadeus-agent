@@ -9,6 +9,9 @@
 - the Lambda's half: only the wanted sources are read; a failed deploy wakes the owner's current conversation
 - active: a notify request's final outcome queues one turn that resumes the conversation; the limits; a group
   that's gone by then: the reply goes to the owner's private chat (lib/chat/chat_delivery.py)
+- push: the Lambda's pushed events give the same line at once (no turn, deduped against the bucket read), an
+  unknown request reads the bucket first; a chat turn catches up first when the last read is > FRESH s old
+  (bounded wait); the 2026-12-03 incident timeline; a message queued behind a turn gets lines that came meanwhile
 """
 
 import io
@@ -77,6 +80,8 @@ class Base(unittest.TestCase):
                    task_kind=None, images=(), conv_id=None):
         self.calls.append({"session": session, "text": text, "task_kind": task_kind, "conv_id": conv_id,
                            "trace": dict(trace or {})})
+        if getattr(self, "during", None):  # something that happens while this turn runs
+            self.during.pop(0)()
         sid, reply, outcome = self.replies.pop(0) if self.replies else ((session or "s") + "+", "Noted.", "ok")
         if trace is not None:
             trace.update(outcome=outcome)
@@ -114,6 +119,16 @@ class Base(unittest.TestCase):
         msg = {"chat_id": OWNER, "user_id": OWNER, "text": text, "message_id": 900 + len(self.calls)}
         tb.handle(self.tg, {OWNER}, self.bridge.state, msg, tb.Turn(OWNER, "chat", None, 1, msg))
         return self.calls[-1]["text"]
+
+    def group_chat(self, key=GROUP):
+        group = {"conv_id": "grp00001", "agent": "claude", "account": "main", "session": "s-grp",
+                 "title": "Trip", "convs": {"0a0b0c0d": {"conv_id": "0a0b0c0d", "agent": "claude",
+                                                         "account": "main", "session": "s-grp-old"}}}
+        self.bridge.state[key] = group
+        return group
+
+    def group_lines(self, group, conv):
+        return [r["line"] for r in group.get("reactions") or [] if r.get("conv_id") == conv]
 
     def work_once(self):
         item, turn = self.bridge.next_message()
@@ -221,16 +236,6 @@ class PassiveTest(Base):
         self.tick()
         self.assertEqual(len(self.lines()), 1)
         self.assertNotIn("-1009", self.bridge.state, "nothing made up for a chat the bridge doesn't know")
-
-    def group_chat(self, key=GROUP):
-        group = {"conv_id": "grp00001", "agent": "claude", "account": "main", "session": "s-grp",
-                 "title": "Trip", "convs": {"0a0b0c0d": {"conv_id": "0a0b0c0d", "agent": "claude",
-                                                         "account": "main", "session": "s-grp-old"}}}
-        self.bridge.state[key] = group
-        return group
-
-    def group_lines(self, group, conv):
-        return [r["line"] for r in group.get("reactions") or [] if r.get("conv_id") == conv]
 
     def test_a_known_group_gets_its_own_decision_lines(self):
         group = self.group_chat()
@@ -416,6 +421,138 @@ class ActiveTest(Base):
         self.record("deploy", "rollback", "done", None, "system", "rolled back")
         cd.tick(self.bridge, self.now + 2 * cd.OVERLAP, force_remote=True)
         self.assertEqual((self.lines("cur00001"), self.bridge.pending), ([], {}))
+
+
+def at(ts):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+class PushTest(Base):
+    """The Lambda pushes its decisions (wake-bot activity.push()); a chat turn catches up before it starts."""
+
+    def setUp(self):
+        super().setUp()
+        self.bridge.activity_bucket = "bucket"
+        self.bridge.sqs = support.SQSDeletes()
+        self.during = []
+        self.group = self.group_chat()
+        self.addCleanup(setattr, cd, "_bridge", list(cd._bridge))
+        cd._bridge[:] = [self.bridge]
+        self.create = activity_event.make("task", "create", "proposed", "t3619", "agent", "One time: 20:40 call",
+                                          {"conv": "0a0b0c0d", "chat": GROUP, "account": "main"},
+                                          at(self.now - 240))
+        self.confirm = activity_event.make("task", "confirm", "confirmed", "t3619", "owner",
+                                           "One time: 20:40 call", None, at(self.now - 60))
+
+    def push(self, ev, n=1):
+        self.bridge.dispatch({"MessageId": f"push{n}", "ReceiptHandle": f"ph{n}",
+                              "Body": json.dumps({cd.PUSH_KEY: ev}), "Attributes": {"SentTimestamp": "1"}})
+
+    def group_say(self, text, n):
+        self.bridge.dispatch({"MessageId": f"g{n}", "ReceiptHandle": f"gh{n}", "Attributes": {"SentTimestamp": str(n)},
+                              "Body": json.dumps({"chat_id": GROUP, "user_id": OWNER, "text": text,
+                                                  "message_id": 700 + n})})
+
+    def group_turn(self):
+        item, turn = self.bridge.next_message()
+        tb.handle(self.tg, self.bridge.allowed, self.bridge.state, item["body"], turn)
+        self.bridge.finished(turn, item["body"])
+        return self.calls[-1]["text"]
+
+    def test_sources_match_the_lambdas_push_list(self):
+        import activity as lambda_activity  # the Lambda's src/activity.py
+        self.assertEqual(lambda_activity.PUSHED, cd.REMOTE_SOURCES)
+        self.assertEqual(lambda_activity.PUSH_KEY, cd.PUSH_KEY)
+
+    def test_a_push_is_the_same_line_at_once_no_turn_and_the_poll_does_not_repeat_it(self):
+        self.push(self.create, 1)
+        self.push(self.confirm, 2)
+        line, = self.group_lines(self.group, "0a0b0c0d")
+        self.assertRegex(line, r"^\[\d\d:\d\d owner confirmed task t3619: 'One time: 20:40 call'\]$")
+        self.assertEqual((self.bridge.pending, self.tg.sent), ({}, []), "no turn, no message")
+        self.assertEqual(self.bridge.marker, {}, "not owner activity for the idle clock")
+        with mock.patch.object(cd, "s3_client", lambda: FakeS3([self.create, self.confirm])):
+            self.tick(remote=True)
+        self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1, "seen: one line, whichever came first")
+
+    def test_a_decision_before_its_proposal_was_read_reads_the_bucket_first(self):
+        s3 = FakeS3([self.create, self.confirm])
+        with mock.patch.object(cd, "s3_client", lambda: s3):
+            self.push(self.confirm)
+        self.assertTrue(s3.got, "read the Lambda's half")
+        self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1)
+
+    def traced(self, action):
+        """This test's action events for action (metadata only), from RA_TRACES."""
+        out = []
+        for f in (pathlib.Path(os.environ["RA_TRACES"]) / "turns").glob("*.jsonl"):
+            out += [e for e in map(json.loads, f.read_text().splitlines()) if e.get("action") == action]
+        return out
+
+    def test_pushes_and_catch_ups_write_trace_events_metadata_only(self):
+        traces = self.tmp / "traces"
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(traces)}):
+            self.push(self.create, 1)
+            self.push("forged", 2)
+            self.bridge.decisions_read = {"local": 0, "remote": 0}
+            with mock.patch.object(cd, "s3_client", lambda: FakeS3([])):
+                cd.catch_up(self.bridge.state, now=self.now)
+            pushes, catch_ups = self.traced("decision.push"), self.traced("decision.catch_up")
+        self.assertEqual([(e["outcome"], e["reason"]) for e in pushes], [("ok", None), ("refused", "bad_event")])
+        self.assertEqual(pushes[0]["meta"], {"source": "task", "lines": 0})
+        self.assertNotIn("20:40", json.dumps(pushes), "no subjects in traces")
+        self.assertEqual([e["outcome"] for e in catch_ups], ["ok"])
+
+    def test_malformed_or_unread_sources_are_dropped(self):
+        forged = dict(self.confirm, outcome="maybe")
+        email = activity_event.make("email", "send", "approved", "d1", "owner", "", None, at(self.now))
+        for n, ev in enumerate((forged, email, "nope"), 1):
+            self.push(ev, n)
+        self.assertNotIn("reactions", self.group)
+        self.assertNotIn("reactions", self.chat)
+
+    def test_incident_turn_right_after_the_tap_gets_the_line(self):
+        """2026-12-03: confirmed at 20:32 in a group; the 20:33 turn said "still waiting" (line came at 20:34).
+        Even with the push lost, the turn reads the bucket first because the last read is over FRESH s old."""
+        s3 = FakeS3([self.create])
+        with mock.patch.object(cd, "s3_client", lambda: s3):
+            cd.tick(self.bridge, self.now - 200, force_remote=True)  # 20:30 read: the proposal only
+            s3.objects[activity_event.object_key(self.confirm, "y")] = self.confirm  # 20:32 tap (push lost)
+            self.group["conv_id"], self.group["session"] = "0a0b0c0d", "s-grp-old"
+            self.group_say("did I confirm it?", 1)  # 20:33
+            prompt = self.group_turn()
+        self.assertIn("owner confirmed task t3619", prompt)
+        self.assertTrue(prompt.endswith("did I confirm it?"))
+
+    def test_a_fresh_read_is_not_repeated_and_a_slow_one_does_not_hold_the_turn(self):
+        self.bridge.decisions_read = {"local": self.now, "remote": self.now - 5}
+        self.assertEqual(cd.catch_up(self.bridge.state, now=self.now), "fresh")
+        gate = __import__("threading").Event()
+        self.addCleanup(gate.set)
+
+        def slow():
+            gate.wait(5)
+            return FakeS3([])
+        self.bridge.decisions_read["remote"] = self.now - cd.FRESH - 1
+        with mock.patch.object(cd, "s3_client", slow):
+            started = time.monotonic()
+            self.assertEqual(cd.catch_up(self.bridge.state, now=self.now, wait=0.2), "timeout")
+            self.assertLess(time.monotonic() - started, 2)
+            gate.set()
+        self.assertEqual(cd.catch_up({}, now=self.now), "off", "another state: not this bridge's turn")
+
+    def test_a_message_queued_during_a_turn_gets_the_lines_that_came_while_it_waited(self):
+        with mock.patch.object(cd, "s3_client", lambda: FakeS3([self.create])):
+            cd.tick(self.bridge, self.now - 200, force_remote=True)
+        self.group["conv_id"], self.group["session"] = "0a0b0c0d", "s-grp-old"
+        self.bridge.decisions_read["remote"] = int(time.time())  # fresh: only the push can bring it
+        self.group_say("first", 1)
+        self.group_say("second", 2)  # queued while "first" runs
+        self.during = [lambda: self.push(self.confirm)]  # the tap lands while "first" runs
+        self.assertEqual(self.group_turn(), "first")
+        prompt = self.group_turn()
+        self.assertIn("owner confirmed task t3619", prompt)
+        self.assertTrue(prompt.endswith("second"))
 
 
 if __name__ == "__main__":
