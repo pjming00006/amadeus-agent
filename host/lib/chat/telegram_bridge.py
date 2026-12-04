@@ -10,7 +10,7 @@ account (main | alt, lib/accounts.py) and conversation ID, so follow-up messages
 the same conversation until /new. Chats are independent: one can talk to claude/personal while
 another talks to claude/work. /new [agent] [account] picks both (lib/chat/chat_selection.py).
 
-Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob) are
+Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob, /overview ...) are
 answered straight away, even while an agent turn runs; /new also throws away the
 chat's unfinished turn. Agent work runs on MAX_TURNS worker threads: different chats run at the same
 time, one chat's turns stay in message order, one at a time (see "Main loop" below). Every message to
@@ -25,6 +25,9 @@ run, so they can't chain). A run whose whole reply is NO_UPDATE sends nothing (l
 
 Forwarded email with an owner's note: lib/chat/mail_turns.py queues ra-mail's spool files as task-like turns.
 A failed dev job: lib/devjobs/job_failures.py queues one investigation turn; owner decisions: lib/chat/chat_decisions.py.
+
+Pinned overview (lib/chat/overview.py): one silent, pinned message in the owner's private chat (what waits for
+their tap, dev jobs, tasks due), edited on change from the main loop's tick; /overview on|off.
 
 Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
 queued/finished, the owner active), so `agentctl idle-check` can stop the host after
@@ -96,7 +99,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/
 import accounts  # same directory
 import agent_memory  # same directory
 from chat import chat_album, chat_decisions, chat_reactions
-from chat import chat_idle, chat_selection, chat_titles, conversations
+from chat import chat_idle, chat_selection, chat_titles, conversations, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
@@ -619,10 +622,11 @@ def agent_report(chat, agents, features=None, checker=None):
 #   slow    /usage asks the providers' usage APIs (up to ~10 s): its own short-lived thread
 #   here    queues its text as a chat message that never switches (bare, as a reply: carry); where: inline
 #   chats   the recent conversations (lib/chat/conversations.py), or switches to one: inline; devchat: lib/chat/dev_chat.py
+#   overview  /overview [on|off]: the pinned overview in the owner's private chat (lib/chat/overview.py), own thread
 # (Their handlers and the conversation buttons: lib/chat/bridge_controls.py.)
 COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
             "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
-            "chats": "chats", "devchat": "devchat"}
+            "chats": "chats", "devchat": "devchat", "overview": "overview"}
 
 
 def command_name(text):
@@ -750,7 +754,7 @@ class Bridge(Controls, Workers):
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
-                for feature in (mail_turns, job_failures, chat_decisions):  # spooled turns, owner decisions
+                for feature in (mail_turns, job_failures, chat_decisions, overview):  # spooled turns, decisions, pin
                     feature.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001
@@ -856,6 +860,7 @@ def main():
     chat_titles.set_client(bridge.tg)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
+    overview.start(bridge)  # the pinned overview in the owner's private chat: first refresh on the next tick
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
     threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # + webhook rescans
 

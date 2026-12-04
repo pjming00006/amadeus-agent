@@ -127,7 +127,7 @@ you can't start or change deploys.
 `activity` (no sudo, read-only) lists what the owner approved, tapped or triggered and what became of it: every
 Telegram button (Send/Discard, Share, Approve, Create, Confirm/Cancel, Deploy, Continue/Wait, Bot/Me), the commands
 that change something (/wake, /sleep, /deploy, /sendas, /cancel, /at, /every, /homeline, and /new, /stopjob, /here,
-/chats N, /devchat here|off, /agent as handed to this host), the outcome on this host (email sent, share made, event changed, repo
+/chats N, /devchat here|off, /overview on|off, /agent as handed to this host), the outcome on this host (email sent, share made, event changed, repo
 cloned, request expired, power-off, forwarded mail marked read / labeled / archived / refused, a mail turn queued)
 and each deploy's result, including an automatic rollback (a deploy's lines share the commit's full SHA).
 `activity [--since 2d|12h|YYYY-MM-DD] [--source email|drive|app|calendar|repo|task|followup|deploy|power|sendas|chat|job|homeline|mail] [-n N]`,

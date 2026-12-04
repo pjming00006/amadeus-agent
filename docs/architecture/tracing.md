@@ -80,7 +80,7 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
 (`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
 
 **Action event** (`type: "action"`), one per root-tool run (and per tg-send, per `agent-tasks` run, and per
-`/devchat here|off` the bridge carries out):
+`/devchat here|off` and `/overview` refresh or toggle the bridge carries out):
 `{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
 
 - `action`: `email.send`, `email.propose`, `email.discard`, `email.sendas`, `email.approval` (a refused tap),
@@ -90,7 +90,11 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
-  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `chat.idle_notice` (tool
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `overview.refresh` (tool `bridge`,
+  the pinned overview: meta `mode` `create` / `edit` / `recreate` / `unchanged` and `waiting`, `running`, `queued`,
+  `due` counts; reason `partial` when a source failed, `error` with `edit_failed`, `send_failed` or the exception's
+  class), `overview.on`, `overview.off` (reason `unpin_failed`), `overview.set` (refused: `bad_option`);
+  `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
   bridge stopping: meta `running`, `interrupted`, `chat`, `task` counts and `waited_ms`; reason `interrupted` when a
