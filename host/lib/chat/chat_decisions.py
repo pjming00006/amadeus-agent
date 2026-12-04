@@ -11,9 +11,20 @@ the same for agent-tasks create/followup (tasks.request_origin). A PR card's tap
 that queued the PR's dev job (pr_sync.card_origins). A deploy has no agent request: the owner's /deploy, its
 result and any rollback (one request: the commit's full SHA) go to the owner's chat's current conversation.
 
-tick(bridge) (main thread, after every SQS poll): this host's half every LOCAL_EVERY s (local files), the
-Lambda's half every REMOTE_EVERY s, only the REMOTE_SOURCES objects, from the last read on (OVERLAP back,
-at most KEEP). Each decision becomes one context line in the conversation's pending lines
+How they arrive, three ways into the same ingest() (its "seen" dedupe means each event is one line, whichever
+way came first):
+- push (receive): the wake-bot Lambda also queues every REMOTE_SOURCES event it records (activity.py push())
+  on the chat queue as {"activity_event": ev}, the path reactions use; the bridge's main thread takes it at
+  once. Never wakes the host: while it's off the event waits in the queue. An owner decision whose request the
+  bridge doesn't know yet (its proposal not read) forces a read of the Lambda's half first.
+- poll (tick, main thread, after every SQS poll): this host's half every LOCAL_EVERY s (local files), the
+  Lambda's half every REMOTE_EVERY s, only the REMOTE_SOURCES objects, from the last read on (OVERLAP back,
+  at most KEEP). The deployer's deploy result is written to S3 by CodeBuild, so it isn't pushed.
+- catch_up (a chat turn's worker, before it takes its conversation's lines): a read of both halves when the
+  Lambda's half is older than FRESH s, waiting at most FRESH_WAIT s for it.
+Reads and pushes share one lock (_lock), so the state file is never written by two threads at once.
+
+Each decision becomes one context line in the conversation's pending lines
 (chat_reactions.add_line: per-conversation cap, 7-day expiry, prepended to its next turn), e.g.
 
     [19:49 owner cancelled task t4b6a: 'One time: tonight 22:00 check the hotel reply']
@@ -41,6 +52,7 @@ import json
 import pathlib
 import re
 import sys
+import threading
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -56,7 +68,7 @@ from chat import unattended_turn
 _ROOTLIB = str(pathlib.Path(__file__).resolve().parent.parent.parent / "rootlib")
 if _ROOTLIB not in sys.path:
     sys.path.append(_ROOTLIB)
-from ra_common import activity  # noqa: E402
+from ra_common import activity, activity_event  # noqa: E402
 
 DONE = pathlib.Path.home() / ".local/state/remote-agent/decisions.json"
 PROMPT = pathlib.Path(__file__).resolve().parent.parent / "prompts/decision-wake.md"
@@ -64,6 +76,8 @@ KIND = "decision"          # RA_TASK_KIND, trace entry, pending-message key
 KEEP = 7 * 86400           # catch up at most this far back; requests and seen events kept as long
 OVERLAP = 600              # re-read this much before the last read (late writes; "seen" dedupes)
 LOCAL_EVERY, REMOTE_EVERY = 15, 300
+FRESH, FRESH_WAIT = 30, 5  # catch_up: read first when the Lambda's half is older than FRESH s; wait at most FRESH_WAIT
+PUSH_KEY = "activity_event"  # the Lambda's pushed event on the chat queue (wake-bot activity.py push())
 REMOTE_SOURCES = ("task", "followup", "repo", "deploy", "job")  # the Lambda's own decisions (and deploy results)
 DECIDED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed", "started")
 NOT_DECISIONS = ("deliver", "move_chat")  # a task's chat gone or moved (tasks.chat_gone_request): no line
@@ -74,6 +88,8 @@ NOUNS = {"email": "email draft", "drive": "Drive share", "calendar": "calendar c
          "repo": "repo request", "task": "task", "followup": "follow-up", "deploy": "deploy"}
 KEY_NAME = re.compile(r"events/(\d{4})/(\d{2})/(\d{2})/(\d{6})-([a-z]+)-[^/]*\.json")
 log = host_config.log
+_lock = threading.Lock()  # one reader/writer of DONE at a time: main thread (tick, receive) and workers (catch_up)
+_bridge = []  # the running Bridge (start()), for catch_up from a worker
 
 
 def epoch(ts):
@@ -280,6 +296,7 @@ def target(bridge, req):
 def start(bridge, cfg):
     """At bridge start: where the Lambda's half is, then read both halves at once."""
     bridge.activity_bucket = (cfg or {}).get("activity_bucket")
+    _bridge[:] = [bridge]
     tick(bridge, force_remote=True)
 
 
@@ -289,9 +306,64 @@ def tick(bridge, now=None, force_remote=False):
     if not bridge.owner:
         return
     try:
-        _tick(bridge, int(now or time.time()), force_remote)
+        with _lock:
+            _tick(bridge, int(now or time.time()), force_remote)
     except Exception as e:  # noqa: BLE001
         log(f"decisions: {e!r}")
+
+
+def catch_up(state=None, bridge=None, now=None, wait=None):
+    """A chat turn is about to take its lines (worker thread): when the Lambda's half was read more than FRESH s
+    ago, read both halves first (a tap a moment ago may not be in yet), waiting at most FRESH_WAIT s: a slow S3
+    never holds the turn up for long (the read goes on in the background). -> "fresh", "read", "timeout" or
+    "off". state: the turn's chat state (only the bridge holding it is read for). Never raises."""
+    bridge = bridge or (_bridge[0] if _bridge else None)
+    if not bridge or not getattr(bridge, "owner", None) or (state is not None and bridge.state is not state):
+        return "off"
+    now = int(now or time.time())
+    last = bridge.__dict__.get("decisions_read") or {}
+    if now - (last.get("remote") or 0) < FRESH:
+        return "fresh"
+    reader = threading.Thread(target=tick, args=(bridge, now), kwargs={"force_remote": True}, daemon=True)
+    reader.start()
+    reader.join(FRESH_WAIT if wait is None else wait)
+    outcome = "timeout" if reader.is_alive() else "read"
+    tracing.write_action("bridge", "decision.catch_up", "error" if outcome == "timeout" else "ok",
+                         "timeout" if outcome == "timeout" else None, tracing.new_trace_id())
+    if outcome == "timeout":
+        log(f"decisions: catch-up read still running after {FRESH_WAIT if wait is None else wait} s; the turn goes on")
+    return outcome
+
+
+def receive(bridge, body, now=None):
+    """Main thread: one event the Lambda pushed (body[PUSH_KEY]; the SQS message is already deleted) -> the same
+    line the poll would make, at once. A malformed event or a source we don't read is dropped; an owner's
+    decision on a request the bridge hasn't seen yet forces a read of the Lambda's half (its proposal is there).
+    -> lines attached (count). Never raises."""
+    trace = tracing.new_trace_id()
+    ev = activity_event.check(body.get(PUSH_KEY))
+    if not bridge.owner or not ev or ev["source"] not in REMOTE_SOURCES:
+        tracing.write_action("bridge", "decision.push", "refused", "off" if not bridge.owner else "bad_event", trace)
+        return log("decisions: pushed event dropped (malformed, or not one we read)") or 0
+    now = int(now or time.time())
+    try:
+        with _lock:
+            st = load(now)
+            if (ev["actor"] != "agent" and ev["source"] not in ("job", "deploy") and ev["request_id"]
+                    and ev["outcome"] in DECIDED and ev["action"] not in NOT_DECISIONS
+                    and f"{ev['source']}:{ev['request_id']}" not in st["reqs"]):
+                events = read_events(bridge, st, now, local=True, remote=True)  # its proposal, from the log
+                bridge.__dict__.setdefault("decisions_read", {"local": 0, "remote": 0}).update(local=now, remote=now)
+            else:
+                events = []
+            kept = apply(bridge, st, sorted(events + [ev], key=lambda e: e["ts"]), now)
+            save(st, now)
+    except Exception as e:  # noqa: BLE001
+        tracing.write_action("bridge", "decision.push", "error", e.__class__.__name__, trace)
+        log(f"decisions: pushed event: {e!r}")
+        return 0
+    tracing.write_action("bridge", "decision.push", "ok", None, trace, source=ev["source"], lines=kept)
+    return kept
 
 
 def _tick(bridge, now, force_remote):
@@ -310,8 +382,8 @@ def _tick(bridge, now, force_remote):
 
 
 def apply(bridge, st, events, now):
-    """Attach each event's line to its conversation; queue the turns asked for."""
-    wakes = []
+    """Attach each event's line to its conversation; queue the turns asked for. -> lines attached (count)."""
+    wakes, kept = [], 0
     for ev in events:
         for key, req, wake in ingest(st, ev):
             with bridge.lock:
@@ -322,11 +394,13 @@ def apply(bridge, st, events, now):
                 chat_reactions.add_line(bridge.state[where[0]], where[1], f"{KIND}:{key}",
                                         line_of(req, bridge.tb.TIMEZONE, now), now)
                 bridge.tb.save_state(bridge.state)
+            kept += 1
             log(f"decisions: {key} {req['parts'][-1][1]}: kept for conversation {where[1]}")
             if wake:
                 wakes.append((where, key))
     for where, key in wakes:
         queue_wake(bridge, st, where, key, now)
+    return kept
 
 
 def queue_wake(bridge, st, where, key, now):
