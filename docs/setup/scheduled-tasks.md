@@ -37,8 +37,11 @@ them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
 **Topic groups.** Besides the private chat you can use groups with just you and the bot, one per topic (learning,
 reminders, maintenance reports, dev). Each agent turn knows which chat it's in (a `[Chat: private]` or
 `[Chat: group "<title>"]` line), and `agent-tasks chats` lists the chats the bot knows with how many tasks deliver
-to each. Before scheduling, the agent suggests a better-fitting group if there is one (say "here is fine" to keep it
-here). To move a task, ask for it in the chat it should move to: the agent runs `agent-tasks move ID`, you get
+to each. If another group fits a task better (a reminder asked for in the dev group, say), or you name one, the
+agent creates it there with `agent-tasks create … --chat "Reminders"`: the **⏰ New task: confirm?** card arrives in
+that group, not where you asked, and only your Confirm there switches it on (the chat you asked in gets a one-line
+"Confirm card sent to "Reminders""). The bot must already be in that group; say "here is fine" to keep a task where
+you are. To move a task, ask for it in the chat it should move to: the agent runs `agent-tasks move ID`, you get
 **⏰ Move task here?** with Confirm / Cancel in that chat, and only your Confirm moves it. The agent can't name
 another chat.
 

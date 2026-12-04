@@ -9,6 +9,7 @@ ahead, 5 waiting, 10/day, owner's private chat only) that is active at once; the
 gets an FYI with a Cancel button.
 
   agent-tasks create --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Remind the owner to ...'
+  agent-tasks create --at '2026-12-01 20:30' --summary '...' --prompt '...' --chat 'Reminders'
   agent-tasks create --schedule 'cron(0 9 ? * MON-FRI *)' --summary 'Weekdays 09:00' \
                      --prompt 'Summarize new commits in ~/workspace/my-vault' [--until 2026-12-31] [--agent claude]
   agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
@@ -26,6 +27,12 @@ may only list. Both checks read root's record of the turn (lib/tracing/turn_reco
 RA_TASK_KIND doesn't get around them, and calling the Lambda directly doesn't either: create, followup and
 move go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
 kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
+
+create --chat CHAT: the task delivers to another chat the bot knows, and its Confirm/Cancel card goes THERE
+(not here): a group title as `agent-tasks chats` prints it (exact, case-insensitive), `private`, or a chat id
+from that list. Unknown or ambiguous -> an error listing the known chats, nothing created. The target is part of
+what root signs (chat_id; this chat goes along as from_chat_id, for the activity log and the owner's decision
+line), so it can't be changed afterwards; the task stays off until the owner taps Confirm in the target chat.
 
 chats: the chats the bot knows (the owner's private chat, groups the host has seen a turn in, chats tasks deliver
 to), with titles and how many tasks deliver to each; "current": the chat this turn is in. Read-only.
@@ -96,8 +103,55 @@ def known_chats(state_file=None):
     return list(dict.fromkeys([*chat_titles.known(), *ids]))[:50]
 
 
-def trace(action, out, refused=None):
-    """One action event per run: outcome ok | refused | error, metadata only."""
+def chat_line(c):
+    """One known chat for an error message: its label (`private` or the title in quotes) and id."""
+    return f"{c.get('label') or c.get('chat_id')} ({c.get('chat_id')})"
+
+
+def match_chat(value, chats, user_id=""):
+    """--chat VALUE -> (chat, None) or (None, problem). chats: `agent-tasks chats`' list. VALUE is `private`
+    (the owner's private chat: this user's, else the first), a chat id from the list, or a group title
+    (exact, case-insensitive, spaces collapsed; quotes around it are fine)."""
+    chats = [c for c in chats if isinstance(c, dict) and c.get("chat_id")]
+    want = " ".join(str(value).split()).strip().strip('"').strip()
+    known = "Known chats: " + ("; ".join(chat_line(c) for c in chats) or "none") + "."
+    if not want:
+        return None, f"--chat needs a chat. {known}"
+    private = [c for c in chats if c.get("kind") == "private"]
+    if want.lower() == "private":
+        mine = [c for c in private if str(c["chat_id"]) == str(user_id)] or private[:1]
+        return (mine[0], None) if mine else (None, f"No private chat with the owner is known. {known}")
+    if want.lstrip("-").isdigit():
+        hit = [c for c in chats if str(c["chat_id"]) == want]
+        return (hit[0], None) if hit else (None, f"Chat {want} isn't one the bot knows. {known}")
+    hits = [c for c in chats if c.get("title") and " ".join(str(c["title"]).split()).casefold() == want.casefold()]
+    if len(hits) > 1:
+        return None, (f"More than one chat is called \"{want}\": " + "; ".join(chat_line(c) for c in hits)
+                      + ". Use --chat with the chat id instead.")
+    if not hits:
+        return None, f"No chat the bot knows is called \"{want}\". {known}"
+    return hits[0], None
+
+
+def resolve_target(value, cfg, user_id):
+    """--chat VALUE -> (chat dict with chat_id + label, None) or (None, problem), from the Lambda's chat list
+    (the same one `agent-tasks chats` prints)."""
+    lam = host_config.aws_client("lambda")
+    r = lam.invoke(FunctionName=cfg["function_name"],
+                   Payload=json.dumps({"task_request": {"action": "chats", "known": known_chats()}}).encode())
+    out = json.loads(r["Payload"].read() or "null")
+    if not (isinstance(out, dict) and out.get("ok") and isinstance(out.get("chats"), list)):
+        why = out.get("error") if isinstance(out, dict) else None
+        return None, f"Couldn't get the list of chats to find --chat in{f': {why}' if why else ''}. Nothing created."
+    chat, problem = match_chat(value, out["chats"], user_id)
+    if problem:
+        return None, problem + " Nothing created."
+    return dict(chat, chat_id=str(chat["chat_id"]), label=chat.get("label") or str(chat["chat_id"])), None
+
+
+def trace(action, out, refused=None, to_chat=None):
+    """One action event per run: outcome ok | refused | error, metadata only (to_chat: a create --chat's
+    target chat id)."""
     ok = isinstance(out, dict) and out.get("ok")
     outcome = "ok" if ok else "refused" if refused or (isinstance(out, dict) and "error" in out) else "error"
     meta = {}
@@ -108,6 +162,8 @@ def trace(action, out, refused=None):
             meta["chats"] = len(out["chats"])
         if isinstance(out.get("tasks"), list):
             meta["tasks"] = len(out["tasks"])
+    if to_chat:
+        meta["to_chat"] = str(to_chat)
     tracing.write_action("agent-tasks", f"tasks.{action}", outcome, refused or (None if ok else "lambda"), **meta)
 
 
@@ -128,6 +184,9 @@ def main():
                    help="agent that runs it, only if the owner named one (default: auto = the default agent then)")
     c.add_argument("--account", choices=accounts.ACCOUNTS,
                    help="login it runs on, only if the owner named one (default: this chat's account)")
+    c.add_argument("--chat", metavar="CHAT",
+                   help="deliver to another chat (Confirm card goes there): a group title from `agent-tasks "
+                        "chats`, 'private', or a chat id from that list (default: this chat)")
     f = sub.add_parser("followup", help="one-time check-back you set yourself (active at once, owner can cancel)")
     fwhen = f.add_mutually_exclusive_group(required=True)
     fwhen.add_argument("--in", dest="in_", metavar="DURATION", help="from now: 90m, 36h, 2d, 1d12h")
@@ -158,9 +217,17 @@ def main():
     if a.action == "create":
         if not chat_id:
             sys.exit("no Telegram chat to confirm in (telegram_user_ids is empty)")
+        target = None
+        if a.chat is not None:
+            target, problem = resolve_target(a.chat, cfg, user_id)
+            if problem:
+                return refuse(a.action, problem, "unknown_chat")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent,
                    account=task_account(a.agent, a.account))
+        if target and target["chat_id"] != str(chat_id):
+            # Delivers there and its card goes there; this chat only hears about the owner's tap.
+            req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
     elif a.action == "followup":
         if kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup":
             return refuse(a.action, NO_CHAIN, "followup")
@@ -188,11 +255,13 @@ def main():
     lam = host_config.aws_client("lambda")
     r = lam.invoke(FunctionName=cfg["function_name"], Payload=json.dumps({"task_request": req}).encode())
     out = json.loads(r["Payload"].read() or "null")
+    if req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
+        out["note"] = f"Confirm card sent to {target['label']}"
     if a.action == "chats" and isinstance(out, dict):
         for c in out.get("chats") or []:
             if isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or ""):
                 c["current"] = True
-    trace(a.action, out)
+    trace(a.action, out, to_chat=req.get("chat_id") if req.get("from_chat_id") else None)
     print(json.dumps(out, indent=1))
     return 0 if isinstance(out, dict) and out.get("ok") else 1
 

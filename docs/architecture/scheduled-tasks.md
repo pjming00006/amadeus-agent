@@ -198,8 +198,9 @@ The owner may use several groups (each only the owner and the bot) besides the p
 - **Which chat.** Every agent turn the bridge runs (chat, task, follow-up, mail, failed-job check, decision) gets a
   `[Chat: private]` or `[Chat: group "<title>"]` line under its `[Now: …]` line (`host/lib/chat/chat_titles.py`:
   `getChat` once per group per 6 h, cached in `~/.local/state/remote-agent/chat-titles.json`; no title: the id).
-  `lib/prompts/agent-tasks.md` tells the agent to check it before `agent-tasks create` and to suggest a better-fitting
-  group when one exists, never refusing.
+  `lib/prompts/agent-tasks.md` tells the agent to check it before `agent-tasks create` and, when another group fits
+  better, to create the task there with `--chat` (below) instead of asking the owner to repeat the request; never
+  refusing.
 - **Which chats exist.** `agent-tasks chats` (read-only, also in read-only turns) asks the Lambda
   (`tasks.chats_request`): the owner's private chat, every chat a task delivers to, and the groups the host has seen
   (the bridge's state and the title cache, sent as `known`; listed only when `getChat` still answers), each with its
@@ -216,6 +217,23 @@ The owner may use several groups (each only the owner and the bot) besides the p
   title). The agent holds the bot token, so it could copy the card into another chat the bot is in; the owner
   would then see it there and decide there. Cancel changes nothing. Request and tap are activity events (above),
   the request also an `agent-tasks` trace action. No new AWS permissions.
+
+- **Creating a task for another chat.** `agent-tasks create ... --chat CHAT` resolves CHAT on the host against the
+  Lambda's `chats` list (the same one `agent-tasks chats` prints): a group title (exact, case-insensitive, spaces
+  collapsed), `private` (the owner's private chat), or a chat id from that list. Unknown or ambiguous: an error
+  listing the known chats, nothing sent to the Lambda but the read-only `chats` call. Otherwise the request carries
+  `chat_id` = the target and `from_chat_id` = `RA_CHAT_ID` (left out when the target is this chat), and root signs
+  all of it (`sudo ra-turn sign task`), so neither can be changed afterwards; read-only turns get no signature, as
+  for every create. The Lambda (`tasks.create_request`) treats the target like any create's chat: an allowlisted
+  user must be in it (`getChatMember`, which also fails when the bot isn't), the task is created `DISABLED` with
+  the target as its delivery chat (and title), and the **⏰ New task: confirm?** card goes to the target chat only.
+  If Telegram doesn't take the card (any create, not just `--chat`), the schedule is deleted again and the reply
+  says why, so no task waits for a Confirm nobody can tap. Confirm / Cancel are the usual task callbacks (owner
+  only, the card re-rendered and compared), tapped in the target chat. `from_chat_id` only routes: the activity
+  event's `chat` is the asking chat (so that conversation gets the owner's decision line,
+  `host/lib/chat/chat_decisions.py`), plus `to` (the target's id) and `to_title`; the CLI's trace action adds
+  `to_chat` (the id), and its reply a `note` ("Confirm card sent to "Reminders"") for the asking chat. No prompt
+  text in either. Follow-ups have no `--chat` (they stay in the owner's private chat).
 
 If the agent hits its usage limit, the run retries on the first logged-in `chat_fallback` agent and the
 reply says so: `⏰ t1a2b · Weekdays 09:00 (claude hit its limit, ran on codex)` then `[codex] …`. If there's
