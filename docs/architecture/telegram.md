@@ -1,0 +1,455 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+## 3. Telegram message routing
+
+One bot does everything. Every slash command is in one table per component: the Lambda's `COMMANDS`
+(`handler.py`: answered there, queued for the bridge, or queued only while the host runs) and the bridge's
+`COMMANDS` (`telegram_bridge.py`: all answered on arrival). `tests/test_wake_bot_tasks.py` checks that every
+command in `/help` is routed and that the two tables agree. Unknown commands get "Unknown command, send
+/help" from the Lambda straight away.
+
+```mermaid
+flowchart TB
+  in["Telegram update<br/>(webhook to /telegram)"] --> auth{"secret header OK<br/>and user on allowlist?"}
+  auth -->|no| deny["'Not authorized, your ID is N'"]
+  auth -->|yes| kind{"what is it?"}
+  kind -->|"button tap task:…"| cb["task Confirm / Cancel<br/>enable or delete schedule"]
+  kind -->|"button tap chat:…"| chatcb["Continue with fallback → queue command<br/>Wait → just acknowledge"]
+  kind -->|"button tap email:… / sendas:… / drive:… / app:… / calendar:…"| emailcb["sign the email approval, Bot/Me choice, Drive share,<br/>app request or calendar change (HMAC)<br/>→ queue for the host's ra-email / ra-drive / ra-app / ra-calendar"]
+  kind -->|"button tap repo:…"| repocb["check the stored proposal, create the private repo + deploy key on GitHub<br/>→ queue {repo_created} for ra-repo (clone)"]
+  kind -->|"lambda: /sendas"| sendas["Bot / Me buttons<br/>(+ status request to the bridge if running)"]
+  chatcb --> q
+  emailcb --> q
+  kind -->|"lambda: /wake /status /sleep /help /deploy"| hostcmd["Lambda handles it<br/>EC2 start / describe / stop"]
+  kind -->|"lambda: /bill"| billcmd["Lambda handles it<br/>Cost Explorer: month to date<br/>by service + forecast"]
+  kind -->|"lambda: /tasks /cancel /at /every"| taskcmd["Lambda handles it<br/>EventBridge Scheduler"]
+  kind -->|"bridge-if-up: /host /usage"| hoststate{"host running?"}
+  hoststate -->|no| hostno["Lambda replies 'is stopped; /wake'<br/>nothing queued, no wake"]
+  hoststate -->|yes| q
+  kind -->|"unknown /command"| unknown["'Unknown command, send /help'"]
+  kind -->|"text, photo/document, bridge: /new /agent /jobs /job /stopjob"| q["SQS chat queue"]
+  q --> state{"host state?"}
+  state -->|running| done["bridge picks it up"]
+  state -->|stopped| start["start instance<br/>'waking it'"]
+  state -->|stopping| later["async: wait for stopped,<br/>then start"]
+```
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as You (Telegram)
+  participant T as Telegram API
+  participant L as Lambda
+  participant Q as SQS
+  participant E as EC2
+  participant B as Bridge (host)
+  participant A as Agent (claude -p)
+
+  U->>T: "what changed in my-vault today?"
+  T->>L: webhook (secret header)
+  L->>Q: queue message
+  L->>E: describe instance
+  alt host stopped
+    L->>E: start instance
+    L-->>T: "aws-agent was asleep, waking it"
+    Note over E,B: about 1 to 2 minutes to boot
+  end
+  B->>Q: long poll (20 s)
+  Q-->>B: message
+  B->>T: typing...
+  B->>A: provider_chat(conversation id), message on stdin
+  A-->>B: {"session_id", "text"}
+  B->>T: reply to your message
+  T-->>U: answer
+```
+
+Inside the bridge, a main loop keeps commands fast while agent turns run (up to 30 min each), and two workers
+run turns of different chats at the same time:
+
+```mermaid
+flowchart LR
+  q["SQS chat queue"] --> main["main loop<br/>long poll"]
+  main -->|"every /command: /new /agent /where /chats /devchat /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
+  main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
+  main -->|"after each poll: forwarded-email and<br/>failed-job spools (in memory)"| pending
+  main -.->|"/new: kill that chat's running turn,<br/>drop its waiting messages"| worker
+  pending -->|"pick(): one turn per chat,<br/>at most MAX_TURNS = 2"| worker["workers<br/>(MAX_TURNS threads)"]
+  worker -->|"delete, then provider_chat<br/>(own process group)"| tg
+```
+
+- `/new [agent] [message]` takes effect at once, even mid-turn: there's one current conversation per chat, so the
+  bridge kills that chat's running chat turn (`provider_chat` runs in its own process group; the worker
+  sees the turn was aborted and sends and saves nothing from it), deletes that chat's waiting chat
+  messages and "Continue with" taps from SQS, resets the chat (agent, conversation, history, stalled
+  message; the old conversation is parked, reachable by reply) and replies "🆕 New conversation" + "Agent: X"
+  ("Reply to an old message to go back to it." when the old one had anything, "Stopped the unfinished reply."
+  if one was killed). A
+  message after `/new` becomes the next turn. Sent as a reply, `/new` passes the quote to the new conversation
+  as context: its message is queued with `here` (no reply-switch back), and a bare `/new` (or bare `/here`)
+  keeps the quote in the chat state (`carry`) for the next message, used once. The chat queue is a standard SQS queue (no ordering), so
+  `/new` goes by SentTimestamp: it stops and drops only what was sent before it, and its time is kept in the
+  chat state (`new_at`). A message sent before the latest `/new` but delivered after it is dropped; an
+  older `/new` delivered late changes nothing; a message sent after the `/new` that the worker had already
+  started is restarted in the new conversation instead of being lost. A killed turn whose output pipes
+  stay open (a detached child) is given up on after 10 s, so the worker can't hang. Scheduled task runs aren't conversation and are left alone,
+  and background dev jobs run in their own service.
+- `/agent` reads the chat state under the same lock as `/new` and the worker, so it's right straight
+  after a `/new`.
+- After each poll the main loop also reads two spools: forwarded email with an owner's note
+  (`lib/chat/mail_turns.py`) and failed dev jobs (`lib/devjobs/job_failures.py`, [Background dev jobs](dev-jobs.md#background-dev-jobs)).
+  Each becomes one task-like turn (never aborted by `/new`, the task idle clock); a failed job's turn
+  resumes the conversation that queued it when it can. Its `Retry` button (`chat:retry:<job id>`) is answered
+  on its own thread (the branch lookup asks GitHub) and re-queues the job once.
+- Chat turns get `RA_CONV_ID` (the conversation they run in) next to `RA_CHAT_ID`: `agent-dev` stores it as
+  the job's origin.
+- Every message to an agent (chat turns, handoffs, task prompts) starts with a fresh
+  `[Now: Tuesday 2026-11-24 18:29 America/Los_Angeles]` line. `RA_INSTRUCTIONS` has the time too, but
+  Codex applies its `developer_instructions` only when a conversation starts, so a resumed Codex chat
+  would otherwise see the time the conversation began. The line isn't stored in the fallback history,
+  and a reply that echoes it has it stripped.
+
+- `/host` reads `/proc`, disk usage and load, dev jobs (`lib/devjobs/dev_jobs.py`), the deferred-restart flag and
+  the idle auto-stop estimate (`lib/host_status.py`). The Lambda only forwards it while the host runs.
+- `/usage` (`lib/usage_limits.py`) runs each chat provider's optional `providers/<name>/usage.py` in parallel
+  (10 s HTTP timeout, on its own thread so the main loop keeps polling): Claude asks
+  `api.anthropic.com/api/oauth/usage`, Codex `chatgpt.com/backend-api/wham/usage` (falling back to the last
+  `rate_limits` in `~/.codex/sessions`), each with the CLI's own stored token, read-only. Only percentages,
+  windows, reset times and the plan name are shown; tokens, e-mail and account IDs never leave the module.
+  Like `/host`, the Lambda only forwards it while the host runs.
+- Waiting messages stay in SQS (not deleted) and are re-received every 60 s visibility timeout; the bridge
+  matches them by MessageId and keeps the newest receipt handle. If the bridge restarts, they come back and
+  still run. A message is deleted just before its turn starts, so a crash mid-turn never replays it.
+- **Concurrency** (`Bridge.pick`, `telegram_bridge.MAX_TURNS`): each chat is one lane. A chat's turns of every
+  kind (messages, taps, its scheduled tasks) run one at a time in SentTimestamp order, and a newer message never
+  passes an older one of the same chat; different chats run at the same time, at most `MAX_TURNS` (2) turns in
+  all (one constant: 3 is a one-line change once memory allows). Task-kind turns (scheduled tasks, follow-ups,
+  forwarded-email, failed-job and decision turns) use at most `TASK_TURNS` (`MAX_TURNS - 1`) slots, so the
+  last one is always free for an owner's chat. A failed job's investigation (read-only, [Read-only
+  turns](#read-only-turns)) runs alone: it starts only when nothing else runs and nothing starts beside it,
+  because root treats every process in the bridge's service as part of it. Dev jobs stay in their own
+  service, one at a time.
+- **Per-chat state:** the running turns are a map chat → Turn. `/new`, the stay button, `/chats`, the idle
+  notice and albums look only at that chat's turn; commands are still answered at once by the main loop.
+  Chat state (`telegram-chats.json`) is written under one lock by every thread.
+- **Tracing:** each turn event carries `queue_ms`, `slot_wait_ms` and `concurrency` ([Tracing](tracing.md#tracing));
+  the journal has a "turn started in chat … : n/2 running, waited …" line per turn. `/host` shows the running
+  turns and the waiting messages.
+- **Busy host:** `agentctl idle-check` counts the bridge's running turns (its `provider_chat` children, read from
+  `/proc` by root: `ra_common/turn.py` `bridge_turns`) as activity, and `sudo ra-sleep` refuses while another
+  chat's turn runs (`--force` overrides), like a dev job.
+- **Stopping** (deploy restart, power-off): SIGTERM reaches only the bridge (`KillMode=mixed`). It stops polling
+  and starts nothing new (waiting messages stay in SQS for the next bridge), gives running turns 90 s
+  (`DRAIN_SECONDS`; `TimeoutStopSec=130` covers it with the last SQS poll) and sends "⚠️ Reply interrupted" to
+  each chat whose turn is still running ("Send your message again"; a task runs at its next time).
+  `agentctl install` logs how many turns were running before it restarts the bridge.
+- **Shared files:** two turns may work in the same git checkout or memory file. `agent-tasks.md` tells the
+  agent to run git changes under `flock /tmp/ra-git-<repo>.lock` and retry on `index.lock`, and to re-read a
+  memory file right before a small edit. The CLIs' own account dirs were already shared by Remote Control,
+  bridge turns and dev jobs running side by side; the host's own writes into them are atomic
+  (`codex_ensure_rules`: temp file + rename) or install-time only (`mcp_sync`, skills).
+- Commands are deleted on receipt and answered. `/new <message>` instead stays in SQS as the pending turn
+  for `<message>`; if the bridge restarts before it runs, the `/new` is simply done again.
+
+The bridge keeps each chat's conversations in `~/.local/state/remote-agent/telegram-chats.json` and
+continues the current one with `--resume` until you send `/new` or reply to another one's message
+([Conversations](#conversations-reply-to-switch)). Next to it, each chat keeps its last 10 messages
+(user and agent, each cut to 1500 characters) for a usage-limit handoff.
+
+### Files (photos and documents)
+
+```mermaid
+flowchart LR
+  you["you: photo / document<br/>(+ caption)"] --> lam["Lambda: owner check,<br/>largest photo size, ≤ 20 MB"]
+  lam -->|"file_id, name, mime, size,<br/>caption (no bytes)"| q["SQS chat queue"]
+  q --> br["bridge worker"]
+  br -->|"getFile + download<br/>(bot token)"| disk["~/files/YYYY-MM-DD/name<br/>0700 dirs, 0600 files"]
+  br --> feat{"agent has the feature?<br/>(provider_features)"}
+  feat -->|no| hint["'saved, but X can't read images:<br/>/new Y'"]
+  feat -->|yes| agent["provider_chat: path + caption +<br/>untrusted note (codex: --image)"]
+  agent -->|"tg-send FILE"| out["sendPhoto / sendDocument<br/>to the owner's chat only"]
+```
+
+- The Lambda never touches file bytes; it queues only Telegram's `file_id` and metadata. Telegram's 20 MB
+  `getFile` limit is checked there (from the update's size) and again by the bridge while downloading.
+- **Albums:** Telegram sends each photo of an album as its own update with a shared `media_group_id`, which the
+  Lambda passes on. The bridge's worker (holding that chat's lane, so no other worker takes a photo alone) waits until 1.5 s pass without another photo of that album
+  (`chat_album.ALBUM_WAIT`), takes the rest of it out of the pending queue and runs one turn: every file saved, one
+  `[owner sent a photo: ...]` line each, and the caption (Telegram puts it on just one photo).
+- `host/lib/chat/telegram_files.py` sanitises names (last path component only, no control/bidi characters, no
+  leading dot), creates files with `O_EXCL` (collisions get `-1`, `-2`...) and refuses a symlinked folder.
+  Storage is persistent and never cleaned automatically; the agent deletes files when the owner asks.
+- **Untrusted content:** a file (or a photo of text) can carry prompt injection like a web page. The message
+  says so, and `agent-tasks.md` tells the agent to follow only the owner's own messages. The same tool rules
+  apply as for any untrusted input (tasks need a Confirm tap, email goes only to the allowlist, `tg-send`
+  only reaches the owner).
+- **Features:** each `provider.sh` may define `provider_features` (fixed vocabulary in `telegram_files.FEATURES`:
+  `images documents usage`; anything else, or no function, means unsupported). The bridge uses it to refuse
+  files the current agent can't read (the file is still saved) and for `/agent`. Images also go to
+  `provider_chat` in `RA_IMAGES` (codex attaches them with `--image`; Claude opens the path with Read).
+  Both CLIs get `--add-dir ~/files` so they can read and delete there.
+  `agent-tasks.md` names the folder by absolute path (`{FILES_DIR}`, filled in from `telegram_files.FILES_DIR`
+  by `telegram_bridge.instructions()`) and tells agents to look there first (newest day first) when the owner
+  mentions an earlier file without a path, not in the working directory.
+- **Outbound:** `tg-send` runs as the agent user (no sudo): only files it can read, ≤ 50 MB, never
+  executables/scripts (ra-email's blocked list plus shell/Python, `#!` or executable headers) or obvious
+  secrets, and only to an allowlisted user's private chat (`RA_CHAT_ID` if it's on the allowlist, else the
+  first `telegram_user_ids`). It reads the bot token from SSM like the bridge.
+
+### Replies and quotes
+
+When the owner replies to a message (or selects part of it to quote), the Lambda's `reply_of()` adds
+`reply_to` to the SQS body: who wrote it (`bot`, `owner`, or `other` with a name for `external_reply` and
+forwarded messages), the quote Telegram sent if any (`partial` only when the owner picked it, `is_manual`;
+else the message's text or caption, capped at 4000 characters) and a media note (`[photo]`, `[file: name]`,
+...). On the host, `host/lib/chat/telegram_reply.py` puts it in front of the turn's text (after a file's
+description, so captions get it too), cut to 2000 characters, with a known agent's `[agent] ` label removed;
+names and media notes are flattened to one line, and someone else's message is marked as context, not the
+owner's instructions:
+
+```
+[Replying to the bot's message:]
+> quoted line 1
+> quoted line 2
+
+<owner's new text>
+```
+
+It's context only: the Lambda and the bridge route slash commands from the owner's own `text`, never from
+the quote. The chat history (cut to 1500 characters per message) stores a copy with the quote cut to 300
+characters, so a usage-limit handoff still shows what the owner asked.
+
+### Emoji reactions
+
+The webhook's `allowed_updates` (`ALLOWED_UPDATES` in the Lambda's `handler.py`, same list in
+`scripts/wake-setup.sh`) includes `message_reaction`. The Lambda's `handle_reaction()` takes only an allowlisted
+user's reactions, in their private chat (chat type `private`, chat id = that user id) or in a `group` /
+`supergroup` (allowed by the user, like messages; the bridge keeps only chats it knows). Anonymous reactions
+(`actor_chat`, no user), channels and anyone else's are dropped. It queues
+`{"reaction": {"message_id", "emoji", "old", "date"}}` with plain labels (the emoji, `[custom emoji]`,
+`[paid ⭐]`). It never wakes the host and never answers; while the host is off the update waits in the queue
+(1 day retention). Not in the activity log: a reaction changes nothing.
+
+The bridge's main thread stores it in the chat state (`reactions`, `host/lib/chat/chat_reactions.py`): no turn, no
+reply, not owner activity for the idle clock. The `msgs` index finds the conversation and the reacted message's
+time and excerpt (bot messages keep their reply's first 60 characters). A message whose conversation is gone
+goes to the current one; one that isn't indexed (a notice, a button message) is dropped. A newer update for the
+same message replaces the pending one; taking the reaction off cancels it (after delivery: a "removed" line).
+At most 10 per conversation, none older than 7 days. The next chat turn of that conversation gets one line each
+in front of its prompt: `[owner reacted 👍 to your message from 19:24: "Booked the 9:10…"]`.
+
+The same per-conversation list also carries the owner's decisions on the agent's requests ([Owner decisions
+reach the agent](#owner-decisions-reach-the-agent)), with the same cap and expiry.
+
+Existing installs: the Lambda checks the webhook once per cold start (async `{"webhook_check": true}`,
+`getWebhookInfo`) and re-registers it with the same URL and secret when `allowed_updates` lacks a type, so a
+deploy of the Lambda is enough.
+
+Groups: Telegram sends `message_reaction` updates only to a bot that is an **administrator** of the chat (Bot
+API, `Update.message_reaction`; private chats need nothing). So the owner's reactions in a group (a topic
+group too) reach the agent only once the bot is made an admin there (no admin rights need to be ticked).
+The bridge maps them like private ones: that group's `msgs` index, that group's conversation.
+
+### Owner decisions reach the agent
+
+When the owner decides on something the agent asked for (task Confirm/Cancel, follow-up Cancel, email
+Send/Discard, Drive Share/Discard, calendar and ra-app Approve/Discard, repo Create/Discard, PR card
+Sync/Ignore) or a deploy finishes, the conversation that asked learns the outcome (`host/lib/chat/chat_decisions.py`),
+so it doesn't go on from stale state.
+
+```mermaid
+flowchart LR
+  ask["agent's request<br/>(sudo ra-*, agent-tasks)"] -->|"proposed + conv/chat/account"| log["activity log<br/>(host file + Lambda bucket)"]
+  tap["owner's tap / result / deploy"] --> log
+  tap -->|"Lambda pushes it (chat queue)"| dec
+  log -->|"bridge reads: host 15 s, bucket 5 min,<br/>a chat turn first if > 30 s"| dec["chat_decisions.py"]
+  dec -->|"context line"| conv["origin conversation's next turn"]
+  dec -->|"--notify-agent, failed deploy"| turn["one turn there (rate-limited)"]
+```
+
+- **Origin.** The request's own activity event carries where it came from: the root tools add
+  `ra_common.activity.origin()` (`RA_CONV_ID`, `RA_CHAT_ID`, `RA_ACCOUNT`, kept through sudo; well-formed or
+  left out) to every `proposed` event; `agent-tasks` sends `conv_id` and the Lambda records the same details
+  (`tasks.request_origin`). A PR conflicts card's taps (source `job`) go to the conversation that queued each
+  PR's dev job (`pr_sync.card_origins`). A deploy result or rollback has no request: it goes to the owner's
+  current conversation. Only a routing hint (the agent sets its environment): it decides where a line goes,
+  nothing else.
+- **Push.** The Lambda's `activity.record()` also queues every event of `task`, `followup`, `repo`, `deploy`
+  and `job` on the chat queue (`activity.push()` -> `send_to_bridge`, `{"activity_event": ev}`, the path
+  reactions use; never wakes the host, waits in the queue while it's off). The bridge's main thread runs it
+  through the same code (`chat_decisions.receive`): same line, same "seen" dedupe (the later read of the
+  bucket adds nothing), same wake rules. An owner decision on a request the bridge hasn't seen yet reads the
+  bucket first (its proposal is there). The deploy result is written to the bucket by CodeBuild, not the
+  Lambda, so it comes by reading. Trace: `decision.push` action events (source, line count; refusals too).
+- **Before a chat turn.** The worker reads both halves first when the bucket was last read more than 30 s
+  ago (`chat_decisions.catch_up`), waiting at most 5 s (a slow S3 never holds the turn; the read finishes in
+  the background). Lines are taken when the turn starts, not when its message arrived, so a message that
+  waited behind another turn gets what came in meanwhile. Trace: `decision.catch_up` (ok, or error/timeout).
+- **Reading.** The bridge's main loop reads this host's half every 15 s and the bucket every 5 min (and at
+  start: a deploy restarts the bridge), only the objects of `task`, `followup`, `repo`, `deploy` and `job`
+  (by key name), from its last read on (10 min overlap, at most 7 days back; a first run starts from now).
+  Each event is handled once; state in `~/.local/state/remote-agent/decisions.json`. Cost: a few S3 LIST and
+  GET calls per 5 min while the host runs, well under $0.10 a month.
+- **Passive (default).** One line per request in the conversation's pending lines (`chat_reactions.add_line`:
+  10 per conversation, 7 days), in front of its next turn; a later result replaces the pending line:
+  `[19:55 owner approved email draft d1e2f3a4b5c6: 'to hotel@example.com: Late check-in' → sent]`. No turn,
+  no message, nothing woken. The subject and result details are the agent's text, so `line_of` drops quotes,
+  turns `[ ]` into `( )` and line breaks or invisible characters into spaces: a subject can't forge a line.
+  The line goes to the request's chat when the bridge knows it (it has a conversation there: an allowlisted
+  user talked there, so a group the owner asked from gets its own lines); an unknown chat means the owner's
+  private chat. A conversation that's gone (or unknown: a scheduled run's request) means the chat's current
+  one; no chat at all: dropped. A task's `deliver` / `move_chat` events (below, "When the task's chat is
+  gone") are not decisions and add no line.
+- **Active (opt-in).** `sudo ra-repo request NAME --notify-agent` and `sudo ra-app --notify-agent APP ...`
+  record `notify: true`; a failed deploy or a rollback counts as one too. Once the outcome is final (not just
+  "approved": the clone, run or send decides), the bridge queues one turn (`RA_TASK_KIND=decision`, task idle
+  clock, never aborted by `/new`) that resumes the conversation with its pending lines and
+  `lib/prompts/decision-wake.md`; the reply comes as "🔔 After your decision" (NO_UPDATE sends nothing). At most 6 a
+  day and one per conversation per 10 min; when limited, or the conversation can't be resumed, the line waits
+  for the next turn. That turn approves nothing: approvals stay the owner's taps. A group that's gone by then:
+  the reply goes to the owner's private chat (`lib/chat/chat_delivery.py`, section 4 "When the task's chat is gone").
+
+### Conversations (reply-to-switch)
+
+`reply_to` also carries the replied-to `message_id` (messages in this chat only). The chat state
+(`host/lib/chat/conversations.py`) keeps every conversation of a chat: the current one inline (the `agent`,
+`account`, `session`, `history`, `stalled` keys the bridge has always used, plus `conv_id`, `title`, `created`,
+`last_active`, `last_reply`, `ctx`), the others parked under `convs`, and an index `msgs`
+(`message_id -> [conv_id, time]`, plus the start of the reply for bot messages: [Emoji reactions](#emoji-reactions)).
+`telegram_api.Telegram.send()` returns the sent message ids, so the bridge
+indexes the owner's message and every part of the agent's reply after each turn, and a scheduled run's result
+(its session becomes a parked conversation titled "⏰ <summary> <MM/DD>"; a `NO_UPDATE` run sends and registers
+nothing). Notices, buttons and command answers aren't indexed. Pruning: entries older than 30 days or beyond 400
+per chat; a parked conversation no entry points at is dropped. An old single-session chat is migrated on first
+use (it becomes the current conversation).
+
+```mermaid
+flowchart TD
+  msg["owner message with reply_to.message_id"] --> idx{"msgs[message_id]"}
+  idx -->|"none, current conversation, or /here"| cur["run in current conversation,<br/>quote as context"]
+  idx -->|"another conversation"| ok{"agent installed, account usable,<br/>session known?"}
+  ok -->|no| fb["notice: why not; run in current"]
+  ok -->|yes| sw["make it current; notice ↩️ + Stay in Previous button<br/>(sent before the turn); run there"]
+  sw -->|"resume error / usage limit"| back["switch back, say why, run in previous"]
+  sw -.->|"tap chat:stay:&lt;id&gt; (Lambda → SQS)"| stay["main thread: abort the switched turn (like /new),<br/>switch back, queue the same prompt there"]
+```
+
+The stay tap and the idle notice's button arrive like the "Continue with" buttons: the Lambda's
+`handle_chat_callback` queues `{"command": "stay" | "idle_new", "token"}`, and the bridge's main thread answers
+them at once (`host/lib/chat/bridge_controls.py`).
+
+**Chat buttons.** The agent has the bot token, so it could put any `chat:` callback data under a button and
+message of its own ("Got it" that queues a sync job, recorded as your choice in the activity log). The Lambda's
+`chat_button_ok` accepts a `chat:` tap only when the button carries the bridge's own label for that action
+(`Stay in Previous`, `New Conversation`, `Retry`, `Sync #N`, `Ignore`, `Wait`, `Continue with <agent>`,
+a number on `/chats`) and sits under that card (its first line: `↩️ Switched conversation`, `💤 Conversation
+idle` (or, for New Conversation, an agent reply whose last line is the idle line `💤 Idle <n> min…`), `🛠 Job <id> failed`, `⚠️ PR conflicts with …` (or the older `⚠️ PR(s) conflict with …`) listing `#N`, `⏳ Usage limit reached`, `💬 Recent
+conversations` with that number); otherwise nothing is queued and the refusal is logged. Not a MAC: the bridge runs
+as the agent's user, so no key there would be secret from it. The agent can still post a faithful copy of a card,
+but then you see what the button does. A stay tap is out of date once the owner sent another chat message
+(`owner_sent` watermark, or one waiting), switched again or ran `/new`; then it only says so. A tap before the
+switched turn's prompt is ready (its file still downloading) sets `stay` on the switch record; `handle()` then
+goes back and runs the message in the previous conversation as soon as the file is in (or just goes back if the
+file couldn't be received; a later tap on such a switch, `no_turn`, also just goes back). `/here <text>` is
+queued like a chat message flagged `here` (never switches; also as a file's caption, the one caption that is a
+command); `/where` is answered inline. `/chats` lists the 5 most recently active conversations
+(current + parked) and remembers the numbering; `/chats <n>` or a number button (`chat:go:<conv_id>`) makes that
+one current, refused while a chat turn of that chat runs or waits.
+
+### Idle-conversation notice
+
+`Bridge.idle_tick()` (main loop, every 30 s, not in the first 90 s after a start so a message that woke the host
+arrives first) shows one notice when the current conversation's last reply is
+`chat_idle_notice_minutes` old (`agent_settings`, default 30, 0 = off), the owner sent no chat message since it
+(`owner_sent`, so one that hit the usage limit or ended early counts too), nothing of that chat runs or waits, it
+has a session, and the last turn's context was at least 50k tokens (`host/lib/chat/chat_idle.py`; unknown size:
+sent without numbers). Context ≈ prompt tokens per model call of the last turn (input + cache reads + cache
+writes / `num_turns`), cost = its `total_cost_usd`, both from the `metrics` provider_chat reports. Codex reports
+`num_turns: null` and its usage sums every model call of the turn, so its size is unknown (and its cost too):
+its notices have no numbers and the 50k skip doesn't apply.
+
+Even a silent message (`disable_notification`) still shows a banner and a badge on the owner's phone, so the
+notice goes onto the agent's last reply instead: `editMessageText` appends one line to that reply's last part
+(`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML) and adds the
+button. Edits notify nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state:
+conversation, last reply, message id, text, html; set after an answered chat reply or "Continue with" handoff,
+which never carry buttons of their own; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
+idle" card) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
+investigation's reply came last), the reply is over 48 h old, the text would pass 4096 characters, or Telegram
+refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
+`send`, the fallback's reason code (`no_message`, `too_old`, `too_long`, `edit_failed`). The notice is
+recorded in the chat state (`idle`: time, conversation, last reply, and `msg`, the edited reply), so a restart
+doesn't resend it and the next reply starts a new idle period. Its **New conversation** button
+(`chat:idlenew:<time>`) is `/new <agent> <account>` while all three still match, the owner sent nothing since
+the notice and nothing runs or waits; otherwise "out of date". Once it's out of date, the next tick removes the
+edited reply's button (`editMessageReplyMarkup`; the idle line stays). The Lambda accepts the button under the
+card or under a message whose last line is the idle line, and on such a reply removes only the button (its
+text, sent as HTML, would lose its formatting if rewritten) and shows the result as the toast.
+
+### How agent replies look (Markdown → Telegram HTML)
+
+Agent replies (chat turns, the "Continue with" handoff and scheduled-task results: everything that goes
+through `labeled()`) are sent with `tg.send(..., markdown=True)`. `host/lib/chat/telegram_format.py` (stdlib only,
+the same for every provider) turns the reply's Markdown into Telegram HTML (`parse_mode: "HTML"`):
+bold/italic/strike/`code`/links become tags, headings a bold line, `>` quotes a `<blockquote>`, bullets `•`,
+fences a `<pre>` (with the language), and GitHub pipe tables an aligned `<pre>` (CJK/emoji count as two
+columns, a `─` rule under the header; wide tables scroll sideways instead of wrapping). Everything else is
+escaped, so the HTML is always balanced. Long replies are split between blocks (a block over the limit is
+split by lines with its tags closed and reopened), under 4000 UTF-16 units per message. If Telegram still
+refuses a part (`ok: false`, e.g. "can't parse entities"), that part goes again as its original Markdown in
+plain text. Buttons go on the last message either way.
+
+### How system messages look
+
+The rules (titles, labels, emoji meanings, buttons, times) are in [STYLE.md](../STYLE.md); this is how the code
+implements them.
+
+Everything the system itself sends (command answers, notices, approvals, task/deploy/dev-job updates, button
+results; not the agents' replies) is English and has one shape, defined in `telegram_format.py` ("System
+messages") and mirrored for the wake-bot Lambda in `terraform/modules/wake-bot/src/tgfmt.py`:
+
+- first line `<emoji> <Short title>` (e.g. `✅ Email sent`, `⏰ Follow-up set`, `❌ Deploy failed`), sent bold
+  through a `bold` message entity (plain text otherwise, so nothing needs escaping);
+- then details as `Label: value` lines with the same label names everywhere (From, To, Subject, Next run,
+  Agent, Conversation, Reason...), never tables;
+- buttons are short Title Case words without emoji (`BUTTON`: Confirm, Cancel, Send, Discard, Share, Wait,
+  Stay in Previous, New Conversation, "Continue with X", "Deploy abc1234"); callback data never changed;
+- after a tap the message gets `<emoji> <Result>` appended (`✅ Confirmed: ...`, `🗑 Cancelled`), keeping the
+  title bold.
+
+Two kinds of message stay unformatted on purpose: the ra-email/ra-drive/ra-app/ra-calendar approval previews and the /sendas
+menu, because their taps are only honoured on a message without formatting entities (and a preview is
+re-rendered and compared byte for byte). `tests/test_system_messages.py` keeps CJK text out of every
+Telegram-facing module.
+
+### Usage-limit fallback
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as You (Telegram)
+  participant L as Lambda
+  participant Q as SQS
+  participant B as Bridge (host)
+  participant C as claude
+  participant X as codex
+
+  U->>B: message (via Lambda + SQS)
+  B->>C: provider_chat
+  C-->>B: {"error", "limited": true, "resets": "9pm (UTC)"}
+  Note over B: keeps the unanswered message;<br/>chat_fallback codex is logged in?
+  B-->>U: "⏳ Usage limit reached" (Agent: claude, Resets: 9pm (UTC))<br/>[Continue with codex] [Wait]
+  U->>L: taps "Continue with codex" (callback chat:fallback:codex)
+  L->>Q: {"command": "fallback", "agent": "codex"} (allowlisted user only)
+  L-->>U: edits the message: "Continuing with codex…"
+  Q->>B: command
+  B-->>U: "Switched to codex … claude resets 9pm (UTC); /new claude switches back."
+  B->>X: new conversation: earlier messages (labeled context) + the unanswered message
+  X-->>B: reply
+  B-->>U: "[codex] …"
+```
+
+"Wait" is answered by the Lambda alone (nothing queued). Replies from an agent other than
+`agent_provider` are prefixed with `[agent]`. If no fallback is configured or logged in, the limit message
+says so instead of showing buttons.
+The unanswered message is dropped once a later turn succeeds (or on `/new`), so tapping an old "Continue"
+button afterwards only replies that it's out of date: no agent switch, no turn, chat state unchanged.
