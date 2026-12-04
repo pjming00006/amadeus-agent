@@ -1,0 +1,26 @@
+# vLLM model server on the GPU box (scripts/gpu-model/setup.sh installs it; docs/architecture/gpu-model-server.md).
+[Unit]
+Description=GPU model: vLLM OpenAI-compatible server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vllm
+Group=vllm
+ExecStart=/opt/gpu-model/bin/vllm-serve.sh
+LoadCredential=api-key:/etc/gpu-model/api-key
+Environment=HOME=/var/lib/gpu-model/vllm
+Environment=HF_HUB_OFFLINE=1
+Environment=VLLM_NO_USAGE_STATS=1
+Environment=DO_NOT_TRACK=1
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/gpu-model/vllm
+
+[Install]
+WantedBy=multi-user.target

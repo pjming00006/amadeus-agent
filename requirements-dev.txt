@@ -32,6 +32,8 @@ tomli==2.5.0
     #   pip-tools
 typing-extensions==4.16.0
     # via pip-tools
+uv==0.13.13
+    # via -r requirements-dev.in
 wheel==0.48.0
     # via pip-tools
 zipp==3.23.1

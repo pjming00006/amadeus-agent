@@ -1,0 +1,329 @@
+#!/usr/bin/python3
+"""Measures the GPU model box and writes a plain-words report (root, on the box; stdlib only).
+
+  benchmark.py [--prompt-tokens 25000] [--gen-tokens 256] [--no-kv-compare]
+
+From the laptop: scripts/gpu-model/push.sh INSTANCE_ID benchmark, then ... report. Best right after a
+fresh start of the box (the cold-start line reads this boot's first vLLM start). Reports:
+- cold start: boot -> vLLM healthy, with the weight load and engine warm-up from vLLM's log
+- context that fits: vLLM's "KV cache size: N tokens" for the configured KV cache type and, unless
+  --no-kv-compare, the other one (auto vs fp8): vLLM restarts with a temporary override and back
+- prompt processing and generation tokens/s for one --prompt-tokens prompt (synthetic text, a fresh
+  random prefix so no cache helps), then the same prompt again (prefix cache, if on)
+- memory: GPU (nvidia-smi) and RAM in use; whether the model uses hybrid attention (its config.json)
+Writes /var/lib/gpu-model/benchmark.txt (+ .json). Sends synthetic text only; logs no prompt text.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import pathlib
+import random
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+import zoneinfo
+
+import gpu_settings
+
+OUT = gpu_settings.STATE / "benchmark.txt"
+OVERRIDE = pathlib.Path("/run/gpu-model/override.env")
+UNIT = "gpu-model-vllm.service"
+WORDS = ("river stone ledger window quiet copper orbit signal harvest lantern meadow cipher velvet ember "
+         "summit thread canyon pillar echo marble falcon garden anchor prism tundra beacon willow quartz "
+         "harbor comet saddle nickel violet granite feather cobalt island timber crystal").split()
+
+
+# ---- parsing (pure, unit-tested) ----
+
+def parse_vllm_log(lines):
+    """journalctl -o short-unix lines of one vLLM start -> numbers from its startup log (missing: absent)."""
+    out = {}
+    pats = {
+        "kv_tokens": (r"KV cache size: ([\d,]+) tokens", lambda m: int(m.group(1).replace(",", ""))),
+        "kv_gib": (r"Available KV cache memory: ([\d.]+) GiB", lambda m: float(m.group(1))),
+        "weights_gib": (r"Model loading took ([\d.]+) GiB memory and ([\d.]+) seconds", lambda m: float(m.group(1))),
+        "weights_load_s": (r"Model loading took ([\d.]+) GiB memory and ([\d.]+) seconds", lambda m: float(m.group(2))),
+        "engine_init_s": (r"init engine \(profile, create kv cache, warmup model\) took ([\d.]+)", lambda m: float(m.group(1))),
+        "ready_ts": (r"Application startup complete", None),
+    }
+    for line in lines:
+        for key, (pat, conv) in pats.items():
+            if key in out:
+                continue
+            m = re.search(pat, line)
+            if m:
+                if conv is None:
+                    try:
+                        out[key] = float(line.split(" ", 1)[0])
+                    except ValueError:
+                        continue
+                else:
+                    out[key] = conv(m)
+    return out
+
+
+def attention_layout(config):
+    """config.json -> (linear-attention layers, full-attention layers), or None if it doesn't say."""
+    text = config.get("text_config", config)
+    types = text.get("layer_types")
+    if not types:
+        return None
+    return sum(t == "linear_attention" for t in types), sum(t == "full_attention" for t in types)
+
+
+def stream_stats(events, t0):
+    """[(time, chunk dict)] of a streamed /v1/completions -> timings and token counts."""
+    first = next((t for t, c in events if any(ch.get("text") for ch in c.get("choices", []))), None)
+    usage = next((c["usage"] for _, c in reversed(events) if c.get("usage")), {})
+    end = events[-1][0] if events else t0
+    out = {"prompt_tokens": usage.get("prompt_tokens"), "gen_tokens": usage.get("completion_tokens")}
+    if first is not None:
+        out["ttft_s"] = first - t0
+        if out["prompt_tokens"]:
+            out["prefill_tps"] = out["prompt_tokens"] / max(first - t0, 1e-6)
+        if out["gen_tokens"] and out["gen_tokens"] > 1 and end > first:
+            out["gen_tps"] = (out["gen_tokens"] - 1) / (end - first)
+    return out
+
+
+def fmt_duration(s):
+    s = int(round(s))
+    return f"{s // 60} min {s % 60} s" if s >= 60 else f"{s} s"
+
+
+def fmt_tokens(n):
+    return f"{n:,}" if n is not None else "unknown"
+
+
+def render(r):
+    """Report dict -> plain-words lines (docs/STYLE.md: label: value, one thing per line)."""
+    lines = [f"GPU model benchmark: {r['model']} ({r['when']})", f"vLLM: {r.get('vllm', 'unknown')}"]
+    cold = r.get("cold_start_s")
+    if cold is not None:
+        parts = [f"{k} {fmt_duration(r[v])}" for k, v in (("weights load", "weights_load_s"),
+                                                       ("engine warm-up", "engine_init_s")) if r.get(v) is not None]
+        lines.append(f"Cold start: {fmt_duration(cold)} from boot to healthy"
+                     + (f" ({', '.join(parts)})" if parts else "") + ". EC2's own start before boot not included.")
+    else:
+        lines.append("Cold start: unknown (vLLM's ready line not in this boot's log)")
+    for kv in r.get("kv", []):
+        if kv.get("error"):
+            lines.append(f"Context with {kv['dtype']} KV cache: {kv['error']}")
+            continue
+        fits = fmt_tokens(kv.get("kv_tokens"))
+        lines.append(f"Context that fits with {kv['dtype']} KV cache: {fits} tokens"
+                     + (f" ({kv['kv_gib']:.1f} GiB of KV cache)" if kv.get("kv_gib") else ""))
+        run = kv.get("run") or {}
+        if run.get("error"):
+            lines.append(f"  Speed: {run['error']}")
+        elif run:
+            lines.append(f"  Prompt processing: {run.get('prefill_tps', 0):,.0f} tokens/s "
+                         f"({fmt_tokens(run.get('prompt_tokens'))}-token prompt, first token after {run.get('ttft_s', 0):.1f} s)")
+            lines.append(f"  Generation: {run.get('gen_tps', 0):.1f} tokens/s ({fmt_tokens(run.get('gen_tokens'))} tokens)")
+            if run.get("cached_ttft_s") is not None:
+                lines.append(f"  Same prompt again: first token after {run['cached_ttft_s']:.1f} s (prefix cache)")
+    lines.append(f"MAX_MODEL_LEN: {fmt_tokens(r.get('max_model_len'))} (raise it in settings.local.env up to what fits)")
+    gpu = r.get("gpu") or {}
+    if gpu:
+        lines.append(f"GPU memory: {gpu['used_gib']:.1f} of {gpu['total_gib']:.1f} GiB in use ({gpu['name']}, driver {gpu['driver']})"
+                     + (f"; weights {r['weights_gib']:.1f} GiB" if r.get("weights_gib") else ""))
+    ram = r.get("ram") or {}
+    if ram:
+        lines.append(f"Box RAM: {ram['used_gib']:.1f} of {ram['total_gib']:.1f} GiB in use")
+    layout = r.get("attention")
+    if layout:
+        lines.append(f"Attention: hybrid, {layout[0]} linear-attention + {layout[1]} full-attention layers "
+                     "(only the full-attention layers grow a per-token KV cache)" if layout[0]
+                     else f"Attention: standard, {layout[1]} full-attention layers")
+    else:
+        lines.append("Attention: not stated in config.json")
+    return "\n".join(lines) + "\n"
+
+
+# ---- talking to the box ----
+
+class Server:
+    def __init__(self, settings, key):
+        self.base = f"http://127.0.0.1:{settings.get('MODEL_PORT', '8000')}"
+        self.model = settings.get("SERVED_MODEL_NAME", "local-qwen")
+        self.key = key
+
+    def post(self, path, body, timeout=600):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"})
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    def healthy(self):
+        try:
+            with urllib.request.urlopen(self.base + "/health", timeout=5) as r:
+                return r.status == 200
+        except (OSError, ValueError):
+            return False
+
+    def wait_healthy(self, timeout=1200):
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.healthy():
+                return True
+            if subprocess.run(["systemctl", "is-failed", "--quiet", UNIT]).returncode == 0:
+                return False
+            time.sleep(5)
+        return False
+
+    def count(self, text):
+        with self.post("/tokenize", {"model": self.model, "prompt": text, "add_special_tokens": False}) as r:
+            return json.load(r)["count"]
+
+    def prompt(self, tokens, seed):
+        """Synthetic text of about `tokens` tokens (within 1%), starting with a random nonce."""
+        rng = random.Random(seed)
+        words = [f"Session {seed}:"]
+        per_word = 1.5
+        for _ in range(4):
+            need = int((tokens - self.count(" ".join(words))) / per_word)
+            if abs(need) * per_word < tokens * 0.01:
+                break
+            if need > 0:
+                words += [rng.choice(WORDS) for _ in range(need)]
+            else:
+                del words[need:]
+            per_word = max(0.5, self.count(" ".join(words)) / len(words))
+        return " ".join(words)
+
+    def complete(self, prompt, gen_tokens):
+        body = {"model": self.model, "prompt": prompt, "max_tokens": gen_tokens, "temperature": 0,
+                "ignore_eos": True, "stream": True, "stream_options": {"include_usage": True}}
+        t0, events = time.time(), []
+        with self.post("/v1/completions", body) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:") or line == "data: [DONE]":
+                    continue
+                events.append((time.time(), json.loads(line[5:])))
+        return stream_stats(events, t0)
+
+
+def journal(*args):
+    out = subprocess.run(["journalctl", "-u", UNIT, "-o", "short-unix", "--no-pager", *args],
+                         capture_output=True, text=True)
+    return out.stdout.splitlines()
+
+
+def current_invocation_log():
+    inv = subprocess.run(["systemctl", "show", "-p", "InvocationID", "--value", UNIT],
+                         capture_output=True, text=True).stdout.strip()
+    return parse_vllm_log(journal(f"_SYSTEMD_INVOCATION_ID={inv}") if inv else [])
+
+
+def restart_vllm(server, override=None):
+    if override:
+        OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
+        OVERRIDE.write_text(override)
+    else:
+        OVERRIDE.unlink(missing_ok=True)
+    subprocess.run(["systemctl", "restart", UNIT], check=True)
+    time.sleep(5)
+    return server.wait_healthy()
+
+
+def speed_run(server, prompt_tokens, gen_tokens, max_len):
+    if prompt_tokens + gen_tokens > max_len:
+        prompt_tokens = max_len - gen_tokens - 16
+    try:
+        server.complete("Warm-up.", 8)
+        text = server.prompt(prompt_tokens, random.randrange(10**9))
+        run = server.complete(text, gen_tokens)
+        again = server.complete(text, 1)
+        run["cached_ttft_s"] = again.get("ttft_s")
+        return run
+    except (OSError, ValueError, KeyError) as e:
+        return {"error": f"request failed ({type(e).__name__})"}
+
+
+def gpu_info():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,driver_version,memory.used,memory.total",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True).stdout
+        name, driver, used, total = [x.strip() for x in out.splitlines()[0].split(",")]
+        return {"name": name, "driver": driver, "used_gib": float(used) / 1024, "total_gib": float(total) / 1024}
+    except (OSError, subprocess.CalledProcessError, ValueError, IndexError):
+        return {}
+
+
+def ram_info():
+    info = {}
+    for line in pathlib.Path("/proc/meminfo").read_text().splitlines():
+        k, v = line.split(":", 1)
+        info[k] = int(v.split()[0]) / 2**20
+    return {"total_gib": info["MemTotal"], "used_gib": info["MemTotal"] - info["MemAvailable"]}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="GPU model box benchmark")
+    p.add_argument("--prompt-tokens", type=int, default=25000)
+    p.add_argument("--gen-tokens", type=int, default=256)
+    p.add_argument("--no-kv-compare", action="store_true", help="skip the run with the other KV cache type")
+    a = p.parse_args(argv)
+    if os.geteuid() != 0:
+        sys.exit("benchmark: run as root (reads the API key, restarts vLLM)")
+
+    settings = gpu_settings.load(gpu_settings.SETTINGS_FILES[:2])
+    server = Server(settings, gpu_settings.API_KEY_FILE.read_text().strip())
+    tz = zoneinfo.ZoneInfo(settings.get("CAP_TIMEZONE") or "UTC")
+    model = settings.get("MODEL", "")
+    max_len = int(settings.get("MAX_MODEL_LEN", "32768"))
+    report = {"model": model, "when": datetime.datetime.now(tz).strftime("%a %Y-%m-%d %H:%M %Z"),
+              "max_model_len": max_len, "kv": []}
+    try:
+        report["vllm"] = subprocess.run([str(gpu_settings.ROOT / "venv/bin/python"), "-c",
+                                         "import importlib.metadata as m; print(m.version('vllm'))"],
+                                        capture_output=True, text=True).stdout.strip() or "unknown"
+    except OSError:
+        pass
+    try:
+        layout = attention_layout(json.loads((gpu_settings.model_dir(model) / "config.json").read_text()))
+        report["attention"] = list(layout) if layout else None
+    except (OSError, ValueError):
+        report["attention"] = None
+
+    if not server.wait_healthy():
+        sys.exit("benchmark: vLLM is not healthy: journalctl -u gpu-model-vllm")
+
+    boot = parse_vllm_log(journal("-b"))
+    btime = next(int(ln.split()[1]) for ln in pathlib.Path("/proc/stat").read_text().splitlines() if ln.startswith("btime "))
+    if boot.get("ready_ts"):
+        report["cold_start_s"] = boot["ready_ts"] - btime
+    report.update({k: boot[k] for k in ("weights_load_s", "engine_init_s", "weights_gib") if k in boot})
+
+    if OVERRIDE.exists():  # left over from an interrupted run: back to the configured settings first
+        restart_vllm(server)
+    configured = settings.get("KV_CACHE_DTYPE", "auto")
+    dtypes = [configured] + ([] if a.no_kv_compare else ["fp8" if configured == "auto" else "auto"])
+    try:
+        for i, dtype in enumerate(dtypes):
+            if i and not restart_vllm(server, f"KV_CACHE_DTYPE={dtype}\n"):
+                report["kv"].append({"dtype": dtype, "error": "vLLM did not start with it (journalctl -u gpu-model-vllm)"})
+                continue
+            log = current_invocation_log()
+            entry = {"dtype": dtype, "kv_tokens": log.get("kv_tokens"), "kv_gib": log.get("kv_gib")}
+            entry["run"] = speed_run(server, a.prompt_tokens, a.gen_tokens, max_len)
+            if i == 0:
+                report["gpu"], report["ram"] = gpu_info(), ram_info()
+            report["kv"].append(entry)
+    finally:
+        if len(dtypes) > 1:
+            restart_vllm(server)  # back to the configured settings
+
+    text = render(report)
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(text)
+    OUT.with_suffix(".json").write_text(json.dumps(report, indent=1) + "\n")
+    print(text, end="")
+
+
+if __name__ == "__main__":
+    main()
