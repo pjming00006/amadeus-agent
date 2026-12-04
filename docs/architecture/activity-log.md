@@ -74,7 +74,7 @@ flowchart LR
   hour per execution environment; see [PR conflicts card](dev-jobs.md#background-dev-jobs)). The bridge's
   `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"), and
 Telegram's migrate service message for a group that became a supergroup one `move_chat done` (actor `system`) per
-task it moves. `/status`, `/bill`,
+task it moves, or `move_chat refused` (reason `not confirmed`) per task on the old id when Telegram doesn't confirm it. `/status`, `/bill`,
   `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), a bare `/devchat` or `/overview`, `/host` and `/usage` change nothing and aren't
   recorded. One object per event,
   `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
