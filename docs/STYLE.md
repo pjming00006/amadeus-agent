@@ -145,6 +145,7 @@ Features:
 - 🔔 a turn started by the owner's decision on a request the agent asked to hear about (`--notify-agent`)
 - 📁 Google Drive share request
 - 📅 Google Calendar change request (`ra-calendar`: add, move or delete an event)
+- 🧠 the self-hosted local model on the GPU box (`🧠 Local model warming up` before a turn)
 - 🏠 the browser's home line (`/homeline`, its status, "Open … via the home line?" approvals)
 - 📦 new GitHub repo request; 🧾 ra-app request (approve a verb)
 - 💡 the "why" line of a ranked card; 🥇 🥈 🥉 ranks (award-trip-search)

@@ -1,0 +1,19 @@
+[Unit]
+# Belt and braces for the GPU model box (docs/architecture/power.md): whenever this host powers off (idle stop,
+# sudo ra-sleep, /sleep, make stop: all go through systemd's shutdown), ask the wake bot to stop the box too. It
+# also stops itself after 10 idle minutes. Ordered after the network, so at shutdown it runs while the network is
+# still up. ra-gpu does nothing unless the system is really stopping (a deploy never restarts this unit anyway),
+# never fails, and gives up after 12 s; TimeoutStopSec caps it in any case.
+Description=Stop the GPU model box when this host shuts down (ra-gpu)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=-/usr/local/bin/ra-gpu stop --host-shutdown
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
