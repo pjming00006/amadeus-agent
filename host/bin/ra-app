@@ -4,7 +4,9 @@ reading those secrets or running code the owner hasn't approved.
 
   sudo ra-app --list                   the apps this host knows (host/apps/<app>.json in the bundle)
   sudo ra-app APP status               pinned commit, secrets (names only), inputs, pending requests, last runs
-  sudo ra-app APP update               fetch origin, propose the new commit in Telegram (Approve / Discard)
+  sudo ra-app APP update [--summary TEXT]...   fetch origin, propose the new commit in Telegram (Approve /
+                                       Discard); --summary (up to 3, one plain line each): the agent's words on
+                                       what changed, shown on the card as such (not checked)
   sudo ra-app APP VERB [OPTIONS]       run one of the manifest's verbs:
                                          read verbs run at once and print their (redacted) output;
                                          approve verbs run their dry run, then wait for the owner's tap
@@ -35,8 +37,9 @@ no other arguments.
 
 Code pinning. The app never runs from ~/workspace: `update` fetches origin/<branch> as root into a root-owned
 bare repo (/srv/agent/apps/<app>/repo.git) with the app's OWN read-only deploy key (--key; the agent's write key
-lives in ~/.ssh, where the agent could swap it), and proposes the new commit in Telegram with its commit list,
-diffstat and a GitHub compare link. Only a signed tap pins it (state.json). Each run exports exactly the pinned
+lives in ~/.ssh, where the agent could swap it), and proposes the new commit in Telegram: the merged PRs (or
+commit subjects), the agent's --summary marked as unchecked, the warnings ra-app checked itself, the size and a
+GitHub compare link (render_update). Only a signed tap pins it (state.json). Each run exports exactly the pinned
 commit (git archive) into a fresh run directory; the venv is built from that commit's requirements file when it
 is approved (pip runs as the app user, never as root, then the venv is handed to root, read-only).
 
@@ -58,8 +61,10 @@ copied into ra_common by agentctl install) with that list as its allowlist, serv
 `nobody` on a Unix socket only the app user can open, relayed to 127.0.0.1:3128 inside the run; HTTPS_PROXY /
 HTTP_PROXY point there, NO_PROXY is empty. Every refused host is listed at the end of the output
 ("[ra-app: network: refused HOST: why]"); the run's trace event gets the allowed/refused counts and hostnames.
-"watch": paths ("dir/" for a whole directory) whose changes put a "⚠ Watched paths changed" line right under the
-title of an update proposal.
+Egress runs also get an empty /run: PrivateNetwork doesn't cover path-named sockets (resolved, D-Bus).
+"watch": paths ("dir/" for a whole directory) whose changes put a "⚠️ Touches watched paths" line under the
+update card's "Facts the system checked". An approve verb's "summary" regex picks up to 3 dry-run lines that
+lead its card (render_verb).
 
 Approvals use the email approval key and the wake-bot Lambda like ra-drive's shares, in their own signing domain
 ("ra-app-approval/v1"): the request is frozen in pending/<id>.json, shown with Approve / Discard, the Lambda signs
@@ -174,7 +179,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, history  # noqa: E402
+from ra_common import activity, approval, files, history, owner_tz  # noqa: E402
 from ra_common import sandbox_net  # noqa: E402  (host/lib/sandbox_net.py, copied in by agentctl install)
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
@@ -198,8 +203,15 @@ NOTICE_OUTPUT = 2500             # characters of (redacted) apply output in the 
 MAX_OUTPUT = 200_000             # characters of (redacted) output printed to the caller
 MAX_CAPTURE = 8 * 1024 * 1024    # bytes of app output kept (the rest is cut off at the start)
 MAX_ARCHIVE = 200 * 1024 * 1024  # bytes of the pinned commit's tree
-MAX_COMMITS = 20                 # commit lines in an update proposal
-MAX_STAT = 15                    # diffstat lines in an update proposal
+REQUEST_VERSION = 2              # pending/<id>.json "v": 1 = the old card layout (render_preview_v1)
+MAX_PR_SCAN = 200                # first-parent commits searched for merged PRs in an update proposal
+MAX_CHANGE_LINES = 20            # PR (or, without PRs, commit) lines in an update proposal, newest first
+FALLBACK_COMMITS = 3             # commit subjects shown when the update has no merged PR
+MAX_SUMMARY_BULLETS = 3          # update --summary: lines (one per --summary)
+MAX_SUMMARY_LINE = 200           # characters per summary line
+MAX_SUMMARY_CHARS = 400          # characters of all summary lines together
+MAX_HIGHLIGHTS = 3               # dry-run lines matching an approve verb's "summary" regex on its card
+MAX_TAIL = 15                    # last dry-run lines on an approve verb's card
 MAX_CHUNK = 16_000               # base64 characters per secret upload piece (one SSM command each)
 MAX_CHUNKS = 64
 RUNS_SHOWN = 10
@@ -362,6 +374,12 @@ def utf16_len(text):
 
 def utc(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def local(t, tz=None, short=False):
+    """A time in the owner's zone (ra_common.owner_tz): "Fri 20:23" (short) or "Fri Dec 4 20:23 PST"."""
+    d = datetime.datetime.fromtimestamp(t, owner_tz.zone(tz))
+    return f"{d:%a %H:%M}" if short else f"{d:%a %b} {d.day} {d:%H:%M %Z}"
 
 
 # ---- manifests ---------------------------------------------------------------------------------------
@@ -580,8 +598,8 @@ def validate_manifest(m, name):
         if not VERB_NAME.fullmatch(vname) or vname in BUILTIN_VERBS:
             raise ManifestError(f"verb {vname!r}: must match {VERB_NAME.pattern} and not be a built-in "
                                 f"({', '.join(sorted(BUILTIN_VERBS))})")
-        check_keys(v, ("kind", "description", "argv", "options", "dry_run", "code", "inputs"), ("kind", "argv"),
-                   f"verb {vname}")
+        check_keys(v, ("kind", "description", "argv", "options", "dry_run", "code", "inputs", "summary"),
+                   ("kind", "argv"), f"verb {vname}")
         kind = v["kind"]
         if kind not in ("read", "approve"):
             raise ManifestError(f"verb {vname}: kind must be read or approve")
@@ -604,8 +622,10 @@ def validate_manifest(m, name):
                 raise ManifestError(f"verb {vname}: an approve verb needs dry_run (argv) and code (regex)")
             verb["dry_run"] = check_argv(v["dry_run"], f"verb {vname} dry_run", False)
             verb["code"] = check_regex(v["code"], f"verb {vname} code", groups=1)
-        elif "dry_run" in v or "code" in v:
-            raise ManifestError(f"verb {vname}: dry_run and code are only for approve verbs")
+            # "summary": dry-run lines that match it (the last MAX_HIGHLIGHTS) lead the approval card
+            verb["summary"] = check_regex(v["summary"], f"verb {vname} summary") if "summary" in v else None
+        elif "dry_run" in v or "code" in v or "summary" in v:
+            raise ManifestError(f"verb {vname}: dry_run, code and summary are only for approve verbs")
         out["verbs"][vname] = verb
     return out
 
@@ -1165,7 +1185,9 @@ def sandbox_argv(spec, env_file, unit=None):
     spec["proxy_socket"] (an app with "egress", see Egress): the unit gets its own network namespace and no IP
     traffic but loopback; sandbox_relay.py starts first and serves the proxy socket on 127.0.0.1:PROXY_PORT."""
     if spec.get("proxy_socket"):
-        net = ["PrivateNetwork=yes", "IPAddressDeny=any", "IPAddressAllow=localhost"]
+        # /run too: PrivateNetwork doesn't cover path-named sockets, and systemd-resolved's varlink socket or the
+        # system D-Bus there would let a run send data out as DNS lookups or through other services.
+        net = ["PrivateNetwork=yes", "IPAddressDeny=any", "IPAddressAllow=localhost", "TemporaryFileSystem=/run:ro"]
         # The relay binds before it forks into the background, so the app starts only once the port is ready
         # (exit 125 if it can't). Paths are positional arguments: nothing is spliced into the script.
         argv = ["/bin/sh", "-c", '/usr/bin/python3 -I "$1" "$2" "$3" || exit 125; shift 3; exec "$@"',
@@ -1843,10 +1865,65 @@ def take_proposal_slot(now):
 
 
 def render_preview(meta, h):
-    """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
+    """The Telegram message for a request: deterministic (--approval renders it again and compares). Everything
+    it shows is in the request (the zone too), so the hash of the request covers it. The hash itself isn't
+    shown: the Lambda signs the tap with it (callback data) and with the sha256 of the text the owner saw."""
+    if meta.get("v", 1) < 2:
+        text = render_preview_v1(meta, h)
+    elif meta["type"] == "update":
+        text = render_update(meta)
+    else:
+        text = render_verb(meta)
+    if utf16_len(text) > PREVIEW_LIMIT:
+        raise Refused("the request doesn't fit one Telegram message")
+    return text
+
+
+def render_update(meta):
+    """📦 card: merged PRs (else commit subjects), the agent's summary (marked unchecked), then what ra-app checked
+    itself: warnings, size, expiry and the link to the full diff."""
+    lines = [f"📦 {meta['app']}: approve new code? (request {meta['id']})"] + meta["changes"]
+    more = meta["changes_total"] - len(meta["changes"])
+    noun = "PR" if meta["changes_kind"] == "pr" else "commit"
+    if more > 0:
+        lines.append(f"… and {more} more {noun}{'s' if more != 1 else ''}")
+    if meta["changes_kind"] == "pr" and meta.get("others"):
+        lines.append(f"Also {meta['others']} commit{'s' if meta['others'] != 1 else ''} not from a PR")
+    if meta.get("summary"):
+        lines += ["", "What changed (written by the agent, NOT checked by the system):"]
+        lines += [f"• {b}" for b in meta["summary"]]
+    lines += ["", "Facts the system checked:"] + [f"⚠️ {w}" for w in meta["warnings"]]
+    if not meta["old"]:
+        lines.append("First version: nothing is pinned yet")
+    n = meta["files"]
+    lines.append(f"{n} file{'s' if n != 1 else ''} · +{meta['added']} −{meta['removed']}" if n else "No file changes")
+    view = "View full changes" if "/compare/" in meta["url"] else "View the code"
+    lines += [f"Expires: {local(meta['expires'], meta['tz'], short=True)} · {view}: {meta['url']}",
+              "Approve pins this exact commit; it then runs with the app's secrets. Nothing changes until you tap "
+              "Approve."]
+    return "\n".join(lines)
+
+
+def render_verb(meta):
+    """🧾 card: the dry-run lines the manifest's "summary" regex picked, the dry run's last lines, then the run."""
+    lines = [f"🧾 {meta['app']}: approve {meta['verb']}? (request {meta['id']})"]
+    if meta["highlights"]:
+        lines += ["Summary:"] + meta["highlights"] + [""]
+    lines += ["Dry run, last lines (secrets redacted):", meta["tail"] or "(no output)", "",
+              f"Runs: {meta['display']}", f"Commit: {meta['sha'][:12]} (pinned)"]
+    if meta["inputs"]:
+        lines.append("Inputs: " + ", ".join(f"{n} ({(v or 'missing')[:12]})" for n, v in meta["inputs"].items()))
+    lines += [f"Expires: {local(meta['expires'], meta['tz'], short=True)}",
+              "Nothing is applied until you tap Approve."]
+    return "\n".join(lines)
+
+
+def render_preview_v1(meta, h):
+    """The card layout of requests proposed before REQUEST_VERSION 2 (still pending at the deploy): unchanged,
+    so their approval still matches what the owner saw. Drop it once no v1 request can be pending (24 h)."""
     if meta["type"] == "update":
         lines = [f"📦 Approve new code for {meta['app']}? (request {meta['id']})"]
-        if meta.get("watched"):  # right under the title: the manifest's "watch" paths this diff touches
+        if meta.get("watched"):
             lines.append(f"⚠ Watched paths changed: {clean(', '.join(meta['watched']), 300)}. Check the diff.")
         lines += [f"Repo: {meta['repo']} ({meta['branch']})",
                   f"From: {meta['old'][:12] if meta['old'] else 'nothing pinned yet'}  →  To: {meta['sha'][:12]}"]
@@ -1870,10 +1947,7 @@ def render_preview(meta, h):
         lines += ["Dry run (secrets redacted, last lines):", meta["summary"] or "(no output)",
                   f"Expires: {utc(meta['expires'])}  ·  hash {h}",
                   "Nothing is applied until you tap Approve."]
-    text = "\n".join(lines)
-    if utf16_len(text) > PREVIEW_LIMIT:
-        raise Refused("the request doesn't fit one Telegram message")
-    return text
+    return "\n".join(lines)
 
 
 def fits(meta):
@@ -1885,26 +1959,34 @@ def fits(meta):
 
 
 def fit_update(meta):
-    """An update proposal that fits one message: diffstat lines go first, then the oldest commit lines (the
-    preview says how many of each are left out). Warnings, the shortstat and the URL always stay."""
-    files = meta.pop("files", len(meta["stat"]))
-    while True:
-        meta["stat_more"] = max(0, files - len(meta["stat"]))
-        if fits(meta):
-            return meta
-        if meta["stat"]:
-            meta["stat"] = meta["stat"][:-1]
-        elif len(meta["commits"]) > 1:
-            meta["commits"] = meta["commits"][:-1]
+    """An update proposal that fits one message. Left out first: the agent's summary lines, last first; then the
+    oldest PR/commit lines (the card says how many more there are). The first PR line, warnings, the size line
+    and the link always stay."""
+    while not fits(meta):
+        if meta.get("summary"):
+            meta["summary"] = meta["summary"][:-1]
+            if not meta["summary"]:
+                del meta["summary"]
+        elif len(meta["changes"]) > 1:
+            meta["changes"] = meta["changes"][:-1]
         else:
-            raise Refused("the update request doesn't fit one Telegram message even without its commit list")
+            raise Refused("the update request doesn't fit one Telegram message even without its summary and PR list")
+    return meta
 
 
-def fit_summary(meta, output):
-    """The last lines of the dry run that fit the preview (cleaned), stored in the request. Lines left out at
-    the start or cut at 200 characters are announced, so the owner knows the summary isn't everything."""
+def dry_run_highlights(rx, output):
+    """The last MAX_HIGHLIGHTS non-empty dry-run lines the verb's "summary" regex matches (cleaned), in order."""
+    if not rx:
+        return []
+    found = [x.strip() for x in output.splitlines() if x.strip() and re.search(rx, x)]
+    return [clean(x, 200) for x in found[-MAX_HIGHLIGHTS:]]
+
+
+def fit_tail(meta, output):
+    """The last dry-run lines (at most MAX_TAIL, cleaned) that fit the card, stored in the request. Lines left
+    out at the start or cut at 200 characters are announced, so the owner knows it isn't everything."""
     every = [x for x in output.strip().splitlines() if x.strip()]
-    k = min(60, len(every))
+    k = min(MAX_TAIL, len(every))
     while True:
         shown = every[len(every) - k:]
         notes = []
@@ -1913,7 +1995,7 @@ def fit_summary(meta, output):
         cut = sum(1 for x in shown if len(x) > 200)
         if cut:
             notes.append(f"({cut} long line(s) cut at 200 characters, ending in ...)")
-        meta["summary"] = "\n".join(notes + [clean(x, 200) for x in shown])
+        meta["tail"] = "\n".join(notes + [clean(x, 200) for x in shown])
         if fits(meta):
             return meta
         if not k:
@@ -1940,9 +2022,11 @@ def propose(meta, ttl):
             rid = secrets.token_hex(6)
             if not any(n.startswith(rid + ".") for n in os.listdir(d)):
                 break
-        meta = dict({"v": 1, "id": rid, "created": now, "expires": now + ttl}, **meta)
+        # the owner's zone goes into the request: the --approval re-render must not depend on an SSM lookup
+        meta = dict({"v": REQUEST_VERSION, "id": rid, "created": now, "expires": now + ttl, "tz": owner_tz.name()},
+                    **meta)
         if meta["type"] == "verb":
-            fit_summary(meta, meta.pop("output"))
+            fit_tail(meta, meta.pop("output"))
         else:
             fit_update(meta)
         chat = approval.request_chat()
@@ -1966,9 +2050,85 @@ def propose(meta, ttl):
     return meta, h
 
 
-def cmd_update(m):
+MERGE_PR = re.compile(r"Merge pull request #(\d{1,7}) from \S+")  # GitHub's merge commit; the PR title is the body
+SQUASH_PR = re.compile(r"(.*\S) \(#(\d{1,7})\)")  # GitHub's squash (and rebase-button) subject: "Title (#N)"
+SHORTSTAT = re.compile(r"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?")
+
+
+def pr_of(subject, body):
+    """(number, title) of a merged PR from a commit's subject and body, or None. Untrusted (anyone who can push
+    or open a PR writes it): the title is cleaned like any commit line."""
+    mt = MERGE_PR.fullmatch(subject.strip())
+    if mt:
+        title = next((x.strip() for x in body.splitlines() if x.strip()), "") or "(no title)"
+        return int(mt.group(1)), clean(title, 120)
+    mt = SQUASH_PR.fullmatch(subject.strip())
+    if mt:
+        return int(mt.group(2)), clean(mt.group(1), 120)
+    return None
+
+
+def update_changes(app, rng, count):
+    """-> (kind, lines, total, others): merged PRs newest first ("PR #7 Title", from the first-parent history,
+    so a merged branch's own commits don't count), the number of those commits that aren't PRs; or, without any
+    PR, the newest FALLBACK_COMMITS commit subjects."""
+    log = git_text(app, "log", "--first-parent", f"-{MAX_PR_SCAN}", "--format=%s%x00%b%x1e", *rng)
+    prs, others = {}, 0
+    for rec in log.split("\x1e"):
+        rec = rec.strip("\n")
+        if not rec:
+            continue
+        subject, _, body = rec.partition("\x00")
+        pr = pr_of(subject, body)
+        if pr is None:
+            others += 1
+        elif pr[0] not in prs:
+            prs[pr[0]] = pr[1]
+    if prs:
+        lines = [f"PR #{n} {t}" for n, t in prs.items()]
+        return "pr", lines[:MAX_CHANGE_LINES], len(lines), others
+    subjects = git_text(app, "log", "--format=%s", f"-{FALLBACK_COMMITS}", *rng).splitlines()
+    return "commit", [clean(x, 120) for x in subjects], count, 0
+
+
+def diff_size(shortstat):
+    """git diff --shortstat -> (files, lines added, lines removed)."""
+    mt = SHORTSTAT.search(shortstat)
+    return tuple(int(x or 0) for x in mt.groups()) if mt else (0, 0, 0)
+
+
+def check_summary(args):
+    """update's options: `--summary TEXT`, up to MAX_SUMMARY_BULLETS times, one plain line each. The agent's words
+    on what changed and why; shown as such on the card (not checked), never in traces."""
+    bullets = []
+    if len(args) % 2 or any(a != "--summary" for a in args[::2]):
+        raise Refused("update takes only --summary TEXT (up to 3 times, one line each)")
+    for raw in args[1::2]:
+        if any(hidden_char(c) for c in raw):
+            raise Refused("--summary: no hidden or control characters (newlines too); one plain line per --summary")
+        b = raw.strip().lstrip("-•* ").strip()
+        if not b:
+            raise Refused("--summary: empty")
+        if len(b) > MAX_SUMMARY_LINE:
+            raise Refused(f"--summary: at most {MAX_SUMMARY_LINE} characters per line")
+        bullets.append(b)
+    if len(bullets) > MAX_SUMMARY_BULLETS:
+        raise Refused(f"--summary: at most {MAX_SUMMARY_BULLETS} lines")
+    if sum(map(len, bullets)) > MAX_SUMMARY_CHARS:
+        raise Refused(f"--summary: at most {MAX_SUMMARY_CHARS} characters in all")
+    return bullets
+
+
+def changed_names(app, diff):
+    """Every path the diff touches: both sides of a rename (--no-renames), NUL-separated so odd names aren't
+    quoted (a quoted name would never match "watch" or the requirements file)."""
+    return [n for n in git_text(app, "diff", "--name-only", "--no-renames", "-z", *diff).split("\0") if n]
+
+
+def cmd_update(m, summary=()):
     app = m["app"]
-    trace(app=app)
+    summary = list(summary)
+    trace(app=app, summary=bool(summary), summary_lines=len(summary), summary_chars=sum(map(len, summary)))
     with Lock(f"repo-{app}"):
         sha = fetch(m)
         st = load_state(app)
@@ -1979,46 +2139,48 @@ def cmd_update(m):
         for r in pending_requests():
             if r.get("type") == "update" and r.get("app") == app and r.get("sha") == sha and r.get("old") == old:
                 return 0, (f"request {r['id']} for {sha[:12]} is already waiting for the owner in Telegram "
-                           f"(expires {utc(r['expires'])}).")
-        warnings, commits, count = [], [], 0
-        fmt = "--format=%h %s (%an)"
+                           f"(expires {local(r['expires'], r.get('tz'))}). To change its summary, --discard it "
+                           "and run update again.")
+        warnings = []
         if old and git(app, "cat-file", "-e", f"{old}^{{commit}}", check=False).returncode == 0:
             if git(app, "merge-base", "--is-ancestor", old, sha, check=False).returncode != 0:
-                warnings.append("Not a fast-forward: origin's history was rewritten (force-push?) since the pinned "
-                                "commit. Review the whole diff.")
+                warnings.append("History rewritten (force-push?) since the pinned commit: check the whole diff")
             rng = [f"{old}..{sha}"]
             diff = [old, sha]
         else:
             if old:
-                warnings.append(f"The pinned commit {old[:12]} is gone from origin; showing the whole tree.")
+                warnings.append(f"The pinned commit {old[:12]} is gone from origin: showing the whole tree")
             rng = [sha]
             diff = ["4b825dc642cb6eb9a060e54bf8d69288fbee4904", sha]  # the empty tree
         count = int(git_text(app, "rev-list", "--count", *rng).strip() or 0)
-        commits = [clean(x, 120) for x in git_text(app, "log", fmt, f"-{MAX_COMMITS}", *rng).splitlines()]
-        shortstat = clean(git_text(app, "diff", "--shortstat", *diff).strip(), 200)
-        names = git_text(app, "diff", "--name-only", *diff).splitlines()
-        stat_lines = [clean(x.rstrip(), 120) for x in
-                      git_text(app, "diff", "--stat=100,70", f"--stat-count={MAX_STAT}", *diff).splitlines()[:-1]]
-        stat_lines = [x for x in stat_lines if x.strip() != "..."]  # git's own "more files" line: fit_update says it
+        kind, changes, total, others = update_changes(app, rng, count)
+        files_n, added, removed = diff_size(git_text(app, "diff", "--shortstat", *diff))
+        names = changed_names(app, diff)
         if m["requirements"] and m["requirements"] in names:
-            warnings.append(f"{m['requirements']} changed: approving builds a new venv from it (pip, as the app user).")
+            warnings.append(f"Dependencies changed ({m['requirements']}) → approving reinstalls them")
         risky = sorted({n for n in names if n.split("/")[-1] in ("setup.py", "setup.cfg", "pyproject.toml",
                                                                     "sitecustomize.py", "usercustomize.py",
                                                                     "conftest.py") or n.endswith(".pth")})
         if risky:
             warnings.append("Changes files that run on install/import: " + clean(", ".join(risky[:5]), 200))
+        watched = watched_changes(m, names)
+        if watched:
+            warnings.append("Touches watched paths: " + clean(", ".join(watched), 300))
         url = (f"https://github.com/{m['repo']}/compare/{old[:12]}...{sha[:12]}" if old and len(diff) == 2 and
                diff[0] == old else f"https://github.com/{m['repo']}/tree/{sha}")
         meta = {"type": "update", "app": app, "repo": m["repo"], "branch": m["branch"], "sha": sha, "old": old,
-                "warnings": warnings, "commits": commits, "count": count, "shortstat": shortstat,
-                "stat": stat_lines, "files": len(names), "url": url}
-        watched = watched_changes(m, names)
-        if watched:  # only then: requests proposed before "watch" existed render (and hash) exactly as before
-            meta["watched"] = watched
+                "warnings": warnings, "changes_kind": kind, "changes": changes, "changes_total": total,
+                "others": others, "count": count, "files": files_n, "added": added, "removed": removed, "url": url}
+        if summary:
+            meta["summary"] = summary
+        trace(prs=total if kind == "pr" else 0, commits=count, watched=len(watched), warnings=len(warnings))
         meta, h = propose(meta, UPDATE_TTL)
+    shown = len(meta.get("summary") or ())
+    cut = f" (only {shown} of your {len(summary)} summary lines fit the card)" if shown < len(summary) else ""
     return 0, (f"NOT pinned yet: request {meta['id']} to run {app} at {sha[:12]} (was "
                f"{old[:12] if old else 'nothing'}) is waiting for the owner's approval in Telegram (Approve / "
-               f"Discard; expires {utc(meta['expires'])}). Tell the owner to check Telegram; you can't approve it.")
+               f"Discard; expires {local(meta['expires'], meta['tz'])}){cut}. Tell the owner to check Telegram; you "
+               "can't approve it.")
 
 
 def refresh_venv(m, st):
@@ -2050,12 +2212,15 @@ def cmd_approve_verb(m, verb, args):
                                       f"{v['code']}); nothing proposed]")
     code = codes[-1]
     argv = build_argv(v["argv"], "python", extra, code)
+    highlights = dry_run_highlights(v["summary"], text)
+    trace(highlights=len(highlights))
     meta = {"type": "verb", "app": m["app"], "verb": verb, "sha": used["sha"], "options": extra, "code": code,
-            "inputs": used["inputs"], "display": clean(display_argv(argv), 300), "output": text}
+            "inputs": used["inputs"], "display": clean(display_argv(argv), 300), "highlights": highlights,
+            "output": text}
     meta, h = propose(meta, m["approval_ttl"])
     return 0, cut_output(text) + (
         f"\n\nNOT applied yet: request {meta['id']} ({m['app']} {verb}, code {code}) is waiting for the owner's "
-        f"approval in Telegram (Approve / Discard; expires {utc(meta['expires'])}). Tell the owner to check "
+        f"approval in Telegram (Approve / Discard; expires {local(meta['expires'], meta['tz'])}). Tell the owner to check "
         "Telegram; you can't approve it yourself.")
 
 
@@ -2519,9 +2684,7 @@ def dispatch(argv, stdin):
             raise Refused("status takes no arguments")
         return cmd_status(m)
     if verb == "update":
-        if args:
-            raise Refused("update takes no arguments")
-        return cmd_update(m)
+        return cmd_update(m, check_summary(args))
     if verb == "put-file":
         return cmd_put_file(m, args, stdin)
     if verb in m["verbs"] and m["verbs"][verb]["kind"] == "approve":
@@ -2562,7 +2725,9 @@ def run(argv, stdin=None):
     if not is_root():
         raise Failed("needs root; run: sudo ra-app " + " ".join(argv))
     trace(trace_command(argv))
-    safe_args = [a for a in argv if not B64.fullmatch(a) or len(a) < 40][:12]  # never upload pieces
+    # never upload pieces, nor an update's --summary text (it's in the request; logs keep metadata)
+    masked = ["[summary]" if i and argv[i - 1] == "--summary" else a for i, a in enumerate(argv)]
+    safe_args = [a for a in masked if not B64.fullmatch(a) or len(a) < 40][:12]
     try:
         log_event("request", args=safe_args)
     except OSError as e:
