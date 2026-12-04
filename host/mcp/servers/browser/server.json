@@ -19,7 +19,7 @@
   "env": {},
   "secrets": [],
   "state": true,
-  "host_lib": ["sandbox_net.py"],
+  "host_lib": ["sandbox_net.py", "web_rules.py"],
   "downloads": {
     "chromium": {
       "arm64": {
