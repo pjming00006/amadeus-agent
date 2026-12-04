@@ -18,6 +18,7 @@ lazily). Modules:
   sealed  laptop-to-root secrets over SSM: Diffie-Hellman + an HMAC keystream (ra-homeline --setup)
   turn    which bridge turn a process is (recorded by ra-turn, read from /proc): read-only turns refuse side effects
   signed  root-signed agent-tasks requests and dev jobs (ra-turn sign/check): what a turn may ask for, enforced
+  sent_ids  Gmail ids of the bot's own sends: ra-email records them, ra-mail skips exactly those (not incoming)
 """
 
 

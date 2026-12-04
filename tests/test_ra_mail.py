@@ -104,10 +104,13 @@ class FakeGmail:
         self.msgs = {}  # id -> {"raw", "labels", "date"}
         self.token_status, self.token_resp = 200, {"access_token": ACCESS, "scope": rm.SCOPE}
 
-    def add(self, msg_id, raw, unread=True, date=1795000000000):
+    def add(self, msg_id, raw, unread=True, date=1795000000000, labels=()):
+        """labels: more Gmail labels (e.g. SENT, which Gmail also puts on genuine owner mail: the owner's address
+        is an alias of the bot account)."""
         raw = raw.replace(f"Date: {DATE_SLOT}\r\n".encode(),
                           f"Date: {email.utils.formatdate(date / 1000)}\r\n".encode(), 1)
-        self.msgs[msg_id] = {"raw": raw, "labels": ["INBOX"] + (["UNREAD"] if unread else []), "date": date}
+        self.msgs[msg_id] = {"raw": raw, "labels": ["INBOX"] + list(labels) + (["UNREAD"] if unread else []),
+                             "date": date}
 
     def __call__(self, method, url, data, headers):
         rm.check_request(method, url, data)  # nothing reaches the network without passing the allowlist
@@ -640,6 +643,80 @@ class CommandTest(Base):
             self.assertNotIn(hidden, out)
         kinds = {rm.check_request(m, u, d) for m, u, d, h in self.gmail.calls}
         self.assertEqual(kinds, {"token", "list", "get", "profile"})
+
+    def test_own_sent_mail_is_skipped_by_id_not_refused(self):
+        """The bot's own send as the owner (ra-email ME mode): owner's From, no Authentication-Results, its
+        Gmail id in ra-email's sent ids. Skipped before any Gmail call; mail not in the ids is checked as ever."""
+        rm.sent_ids.record(rm.SECRETS_DIR, "s1")
+        self.gmail.add("s1", make_raw(ar=None, sig=None, body="SENT BODY"), date=1795000003000, labels=["SENT"])
+        self.gmail.add("s2", make_raw(ar=None, sig=None, body="NOT SENT"), date=1795000002000)
+        self.gmail.add("m1", make_raw(), date=1795000001000)
+        code, out, err = self.main("list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("m1  ", out)
+        self.assertIn("1 other message ignored", out, "only s2: s1 isn't incoming mail")
+        self.assertNotIn("s1", out)
+        (lst,) = self.gmail.requests("list")
+        self.assertEqual(urllib.parse.parse_qs(urllib.parse.urlsplit(lst[1]).query)["q"], [f"from:{OWNER}"],
+                         "no label filter in the query")
+        self.assertFalse([c for c in self.gmail.calls if "/s1" in c[1]], "never fetched")
+        self.assertEqual({i: r["reason"] for i, r in rm.load_refused().items()}, {"s2": "no_auth_results"})
+        events = [json.loads(line) for p in sorted(pathlib.Path(TRACES, "actions").glob("*.jsonl"))
+                  for line in p.read_text().splitlines()]
+        event = [e for e in events if e["action"] == "mail.list"][-1]
+        self.assertEqual(event["meta"]["own_sent"], 1)
+        self.assertEqual([r["id"] for r in event["meta"]["refused"]], ["s2"])
+        code, out, err = self.main("show", "s1")
+        self.assertEqual(code, 3)
+        self.assertIn("the bot's own sent mail", err)
+        self.assertNotIn("SENT BODY", out + err)
+        self.assertEqual(self.main("mark-read", "s1")[0], 3)
+        self.assertFalse(self.gmail.requests("modify"))
+        self.assertEqual([(a[0], a[3], a[4].get("reason")) for a in self.activity()],
+                         [("refuse", "s2", "no_auth_results")], "nothing recorded for s1")
+        code, out, err = self.main("show", "s2")
+        self.assertEqual(code, 3)
+        self.assertIn("isn't a verified forward", err)
+
+    def test_genuine_owner_mail_with_the_sent_label_still_shown(self):
+        """PR #117's regression: Gmail labels the owner's real mail SENT too (their address is an alias of the
+        bot account). Only the sent-id list counts, so it's listed, shown and marked read as ever."""
+        rm.sent_ids.record(rm.SECRETS_DIR, "other")
+        self.gmail.add("g1", make_raw(body="Please pay this bill.", subject="Bill"), labels=["SENT"])
+        code, out, err = self.main("list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("g1  ", out)
+        self.assertIn("Bill", out)
+        self.assertNotIn("ignored", out)
+        code, out, err = self.main("show", "g1", "--mark-read")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Please pay this bill.", out)
+        self.assertNotIn("UNREAD", self.gmail.msgs["g1"]["labels"])
+
+    def test_unreadable_sent_ids_mean_every_message_is_checked(self):
+        rm.sent_ids.record(rm.SECRETS_DIR, "s1")
+        os.chmod(rm.path(rm.sent_ids.FILE), 0o666)  # read_private refuses it
+        self.gmail.add("s1", make_raw(ar=None, sig=None))
+        self.gmail.add("m1", make_raw(), date=1795000001000)
+        code, out, err = self.main("list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("m1  ", out)
+        self.assertIn("1 other message ignored", out, "s1 checked (and refused) as before")
+        self.assertIn("couldn't read ra-email's sent ids", err)
+        self.assertEqual(set(rm.load_refused()), {"s1"})
+
+    def test_refused_hides_ids_later_known_as_own_sent(self):
+        """The two false refusals from before ra-email recorded its sends drop out of `refused` once the ids
+        are known (seeded from email.log)."""
+        rm.write_private(rm.path(rm.REFUSED_FILE), json.dumps(  # as on the host before this change
+            {i: {"received": 1795000000, "reason": "no_auth_results", "checked": 1795000100, "alerted": True}
+             for i in ("1a23ed40429b79ec", "s2")}))
+        rm.write_private(rm.path("email.log"), json.dumps(
+            {"time": "2026-12-03T20:00:00-08:00", "event": "sent", "gmail_id": "1a23ed40429b79ec"}) + "\n")
+        code, out, err = self.main("refused")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("1a23ed40429b79ec", out)
+        self.assertIn("s2", out)
 
     def test_seen_state(self):
         self.gmail.add("m1", make_raw())
@@ -1422,6 +1499,45 @@ class ArchiveTest(Base):
                          [("refuse", "m2", "dmarc_failed"), ("refuse", "m3", "not_owner")])
         self.assertEqual([a[4] for a in acts if a[0] == "label"], [{"labeled": 2, "unlabeled": 0}])
         self.assertEqual([a[4] for a in acts if a[0] == "archive"], [{"ignored": 2}])
+
+    def test_own_sent_mail_is_not_archived_refused_or_alerted(self):
+        self.first_run()
+        rm.sent_ids.record(rm.SECRETS_DIR, "s1", self.NOW - 60)
+        self.gmail.add("s1", make_raw(ar=None, sig=None), date=(self.NOW - 60) * 1000, labels=["SENT"])
+        self.gmail.add("s2", make_raw(ar=None, sig=None), date=(self.NOW - 50) * 1000)
+        self.gmail.add("m1", make_raw(), date=(self.NOW - 40) * 1000)
+        rm.TRACE.clear()
+        text, ok = self.archive()
+        self.assertTrue(ok, text)
+        self.assertEqual(rm.TRACE["meta"]["own_sent"], 1)
+        self.assertIn("Archived 1 email", text)
+        self.assertIn("1 other message ignored", text)
+        self.assertEqual([r["id"] for r in self.index()], ["m1"])
+        self.assertEqual([(n["email"], n["reason"]) for n in self.notices()],
+                         [("s2", rm.REFUSALS["no_auth_results"])], "a heads-up for s2 only")
+        self.assertEqual(set(rm.load_refused()), {"s2"})
+        self.assertEqual(self.gmail.label_names("s1"), {"INBOX", "SENT", "UNREAD"}, "not labeled, not marked read")
+        self.assertEqual(self.gmail.label_names("s2"), {"INBOX", "UNREAD", rm.REFUSED_LABEL})
+        self.assertIn("s1", rm.load_archive_state()["done"], "not checked again")
+        self.assertFalse([a for a in self.activity() if a[3] == "s1"])
+        self.assertFalse([c for c in self.gmail.calls if "/s1" in c[1]], "never fetched or modified")
+
+    def test_genuine_owner_mail_with_the_sent_label_is_archived_with_its_turn(self):
+        """PR #117's regression, archive side: SENT on the owner's real mail changes nothing."""
+        self.first_run()
+        rm.sent_ids.record(rm.SECRETS_DIR, "other", self.NOW - 100)
+        self.gmail.add("g1", make_raw(body="Please pay this bill and file it in Drive.", subject="Xfinity Bill"), date=(self.NOW - 60) * 1000, labels=["SENT"])
+        rm.TRACE.clear()
+        text, ok = self.archive()
+        self.assertTrue(ok, text)
+        self.assertIn("Archived 1 email", text)
+        self.assertEqual(rm.TRACE["meta"]["own_sent"], 0)
+        self.assertEqual([r["id"] for r in self.index()], ["g1"])
+        [batch] = self.spooled()
+        self.assertEqual([(f["id"], f["kind"], f["note"]) for f in batch["forwards"]],
+                         [("g1", "direct", "Please pay this bill and file it in Drive.")])
+        self.assertEqual(rm.load_refused(), {})
+        self.assertNotIn("UNREAD", self.gmail.msgs["g1"]["labels"])
 
     def test_gmail_labels(self):
         """Archived mail: ra/archived (and read); refused: ra/refused, still unread; both created once."""

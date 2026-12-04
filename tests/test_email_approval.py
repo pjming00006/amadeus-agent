@@ -268,6 +268,19 @@ class ApprovalTest(EmailBase):
         self.assertFalse(os.path.exists(ra.draft_file(did)))
         self.assertEqual(self.log_events()[-3:], ["approved", "attempt", "sent"])
 
+    def test_approved_send_records_its_gmail_id_for_ra_mail(self):
+        """ra-mail skips the bot's own copy of an approved send by this id (ra_common.sent_ids)."""
+        did, dh, text = self.propose()
+        self.assertEqual(ra.sent_ids.load(ra.SECRETS_DIR), set(), "a proposal sends nothing")
+        code, result, err = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 0, err)
+        gid = json.loads(pathlib.Path(ra.path("email.log")).read_text().splitlines()[-1])["gmail_id"]
+        self.assertIn(f"Gmail ID: {gid}", self.bot.notices()[-1])
+        self.assertEqual(ra.sent_ids.load(ra.SECRETS_DIR), {gid})
+        stored = json.loads(pathlib.Path(ra.path(ra.sent_ids.FILE)).read_text())
+        self.assertEqual(list(stored), [gid], "ids and times only")
+        self.assertEqual(stat.S_IMODE(os.stat(ra.path(ra.sent_ids.FILE)).st_mode), 0o600)
+
     def test_request_chat_is_stored_and_the_notice_follows_it(self):
         with mock.patch.dict(os.environ, {"RA_CHAT_ID": "-1001"}):
             did, dh, text = self.propose()
