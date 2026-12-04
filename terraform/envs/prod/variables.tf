@@ -90,3 +90,62 @@ variable "github_repo" {
   type        = string
   default     = ""
 }
+
+variable "alert_email" {
+  description = "Email for this stack's AWS Budgets alerts (the GPU model box's budget). Same address as envs/account's alert_email, usually. Needed only when gpu_model_enabled."
+  type        = string
+  default     = ""
+}
+
+variable "gpu_model_enabled" {
+  description = "Create the on-demand GPU model box (docs/setup/gpu-model.md). false = no GPU resources at all. Created stopped; turning it on is laptop-only (make apply)."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.gpu_model_enabled || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alert_email))
+    error_message = "gpu_model_enabled needs alert_email (the budget alert goes there)."
+  }
+}
+
+variable "gpu_model_instance_type" {
+  description = "GPU instance type. g6.xlarge = 1 x NVIDIA L4 24 GB ($0.805/h running)."
+  type        = string
+  default     = "g6.xlarge"
+}
+
+variable "gpu_model_availability_zone" {
+  description = "Zone for the GPU box. null = the host's subnet; another zone adds a second public subnet there (when the type isn't offered in the host's zone)."
+  type        = string
+  default     = null
+}
+
+variable "gpu_model_ami_id" {
+  description = "AMI for the GPU box. \"\" = latest Canonical Ubuntu 24.04 x86_64 at first apply."
+  type        = string
+  default     = ""
+}
+
+variable "gpu_model_disk_gb" {
+  description = "GPU box disk (gp3, $0.08/GB-month while the box exists, also when stopped)."
+  type        = number
+  default     = 80
+}
+
+variable "gpu_model_disk_throughput" {
+  description = "GPU box disk throughput, MB/s. 125 included; +$0.04/month per MB/s above."
+  type        = number
+  default     = 125
+}
+
+variable "gpu_model_port" {
+  description = "Model server port on the GPU box; reachable only from the host's security group."
+  type        = number
+  default     = 8000
+}
+
+variable "gpu_model_budget_usd" {
+  description = "Monthly AWS Budgets limit (USD) for the GPU box's instance hours; emails alert_email at 50% and 100%, and on a 100% forecast."
+  type        = number
+  default     = 60
+}

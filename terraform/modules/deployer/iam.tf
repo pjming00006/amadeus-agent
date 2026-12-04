@@ -255,6 +255,14 @@ data "aws_iam_policy_document" "deploy" {
     resources = ["*"]
   }
 
+  # The GPU model box's budget (modules/gpu-model/budget.tf): read only, so a deploy can refresh it.
+  # Creating or changing it is laptop-only, like the box itself.
+  statement {
+    sid       = "ReadProjectBudgets"
+    actions   = ["budgets:ViewBudget", "budgets:ListTagsForResource"]
+    resources = ["arn:aws:budgets::${local.account}:budget/${local.p}-*"]
+  }
+
   # --- IAM: read, and edit policies only on roles that carry the boundary ------
   statement {
     sid = "ReadProjectIam"

@@ -16,7 +16,9 @@ Terraform + host scripts for an always-on agent server on AWS. Read README.md fo
 terraform/bootstrap/        state bucket (local state, run once)
 terraform/modules/<name>/   reusable modules: versions.tf, variables.tf, outputs.tf, files split by concern
 terraform/envs/<env>/       root modules: backend.tf, providers.tf (local.tags), main.tf, variables.tf, outputs.tf
-                            prod = agent host (+ daily DLM snapshots of the data volume) + wake bot; account = account-wide guardrails (budget alerts);
+                            prod = agent host (+ daily DLM snapshots of the data volume) + wake bot (+ optional GPU model
+                            box, modules/gpu-model, off by default; envs/prod/tests: offline `terraform test` plans);
+                            account = account-wide guardrails (budget alerts);
                             deployer = Telegram /deploy (CodeBuild + boundary for prod roles), laptop-only;
                             modules/deployer/deploy_notice.py: the ✅/❌ deploy result message (reads agentctl's
                             RA_DEPLOY restart lines);

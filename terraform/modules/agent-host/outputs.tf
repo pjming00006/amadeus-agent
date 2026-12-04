@@ -25,3 +25,29 @@ output "data_snapshot_policy_id" {
   description = "DLM policy that snapshots the data volume daily (null when data_snapshot_keep = 0)."
   value       = one(aws_dlm_lifecycle_policy.data[*].id)
 }
+
+# Network, for other machines in the same VPC (modules/gpu-model).
+output "vpc_id" {
+  value = aws_vpc.this.id
+}
+
+output "vpc_cidr" {
+  value = aws_vpc.this.cidr_block
+}
+
+output "public_subnet_id" {
+  value = aws_subnet.public.id
+}
+
+output "public_subnet_az" {
+  value = aws_subnet.public.availability_zone
+}
+
+output "public_route_table_id" {
+  value = aws_route_table.public.id
+}
+
+output "security_group_id" {
+  description = "The host's security group (sources of inbound rules on other machines)."
+  value       = aws_security_group.host.id
+}
