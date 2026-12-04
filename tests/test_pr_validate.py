@@ -63,7 +63,6 @@ class ValidateCase(unittest.TestCase):
         self.addCleanup(env.stop)
         for target, name, value in ((dev_jobs, "WORKSPACE", self.tmp / "workspace"),
                                     (dev_jobs, "JOBS_DIR", self.tmp / "jobs"),
-                                    (dev_jobs, "ACTIVE_FILE", self.tmp / "jobs/ACTIVE"),
                                     (dev_jobs, "WORKTREES", self.tmp / "worktrees"),
                                     (pr_sync, "STATE", self.tmp / "pr-sync.json"),
                                     (pr_validate, "STATE", self.tmp / "pr-validate.json"),
@@ -244,7 +243,8 @@ class StatesTest(ValidateCase):
 
     def test_low_memory_while_a_dev_job_runs_waits(self):
         self.open_pr(76, "agent/a-aaaaaa", {"a.txt": "a\n"})
-        (self.tmp / "jobs/ACTIVE").write_text("zzz999")
+        (self.tmp / "jobs/active").mkdir()
+        (self.tmp / "jobs/active/zzz999").write_text("zzz999")
         with mock.patch.object(pr_validate, "mem_available_kb", lambda: 500 * 1024), \
                 mock.patch.object(pr_validate, "WAIT_MAX", 0):
             self.assertFalse(pr_validate.memory_ok())
@@ -256,7 +256,7 @@ class StatesTest(ValidateCase):
         self.assertEqual(ev["reason"], "low_memory")
         with mock.patch.object(pr_validate, "mem_available_kb", lambda: 3000 * 1024):
             self.assertTrue(pr_validate.memory_ok())
-        (self.tmp / "jobs/ACTIVE").unlink()
+        (self.tmp / "jobs/active/zzz999").unlink()
         with mock.patch.object(pr_validate, "mem_available_kb", lambda: 500 * 1024):
             self.assertTrue(pr_validate.memory_ok())  # no dev job: low memory alone doesn't hold it
             self.scan()

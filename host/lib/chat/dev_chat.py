@@ -20,7 +20,8 @@ user), so before using it route() asks Telegram whether the owner is in that cha
   - a group that became a supergroup (Telegram's parameters.migrate_to_chat_id, on getChatMember or on a send):
     follow() points STATE at the new id (title and set_at kept, migrated_at + migrated_from added), writes one
     devchat.migrated trace action (old and new id) and reports it to the Lambda (chat_delivery.report, kind
-    "devchat": activity log); then the new id is checked and used;
+    "devchat": activity log), and chat_titles records the pair (`agent-tasks chats` / --chat); then the new id
+    is checked and used;
   - any other answer (Telegram unreachable, chat not found, bot kicked): unknown, not cached; the dev chat is
     used and chat_delivery handles a chat that's gone.
 Every send to the dev chat goes through deliver(): lib/chat/chat_delivery.py (a migrated group's new id, else the
@@ -34,6 +35,7 @@ import pathlib
 import time
 
 from chat import chat_delivery
+from chat import chat_titles
 import host_config  # same directory
 from tracing import tracing
 from chat.telegram_format import notice
@@ -100,6 +102,7 @@ def follow(old, new, reason=None, report=True):
     """The dev chat `old` became the supergroup `new`: STATE points there (title and set_at kept), one
     devchat.migrated trace action, and (report) the Lambda hears about it (activity log). -> the new id (str)."""
     new = str(new)
+    chat_titles.record_migration(old, new)  # `agent-tasks chats` / --chat fold the old id (a repeat is a no-op)
     try:
         data = json.loads(STATE.read_text())
     except (OSError, ValueError):

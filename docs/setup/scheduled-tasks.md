@@ -37,7 +37,8 @@ them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
 **Topic groups.** Besides the private chat you can use groups with just you and the bot, one per topic (learning,
 reminders, maintenance reports, dev). Each agent turn knows which chat it's in (a `[Chat: private]` or
 `[Chat: group "<title>"]` line), and `agent-tasks chats` lists the chats the bot knows with how many tasks deliver
-to each. If another group fits a task better (a reminder asked for in the dev group, say), or you name one, the
+to each. A group that Telegram upgraded to a supergroup (it gets a new id) is listed once, under its new id, with
+the old one as "was"; its tasks move to the new id on their own. If another group fits a task better (a reminder asked for in the dev group, say), or you name one, the
 agent creates it there with `agent-tasks create … --chat "Reminders"`: the **⏰ New task: confirm?** card arrives in
 that group, not where you asked, and only your Confirm there switches it on (the chat you asked in gets a one-line
 "Confirm card sent to "Reminders""). The bot must already be in that group; say "here is fine" to keep a task where
