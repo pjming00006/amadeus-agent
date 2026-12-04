@@ -174,7 +174,10 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             root_checked (the runner runs only jobs root checks, `ra-turn check job`, once each);
                             lib/devjobs/pr_sync.py: open agent/* PRs that conflict with main -> ONE card at a time (the
                             oldest by ready-for-review time; Sync / Ignore; stale cards edited "Out of date"),
-                            checked on GitHub webhook rescans and at bridge start, never at job end or on a timer)
+                            checked on GitHub webhook rescans and at bridge start, never at job end or on a timer;
+                            lib/devjobs/pr_validate.py: after each scan, `make validate` on main + each clean PR (merge-tree
+                            checkout, one at a time, nice 10, cached per head+main SHA, waits on low memory during a job)
+                            -> ONE silent status message per repo, edited in place; a newly failing PR notifies once)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
