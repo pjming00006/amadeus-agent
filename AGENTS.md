@@ -63,6 +63,10 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
+host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
+                            PRs instead; a guardrail, not a security boundary); install-pre-push.sh puts it in a clone
+                            as the agent (agentctl clone, and every agentctl install for root's repo list), keeps
+                            another pre-push as pre-push.local, holds EXEMPT (repos that push main on purpose)
 host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspace/remote-agent-memory (push, never
                             force; secret-looking files held back); systemd/remote-agent-memory-backup.timer, no LLM;
                             seeds README.md from agent-memory-readme.md (memory format + boundary, any agent CLI)
