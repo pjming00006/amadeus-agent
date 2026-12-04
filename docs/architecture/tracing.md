@@ -89,7 +89,8 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   `drive.trash`, `drive.share_request`, `drive.link_request`, `drive.share` / `drive.link` (an approved request
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
-  writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
+  writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `chats.migrated` (tool
+  `chat_titles`: the host recorded a group's supergroup migration, meta `old` and `new` chat ids, once per pair); `devchat.set`,
   `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`), `devchat.migrated` (tool `bridge`: the
   dev chat's group became a supergroup; meta `old`, `new`: the chat ids); `overview.refresh` (tool `bridge`,
   the pinned overview: meta `mode` `create` / `edit` / `recreate` / `unchanged` and `waiting`, `running`, `queued`,
