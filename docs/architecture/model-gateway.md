@@ -128,7 +128,8 @@ Metadata only, into the host's tracing ([tracing.md](tracing.md)): `/srv/agent/t
 - Egress refusals are events too: `{"type": "egress", "writer": "gateway-egress", "outcome": "refused",
   "host": "...", "reason": "not_listed" | "not_public" | ...}`. Allowed connections only go to the journal.
 - `trace_id` is the harness's `x-ra-trace-id` header, when it's a valid id.
-- The trace warehouse (`agentctl traces`) doesn't read `models/` yet; the evaluation (PR 6) adds it.
+- The trace warehouse (`agentctl traces`) doesn't read `models/` yet; the LLM evaluation reads it directly by
+  trace id ([llm-eval.md](llm-eval.md)).
 
 #### Memory
 
