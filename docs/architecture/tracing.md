@@ -90,7 +90,8 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   carried out), `drive.share_discard`, `drive.discard`, `drive.list_pending`; `tg.send_file`;
   `tasks.create`, `tasks.followup`, `tasks.list`, `tasks.cancel`, `tasks.chats`, `tasks.move` (tool `agent-tasks`,
   writer `agent`; refused before the Lambda: reason `read_only`, `followup` or `no_chat`); `devchat.set`,
-  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`); `overview.refresh` (tool `bridge`,
+  `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`), `devchat.migrated` (tool `bridge`: the
+  dev chat's group became a supergroup; meta `old`, `new`: the chat ids); `overview.refresh` (tool `bridge`,
   the pinned overview: meta `mode` `create` / `edit` / `recreate` / `unchanged` and `waiting`, `running`, `queued`,
   `due` counts; reason `partial` when a source failed, `error` with `edit_failed`, `send_failed` or the exception's
   class), `overview.on`, `overview.off` (reason `unpin_failed`), `overview.set` (refused: `bad_option`);
@@ -117,7 +118,7 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`; agent-tasks: `task` (id), `tasks`, `chats` (counts);
-  devchat: `replaced`; dev_job: `job_id`, `round`, `attempt`, `exit_code`, `duration_ms` (check), `source`,
+  devchat: `replaced`, `old`/`new` (migrated); dev_job: `job_id`, `round`, `attempt`, `exit_code`, `duration_ms` (check), `source`,
   `verdict` (verdict).
 
 **Tool event** (`type: "tool"`), one per tool call, in `tools/`: finished, denied, or given up on:
