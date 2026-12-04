@@ -49,8 +49,8 @@ Titles: tasks created before chat_title was kept show a group's id; list, /tasks
 (with_titles: once per chat per call, nothing written). `agent-tasks chats` (chats_request) lists the chats the bot
 knows: the owner's private chat, every chat a task delivers to and the groups the host has seen the owner use, each
 with its title and task count. Each group is checked with getChat: "reachable" only when Telegram answers with the
-chat; a group that became a supergroup (getChat refuses with migrate_to_chat_id) is folded into its new id, the old
-id under "was". Telegram's own migrate service message (handler.py -> chat_migrated) moves that group's tasks to
+chat; a group that became a supergroup (migrate_to_chat_id on getChat's refusal, or, for a basic group getChat still
+answers, on getChatMember's: migrated_to) is folded into its new id, the old id under "was". Telegram's own migrate service message (handler.py -> chat_migrated) moves that group's tasks to
 the new id at once, after getChat confirms it; tasks it missed move on their next delivery (chat_gone_request).
 
 Moving a task (`agent-tasks move ID`, move_request): the destination is always the chat the request came from (the
@@ -857,10 +857,10 @@ def chat_gone_request(req):
         if t is not None and str(t.get("chat_id")) != chat:
             raise ValueError(f"task {rid} doesn't deliver to chat {chat}")
     answer = h.telegram_answer("getChat", chat_id=int(chat))
-    refused = isinstance(answer, dict) and not answer.get("ok")
-    new = (answer.get("parameters") or {}).get("migrate_to_chat_id") if refused else None
+    new = migrated_to(chat, answer)  # a getChat or getChatMember refusal naming the supergroup
+    refused = isinstance(answer, dict) and not answer.get("ok") or bool(new)
     details = {"chat": chat, "reason": " ".join(str(req.get("reason") or "").split())[:160] or None,
-               "telegram": answer.get("description") if refused else None}
+               "telegram": answer.get("description") if refused and not answer.get("ok") else None}
     summary = (t or {}).get("summary") or ""
     if new and t is not None:
         retarget(rid, t, new)
@@ -990,18 +990,36 @@ def handle_move_callback(cq, verb, task_id):
     return h.append_result(chat_id, msg, result) if chat_id else h.http(200, "ok")
 
 
+def migrated_to(chat_id, answer):
+    """A group that became a supergroup -> the new id (str), else None. answer: getChat's on chat_id. Telegram's
+    parameters.migrate_to_chat_id on a getChat refusal, or, when getChat still answers for a basic group (type
+    "group" or none), on getChatMember's refusal for an allowlisted user: the one call seen to carry it live
+    (2026-12-04, the dev chat). Whether getChat refuses an old group is unverified."""
+    if not isinstance(answer, dict):
+        return None
+    if not answer.get("ok"):
+        new = (answer.get("parameters") or {}).get("migrate_to_chat_id")
+    elif (answer.get("result") or {}).get("type") not in (None, "group") or not h.ALLOWED_USER_IDS:
+        return None
+    else:
+        r = h.telegram_answer("getChatMember", chat_id=int(chat_id), user_id=int(sorted(h.ALLOWED_USER_IDS)[0]))
+        new = (r.get("parameters") or {}).get("migrate_to_chat_id") \
+            if isinstance(r, dict) and not r.get("ok") else None
+    return str(new) if new and str(new) != str(chat_id) else None
+
+
 def chat_state(chat_id):
     """getChat on a group -> (title or None, reachable, new id or None). reachable: True when Telegram answers
-    with the chat, False when it refuses (gone, or a group that became a supergroup: then the new id, from
-    parameters.migrate_to_chat_id), None when Telegram couldn't be reached."""
+    with the chat, False when it refuses or the group became a supergroup (then the new id, migrated_to()),
+    None when Telegram couldn't be reached."""
     r = h.telegram_answer("getChat", chat_id=int(chat_id))
     if not isinstance(r, dict):
         return None, None, None
+    new = migrated_to(chat_id, r)
     if r.get("ok"):
         title = (r.get("result") or {}).get("title")
-        return (shorten(" ".join(str(title).split()), 64) if title else None), True, None
-    new = (r.get("parameters") or {}).get("migrate_to_chat_id")
-    return None, False, (str(new) if new and str(new) != str(chat_id) else None)
+        return (shorten(" ".join(str(title).split()), 64) if title else None), not new, new
+    return None, False, new
 
 
 def chats_request(req):
@@ -1048,21 +1066,25 @@ def chats_request(req):
 
 def chat_migrated(msg):
     """Telegram's service message for a group that became a supergroup (webhook "message" with
-    migrate_to_chat_id in the old group, migrate_from_chat_id in the new one; both may come). getChat on the old
-    id must say the same new id; then every live task delivering to the old id moves there (retarget, as
-    chat_gone_request does on delivery), one move_chat activity event each (actor system). Nothing else."""
+    migrate_to_chat_id in the old group, migrate_from_chat_id in the new one; both may come). Telegram must name
+    the same new id for the old one (migrated_to: getChat, else getChatMember); then every live task delivering to
+    the old id moves there (retarget, as chat_gone_request does on delivery), one move_chat activity event each
+    (actor system). Not confirmed: one move_chat "refused" event per such task (reason "not confirmed"), nothing
+    moves. No task on the old id: nothing is asked or recorded."""
     chat = (msg.get("chat") or {}).get("id")
     old, new = (chat, msg.get("migrate_to_chat_id")) if msg.get("migrate_to_chat_id") else \
         (msg.get("migrate_from_chat_id"), chat)
     if not (isinstance(old, int) and isinstance(new, int) and old < 0 and new < 0 and old != new):
         return []
-    if chat_state(old)[2] != str(new):
-        print(f"migration {old} -> {new} not confirmed by getChat; nothing moved")
+    here = [(s, t) for s, t in live(list_all()) if str(t.get("chat_id")) == str(old)]  # live(): not finished ones
+    if here and chat_state(old)[2] != str(new):
+        print(f"migration {old} -> {new} not confirmed by Telegram; nothing moved")
+        for s, t in here:
+            activity.record("followup" if is_followup(s, t) else "task", "move_chat", "refused", s["Name"], "system",
+                            t.get("summary") or "", {"chat": str(old), "to": str(new), "reason": "not confirmed"})
         return []
     moved = []
-    for s, t in live(list_all()):
-        if str(t.get("chat_id")) != str(old):
-            continue  # live(): finished follow-ups stay where they were
+    for s, t in here:
         rid = s["Name"]
         retarget(rid, t, new)
         activity.record("followup" if is_followup(s, t) else "task", "move_chat", "done", rid, "system",

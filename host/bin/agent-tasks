@@ -156,18 +156,29 @@ def match_chat(value, chats, user_id="", migrated=None):
 
 
 def learn_migrations(chats, migrated=None):
-    """The Lambda's chats list -> chat_titles keeps each folded old id ("was"), and an old id the host knows as
-    migrated is marked: reachable false, migrated_to (an older Lambda listed it as its own chat)."""
-    migrated = chat_titles.migrations() if migrated is None else migrated
+    """The Lambda's chats list -> chat_titles keeps each folded old id ("was"); then an old id the host knows as
+    migrated (an older Lambda, or a pair only the host saw) is folded into its new id when that is listed too
+    (tasks, task_ids, "was"), else marked reachable false + migrated_to. -> the list to print."""
     for c in chats:
-        if not isinstance(c, dict):
+        if isinstance(c, dict):
+            for old in c.get("was") or []:
+                chat_titles.record_migration(old, c.get("chat_id"))
+    migrated = chat_titles.migrations() if migrated is None else migrated
+    by_id = {str(c.get("chat_id")): c for c in chats if isinstance(c, dict)}
+    out = []
+    for c in chats:
+        new = migrated.get(str(c.get("chat_id"))) if isinstance(c, dict) else None
+        into = by_id.get(new) if new else None
+        if into is not None and into is not c:
+            into["tasks"] = int(into.get("tasks") or 0) + int(c.get("tasks") or 0)
+            into["task_ids"] = [*(into.get("task_ids") or []), *(c.get("task_ids") or [])]
+            into["was"] = list(dict.fromkeys([*(str(x) for x in into.get("was") or []), str(c["chat_id"]),
+                                              *(str(x) for x in c.get("was") or [])]))
             continue
-        for old in c.get("was") or []:
-            chat_titles.record_migration(old, c.get("chat_id"))
-        new = migrated.get(str(c.get("chat_id")))
         if new:
             c.update(reachable=False, migrated_to=new)
-    return chats
+        out.append(c)
+    return out
 
 
 def resolve_target(value, cfg, user_id):
@@ -295,7 +306,7 @@ def main():
     if req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
         out["note"] = f"Confirm card sent to {target['label']}"
     if a.action == "chats" and isinstance(out, dict):
-        learn_migrations(out.get("chats") or [])
+        out["chats"] = learn_migrations(out.get("chats") or [])
         for c in out.get("chats") or []:
             if isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or ""):
                 c["current"] = True

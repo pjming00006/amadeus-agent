@@ -13,9 +13,10 @@ per group every few hours; a failed lookup keeps the cached title. The same file
 has seen (known()), which `agent-tasks chats` hands to the Lambda. The file is the agent user's (the bridge runs as
 it), so nothing here is trusted for delivery: it's context and a hint only.
 
-Migrations: a group that became a supergroup gets a new id (-100…). When the host learns it (getChat here, or a
-send refused with Telegram's parameters.migrate_to_chat_id in lib/chat/chat_delivery.py, or the Lambda's
-`agent-tasks chats` answer folding an old id under "was"), record_migration() keeps "migrated_to" (+
+Migrations: a group that became a supergroup gets a new id (-100…). When the host learns it (getChat here, a send
+refused with Telegram's parameters.migrate_to_chat_id in lib/chat/chat_delivery.py, the dev chat's getChatMember
+refusal in lib/chat/dev_chat.py follow(), or the Lambda's `agent-tasks chats` answer folding an old id under
+"was"), record_migration() keeps "migrated_to" (+
 "migrated_at") on the old entry and gives the new id the old title. known() then leaves the old id out and
 migrations() maps old -> new for `agent-tasks --chat`. One chats.migrated trace action per new pair.
 """
