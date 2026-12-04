@@ -1,15 +1,16 @@
 """The owner's emoji reactions to the bot's messages (Telegram message_reaction), for the chat bridge.
 
-The wake-bot Lambda queues the owner's reactions in their private chat (handle_reaction in its handler.py)
-as {"chat_id", "user_id", "reaction": {"message_id", "emoji": [labels now], "old": [labels before], "date"}},
+The wake-bot Lambda queues the owner's reactions in their private chat or a group (handle_reaction in its
+handler.py; Telegram sends group reactions only while the bot is an administrator there) as
+{"chat_id", "user_id", "reaction": {"message_id", "emoji": [labels now], "old": [labels before], "date"}},
 without waking the host. The bridge's main thread stores them here (note): no turn, no reply. The next chat
 turn of the reacted message's conversation gets one context line per reaction in front of its prompt (take,
 with_lines), e.g.
 
     [owner reacted 👍 to your message from 19:24: "Booked the 9:10 flight to Kyoto, seat 32A…"]
 
-Which conversation: the message index (lib/chat/conversations.py "msgs", which keeps the start of each bot reply).
-A message whose conversation is gone goes to the current one (with its excerpt); a message that isn't indexed
+Which conversation: that chat's message index (lib/chat/conversations.py "msgs", which keeps the start of each
+bot reply). A message whose conversation is gone goes to the current one (with its excerpt); a message that isn't indexed
 (a notice, a button message, older than the index) is dropped quietly.
 
 Chat state "reactions": pending, oldest first: [{"mid", "conv_id", "emoji": [..], "removed": bool,
