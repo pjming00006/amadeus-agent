@@ -63,6 +63,13 @@ closed, or `main` moved) is edited to **🗑 Out of date** with the reason and l
 card queues nothing. A PR with a job queued or running holds the queue until its job is done. Taps are owner-only
 and go to the activity log.
 
+**Pre-merge checks.** On the same events, the host runs `make validate` on `main` + each clean agent PR (the
+merge result) and keeps one silent **🛠 Pre-merge checks** message per repo in the dev chat, edited in place:
+`#76 ✅ validate passed on main 4a1b28c`, `#77 ❌ failed: <first failing test>`, `⏳ running`, `⚠️ conflicts
+(see Sync card)`. It re-runs when `main` or the PR moves, never twice for the same pair. A PR that starts failing
+also sends one normal message. Merging stays yours on GitHub
+([details](../architecture/dev-jobs.md#background-dev-jobs)).
+
 Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the
 webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` for a new one) and prints what to
 enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`<wake URL>/github`), content type
@@ -75,7 +82,7 @@ allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (defa
 | `/jobs` | queued, running and recent jobs |
 | `/job ID` | details and the log tail |
 | `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
-| `/devchat here` | (in a group) all dev-job messages go there: progress and results, PR sync cards, failed-job checks |
+| `/devchat here` | (in a group) all dev-job messages go there: progress and results, PR sync cards, pre-merge checks, failed-job checks |
 | `/devchat off` | back to the default: each job's messages go to the chat it was started from |
 | `/devchat` | shows the current dev chat |
 

@@ -45,7 +45,9 @@ WAKE_GAP; when limited, or the conversation can't be resumed, the line just wait
 turn can't approve anything: approvals are only the owner's taps.
 
 State (DONE, the agent user's): {"local", "remote": epoch read up to, "seen": {event: epoch},
-"reqs": {key: request}, "wakes": [[epoch, conv_id]]}; a first run starts from now (no old backlog).
+"reqs": {key: request}, "wakes": [[epoch, conv_id]], "elsewhere": [digest items]}; a first run starts from now
+(no old backlog). Every new event read here also goes to lib/chat/chat_elsewhere.py's note(): the "[Elsewhere
+since …]" line other conversations get.
 """
 
 import json
@@ -58,6 +60,7 @@ import unicodedata
 from datetime import datetime, timezone
 
 import accounts  # same directory
+from chat import chat_elsewhere
 from chat import chat_reactions
 from chat import conversations
 import host_config  # same directory
@@ -177,9 +180,22 @@ def reason_of(ev):
     return conversations.excerpt(why, 60) if why and ev["outcome"] in ("failed", "refused") else None
 
 
+def event_id(ev):
+    return "|".join(str(ev.get(k)) for k in ("ts", "source", "action", "request_id", "outcome", "actor"))
+
+
+def origin_for(st, ev):
+    """Where an event's request came from: the agent's own event says so; the owner's tap takes its request's
+    origin (st["reqs"]). -> {"conv", "chat"} or None."""
+    if ev["actor"] == "agent":
+        return origin_of(ev["details"])
+    req = st["reqs"].get(f"{ev['source']}:{ev['request_id']}") if ev["request_id"] else None
+    return {k: req.get(k) for k in ("conv", "chat")} if isinstance(req, dict) else None
+
+
 def ingest(st, ev):
     """Note one event. -> [(request key, request, wake?)] for each line to (re)attach, usually none."""
-    eid = "|".join(str(ev.get(k)) for k in ("ts", "source", "action", "request_id", "outcome", "actor"))
+    eid = event_id(ev)
     if eid in st["seen"]:
         return []
     at = epoch(ev["ts"])
@@ -385,6 +401,7 @@ def apply(bridge, st, events, now):
     """Attach each event's line to its conversation; queue the turns asked for. -> lines attached (count)."""
     wakes, kept = [], 0
     for ev in events:
+        new, shown = event_id(ev) not in st["seen"], []
         for key, req, wake in ingest(st, ev):
             with bridge.lock:
                 where = target(bridge, req)
@@ -395,9 +412,12 @@ def apply(bridge, st, events, now):
                                         line_of(req, bridge.tb.TIMEZONE, now), now)
                 bridge.tb.save_state(bridge.state)
             kept += 1
+            shown.append(where[1])
             log(f"decisions: {key} {req['parts'][-1][1]}: kept for conversation {where[1]}")
             if wake:
                 wakes.append((where, key))
+        if new:  # the other conversations' digest (lib/chat/chat_elsewhere.py): never raises
+            chat_elsewhere.note(st, ev, origin_for(st, ev), shown, epoch(ev["ts"]), now)
     for where, key in wakes:
         queue_wake(bridge, st, where, key, now)
     if events:

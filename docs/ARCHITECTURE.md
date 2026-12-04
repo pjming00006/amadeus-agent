@@ -37,6 +37,7 @@ unrelated changes don't edit the same file.
   - [Replies and quotes](architecture/telegram.md#replies-and-quotes)
   - [Emoji reactions](architecture/telegram.md#emoji-reactions)
   - [Owner decisions reach the agent](architecture/telegram.md#owner-decisions-reach-the-agent)
+  - [What happened elsewhere](architecture/telegram.md#what-happened-elsewhere)
   - [Conversations (reply-to-switch)](architecture/telegram.md#conversations-reply-to-switch)
   - [Idle-conversation notice](architecture/telegram.md#idle-conversation-notice)
   - [How agent replies look (Markdown → Telegram HTML)](architecture/telegram.md#how-agent-replies-look-markdown--telegram-html)

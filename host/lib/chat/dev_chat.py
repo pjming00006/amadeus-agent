@@ -5,7 +5,8 @@
   /devchat         shows the current setting
 
 What goes there when it's set (target() / send()): job progress and results (lib/devjobs/dev_jobs.py Runner and the
-worker's restart notice), PR conflicts cards (lib/devjobs/pr_sync.py, after each job and at bridge start) and the
+worker's restart notice), PR conflicts cards (lib/devjobs/pr_sync.py, after each job and at bridge start), the
+pre-merge check status (lib/devjobs/pr_validate.py) and the
 failed-job investigation turn (lib/devjobs/job_failures.py). Telegram /deploy results don't: the deploy build reads
 neither this host's files nor a parameter the wake bot could write, so they still go to the chat /deploy was sent
 from (send /deploy in the dev chat to get them there).

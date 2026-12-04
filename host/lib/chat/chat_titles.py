@@ -82,6 +82,13 @@ def title_of(chat_id, now=None, tg=None):
         return title
 
 
+def cached_title(chat_id):
+    """A group's title from the cache only (no getChat, no write), else None: for lines about other chats
+    (lib/chat/chat_elsewhere.py)."""
+    entry = _load().get(str(chat_id or ""))
+    return clean(entry.get("title")) if isinstance(entry, dict) else None
+
+
 def label(chat_id, now=None, tg=None):
     """'private', 'group "Dev"' or 'group -100…' ('' for no chat)."""
     cid = str(chat_id or "")
