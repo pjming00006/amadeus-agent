@@ -14,6 +14,9 @@ Files (one JSON object per line, file name = the America/Los_Angeles date):
                                               (providers/claude/tool_hook.py, providers/codex/tool_trace.py
                                               build them with tool_event() below), denied and unfinished
                                               calls included; tools/.pending holds Claude's start markers
+  /srv/agent/traces/models/YYYY-MM-DD.jsonl   written by the model gateway (lib/gateway/gateway_hooks.py, egress.py;
+                                              root:ra-gateway 2775): one model_call event per request, egress
+                                              refusals
 
 Metadata only, never content: no message text, email bodies, subjects, file names or full addresses.
 Writing an event never raises: a failure prints one warning to stderr.
@@ -649,7 +652,7 @@ def _prune_dir(fd, label, old, removed):
 
 
 def prune(base=None, keep_days=KEEP_DAYS, today=None):
-    """Delete <base>/{turns,actions,tools}/YYYY-MM-DD.jsonl older than keep_days (by the name's date),
+    """Delete <base>/{turns,actions,tools,models}/YYYY-MM-DD.jsonl older than keep_days (by the name's date),
     and start markers in tools/.pending older than a day (`flush-pending`, run as the agent first, has
     already turned them into "unfinished" events; these are the ones it couldn't).
     Returns the removed paths. Other files, symlinks and anything reached through a symlink are left alone."""
@@ -672,7 +675,7 @@ def prune(base=None, keep_days=KEEP_DAYS, today=None):
     if base_fd is None:
         return removed
     try:
-        for kind in ("turns", "actions", "tools"):
+        for kind in ("turns", "actions", "tools", "models"):
             fd = _open_dir(kind, base_fd)
             if fd is None:
                 continue

@@ -41,10 +41,11 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 | `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, PR sync/validate, tg-send, agent-tasks, the pre-push guard (agent user) | `turn` events; the agent side's `action` events (`writer: "agent"`): tg-send, agent-tasks, the bridge's commands and housekeeping, the dev-job runner, PR sync/validate, refused pushes (list below) |
 | `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github, ra-turn, ra-homeline (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
+| `/srv/agent/traces/models/` | root:ra-gateway 2775, files 0644 | the model gateway (LiteLLM hooks, its egress proxy) | `model_call` events, one per request (refusals too), and egress refusals; metadata only ([model-gateway.md](model-gateway.md#logging-tracing)) |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
 Kept 90 days: `agentctl idle-check` (every 5 min) and `agentctl install` delete daily files whose date is older
-(`tracing.py prune`, all three directories), and start markers in `tools/.pending/` older than a day. Before
+(`tracing.py prune`, all four directories), and start markers in `tools/.pending/` older than a day. Before
 that, the same two run `tracing.py flush-pending` as the agent: markers older than 6 h become `unfinished` tool
 events, so a call is never dropped silently (root's prune only deletes, it never writes into agent dirs). Prune
 runs as root on agent-owned dirs, so it opens each directory with `O_NOFOLLOW` and works only fd-relative

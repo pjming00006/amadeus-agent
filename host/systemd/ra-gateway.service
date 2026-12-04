@@ -1,0 +1,68 @@
+# The model gateway: LiteLLM proxy on 127.0.0.1:39200 (docs/architecture/model-gateway.md). Installed by
+# host/lib/gateway/model_gateway.py install (from agentctl install) when agent_settings.model_gateway is "on";
+# its drop-in ra-gateway.service.d/50-gateway.conf sets ExecStart (the pinned venv) and the self-hosted
+# backends' addresses.
+[Unit]
+Description=remote-agent model gateway (LiteLLM, 127.0.0.1 only)
+After=network-online.target ra-gateway-egress.service
+Wants=network-online.target ra-gateway-egress.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ra-gateway
+Group=ra-gateway
+# The backends' keys, the master key and the client key: root-only file, read by systemd as root.
+EnvironmentFile=/srv/agent/secrets/model-gateway/gateway.env
+Environment=PYTHONPATH=@RA_ROOT@/lib/gateway
+Environment=HOME=/tmp XDG_CACHE_HOME=/tmp/cache
+# Nothing phones home, nothing is fetched at start (cost map, blog, beta headers...), no telemetry, no UI.
+Environment=LITELLM_OFFLINE_MODE=true LITELLM_LOCAL_MODEL_COST_MAP=true LITELLM_TELEMETRY_DISABLED=true
+Environment=DISABLE_ADMIN_UI=true NO_DOCS=true NO_REDOC=true LITELLM_LOG=ERROR HF_HUB_OFFLINE=1
+# Hosted APIs only through the egress proxy (ra-gateway-egress.service, a hostname allowlist).
+Environment=HTTPS_PROXY=http://127.0.0.1:39201 HTTP_PROXY=http://127.0.0.1:39201
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+
+# Measured ~580 MB RSS (one worker, idle and after a few calls; docs/architecture/model-gateway.md "Memory").
+# Swap stays allowed: idle pages of a rarely used gateway may go there on this 4 GB box.
+MemoryHigh=750M
+MemoryMax=900M
+TasksMax=128
+CPUWeight=50
+
+# Third-party code: no network but loopback (+ the drop-in's IPAddressAllow= for self-hosted backends),
+# none of the host's data (only its own trace dir), no privileges, no writable disk.
+IPAddressDeny=any
+IPAddressAllow=localhost
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+TemporaryFileSystem=/srv/agent:ro
+BindPaths=/srv/agent/traces/models
+InaccessiblePaths=-/etc/remote-agent -/opt/remote-agent.old -/opt/remote-agent.bad -/opt/ra-mcp
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

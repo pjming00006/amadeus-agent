@@ -1,0 +1,5 @@
+{
+  "_doc": "The model gateway's LiteLLM pin (docs/architecture/model-gateway.md \"Supply chain\": read it before a bump). Lock: scripts/mcp-lock.sh gateway -> requirements.txt (hash-locked, wheels only, minus omit). omit: litellm-proxy only ships a prebuilt binary for LiteLLM's opt-in Rust forwarding mode, never run here.",
+  "requirement": "litellm[proxy]==1.112.1",
+  "omit": ["litellm-proxy"]
+}
