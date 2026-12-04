@@ -4,7 +4,7 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 An optional, normally stopped GPU instance for a self-hosted open-weight model. It is layer 1 of three:
 the model server on this box, a model gateway on the host ([model-gateway.md](model-gateway.md)), and an agent
-provider that talks to the gateway (later). This page covers the infrastructure (`terraform/modules/gpu-model`)
+provider that talks to the gateway ([local-provider.md](local-provider.md)). This page covers the infrastructure (`terraform/modules/gpu-model`)
 and how the host wakes and stops the box (`ra-gpu`); what runs on it: [gpu-model-server.md](gpu-model-server.md).
 
 **Off by default.** `gpu_model_enabled = false` (envs/prod) creates nothing: no instance, disk, role,
@@ -46,8 +46,8 @@ any agent turn (or a prompt injection) start a $0.805/h machine. They are **not*
 
 Instead the wake bot Lambda, which already starts and stops the host, may also start and stop this one
 instance (`gpu_instance_id` in `modules/wake-bot`, inside the existing boundary's Project-tag rule), and only on
-a request root signed: the root-owned `ra-gpu` (below). The owner can still start it with
-`aws ec2 start-instances` from the laptop.
+a request root signed: the root-owned `ra-gpu` (below). The owner can still start it from the laptop with
+`make gpu-start` ([setup guide](../setup/gpu-model.md)).
 
 ### Wake and stop (ra-gpu)
 
@@ -95,21 +95,27 @@ flowchart LR
 
 #### The local-model turn hook (contract for the provider)
 
-A provider whose agent runs on the self-hosted model (the later `local` provider) prints `local-model` in its
-`provider_features` (the word isn't an `/agent` column). Then, before every bridge turn of that agent (chat,
-scheduled task, follow-up, mail turn, job investigation: all go through `telegram_bridge.run_agent`),
-`lib/chat/gpu_wake.py`:
+A provider whose agent runs on the self-hosted model prints `local-model` in its `provider_features` (the word
+isn't an `/agent` column). The `local` provider ([local-provider.md](local-provider.md)) prints it exactly while
+its alias is self-hosted (`local-qwen`, from the gateway client file's `self_hosted` list; not `luna`). Then,
+before every bridge turn of that agent (chat, scheduled task, follow-up, mail turn, job investigation: all go
+through `telegram_bridge.run_agent`), `lib/chat/gpu_wake.py`:
 
-1. It runs `sudo -n ra-gpu status --json`. Healthy, no box or no answer: the turn runs as usual.
+1. It runs `sudo -n ra-gpu status --json`. Healthy or no box: the turn runs with `RA_GPU_READY=1`. No answer
+   (no ra-gpu, an error): the turn runs without it, and the provider wakes the box itself (below).
 2. Otherwise it sends the turn's chat one notice, `🧠 Local model warming up` / `About 3 minutes; the reply
    follows.`, and runs `sudo -n ra-gpu start --wait --timeout 8 --json`.
-3. Healthy: the turn runs, with `RA_GPU_READY=1` in provider_chat's environment. Not healthy: the turn doesn't
-   run; its reply is one plain line, `The local model didn't start: <why>.` (turn outcome `error`, reason
-   `gpu_unavailable`, where the provider PR's fallback to Claude can hook in). The bridge writes the action
-   `bridge.gpu_wake` (result, waited ms).
+3. Healthy: the turn runs, with `RA_GPU_READY=1` in provider_chat's environment, so the provider doesn't wake it
+   a second time. Not healthy: the provider isn't called; the bridge answers as provider_chat does when its
+   model is down, `"unavailable": "the GPU box didn't start: <why>"` (turn outcome `error`, reason
+   `unavailable`, the same as the provider's own fallback). The message goes to the configured `chat_fallback`
+   with the one line from [local-provider.md](local-provider.md#fallback-when-the-model-is-unavailable), in
+   chats, scheduled tasks, follow-ups and mail turns alike. The bridge writes the action `bridge.gpu_wake`
+   (result, waited ms) either way.
 
 Outside the bridge (dev jobs, Remote Control) there is no notice: provider_chat runs `sudo -n ra-gpu start
---wait` itself before it calls the gateway, unless `RA_GPU_READY=1` (one status call when already healthy).
+--wait` itself before it calls the gateway, unless `RA_GPU_READY=1` (one status call when already healthy). Its
+failure says the same `the GPU box didn't start: …` and falls back the same way.
 
 #### Not verified (no GPU or AWS here)
 

@@ -104,7 +104,8 @@ host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/job
                             turn, first line of a chat turn (digest fed by chat_decisions' reads + job records; ids only)
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat/gpu_wake.py        before a turn of an agent whose provider_features says "local-model": `sudo ra-gpu
-                            status`, one warming-up notice, `sudo ra-gpu start --wait`, or a plain failure line
+                            status`, one warming-up notice, `sudo ra-gpu start --wait` (then RA_GPU_READY=1), or
+                            "unavailable" (the same fallback as provider_chat's)
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick

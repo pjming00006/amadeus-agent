@@ -67,7 +67,7 @@ Why a forged message or button can't create anything: [docs/ARCHITECTURE.md, "Ne
    `terraform.tfvars`), then the host gets `sudo ra-repo` and the agent learns about it.
 5. Test: ask the agent for a throwaway repo, tap Create, check it's private on GitHub, then delete it yourself.
 
-Revoke: delete the token on GitHub (and `aws ssm delete-parameter --name /<name>-wake/secrets/github-repo-admin-token`);
+Revoke: delete the token on GitHub (and `.venv/bin/aws --region us-west-2 ssm delete-parameter --name /<name>-wake/secrets/github-repo-admin-token`);
 requests then fail with "hasn't stored the admin token". Remove a repo's access: its Settings → Deploy keys.
 
 ### GitHub PR status (ra-github)

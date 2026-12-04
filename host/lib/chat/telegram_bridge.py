@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """Telegram chat bridge (runs on the host as the agent user, via systemd).
 
-Long-polls the SQS queue that the wake-bot Lambda fills with Telegram messages,
-runs the chosen agent headless, and replies through the Bot API. Outbound
-traffic only; no inbound ports.
+Long-polls the SQS queue that the wake-bot Lambda fills with Telegram messages, runs the chosen agent headless,
+and replies through the Bot API. Outbound traffic only; no inbound ports.
 
-Each Telegram chat has its own agent (any provider whose provider.sh defines provider_chat),
-account (main | alt, lib/accounts.py) and conversation ID, so follow-up messages continue
-the same conversation until /new. Chats are independent: one can talk to claude/personal while
-another talks to claude/work. /new [agent] [account] picks both (lib/chat/chat_selection.py).
+Each Telegram chat has its own agent (any provider whose provider.sh defines provider_chat), account (main |
+alt, lib/accounts.py) and conversation ID, so follow-up messages continue the same conversation until /new. Chats
+are independent: one can talk to claude/personal while another talks to claude/work. /new [agent] [account] picks
+both (lib/chat/chat_selection.py).
 
-Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob, /overview ...) are
-answered straight away, even while an agent turn runs; /new also throws away the
-chat's unfinished turn. Agent work runs on MAX_TURNS worker threads: different chats run at the same
-time, one chat's turns stay in message order, one at a time (see "Main loop" below). Every message to
-an agent starts with a fresh "[Now: …]" line.
+Slash commands (COMMANDS: /new, /agent, /host, /usage, /jobs, /job, /stopjob, /overview ...) are answered straight
+away, even while an agent turn runs; /new also throws away the chat's unfinished turn. Agent work runs on MAX_TURNS
+worker threads: different chats run at the same time, one chat's turns stay in message order, one at a time (see
+"Main loop" below). Every message to an agent starts with a fresh "[Now: …]" line.
 
-Scheduled tasks arrive on the same queue with a "task" field; each run gets a
-fresh conversation and the reply is labeled with the task. Agent "auto" means the
-default agent at run time; if the agent hits its usage limit, the fallback runs it.
+Scheduled tasks arrive on the same queue with a "task" field; each run gets a fresh conversation and the reply is
+labeled with the task. Agent "auto" means the default agent at run time; if the agent hits its usage limit, the
+fallback runs it.
 The run gets RA_TASK_KIND (task | followup: agent-tasks refuses a follow-up from a follow-up's
 run, so they can't chain). A run whose whole reply is NO_UPDATE sends nothing (logged only):
 "nothing changed" for follow-ups and tasks that report only changes.
@@ -28,35 +26,29 @@ A failed dev job: lib/devjobs/job_failures.py queues one investigation turn; own
 
 Pinned overview (lib/chat/overview.py): one silent, pinned message in the owner's private chat (what waits for
 their tap, dev jobs, tasks due), edited on change from the main loop's tick; /overview on|off.
+Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task queued/finished, the owner
+active), so `agentctl idle-check` can stop the host after task_idle_stop_minutes when a task was the last thing.
 
-Idle marker: the bridge keeps lib/idle_stop.py's "last turn" marker up to date (a task
-queued/finished, the owner active), so `agentctl idle-check` can stop the host after
-task_idle_stop_minutes when a scheduled task was the last thing that happened.
-
-Usage-limit fallback: each chat keeps its last HISTORY_MAX messages (truncated) in
-the state file. When an agent's reply says "limited", and agent_settings.chat_fallback
-names a provider that can chat and is logged in, the bridge offers "Continue with
-<fallback>" / "Wait" buttons. The tap reaches the wake-bot Lambda, which queues a
-{"command": "fallback", "agent": ...} message; the bridge then starts a new
-conversation with that agent, hands over the history (labeled as context) plus the
-unanswered message, and answers. /new <agent> switches back.
+Usage-limit fallback: each chat keeps its last HISTORY_MAX messages (truncated) in the state file. When an agent's
+reply says "limited", and agent_settings.chat_fallback names a provider that can chat and is logged in, the bridge
+offers "Continue with <fallback>" / "Wait" buttons. The tap reaches the wake-bot Lambda, which queues a {"command":
+"fallback", "agent": ...} message; the bridge then starts a new conversation with that agent, hands over the
+history (labeled as context) plus the unanswered message, and answers. /new <agent> switches back.
 A reply that says "unavailable" (the provider couldn't reach its model: providers/local's gateway is off, its
-alias isn't set up, the GPU box didn't start, the turn timed out) does the same handoff at once, without
-buttons, after one plain line saying why; with no fallback logged in, a "⚠️ Agent unavailable" notice (the
-message stays kept as "stalled").
+alias isn't set up, the GPU box didn't start (also from the bridge's own wake, lib/chat/gpu_wake.py), the turn
+timed out) does the same handoff at once, without buttons, after one plain line saying why; with no fallback
+logged in, a "⚠️ Agent unavailable" notice (the message stays kept as "stalled").
 
-Accounts (lib/accounts.py): every turn runs on the chat's account, set by /new and kept in the
-chat state, so a conversation never changes account. The usage-limit fallback runs on the same
-account when the fallback provider has it (else personal, and then without the history; tasks never
-leave their account).
-Scheduled tasks run on the account they were created with (task "account", default main).
-Replies on a alt account are labeled "[claude (alt)]".
+Accounts (lib/accounts.py): every turn runs on the chat's account, set by /new and kept in the chat state, so a
+conversation never changes account. The usage-limit fallback runs on the same account when the fallback provider
+has it (else personal, and then without the history; tasks never leave their account). Scheduled tasks run on the
+account they were created with (task "account", default main). Work replies are labeled "[claude (alt)]".
 
 Email/Drive share approvals, /sendas taps and status requests (signed by the Lambda) and new repos the owner
 approved (ra-repo) go to lib/chat/email_relay.py.
 
-Files ("file": photo/document metadata): lib/chat/telegram_files.py; an album's photos (same
-"media_group_id") run as one turn: lib/chat/chat_album.py. Replies/quotes ("reply_to"): lib/chat/telegram_reply.py.
+Files ("file": photo/document metadata): lib/chat/telegram_files.py; an album's photos (same "media_group_id") run
+as one turn: lib/chat/chat_album.py. Replies/quotes ("reply_to"): lib/chat/telegram_reply.py.
 
 Conversations (lib/chat/conversations.py): a chat keeps every conversation, the current one inline. Replying to
 a message of another conversation (agent replies, task results, the owner's own messages are indexed by
@@ -85,6 +77,7 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                       (scheduled tasks: the task's chat; dev jobs: none); RA_CONV_ID (chat turns): agent-dev, ra-*
     RA_TASK_KIND      "task", "followup" (no follow-up chains), "jobfail", "decision"; root records 2: lib/tracing/turn_record.py
     RA_IMAGES         paths (one per line) of images sent with this message, for CLIs with an image flag
+    RA_GPU_READY      1 when the bridge saw the GPU box healthy, or woke it (lib/chat/gpu_wake.py): don't wake it again
     RA_TRACE_ID       the request's trace id (lib/tracing/tracing.py): inherited by the agent's commands, kept by
                       sudo for the ra-* tools (their action events carry it)
   The JSON line may also carry "metrics" ({model, duration_ms, num_turns, total_cost_usd, usage}): the
@@ -251,14 +244,11 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
-                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None,  # None: unset, never inherited
-                 RA_GPU_READY=None)
-    if gpu_wake.needs_gpu(RA_ROOT, agent):  # the self-hosted model: wake the GPU box first (lib/chat/gpu_wake.py)
-        send = (lambda text: TG.send(chat_id, text)) if TG is not None and chat_id else None
-        why = gpu_wake.ensure_ready(send, trace_id)
-        if why:
-            return (None, gpu_wake.failure_line(why), None), "error", "gpu_unavailable", ""
-        extra["RA_GPU_READY"] = "1"
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None)  # None: unset, never inherited
+    down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
+        return (None, f"{agent} error: {agent} isn't available: {down}", {"resets": None, "unavailable": down}), \
+            "error", "unavailable", ""
     try:
         p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
     except (ValueError, OSError) as e:

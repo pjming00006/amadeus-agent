@@ -267,7 +267,15 @@ class LocalChatTest(unittest.TestCase):
         self.chat()
         self.assertEqual((self.tmp / "sudo").read_text().split(), ["-n", "ra-gpu", "start", "--wait"])
         out = self.chat(FAKE_SUDO_RC="1")
-        self.assertEqual(out["unavailable"], "the model box didn't become healthy")
+        self.assertEqual(out["unavailable"], "the GPU box didn't start: ra-gpu couldn't start it")
+
+    def test_skips_its_own_wake_when_the_bridge_woke_the_box(self):
+        self.gpu.write_text("#!/bin/sh\n")
+        self.gpu.chmod(0o755)
+        out = self.chat(RA_GPU_READY="1", FAKE_SUDO_RC="1")
+        self.assertFalse((self.tmp / "sudo").exists(), "no second ra-gpu start --wait")
+        self.assertNotIn("unavailable", out)
+        self.assertEqual(out["text"], "hi from qwen")
 
     def test_unavailable_before_the_turn(self):
         cases = [
@@ -338,7 +346,24 @@ class LocalChatTest(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("model gateway is off", p.stdout)
         self.assertEqual(run("provider_login").returncode, 0)
-        self.assertEqual(run("provider_features").stdout.split(), ["images", "documents"])
+        self.client({"local-qwen": None, "luna": None})
+        self.assertEqual(run("provider_features").stdout.split(), ["images", "documents", "local-model"])
+
+    def test_local_model_feature_only_for_a_self_hosted_alias(self):
+        def features(alias):
+            cfg = self.tmp / "config.json"
+            cfg.write_text(json.dumps({"settings": {"local_model_alias": alias}}))
+            script = f". '{ROOT}/host/lib/common.sh'; . '{LOCAL}/provider.sh'; provider_features"
+            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, env=dict(
+                os.environ, HOME=str(self.tmp), RA_CONFIG=str(cfg),
+                RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json")))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout.split()
+        self.assertIn("local-model", features("local-qwen"))
+        self.assertNotIn("local-model", features("luna"))
+        self.assertNotIn("local-model", features("bad alias;x"))
+        (self.tmp / "client.json").unlink()
+        self.assertEqual(features("local-qwen"), ["images", "documents"], "gateway off: nothing to wake")
 
 
 class ReplyParsingTest(unittest.TestCase):
@@ -421,6 +446,78 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
         self.assertEqual(self.tg.last()[0], "**⏰ t1 · Daily**\nRan on claude: local isn't available \\(the model "
                                             "gateway is off\\)\\.\n\nclaude says: run it")
+
+
+class BridgeGpuFallbackTest(BridgeUnavailableTest):
+    """The bridge's own GPU wake (lib/chat/gpu_wake.py) failing ends the same way as provider_chat's "unavailable":
+    the warming-up notice, then the chat_fallback with one line, in chats, tasks, follow-ups and mail turns."""
+
+    REASON = "the GPU box didn't start: the model server wasn't ready after 8 min"
+
+    def setUp(self):
+        super().setUp()
+        tb.run_agent = self.run_agent
+        self.gpu_calls = []
+        for name, fn in (("needs_gpu", lambda root, agent: agent == "local"), ("ra_gpu", self.fake_ra_gpu)):
+            self.addCleanup(setattr, tb.gpu_wake, name, getattr(tb.gpu_wake, name))
+            setattr(tb.gpu_wake, name, fn)
+        self.addCleanup(setattr, tb, "TG", tb.TG)
+        tb.TG = self.tg
+        self.addCleanup(setattr, tb.accounts, "start_chat", tb.accounts.start_chat)
+        tb.accounts.start_chat = lambda *a, **kw: self.fail("local's provider_chat must not run")
+
+    def fake_ra_gpu(self, args, trace_id, timeout, run=None):
+        self.gpu_calls.append(args[0])
+        return (0, {"state": "stopped"}) if args[0] == "status" else (1, {"result": "timeout"})
+
+    def run_agent(self, agent, *a, **kw):
+        if agent == "local":  # the real run_agent: gpu_wake, the turn event
+            trace = kw.setdefault("trace", {})
+            out = BridgeGpuFallbackTest._real_run_agent(agent, *a, **kw)
+            self.calls.append((agent, None, a[1] if len(a) > 1 else None, dict(trace)))
+            return out
+        if isinstance(kw.get("trace"), dict):  # as the real run_agent: the fallback's own outcome
+            kw["trace"].update(outcome="ok", reason=None)
+        return self.fake_agent(agent, *a, **kw)
+
+    def test_chat_falls_back_at_once_with_one_line(self):
+        self.say("/new local")
+        self.say("what is 2+2")
+        self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
+        self.assertEqual(self.gpu_calls, ["status", "start"])
+        self.assertEqual((self.calls[0][3]["outcome"], self.calls[0][3]["reason"]), ("error", "unavailable"))
+        self.assertTrue(self.calls[1][2].rstrip().endswith("what is 2+2"), "the message is never lost")
+        warming, line, answer = self.tg.texts()[-3:]
+        self.assertTrue(warming.startswith("🧠 Local model warming up"), warming)
+        self.assertEqual(line, f"local isn't available ({self.REASON}), so claude answers this. /new local switches back.")
+        self.assertTrue(answer.startswith("claude says: "), answer)
+        self.assertNotIn("didn't start:", "".join(self.tg.texts()[:-2]).replace(warming, ""))
+
+    def test_no_fallback_keeps_the_message_and_says_why(self):
+        self.logged = False
+        self.say("/new local")
+        self.say("hello")
+        text, buttons = self.tg.last()
+        self.assertTrue(text.startswith(f"⚠️ Agent unavailable\nAgent: local\nReason: {self.REASON}\n"), text)
+        self.assertEqual(self.state["1"]["stalled"]["text"], "hello")
+
+    def test_scheduled_task_runs_on_the_fallback(self):
+        for kind in ("task", "followup"):
+            tb.handle(self.tg, {USER}, self.state, {"chat_id": 1, "user_id": USER, "text": "run it", "task": {
+                "id": "t1", "summary": "Daily", "agent": "local", "kind": kind}})
+            self.assertEqual([c[0] for c in self.calls[-2:]], ["local", "claude"], kind)
+            self.assertIn("Ran on claude: local isn't available \\(the GPU box didn't start", self.tg.last()[0])
+
+    def test_mail_turn_runs_on_the_fallback(self):
+        from chat import mail_turns, unattended_turn
+        batch = {"forwards": [{"id": "m1"}]}
+        unattended_turn.run(tb, self.tg, tb.chat_agents(), {"chat_id": 1, "user_id": USER}, mail_turns.Run(batch),
+                            "📧 Email", "the note", "local", "main", {"entry": "mail"}, {"id": "mail-m1"})
+        self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
+        self.assertIn("Ran on claude: local isn't available", self.tg.last()[0])
+
+
+BridgeGpuFallbackTest._real_run_agent = staticmethod(tb.run_agent)
 
 
 if __name__ == "__main__":
