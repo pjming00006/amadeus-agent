@@ -42,3 +42,14 @@ output "host_secrets_prefix" {
   description = "SSM path for secrets the host reads itself (e.g. the dev jobs' GitHub PR token)."
   value       = "/${var.name}/secrets"
 }
+
+output "gpu_model" {
+  description = "GPU model box (null when gpu_model_enabled = false): instance id, private IP, model port, the host's SSM parameter."
+  value = var.gpu_model_enabled ? {
+    instance_id           = module.gpu_model[0].instance_id
+    private_ip            = module.gpu_model[0].private_ip
+    model_port            = module.gpu_model[0].model_port
+    availability_zone     = module.gpu_model[0].availability_zone
+    host_config_parameter = module.gpu_model[0].host_config_parameter
+  } : null
+}

@@ -254,10 +254,11 @@ fmt: ## terraform fmt
 	$(TERRAFORM) fmt -recursive terraform
 
 .PHONY: validate
-validate: ## fmt check + validate every root module (no backend needed), lint, offline tests
+validate: ## fmt check + validate every root module (no backend needed), offline plan tests, lint, offline tests
 	$(TERRAFORM) fmt -check -recursive terraform
 	$(TERRAFORM) -chdir=terraform/bootstrap init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=terraform/bootstrap validate
 	for e in terraform/envs/*/; do $(TERRAFORM) -chdir=$$e init -backend=false -input=false >/dev/null && $(TERRAFORM) -chdir=$$e validate || exit 1; done
+	$(TERRAFORM) -chdir=terraform/envs/prod test -no-color  # offline plan checks, mocked AWS (envs/prod/tests)
 	@[ -z "$(UNLINTED)" ] || { echo "error: not a shell or python script (shebang?): $(UNLINTED)" >&2; exit 1; }
 	$(SHELLCHECK) -x $(SH_FILES)
 	PYTHONPYCACHEPREFIX=$(CURDIR)/.build/pycache $(VENV)/bin/python -m py_compile $(PY_FILES)
