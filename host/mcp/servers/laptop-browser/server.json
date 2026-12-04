@@ -1,7 +1,7 @@
 {
   "name": "laptop-browser",
   "description": "The owner's laptop agent Chrome (own profile, DOM level, read and navigate only), the last automatic level for sites that block the host's browser.",
-  "enabled": false,
+  "enabled": true,
   "runtime": "python",
   "package": "mcp",
   "version": "1.30.0",
