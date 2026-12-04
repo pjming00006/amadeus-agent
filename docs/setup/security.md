@@ -12,7 +12,7 @@ Part of the setup and usage guides. Index: [README](../../README.md).
   the bill or the account's Lambda concurrency. A warm Lambda re-reads its secrets every 5 minutes (a rotated-out
   webhook secret or Shortcut token stops working within 5 min), and after a wrong one at most once per 30 s, so
   bad requests can't drive SSM calls. Lambda keeps 100 of the account's concurrency unreserved: on an account
-  with a lower limit (`aws lambda get-account-settings`), set `wake_bot_reserved_concurrency = null`.
+  with a lower limit (`.venv/bin/aws --region us-west-2 lambda get-account-settings`), set `wake_bot_reserved_concurrency = null`.
 - Agent CLIs are installed at a pinned version with a checked sha256 (see "Agent CLI versions").
 - The instance role can read its own S3 bundle and its own `/remote-agent/*` SSM parameters, plus the
   Telegram bot token. The AWS account is shared, and `AmazonSSMManagedInstanceCore` (needed for Session

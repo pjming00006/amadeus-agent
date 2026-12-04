@@ -132,7 +132,7 @@ instead of you:
    (`/<name>/secrets/github-app-id`, `/<name>/secrets/github-app-private-key`), which the host reads.
    Nothing is printed. Delete the downloaded `.pem` afterwards.
 6. Optional, once a job has opened a PR as the bot: drop the PAT fallback with
-   `aws ssm delete-parameter --name /<name>/secrets/github-pr-token` and revoke the token on GitHub.
+   `.venv/bin/aws --region us-west-2 ssm delete-parameter --name /<name>/secrets/github-pr-token` and revoke the token on GitHub.
    This also removes the Telegram `/deploy` buttons, which use the PAT (see "Deploying from Telegram").
 
 Per job, the worker signs a short JWT with the App key, looks up the App's installation on the repo and
