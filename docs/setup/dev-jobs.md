@@ -86,8 +86,9 @@ allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (defa
 | `/devchat off` | back to the default: each job's messages go to the chat it was started from |
 | `/devchat` | shows the current dev chat |
 
-The dev chat is owner-only (and in the activity log). If it's gone (group deleted, bot removed), messages fall back
-to your private chat with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
+The dev chat is owner-only (and in the activity log). If the group becomes a supergroup, the dev chat follows it to
+the new id. If it's gone (group deleted, bot removed) or you left it, messages fall back to your private chat (or the
+job's chat) with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
 (the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
 One job at a time (more queue up; Sync jobs for conflicting PRs go first), so there are at most two
