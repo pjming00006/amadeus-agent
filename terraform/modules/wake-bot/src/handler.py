@@ -59,7 +59,7 @@ The host role may invoke this function, so nothing in a direct invocation is tru
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
 /sleep, /deploy, /sendas, /homeline, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
-/stopjob, /here, /chats <n>, /devchat here|off and /agent once queued: forward_command) records one event in the activity bucket,
+/stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued: forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
 
@@ -533,7 +533,8 @@ COMMANDS = {
     "sendas": (LAMBDA, cmd_sendas),
     "homeline": (LAMBDA, cmd_homeline),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat"), (BRIDGE, None)),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "overview"),
+                    (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
 
@@ -625,8 +626,9 @@ def forward_to_chat(chat_id, user_id, msg, text, file=None):
 # has them: the bridge runs as the agent's user, which may never write the activity log, so the Lambda records
 # the command and the bridge carries it out ("started": it may still refuse, e.g. an account that can't be
 # used, or a /stopjob for a job that's done). Metadata only, never the message text: /new's account word,
-# /stopjob's job id, /chats' number, /devchat's word and chat id, whether text or a quote came along. /where, /jobs,
-# /job, /chats (the list), a bare /devchat, /host and /usage only report, like /status, and aren't recorded.
+# /stopjob's job id, /chats' number, /devchat's word and chat id, /overview's word, whether text or a quote came
+# along. /where, /jobs, /job, /chats (the list), a bare /devchat or /overview, /host and /usage only report, like
+# /status, and aren't recorded.
 STOPJOB_ID = re.compile(r"[a-z0-9]{6}")
 ACCOUNT_WORDS = ("main", "alt")  # accounts.ACCOUNTS on the host
 
@@ -654,6 +656,9 @@ def bridge_command_event(text, msg):
         chat = (msg.get("chat") or {}).get("id")
         return ("devchat", "started", None, "dev chat here" if word == "here" else "dev chat off",
                 {"set": word, "chat": str(chat) if chat is not None else None})
+    if name == "overview" and words and words[0].lower() in ("on", "off"):
+        word = words[0].lower()
+        return "overview", "started", None, f"pinned overview {word}", {"set": word}
     return None
 
 

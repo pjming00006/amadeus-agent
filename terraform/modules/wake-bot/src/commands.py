@@ -29,6 +29,7 @@ MENU = [
     ("deploy", "Show main + one-tap deploy (or /deploy <sha> [now])"),
     ("jobs", "Background dev/review jobs (/job <id>, /stopjob <id>)"),
     ("devchat", "Dev job messages: /devchat here | off (in a group)"),
+    ("overview", "Pinned overview: /overview on | off"),
     ("sendas", "External email From: Bot or Me"),
     ("homeline", "Browser home line: /homeline on | off | status"),
 ]
@@ -52,6 +53,8 @@ HELP = (
     "/jobs  background dev/review jobs (/job <id> details, /stopjob <id> cancel)\n"
     "/devchat here | off  (in a group) send every dev job message there: progress, results, PR sync cards, "
     "failed-job checks; bare /devchat shows where they go\n"
+    "/overview on | off  a pinned message in this private chat: what waits for your tap, dev jobs, tasks due in "
+    "24 h; edited in place, never notifies (on by default)\n"
     "/tasks  scheduled tasks\n"
     "/cancel <id>  delete a task\n"
     "/at in 2h: <prompt>  one-time task (also: tomorrow 18:00, 2026-12-01 09:00)\n"

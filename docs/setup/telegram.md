@@ -36,12 +36,13 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/where` | the current conversation: title, agent/account, started and last active |
 | `/chats [n]` | the 5 most recent conversations (first message, last active), numbered with a button each; tap one or send `/chats 2` to switch (not while a reply is running) |
 | `/devchat here` / `off` | (in a group) send every dev-job message to this group / back to each job's own chat; `/devchat` shows where they go (see [Dev jobs](dev-jobs.md#dev-jobs-background-dev--review-loop)) |
+| `/overview on` / `off` | the pinned overview in your private chat with the bot (on by default): what waits for your tap, dev jobs, tasks due in 24 h; edited in place, never notifies. `off` unpins it; `/overview` shows the setting (see [Pinned overview](../architecture/telegram.md#pinned-overview)) |
 | a photo or document | saved on the host and handed to the agent with your caption (see [Files](#files-photos-and-documents)) |
 | `/agent` | shows the current agent, the fallback, and what each agent supports (✓/✗ images, documents, usage) |
 | `/host` | the host's RAM, swap, disk (`/`, `/srv/agent`), load vs CPUs, uptime, dev jobs, pending agent restart and idle auto-stop countdown |
 | `/usage` | each chat agent's usage limits (e.g. Claude 5-hour / 7-day, Codex plan windows): % used and when they reset, marking the current agent and the `chat_fallback`. Use it to decide when to `/new <agent>` |
 
-Every command (`/new`, `/agent`, `/where`, `/chats`, `/devchat`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
+Every command (`/new`, `/agent`, `/where`, `/chats`, `/devchat`, `/overview`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`) is answered within
 seconds even while the agent is busy with a long reply. Normal messages (and `/here`) run one at a time and in
 order within a chat; two different chats (e.g. a topic group and your private chat) are answered at the same
 time, at most 2 replies at once, and scheduled tasks never take the last slot from a chat. There's one current

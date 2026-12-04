@@ -400,6 +400,9 @@ def apply(bridge, st, events, now):
                 wakes.append((where, key))
     for where, key in wakes:
         queue_wake(bridge, st, where, key, now)
+    if events:
+        from chat import overview  # the pinned overview: a task, repo or approval may have changed
+        overview.poke(bridge, events)
     return kept
 
 

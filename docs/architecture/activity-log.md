@@ -59,7 +59,8 @@ flowchart LR
   as the agent's user, which may never write the log, so the Lambda records the bridge's commands that change
   something when it queues them (`forward_command`, source `chat`, outcome `started`: the bridge may still
   refuse): `/new` (an account word, whether a message or a quote came along), `/stopjob <id>`, `/here`,
-  `/chats <n>` (action `go`, like the list's buttons), `/devchat here|off` (with the chat's id) and `/agent`
+  `/chats <n>` (action `go`, like the list's buttons), `/devchat here|off` (with the chat's id), `/overview on|off`
+  (action `overview`, `set`) and `/agent`
   (`noop`: a report). Chat buttons (Continue
   with, Wait, Stay, New conversation, a `/chats` button, Retry) are recorded only once the queue has them
   (`failed` with the error if not; the buttons then stay). The host's `repo_discard` (ra-repo dropping its own
@@ -68,7 +69,7 @@ flowchart LR
   event that needs no rescan, coalesced) or `refused` with a fixed reason code (refusals capped at 20 records an
   hour per execution environment; see [PR conflicts card](dev-jobs.md#background-dev-jobs)). The bridge's
   `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"). `/status`, `/bill`,
-  `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), a bare `/devchat`, `/host` and `/usage` change nothing and aren't
+  `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), a bare `/devchat` or `/overview`, `/host` and `/usage` change nothing and aren't
   recorded. One object per event,
   `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
 - **Deploy results.** The deployer's build writes one `deploy result` event (done, or failed with the stage) with

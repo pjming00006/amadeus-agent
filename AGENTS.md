@@ -91,6 +91,8 @@ host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (
                             reads of the activity log, and a catch-up read before each chat turn; origin conv in the request's
                             "proposed" details) -> context lines for that conversation (chat_reactions.add_line), or
                             one rate-limited turn for --notify-agent requests / failed deploys (lib/prompts/decision-wake.md)
+host/lib/chat/overview.py        the pinned overview in the owner's private chat (/overview on|off): waiting approvals
+                            (activity log, no sudo), PR cards, dev jobs, tasks due; edited on change (tick), debounced
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
