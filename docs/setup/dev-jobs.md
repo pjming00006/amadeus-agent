@@ -1,0 +1,124 @@
+Part of the setup and usage guides. Index: [README](../../README.md).
+
+### Dev jobs (background dev ⇄ review loop)
+
+Ask in chat, e.g. *"have a dev agent add X to remote-agent"*. The agent queues a job with `agent-dev` and
+replies right away; you keep chatting while the job runs in `remote-agent-jobs.service`:
+
+1. A dev agent makes the change in its own git worktree on a new `agent/<topic>-<id>` branch and commits.
+2. The branch is pushed (repo deploy key) and a **GitHub PR** is opened. Its description is the dev agent's
+   final reply in four sections, **Why / What / Validation / Deployment** (the last says `/deploy <sha>` vs
+   `/deploy <sha> now`, what restarts, and any laptop-only steps). A reply without them is wrapped under What.
+3. A reviewer agent, in its own conversation and with read-only tools (reading files, `git diff/log/show/status`,
+   `make validate`; every other command is refused), reviews the diff and posts its review on the PR.
+   With Claude the reviewer runs on Sonnet (`claude-sonnet-5-5`) to save usage. Change it with `review_model`
+   in `agent_settings`, or set it to `default` to use Claude's default model.
+4. On "changes", a **new** dev session gets the task, the findings and a summary of the branch so far, fixes
+   and pushes, and the reviewer (resuming its own conversation) looks again. A fresh session is cheaper than
+   resuming the first one, whose whole context would be re-read on every step.
+   After each fix the PR description is replaced with the dev agent's updated one, so it matches the final code.
+   At most **3 review rounds** and **120 minutes** per job.
+   If a dev or fix turn runs out of time (or hits the usage limit), the job first pushes the commits the
+   agent made since the last push (uncommitted files are dropped, never committed for it), comments on the
+   PR (what was pushed, the last review findings) and tells you on Telegram what it saved.
+   Job sessions can't call other agent CLIs (`codex`, `claude`, `agent-dev`, `agentctl`); their own
+   subagents work ([how](../architecture/dev-jobs.md#background-dev-jobs)).
+5. Before every review round and again before reporting done, the job fetches `origin` and checks the
+   branch against the default branch **as it is now**. If they conflict (someone merged another PR in the
+   meantime), a **sync turn** runs first: a fresh dev session merges the default branch in (a merge commit,
+   never a rebase or force-push), resolves the conflicts keeping both sides, runs `make validate` and
+   commits. It's the only turn allowed to merge. The reviewer then checks that resolution too; a branch
+   that still conflicts is a blocker, never approved. If it can't be made clean (or the merge needs your
+   call), the job ends **⚠️ needs attention** with the conflicting files instead of "Merge, then /deploy".
+6. You get **🛠 Job ID · …** progress messages and a final ✅ (approved) or ⚠️ (findings left, or needs
+   attention). You merge the PR and `/deploy`. Jobs never merge into or push the default branch, or deploy.
+
+**Continuing a PR.** To finish a PR a job didn't (e.g. it timed out), ask in chat for a job that continues
+it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
+branch and its open PR (no new branch or PR) and starts with a review of the branch as it is, then the usual
+fix and review rounds. `--task` defaults to the earlier job's task. Only `agent/*` branches of the repo
+itself can be continued, never the default branch. If the branch conflicts with the default branch, a PR
+comment says so and the sync turn merges it in before the first review. `/jobs` shows such a job as
+`continues #49`.
+
+**PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
+`agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it
+something changed (the repo's webhook: a push to the default branch, or an agent PR opened, reopened, marked
+ready, closed, pushed to or turned into a draft) and when the chat bridge starts (e.g. after a wake). Never on a
+timer, never at the end of a dev job: the webhook doesn't wake the host or count as activity for idle stop. While
+the host is off, the rescan waits in the chat queue (up to a day) and runs when it's back; a burst of events is one
+check.
+
+You get **one card at a time** per repo: for the oldest conflicting PR, by when it became ready for review (the
+"Ready for review" time, or when it was opened if it never was a draft; drafts are skipped). It shows the PR's
+number, title, conflicting files, the merge that likely caused it, the other open agent PRs that touch the same
+files (they'll likely need a sync after this one) and how many more wait. Buttons: `Sync #N` and `Ignore`.
+`Sync #N` queues a sync job: the sync turn against `main` as it is when the job runs, then a review of only the
+merge resolution (not a full re-review); it ends with **✅ PR #N synced** (ready to merge), or ⚠️ needs attention
+with what needs deciding. `Ignore` skips that PR until `main` moves again and shows the next one. When the PR is
+synced, merged, closed or ignored, or `main` moves, the host checks again and the next oldest conflicting PR gets
+the card; merge in any order you like. A card that no longer fits (the PR merges cleanly now, was merged or
+closed, or `main` moved) is edited to **🗑 Out of date** with the reason and loses its buttons; a tap on an old
+card queues nothing. A PR with a job queued or running holds the queue until its job is done. Taps are owner-only
+and go to the activity log.
+
+Set it up once per repo, after the wake bot is deployed: `make github-webhook REPO=owner/name` creates the
+webhook secret in SSM (Lambda-only; one secret for all repos, `FLAGS=--rotate` for a new one) and prints what to
+enter in GitHub (repo Settings → Webhooks → Add webhook): the payload URL (`<wake URL>/github`), content type
+`application/json`, the secret, and the events (**Pushes** and **Pull requests** only). The repo must be on the
+allowlist `github_webhook_repos` in `terraform/envs/prod/terraform.tfvars` (default: `github_repo` only; then
+`make apply`). Without a webhook a repo is still checked when the bridge starts, nothing more.
+
+| Command | Does |
+|---|---|
+| `/jobs` | queued, running and recent jobs |
+| `/job ID` | details and the log tail |
+| `/stopjob ID` | cancel (kills the running agent turn; the pushed branch stays) |
+| `/devchat here` | (in a group) all dev-job messages go there: progress and results, PR sync cards, failed-job checks |
+| `/devchat off` | back to the default: each job's messages go to the chat it was started from |
+| `/devchat` | shows the current dev chat |
+
+The dev chat is owner-only (and in the activity log). If it's gone (group deleted, bot removed), messages fall back
+to your private chat with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
+(the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
+
+One job at a time (more queue up; Sync jobs for conflicting PRs go first), so there are at most two
+agent sessions: your chat and one job. Jobs run at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile on top of t4g.medium's 4 GB RAM for peaks.
+A deploy doesn't interrupt a running job ([what restarts](../architecture/shipping.md#6-shipping-changes)). While a job runs, idle
+auto-stop counts the host as busy.
+
+**One-time: GitHub App (recommended).** Pushing uses the deploy key, but opening PRs and posting reviews
+needs the GitHub API. With a GitHub App, PRs, reviews and the job's commits show up as **`<app-slug>[bot]`**
+instead of you:
+
+1. GitHub → Settings → Developer settings → GitHub Apps → **New GitHub App**. Any name (it becomes the
+   bot's name), any homepage URL, **Webhook: off** (uncheck *Active*).
+2. Repository permissions: **Pull requests: Read and write**, **Contents: Read-only**,
+   **Metadata: Read-only**; for `ra-github`'s checks also **Checks: Read-only** and **Commit statuses:
+   Read-only**. Nothing else; no account permissions. *Only on this account.*
+3. Create it, note the **App ID**, and **Generate a private key** (downloads a `.pem`).
+4. **Install App** → your account → *Only select repositories* → only the repos the agent works on.
+5. `make github-app`: asks for the App ID and the `.pem` path and stores both as SSM SecureStrings
+   (`/<name>/secrets/github-app-id`, `/<name>/secrets/github-app-private-key`), which the host reads.
+   Nothing is printed. Delete the downloaded `.pem` afterwards.
+6. Optional, once a job has opened a PR as the bot: drop the PAT fallback with
+   `aws ssm delete-parameter --name /<name>/secrets/github-pr-token` and revoke the token on GitHub.
+   This also removes the Telegram `/deploy` buttons, which use the PAT (see "Deploying from Telegram").
+
+Per job, the worker signs a short JWT with the App key, looks up the App's installation on the repo and
+mints an installation token limited to that repo (re-minted after 50 minutes; tokens last an hour).
+The job log says which identity it used. Any process on the host can read the App key through the
+instance role, so a hijacked agent could act as the App on the repos it's installed on: keep the
+permissions above minimal and the installation to the agent's repos. Reviews are still posted as comment
+reviews: the bot opened the PR, and GitHub doesn't let a PR's author approve it.
+
+**Fallback: PR token.** Without the App secrets (or if the App isn't installed on a job's repo), jobs use
+a fine-grained token: run `make github-pr-token` and paste a token limited to the agent's repos with only
+*Pull requests: Read and write* and *Contents: Read-only* (GitHub refuses to open a PR without it:
+`422 not all refs are readable`), plus *Checks: Read-only* and *Commit statuses: Read-only* for `ra-github`. It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
+posts show **you** as the author, and a hijacked agent could comment on, edit or close PRs in your name
+(but not push or merge with these permissions alone). Scope it to the agent's repos and keep the expiry
+short. With neither the App nor the token, jobs still run and send a compare link instead of a PR.
+
+Job worktrees share the clone's `.venv`, so run `make dev` once in each `~/workspace` clone that has it;
+`make validate` then works for both agents.

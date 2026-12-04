@@ -1,0 +1,85 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+### Activity log
+
+One read-only record of everything the owner approves, taps or triggers, and what became of it, so the agent can
+check before it tells the owner whether something happened. The agent reads it with `activity` (no sudo); nothing
+the agent runs can add, change or delete a line.
+
+```mermaid
+flowchart LR
+  tools["root tools: ra-email, ra-drive, ra-app,<br/>ra-calendar, ra-repo, ra-mail, ra-homeline, ra-sleep;<br/>agentctl update / rollback"] -->|"log_event → from_audit()<br/>activity_record (shell)"| host["/srv/agent/activity/YYYY-MM-DD.jsonl<br/>(root 0644, dir root:agent 0750)"]
+  tg["Telegram taps + commands<br/>(also the bridge's /new, /stopjob, ...)"] --> lam["wake-bot Lambda<br/>(src/activity.py)"]
+  lam -->|"s3:PutObject events/*"| s3["S3 remote-agent-wake-activity-&lt;account&gt;<br/>(400-day lifecycle)"]
+  cb["deployer build (deploy.sh)"] -->|"deploy result"| s3
+  host --> reader["activity (agent, no sudo)<br/>ra-repo --history (root)"]
+  s3 -->|"host role: List/Get only"| reader
+```
+
+- **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
+  them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
+  sendas, chat, job, homeline, mail, github), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
+  at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
+  contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
+- **Writers.** Every event is built by `activity_event.make()`, through one helper per kind of writer:
+  - root Python tools: the tool's `log_event()` writes its audit line, then `ra_common.activity.from_audit()`
+    maps it (`AUDIT_EVENTS`, or the tool's own table: ra-mail's `MAIL_EVENTS`, ra-repo's `REPO_EVENTS`,
+    ra-homeline's `HOMELINE_EVENTS`; `actor` / `outcome` only when the line decides them);
+  - root shell scripts (ra-sleep, agentctl): `activity_record [--request-id ID] SOURCE ACTION OUTCOME ...`, the
+    CLI form of the same module;
+  - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other
+    wrapper);
+  - the deployer's build: `deploy.sh`'s `record()` imports the embedded copy of `activity_event.py` (the
+    buildspec writes it to `/tmp/activity/`).
+
+  A commit's request id is always its full 40-hex SHA: the Lambda resolves `/deploy <short>` on GitHub before it
+  starts the build (only when GitHub can't be asked, the short SHA goes through, marked `resolved: false`), the
+  build records its result with the full SHA, and passes it to the host as `RA_DEPLOY_SHA`, which `agentctl
+  update` uses for its update / rollback events. So `merge()` and the bridge's decision lines
+  (`host/lib/chat/chat_decisions.py`) fold the owner's `/deploy`, the result and a rollback into one request.
+- **Host half.** The root tools record through `ra_common.activity`: `from_audit()` maps `proposed`, `approved`,
+  `discarded`, `expired`, `sent`/`shared`/`changed`/`pinned`/`applied`, failures and refused taps (lines about a
+  whole command are left out). ra-repo records its request, discard, expiry and clone; ra-mail every mark-read,
+  each refused message (Gmail id + a fixed reason code), the Gmail labels of an archive run, an archive run that
+  did something (counts), and each mail turn it queues (request id `mail-<id>`, the bridge's turn id), never a
+  subject, address or text; ra-homeline the switch (`/homeline`, `--off`), its approval requests and the browser's
+  uses. A use comes from the browser's outbox, so it's logged as `reported_by: browser`, and its "approved" only
+  stands when root's used-request record shows the owner's Approve for that request and site (else
+  `approved-unverified`). ra-sleep records its power-off / cancel / refusal; `agentctl update` the host update
+  and any automatic rollback. One file per UTC day under `/srv/agent/activity` (root-owned, 0644, append-only;
+  the directory is `root:agent 0750`), pruned after 400 days. The per-tool audit logs stay the source of each
+  tool's `--history` (they hold more, e.g. hashes, and older requests); the activity log is the cross-tool index.
+- **Lambda half.** Every button tap goes through `CALLBACKS` in `handler.py`, and each handler records what it
+  did (approved / discarded / confirmed / cancelled / started, or refused with why); a tap whose handler recorded
+  nothing still gets a plain `tap` event, and a test taps every prefix. Commands that change something record too:
+  `/wake`, `/sleep` (and the Shortcut's), `/deploy` (full SHA, `now`, whether it rolls back), `/sendas`, `/cancel`,
+  `/at`, `/every`, and the agent's `agent-tasks` create / followup / cancel / move (actor `agent`; a move is
+  `proposed`, then the owner's tap on its card `confirmed` or `discarded`, subject `Move here: <summary>`). The chat bridge runs
+  as the agent's user, which may never write the log, so the Lambda records the bridge's commands that change
+  something when it queues them (`forward_command`, source `chat`, outcome `started`: the bridge may still
+  refuse): `/new` (an account word, whether a message or a quote came along), `/stopjob <id>`, `/here`,
+  `/chats <n>` (action `go`, like the list's buttons), `/devchat here|off` (with the chat's id) and `/agent`
+  (`noop`: a report). Chat buttons (Continue
+  with, Wait, Stay, New conversation, a `/chats` button, Retry) are recorded only once the queue has them
+  (`failed` with the error if not; the buttons then stay). The host's `repo_discard` (ra-repo dropping its own
+  request) is recorded as the agent's discard. Every request to the GitHub webhook (`POST /github`) is one
+  `github webhook` event, actor `system`: `started` (a PR rescan queued, with its trace id), `noop` (ping, an
+  event that needs no rescan, coalesced) or `refused` with a fixed reason code (refusals capped at 20 records an
+  hour per execution environment; see [PR conflicts card](dev-jobs.md#background-dev-jobs)). The bridge's
+  `chat_gone` reports become `deliver failed` or `move_chat done` (section 4, "When the task's chat is gone"). `/status`, `/bill`,
+  `/tasks`, `/help`, `/where`, `/jobs`, `/job`, `/chats` (the list), a bare `/devchat`, `/host` and `/usage` change nothing and aren't
+  recorded. One object per event,
+  `events/YYYY/MM/DD/<HHMMSS>-<source>-<random>.json`; a failed write is only printed, never breaks a tap.
+- **Deploy results.** The deployer's build writes one `deploy result` event (done, or failed with the stage) with
+  its own role; the host adds `deploy update` / `deploy rollback`; all with the commit's full SHA (Writers above).
+- **Who can write.** The Lambda role may only `PutObject` under `events/`. The host role may only `ListBucket`
+  (prefix `events/`) and `GetObject`, with an explicit Deny on every object write and delete; the permissions
+  boundary allows `s3:PutObject` only to the bot role (`aws:PrincipalArn`), so a Telegram deploy can't give the
+  host write access, and the deployer can't put a bucket policy on it. The deployer role may put objects (its
+  deploy results) and manage the bucket's settings, never delete events.
+- **Reader.** `activity [--since 2d|12h|YYYY-MM-DD] [--source X] [-n N]` merges both halves, newest first, one
+  line each in the owner's zone (the chat config's `timezone`): `12/02 09:05 PST · email send · approved · owner ·
+  <id> · to x@example.org: Hi`. A tap carries only the request id; its subject is filled from the request's
+  earlier event. Host files that aren't root-owned and closed to writers are skipped with a warning. It reads with
+  the instance role, so it needs no sudo.
