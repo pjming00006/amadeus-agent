@@ -24,6 +24,7 @@ import json
 from dataclasses import dataclass, field
 
 import host_config  # same directory
+from chat import chat_titles
 from chat.telegram_api import chat_gone
 from chat.telegram_format import md_escape
 
@@ -78,6 +79,7 @@ def send(tg, chat_id, text, owner, what, **kw):
         return Delivery(ids, str(chat_id), asked=str(chat_id))
     reason, new = gone
     if new:
+        chat_titles.record_migration(chat_id, new)  # `agent-tasks chats` / --chat fold the old id into it
         errors = []
         ids = tg.send(new, text, errors=errors, **kw) or []
         if ids:

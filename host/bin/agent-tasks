@@ -30,12 +30,15 @@ kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
 
 create --chat CHAT: the task delivers to another chat the bot knows, and its Confirm/Cancel card goes THERE
 (not here): a group title as `agent-tasks chats` prints it (exact, case-insensitive), `private`, or a chat id
-from that list. Unknown or ambiguous -> an error listing the known chats, nothing created. The target is part of
+from that list. A title shared only by a group's old and new id (a supergroup migration) means the new one;
+unknown or ambiguous -> an error listing the known chats, nothing created. The target is part of
 what root signs (chat_id; this chat goes along as from_chat_id, for the activity log and the owner's decision
 line), so it can't be changed afterwards; the task stays off until the owner taps Confirm in the target chat.
 
 chats: the chats the bot knows (the owner's private chat, groups the host has seen a turn in, chats tasks deliver
-to), with titles and how many tasks deliver to each; "current": the chat this turn is in. Read-only.
+to), with titles and how many tasks deliver to each; "current": the chat this turn is in. A group that became a
+supergroup is one entry under its new id, its old id under "was" (tasks still on the old id are counted there and
+move on their next run); an old id is never "reachable". Read-only (the host notes old -> new in its chat state).
 move ID: asks to move a task or follow-up so it delivers to THIS chat (RA_CHAT_ID, set by the bridge). There is no
 way to name another chat: the Lambda posts a Confirm/Cancel card here and only the owner's Confirm tap moves it.
 Refused in a follow-up's run and in read-only turns.
@@ -93,14 +96,16 @@ NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a ta
 
 
 def known_chats(state_file=None):
-    """Group ids this host has seen: the bridge's chat state and chat_titles' cache (a hint for the Lambda)."""
+    """Group ids this host has seen: the bridge's chat state and chat_titles' cache (a hint for the Lambda). A
+    migrated group's new id comes along with its old one (the Lambda folds them, tasks.chats_request)."""
     state_file = state_file or pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
     try:
         state = json.loads(state_file.read_text())
     except (OSError, ValueError):
         state = {}
     ids = [k for k in (state if isinstance(state, dict) else {}) if k.startswith("-") and k[1:].isdigit()]
-    return list(dict.fromkeys([*chat_titles.known(), *ids]))[:50]
+    moved = chat_titles.migrations()
+    return list(dict.fromkeys([*chat_titles.known(), *(x for k in ids for x in (moved.get(k), k) if x)]))[:50]
 
 
 def chat_line(c):
@@ -108,13 +113,27 @@ def chat_line(c):
     return f"{c.get('label') or c.get('chat_id')} ({c.get('chat_id')})"
 
 
-def match_chat(value, chats, user_id=""):
+def fold_migrated(chats, migrated=None):
+    """chats minus old ids of a group that became a supergroup listed too: one listed under another's "was"
+    (the Lambda's fold), or one the host recorded as migrated (migrated: {old: new}, chat_titles.migrations())
+    or marked "migrated_to", when its new id is in chats."""
+    ids = {str(c["chat_id"]) for c in chats}
+    old = {str(x) for c in chats for x in c.get("was") or []}
+    old |= {str(c["chat_id"]) for c in chats if str(c.get("migrated_to") or "") in ids}
+    old |= {o for o, n in (migrated or {}).items() if n in ids}
+    return [c for c in chats if str(c["chat_id"]) not in old]
+
+
+def match_chat(value, chats, user_id="", migrated=None):
     """--chat VALUE -> (chat, None) or (None, problem). chats: `agent-tasks chats`' list. VALUE is `private`
-    (the owner's private chat: this user's, else the first), a chat id from the list, or a group title
-    (exact, case-insensitive, spaces collapsed; quotes around it are fine)."""
+    (the owner's private chat: this user's, else the first), a chat id from the list (a migrated group's old id
+    means its new one), or a group title (exact, case-insensitive, spaces collapsed; quotes around it are fine).
+    A title that matches a group's old and new id (migrated: {old: new}) is the new one; two different groups
+    with that title are ambiguous."""
     chats = [c for c in chats if isinstance(c, dict) and c.get("chat_id")]
+    migrated = {str(k): str(v) for k, v in (migrated or {}).items()}
     want = " ".join(str(value).split()).strip().strip('"').strip()
-    known = "Known chats: " + ("; ".join(chat_line(c) for c in chats) or "none") + "."
+    known = "Known chats: " + ("; ".join(chat_line(c) for c in fold_migrated(chats, migrated)) or "none") + "."
     if not want:
         return None, f"--chat needs a chat. {known}"
     private = [c for c in chats if c.get("kind") == "private"]
@@ -123,14 +142,32 @@ def match_chat(value, chats, user_id=""):
         return (mine[0], None) if mine else (None, f"No private chat with the owner is known. {known}")
     if want.lstrip("-").isdigit():
         hit = [c for c in chats if str(c["chat_id"]) == want]
+        hit = fold_migrated(hit + [c for c in chats if want in [str(x) for x in c.get("was") or []]
+                                   or str(c["chat_id"]) == migrated.get(want)], migrated) or hit
         return (hit[0], None) if hit else (None, f"Chat {want} isn't one the bot knows. {known}")
     hits = [c for c in chats if c.get("title") and " ".join(str(c["title"]).split()).casefold() == want.casefold()]
+    hits = fold_migrated(hits, migrated) or hits
     if len(hits) > 1:
         return None, (f"More than one chat is called \"{want}\": " + "; ".join(chat_line(c) for c in hits)
                       + ". Use --chat with the chat id instead.")
     if not hits:
         return None, f"No chat the bot knows is called \"{want}\". {known}"
     return hits[0], None
+
+
+def learn_migrations(chats, migrated=None):
+    """The Lambda's chats list -> chat_titles keeps each folded old id ("was"), and an old id the host knows as
+    migrated is marked: reachable false, migrated_to (an older Lambda listed it as its own chat)."""
+    migrated = chat_titles.migrations() if migrated is None else migrated
+    for c in chats:
+        if not isinstance(c, dict):
+            continue
+        for old in c.get("was") or []:
+            chat_titles.record_migration(old, c.get("chat_id"))
+        new = migrated.get(str(c.get("chat_id")))
+        if new:
+            c.update(reachable=False, migrated_to=new)
+    return chats
 
 
 def resolve_target(value, cfg, user_id):
@@ -143,7 +180,7 @@ def resolve_target(value, cfg, user_id):
     if not (isinstance(out, dict) and out.get("ok") and isinstance(out.get("chats"), list)):
         why = out.get("error") if isinstance(out, dict) else None
         return None, f"Couldn't get the list of chats to find --chat in{f': {why}' if why else ''}. Nothing created."
-    chat, problem = match_chat(value, out["chats"], user_id)
+    chat, problem = match_chat(value, learn_migrations(out["chats"]), user_id, chat_titles.migrations())
     if problem:
         return None, problem + " Nothing created."
     return dict(chat, chat_id=str(chat["chat_id"]), label=chat.get("label") or str(chat["chat_id"])), None
@@ -258,6 +295,7 @@ def main():
     if req.get("from_chat_id") and isinstance(out, dict) and out.get("ok"):
         out["note"] = f"Confirm card sent to {target['label']}"
     if a.action == "chats" and isinstance(out, dict):
+        learn_migrations(out.get("chats") or [])
         for c in out.get("chats") or []:
             if isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or ""):
                 c["current"] = True
