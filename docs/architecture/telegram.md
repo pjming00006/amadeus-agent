@@ -69,7 +69,7 @@ run turns of different chats at the same time:
 ```mermaid
 flowchart LR
   q["SQS chat queue"] --> main["main loop<br/>long poll"]
-  main -->|"every /command: /new /agent /where /chats /devchat /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
+  main -->|"every /command: /new /agent /where /chats /devchat /overview /host /usage /jobs /job /stopjob,<br/>stay / New conversation / /chats number / Retry taps (delete, answer now)"| tg["Telegram reply"]
   main -->|"chat text, Continue-with taps, tasks<br/>(kept in SQS while waiting)"| pending["pending, oldest first"]
   main -->|"after each poll: forwarded-email and<br/>failed-job spools (in memory)"| pending
   main -.->|"/new: kill that chat's running turn,<br/>drop its waiting messages"| worker
@@ -418,6 +418,40 @@ the notice and nothing runs or waits; otherwise "out of date". Once it's out of 
 edited reply's button (`editMessageReplyMarkup`; the idle line stays). The Lambda accepts the button under the
 card or under a message whose last line is the idle line, and on such a reply removes only the button (its
 text, sent as HTML, would lose its formatting if rewritten) and shows the result as the toast.
+
+### Pinned overview
+
+One message in the owner's **private** chat with the bot (never a group), pinned and edited in place
+(`host/lib/chat/overview.py`): what waits for the owner's tap (email drafts, Drive shares, calendar changes, ra-app
+requests, repo requests, tasks waiting for Confirm, the live PR sync card; up to 8 lines, then "+N more"), dev jobs
+(running: id, phase, minutes, title; queued: count and the next 3), active tasks firing in the next 24 h (local
+time) and an "Updated HH:MM" line. Bold labels (HTML), no tables (docs/STYLE.md).
+
+- **Sources, all read-only and without sudo.** Approvals come from the owner's activity log
+  ([Activity log](activity-log.md)): a root tool's `proposed` event with no later closing event (approved, sent,
+  done, discarded, expired, failed ...) and less than 24 h old (every tool drops a request then). The host half is
+  read from its files; the Lambda's half only for `repo` objects (Create/Discard taps), at most every 10 min or
+  after a push. The tools' own pending dirs are root 0700 under `/srv/agent/secrets`, and five `sudo ra-* --list-pending`
+  runs per refresh would each write audit lines and action events, so the log (which already holds every request
+  and outcome) is the source. Tasks: `agent-tasks list` (the Lambda; at most every 10 min, or after a task or
+  follow-up event reached the bridge). PR cards: `pr-sync.json` (a repo's live card while it's open). Jobs: the
+  job files. Shown: subjects, summaries and titles only, never bodies or prompts.
+- **When.** The main loop's tick (after each SQS poll) compares the mtimes of the job files, `pr-sync.json` and
+  today's activity files, plus a flag `chat_decisions` sets for every event it pushes or reads; a change starts
+  a refresh on its own thread, at most one per 20 s. A safety refresh runs every 10 min. A refresh whose text
+  (without the "Updated" line) is unchanged edits nothing, except the safety refresh. Nothing here is a turn,
+  queues anything for the Lambda, wakes the host or counts as owner activity for idle stop.
+- **The message.** Sent with `disable_notification`, then `pinChatMessage` with `disable_notification: true`; its
+  id is in `~/.local/state/remote-agent/overview.json` (with on/off and the last text). An edit Telegram answers
+  "message to edit not found" (deleted) sends and pins a new one; on the safety refresh, a private chat with no
+  pinned message at all (unpinned by hand) gets ours pinned again (a pin of the owner's own is left alone).
+- **`/overview on|off`** (Lambda: a bridge command, recorded in the activity log as `chat overview started`
+  with `set`; the bridge checks the user again): `off` unpins it, forgets it and stops updating; `on` (the
+  default) sends a new one at the next tick; bare `/overview` shows the setting.
+- **Failures** never touch chat turns: each source is guarded (a failed one is left out, the event's reason
+  `partial`; tasks show "unavailable"). Every refresh writes one `overview.refresh` action event (tool `bridge`;
+  meta `mode` `create` / `edit` / `recreate` / `unchanged` and counts), `/overview on|off` writes `overview.on` /
+  `overview.off` ([Tracing](tracing.md)).
 
 ### How agent replies look (Markdown → Telegram HTML)
 

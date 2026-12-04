@@ -10,6 +10,7 @@ buttons and the idle notice.
                         next message, like a bare /here
   /where                the current conversation: title, agent/account, started, last active
   /devchat [here|off]   where dev-job messages go (lib/chat/dev_chat.py): shows it, sets this group, or clears it
+  /overview [on|off]    the pinned overview in the owner's private chat (lib/chat/overview.py): status, on, off
   /chats [n]            the 5 most recent conversations, numbered, with a button each; /chats <n> or a
                         tap (chat:go:<conv_id>) makes that one current. Refused while a chat turn of
                         this chat runs or waits: its reply would land in the wrong conversation
@@ -46,6 +47,7 @@ from chat import chat_selection
 from chat import chat_titles
 from chat import conversations
 from chat import dev_chat
+from chat import overview
 from devjobs import job_failures
 from devjobs import pr_sync
 from tracing import tracing
@@ -80,6 +82,10 @@ class Controls:
             name = chat_titles.title_of(chat_id, tg=self.tg) if str(chat_id).startswith("-") else None
             return dev_chat.command(chat_id, text, name)
         threading.Thread(target=self.answer, args=(chat_id, "/devchat", run), daemon=True).start()
+
+    def cmd_overview(self, chat_id, text):  # the owner's (Bridge.command checked the user); unpin: own thread
+        ov = overview.of(self) or overview.Overview(self)
+        threading.Thread(target=self.answer, args=(chat_id, "/overview", ov.command, text), daemon=True).start()
 
     def cmd_report(self, chat_id, text):
         self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
