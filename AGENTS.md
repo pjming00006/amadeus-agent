@@ -90,6 +90,11 @@ host/lib/chat/email_relay.py     bridge: hands the Lambda-signed email approval 
                             /homeline and home-line taps to `sudo ra-homeline --approval`)
 host/lib/file_policy.py     which local files may leave the host (executables, scripts, secrets by name/location):
                             tg-send and ra-drive put share it (ra-drive imports it only after dropping to the caller)
+host/lib/web_rules.py       the page safety rules every browser shares (URLs, fields, clicks, bot checks, untrusted
+                            page text): the browser server and laptop-browser ("host_lib"), the Mac's agent-browser
+                            daemon (copied by its install)
+host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> home -> laptop -> owner; host names,
+                            levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
 host/lib/chat/chat_reactions.py  the owner's emoji reactions (Lambda: message_reaction, private + groups, no wake) -> kept per conversation,
@@ -154,6 +159,10 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
                             home_line.py: budgets + the Mac hop for a blocked page, see host/bin/ra-homeline)
                             google-hotels/server.py: stdlib stand-in for stays' sdist-only `ratelimit`
                             ("omit"), then stays' own stdio server
+                            laptop-browser/: our own server (server.py + laptop_core.py), off by default: the
+                            laptop_* tools drive the owner's laptop agent Chrome (laptop/agent-browser) over the
+                            tailnet (ra-homeline --install: credential + drop-in; --spool-laptop: its outbox ->
+                            trace events + activity); docs/architecture/laptop-browser.md
 host/gateway/               the model gateway (docs/architecture/model-gateway.md): models.json (aliases -> backends),
                             litellm.json (the pin + "omit") -> requirements.txt (hash-locked: scripts/mcp-lock.sh gateway)
 host/lib/gateway/           model_gateway.py (root: install from agentctl, config from agent_settings, root-only keys
@@ -206,6 +215,7 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             checkout, one at a time, nice 10, cached per head+main SHA, waits on low memory during a job)
                             -> ONE silent status message per repo, edited in place; a newly failing PR notifies once)
 host/bin/tg-send            agent sends a file to the owner's Telegram chat (no sudo; refuses scripts, secrets, >50 MB)
+host/bin/site-ladder        agent's web-ladder memory: get/record/list/forget per site (no sudo; action events, metadata)
 host/bin/ra-sleep           root-owned copy in /usr/local/bin: agent may sudo it (power off on request)
 host/bin/ra-email           root-owned copy in /usr/local/bin: agent may sudo it (send-only Gmail to a root-owned
                             allowlist; anyone else only via a Lambda-signed Telegram approval; token, allowlist,
@@ -283,6 +293,10 @@ host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's hom
 laptop/home-proxy/          the Mac end of the home line: home_proxy.py (stdlib CONNECT proxy on the Mac's Tailscale
                             address only; public destinations via sandbox_net.resolve; own caps), home-proxy.sh
                             (launchd agent: make home-proxy-install|uninstall|status)
+laptop/agent-browser/       the laptop browser's Mac end: agent_browser.py (stdlib daemon: its own Chrome with a
+                            dedicated --user-data-dir, CDP on 127.0.0.1, traffic through sandbox_net's proxy; API on
+                            the Mac's Tailscale address for the host's IP + token, one session, caps, pacing,
+                            web_rules + phase-1 refusals), agent-browser.sh (launchd: make agent-browser-*)
 .github/dependabot.yml      weekly Dependabot updates (pip-compile pairs, actions, Terraform locks; MCP locks
                             security-only); .github/workflows/chrome-pin.yml + scripts/chrome-pin-check.py:
                             weekly issue when the browser's Chrome pin is behind stable. README "Dependabot"

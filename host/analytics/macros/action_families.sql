@@ -2,13 +2,13 @@
   Action families (the part of `action` before the first dot) that stg_actions takes from turns/, the
   agent-writable directory. Each is written by the agent user (lib/tracing/tracing.py write_action, or
   `tracing.py action` from shell): tg-send, agent-tasks, the chat bridge, the dev-job runner, PR sync and
-  validate, the pre-push guard. A family not listed is dropped from turns/, above all the root tools' own
+  validate, the pre-push guard, site-ladder. A family not listed is dropped from turns/, above all the root tools' own
   (email, mail, drive, calendar, app, repo, turn, homeline, github): those count only from the root-owned
   actions/. tests/test_trace_analytics.py checks this list against the code's write_action calls.
 #}
 {% macro agent_action_families() %}
   {{ return(['tg', 'tasks', 'chats', 'devchat', 'overview', 'chat', 'bridge', 'elsewhere', 'decision',
-             'dev_job', 'pr_validate', 'pr_sync', 'git']) }}
+             'dev_job', 'pr_validate', 'pr_sync', 'git', 'site_ladder']) }}
 {% endmacro %}
 
 {#
