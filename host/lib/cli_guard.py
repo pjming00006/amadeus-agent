@@ -10,11 +10,13 @@ the owner explicitly asks. Built-in subagents (Claude's Agent tool) are never af
 """
 
 import pathlib
+import re
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Commands a dev-job session must not run: every provider's CLI (host/providers/<name>/ is named after
-# it: claude, codex) plus the host tools that start agent sessions (agent-dev queues a job, agentctl
+# it: claude, codex; a provider that runs another one's CLI says so with CLI_COMMAND=<name> in its provider.sh,
+# e.g. local runs codex) plus the host tools that start agent sessions (agent-dev queues a job, agentctl
 # serves and logs in). Telegram chats and scheduled tasks don't get the guard: there the owner may ask.
 WRAPPER_CLIS = ("agent-dev", "agentctl")
 CLI_GUARD_STUB = """#!/bin/sh
@@ -26,7 +28,10 @@ exit 126
 
 def names(root=RA_ROOT):
     """The guarded command names: every provider's CLI plus WRAPPER_CLIS, sorted."""
-    providers = {p.parent.name for p in (pathlib.Path(root) / "providers").glob("*/provider.sh")}
+    providers = set()
+    for p in (pathlib.Path(root) / "providers").glob("*/provider.sh"):
+        m = re.search(r"^CLI_COMMAND=([A-Za-z0-9_.-]+)\s*$", p.read_text(), re.M)
+        providers.add(m.group(1) if m else p.parent.name)
     return sorted(providers | set(WRAPPER_CLIS))
 
 

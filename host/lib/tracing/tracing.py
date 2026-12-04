@@ -156,8 +156,21 @@ def reply_failed(stdout):
     return not isinstance(out, dict) or bool(out.get("error"))
 
 
+def reply_unavailable(stdout):
+    """True when provider_chat's JSON line says its model couldn't be reached ("unavailable")."""
+    lines = [ln for ln in (stdout or "").strip().splitlines() if ln.startswith("{")]
+    try:
+        out = json.loads(lines[-1]) if lines else None
+    except ValueError:
+        return False
+    return isinstance(out, dict) and bool(out.get("unavailable"))
+
+
 def reply_outcome(stdout, limited):
-    """(outcome, reason) of a provider_chat call that ran to the end."""
+    """(outcome, reason) of a provider_chat call that ran to the end. Its model unreachable ("unavailable",
+    lib/chat/chat_reply.py): error, reason unavailable (the fallback's turn is the next event)."""
+    if reply_unavailable(stdout):
+        return "error", "unavailable"
     if limited:
         return "limited", None
     return ("error", "provider_error") if reply_failed(stdout) else ("ok", None)

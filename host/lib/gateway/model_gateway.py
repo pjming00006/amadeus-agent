@@ -258,9 +258,12 @@ def env_file(values):
 
 
 def client_doc(resolved, key):
-    """CLIENT_FILE: everything a harness needs (and may have)."""
+    """CLIENT_FILE: everything a harness needs (and may have). self_hosted: the aliases served by the GPU box
+    (a self-hosted backend), so a harness knows when to wake it first (providers/local/provider.sh)."""
     return {"v": 1, "base_url": BASE_URL, "api_key": key,
             "aliases": {alias: a["error"] for alias, a in resolved.items()},
+            "self_hosted": sorted(alias for alias, a in resolved.items()
+                                  if BACKENDS.get(a["backend"], {}).get("self_hosted")),
             "trace_header": "x-ra-trace-id"}
 
 

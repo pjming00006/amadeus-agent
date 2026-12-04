@@ -521,3 +521,6 @@ sequenceDiagram
 says so instead of showing buttons.
 The unanswered message is dropped once a later turn succeeds (or on `/new`), so tapping an old "Continue"
 button afterwards only replies that it's out of date: no agent switch, no turn, chat state unchanged.
+A reply that says `"unavailable"` (the agent couldn't reach its model, e.g. `local` with the gateway off) does
+the same handoff at once, without buttons, after one line saying why
+([local-provider.md](local-provider.md#fallback-when-the-model-is-unavailable)).

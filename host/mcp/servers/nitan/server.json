@@ -47,7 +47,8 @@
   },
   "providers": [
     "claude",
-    "codex"
+    "codex",
+    "local"
   ],
   "accounts": [
     "main",

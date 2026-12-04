@@ -26,6 +26,13 @@ RAM and 850 MB of disk.
 An alias without its key or address answers with a clear error (`local-qwen isn't set up yet: ...`); the other
 aliases work.
 
+### Chat with it from Telegram
+
+The `local` agent runs Codex against the gateway ([local-provider.md](../architecture/local-provider.md)): send
+`/new local` in a chat (or create a task with `--agent local`). It asks for `agent_settings.local_model_alias`
+(default `local-qwen`; set `luna` to compare the same harness on OpenAI's model). When the gateway or the model
+isn't available, the message goes to the fallback agent (Claude) with one line saying why.
+
 ### Turn it off
 
 `model_gateway = "off"` (or remove it) and `make deploy`: both services stop and the venv is deleted. The keys stay

@@ -7,8 +7,8 @@ The on-demand personal LLM has three separate layers, so the agent harness and t
 1. **Model server**: vLLM on the GPU box (normally stopped), or a hosted API (OpenAI, later others).
 2. **Model gateway** (this page): LiteLLM proxy on the host, `127.0.0.1:39200` only. It maps **aliases** to
    backends and holds the backends' real keys.
-3. **Agent harness**: a provider (`host/providers/<name>/provider.sh`, PR 5) pointed at the gateway, never at a
-   model directly.
+3. **Agent harness**: a provider (`host/providers/<name>/provider.sh`) pointed at the gateway, never at a
+   model directly: `local`, Codex on the gateway ([local-provider.md](local-provider.md)).
 
 Why a gateway: a harness only knows "the model `local-qwen` at the gateway". Switching the model behind an alias,
 comparing it with another (`luna`), or adding a backend is a config change, not a harness change. The real API
@@ -75,9 +75,9 @@ All in `/srv/agent/secrets/model-gateway/` (root `0700`, files `0600`), never in
 - `gateway.env`: the above as `KEY=value` lines; systemd reads it as root (`EnvironmentFile=`) and passes them to
   LiteLLM. LiteLLM's `config.yaml` only refers to them (`os.environ/OPENAI_API_KEY`).
 
-Harnesses (PR 5) get only `/etc/remote-agent/model-gateway.json` (root:agent `0640`): `base_url`
-(`http://127.0.0.1:39200/v1`), `api_key` (the client key), the aliases with why each isn't ready, and
-`trace_header`. Shell form: `eval "$(agentctl gateway client-env)"` gives `RA_GATEWAY_BASE_URL` and
+Harnesses get only `/etc/remote-agent/model-gateway.json` (root:agent `0640`): `base_url`
+(`http://127.0.0.1:39200/v1`), `api_key` (the client key), the aliases with why each isn't ready, `self_hosted`
+(the aliases served by the GPU box, so a harness knows to wake it first) and `trace_header`. Shell form: `eval "$(agentctl gateway client-env)"` gives `RA_GATEWAY_BASE_URL` and
 `RA_GATEWAY_API_KEY`. A harness sends its turn's trace id as `x-ra-trace-id: $RA_TRACE_ID`.
 
 To rotate the client key: delete `client_key` in the secrets dir and run `sudo agentctl gateway install`.
