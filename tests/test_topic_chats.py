@@ -274,6 +274,91 @@ class FakeBotAPI(support.FakeTelegram):
         return {"ok": True}
 
 
+class CreateElsewhereTest(LambdaBase):
+    """agent-tasks create --chat: asked in Dev (-1001), delivers to Reminders (-1003), card and tap there."""
+
+    def create_elsewhere(self, chat_id="-1003", **extra):
+        return self.request(dict({"action": "create", "chat_id": chat_id, "from_chat_id": "-1001", "user_id": OWNER,
+                                  "conv_id": "a1b2c3d4", "prompt": "Remind the owner to stretch",
+                                  "at": "2026-11-25 09:00", "summary": "Tomorrow 09:00"}, **extra))
+
+    def card(self):
+        """The last Confirm card (the activity record's getChat for the target's title comes after it)."""
+        i = max(i for i, (m, _) in enumerate(self.sent) if m == "sendMessage")
+        self.sent.append(self.sent[i])
+        return super().card()
+
+    def test_card_goes_to_the_target_chat_and_the_task_delivers_there(self):
+        out = self.create_elsewhere()
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(out["chat"], '"Reminders"')
+        self.assertIn('Confirm in "Reminders"', out["state"])
+        sends = [kw for m, kw in self.sent if m == "sendMessage"]
+        self.assertEqual([kw["chat_id"] for kw in sends], [-1003], "one card, in the target chat only")
+        self.assertTrue(sends[0]["text"].startswith("⏰ New task: confirm?"))
+        t = self.task(out["id"])
+        self.assertEqual((t["chat_id"], t["chat_title"]), (-1003, "Reminders"))
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "DISABLED")
+        ev, = self.events("create")
+        self.assertEqual(ev["outcome"], "proposed")
+        self.assertEqual({k: ev["details"].get(k) for k in ("conv", "chat", "to", "to_title")},
+                         {"conv": "a1b2c3d4", "chat": "-1001", "to": "-1003", "to_title": "Reminders"},
+                         "the asking conversation hears about the tap; the target is metadata")
+        self.assertNotIn("stretch", json.dumps(ev["details"]), "no prompt text in the details")
+
+    def test_confirm_and_cancel_in_the_target_chat(self):
+        out = self.create_elsewhere()
+        card = self.card()
+        self.assertEqual(card["chat"]["id"], -1003)
+        self.tap(f"task:on:{out['id']}", card, user=43)  # not the owner
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "DISABLED")
+        self.tap(f"task:on:{out['id']}", card)
+        self.assertEqual(self.sched.schedules[out["id"]]["State"], "ENABLED")
+        listed, = tasks.handle_request({"action": "list"})["tasks"]
+        self.assertEqual((listed["id"], listed["chat"], listed["state"]), (out["id"], '"Reminders"', "active"))
+        other = self.create_elsewhere(at="2026-11-26 09:00", summary="Thu 09:00")
+        self.tap(f"task:del:{other['id']}", self.card())
+        self.assertNotIn(other["id"], self.sched.schedules)
+
+    def test_nothing_is_created_when_the_target_is_not_usable(self):
+        self.members[(-1003, 42)] = "left"  # the owner left Reminders
+        out = self.create_elsewhere()
+        self.assertFalse(out["ok"])
+        self.assertIn("isn't in that chat", out["error"])
+        del self.chats[-1003]  # the bot isn't in it (getChatMember fails too)
+        self.members.pop((-1003, 42))
+        self.assertFalse(self.create_elsewhere()["ok"])
+        self.assertEqual(self.sched.schedules, {})
+        self.assertFalse([kw for m, kw in self.sent if m == "sendMessage"])
+        self.assertEqual([e["outcome"] for e in self.events("create")], ["refused", "refused"])
+
+    def test_a_card_that_cant_be_posted_creates_nothing(self):
+        real = h.telegram_api
+
+        def api(method, **kw):
+            if method == "sendMessage":
+                self.sent.append((method, kw))
+                return {"ok": False, "error_code": 403, "description": "Forbidden: bot is not a member"}
+            return real(method, **kw)
+        with mock.patch.object(h, "telegram_api", api):
+            out = self.create_elsewhere()
+        self.assertFalse(out["ok"])
+        self.assertIn("Couldn't post the Confirm card in that chat (\"Reminders\")", out["error"])
+        self.assertIn("Forbidden: bot is not a member", out["error"])
+        self.assertEqual(self.sched.schedules, {})
+
+    def test_the_target_is_signed(self):
+        signed = support.signed_task({"action": "create", "chat_id": "-1003", "from_chat_id": "-1001",
+                                      "user_id": OWNER, "prompt": "p", "at": "2026-11-25 09:00", "summary": "s"},
+                                     None, self.now.timestamp())
+        for field, value in (("chat_id", "-1002"), ("from_chat_id", "-1002")):
+            out = tasks.handle_request(dict(signed, **{field: value}))
+            self.assertFalse(out["ok"], field)
+            self.assertIn("Not signed by the host's root", out["error"])
+        self.assertEqual(self.sched.schedules, {})
+        self.assertTrue(tasks.handle_request(signed)["ok"])
+
+
 class HostBase(unittest.TestCase):
     def setUp(self):
         for f in (dev_chat.STATE, chat_titles.STATE):
@@ -305,14 +390,16 @@ class ChatContextTest(HostBase):
 
 
 def run_agent_tasks(argv, env, answer=b'{"ok": true}'):
-    """agent-tasks main() with a fake Lambda -> (exit code, requests sent, stdout)."""
+    """agent-tasks main() with a fake Lambda -> (exit code, requests sent, stdout). answer: the Lambda's answer
+    to every call, or a function of the request."""
     agent_tasks = support.load_tool("agent-tasks")
     calls = []
 
     class Lam:
         def invoke(self, FunctionName, Payload):
-            calls.append(json.loads(Payload)["task_request"])
-            return {"Payload": io.BytesIO(answer)}
+            req = json.loads(Payload)["task_request"]
+            calls.append(req)
+            return {"Payload": io.BytesIO(answer(req) if callable(answer) else answer)}
 
     cfg = {"telegram_user_ids": [OWNER], "function_name": "bot"}
     with mock.patch.object(agent_tasks.host_config, "chat_config", lambda: cfg), \
@@ -373,10 +460,86 @@ class AgentTasksTest(HostBase):
         chats = json.loads(out)["chats"]
         self.assertEqual([c.get("current") for c in chats], [None, True])
 
+    CHATS = [{"chat_id": "42", "kind": "private", "title": None, "label": "private"},
+             {"chat_id": "-1001", "kind": "group", "title": "Dev", "label": '"Dev"'},
+             {"chat_id": "-1003", "kind": "group", "title": "Reminders", "label": '"Reminders"'},
+             {"chat_id": "-1004", "kind": "group", "title": "Learning", "label": '"Learning"'},
+             {"chat_id": "-1005", "kind": "group", "title": "Learning", "label": '"Learning"'}]
+
+    def test_chat_titles_resolve(self):
+        match = support.load_tool("agent-tasks").match_chat
+        for value, want in (("Reminders", "-1003"), ("reminders", "-1003"), ("  REMINDERS ", "-1003"),
+                            ('"Reminders"', "-1003"), ("private", "42"), ("Private", "42"), ("-1004", "-1004"),
+                            ("42", "42")):
+            chat, problem = match(value, self.CHATS, OWNER)
+            self.assertEqual((chat and chat["chat_id"], problem), (want, None), value)
+        for value, why in (("Learning", "More than one chat is called \"Learning\""),
+                           ("Remind", "No chat the bot knows is called \"Remind\""),
+                           ("-1999", "Chat -1999 isn't one the bot knows"), ("", "--chat needs a chat")):
+            chat, problem = match(value, self.CHATS, OWNER)
+            self.assertIsNone(chat, value)
+            self.assertIn(why, problem)
+        self.assertIn('"Learning" (-1004); "Learning" (-1005)', match("Learning", self.CHATS)[1])
+        self.assertIn('Known chats: private (42); "Dev" (-1001); "Reminders" (-1003)', match("x", self.CHATS)[1])
+        self.assertIn("No private chat", match("private", self.CHATS[1:])[1])
+
+    def lambda_answer(self, req):
+        if req["action"] == "chats":
+            return json.dumps({"ok": True, "chats": self.CHATS}).encode()
+        return json.dumps({"ok": True, "id": "t1a2b", "next_run": "Wed Nov 25 09:00 PST (in 14h)"}).encode()
+
+    def test_create_with_chat_signs_the_target(self):
+        before = len(trace_events())
+        argv = ["create", "--at", "2026-11-25 09:00", "--summary", "Tomorrow 09:00", "--prompt", "Stretch",
+                "--chat", "reminders"]
+        code, calls, out = run_agent_tasks(argv, {"RA_CHAT_ID": "-1001", "RA_CONV_ID": "a1b2c3d4"},
+                                           self.lambda_answer)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([c["action"] for c in calls], ["chats", "create"])
+        create = calls[1]
+        self.assertEqual((create["chat_id"], create["from_chat_id"], create["conv_id"]), ("-1003", "-1001", "a1b2c3d4"))
+        self.assertRegex(create["sig"], "^[0-9a-f]{64}$", "root signed it, target included")
+        self.assertEqual(json.loads(out)["note"], 'Confirm card sent to "Reminders"')
+        ev = trace_events()[before:]
+        self.assertEqual([(e["action"], e["outcome"], e["meta"]) for e in ev],
+                         [("tasks.create", "ok", {"task": "t1a2b", "to_chat": "-1003"})])
+
+    def test_create_with_this_chat_is_a_plain_create(self):
+        argv = ["create", "--at", "2026-11-25 09:00", "--summary", "s", "--prompt", "p", "--chat", "Dev"]
+        code, calls, out = run_agent_tasks(argv, {"RA_CHAT_ID": "-1001"}, self.lambda_answer)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[1]["chat_id"], "-1001")
+        self.assertNotIn("from_chat_id", calls[1])
+        self.assertNotIn("note", json.loads(out))
+
+    def test_create_with_an_unknown_or_ambiguous_chat_creates_nothing(self):
+        before = len(trace_events())
+        for value, why in (("Nowhere", 'No chat the bot knows is called "Nowhere"'),
+                           ("learning", 'More than one chat is called "learning"')):
+            argv = ["create", "--at", "2026-11-25 09:00", "--summary", "s", "--prompt", "p", "--chat", value]
+            code, calls, out = run_agent_tasks(argv, {"RA_CHAT_ID": "-1001"}, self.lambda_answer)
+            self.assertEqual((code, [c["action"] for c in calls]), (1, ["chats"]), value)
+            self.assertIn(why, json.loads(out)["error"])
+            self.assertIn("Nothing created", json.loads(out)["error"])
+        self.assertEqual([(e["action"], e["outcome"], e["reason"]) for e in trace_events()[before:]],
+                         [("tasks.create", "refused", "unknown_chat")] * 2)
+
+    def test_create_with_chat_is_refused_in_read_only_turns(self):
+        argv = ["create", "--at", "2026-11-25 09:00", "--summary", "s", "--prompt", "p", "--chat", "Reminders"]
+        code, calls, out = run_agent_tasks(argv, {"RA_CHAT_ID": "-1001", "RA_TASK_KIND": "jobfail"},
+                                           self.lambda_answer)
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("investigates a failed dev job", out)
+
+    def test_followup_has_no_chat_option(self):
+        with self.assertRaises(SystemExit):
+            run_agent_tasks(["followup", "--in", "1d", "--reason", "r", "--prompt", "p", "--chat", "Dev"],
+                            {"RA_CHAT_ID": "42"})
+
     def test_instructions_describe_chats_and_move(self):
         text = (support.LIB / "prompts/agent-tasks.md").read_text()
         for want in ("[Chat: private]", "agent-tasks chats", "agent-tasks move ID", "Never refuse",
-                     "here is fine", "/devchat"):
+                     "here is fine", "/devchat", "--chat"):
             self.assertIn(want, text)
 
 

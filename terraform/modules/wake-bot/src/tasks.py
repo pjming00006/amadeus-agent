@@ -35,7 +35,10 @@ them (`sudo ra-turn sign task`, ra_common/signed.py). Root signs nothing for a f
 investigation turn, no followup or move for a follow-up's run, and puts its own record of the turn in
 origin_kind; the agent user can invoke this function directly, so nothing else would stop it.
 
-Which chat: chat_id is where the task was created. A group's title is kept with the task (chat_title, from getChat
+Which chat: chat_id is where the task delivers and where its Confirm card goes: the chat it was created in, or
+with `agent-tasks create --chat` another chat the owner named (create_request; the asking chat comes along as
+from_chat_id, only for the activity log and the decision line back to that conversation). Both are in root's
+signature; the owner must be in the target chat and the card must arrive there, else nothing is created. A group's title is kept with the task (chat_title, from getChat
 at creation) so /tasks can say where each task delivers ("private" or the group's title, else the id). When the
 host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup: host
 lib/chat/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
@@ -730,12 +733,24 @@ CONV_ID = re.compile(r"[0-9a-f]{8}")
 def request_origin(req):
     """The asking chat conversation for the activity log ("conv", "chat", "account"), so the host's chat bridge
     can tell that conversation about the owner's Confirm/Cancel (host/lib/chat/chat_decisions.py). Well-formed
-    values only; a routing hint, nothing more."""
+    values only; a routing hint, nothing more. A create --chat asked in one chat (from_chat_id) for another
+    (chat_id): "chat" is the asking one, "to" the target's id and "to_title" its title (metadata only)."""
     out = {}
     if CONV_ID.fullmatch(str(req.get("conv_id") or "")):
         out["conv"] = req["conv_id"]
-    if re.fullmatch(r"-?[0-9]{1,20}", str(req.get("chat_id") or "")):
-        out["chat"] = str(req["chat_id"])
+    target = str(req.get("chat_id") or "").strip()
+    if not re.fullmatch(r"-?[0-9]{1,20}", target):
+        target = None
+    asked_in = from_chat_of(req) if req.get("action") == "create" else None
+    if asked_in and asked_in != target:
+        out["chat"] = asked_in
+        if target:
+            out["to"] = target
+            title = chat_title(target)
+            if title:
+                out["to_title"] = title
+    elif target:
+        out["chat"] = target
     if re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", str(req.get("account") or "")):
         out["account"] = req["account"]
     return out
@@ -793,26 +808,7 @@ def run_request(req):
         if action in SIGNED_ACTIONS:
             verify_signed(req)
         if action == "create":
-            chat_id = int(chat_id_of(req.get("chat_id"), "No chat to confirm in."))
-            if not owner_in(chat_id):
-                raise ValueError("The owner isn't in this chat (or Telegram didn't say), so a task can't be "
-                                 "created here.")
-            expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
-            task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
-                             req.get("summary"), expr, req.get("until"), enabled=False,
-                             account=req.get("account") or None, nonce=req.get("nonce"))
-            d = as_dict(*get(task_id))
-            warning = mismatch_warning(d["summary"], d["schedule"])
-            h.telegram_send(chat_id, confirm_text(d, warning),
-                            reply_markup={"inline_keyboard": [[
-                                {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
-                                {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
-            out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
-                   "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
-                   "agent": d["agent"], "account": d["account"]}
-            if warning:
-                out["warning"] = warning
-            return out
+            return create_request(req)
         if action == FOLLOWUP:
             return create_followup(req)
         if action == "list":
@@ -1024,6 +1020,57 @@ def confirm_text(d, warning):
     head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
     parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
     return "\n\n".join(x for x in parts if x)
+
+
+def create_request(req):
+    """agent-tasks create: a DISABLED task delivering to req's chat_id and its Confirm/Cancel card in that same
+    chat. With --chat (from_chat_id: the chat the agent was asked in) that is another chat the owner named; both
+    are in root's signature, so neither changes afterwards. The owner must be in it and the card must arrive
+    there, else nothing is created."""
+    chat_id = int(chat_id_of(req.get("chat_id"), "No chat to confirm in."))
+    elsewhere = from_chat_of(req) is not None and from_chat_of(req) != str(chat_id)
+    where = "that chat" if elsewhere else "this chat"
+    if not owner_in(chat_id):
+        raise ValueError(f"The owner isn't in {where} (or Telegram didn't say, e.g. the bot isn't in it), so a "
+                         f"task can't be created there.")
+    expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
+    task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
+                     req.get("summary"), expr, req.get("until"), enabled=False,
+                     account=req.get("account") or None, nonce=req.get("nonce"))
+    s, t = get(task_id)
+    d = as_dict(s, t)
+    warning = mismatch_warning(d["summary"], d["schedule"])
+    try:
+        r = h.telegram_send(chat_id, confirm_text(d, warning),
+                            reply_markup={"inline_keyboard": [[
+                                {"text": BUTTON["confirm"], "callback_data": f"task:on:{task_id}"},
+                                {"text": BUTTON["cancel"], "callback_data": f"task:del:{task_id}"}]]})
+        problem = None if isinstance(r, dict) and r.get("ok") else \
+            str((r or {}).get("description") if isinstance(r, dict) else r or "no answer")[:160]
+    except Exception as e:  # noqa: BLE001 - any failure: no card, so nobody can confirm it
+        problem = type(e).__name__
+    if problem:
+        try:
+            sched.delete_schedule(Name=task_id, GroupName=GROUP)
+        except sched.exceptions.ResourceNotFoundException:
+            pass
+        print(f"task {task_id}: Confirm card failed ({problem}); deleted it")
+        raise ValueError(f"Couldn't post the Confirm card in {where} ({chat_label(t)}): Telegram said {problem}. "
+                         "Nothing was created.")
+    out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
+           "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
+           "agent": d["agent"], "account": d["account"]}
+    if elsewhere:
+        out.update(chat=chat_label(t), state=f"pending: the user must tap Confirm in {chat_label(t)}")
+    if warning:
+        out["warning"] = warning
+    return out
+
+
+def from_chat_of(req):
+    """create --chat: the chat the agent was asked in (a well-formed id), else None."""
+    v = str(req.get("from_chat_id") or "").strip()
+    return v if re.fullmatch(r"-?[0-9]{1,20}", v) else None
 
 
 # --- Telegram ----------------------------------------------------------------

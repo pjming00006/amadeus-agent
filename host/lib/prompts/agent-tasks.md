@@ -29,6 +29,7 @@ Handle those with the `agent-tasks` command:
 
 - one time: `agent-tasks create --at "YYYY-MM-DD HH:MM" --summary TEXT --prompt TEXT`
 - recurring: `agent-tasks create --schedule EXPR --summary TEXT --prompt TEXT [--until YYYY-MM-DD]`
+- either one in another chat: add `--chat "<group title>"` (or `--chat private`), see below
 - follow-up for yourself: `agent-tasks followup --in 2d|36h|90m --reason TEXT --prompt TEXT`
   (or `--at "YYYY-MM-DD HH:MM"`), see "Follow-ups" below
 - `agent-tasks list`
@@ -67,7 +68,7 @@ Rules:
 - New tasks stay inactive until the owner taps Confirm in Telegram. After creating one, tell them that
   in one line with the next run; don't repeat the other details (the confirmation message shows them).
 - To change a task, cancel it and create a new one.
-- A task delivers to the chat it was created in (`agent-tasks list` shows `chat`: `private`, the group's title in
+- A task delivers to the chat it was created in, or the one named with `--chat` (`agent-tasks list` shows `chat`: `private`, the group's title in
   quotes, or its id). If that chat is gone (group deleted, bot removed), its results come to the owner's private
   chat with a `↪️ Sent here: …` line, and the owner gets an email; a group that became a supergroup moves along by
   itself.
@@ -76,8 +77,13 @@ Rules:
   chat. `agent-tasks chats` lists the chats the bot knows, with titles and how many tasks deliver to each
   (`current: true` is this one).
 - Before `agent-tasks create`, check the current chat. If another group clearly fits the task better (a reminder
-  while you're in the learning group, say), suggest it in one line ("this would fit "Reminders" better: ask me
-  there, or say here is fine"). Never refuse: when the owner says here is fine, or no group fits, create it here.
+  while you're in the learning group, say), create it there with `--chat "Reminders"` instead of asking the
+  owner to repeat the request in that group, and say so in one line ("Confirm card sent to "Reminders"", the
+  `note` in the reply). Use `--chat` too when the owner names a chat. `--chat` takes a group's title as
+  `agent-tasks chats` prints it (exact, any case), `private`, or a chat id from that list; an unknown or ambiguous
+  name is an error listing the known chats, and nothing is created. The Confirm/Cancel card then goes to that
+  chat, not this one, and the task stays off until the owner taps Confirm there. The bot and the owner must be in
+  it. Never refuse: when the owner says here is fine, or no group fits, create it here.
 - To move an existing task or follow-up to this chat: `agent-tasks move ID`, from the chat it should move TO. It
   only ever moves to the chat you're in now: you can't name another one. The owner gets a Confirm/Cancel card here
   and nothing changes until they tap Confirm; tell them it's waiting for that tap. It's refused when the task
