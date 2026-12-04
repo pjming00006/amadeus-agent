@@ -45,6 +45,8 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
     - [Chat with it from Telegram (the `local` agent)](docs/setup/model-gateway.md#chat-with-it-from-telegram)
   - [Browser home line](docs/setup/home-line.md#browser-home-line)
     - [One-time setup (after this change is deployed; on the Mac, from this checkout)](docs/setup/home-line.md#one-time-setup-after-this-change-is-deployed-on-the-mac-from-this-checkout)
+  - [Laptop agent browser](docs/setup/laptop-browser.md#laptop-agent-browser)
+    - [Trial checklist (not verified before you run it)](docs/setup/laptop-browser.md#trial-checklist-not-verified-before-you-run-it)
   - [GPU model box (on-demand, off by default)](docs/setup/gpu-model.md#gpu-model-box-on-demand-off-by-default)
   - [Skills (reusable agent instructions)](docs/setup/skills.md#skills-reusable-agent-instructions)
   - [Giving the agent repos](docs/setup/repos.md#giving-the-agent-repos)

@@ -271,6 +271,8 @@ class RootLaptopTest(thl.RootBase):
     def setUp(self):
         super().setUp()
         self.as_root()
+        from ra_common import trace
+        self.addCleanup(trace.TRACE.clear)  # rh.main leaves its run's event behind for the next tool
         self.lstate = self.dir / "laptop"
         (self.lstate / rh.LAPTOP_OUTBOX).mkdir(parents=True)
         for target, value in (("LAPTOP_STATE", str(self.lstate)), ("LAPTOP_DROPIN", str(self.dir / "ldrop/60.conf")),
