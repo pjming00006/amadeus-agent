@@ -72,7 +72,8 @@ two jobs plus two chat turns, hence the memory gate below.
 - **Declare.** `agent-dev start --scope GLOB` (repeatable) -> `job["scope"]`, a list of globs relative to the
   repo root, signed by root with the rest of the record (`ra-turn sign job` signs every field but `status`).
   No `--scope` = `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
-  (`git diff --name-only origin/<base>...origin/<branch>`; none known = the whole repo). Leases are keyed by
+  (`git diff --name-only origin/<base>...origin/<branch>`, with `*`, `?`, `[` escaped so each name matches
+  only itself, as in a widened lease; none known = the whole repo). Leases are keyed by
   repo: jobs in different repos never overlap.
 - **Globs.** `*`, `?`, `[...]` within a segment, `**` for any number of segments; a plain path also covers what's
   under it. Overlap (`globs_overlap`) is conservative: two wildcard segments overlap unless their literal
@@ -92,7 +93,9 @@ two jobs plus two chat turns, hence the memory gate below.
   stays), until that job is no longer running; then it syncs with the fresh default branch (a sync turn only if
   the branch now conflicts) and checks again. The job deadline (`JOB_TIMEOUT`) stops while it waits. Check and
   widen run under one lock, so two jobs never take the same file at once. A job never waits for a job that waits
-  for it (directly or through others): it takes the files and the paused one syncs when it resumes.
+  for it (directly or through others): it takes the files and the paused one syncs when it resumes. The wait
+  (`job["waiting"]`) is saved inside the same locked step as that cycle check, so two jobs that each hold the
+  other's files can't both decide to wait.
 - **Early check** (`early_conflicts`, every 10 min while two or more jobs run): `git merge-tree` of each pair of
   running same-repo branches; a real textual conflict asks the younger job to pause at its next check
   (in-process `PAUSES`), until the older one ends.

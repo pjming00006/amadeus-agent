@@ -233,6 +233,31 @@ class LeaseCheckTest(unittest.TestCase):
         self.assertIn("tests/a.py", r.job["lease"])
         self.assertTrue(leases.waits_on("me0001", "oth001", list(store.values())))
 
+    def test_two_jobs_holding_each_others_files_never_both_wait(self):
+        # A and B each changed a file in the other's lease. A's check and B's check run back to back, before A
+        # starts waiting: A's wait must already be recorded, so B takes the files instead of waiting too.
+        store = {}
+        a = FakeLeaseRunner(job("jobaaa", "running", lease=["host/**"]), store, ["tests/a.py"])
+        b = FakeLeaseRunner(job("jobbbb", "running", lease=["tests/**"]), store, ["host/b.py"])
+        holder, why = a._decide("push")
+        self.assertEqual(holder, "jobbbb")
+        self.assertEqual(a.job["waiting"]["for"], "jobbbb")  # recorded inside the same locked step
+        self.assertIn("tests/a.py", why)
+        self.assertEqual(b._decide("push"), (None, ""))
+        self.assertNotIn("waiting", b.job)
+        self.assertIn("host/b.py", b.job["lease"])
+        self.assertIn("overlap", [e["reason"] for e in lease_events()[-2:]])
+
+    def test_widened_lease_and_sync_scope_escape_glob_characters(self):
+        store = {}
+        r = FakeLeaseRunner(job("me0001", "running", lease=["host/**"]), store, ["web/[id].js"])
+        self.assertFalse(r.lease_check("push"))
+        self.assertEqual(r.job["lease"], ["host/**", "web/[[]id].js"])
+        self.assertTrue(leases.covers(r.job["lease"], "web/[id].js"))
+        self.assertFalse(leases.covers(r.job["lease"], "web/i.js"))
+        self.assertFalse(r.lease_check("push"))  # covered now: no second widen
+        self.assertEqual(len(r.job["lease"]), 2)
+
     def test_early_pause_request(self):
         store = {}
         r = FakeLeaseRunner(job("young1", "running", lease=["docs/**"]), store, [])
@@ -565,10 +590,10 @@ class SyncJobScopeTest(JobsDirTest):
         from devjobs import pr_sync
         card = {"repo": "ra", "base": "main"}
         pr = {"number": 7, "branch": "agent/x-abcdef", "title": "X"}
-        with mock.patch.object(pr_sync, "changed_files", return_value={"b.py", "a.py"}) as cf, \
+        with mock.patch.object(pr_sync, "changed_files", return_value={"b.py", "a.py", "w/[id].js"}) as cf, \
                 mock.patch.object(pr_sync.accounts, "require_logged_in"):
             j = pr_sync.queue_sync(card, pr, None)
-        self.assertEqual(j["scope"], ["a.py", "b.py"])
+        self.assertEqual(j["scope"], ["a.py", "b.py", "w/[[]id].js"])  # glob characters escaped
         self.assertEqual(cf.call_args[0][1:], ("origin/main", "refs/remotes/origin/agent/x-abcdef"))
 
 

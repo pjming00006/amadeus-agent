@@ -559,10 +559,12 @@ def queue_sync(card, pr, chat_id):
     account = dj.job_account(earlier) if earlier else accounts.DEFAULT
     accounts.require_logged_in(agent, account)
     task = earlier.get("task") or f"PR #{pr['number']}: {pr['title']}"
-    # Its lease (lib/devjobs/dev_job_leases.py): the PR's changed files (none known: the whole repo).
+    # Its lease (lib/devjobs/dev_job_leases.py): the PR's changed files, glob characters escaped (none known:
+    # the whole repo).
+    from devjobs.dev_job_leases import literal
     files = changed_files(dj.WORKSPACE / card["repo"], f"origin/{card['base']}", f"refs/remotes/origin/{pr['branch']}")
     job = dj.new_job(card["repo"], task, f"Sync #{pr['number']} with {card['base']}", agent, account, chat_id,
-                     continues=cont, sync=True, scope=sorted(files) or None)
+                     continues=cont, sync=True, scope=sorted(literal(f) for f in files) or None)
     dj.queue_job(job)
     log(f"sync job {job['id']} queued for {card['repo']} #{pr['number']}")
     return job
