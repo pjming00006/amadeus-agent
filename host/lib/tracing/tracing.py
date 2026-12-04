@@ -184,6 +184,9 @@ def write_turn(*args, **kwargs):
 
 # ---- agent-side action events (tg-send; root tools write their own) ------------------------------
 
+ACTION_OUTCOMES = ("ok", "pending_approval", "refused", "error")
+
+
 def write_action(tool, action, outcome, reason=None, trace_id=None, **meta):
     """An action event written as the agent user (to turns/, so it can be forged: "writer": "agent").
     trace_id: the caller's own (e.g. lib/devjobs/pr_sync.py's scans; the bridge's own commands make a new one), else
@@ -696,6 +699,12 @@ def main(argv=None):
     pr.add_argument("--base", default=str(BASE))
     pr.add_argument("--keep-days", type=int, default=KEEP_DAYS)
     sub.add_parser("new-id", help="print a new trace id")
+    ac = sub.add_parser("action", help="write one agent action event (shell callers, e.g. the pre-push guard; "
+                                       "trace id from RA_TRACE_ID, no meta)")
+    ac.add_argument("tool")
+    ac.add_argument("action")
+    ac.add_argument("outcome", choices=ACTION_OUTCOMES)
+    ac.add_argument("--reason")
     fl = sub.add_parser("flush-pending", help="turn start markers older than --older-than seconds into "
                                               "\"unfinished\" tool events (as the agent user)")
     fl.add_argument("--base", default=str(BASE))
@@ -704,6 +713,12 @@ def main(argv=None):
     if args.cmd == "new-id":
         print(new_trace_id())
         return 0
+    if args.cmd == "action":
+        names = [args.tool, args.action] + ([args.reason] if args.reason else [])
+        if not all(NAME.fullmatch(n) for n in names):
+            print("tracing: tool, action and reason are short names ([A-Za-z0-9._+-])", file=sys.stderr)
+            return 2
+        return 0 if write_action(args.tool, args.action, args.outcome, args.reason) else 1
     if args.cmd == "flush-pending":
         os.environ["RA_TRACES"] = args.base  # the events go next to the markers
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # python3 -I leaves it out

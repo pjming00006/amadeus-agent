@@ -20,6 +20,7 @@ from unittest import mock
 from support import ROOT
 
 from tracing import trace_analytics as ta
+from tracing import tracing
 
 AGENTCTL = ROOT / "host/bin/agentctl"
 SCRIPT = ROOT / "host/lib/tracing/trace_analytics.py"
@@ -171,6 +172,17 @@ def action(ts, tid, act, outcome="ok", writer="root", **meta):
             "reason": None, "meta": meta}
 
 
+def agent_action(ts, tid, tool_name, act, outcome="ok", reason=None, **meta):
+    """An agent action event as lib/tracing/tracing.py write_action writes it to turns/ (written by the real
+    function, then read back)."""
+    with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"RA_TRACES": d}), \
+            mock.patch.object(tracing, "stamp", return_value=ts):
+        tracing.write_action(tool_name, act, outcome, reason, tid, **meta)
+        [f] = pathlib.Path(d, "turns").glob("*.jsonl")
+        [event] = [json.loads(x) for x in f.read_text().splitlines()]
+    return event
+
+
 def tool(ts, tid, name, outcome="ok", kind="shell", reason=None):
     return {"v": 1, "ts": ts, "trace_id": tid, "type": "tool", "provider": "claude", "session_id": "s-" + (tid or "rc"),
             "tool_use_id": "toolu_x", "tool_name": name, "kind": kind, "duration_ms": 5, "outcome": outcome,
@@ -197,11 +209,15 @@ FIXTURE = {
         turn(d1(5), "t_00000000000000a2", "telegram", "claude", outcome="limited", wall=2000),
         turn(d1(6), "t_00000000000000a3", "telegram", "codex", wall=30000, fallback=True,
              usage={"input_tokens": 500, "output_tokens": 40, "cache_read_input_tokens": 200}),
+        agent_action(d1(7), "t_00000000000000a3", "git", "git.push_refused", "refused", "protected_branch"),
     ],
     "turns/2026-11-21.jsonl": [
         turn(d2(0), "t_00000000000000a4", "scheduled", "claude", cost=0.50, wall=60000,
              usage={"input_tokens": 10}),
         action(d2(1), "t_00000000000000a4", "tg.send_file", writer="agent", ext=".pdf", bytes=10),
+        agent_action(d2(1), "t_00000000000000a4", "agent-tasks", "tasks.create", task="abc123"),
+        # housekeeping with its own trace id: an action, but not a request of its own
+        agent_action(d2(5), "t_00000000000000b1", "bridge", "overview.refresh", "error", "edit_failed", mode="edit"),
         turn(d2(10), "t_00000000000000a5", "dev_job", "claude", cost=1.0, wall=100000, role="dev", round=0,
              usage={"input_tokens": 10}),
         turn(d2(20), "t_00000000000000a5", "dev_job", "claude", outcome="error", cost=0.4, wall=50000,
@@ -225,7 +241,7 @@ FIXTURE = {
 
 
 # Lines none of the numbers may count: turns/ and tools/ are agent-writable, so the agent could forge
-# root actions there (stg_actions takes only tg-send's tg.* actions from turns/, and the writer from
+# root actions there (stg_actions takes only the agent's own families from turns/, and the writer from
 # the directory), and a valid-JSON line missing key fields or with an unparsable time must be dropped
 # rather than fail the build.
 FORGED_AND_BAD = {
@@ -233,6 +249,10 @@ FORGED_AND_BAD = {
         action(d2(3), "t_00000000000000a4", "email.send", writer="root", recipients=1),
         dict(action(d2(3), "t_00000000000000a4", "email.propose", outcome="pending_approval"), writer=None),
         dict(action(d2(3), "t_00000000000000a4", "email.send"), tool="tg-send"),
+        agent_action(d2(3), "t_00000000000000a4", "agent-tasks", "email.send"),
+        *(agent_action(d2(3), "t_00000000000000a7", "bridge", a) for a in
+          ("mail.archive", "drive.share", "calendar.add", "app.run", "repo.clone", "turn.begin", "homeline.on",
+           "github.prs", "unknown.thing")),
         {k: v for k, v in turn(d2(4), "t_00000000000000a4", "scheduled", "claude", cost=9.0).items()
          if k != "outcome"},
         turn("2026-11-21Tnot-a-time", "t_00000000000000a4", "scheduled", "claude", cost=9.0),
@@ -290,8 +310,8 @@ class DbtModelsTest(unittest.TestCase):
         expect = {"traces": 6, "telegram_traces": 3, "scheduled_traces": 1, "dev_job_traces": 1, "turns": 6,
                   "turns_without_cost": 2, "input_tokens": 430, "output_tokens": 90, "cache_read_tokens": 1200,
                   "ok_turns": 4, "error_turns": 1, "limited_turns": 1, "fallback_turns": 1,
-                  "tool_calls": 8, "tool_errors": 1, "tool_denied": 1, "tool_unfinished": 1, "actions": 5,
-                  "actions_refused": 1, "emails_sent": 2,
+                  "tool_calls": 8, "tool_errors": 1, "tool_denied": 1, "tool_unfinished": 1, "actions": 8,
+                  "actions_refused": 2, "actions_failed": 1, "emails_sent": 2,
                   "emails_sent_direct": 1, "emails_needing_approval": 1, "files_sent": 1}
         self.assertEqual({k: m[k] for k in expect}, expect)
         self.assertAlmostEqual(m["cost_usd"], 2.0)
@@ -303,7 +323,8 @@ class DbtModelsTest(unittest.TestCase):
         self.assertAlmostEqual(m["telegram_latency_p95_ms"], 28000)
         self.assertEqual(m["top_tools"][0], ["Bash", 5, 1])
         self.assertEqual(dict(m["action_counts"]), {"email.send": 2, "email.propose": 1, "tg.send_file": 1,
-                                                    "drive.put": 1})
+                                                    "drive.put": 1, "tasks.create": 1, "overview.refresh": 1,
+                                                    "git.push_refused": 1})
         self.assertEqual(m["costliest_day"], {"date": TODAY, "cost_usd": 1.9, "traces": 3})
 
     def test_fct_traces(self):
@@ -325,10 +346,20 @@ class DbtModelsTest(unittest.TestCase):
                          ("no_turn", "unknown"))
 
     def test_forged_root_actions_in_turns_are_dropped(self):
-        rows = query(self.base, "select writer, tool, action from staging.stg_actions order by event_at")
-        self.assertEqual(sorted((r["writer"], r["action"]) for r in rows),
-                         [("agent", "tg.send_file"), ("root", "drive.put"), ("root", "email.propose"),
-                          ("root", "email.send"), ("root", "email.send")])
+        """turns/ gives only the agent's own families, always as writer agent; a line there claiming a root
+        tool's family (or writer root) counts nowhere."""
+        rows = query(self.base, "select writer, tool, action, counts_as_request from staging.stg_actions")
+        self.assertEqual(sorted((r["writer"], r["action"], r["counts_as_request"]) for r in rows),
+                         [("agent", "git.push_refused", False), ("agent", "overview.refresh", False),
+                          ("agent", "tasks.create", True), ("agent", "tg.send_file", True),
+                          ("root", "drive.put", True), ("root", "email.propose", True),
+                          ("root", "email.send", True), ("root", "email.send", True)])
+
+    def test_housekeeping_actions_join_a_request_but_are_not_one(self):
+        rows = {r["trace_id"]: r for r in query(self.base, "select * from marts.fct_traces")}
+        self.assertNotIn("t_00000000000000b1", rows, "an overview refresh isn't a request")
+        self.assertEqual(rows["t_00000000000000a3"]["actions_refused"], 1, "the refused push counts on its turn")
+        self.assertEqual(rows["t_00000000000000a4"]["action_count"], 3)
 
     def test_daily_mart(self):
         rows = query(self.base, "select metric_date, turns, cost_usd, tool_calls, email_approval_share "
@@ -361,7 +392,7 @@ class DbtMissingDirsTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
             m = json.loads(p.stdout)
             self.assertEqual((m["turns"], m["tool_calls"], m["tool_failure_rate"], m["top_tools"]), (6, 0, None, []))
-            self.assertEqual(m["actions"], 1)  # tg-send's, from turns/
+            self.assertEqual(m["actions"], 4)  # the agent's own, from turns/
 
     def test_no_traces_at_all(self):
         with tempfile.TemporaryDirectory() as d:
@@ -382,3 +413,41 @@ class FixtureSanityTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MACROS = ROOT / "host/analytics/macros/action_families.sql"
+# The root tools' families: they reach the warehouse only from the root-owned actions/.
+ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github"}
+
+
+def macro_list(name):
+    body = re.search(r"macro " + name + r"\(\) %\}\s*\{\{ return\(\[([^\]]*)\]\) \}\}", MACROS.read_text()).group(1)
+    return set(re.findall(r"'([a-z_]+)'", body))
+
+
+class ActionFamiliesTest(unittest.TestCase):
+    """stg_actions' allowlist for turns/ matches the actions the agent-side code writes there."""
+
+    def written_families(self):
+        found = {}
+        call = re.compile(r"write_action\(\s*\"[^\"]+\",\s*f?\"([a-z_]+)\.")
+        shell = re.compile(r"tracing\.py\"? action \S+ ([a-z_]+)\.")
+        for p in [*ROOT.glob("host/lib/**/*.py"), *ROOT.glob("host/bin/*"), *ROOT.glob("host/lib/git-hooks/*")]:
+            if p.is_file() and "rootlib" not in p.parts:
+                text = p.read_text(errors="replace")
+                for fam in call.findall(text) + shell.findall(text):
+                    found.setdefault(fam, p.name)
+        return found
+
+    def test_every_agent_family_is_allowed_and_no_root_family_is(self):
+        allowed, written = macro_list("agent_action_families"), self.written_families()
+        self.assertTrue({"tg", "tasks", "bridge", "chat", "decision", "pr_sync", "git"} <= set(written), written)
+        self.assertEqual(set(written) - allowed, set(), "an agent action family stg_actions would drop")
+        self.assertEqual(allowed - set(written), set(), "an allowed family nothing writes")
+        self.assertEqual(allowed & ROOT_FAMILIES, set())
+        self.assertLessEqual(macro_list("agent_request_families"), allowed)
+
+    def test_the_families_are_documented(self):
+        doc = (ROOT / "docs/architecture/tracing.md").read_text()
+        for fam in sorted(macro_list("agent_action_families") | ROOT_FAMILIES):
+            self.assertIn(f"`{fam}.", doc, fam)

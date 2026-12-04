@@ -6,11 +6,19 @@
 # owner merges the PR. A guardrail against habit and mistakes, not a security boundary: the agent owns the
 # clone and could delete this file or pass --no-verify. A clone's own earlier pre-push hook is kept as
 # pre-push.local and runs after this check, with the same arguments and input.
+#
+# A refusal is also a trace action, git.push_refused (lib/tracing/tracing.py, RA_TRACE_ID from the environment,
+# no ref or branch names): best effort; a missing or failing tracer never changes the decision.
+RA_LIB=${RA_LIB:-/opt/remote-agent/lib}
 refs=$(cat)
 printf '%s\n' "$refs" | while read -r _ _ remote_ref _; do
   case "$remote_ref" in
     refs/heads/main | refs/heads/master)
       echo "pre-push: refusing to push to ${remote_ref#refs/heads/}. Push an agent/* branch and open a PR." >&2
+      if [ -f "$RA_LIB/tracing/tracing.py" ] && command -v python3 >/dev/null 2>&1; then
+        python3 -I "$RA_LIB/tracing/tracing.py" action git git.push_refused refused --reason protected_branch \
+          </dev/null >/dev/null 2>&1 || :
+      fi
       exit 1
       ;;
   esac

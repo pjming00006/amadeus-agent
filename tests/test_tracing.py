@@ -252,6 +252,34 @@ class PropagationTest(unittest.TestCase):
         self.assertEqual((e["outcome"], e["reason"], e["session_id"]), ("limited", None, "s"))
 
 
+class ActionCliTest(unittest.TestCase):
+    """`tracing.py action` (shell writers such as the pre-push guard): names only, RA_TRACE_ID from the env."""
+
+    def run_cli(self, d, *args, trace_id="t_00000000000000c1"):
+        env = {**os.environ, "RA_TRACES": d, "RA_TRACE_ID": trace_id}
+        return subprocess.run(["python3", "-I", str(ROOT / "host/lib/tracing/tracing.py"), "action", *args],
+                              env=env, capture_output=True, text=True)
+
+    def events(self, d):
+        return [json.loads(x) for f in pathlib.Path(d, "turns").glob("*.jsonl") for x in f.read_text().splitlines()]
+
+    def test_writes_one_agent_action(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self.run_cli(d, "git", "git.push_refused", "refused", "--reason", "protected_branch")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            [e] = self.events(d)
+            self.assertEqual((e["trace_id"], e["writer"], e["tool"], e["action"], e["outcome"], e["reason"], e["meta"]),
+                             ("t_00000000000000c1", "agent", "git", "git.push_refused", "refused", "protected_branch",
+                              {}))
+
+    def test_refuses_free_text(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertNotEqual(self.run_cli(d, "git", "git.push_refused", "maybe").returncode, 0)
+            self.assertEqual(self.run_cli(d, "git", "push to main", "refused").returncode, 2)
+            self.assertEqual(self.run_cli(d, "git", "git.x", "ok", "--reason", "a b").returncode, 2)
+            self.assertEqual(self.events(d), [])
+
+
 class ActionWriterTest(unittest.TestCase):
     """host/rootlib/ra_common/trace.py: the one action-event writer of the root tools."""
 
