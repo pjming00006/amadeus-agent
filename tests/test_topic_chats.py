@@ -232,6 +232,58 @@ class ChatsTest(LambdaBase):
         self.assertEqual(self.events(), [e for e in self.events() if e["action"] == "create"], "chats records nothing")
 
 
+    def migrate(self, old=-5405, new=-1006, title="Reminders"):
+        """Group old became supergroup new: getChat on old refuses with migrate_to_chat_id; a task delivers to old."""
+        self.chats[old] = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": new},
+                           "description": "Bad Request: group chat was upgraded to a supergroup chat"}
+        self.chats[new] = {"ok": True, "result": {"id": new, "type": "supergroup", "title": title}}
+        tid = self.create(chat_id="-1003")
+        tasks.update(tid, task=dict(self.task(tid), chat_id=old, chat_title=title))
+        return tid
+
+    def test_a_migrated_group_is_one_entry_under_its_new_id(self):
+        tid = self.migrate()
+        self.chats[-1007] = {"ok": True, "result": {"id": -1007, "type": "group", "title": "Reminders"}}
+        for known in (["-5405", "-1006", "-1007"], ["-5405", "-1007"]):
+            out = tasks.handle_request({"action": "chats", "known": known})
+            groups = {c["chat_id"]: c for c in out["chats"] if c["kind"] == "group"}
+            self.assertNotIn("-5405", groups, known)
+            new = groups["-1006"]
+            self.assertEqual((new["title"], new["tasks"], new["task_ids"], new["was"], new["reachable"]),
+                             ("Reminders", 1, [tid], ["-5405"], True), known)
+            self.assertNotIn("was", groups["-1007"], "an unrelated group with the same title stays its own")
+        self.assertEqual(self.task(tid)["chat_id"], -5405, "chats is read-only: the task moves on its next run")
+        self.assertEqual(self.events("move_chat"), [])
+
+    def test_an_unusable_group_is_not_reachable(self):
+        tid = self.create(chat_id="-1003")
+        tasks.update(tid, task=dict(self.task(tid), chat_id=-5406, chat_title="Gone"))
+        out = tasks.handle_request({"action": "chats", "known": []})
+        gone, = [c for c in out["chats"] if c["chat_id"] == "-5406"]
+        self.assertEqual((gone["title"], gone["reachable"], gone["tasks"]), ("Gone", False, 1))
+
+    def service(self, **msg):
+        msg = dict({"message_id": 1, "date": 0, "from": {"id": 7}}, **msg)
+        with mock.patch.object(h, "matches_secret", lambda *a: True), \
+                mock.patch.object(h, "check_webhook_once", lambda: None):
+            return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+
+    def test_telegrams_migrate_message_moves_the_groups_tasks(self):
+        tid = self.migrate()
+        other = self.create(chat_id="-1001")
+        self.service(chat={"id": -5405, "type": "group"}, migrate_to_chat_id=-1009)  # getChat says -1006
+        self.assertEqual(self.task(tid)["chat_id"], -5405, "not what Telegram's getChat says: nothing moves")
+        self.service(chat={"id": -5405, "type": "group"}, migrate_to_chat_id=-1006)
+        self.assertEqual((self.task(tid)["chat_id"], self.task(tid)["chat_title"]), (-1006, "Reminders"))
+        self.assertEqual(self.task(other)["chat_id"], -1001)
+        self.service(chat={"id": -1006, "type": "supergroup"}, migrate_from_chat_id=-5405)  # the second one
+        ev = [(e["source"], e["outcome"], e["request_id"], e["actor"], e["details"]["chat"], e["details"]["to"])
+              for e in self.events("move_chat")]
+        self.assertEqual(ev, [("task", "done", tid, "system", "-5405", "-1006")])
+        self.assertFalse([m for m, _ in self.sent if m == "sendMessage" and _["chat_id"] in (-5405, -1006)],
+                         "nothing is said in the chat")
+
+
 class DevChatCommandLambdaTest(unittest.TestCase):
     def send(self, text, chat=-1001, user=42):
         msg = {"message_id": 1, "date": 0, "chat": {"id": chat}, "from": {"id": user}, "text": text}
@@ -384,6 +436,23 @@ class ChatContextTest(HostBase):
         self.assertRegex(prompt, r'^\[Now: [^\n]+\]\n\[Chat: group "Dev owner approved x"\]\nhello$')
         self.assertEqual(tb.with_now("hello").split("\n")[1], "hello", "no chat: no line")
 
+    def test_the_host_records_migrations_it_sees(self):
+        moved = {"ok": False, "error_code": 400, "parameters": {"migrate_to_chat_id": -1006},
+                 "description": "Bad Request: group chat was upgraded to a supergroup chat"}
+        tg = FakeBotAPI({-5405: {"ok": True, "result": {"title": "Reminders"}}})
+        self.assertEqual(chat_titles.title_of("-5405", tg=tg), "Reminders")
+        tg.chats[-5405] = moved
+        self.assertEqual(chat_titles.title_of("-5405", now=10**10, tg=tg), "Reminders", "the old title is kept")
+        self.assertEqual(chat_titles.migrations(), {"-5405": "-1006"})
+        self.assertEqual(chat_titles.known(), ["-1006"], "the old id is left out, the new one is in")
+        self.assertEqual(chat_titles.cached_title("-1006"), "Reminders")
+        self.assertFalse(chat_titles.record_migration("-5405", "-1006"), "not news")
+        chat_titles.STATE.unlink()
+        sent = support.FakeTelegram(ids=True, refuse={"-5407": dict(moved, parameters={"migrate_to_chat_id": -1008})})
+        with mock.patch.object(chat_delivery, "report", lambda *a: None):
+            chat_delivery.send(sent, -5407, "t", OWNER, ("task", "t1"))
+        self.assertEqual(chat_titles.migrations(), {"-5407": "-1008"})
+
     def test_run_agent_passes_the_chat_line(self):
         src = (support.LIB / "chat/telegram_bridge.py").read_text()
         self.assertIn("with_now(text, chat_id)", src[src.index("def _run_agent("):src.index("def labeled(")])
@@ -482,6 +551,52 @@ class AgentTasksTest(HostBase):
         self.assertIn('"Learning" (-1004); "Learning" (-1005)', match("Learning", self.CHATS)[1])
         self.assertIn('Known chats: private (42); "Dev" (-1001); "Reminders" (-1003)', match("x", self.CHATS)[1])
         self.assertIn("No private chat", match("private", self.CHATS[1:])[1])
+
+    MIGRATED = [{"chat_id": "42", "kind": "private", "title": None, "label": "private"},
+                {"chat_id": "-1006", "kind": "group", "title": "Reminders", "label": '"Reminders"', "was": ["-5405"]},
+                {"chat_id": "-1004", "kind": "group", "title": "Learning", "label": '"Learning"'},
+                {"chat_id": "-1005", "kind": "group", "title": "Learning", "label": '"Learning"'}]
+    OLD_LAMBDA = [{"chat_id": "-5405", "kind": "group", "title": "Reminders", "label": '"Reminders"', "reachable": True},
+                  {"chat_id": "-1006", "kind": "group", "title": "Reminders", "label": '"Reminders"', "reachable": True}]
+
+    def test_a_migrated_groups_title_means_its_new_id(self):
+        match = support.load_tool("agent-tasks").match_chat
+        for chats, moved in ((self.MIGRATED, None), (self.OLD_LAMBDA, {"-5405": "-1006"})):
+            for value in ("Reminders", "-5405", "-1006"):
+                chat, problem = match(value, chats, OWNER, moved)
+                self.assertEqual((chat and chat["chat_id"], problem), ("-1006", None), (value, moved))
+        self.assertIn("More than one chat is called", match("Reminders", self.OLD_LAMBDA, OWNER)[1],
+                      "a pair the host doesn't know about stays ambiguous")
+        self.assertIn('"Learning" (-1004); "Learning" (-1005)', match("Learning", self.MIGRATED, OWNER, {})[1],
+                      "two different groups with one title: still ambiguous")
+        self.assertNotIn("-5405", match("x", self.OLD_LAMBDA, OWNER, {"-5405": "-1006"})[1])
+
+    def test_chats_teaches_the_host_and_never_calls_an_old_id_reachable(self):
+        before = len(trace_events())
+        answer = json.dumps({"ok": True, "chats": self.MIGRATED}).encode()
+        code, _, out = run_agent_tasks(["chats"], {"RA_CHAT_ID": "-1006"}, answer)
+        self.assertEqual(code, 0)
+        self.assertEqual(chat_titles.migrations(), {"-5405": "-1006"})
+        self.assertEqual(json.loads(out)["chats"][1]["was"], ["-5405"])
+        answer = json.dumps({"ok": True, "chats": self.OLD_LAMBDA}).encode()
+        _, calls, out = run_agent_tasks(["chats"], {}, answer)
+        old, new = json.loads(out)["chats"]
+        self.assertEqual((old["reachable"], old["migrated_to"], new["reachable"]), (False, "-1006", True))
+        self.assertIn("-1006", calls[0]["known"])
+        ev = [e for e in trace_events()[before:] if e.get("action") == "chats.migrated"]
+        self.assertEqual([e["meta"] for e in ev], [{"old": "-5405", "new": "-1006"}], "one event per new pair")
+
+    def test_create_with_a_migrated_groups_title_goes_to_the_new_id(self):
+        argv = ["create", "--at", "2026-11-25 09:00", "--summary", "s", "--prompt", "p", "--chat", "Reminders"]
+        chat_titles.record_migration("-5405", "-1006")
+
+        def answer(req):
+            if req["action"] == "chats":
+                return json.dumps({"ok": True, "chats": self.OLD_LAMBDA}).encode()
+            return b'{"ok": true, "id": "t1a2b"}'
+        code, calls, out = run_agent_tasks(argv, {"RA_CHAT_ID": "-1001"}, answer)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(calls[1]["chat_id"], "-1006")
 
     def lambda_answer(self, req):
         if req["action"] == "chats":
