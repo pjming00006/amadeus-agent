@@ -218,7 +218,9 @@ class EnsureRootlibTest(unittest.TestCase):
             p = self.run_ensure(lib)
             self.assertEqual(p.returncode, 0, p.stderr)
             pkg = lib / "ra_common"
-            want = sorted(f.name for f in (ROOT / "host/rootlib/ra_common").glob("*.py"))
+            # + host/lib's egress proxy and relay (ra-app's "egress"), one source in host/lib
+            want = sorted([f.name for f in (ROOT / "host/rootlib/ra_common").glob("*.py")]
+                          + ["sandbox_net.py", "sandbox_relay.py"])
             self.assertEqual(sorted(os.listdir(pkg)), want)
             self.assertEqual([oct(d.stat().st_mode & 0o777) for d in (lib, pkg)], ["0o755", "0o755"])
             self.assertEqual({oct((pkg / f).stat().st_mode & 0o777) for f in want}, {"0o644"})
@@ -231,6 +233,7 @@ class EnsureRootlibTest(unittest.TestCase):
             self.assertNotEqual(pkg.stat().st_ino, inode)
             self.assertEqual(os.listdir(lib), ["ra_common"])  # no staging dirs left
             self.assertEqual((pkg / "files.py").read_bytes(), (ROOT / "host/rootlib/ra_common/files.py").read_bytes())
+            self.assertEqual((pkg / "sandbox_net.py").read_bytes(), (ROOT / "host/lib/sandbox_net.py").read_bytes())
 
     def test_runs_before_the_tools_are_installed(self):
         agentctl = (ROOT / "host/bin/agentctl").read_text()

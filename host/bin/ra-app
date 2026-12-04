@@ -50,6 +50,17 @@ into the run directory by a child that has dropped to the app user. After the ru
 Output that goes back to the caller has every injected secret value replaced by [redacted] (best effort: the
 full values, JSON string leaves and long lines of multi-line secrets).
 
+Network. Without an "egress" key a run reaches any host (only the metadata endpoint is blocked). With
+`"egress": ["api.example.com", "*.example.org", ...]` (exact lowercase hostnames, or "*." for subdomains) its runs
+(read verbs, dry runs, applies; not the venv build, which needs PyPI) have no direct network at all: their own
+network namespace, IPAddressDeny=any except localhost. Their one way out is sandbox_net's CONNECT proxy (ra-sandbox's,
+copied into ra_common by agentctl install) with that list as its allowlist, served by a child of ra-app running as
+`nobody` on a Unix socket only the app user can open, relayed to 127.0.0.1:3128 inside the run; HTTPS_PROXY /
+HTTP_PROXY point there, NO_PROXY is empty. Every refused host is listed at the end of the output
+("[ra-app: network: refused HOST: why]"); the run's trace event gets the allowed/refused counts and hostnames.
+"watch": paths ("dir/" for a whole directory) whose changes put a "⚠ Watched paths changed" line right under the
+title of an update proposal.
+
 Approvals use the email approval key and the wake-bot Lambda like ra-drive's shares, in their own signing domain
 ("ra-app-approval/v1"): the request is frozen in pending/<id>.json, shown with Approve / Discard, the Lambda signs
 the tap with the sha256 of the message the owner saw, the bridge runs --approval, root checks signature, expiry,
@@ -57,8 +68,9 @@ single use and that the owner saw exactly this request's preview. An approve ver
 commit and the sha256 of the inputs its dry run used: if either changed since, the apply is refused. Both are
 read and checked under the app's run lock right before the run (put-file and pinning wait for it).
 
-SIGTERM/SIGHUP stop the run's systemd unit and clean up (env file, writeback, run dir) before ra-app exits; a
-SIGKILLed run's leftovers are cleared before the next one.
+SIGTERM/SIGHUP stop the run's systemd unit and clean up (env file, egress proxy, writeback, run dir) before
+ra-app exits; a SIGKILLed run's leftovers are cleared before the next one (its proxy exits on its own once
+ra-app's end of the control pipe closes).
 
 Files (root 0700 unless noted):
   /srv/agent/secrets/apps/<app>/NAME   the app's secrets (0600, owned by the app user; make app-secret)
@@ -68,7 +80,8 @@ Files (root 0700 unless noted):
                                        "pinned" / "applied", "discarded", "expired" when pruned unapproved;
                                        --history / --status print what became of each request from it)
   /srv/agent/apps/<app>/               root:ra-app-<app> 0750: repo.git (root), venvs/ (root, read-only),
-                                       data/ (the app user's, 0700), run/ (only during a run)
+                                       data/ (the app user's, 0700), run/ (only during a run), net/ (egress
+                                       proxy socket, only during a run)
 
 Runs as root: stdlib only, isolated mode (-I); nothing from the bundle or the agent's home is imported. Shared
 code (ra_common: host/rootlib) comes only from agentctl's root-owned copy in /usr/local/lib/remote-agent.
@@ -89,10 +102,12 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 
 
@@ -160,6 +175,7 @@ load_rootlib()
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, history  # noqa: E402
+from ra_common import sandbox_net  # noqa: E402  (host/lib/sandbox_net.py, copied in by agentctl install)
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
@@ -205,7 +221,16 @@ B64 = re.compile(r"[A-Za-z0-9+/=]{1,%d}" % MAX_CHUNK)
 ACTIONS = ("approve", "discard")
 SIGNING_DOMAIN = "ra-app-approval/v1"  # ra-drive's shares: "ra-drive-share/v1", ra-email's: "ra-email-approval/v1"
 BUILTIN_VERBS = frozenset({"status", "update", "put-file", "help"})
-RESERVED_ENV = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "IFS", "ENV", "BASH_ENV"})
+RESERVED_ENV = frozenset({"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "IFS", "ENV", "BASH_ENV",
+                          "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"})
+PROXY_ENV = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")  # -> the run's proxy (manifest "egress")
+NO_PROXY_ENV = ("NO_PROXY", "no_proxy")  # set empty: nothing bypasses it
+PROXY_PORT = 3128  # the relay's port inside the run's own network namespace
+RELAY = RA_LIB + "/ra_common/sandbox_relay.py"  # host/lib/sandbox_relay.py, copied in by agentctl install
+PROXY_USER = "nobody"  # the egress proxy's user: not root, not the app
+MAX_EGRESS = 30  # hostnames in a manifest's "egress"
+MAX_WATCH = 30  # paths in a manifest's "watch"
+EGRESS_SHOWN = 20  # distinct hosts kept per run for the output and the trace
 RESERVED_ENV_PREFIXES = ("LD_", "PYTHON", "SYSTEMD_", "RA_", "GIT_", "SSH_", "SUDO_", "BASH_FUNC_")
 SANDBOX_HIDDEN = ("-/srv/agent/home", "-/srv/agent/secrets", "-/etc/remote-agent", "-/srv/agent/traces",
                   "-/opt/remote-agent.old", "-/opt/remote-agent.bad", "-/root")
@@ -397,6 +422,39 @@ def check_regex(rx, what, groups=None):
     return rx
 
 
+def check_egress(egress):
+    """"egress": None (no key: direct network as before) or the only hostnames a run may reach (exact lowercase
+    names, or "*.domain" for its subdomains; sandbox_net.ALLOW_PATTERN). [] = no network at all."""
+    if egress is None:
+        return None
+    if not isinstance(egress, list) or len(egress) > MAX_EGRESS:
+        raise ManifestError(f"\"egress\" must be a list of at most {MAX_EGRESS} hostnames")
+    for h in egress:
+        if not isinstance(h, str) or len(h) > 253 or not sandbox_net.ALLOW_PATTERN.fullmatch(h):
+            raise ManifestError(f"egress {h!r}: a lowercase hostname like api.example.com, or *.example.com "
+                                "for its subdomains (no IP addresses, ports or wider wildcards)")
+    if len(set(egress)) != len(egress):
+        raise ManifestError("egress: a hostname twice")
+    return list(egress)
+
+
+def check_watch(watch):
+    """"watch": paths whose changes put a warning at the top of an update proposal; "dir/" = everything in it."""
+    watch = [] if watch is None else watch
+    if not isinstance(watch, list) or len(watch) > MAX_WATCH:
+        raise ManifestError(f"\"watch\" must be a list of at most {MAX_WATCH} paths")
+    for w in watch:
+        check_rel_path(w[:-1] if isinstance(w, str) and w.endswith("/") else w, "watch")
+    if len(set(watch)) != len(watch):
+        raise ManifestError("watch: a path twice")
+    return list(watch)
+
+
+def watched_changes(m, names):
+    """The manifest's "watch" entries that any of these changed file names fall under, in manifest order."""
+    return [w for w in m["watch"] if any(n.startswith(w) if w.endswith("/") else n == w for n in names)]
+
+
 def int_in(v, lo, hi, what):
     if type(v) is not int or not lo <= v <= hi:
         raise ManifestError(f"{what}: must be an integer {lo}..{hi}")
@@ -406,7 +464,7 @@ def int_in(v, lo, hi, what):
 def validate_manifest(m, name):
     """The manifest schema. Returns a normalized copy (defaults filled in) or raises ManifestError."""
     check_keys(m, ("app", "description", "repo", "branch", "python", "requirements", "timeout", "approval_ttl",
-                   "secrets", "env", "files", "touch", "data_dirs", "inputs", "verbs"),
+                   "secrets", "env", "files", "touch", "data_dirs", "inputs", "verbs", "egress", "watch"),
                ("app", "repo", "python", "verbs"), "manifest")
     app = m["app"]
     if not isinstance(app, str) or not APP_NAME.fullmatch(app) or app != name:
@@ -428,6 +486,8 @@ def validate_manifest(m, name):
     out["requirements"] = None if req is None else check_rel_path(req, "requirements")
     out["timeout"] = int_in(m.get("timeout", 900), 10, 3600, "timeout")
     out["approval_ttl"] = int_in(m.get("approval_ttl", 6 * 3600), 300, 86400, "approval_ttl")
+    out["egress"] = check_egress(m.get("egress"))
+    out["watch"] = check_watch(m.get("watch"))
 
     secrets_ = m.get("secrets") or {}
     if not isinstance(secrets_, dict):
@@ -1090,7 +1150,8 @@ def env_file_text(env):
     lines = []
     for k, v in env.items():
         if not ENV_NAME.fullmatch(k) and k not in RESERVED_ENV | {"LANG", "TZ", "PYTHONUNBUFFERED",
-                                                                   "PYTHONDONTWRITEBYTECODE", "RA_APP"}:
+                                                                   "PYTHONDONTWRITEBYTECODE", "RA_APP",
+                                                                   *PROXY_ENV, *NO_PROXY_ENV}:
             raise Failed(f"bad env name {k!r}")
         if any(c in v for c in "\n\r\0"):
             raise Failed(f"env {k}: one-line values only")
@@ -1100,15 +1161,24 @@ def env_file_text(env):
 
 def sandbox_argv(spec, env_file, unit=None):
     """systemd-run for one app process. No secret is in here (it's visible to every user): they come in
-    through env_file (root 0600, read by systemd before the sandbox) and files in the run dir."""
+    through env_file (root 0600, read by systemd before the sandbox) and files in the run dir.
+    spec["proxy_socket"] (an app with "egress", see Egress): the unit gets its own network namespace and no IP
+    traffic but loopback; sandbox_relay.py starts first and serves the proxy socket on 127.0.0.1:PROXY_PORT."""
+    if spec.get("proxy_socket"):
+        net = ["PrivateNetwork=yes", "IPAddressDeny=any", "IPAddressAllow=localhost"]
+        # The relay binds before it forks into the background, so the app starts only once the port is ready
+        # (exit 125 if it can't). Paths are positional arguments: nothing is spliced into the script.
+        argv = ["/bin/sh", "-c", '/usr/bin/python3 -I "$1" "$2" "$3" || exit 125; shift 3; exec "$@"',
+                "ra-app-relay", RELAY, str(PROXY_PORT), spec["proxy_socket"], *spec["argv"]]
+    else:
+        net, argv = ["IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128"], spec["argv"]
     props = [f"User={spec['user']}", f"Group={spec['user']}", f"WorkingDirectory={spec['cwd']}",
              f"EnvironmentFile={env_file}", "NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes",
              "PrivateTmp=yes", "PrivateDevices=yes", "ProtectProc=invisible", "ProtectKernelTunables=yes",
              "ProtectKernelModules=yes", "ProtectKernelLogs=yes", "ProtectControlGroups=yes", "ProtectClock=yes",
              "ProtectHostname=yes", "RestrictSUIDSGID=yes", "RestrictRealtime=yes", "RestrictNamespaces=yes",
              "LockPersonality=yes", "CapabilityBoundingSet=", "AmbientCapabilities=", "UMask=0077",
-             "RemoveIPC=yes", "MemoryMax=800M", "TasksMax=128", f"RuntimeMaxSec={spec['timeout']}",
-             "IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128",
+             "RemoveIPC=yes", "MemoryMax=800M", "TasksMax=128", f"RuntimeMaxSec={spec['timeout']}", *net,
              "InaccessiblePaths=" + " ".join(list(SANDBOX_HIDDEN) + [f"-{p}" for p in spec.get("hidden", ())]),
              "ReadWritePaths=" + " ".join(spec["writable"])]
     unit = unit or unit_name(spec)
@@ -1116,7 +1186,7 @@ def sandbox_argv(spec, env_file, unit=None):
     # environment, which holds the secrets (EnvironmentFile), and argv is world-readable in /proc.
     return (["systemd-run", "--quiet", "--wait", "--collect", "--pipe", "--service-type=exec",
              "--expand-environment=no", f"--unit={unit}",
-             f"--description=ra-app {spec['user']}"] + [f"--property={p}" for p in props] + ["--"] + spec["argv"])
+             f"--description=ra-app {spec['user']}"] + [f"--property={p}" for p in props] + ["--"] + argv)
 
 
 KINDS = ("run", "build")  # a run of a verb (run lock) / a venv build step (repo lock): never each other's leftovers
@@ -1310,6 +1380,163 @@ def prune_venvs(app, keep):
             os.unlink(p)
 
 
+# ---- egress allowlist (manifest "egress") ---------------------------------------------------------------
+# An app with "egress" gets no direct network in its runs (read verbs, dry runs, applies; not the venv build,
+# which needs PyPI): the unit has its own network namespace (PrivateNetwork=yes: only its own loopback, no
+# route out, so no instance metadata, VPC or host services either) and IPAddressDeny=any except localhost.
+# Its only way out is sandbox_net's allowlisting CONNECT proxy (the same one ra-sandbox --net on and the browser
+# use, with the manifest's hostnames as allow_hosts), served by a child of ra-app that has dropped to `nobody`:
+# outside the app's sandbox, cgroup and user, and not root while it parses the app's requests.
+# Transport: a Unix socket in /srv/agent/apps/<app>/net/ (dir root:<app group> 0750, socket the app user's
+# 0600), so only this run can use it; inside the unit, sandbox_relay.py turns it into 127.0.0.1:PROXY_PORT and
+# HTTPS_PROXY/HTTP_PROXY point there (NO_PROXY empty). Not a loopback TCP port on the host: allowing the host's
+# localhost would also open every local service (MCP servers, ...) to the app, and any local user could use
+# the port. The proxy lives exactly as long as the run: stop() in run_app's finally (also on SIGTERM/SIGHUP,
+# which raise Stopped); if ra-app is SIGKILLed, the child sees its control pipe close and exits too.
+
+def proxy_ident():
+    """(uid, gid) the egress proxy runs as."""
+    pw = pwd.getpwnam(PROXY_USER)
+    if pw.pw_uid == 0 or pw.pw_gid == 0:
+        raise Failed(f"{PROXY_USER} must not be root")
+    return pw.pw_uid, pw.pw_gid
+
+
+def proxy_env():
+    url = f"http://127.0.0.1:{PROXY_PORT}"
+    return {**{k: url for k in PROXY_ENV}, **{k: "" for k in NO_PROXY_ENV}}
+
+
+REFUSAL_WHY = {"not_listed": "not on the app's egress list", "not_public": "not a public address or port 80/443",
+               "unreachable": "on the list, but it couldn't be reached", "malformed": "not a proxy request",
+               "busy": "too many connections at once", "auth": "refused"}
+
+
+class Egress:
+    """The egress proxy for one run: start() before the unit, stop() after it, report() for the output."""
+
+    def __init__(self, m, ident):
+        self.m, self.ident = m, ident
+        self.dir = os.path.join(app_dir(m["app"]), "net")
+        self.socket = os.path.join(self.dir, "proxy.sock")
+        self.pid = self.control = self.reader = None
+        self.allowed, self.refused = {}, {}  # host -> count / (host, reason) -> count, EGRESS_SHOWN keys at most
+        self.counts = {"allowed": 0, "refused": 0}
+
+    def start(self):
+        uid, gid = proxy_ident()
+        if os.path.lexists(self.dir):  # a SIGKILLed run's
+            shutil.rmtree(self.dir)
+        os.mkdir(self.dir, 0o750)
+        chown(self.dir, os.geteuid(), self.ident[1])
+        os.chmod(self.dir, 0o750)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(self.socket)
+            chown(self.socket, *self.ident)
+            os.chmod(self.socket, 0o600)
+            listener.listen(64)
+            ev_r, ev_w = os.pipe()
+            ctl_r, ctl_w = os.pipe()
+            pid = os.fork()
+            if pid == 0:  # child
+                code = 0
+                try:
+                    os.close(ev_r)
+                    os.close(ctl_w)
+                    proxy_child(listener, self.m["egress"], (uid, gid), ev_w, ctl_r)
+                except BaseException:  # noqa: BLE001
+                    code = 1
+                os._exit(code)
+        finally:
+            listener.close()
+        os.close(ev_w)
+        os.close(ctl_r)
+        self.pid, self.control = pid, ctl_w
+        self.reader = threading.Thread(target=self._read, args=(ev_r,), daemon=True)
+        self.reader.start()
+        return self
+
+    def _read(self, fd):
+        with os.fdopen(fd, "rb") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    host = sandbox_net.check_host(e["host"]).lower() if e.get("host") else None
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    continue
+                if e.get("ok") is True:
+                    self.counts["allowed"] += 1
+                    if host in self.allowed or len(self.allowed) < EGRESS_SHOWN:
+                        self.allowed[host] = self.allowed.get(host, 0) + 1
+                else:
+                    self.counts["refused"] += 1
+                    reason = e.get("reason") if e.get("reason") in sandbox_net.DECISION_REASONS else "refused"
+                    if (host, reason) in self.refused or len(self.refused) < EGRESS_SHOWN:
+                        self.refused[(host, reason)] = self.refused.get((host, reason), 0) + 1
+
+    def stop(self):
+        """Never raises: called from finally blocks."""
+        if self.control is not None:
+            os.close(self.control)  # the child's read returns EOF: it exits
+            self.control = None
+        if self.pid:
+            for _ in range(50):
+                if os.waitpid(self.pid, os.WNOHANG)[0]:
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                    os.waitpid(self.pid, 0)
+                except ChildProcessError:
+                    pass
+            self.pid = None
+        if self.reader is not None:
+            self.reader.join(5)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def report(self):
+        """Lines for the run's output: each refused host and why (hostnames only, never paths or data)."""
+        lines = [f"[ra-app: network: refused {host or '(no host)'}: {REFUSAL_WHY.get(reason, 'refused')}"
+                 + (f" ({n} times)" if n > 1 else "") + "]" for (host, reason), n in sorted(
+                     self.refused.items(), key=lambda kv: (kv[0][0] or "", kv[0][1]))]
+        more = self.counts["refused"] - sum(self.refused.values())
+        if more:
+            lines.append(f"[ra-app: network: {more} more refused connection(s) not listed]")
+        if any(r == "not_listed" for _, r in self.refused):
+            lines.append(f"[ra-app: the app may reach only {', '.join(self.m['egress']) or 'nothing'} "
+                         f"(\"egress\" in host/apps/{self.m['app']}.json)]")
+        return lines
+
+    def trace_meta(self):
+        """Metadata for the run's action event: counts and hostnames, nothing else."""
+        return {"egress_allowed": self.counts["allowed"], "egress_refused": self.counts["refused"],
+                "egress_hosts": sorted(h for h in self.allowed if h),
+                "egress_refused_hosts": sorted({h for h, _ in self.refused if h}),
+                "egress_refused_reasons": sorted({r for _, r in self.refused})}
+
+
+def proxy_child(listener, allow, ident, ev_w, ctl_r):
+    """The egress proxy (forked child of ra-app): drop to PROXY_USER, serve until the control pipe closes."""
+    for sig in STOP_SIGNALS:  # ra-app's handler raises Stopped; here the parent decides when to stop
+        signal.signal(sig, signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    os.chdir("/")
+    files.drop_privileges(ident[0], ident[1], [])
+    os.umask(0o077)
+    lock = threading.Lock()
+
+    def emit(ok, host, reason):
+        line = (json.dumps({"ok": bool(ok), "host": host, "reason": reason}) + "\n").encode()
+        with lock:  # one short line (< PIPE_BUF): written whole
+            os.write(ev_w, line)
+
+    sandbox_net.Proxy(listener=listener, allow_hosts=allow, on_decision=emit).start()
+    while os.read(ctl_r, 1):
+        pass
+
+
 # ---- one run ----------------------------------------------------------------------------------------
 
 def app_env(m, run, secret_bytes, python):
@@ -1382,13 +1609,29 @@ def run_app(m, verb, extra, phase, code=None, request=None, expect=None):
             shutil.rmtree(run)
         os.mkdir(run, 0o700)
         chown(run, *ident)
-        prepared = False
+        prepared, egress = False, None
         try:
             as_app(ident, child_prepare, run, archive, run_files(m, secret_bytes), m["touch"])
             prepared = True
             env = app_env(m, run, secret_bytes, st["python"])
-            rc, out = execute({"app": app, "user": m["user"], "kind": "run", "argv": argv, "env": env, "cwd": os.path.join(run, "src"),
-                               "writable": [run, data_dir(app)], "timeout": m["timeout"]})
+            spec = {"app": app, "user": m["user"], "kind": "run", "argv": argv, "env": env,
+                    "cwd": os.path.join(run, "src"), "writable": [run, data_dir(app)], "timeout": m["timeout"]}
+            if m["egress"] is not None:
+                egress = Egress(m, ident)
+                env.update(proxy_env())
+                spec["proxy_socket"] = egress.socket
+            try:
+                if egress is not None:
+                    egress.start()
+                rc, out = execute(spec)
+            finally:
+                if egress is not None:
+                    egress.stop()
+                    trace(**egress.trace_meta())  # refusals are traced even when the run was stopped
+            if egress is not None:
+                notes = egress.report()
+                if notes:
+                    out = out + (b"" if out.endswith(b"\n") or not out else b"\n") + "\n".join(notes).encode() + b"\n"
         finally:
             # also when ra-app is stopped mid-run (execute() has stopped the unit): keep refreshed tokens
             try:
@@ -1602,9 +1845,11 @@ def take_proposal_slot(now):
 def render_preview(meta, h):
     """The Telegram message for a request: deterministic (--approval renders it again and compares)."""
     if meta["type"] == "update":
-        lines = [f"📦 Approve new code for {meta['app']}? (request {meta['id']})",
-                 f"Repo: {meta['repo']} ({meta['branch']})",
-                 f"From: {meta['old'][:12] if meta['old'] else 'nothing pinned yet'}  →  To: {meta['sha'][:12]}"]
+        lines = [f"📦 Approve new code for {meta['app']}? (request {meta['id']})"]
+        if meta.get("watched"):  # right under the title: the manifest's "watch" paths this diff touches
+            lines.append(f"⚠ Watched paths changed: {clean(', '.join(meta['watched']), 300)}. Check the diff.")
+        lines += [f"Repo: {meta['repo']} ({meta['branch']})",
+                  f"From: {meta['old'][:12] if meta['old'] else 'nothing pinned yet'}  →  To: {meta['sha'][:12]}"]
         lines += [f"⚠ {w}" for w in meta["warnings"]]
         lines += [f"Commits ({meta['count']}, newest first):"] + meta["commits"]
         if meta["count"] > len(meta["commits"]):
@@ -1767,6 +2012,9 @@ def cmd_update(m):
         meta = {"type": "update", "app": app, "repo": m["repo"], "branch": m["branch"], "sha": sha, "old": old,
                 "warnings": warnings, "commits": commits, "count": count, "shortstat": shortstat,
                 "stat": stat_lines, "files": len(names), "url": url}
+        watched = watched_changes(m, names)
+        if watched:  # only then: requests proposed before "watch" existed render (and hash) exactly as before
+            meta["watched"] = watched
         meta, h = propose(meta, UPDATE_TTL)
     return 0, (f"NOT pinned yet: request {meta['id']} to run {app} at {sha[:12]} (was "
                f"{old[:12] if old else 'nothing'}) is waiting for the owner's approval in Telegram (Approve / "
@@ -2076,6 +2324,8 @@ def cmd_status(m):
                                       f"MISSING (owner: make app-secret APP={app} NAME={name} FILE=...)"))
     if m["inputs"]:
         lines.append("Inputs (put-file): " + ", ".join(m["inputs"]))
+    lines.append("Network: " + ("any public host (no \"egress\" list)" if m["egress"] is None else
+                                "only " + (", ".join(m["egress"]) or "nothing") + " (through ra-app's proxy)"))
     lines.append("Verbs: " + ", ".join(f"{v} ({d['kind']}" + (f"; {' '.join(d['options'])}" if d['options'] else "")
                                        + ")" for v, d in m["verbs"].items()))
     with Lock("pending"):

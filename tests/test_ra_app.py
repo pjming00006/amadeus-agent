@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -149,10 +150,45 @@ class ManifestTest(unittest.TestCase):
         for text in ("Re-run: python run_monthly.py --apply --confirm 7F3A9C", "Confirmation code: abcd1234"):
             self.assertTrue(re.search(m["verbs"]["apply"]["code"], text))
 
+    def test_example_app_egress_watch_redact(self):
+        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
+                                 "exampleApp")
+        self.assertEqual(m["egress"], ["production.plaid.com", "oauth2.googleapis.com", "sheets.googleapis.com",
+                                       "www.googleapis.com"])
+        self.assertEqual(m["watch"], ["plaid_integration/", "gsheets/", "requirements.txt", "requirements.in"])
+        self.assertFalse(m["secrets"]["plaid-accounts.json"]["redact"], "card labels/names/masks, not credentials")
+        self.assertTrue(m["secrets"]["plaid-items.json"]["redact"], "access tokens stay redacted")
+
     def test_valid(self):
         m = ra.validate_manifest(MANIFEST, "demo")
         self.assertEqual(m["user"], "ra-app-demo")
         self.assertEqual(m["timeout"], 900)
+        self.assertIsNone(m["egress"], "no egress key: network as before")
+        self.assertEqual(m["watch"], [])
+
+    def test_egress_and_watch(self):
+        m = ra.validate_manifest(mutate(egress=["api.example.com", "*.example.org"],
+                                        watch=["pkg/", "requirements.txt"]), "demo")
+        self.assertEqual(m["egress"], ["api.example.com", "*.example.org"])
+        self.assertEqual(ra.validate_manifest(mutate(egress=[]), "demo")["egress"], [], "[] = no network at all")
+        self.assertEqual(ra.watched_changes(m, ["pkg/a.py", "README.md"]), ["pkg/"])
+        self.assertEqual(ra.watched_changes(m, ["pkgx/a.py", "requirements.txt.bak", "x/requirements.txt"]), [])
+        self.assertEqual(ra.watched_changes(m, ["requirements.txt", "pkg/sub/b.py"]), ["pkg/", "requirements.txt"])
+        bad = {"egress not a list": mutate(egress="api.example.com"),
+               "egress wildcard only": mutate(egress=["*"]), "egress tld wildcard": mutate(egress=["*.com"]),
+               "egress ip": mutate(egress=["93.184.216.34"]), "egress port": mutate(egress=["a.example.com:443"]),
+               "egress upper": mutate(egress=["API.example.com"]), "egress url": mutate(egress=["https://a.com"]),
+               "egress twice": mutate(egress=["a.example.com", "a.example.com"]),
+               "egress mid wildcard": mutate(egress=["a.*.example.com"]),
+               "egress too many": mutate(egress=[f"h{i}.example.com" for i in range(ra.MAX_EGRESS + 1)]),
+               "watch traversal": mutate(watch=["../x"]), "watch absolute": mutate(watch=["/etc/"]),
+               "watch not a list": mutate(watch="pkg/"), "watch twice": mutate(watch=["a", "a"]),
+               "watch empty": mutate(watch=[""]), "watch dir only slash": mutate(watch=["/"]),
+               "proxy env": mutate(env__HTTPS_PROXY={"value": "http://evil:1"}),
+               "no_proxy env": mutate(env__NO_PROXY={"value": "*"})}
+        for what, mm in bad.items():
+            with self.subTest(what), self.assertRaises(ra.ManifestError):
+                ra.validate_manifest(mm, "demo")
 
     def test_rejects(self):
         bad = {
@@ -286,6 +322,29 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", argv)
         self.assertEqual(argv[-3:], ["--", "/v/bin/python", "app.py"])
         self.assertIn("--expand-environment=no", argv[:argv.index("--")])
+
+    def test_egress_run_has_no_direct_network(self):
+        spec = {"app": "demo", "user": "ra-app-demo", "argv": ["/v/bin/python", "app.py"], "cwd": "/r/src",
+                "writable": ["/r", "/d"], "timeout": 60, "env": {"DEMO_TOKEN": TOKEN},
+                "proxy_socket": "/srv/agent/apps/demo/net/proxy.sock"}
+        argv = ra.sandbox_argv(spec, "/srv/agent/secrets/ra-app/demo/run-x.env")
+        props = argv[:argv.index("--")]
+        for prop in ("PrivateNetwork=yes", "IPAddressDeny=any", "IPAddressAllow=localhost"):
+            self.assertIn(f"--property={prop}", props)
+        self.assertNotIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", props)
+        cmd = argv[argv.index("--") + 1:]
+        self.assertEqual(cmd[:2], ["/bin/sh", "-c"])
+        self.assertEqual(cmd[3:], ["ra-app-relay", ra.RELAY, "3128", "/srv/agent/apps/demo/net/proxy.sock",
+                                   "/v/bin/python", "app.py"])
+        self.assertEqual(ra.RELAY, "/usr/local/lib/remote-agent/ra_common/sandbox_relay.py")
+        # the script itself: the relay first (exit 125 if it can't bind), then exactly the app's argv
+        out = subprocess.run(["/bin/sh", "-c", cmd[2].replace("/usr/bin/python3 -I", "echo relay"), *cmd[3:7],
+                              "printf", "%s|", "a b", "$HOME"], capture_output=True, text=True).stdout
+        self.assertEqual(out, f"relay {ra.RELAY} 3128 /srv/agent/apps/demo/net/proxy.sock\na b|$HOME|")
+        self.assertNotIn(TOKEN, " ".join(argv))
+        self.assertEqual(ra.env_file_text(ra.proxy_env()),
+                         "".join(f'{k}="http://127.0.0.1:3128"\n' for k in ra.PROXY_ENV)
+                         + 'NO_PROXY=""\nno_proxy=""\n')
 
     def test_stopped_run_stops_its_unit(self):
         tmp = tempfile.TemporaryDirectory()
@@ -446,6 +505,12 @@ class Base(unittest.TestCase):
             self.commit("v1", "first version")
             ra.write_private(ra.deploy_key("demo"), "not a real key\n")  # fetch() wants one; local remote ignores it
 
+    def set_manifest(self, manifest):
+        f = self.tmp / "apps-manifests" / "demo.json"
+        f.write_text(json.dumps(manifest))
+        os.chmod(f, 0o644)
+        self.m = ra.load_manifest("demo")
+
     def git(self, *args, cwd=None):
         env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *args],
@@ -586,6 +651,25 @@ class PinTest(Base):
         self.assertIn("setup.py", text)  # warnings are never dropped
         self.assertIn("https://github.com/owner/demo/tree/", text)
         self.assertEqual(self.approve(self.token(prop))[0], 0)
+
+    def test_watched_paths_flagged_at_the_top(self):
+        self.pin_latest()
+        self.set_manifest(mutate(watch=["pkg/", "requirements.txt", "other.txt"]))
+        (self.remote / "pkg").mkdir()
+        (self.remote / "pkg" / "client.py").write_text("x = 1\n")
+        (self.remote / "requirements.txt").write_text("requests==2.32.3\n")
+        self.commit("v2", "touch watched paths")
+        self.ok("demo", "update")
+        prop = self.proposals()[-1]
+        lines = prop["text"].splitlines()
+        self.assertTrue(lines[0].startswith("📦 Approve new code for demo?"))
+        self.assertEqual(lines[1], "⚠ Watched paths changed: pkg/, requirements.txt. Check the diff.")
+        self.assertEqual(self.approve(self.token(prop))[0], 0, "the preview stays deterministic (signed hash)")
+        self.commit("v3", "only the version file")
+        self.ok("demo", "update")
+        self.assertNotIn("Watched paths", self.proposals()[-1]["text"])
+        meta = json.loads(pathlib.Path(ra.request_file(self.proposals()[-1]["id"])).read_text())
+        self.assertNotIn("watched", meta, "no key when nothing watched changed: older requests render as before")
 
     def test_venv_rebuilt_when_missing(self):
         self.pin_latest()
@@ -773,6 +857,88 @@ class RunTest(Base):
         runs = ra.last_runs("demo")
         self.assertEqual((runs[-1]["verb"], runs[-1]["exit"]), ("show", 0))
         self.assertNotIn(TOKEN, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
+
+    def egress_manifest(self):
+        self.set_manifest(mutate(egress=["api.example.com"]))
+        ident = (os.getuid(), os.getgid())
+        p = mock.patch.object(ra, "proxy_ident", lambda: ident)  # not root here: the proxy child stays this user
+        p.start()
+        self.addCleanup(p.stop)
+
+    def ask_proxy(self, sock, request):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(sock)
+        s.sendall(request)
+        data = s.recv(65536)
+        s.close()
+        return data
+
+    def test_egress_run_goes_through_the_proxy(self):
+        """The run gets the proxy env and socket; a host not on the list is refused (403), and the refusal is in
+        the output and the trace (hostname only). The proxy is gone after the run."""
+        self.egress_manifest()
+        seen = {}
+
+        def during(spec):
+            sock = spec["proxy_socket"]
+            seen["mode"] = oct(os.stat(sock).st_mode & 0o777)
+            seen["dir_mode"] = oct(os.stat(os.path.dirname(sock)).st_mode & 0o777)
+            seen["evil"] = self.ask_proxy(sock, b"CONNECT evil.example.net:443 HTTP/1.1\r\n\r\n")
+            seen["ip"] = self.ask_proxy(sock, b"GET http://169.254.169.254/latest/ HTTP/1.1\r\n\r\n")
+        self.during_run = during
+        out = self.ok("demo", "show")
+        spec = self.runs[-1]
+        self.assertEqual(spec["proxy_socket"], os.path.join(ra.app_dir("demo"), "net", "proxy.sock"))
+        for k in ra.PROXY_ENV:
+            self.assertEqual(spec["env"][k], "http://127.0.0.1:3128")
+        self.assertEqual((spec["env"]["NO_PROXY"], spec["env"]["no_proxy"]), ("", ""))
+        self.assertEqual((seen["mode"], seen["dir_mode"]), ("0o600", "0o750"))
+        self.assertTrue(seen["evil"].startswith(b"HTTP/1.1 403"), seen["evil"])
+        self.assertTrue(seen["ip"].startswith(b"HTTP/1.1 403"), seen["ip"])
+        self.assertIn("[ra-app: network: refused evil.example.net: not on the app's egress list]", out)
+        self.assertIn("[ra-app: network: refused 169.254.169.254: not on the app's egress list]", out)
+        self.assertIn("[ra-app: the app may reach only api.example.com", out)
+        self.assertIn("secret [redacted]", out, "the app's own output is still there and redacted")
+        meta = ra.TRACE["meta"]
+        self.assertEqual((meta["egress_allowed"], meta["egress_refused"]), (0, 2))
+        self.assertEqual(meta["egress_refused_hosts"], ["169.254.169.254", "evil.example.net"])
+        self.assertEqual(meta["egress_refused_reasons"], ["not_listed"])
+        self.assertFalse(os.path.exists(os.path.join(ra.app_dir("demo"), "net")), "socket dir removed")
+
+    def test_egress_proxy_stopped_when_the_run_is(self):
+        self.egress_manifest()
+        seen = {}
+
+        def during(spec):
+            seen["sock"] = spec["proxy_socket"]
+            self.ask_proxy(spec["proxy_socket"], b"CONNECT evil.example.net:443 HTTP/1.1\r\n\r\n")
+            raise ra.Stopped("stopped by signal SIGTERM")
+        self.during_run = during
+        forked = []
+        real_fork = os.fork
+
+        def fork():
+            pid = real_fork()
+            if pid:
+                forked.append(pid)
+            return pid
+        with mock.patch.object(ra.os, "fork", fork):
+            code, out, err = self.main("demo", "show")
+        self.assertEqual(code, 1, err)
+        self.assertFalse(os.path.exists(os.path.dirname(seen["sock"])))
+        for pid in forked:  # every child (the proxy, the as_app helpers) has been reaped
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        self.assertEqual(ra.TRACE["meta"]["egress_refused"], 1, "traced even though the run was stopped")
+
+    def test_no_egress_key_no_proxy(self):
+        self.ok("demo", "show")
+        spec = self.runs[-1]
+        self.assertNotIn("proxy_socket", spec)
+        for k in ra.PROXY_ENV + ra.NO_PROXY_ENV:
+            self.assertNotIn(k, spec["env"])
+        self.assertNotIn("egress_allowed", ra.TRACE.get("meta", {}))
 
     def test_refused_verbs_and_args(self):
         for argv in (["demo", "show", "--month", "13"], ["demo", "show", "x"], ["demo", "rm"],

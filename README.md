@@ -1578,6 +1578,14 @@ sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status
   pinned commit or an input file changed since the dry run). Signed and single-use like a Drive share. A
   long dry run shows its last lines and says how many earlier ones were left out.
 - `put-file` lets the agent hand the app a declared input file (e.g. a review plan JSON); nothing else.
+- **Network allowlist (`egress`).** With `"egress": ["production.plaid.com", ...]` in the manifest, the app's runs
+  have no direct network: everything goes through a proxy run by ra-app that lets through only those hostnames
+  (`*.example.com` for subdomains), so even approved code or a bad dependency can't send the secrets anywhere
+  else. Refused hosts are listed at the end of the output (`[ra-app: network: refused HOST: not on the app's
+  egress list]`): add a host to the manifest (a remote-agent PR + deploy) if the app really needs it. The venv
+  build (pip) isn't limited. Without `egress`, a run reaches any host.
+- **Watched paths (`watch`).** Paths like `plaid_integration/` or `requirements.txt`: when an update touches one,
+  its Telegram card says `⚠ Watched paths changed: ...` right under the title. Read that diff closely.
 
 ### Repo trust tiers
 
@@ -1630,6 +1638,12 @@ app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent
   (with `INPUT_bankStatements/`, `OUTPUT/`, `AUDIT/`, `LOGS/`), `TZ=America/Los_Angeles`
 - files `.plaid/items.json` and `.plaid/accounts.json` in the checkout, from the secrets `plaid-items.json` and
   `plaid-accounts.json`, written back after each run if the app changed them (e.g. Plaid cursors)
+  (`plaid-accounts.json` holds card labels, names and masks, no credentials: `redact: false`, so card names
+  stay readable in the output; `plaid-items.json`, with the access tokens, stays redacted)
+- egress: `production.plaid.com` (the Plaid client calls `https://$PLAID_ENV.plaid.com` with `urllib.request`;
+  switching `PLAID_ENV` to `sandbox` needs `sandbox.plaid.com` added), `oauth2.googleapis.com` (service-account
+  token), `sheets.googleapis.com` (Sheets API), `www.googleapis.com` (Drive files list: gspread's `open(name)`)
+- watch: `plaid_integration/`, `gsheets/`, `requirements.txt`, `requirements.in`
 - read verbs: `sync [--month YYYY-MM]`, `accounts`, `dry-run`, `review-pending`, `review-plan` (reads
   `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json --file plan.json`)
 - approve verbs: `apply` (dry run `run_monthly.py`, then `run_monthly.py --apply --confirm CODE`) and

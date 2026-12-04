@@ -264,6 +264,9 @@ ensure_rootlib() {
   new=$(mktemp -d "$ROOT_LIB/.ra_common.XXXXXX")
   chmod 755 "$new"
   install -m 644 -o root -g root "$RA_ROOT"/rootlib/ra_common/*.py "$new/"
+  # host/lib's egress proxy and its in-sandbox relay (stdlib only), for ra-app's "egress" runs: one source
+  # in host/lib (ra-sandbox and the browser use the same file), checked and imported like the rest.
+  install -m 644 -o root -g root "$RA_ROOT"/lib/sandbox_net.py "$RA_ROOT"/lib/sandbox_relay.py "$new/"
   if [ -d "$ROOT_LIB/ra_common" ] && [ ! -L "$ROOT_LIB/ra_common" ]; then
     python3 -I - "$new" "$ROOT_LIB/ra_common" <<'EOF'
 import ctypes, os, sys

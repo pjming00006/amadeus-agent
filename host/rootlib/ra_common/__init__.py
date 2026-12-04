@@ -19,6 +19,9 @@ lazily). Modules:
   turn    which bridge turn a process is (recorded by ra-turn, read from /proc): read-only turns refuse side effects
   signed  root-signed agent-tasks requests and dev jobs (ra-turn sign/check): what a turn may ask for, enforced
   sent_ids  Gmail ids of the bot's own sends: ra-email records them, ra-mail skips exactly those (not incoming)
+Installed next to them, not kept here: sandbox_net (host/lib/sandbox_net.py, ra-app's egress proxy) and
+sandbox_relay (host/lib/sandbox_relay.py, run inside an egress run's sandbox); agentctl install copies both
+from host/lib, the one source ra-sandbox and the browser use too.
 """
 
 
