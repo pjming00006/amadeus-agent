@@ -19,13 +19,24 @@
 set -euo pipefail
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-JOBS_ACTIVE=/srv/agent/home/.local/state/remote-agent/jobs/ACTIVE # kept by lib/devjobs/dev_jobs.py while a job runs
+# lib/devjobs/dev_jobs.py keeps one marker per running job in jobs/active/ (an older worker: jobs/ACTIVE)
+JOBS_DIR=/srv/agent/home/.local/state/remote-agent/jobs
 JOBS_UNIT=remote-agent-jobs.service
 CHAT_UNIT=remote-agent-chat.service # the Telegram chat bridge: up to 2 turns at once (lib/chat/telegram_bridge.py)
 SCHEDULED=/run/systemd/shutdown/scheduled # systemd-logind's pending shutdown
 DELAY_MINUTES=1
 
 usage() { sed -n '4,6s/^# \{0,3\}//p' "$0"; }
+
+# True while a dev job runs: any marker exists (only names are looked at, never the agent-writable contents).
+jobs_running() {
+  local f
+  [ -e "$JOBS_DIR/ACTIVE" ] && return 0
+  for f in "$JOBS_DIR"/active/*; do
+    [ -e "$f" ] && return 0
+  done
+  return 1
+}
 
 # One line in the owner's activity log (ra_common.activity: `activity --source power`); never fails ra-sleep.
 # The Python carries the root tools' loader block (tests/test_rootlib.py keeps it identical): ra_common is
@@ -147,7 +158,7 @@ if [ "${1:-}" = --cancel ]; then
   exit 0
 fi
 
-if [ "$force" -eq 0 ] && [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$JOBS_UNIT"; then
+if [ "$force" -eq 0 ] && jobs_running && systemctl is-active --quiet "$JOBS_UNIT"; then
   activity_record sleep refused agent "power-off refused: a dev job is running"
   echo "Not powering off: a background dev job is running (agent-dev list). It would be cut off and marked failed." >&2
   echo "Wait for it to finish, cancel it (agent-dev cancel ID), or run: sudo ra-sleep --force" >&2

@@ -2,7 +2,7 @@
 
 - Runner.run(): PR opened + review posted with a GitHub identity, compare link without one, no commits
   -> failure, at most MAX_ROUNDS reviews
-- run_job(): failed / cancelled status, ACTIVE + cancel marker removed
+- run_job(): failed / cancelled status, the job's running marker + cancel marker removed
 - cleanup(): worktrees and the job's local branch go (real git, a local bare "origin"); the remote
   branch stays; a branch with unpushed commits is kept
 """
@@ -78,9 +78,6 @@ class RunnerFlowTest(JobHarness):
 class RunJobTest(JobHarness):
     def setUp(self):
         super().setUp()
-        p = mock.patch.object(dev_jobs, "ACTIVE_FILE", self.tmp / "jobs/ACTIVE")
-        p.start()
-        self.addCleanup(p.stop)
         self.job = {"id": "abcdef", "agent": "claude", "repo": "r", "task": "T", "status": "queued",
                     "created": dev_jobs.now_iso()}
 
@@ -95,7 +92,7 @@ class RunJobTest(JobHarness):
         self.assertEqual(saved["status"], "failed")
         self.assertIn("made no commits", saved["error"])
         self.assertIn("finished", saved)
-        self.assertFalse((self.tmp / "jobs/ACTIVE").exists())
+        self.assertEqual(dev_jobs.active_ids(), [])
 
     def test_cancelled_job(self):
         (self.tmp / "jobs/abcdef.cancel").touch()
@@ -104,7 +101,7 @@ class RunJobTest(JobHarness):
         self.assertEqual(self.saved()["status"], "cancelled")
         self.assertEqual(self.calls, [])  # stopped before the first agent turn
         self.assertFalse((self.tmp / "jobs/abcdef.cancel").exists())
-        self.assertFalse((self.tmp / "jobs/ACTIVE").exists())
+        self.assertEqual(dev_jobs.active_ids(), [])
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")

@@ -125,7 +125,7 @@ def tail(text, chars):
 class SyncSteps:
     """Needs from the Runner: job, repo_dir, dev_dir, base, base_ref, branch, dev_rules, pr_number, _git(),
     note(), tell(), update(), agent_turn(), wait_killable(), pr_comment(), review_checkout(), review_turn(),
-    load()."""
+    load(), lease_check() (lib/devjobs/dev_job_leases.py: every sync checks the job's lease first)."""
 
     def merge_settings(self, repo_dir, worktree):
         """MERGE_CONFIG in a job's dev worktree. A git that refuses it is noted, never a failed job."""
@@ -213,6 +213,7 @@ class SyncSteps:
     def ensure_synced(self, rnd):
         """Before review round `rnd`: a sync turn when the branch conflicts with the fresh base. -> the
         sync (sync_turn) or None."""
+        self.lease_check("sync")
         conflicts = self.refresh_conflicts()
         return self.sync_turn(conflicts, rnd) if conflicts else None
 
@@ -376,6 +377,7 @@ class SyncSteps:
     def final_check(self):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module
         docstring). -> True when it had to sync again; NeedsAttention when it can't be made clean."""
+        self.lease_check("sync")
         conflicts = self.refresh_conflicts()
         if not conflicts:
             return False
@@ -394,6 +396,7 @@ class SyncSteps:
         """A sync job (module docstring). -> ("approve", review) after a sync, ("clean", None) when the
         branch already merges cleanly."""
         self.update(round=1)
+        self.lease_check("sync")
         conflicts = self.refresh_conflicts()
         if not conflicts:
             self.note(f"the branch already merges cleanly into {self.base_ref}; nothing to sync")

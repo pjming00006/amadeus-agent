@@ -64,9 +64,11 @@ CHAT_UNIT=remote-agent-chat.service
 # Nightly git backup of ~/agent-memory (lib/memory-backup.sh, as the agent user, no LLM).
 BACKUP_UNITS=(remote-agent-memory-backup.service remote-agent-memory-backup.timer)
 BACKUP_STATUS=$AGENT_HOME/.local/state/remote-agent/memory-backup.status
-# Background dev/review jobs (lib/devjobs/dev_jobs.py). The worker keeps this file while a job runs.
+# Background dev/review jobs (lib/devjobs/dev_jobs.py). The worker keeps one marker per running job in
+# jobs/active/<id> (lib/devjobs/dev_job_leases.py); jobs/ACTIVE is the single marker of a worker from before
+# parallel jobs, still counted so a deploy during its job doesn't restart it mid-job.
 JOBS_UNIT=remote-agent-jobs.service
-JOBS_ACTIVE=$AGENT_HOME/.local/state/remote-agent/jobs/ACTIVE
+JOBS_DIR=$AGENT_HOME/.local/state/remote-agent/jobs
 # Weekly scheduled-task health report by email (lib/tracing/task_report.py, as the agent user, no LLM).
 REPORT_UNITS=(remote-agent-task-report.service remote-agent-task-report.timer)
 # Forwarded-email archive (root: `ra-mail archive` every 2 min + after boot, no LLM). Noted forwards
@@ -435,8 +437,9 @@ install_unit() {
   deploy_note restarted "$CHAT_UNIT"
   # Don't kill a running job: the worker exits by itself after the job when its code changed.
   systemctl enable "$JOBS_UNIT" >/dev/null
-  if [ -f "$JOBS_ACTIVE" ] && systemctl is-active --quiet "$JOBS_UNIT"; then
-    log "dev job $(cat "$JOBS_ACTIVE") running; the job worker picks up new code after it"
+  local jobs
+  if jobs=$(running_jobs) && systemctl is-active --quiet "$JOBS_UNIT"; then
+    log "dev job(s) running ($jobs); the job worker picks up new code once none runs"
     deploy_note later "$JOBS_UNIT"
   else
     systemctl restart "$JOBS_UNIT"
@@ -842,6 +845,18 @@ health_check() {
   return 1
 }
 
+# The ids of the running dev jobs, space-separated (marker names in jobs/active/, "job" for an older worker's
+# jobs/ACTIVE; never the files' contents); exit 1 when none runs.
+running_jobs() {
+  local f ids=()
+  [ -e "$JOBS_DIR/ACTIVE" ] && ids+=(job)
+  for f in "$JOBS_DIR"/active/*; do
+    [ -e "$f" ] && ids+=("${f##*/}")
+  done
+  [ "${#ids[@]}" -gt 0 ] || return 1
+  echo "${ids[*]}"
+}
+
 # One line in the owner's activity log (ra_common.activity in root's copy of the shared library,
 # `activity --source deploy`): record [--request-id ID] SOURCE ACTION OUTCOME [ACTOR [SUBJECT [KEY=VALUE ...]]].
 # Never fails.
@@ -1036,7 +1051,7 @@ cmd_idle_check() {
   # Someone is on the box (make shell / login / attach).
   if pgrep -x ssm-session-wor >/dev/null; then last=$now; busy=1; fi
   # A dev job is running (it can sit in a long build without writing transcripts).
-  if [ -f "$JOBS_ACTIVE" ]; then last=$now; busy=1; fi
+  if running_jobs >/dev/null; then last=$now; busy=1; fi
   # A chat-bridge turn is running, in any chat (a long tool call can go minutes without transcript writes).
   if [ "$(bridge_turns)" -gt 0 ]; then last=$now; busy=1; fi
   # An app with secrets is running (sudo ra-app: a long sync, a venv build or an approved apply the
