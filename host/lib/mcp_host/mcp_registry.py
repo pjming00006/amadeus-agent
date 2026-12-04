@@ -31,9 +31,10 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
                 interpreter. (A python server's {python} is its own venv's.)
   extras        python servers only: the package's extras to lock with it (["mcp"] locks
                 package[mcp]==version)
-  omit          python servers only: dependencies the package declares but never imports, left out
-                of requirements.txt (e.g. sdist-only ones, which a wheels-only install can't take;
-                the install is --no-deps, so nothing pulls them back in)
+  omit          python servers only: dependencies the package declares but never imports (or that
+                the server's own code in this directory replaces), left out of requirements.txt
+                (e.g. sdist-only ones, which a wheels-only install can't take; the install is
+                --no-deps, so nothing pulls them back in)
   with          python servers only: more top-level packages locked into requirements.txt with the
                 package (["mcp==1.30.0"]), e.g. for a server whose own code lives in this directory
                 ("bin": "python", "args": ["{files}/server.py"])
@@ -428,7 +429,7 @@ def omit_requirements(text, omit, package):
             skipping = name in drop
             if skipping:
                 pin = line.split()[0]
-                out.append(f"# {pin} omitted (server.json \"omit\"): declared by {package} but never imported\n")
+                out.append(f"# {pin} omitted (server.json \"omit\"): declared by {package}, left out of the install (server.json notes)\n")
                 continue
         elif skipping and line[:1] in (" ", "\t"):
             continue

@@ -8,6 +8,7 @@ Run: make test   (or: python -m unittest discover -s tests)
 
 import contextlib
 import datetime
+import importlib.util
 import io
 import json
 import os
@@ -160,6 +161,50 @@ class RealRegistryTest(unittest.TestCase):
             self.assertIn(pkg, names)
         self.assertNotIn("ratelimit", names)  # sdist-only, never imported
         self.assertEqual(reg.lock_requirement("google-flights", HOST), ("flights[mcp]==0.11.1", ["ratelimit"]))
+
+    def test_google_hotels_is_pinned_read_only_and_replaces_ratelimit(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "google-hotels")
+        self.assertEqual((s["runtime"], s["package"], s["version"]), ("python", "stays", "0.1.1"))
+        # our server.py (ratelimit stand-in) starts stays' stdio server; never `stays setup`
+        self.assertEqual((s["bin"], s["transport"], s["args"], s["secrets"]), ("python", "stdio", ["{files}/server.py"], []))
+        self.assertEqual(s["env"], {"STAYS_RPS": "2"})  # one shared IP: well under upstream's 10/s
+        self.assertFalse(s["state"])
+        self.assertEqual(sorted(s["tools"]["allow"]), ["get_hotel_details", "search_hotels", "search_hotels_with_details"])
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex"], ["main", "alt"]))
+        self.assertEqual(s["source"]["commit"], "2b4717bed7c26401661d595046436eed77df2673")
+        req = HOST / "mcp/servers/google-hotels/requirements.txt"
+        names = reg.requirement_names(req.read_text())
+        for pkg in ("stays", "fastmcp", "mcp", "curl-cffi", "tenacity", "pydantic-settings"):
+            self.assertIn(pkg, names)
+        self.assertNotIn("ratelimit", names)  # sdist-only; server.py provides it
+        self.assertEqual(reg.lock_requirement("google-hotels", HOST), ("stays==0.1.1", ["ratelimit"]))
+
+    def test_google_hotels_ratelimit_stand_in(self):
+        spec = importlib.util.spec_from_file_location("hotels_server", HOST / "mcp/servers/google-hotels/server.py")
+        srv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(srv)
+        m = srv.ratelimit_module()
+        now = [100.0]
+        calls, slept = [], []
+        limiter = m.limits(calls=2, period=1, clock=lambda: now[0])
+
+        @m.sleep_and_retry
+        @limiter
+        def post(i):
+            calls.append(i)
+            return i
+
+        def fake_sleep(s):  # sleeping moves the clock past the window
+            slept.append(s)
+            now[0] += s
+
+        with mock.patch.object(srv.time, "sleep", fake_sleep):
+            self.assertEqual([post(i) for i in range(5)], [0, 1, 2, 3, 4])
+        self.assertEqual(calls, [0, 1, 2, 3, 4])
+        self.assertEqual(slept, [1.0, 1.0])  # the 3rd and 5th calls waited out a full window
+        with self.assertRaises(m.RateLimitException):  # without sleep_and_retry the limiter refuses
+            for _ in range(3):
+                limiter(lambda: None)()
 
     def test_bridge_requirements_are_hashed_and_pinned(self):
         b = reg.runtimes(HOST)["bridge"]
@@ -1164,3 +1209,26 @@ class GoogleFlightsLiveTest(unittest.TestCase):
         self.assertTrue(out.get("success"), out.get("error"))
         self.assertTrue(out["flights"])
         self.assertTrue(out["booking_url"].startswith("https://www.google.com/travel/flights"))
+
+
+@unittest.skipUnless(os.environ.get("RA_MCP_LIVE") == "1", "live: set RA_MCP_LIVE=1 on the host (network)")
+class GoogleHotelsLiveTest(unittest.TestCase):
+    """One real search through the running ra-mcp@google-hotels (docs/MCP.md, Google Hotels).
+    Skipped in `make validate` and CI; on the host after a deploy: RA_MCP_LIVE=1 make test."""
+
+    def test_search_hotels(self):
+        s = next(x for x in reg.load(HOST) if x["name"] == "google-hotels")
+        url = reg.url(s)
+        sid, init = rt._post(url, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": rt.PROTOCOL, "capabilities": {}, "clientInfo": {"name": "ra-live-test", "version": "1"}}})
+        self.assertIn("result", init)
+        rt._post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+        day = datetime.date.today() + datetime.timedelta(days=45)
+        _, r = rt._post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "search_hotels", "arguments": {"query": "honolulu hotels", "check_in": day.isoformat(),
+                                                   "check_out": (day + datetime.timedelta(days=3)).isoformat()}}},
+            sid, timeout=120)
+        res = r["result"]
+        out = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+        self.assertTrue(out.get("success"), out.get("error"))
+        self.assertTrue([h for h in out["hotels"] if h.get("display_price")])

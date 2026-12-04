@@ -41,6 +41,7 @@ updates:
       - "/host/mcp"
       - "/host/mcp/servers/browser"
       - "/host/mcp/servers/google-flights"
+      - "/host/mcp/servers/google-hotels"
       - "/host/mcp/servers/nitan"
     schedule:
       interval: weekly
