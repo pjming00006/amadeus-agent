@@ -98,7 +98,8 @@ class JobCardsTest(unittest.TestCase):
         text = dev_jobs.jobs_summary(LA, NOW)
         blocks = text.split("\n\n")
         self.assertEqual(blocks[0], "🛠 Dev jobs")
-        self.assertEqual(blocks[1], f"▶️ 19:10 → started 19:15 · qaaqba · running 26m\n  {LONG_TITLE}")
+        self.assertEqual(blocks[1], f"▶️ 19:10 → started 19:15 · qaaqba · running 26m\n  {LONG_TITLE}\n"
+                                    "  Lease: whole repo")
         self.assertEqual(blocks[2].split("\n")[0], "⏳ 19:30 · nwo3zc · queued (#1 in line) · waiting 11m")
         self.assertEqual(blocks[3].split("\n")[0], "⏳ 19:41 · zz9q00 · queued (#2 in line) · waiting 0s")
         self.assertEqual(blocks[4], "✅ 18:02 → 18:50 · nl7fag · ran 47m · review approved\n"

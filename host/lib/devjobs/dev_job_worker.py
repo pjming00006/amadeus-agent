@@ -1,0 +1,124 @@
+"""The dev-job worker loop (remote-agent-jobs.service runs lib/devjobs/dev_jobs.py; its main() is this one).
+
+Every 5 s: reap finished job threads; pick the first queued job dev_jobs.startable() lets start (file-scope
+leases, the parallel limit and the memory gate: lib/devjobs/dev_job_leases.py), have root check it
+(job_queue.root_checked), claim it (status running, lease, running marker) and run it in its own thread (spawn).
+One start per pass, so the next pass sees its lease and, a minute later, its memory. With two or more jobs
+running, every EARLY_CHECK the early merge-tree check (early_check). After a deploy (code_hash changed) it starts
+no new job and exits once no job runs, so systemd restarts it with the new code.
+
+Everything goes through the dev_jobs module (dj.*), so tests patch one place.
+"""
+
+import hashlib
+import sys
+import threading
+import time
+
+
+def _dj():
+    from devjobs import dev_jobs  # lazily: dev_jobs imports this module
+    return dev_jobs
+
+
+def telegram():
+    """(Telegram client, default chat id) from the bridge's SSM config, or (None, None)."""
+    dj = _dj()
+    try:
+        sys.path.insert(0, str(dj.RA_ROOT / "lib"))
+        from chat import telegram_bridge as tb
+        cfg = tb.load_chat_config()
+        if not cfg:
+            return None, None
+        users = dj.host_config.chat_users(cfg)
+        # In a private chat the chat id is the user's id.
+        return tb.Telegram(dj.host_config.bot_token(cfg, tb.ssm)), (users[0] if users else None)
+    except Exception as e:  # noqa: BLE001
+        dj.log(f"telegram unavailable: {e!r}")
+        return None, None
+
+
+def code_hash():
+    h = hashlib.sha256()
+    for p in sorted((_dj().RA_ROOT / "lib").glob("**/*.py")):
+        h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def spawn(job, tg, default_chat):
+    """Run the job in its own thread. -> the thread."""
+    dj = _dj()
+    def target():
+        try:
+            dj.run_job(job, tg, default_chat)
+        except BaseException as e:  # noqa: BLE001  (run_job catches the job's errors; this is a last resort)
+            dj.log(f"job {job.get('id')}: worker thread died: {e!r}")
+            dj.leases.unmark_active(dj.JOBS_DIR, job["id"])
+    t = threading.Thread(target=target, name=f"job-{job['id']}", daemon=True)
+    t.start()
+    return t
+
+
+def early_check():
+    """Pause the younger of two running same-repo jobs whose branches conflict (lib/devjobs/dev_job_leases.py)."""
+    dj = _dj()
+    jobs = dj.list_jobs()
+    pairs = dj.leases.early_conflicts(dj.running_jobs(jobs), lambda j: dj.WORKSPACE / j["repo"], dj.merge_conflicts)
+    for older, younger, count in pairs:
+        if younger.get("waiting") or dj.leases.waits_on(younger["id"], older["id"], jobs):
+            continue
+        dj.log(f"job {younger['id']}: its branch conflicts with {older['id']}'s ({count} file(s)); pausing it")
+        dj.tracing.write_action("dev_job", "dev_job.lease", "ok", "early_conflict", younger.get("trace_id"),
+                                job_id=younger["id"], holder=older["id"], files=count)
+        dj.leases.request_pause(younger["id"], older["id"], "early_conflict")
+
+
+def main():
+    """The worker loop (module docstring); returns 0 for systemd to restart it with new code."""
+    dj = _dj()
+    dj.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    started_with = dj.code_hash()
+    tg, default_chat = dj.telegram()
+    # A restart mid-job (reboot, crash, a deploy's needrestart) leaves it "running": mark it failed and say so;
+    # its checkouts get removed.
+    for j in dj.list_jobs():
+        if j["status"] == "running":
+            j.update(status="failed", error="the job worker restarted mid-job", finished=dj.now_iso())
+            j.pop("waiting", None)
+            dj.save_job(j)
+            dj.remove_checkouts(j)
+            dj.job_failures.report(j)
+            msg = "❌ " + dj.notice(f"Job {j['id']} failed", ("Reason", j["error"]))
+            tg and dj.dev_chat.send(tg, j.get("chat_id") or default_chat, msg, default_chat, j["id"])
+    dj.leases.clear_active(dj.JOBS_DIR)
+    dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
+    threads, restart = {}, False
+    last_start = last_early = time.monotonic() - dj.leases.START_GAP
+    while True:
+        for jid, t in list(threads.items()):
+            if not t.is_alive():
+                del threads[jid]
+                # A deploy doesn't restart this worker mid-job; pick up new code once NO job runs.
+                restart = restart or dj.code_hash() != started_with
+        if restart:
+            if not threads:
+                dj.log("new code deployed; exiting so systemd restarts the worker")
+                return 0
+        else:
+            settled = time.monotonic() - last_start >= dj.leases.START_GAP
+            start, _ = dj.startable(dj.list_jobs(), dj.leases.mem_available_mb() if settled else None)
+            job = start[0] if start else None  # one start per pass: the next one sees its lease and memory
+            if job and not dj.root_checked(job, tg, default_chat):
+                continue
+            if job:
+                dj.claim(job)
+                threads[job["id"]] = dj.spawn(job, tg, default_chat)
+                last_start = time.monotonic()
+                continue
+        if len(threads) > 1 and time.monotonic() - last_early >= dj.leases.EARLY_CHECK:
+            last_early = time.monotonic()
+            try:
+                dj.early_check()
+            except Exception as e:  # noqa: BLE001  (a check problem mustn't stop the worker)
+                dj.log(f"early conflict check failed: {e!r}")
+        time.sleep(5)

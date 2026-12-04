@@ -36,7 +36,7 @@ class QueueTest(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
-        for name, value in (("JOBS_DIR", self.tmp / "jobs"), ("ACTIVE_FILE", self.tmp / "jobs/ACTIVE"),
+        for name, value in (("JOBS_DIR", self.tmp / "jobs"),
                             ("WORKSPACE", self.tmp / "workspace")):
             p = mock.patch.object(dev_jobs, name, value)
             p.start()
@@ -94,7 +94,11 @@ class QueueTest(unittest.TestCase):
             if not dev_jobs.next_job(dev_jobs.list_jobs()):
                 raise Stop
 
-        with mock.patch.object(dev_jobs, "run_job", run_job), mock.patch.object(dev_jobs, "telegram",
+        def spawn(j, tg, chat):  # synchronously, as a thread that already ended
+            run_job(j, tg, chat)
+            return mock.Mock(is_alive=lambda: False)
+
+        with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram",
                                                                                  lambda: (None, None)), \
                 mock.patch.object(dev_jobs, "code_hash", lambda: "same"), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
@@ -125,7 +129,7 @@ class QueueTest(unittest.TestCase):
         with mock.patch.object(agent_dev.accounts, "logged_in", lambda agent, account, root=None: True), \
                 mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out:
             agent_dev.main()
-        self.assertIn("(3 job(s) ahead)", out.call_args[0][0])
+        self.assertIn("(3 job(s) ahead; waits: lease overlap with run001 in r)", out.call_args[0][0])
 
 
 if __name__ == "__main__":

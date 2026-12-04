@@ -70,9 +70,6 @@ class WorkerSpoolTest(JobHarness):
         super().setUp()
         shutil.rmtree(support.JOB_FAILURES, ignore_errors=True)
         support.JOB_FAILURES.mkdir()
-        p = mock.patch.object(dev_jobs, "ACTIVE_FILE", self.tmp / "jobs/ACTIVE")
-        p.start()
-        self.addCleanup(p.stop)
         self.job = {"id": "abcdef", "agent": "claude", "repo": "r", "task": "T", "status": "queued",
                     "created": dev_jobs.now_iso()}
 

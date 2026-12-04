@@ -98,7 +98,9 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
   `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`), `dev_job.git_merge` (the merge the
   runner starts before a sync turn: `ok` with reason `resolved` (no agent turn needed) or `conflicts`, `error`/
-  `not_started`; meta `conflicts`, `rerere`, `left` counts) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
+  `not_started`; meta `conflicts`, `rerere`, `left` counts), `dev_job.lease` (parallel jobs' file-scope leases, reason
+  `grant` / `widen` / `pause` / `resume` / `overlap` / `early_conflict`; meta counts and job ids only, never globs or
+  file names: [dev-jobs](dev-jobs.md)) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
   `error`/`no_verdict`) (tool `dev_job`).
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,

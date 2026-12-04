@@ -83,10 +83,31 @@ The dev chat is owner-only (and in the activity log). If it's gone (group delete
 to your private chat with a `↪️ Sent here` line. `/deploy` results still go to the chat you sent `/deploy` from
 (the deploy build can't read the setting): send `/deploy` in the dev chat to get them there.
 
-One job at a time (more queue up; Sync jobs for conflicting PRs go first), so there are at most two
-agent sessions: your chat and one job. Jobs run at lower CPU priority than chat, and `agentctl install` adds a 2 GB swapfile on top of t4g.medium's 4 GB RAM for peaks.
-A deploy doesn't interrupt a running job ([what restarts](../architecture/shipping.md#6-shipping-changes)). While a job runs, idle
-auto-stop counts the host as busy.
+**Two jobs at once.** Up to two jobs run at the same time (more queue up; Sync jobs for conflicting PRs go
+first, then oldest first). Jobs in **different repos** can always run together. Jobs in the **same repo** run
+together only when their scopes don't overlap: `agent-dev start ... --scope GLOB` (repeatable, relative to the
+repo root, e.g. `--scope 'host/lib/devjobs/**' --scope docs/setup/dev-jobs.md`; a plain path covers what's under
+it). No `--scope` = the whole repo, so it never runs next to another job of that repo. Sync jobs take the PR's
+changed files. A second job also needs 1.2 GB of free memory (MemAvailable). A job that can't start doesn't hold
+up a later one that can, and keeps its place in line.
+
+While a job runs, the runner checks the files the branch changed before every push and every sync. Files
+outside the scope that no other running job holds are added to its lease. Files another running job holds:
+the job pauses (**⏸️ Job ID paused**, the worktree stays) until that job ends, then syncs with the default branch
+and goes on. Every 10 min, two running jobs of the same repo are also checked with `git merge-tree`; a real
+conflict pauses the younger one. So a wrong scope costs waiting, never a conflict.
+
+`agent-dev list` and `/jobs` show each running job's lease (`Lease: host/lib/devjobs/**`), a paused job's
+reason (`Paused: waits for m1lke7: …`), and why a queued job waits (`Waits: lease overlap with m1lke7 in
+remote-agent`, `Waits: memory (900 MB free, needs 1200 MB)`, `Waits: 2 jobs running (limit 2)`).
+
+Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
+job at a time, as before) and `dev_jobs_min_free_mb` (default `1200`). The 1.2 GB default isn't measured yet on
+the host: two jobs plus two chat turns is the worst case on a t4g.medium. Jobs run at lower CPU priority than
+chat, and `agentctl install` adds a 2 GB swapfile on top of the 4 GB RAM for peaks.
+A deploy doesn't interrupt running jobs: the worker restarts once none runs
+([what restarts](../architecture/shipping.md#6-shipping-changes)). While a job runs, idle auto-stop counts the
+host as busy.
 
 **One-time: GitHub App (recommended).** Pushing uses the deploy key, but opening PRs and posting reviews
 needs the GitHub API. With a GitHub App, PRs, reviews and the job's commits show up as **`<app-slug>[bot]`**

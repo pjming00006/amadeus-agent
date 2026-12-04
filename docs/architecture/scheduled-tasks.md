@@ -144,7 +144,7 @@ doesn't keep the normal clock.
 continued on codex after a usage limit counts), the marker's owner activity (`at` of `chat`, `human_at` of
 `busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job, active `ra-app-*` unit, `ra-sandbox run` or load meaning "now". If that doesn't stop
 the host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no
-transcript (main or fallback agent) was written after it (60 s grace), there's no SSM session, dev job (`jobs/ACTIVE`) or load, at
+transcript (main or fallback agent) was written after it (60 s grace), there's no SSM session, dev job (`jobs/active/<id>`) or load, at
 least `task_idle_stop_minutes` passed since the task **and** `idle_stop_minutes` since the owner's last
 activity. So a chat right after the task, a second task close behind (`busy` until both ran), Remote
 Control use or a dev job all keep the normal clock. `task_idle_stop_minutes = 0` (or `idle_stop_minutes = 0`)

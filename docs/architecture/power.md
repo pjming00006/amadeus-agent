@@ -20,7 +20,8 @@ The agent can power off too, without any EC2 rights: when the owner asks it in c
 `agentctl install` copies `host/bin/ra-sleep` to `/usr/local/bin/ra-sleep` (root:root, 755) and writes
 `/etc/sudoers.d/remote-agent` (checked with `visudo -c` before it replaces the old file) with exactly
 `agent ALL=(root) NOPASSWD: /usr/local/bin/ra-sleep, /usr/local/bin/ra-email, /usr/local/bin/ra-mail, /usr/local/bin/ra-drive, /usr/local/bin/ra-calendar, /usr/local/bin/ra-repo, /usr/local/bin/ra-app, /usr/local/bin/ra-github, /usr/local/bin/ra-homeline, /usr/local/bin/ra-turn` (ra-email: [Email](email.md#email-gmail-send-only); ra-mail: [Reading forwarded email](mail.md#reading-forwarded-email-ra-mail); ra-drive: [Google Drive](drive.md#google-drive-ra-drive); ra-calendar: [Google Calendar](calendar.md#google-calendar-ra-calendar); ra-repo: [New GitHub repos](ra-repo.md#new-github-repos-ra-repo); ra-app: [Apps with secrets](ra-app.md#apps-with-secrets-ra-app); ra-github: [GitHub PR status](ra-github.md#github-pr-status-ra-github)). The script refuses while a dev job runs (the jobs
-worker's `ACTIVE` file and an active `remote-agent-jobs.service`), or while a chat-bridge turn other than the
+worker's per-job markers in `jobs/active/`, or an older worker's `jobs/ACTIVE`, and an active
+`remote-agent-jobs.service`; only the names are looked at), or while a chat-bridge turn other than the
 caller's own runs (`ra_common/turn.py` `other_turns`: the bridge's `provider_chat` children, read from `/proc`),
 unless `--force`, then runs
 `shutdown -h +1`, so the agent's Telegram reply goes out first; `--cancel` runs `shutdown -c`. Its activity-log
