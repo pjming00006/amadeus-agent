@@ -136,4 +136,5 @@ bridge's handoff. Not yet run against the real gateway, LiteLLM or the GPU box:
 
 What to try first, after the gateway and the GPU box are up: `/new local`, a plain question; then one that needs
 a shell command (`ls ~/workspace`); then a file edit; then an MCP tool; then `local_model_alias = "luna"` and the
-same four, to tell harness problems from model problems.
+same four, to tell harness problems from model problems. The fixed comparison on the host's own workload is
+[llm-eval.md](llm-eval.md) (`scripts/llm-eval/run.py`).

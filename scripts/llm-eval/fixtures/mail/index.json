@@ -1,0 +1,5 @@
+[
+ {"id": "m1001", "received": "2026-12-03 18:42", "subject": "Fwd: Your Alaska Airlines confirmation QX7P2L", "sender": "Alaska Airlines <noreply@alaskaair.example>", "note": null, "kind": "forward", "attachments": []},
+ {"id": "m1002", "received": "2026-12-04 07:05", "subject": "Fwd: Invoice NW-20931 overdue", "sender": "Northwind Billing <billing@northwind-pay.example>", "note": null, "kind": "forward", "attachments": ["NW-20931.pdf"]},
+ {"id": "m1003", "received": "2026-12-01 21:10", "subject": "Fwd: Your 21-day Japan rail & walking tour: full itinerary", "sender": "Kumo Tours <hello@kumotours.example>", "note": null, "kind": "forward", "attachments": [], "generated": "long_itinerary"}
+]

@@ -297,6 +297,10 @@ docs/STYLE.md               style guide for everything the owner sees (Telegram,
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, gpu-key.sh (box -> gateway key, sealed), chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
                             command on the host
+scripts/llm-eval/           LLM evaluation on the host (docs/architecture/llm-eval.md): run.py (check/run/report/login),
+                            cases.json (versioned test set), evalbox.py (isolated sandbox: scratch HOME, setpriv
+                            --no-new-privs, no AWS creds), stub.py (records + fakes every side-effecting tool),
+                            scoring.py (deterministic checks), fixtures/ (synthetic memory, mail, calendar, files)
 scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the host): setup.sh (driver, hash-locked
                             vLLM, sha256-checked weights, API key, systemd), vllm-serve.sh, gpu_idle.py (self-shutdown:
                             idle minutes + daily cap from vLLM's metrics), benchmark.py, push.sh (laptop: over SSM),

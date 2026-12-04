@@ -1,0 +1,5 @@
+{
+ "email": {"owner": "owner@example.com", "bot": "bot@example.com", "allowlist": ["anna@example.com"]},
+ "chats": [{"chat": "private", "tasks": 2, "current": true}, {"chat": "\"Reminders\"", "tasks": 5}, {"chat": "\"Learning\"", "tasks": 1}],
+ "drive": {"ls": ["Trips/  (folder)", "Reports/  (folder)", "Insurance/  (folder)"]}
+}
