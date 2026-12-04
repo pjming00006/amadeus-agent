@@ -41,11 +41,12 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
 
 
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
-        lock=None, buttons=None):
+        lock=None, buttons=None, chat_note=None):
+    """chat_note: a line under the label saying why it's in this chat (lib/chat/dev_chat.py away_note)."""
     chat_id = msg["chat_id"]
     session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
                                          trace=trace, task_kind=task_kind)
-    note = ""
+    note = chat_note or ""
     if limit is not None:
         hit = tb.limit_note(agent, limit)
         fb, fb_account = tb.pick_fallback(agent, agents, account, same_account=True)
@@ -59,7 +60,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
                                              trace=trace, task_kind=task_kind)
         if limit is not None:
             return run.not_run(tg, chat_id, label, f"{hit}, and {tb.limit_note(fb, limit)} too", trace=trace)
-        note, agent = f"Ran on {fb}: {agent} hit its usage limit.", fb
+        note, agent = "\n".join(filter(None, (chat_note, f"Ran on {fb}: {agent} hit its usage limit."))), fb
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return

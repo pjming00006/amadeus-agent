@@ -10,7 +10,9 @@ When (no timer, nothing that wakes the host, nothing that counts as activity for
   - the chat bridge starts, e.g. after a host wake (telegram_bridge.main -> scan_all(): every repo a job ran on):
     the safety net for missed webhooks and for repos without one (make github-webhook);
   - the owner taps Ignore on a card (the next PR's card follows).
-The card goes to the dev chat when the owner set one (/devchat, lib/chat/dev_chat.py), else the owner's chat.
+The card goes to the dev chat when the owner set one (/devchat, lib/chat/dev_chat.py route() + deliver(): a migrated
+group is followed, a gone one falls back to the owner's chat with a "↪️ Sent here" line, and so does a dev chat the
+owner isn't in), else the owner's chat.
 Dev jobs don't scan when they end: a sync job's push is a pull_request "synchronize" event, a merge a push to main.
 
 scan(repo): fetch origin, list the repo's open PRs on GitHub (same-repo agent/* heads only), order the ones that
@@ -56,7 +58,8 @@ State: STATE under a file lock: "repos": {repo: {"live": card id, "done": {PR: b
 Pre-merge checks: after each scan its snapshot (SHAs, which PRs are clean, drafts, busy) goes to
 lib/devjobs/pr_validate.py, which runs `make validate` on main + each clean PR on its own thread and keeps one
 status message per repo in the same chat.
-Tracing: every scan writes one action event (pr_sync.scan: trigger, counts, what happened to the card) under the
+Tracing: every scan writes one action event (pr_sync.scan: trigger, counts, what happened to the card, "delivered":
+moved | fallback when it didn't land in the asked chat) under the
 webhook's trace id (or a new one); taps and ignores write theirs (pr_sync.sync, pr_sync.ignore). Metadata only.
 """
 
@@ -245,9 +248,10 @@ def out_of_date_reason(card, by_number, conflicts, busy, base, base_sha, target)
     return f"#{target['number']} comes first" if target else "nothing to sync now"
 
 
-def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None):
-    """Check `repo`'s open agent/* PRs and keep its one card right (module docstring). -> the PR number on a
-    card sent now, else None. Never raises for a missing clone or GitHub identity (git/GitHub errors do)."""
+def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None, note=None):
+    """Check `repo`'s open agent/* PRs and keep its one card right (module docstring). chat_id, note: dev_chat.route()'s
+    answer; owner: the owner's chat (the fallback when the dev chat is gone). -> the PR number on a card sent now,
+    else None. Never raises for a missing clone or GitHub identity (git/GitHub errors do)."""
     dj = dev_jobs()
     repo_dir = dj.WORKSPACE / repo
     if not (repo_dir / ".git").exists() or not (tg and chat_id):
@@ -260,21 +264,24 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None):
             tracing.write_action("pr_sync", "pr_sync.scan", "refused", "not_setup", trace_id, trigger=trigger)
             return None  # no GitHub identity: no PR list
         gh = dj.GitHub(auth, gh_repo)
+    was_dev = str(chat_id) == str(dev_chat.get())
     with _scan_lock:
         try:
-            sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh)
+            sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh, owner, note)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
             raise
     tracing.write_action("pr_sync", "pr_sync.scan", "ok", None, trace_id, trigger=trigger, **meta)
+    if was_dev:  # the card's send may have followed a migrated dev chat
+        chat_id = dev_chat.get() or chat_id
     try:  # pre-merge checks of the clean PRs (own thread; lib/devjobs/pr_validate.py)
-        pr_validate.request(snap, tg, chat_id, trace_id)
+        pr_validate.request(snap, tg, chat_id, trace_id, owner)
     except Exception as e:  # noqa: BLE001  (never fails the scan)
         log(f"pre-merge check request for {repo}: {e!r}")
     return sent
 
 
-def _scan(dj, repo, repo_dir, tg, chat_id, gh):
+def _scan(dj, repo, repo_dir, tg, chat_id, gh, owner=None, note=None):
     dj.git(repo_dir, "fetch", "--quiet", "origin")
     base = dj.default_branch(repo_dir)
     base_ref = f"origin/{base}"
@@ -315,11 +322,15 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh):
             return None, meta, snap
         card = secrets.token_hex(4)
         text, buttons = card_message(repo, base, base_sha, dict(target, **extra), card, len(waiting))
-        ids = tg.send(chat_id, text, buttons=buttons)
+        sent = dev_chat.deliver(tg, chat_id, text, owner, ("devchat", f"pr{target['number']}"), note, buttons=buttons)
+        ids = sent.ids
         if ids == []:  # Telegram refused it: try again on the next event
             meta["card"] = "refused"
             return None, meta, snap
-        state["cards"][card] = {"repo": repo, "chat_id": chat_id, "base": base, "base_sha": base_sha,
+        if sent.reason or note:
+            meta["delivered"] = "moved" if sent.moved_to else "fallback"
+        landed = sent.chat_id if sent.moved_to or sent.fell_back else chat_id  # taps and edits go there
+        state["cards"][card] = {"repo": repo, "chat_id": landed, "base": base, "base_sha": base_sha,
                                 "created": int(time.time()), "status": "open", "text": text,
                                 "message_id": (ids or [None])[0],
                                 "prs": [{k: target[k] for k in ("number", "title", "branch")}]}
@@ -363,14 +374,14 @@ def card_message(repo, base, base_sha, pr, card, waiting=0):
 def scan_all(tg, chat_id):
     """Bridge start: scan every repo a dev job ran on (cards to the dev chat when one is set). Never raises."""
     try:
-        chat_id = dev_chat.target(tg, chat_id, chat_id)
+        chat, note = dev_chat.route(tg, chat_id, chat_id)
         repos = sorted({j.get("repo") for j in dev_jobs().list_jobs() if j.get("repo")})
     except Exception as e:  # noqa: BLE001
         log(f"PR conflict check: {e!r}")
         return
     for repo in repos:
         try:
-            scan(repo, tg, chat_id)
+            scan(repo, tg, chat, owner=chat_id, note=note)
         except Exception as e:  # noqa: BLE001  (GitHub or git down: the next event tries again)
             log(f"PR conflict check of {repo}: {e!r}")
 
@@ -427,7 +438,8 @@ def _drain(tg, chat_id):
             repo = next(iter(_rescans["pending"]))
             trace_id, trigger = _rescans["pending"].pop(repo)
         try:
-            scan(repo, tg, dev_chat.target(tg, chat_id, chat_id), trigger=trigger, trace_id=trace_id)
+            chat, note = dev_chat.route(tg, chat_id, chat_id)
+            scan(repo, tg, chat, trigger=trigger, trace_id=trace_id, owner=chat_id, note=note)
         except Exception as e:  # noqa: BLE001  (GitHub or git down: the next event tries again)
             log(f"PR conflict rescan of {repo}: {e!r}")
 

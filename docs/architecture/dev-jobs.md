@@ -31,11 +31,25 @@ sequenceDiagram
 **Dev chat.** `/devchat here` sent in a group (owner only: the Lambda's allowlist, then the bridge's; recorded
 by the Lambda, traced by the bridge) makes it the dev chat (`host/lib/chat/dev_chat.py`, `~/.local/state/remote-agent/
 dev-chat.json`); `/devchat off` clears it, `/devchat` shows it. While it's set, job progress and results (the
-Runner's notices and the worker's restart sweep), PR conflicts cards (after each job and at bridge start) and the
-failed-job investigation turn go there instead of the job's chat (the origin conversation is resumed only when it's
-in that chat). The file is the agent user's, so it's used only while `getChatMember` says the owner is in that chat
-(cached 1 h). A gone dev chat falls back through `lib/chat/chat_delivery.py` (kind `job`: a migrated group's new id,
-else the owner's private chat with a `↪️ Sent here` line; reported to the Lambda as source `chat`). Telegram
+Runner's notices and the worker's restart sweep), PR conflicts cards (after each job and at bridge start), the
+pre-merge check status and the failed-job investigation turn go there instead of the job's chat (the origin
+conversation is resumed only when it's in that chat). The file is the agent user's, so `dev_chat.route()` asks
+`getChatMember` whether the owner is in that chat first:
+- a member: the dev chat (cached 1 h);
+- `left` or `kicked`: not used (cached 1 h); the message goes to the job's chat with one line under its title,
+  `↪️ Sent here: you aren't in the dev chat "Dev"; /devchat here in a group sets a new one.`;
+- a group that became a supergroup (Telegram's `parameters.migrate_to_chat_id`): `dev-chat.json` moves to the new id
+  (title and `set_at` kept, `migrated_at` and `migrated_from` added), one `devchat.migrated` trace action (old and
+  new id), a `chat_gone` report to the Lambda (kind `devchat`, source `chat`: the activity log), then the new id is
+  checked and used;
+- any other answer (Telegram unreachable, chat not found, bot kicked): unknown and not cached; the dev chat is used
+  and delivery handles it.
+
+Every send to the dev chat goes through `dev_chat.deliver()` and so `lib/chat/chat_delivery.py`: a migrated group
+gets the message at its new id (and `dev-chat.json` follows), a gone one falls back to the owner's private chat with
+a `↪️ Sent here` line (kind `job` for job messages and investigations, `devchat` for PR cards and pre-merge checks;
+reported to the Lambda as source `chat`). A PR card that landed elsewhere keeps that chat for its taps and edits.
+Telegram
 `/deploy` results don't follow it: the deploy build gets its chat from the `/deploy` command, and the setting lives
 on the host, where neither the Lambda nor the build can read it without new permissions (an SSM parameter would
 need the deployer boundary changed).
