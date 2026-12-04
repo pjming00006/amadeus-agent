@@ -1054,7 +1054,7 @@ class ServerJsonTest(unittest.TestCase):
         self.assertIn("{downloads}/chromium/chrome-headless-shell", s["args"])
         self.assertEqual(s["chromium_sandbox"], "{downloads}/chromium/chrome-headless-shell")  # its own sandbox on
         self.assertIn("{outbox}", s["args"])
-        self.assertEqual(s["host_lib"], ["sandbox_net.py"])
+        self.assertEqual(s["host_lib"], ["sandbox_net.py", "web_rules.py"])
         self.assertIn("arm64", s["downloads"]["chromium"])
         self.assertTrue(s["outbox"])
         self.assertEqual(s["memory_max"], "1536M")  # MAX_CONTEXTS tabs (t4g.medium)
