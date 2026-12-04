@@ -109,6 +109,27 @@ DuckDB + dbt for metrics. A nightly review checks that new features actually emi
 The host runs Claude Code by default and Codex as fallback; memory, skills, MCP servers and instructions are
 written so any agent CLI can use them. Switching provider is a config change.
 
+## Through an analytics engineer's eyes
+
+My day job is analytics engineering. This isn't a data project, but the habits show up all over it,
+and they're a big part of why it feels good to use:
+
+- **Trace everything, as events.** Every turn, tool call, approval, refusal and deploy becomes an event
+  with a trace id that follows the request across Lambda, bridge, agent and root tools. When something odd
+  happens, I (or the agent) query what happened instead of guessing.
+- **One schema, one writer.** The activity log has one event schema and one helper per writer. The Lambda
+  keeps a byte-identical copy of the schema, and a test fails if the two drift apart. It works like a data
+  contract between two systems.
+- **A real modelling layer.** Raw JSONL traces go through dbt on DuckDB: staging models, a fact table of
+  traces, and a daily agent-metrics mart. The `report` summary (last 7 days by default) is built from the models, not ad-hoc scripts.
+- **Privacy by design.** Traces store metadata only (names, counts, durations, fixed reason codes), never
+  message text. Content stays in the agent's own transcripts, joined by session id when needed.
+- **Data quality checks on the system itself.** A weekly report compares expected scheduled runs with what
+  the traces show (ok / failed / missing). The nightly review checks "observability coverage": any new
+  feature that doesn't emit its events gets flagged, like a failing data test.
+- **The payoff is UX.** Because everything is recorded, the assistant can answer "did my tap go through?",
+  "was that email sent?" or "why did last night's job fail?" from facts.
+
 ## Lessons learned
 
 - **Agents trust the brief.** One PR broke the whole mail pipeline because my task description stated how
