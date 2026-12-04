@@ -1,0 +1,234 @@
+# shellcheck shell=bash
+# Local model provider: Codex CLI pointed at the host's model gateway (docs/architecture/local-provider.md).
+# Everything but the model comes from the codex provider, sourced below: the pinned codex binary, the
+# bubblewrap sandbox, the exec-policy rule for `sudo ra-*`, MCP servers (providers/local/mcp.py), images,
+# tool trace events (as provider "local") and session resume. The model is a gateway alias
+# (docs/architecture/model-gateway.md), reached through a custom model provider in this account's
+# config.toml (gateway_config.py), never a model directly. No ChatGPT login: the gateway's client key
+# (/etc/remote-agent/model-gateway.json) is the only credential, handed to codex in RA_GATEWAY_API_KEY for
+# the one run (codex's shell commands never get it: *KEY* variables are left out of their environment).
+#
+# Settings (agent_settings in Terraform):
+#   local_model_alias           gateway alias (default local-qwen; luna = OpenAI, for the comparison)
+#   local_chat_sandbox          like codex_chat_sandbox (default workspace-write)
+#   local_turn_timeout_minutes  a longer turn is stopped and falls back (default 15)
+#   local_wake_timeout_minutes  how long to wait for the GPU box (`sudo ra-gpu start --wait`, only when
+#                               /usr/local/bin/ra-gpu exists) before falling back (default 10)
+#   tool_trace                  on | off, as for codex
+#
+# Not available -> fallback: when the gateway is off or not answering, the alias isn't set up (or the gateway
+# answers 5xx, e.g. its 503), the GPU box doesn't become healthy, or the turn times out, provider_chat prints
+# its JSON line with "unavailable": "<plain reason>" (and "error"); the bridge then runs the turn on
+# agent_settings.chat_fallback with one line saying why (lib/chat/telegram_bridge.py). There are no usage
+# limits: "limited" is never reported, and /usage says "not applicable" (usage.py).
+#
+# No provider_native_memory: the bridge appends the shared-memory rules + MEMORY.md (lib/agent_memory.py).
+
+# shellcheck source=SCRIPTDIR/../codex/provider.sh
+. "$(dirname "${BASH_SOURCE[0]}")/../codex/provider.sh"
+# The codex functions this file wraps, kept under codex_* names.
+eval "codex_$(declare -f provider_install)"
+eval "codex_$(declare -f provider_check)"
+
+# Accounts (lib/accounts.py): its own CODEX_HOME, apart from the codex provider's, so its sessions, config
+# and rules never mix with the ChatGPT ones. lib/accounts.py leaves CODEX_HOME unset for the personal
+# account (the CLI's default dir), so local_home always sets it. No ACCOUNT_CREDENTIALS: nothing to log in to.
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_ENV=CODEX_HOME
+# shellcheck disable=SC2034 # read by lib/accounts.py
+ACCOUNT_DIR=.codex-local
+unset ACCOUNT_CREDENTIALS
+# shellcheck disable=SC2034 # read by lib/skills.py
+SKILLS_DIR=skills
+# agentctl installs it, syncs its MCP servers and skills and shows it in status while
+# agent_settings.model_gateway = "on" (agentctl gateway_providers).
+# shellcheck disable=SC2034 # read by agentctl
+USES_MODEL_GATEWAY=1
+# Its CLI is codex (lib/cli_guard.py guards that name, not "local").
+# shellcheck disable=SC2034 # read by lib/cli_guard.py
+CLI_COMMAND=codex
+
+LOCAL_DIR="$(dirname "${BASH_SOURCE[0]}")"
+LOCAL_GATEWAY_CLIENT=${RA_GATEWAY_CLIENT_FILE:-/etc/remote-agent/model-gateway.json}
+LOCAL_RA_GPU=${RA_GPU_TOOL:-/usr/local/bin/ra-gpu} # PR 4's wake tool; optional
+LOCAL_PROVIDER_ID=ra-gateway                       # the [model_providers.<id>] table (gateway_config.py)
+
+# The account dir as CODEX_HOME (codex refuses to start without it).
+local_home() {
+  local dir; dir=$(account_dir) || return 1
+  mkdir -p "$dir" && chmod 700 "$dir" || return 1
+  export CODEX_HOME="$dir"
+}
+
+# The alias setting, checked (a plain name: it goes into -m and a jq lookup).
+local_alias() {
+  local a; a=$(setting local_model_alias local-qwen)
+  [[ "$a" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  printf '%s' "$a"
+}
+
+# local_minutes SETTING DEFAULT: a whole number of minutes (the default when the setting isn't one).
+local_minutes() {
+  local m; m=$(setting "$1" "$2")
+  [[ "$m" =~ ^[0-9]+$ ]] && [ "$m" -gt 0 ] || m=$2
+  printf '%s' "$m"
+}
+
+# local_client FIELD: a field of the gateway's client file ("" when missing).
+local_client() {
+  jq -r --arg f "$1" '.[$f] // empty | strings' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null
+}
+
+# local_ready ALIAS: exit 0 when a turn can go to the gateway; else prints the plain reason (exit 1).
+# Wakes the GPU box first for a self-hosted alias, when the wake tool is installed.
+local_ready() {
+  local alias=$1 problem
+  if [ ! -r "$LOCAL_GATEWAY_CLIENT" ] || [ -z "$(local_client base_url)" ] || [ -z "$(local_client api_key)" ]; then
+    echo "the model gateway is off (agent_settings.model_gateway)"
+    return 1
+  fi
+  if ! jq -e --arg a "$alias" '.aliases | has($a)' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1; then
+    echo "the model gateway has no alias $alias (agent_settings.local_model_alias)"
+    return 1
+  fi
+  problem=$(jq -r --arg a "$alias" '.aliases[$a] // empty | strings' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null)
+  if [ -n "$problem" ]; then
+    echo "$alias isn't set up: $problem"
+    return 1
+  fi
+  if jq -e --arg a "$alias" '(.self_hosted // []) | index($a) != null' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1 &&
+    [ -x "$LOCAL_RA_GPU" ]; then
+    local wake rc=0; wake=$(local_minutes local_wake_timeout_minutes 10)
+    timeout --foreground -k 10 "$((wake * 60))" sudo -n ra-gpu start --wait >&2 </dev/null || rc=$?
+    if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
+      echo "the model box didn't start within $wake min"
+      return 1
+    elif [ "$rc" != 0 ]; then
+      echo "the model box didn't become healthy"
+      return 1
+    fi
+  fi
+  local base; base=$(local_client base_url)
+  if ! python3 -I -c 'import sys, urllib.request
+urllib.request.urlopen(sys.argv[1], timeout=5).close()' "${base%/v1}/health/liveliness" >/dev/null 2>&1; then
+    echo "the model gateway isn't answering"
+    return 1
+  fi
+}
+
+# The [model_providers.ra-gateway] table in the account's config.toml (base URL from the client file).
+local_write_config() {
+  local base; base=$(local_client base_url)
+  [ -n "$base" ] || return 1
+  python3 -I "$LOCAL_DIR/gateway_config.py" "$(account_dir)/config.toml" "$base"
+}
+
+# local_unavailable SESSION WHY: the provider_chat line of a turn that didn't run on the model.
+local_unavailable() {
+  jq -nc --arg s "$1" --arg w "$2" \
+    '{session_id: (if $s == "" then null else $s end), text: "", error: "local isn'"'"'t available: \($w)",
+      unavailable: $w}'
+}
+
+# local_finish RC TIMEOUT_MIN: codex_chat's JSON line (stdin) -> the local provider's. No usage limits
+# ("limited"/"resets" dropped: an error text that looks like one is still just an error). A turn that timed
+# out (RC 124/137 from timeout) or failed on the gateway or model (5xx, no connection, a cut stream) gets
+# "unavailable"; other errors (4xx: a bad request, a full context window) stay plain errors.
+local_finish() {
+  jq -c --arg rc "$1" --arg min "$2" '
+    del(.limited, .resets)
+    | (.error // "") as $e
+    | if ($rc == "124" or $rc == "137") and $e != "" then
+        . + {unavailable: "the turn took longer than \($min) min"}
+      elif $e == "" then .
+      elif ($e | test("\\b503\\b|service unavailable"; "i")) then . + {unavailable: "the model gateway says the model isn'"'"'t ready (503)"}
+      elif ($e | test("\\b50[0248]\\b|bad gateway|gateway time-?out|internal server error"; "i")) then
+        . + {unavailable: "the model backend failed (server error)"}
+      elif ($e | test("connection refused|error sending request|failed to connect|connection reset|stream disconnected|timed out"; "i")) then
+        . + {unavailable: "the model gateway couldn'"'"'t be reached"}
+      else . end'
+}
+
+provider_install() {
+  local_home || return 1
+  codex_provider_install || return 1
+  if [ -r "$LOCAL_GATEWAY_CLIENT" ]; then
+    local_write_config || echo "warning: couldn't write the gateway provider into $(account_dir)/config.toml" >&2
+  else
+    echo "local: the model gateway is off (agent_settings.model_gateway); chats on it fall back"
+  fi
+}
+
+provider_login() {
+  echo "local needs no login: it uses the model gateway's key. Turn the gateway on"
+  echo "(agent_settings.model_gateway = \"on\", then deploy) and set the alias's key (make gateway-secret)."
+}
+
+# 0 when it can be picked (codex installed, gateway on); the alias's state in the text. An alias that isn't
+# set up still counts: its turns fall back, saying why.
+provider_status() {
+  local alias problem
+  alias=$(local_alias) || { echo "local: agent_settings.local_model_alias isn't a valid alias"; return 1; }
+  command -v codex >/dev/null 2>&1 || { echo "local: codex isn't installed (sudo agentctl install)"; return 1; }
+  if [ ! -r "$LOCAL_GATEWAY_CLIENT" ]; then
+    echo "local: the model gateway is off (agent_settings.model_gateway)"
+    return 1
+  fi
+  if ! jq -e --arg a "$alias" '.aliases | has($a)' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1; then
+    echo "local ($alias): the model gateway has no such alias"
+  elif problem=$(jq -r --arg a "$alias" '.aliases[$a] // empty | strings' "$LOCAL_GATEWAY_CLIENT") && [ -n "$problem" ]; then
+    echo "local ($alias): not set up: $problem"
+  else
+    echo "local ($alias): ready (no login needed)"
+  fi
+}
+
+provider_check() {
+  local_home || return 1
+  codex_provider_check
+}
+
+provider_serve() {
+  local_home || return 1
+  local alias; alias=$(local_alias) || return 1
+  local_write_config || return 1
+  cd "$(workdir)" || return
+  RA_GATEWAY_API_KEY=$(local_client api_key) codex -c "model_provider=\"$LOCAL_PROVIDER_ID\"" -m "$alias"
+}
+
+# Images: attached with --image like codex's (whether the model reads them depends on the alias's model).
+# No "usage": there are no plan limits (usage.py says so in /usage).
+provider_features() { echo "images documents"; }
+
+# One headless turn (same contract as codex's provider_chat), plus "unavailable" when it didn't reach the
+# model; then the bridge falls back.
+provider_chat() {
+  local session=${1:-} msg alias why
+  msg=$(cat) # read first, whatever happens: the bridge keeps it for the fallback
+  if ! local_home; then
+    local_unavailable "$session" "its config dir couldn't be created"
+    return 0
+  fi
+  if ! alias=$(local_alias); then
+    local_unavailable "$session" "agent_settings.local_model_alias isn't a valid alias"
+    return 0
+  fi
+  if ! why=$(local_ready "$alias"); then
+    local_unavailable "$session" "$why"
+    return 0
+  fi
+  if ! local_write_config >&2; then
+    local_unavailable "$session" "its Codex config couldn't be written"
+    return 0
+  fi
+  local minutes tmp
+  minutes=$(local_minutes local_turn_timeout_minutes 15)
+  tmp=$(mktemp)
+  RA_GATEWAY_API_KEY=$(local_client api_key)
+  export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=local
+  codex_chat "$(setting local_chat_sandbox workspace-write)" "$alias" "$session" \
+    -c "model_provider=\"$LOCAL_PROVIDER_ID\"" \
+    -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' <<<"$msg" >"$tmp"
+  local_finish "$CODEX_RC" "$minutes" <"$tmp"
+  rm -f "$tmp"
+}

@@ -165,12 +165,26 @@ provider_last_activity() {
 # inherited by codex's shell commands (its default env policy only drops *KEY*/*SECRET*/*TOKEN*),
 # including the exec-policy `sudo ra-*` ones that run outside the sandbox.
 provider_chat() {
+  codex_chat "$(setting codex_chat_sandbox workspace-write)" "$(setting codex_model "")" "${1:-}"
+}
+
+# codex_chat SANDBOX MODEL [SESSION [EXEC_OPTION...]]: provider_chat's turn with the sandbox and model ("" =
+# codex's default) given, so the local provider (providers/local/provider.sh) runs the same turn with its own
+# settings and gateway options (EXEC_OPTION: extra `codex exec` options, e.g. -c model_provider=...).
+# Prints the provider_chat JSON line and leaves codex's exit code in CODEX_RC (call it without $(...) to read
+# it). CODEX_TIMEOUT (seconds, optional): codex is stopped after that long (timeout --foreground: it stays in
+# provider_chat's process group, so the bridge's /new still kills it); CODEX_RC is then 124 (or 137 after
+# the KILL). CODEX_TRACE_PROVIDER: the provider name on the tool trace events (default codex).
+codex_chat() {
+  local sandbox=$1 model=$2 session=${3:-}
+  shift 3 2>/dev/null || shift $#
+  CODEX_RC=0
   codex_ensure_rules || echo "warning: couldn't write the codex exec-policy rule (sudo ra-* won't work)" >&2
   local dir="${RA_WORKDIR:-$(workdir)}"
   cd "$dir" || return
   local msg; msg=$(cat)
   # Exec options go before `resume` (resume itself accepts only a few of them).
-  local args=(exec --json --skip-git-repo-check -C "$dir")
+  local args=(exec --json --skip-git-repo-check -C "$dir" "$@")
   if [ "${RA_READONLY:-}" = 1 ]; then
     # Dev-job reviewers read untrusted diffs unattended: no rules, so no sudo ra-* outside the sandbox
     # (like the Claude reviewer, whose tool allowlist has no sudo).
@@ -181,7 +195,6 @@ provider_chat() {
       [ -n "$mcp" ] && args+=(-c "mcp_servers.$mcp.enabled=false")
     done < <(codex_mcp_names)
   else
-    local sandbox; sandbox=$(setting codex_chat_sandbox workspace-write)
     args+=(--sandbox "$sandbox")
     if [ "$sandbox" = workspace-write ]; then
       args+=(-c sandbox_workspace_write.network_access=true)
@@ -207,12 +220,11 @@ provider_chat() {
   if [ -n "$(cli_guard_names)" ]; then
     args+=(--disable shell_snapshot)
   fi
-  local model; model=$(setting codex_model "")
   [ -n "$model" ] && args+=(-m "$model")
   # No --append-system-prompt in codex: developer_instructions adds a developer message
   # to the session. A JSON string is a valid TOML string, which is what -c parses.
   [ -n "${RA_INSTRUCTIONS:-}" ] && args+=(-c "developer_instructions=$(jq -Rs . <<<"$RA_INSTRUCTIONS")")
-  [ -n "${1:-}" ] && args+=(resume "$1")
+  [ -n "$session" ] && args+=(resume "$session")
   # Images the owner sent with this message (RA_IMAGES, one path per line). After `resume`,
   # which takes --image too. --image=PATH, so the flag's list can't swallow the "-" below.
   local img
@@ -224,8 +236,11 @@ provider_chat() {
   err=$(mktemp)
   # The stream goes through codex_tool_trace (tool events); rc stays codex's own exit code.
   local bin; bin=$(command -v codex || echo codex) # resolved before the guard stubs go on PATH
-  out=$(PATH=$(cli_guard_path) "$bin" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "${1:-}"; exit "${PIPESTATUS[0]}") || rc=$?
-  codex_parse "${1:-}" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
+  local run=("$bin")
+  [ -n "${CODEX_TIMEOUT:-}" ] && run=(timeout --foreground -k 10 "$CODEX_TIMEOUT" "$bin")
+  out=$(PATH=$(cli_guard_path) "${run[@]}" "${args[@]}" <<<"$msg" 2>"$err" | codex_tool_trace "$session"; exit "${PIPESTATUS[0]}") || rc=$?
+  CODEX_RC=$rc
+  codex_parse "$session" "$rc" "$(tail -c 600 "$err")" "$model" <<<"$out"
   rm -f "$err"
 }
 
@@ -233,11 +248,11 @@ provider_chat() {
 # exec --json stream passes through tool_trace.py, which writes one tool event per finished command,
 # file change or MCP call and copies every line through unchanged. Plain cat when it's switched off
 # (agent_settings.tool_trace = "off") or can't start (it reads nothing before its imports succeed).
-# Arg: the resumed session id (or "").
+# Args: the resumed session id (or ""); the provider name on the events comes from CODEX_TRACE_PROVIDER.
 codex_tool_trace() {
   local tracer; tracer="$(dirname "${BASH_SOURCE[0]}")/tool_trace.py"
   if [ "$(setting tool_trace on)" != off ] && [ -f "$tracer" ]; then
-    python3 -I "$tracer" "$1" || cat
+    python3 -I "$tracer" "$1" "${CODEX_TRACE_PROVIDER:-codex}" || cat
   else
     cat
   fi

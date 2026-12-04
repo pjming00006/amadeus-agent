@@ -2,7 +2,9 @@
 """Codex tool trace: `codex exec --json` stdout passes through unchanged; one tool event per finished
 tool item goes to <traces>/tools/YYYY-MM-DD.jsonl (lib/tracing/tracing.py, docs/ARCHITECTURE.md "Tracing").
 
-  codex exec --json ... | python3 -I tool_trace.py [RESUMED_SESSION_ID]
+  codex exec --json ... | python3 -I tool_trace.py [RESUMED_SESSION_ID [PROVIDER]]
+
+PROVIDER: the provider name on the events (default codex; the local provider runs Codex too).
 
 Codex has no hooks, so provider_chat pipes the event stream through this. Items it records:
   {"type":"item.started","item":{"id","type":"command_execution",...}}      start time (duration_ms)
@@ -34,12 +36,14 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "lib"))
 from tracing import tracing  # noqa: E402
 
+PROVIDERS = ("codex", "local")  # the providers that run Codex (a fixed set: the name goes into the events)
 TOOL_ITEMS = {"command_execution": "shell", "file_change": "file", "mcp_tool_call": "mcp", "web_search": "web"}
 
 
 class Tracer:
-    def __init__(self, resumed=None, clock=time.monotonic):
+    def __init__(self, resumed=None, clock=time.monotonic, provider="codex"):
         self.session_id = resumed or None
+        self.provider = provider if provider in PROVIDERS else "codex"
         self.started = {}
         self.clock = clock
 
@@ -107,16 +111,16 @@ class Tracer:
             outcome = "denied"
         else:
             outcome = "ok" if ok else "error"
-        tracing.write_tool("codex", tool_name, kind, outcome, session_id=self.session_id,
+        tracing.write_tool(self.provider, tool_name, kind, outcome, session_id=self.session_id,
                            tool_use_id=item.get("id"), duration_ms=duration, reason=reason,
                            input_chars=tracing.chars(item.get("arguments")) if kind == "mcp" else None,
                            response_chars=tracing.chars(response), meta=meta)
 
 
-def run(resumed=None, stdin=None, stdout=None):
+def run(resumed=None, stdin=None, stdout=None, provider="codex"):
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout.buffer
-    tracer = Tracer(resumed)
+    tracer = Tracer(resumed, provider=provider)
     for raw in stdin:
         stdout.write(raw)  # first: the stream must get through whatever happens below
         try:
@@ -132,4 +136,4 @@ def run(resumed=None, stdin=None, stdout=None):
 
 
 if __name__ == "__main__":
-    sys.exit(run(sys.argv[1] if len(sys.argv) > 1 else None))
+    sys.exit(run(sys.argv[1] if len(sys.argv) > 1 else None, provider=sys.argv[2] if len(sys.argv) > 2 else "codex"))
