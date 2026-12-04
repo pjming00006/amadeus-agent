@@ -25,7 +25,8 @@ conversation gets the same self-contained prompt through lib/chat/unattended_tur
 same account; parked as its own conversation). Either way the reply is its own labeled message
 ("🛠 Job <id> failed · <title>") with a Retry button, the owner replies to it to go on there, and which
 conversation is current never changes. With a dev chat set (/devchat, lib/chat/dev_chat.py) the turn and its notices go
-there instead (chat_of): the origin conversation is resumed only when it is in that chat.
+there instead (route_of): the origin conversation is resumed only when it is in that chat. A dev chat the owner isn't
+in is skipped with a "↪️ Sent here" line under the label (the body's "chat_note").
 
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
 the job again, once, as a new job with the same task, title, repo, agent, account, chat and origin:
@@ -177,12 +178,17 @@ def waiting(now=None):
     return out
 
 
-def chat_of(bridge, job):
-    """The dev chat when the owner set one (/devchat, lib/chat/dev_chat.py: checked that the owner is in it), else the
-    job's chat when it's an allowlisted one (the record is the agent's), else the owner's."""
+def route_of(bridge, job):
+    """(chat, note): the dev chat when the owner set one (/devchat, lib/chat/dev_chat.py route(): checked that the
+    owner is in it, a migrated group followed), else the job's chat when it's an allowlisted one (the record is the
+    agent's), else the owner's; note: the "↪️ Sent here" line when the owner isn't in the dev chat, else None."""
     cid = str(job.get("chat_id") or "")
     default = cid if cid in bridge.allowed else bridge.owner
-    return dev_chat.target(bridge.tg, default, bridge.owner)
+    return dev_chat.route(bridge.tg, default, bridge.owner)
+
+
+def chat_of(bridge, job):
+    return route_of(bridge, job)[0]
 
 
 def tick(bridge, now=None):
@@ -203,19 +209,20 @@ def _tick(bridge, now):
             if mid in bridge.pending or mid in bridge.done:
                 continue
             queued = sum(1 for i in bridge.pending.values() if i["body"].get(KIND))
-        chat_id = chat_of(bridge, job)
+        chat_id, chat_note = route_of(bridge, job)
         if ran_since(load_done(), now - 86400) + queued >= PER_DAY:
             mark_done(job_id, False, now)
             log(f"job {job_id} failed: {PER_DAY} investigations in 24 h already, not investigated")
-            chat_delivery.send(bridge.tg, chat_id, notice(f"🛠 Job {job_id} not investigated", ("Reason", f"{PER_DAY} "
-                               "investigations in the last 24 h already"),
-                               "Ask about it in chat (/job for its log), or tap Retry."),
-                               bridge.owner, (KIND, job_id), buttons=retry_buttons(job_id))
+            dev_chat.deliver(bridge.tg, chat_id, notice(f"🛠 Job {job_id} not investigated", ("Reason", f"{PER_DAY} "
+                             "investigations in the last 24 h already"),
+                             "Ask about it in chat (/job for its log), or tap Retry."),
+                             bridge.owner, (KIND, job_id), chat_note, buttons=retry_buttons(job_id))
             continue
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "jobfail_id": job_id,
-                                 "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: {"job": job_id}}})
+                                 "body": {"chat_id": chat_id, "user_id": bridge.owner, KIND: {"job": job_id},
+                                          **({"chat_note": chat_note} if chat_note else {})}})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(job_id), activity, now))
         log(f"investigation of failed job {job_id} queued")
 
@@ -328,7 +335,8 @@ def resume(tb, tg, msg, job, origin, label, trace, state, lock):
     if tb.no_update(reply):
         log(f"job {job['id']}: {tb.NO_UPDATE}, nothing sent")
         return True
-    sent = unattended_turn.send(tb, tg, chat_id, label, None, agent, reply, account, retry_buttons(job["id"]),
+    sent = unattended_turn.send(tb, tg, chat_id, label, msg.get("chat_note"), agent, reply, account,
+                                retry_buttons(job["id"]),
                                 msg.get("user_id"), (KIND, job["id"]))
     unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, task(job), agent, account, new_session, text,
                                  reply)
@@ -355,7 +363,7 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     account = accounts.pick(agent, o.get("account") or job.get("account"))
     log(f"investigating failed job {job_id} with {accounts.label(agent, account)} in a fresh conversation")
     unattended_turn.run(tb, tg, agents, msg, r, label, prompt(job), agent, account, trace, t, KIND, state, lock,
-                        buttons=retry_buttons(job_id))
+                        buttons=retry_buttons(job_id), chat_note=msg.get("chat_note"))
 
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------

@@ -1,8 +1,8 @@
 """Unattended messages to a stored chat id: when that chat is gone, they still reach the owner.
 
 Scheduled task and follow-up runs (lib/chat/unattended_turn.py, lib/task_alerts.py), failed-job investigations
-(lib/devjobs/job_failures.py), decision turns (lib/chat/chat_decisions.py) and dev-job messages to the dev chat (lib/chat/dev_chat.py,
-kind "job") send to a chat id stored long before. When
+(lib/devjobs/job_failures.py), decision turns (lib/chat/chat_decisions.py) and dev-job messages to the dev chat (lib/chat/dev_chat.py
+deliver(): kind "job", or "devchat" for PR cards and pre-merge checks; a migrated dev chat moves dev-chat.json) send to a chat id stored long before. When
 Telegram refuses it because the chat itself is gone or unusable (telegram_api.chat_gone: chat not found, bot
 kicked, not a member or blocked, no right to post, a group migrated to a supergroup), send() delivers it anyway:
 
@@ -27,7 +27,8 @@ import host_config  # same directory
 from chat.telegram_api import chat_gone
 from chat.telegram_format import md_escape
 
-NOUNS = {"task": "task", "followup": "follow-up", "jobfail": "job", "decision": "conversation", "job": "job"}
+NOUNS = {"task": "task", "followup": "follow-up", "jobfail": "job", "decision": "conversation", "job": "job",
+         "devchat": "dev chat"}  # devchat: lib/chat/dev_chat.py's own messages (PR cards, checks) and migrations
 log = host_config.log
 
 
@@ -44,6 +45,8 @@ class Delivery:
 def note(what, reason):
     """The one line in front of a message that came to the owner's chat instead."""
     kind, ident = what
+    if kind == "devchat":
+        return f"↪️ Sent here: the dev chat isn't reachable ({reason})."
     return f"↪️ Sent here: {NOUNS.get(kind, kind)} {ident}'s chat isn't reachable ({reason})."
 
 
