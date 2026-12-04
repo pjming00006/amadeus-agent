@@ -31,6 +31,7 @@ that isn't live gets "⚠️ Card out of date" and queues nothing. The card:
 
   #76 · Activity log: one read-only record…
     Conflicts: 2 files: AGENTS.md, README.md
+    Validate: not run (conflicts)
     Likely cause: #75 Approvals go to the chat the owner asked from
     Overlaps: #77, #79 (same files; likely another sync after this one)
 
@@ -52,6 +53,9 @@ Taps (the wake-bot Lambda's chat callbacks: owner check, activity record; the br
 State: STATE under a file lock: "repos": {repo: {"live": card id, "done": {PR: base SHA}, "ready": {PR: time}}},
 "cards": {id: {..., "status": open | queued | busy | failed | ignored | outdated}}. Cards from before one-card-at-a-time
 (no "status") are out of date.
+Pre-merge checks: after each scan its snapshot (SHAs, which PRs are clean, drafts, busy) goes to
+lib/devjobs/pr_validate.py, which runs `make validate` on main + each clean PR on its own thread and keeps one
+status message per repo in the same chat.
 Tracing: every scan writes one action event (pr_sync.scan: trigger, counts, what happened to the card) under the
 webhook's trace id (or a new one); taps and ignores write theirs (pr_sync.sync, pr_sync.ignore). Metadata only.
 """
@@ -66,6 +70,7 @@ import time
 
 import accounts  # same directory
 from chat import dev_chat
+from devjobs import pr_validate
 import host_config  # same directory
 from tracing import tracing
 from chat.telegram_format import BUTTON, notice, sync_button
@@ -257,11 +262,15 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None):
         gh = dj.GitHub(auth, gh_repo)
     with _scan_lock:
         try:
-            sent, meta = _scan(dj, repo, repo_dir, tg, chat_id, gh)
+            sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)
             raise
     tracing.write_action("pr_sync", "pr_sync.scan", "ok", None, trace_id, trigger=trigger, **meta)
+    try:  # pre-merge checks of the clean PRs (own thread; lib/devjobs/pr_validate.py)
+        pr_validate.request(snap, tg, chat_id, trace_id)
+    except Exception as e:  # noqa: BLE001  (never fails the scan)
+        log(f"pre-merge check request for {repo}: {e!r}")
     return sent
 
 
@@ -284,6 +293,7 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh):
                  "overlaps": [p["number"] for p in sorted(by_number.values(), key=lambda p: p["number"])
                               if p["number"] != target["number"] and mine and mine & changed_files(
                                   repo_dir, base_ref, f"refs/remotes/origin/{p['branch']}")]}
+    snap = pr_validate.snapshot(repo, repo_dir, base, base_sha, by_number, ordered, conflicts, busy)
     meta = {"repo": repo, "open_prs": len(by_number), "ready_prs": len(ordered), "conflicting": len(conflicts),
             "card": "none", "outdated": False}
     with locked_state() as state:
@@ -295,20 +305,20 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh):
                     and live.get("base_sha") == base_sha and live.get("status") in ("open", "queued"))
         if same:
             meta["card"] = "kept"
-            return None, meta
+            return None, meta, snap
         if live and live.get("status") == "open":
             why = out_of_date_reason(live, by_number, conflicts, busy, base, base_sha, target)
             mark_out_of_date(tg, live, why)
             meta["outdated"] = True
         rs["live"] = None
         if not target:
-            return None, meta
+            return None, meta, snap
         card = secrets.token_hex(4)
         text, buttons = card_message(repo, base, base_sha, dict(target, **extra), card, len(waiting))
         ids = tg.send(chat_id, text, buttons=buttons)
         if ids == []:  # Telegram refused it: try again on the next event
             meta["card"] = "refused"
-            return None, meta
+            return None, meta, snap
         state["cards"][card] = {"repo": repo, "chat_id": chat_id, "base": base, "base_sha": base_sha,
                                 "created": int(time.time()), "status": "open", "text": text,
                                 "message_id": (ids or [None])[0],
@@ -318,7 +328,7 @@ def _scan(dj, repo, repo_dir, tg, chat_id, gh):
             del state["cards"][old]
     meta["card"] = "sent"
     log(f"PR conflicts card {card} for {repo}: #{target['number']}" + (f", {len(waiting)} waiting" if waiting else ""))
-    return target["number"], meta
+    return target["number"], meta, snap
 
 
 def mark_out_of_date(tg, card, why):
@@ -334,7 +344,8 @@ def mark_out_of_date(tg, card, why):
 def card_message(repo, base, base_sha, pr, card, waiting=0):
     """(text, button rows) of the conflicts card for one PR ({"number", "title", "files", "cause", "overlaps"})."""
     from devjobs.dev_job_sync import files_line
-    lines = [f"#{pr['number']} · {short(pr['title'])}", f"  Conflicts: {files_line(pr['files'])}"]
+    lines = [f"#{pr['number']} · {short(pr['title'])}", f"  Conflicts: {files_line(pr['files'])}",
+             "  Validate: not run (conflicts)"]
     if pr.get("cause"):
         lines.append(f"  Likely cause: {pr['cause']}")
     if pr.get("overlaps"):
