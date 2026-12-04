@@ -201,7 +201,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             HTTP without redirects: ra-calendar, ra-github, the older tools still have their own), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
                             (the owner's zone: chat config "timezone", ra-mail), signed.py (root-signed agent-tasks
-                            requests and dev jobs: ra-turn sign/check), turn.py (root's turn records:
+                            requests and dev jobs: ra-turn sign/check), sent_ids.py
+                            (Gmail ids of ra-email's sends: ra-mail skips the bot's own copy by id), turn.py (root's turn records:
                             ra-turn writes, kind_of()/refuse_side_effect() read). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,
                             swapped in whole) before the tools; each tool's loader block checks that path up to /
                             (root-owned, no symlinks, not group/other-writable) before importing it.
