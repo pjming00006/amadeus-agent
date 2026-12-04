@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""site-ladder: the web ladder's per-site memory (host/lib/site_ladder.py; the rule: host/skills/web-ladder).
+
+  site-ladder get DOMAIN|URL                  where to start for this site (fetch, browser, home, laptop, owner)
+  site-ladder record DOMAIN LEVEL RESULT      after one attempt: LEVEL fetch|browser|home|laptop,
+                                              RESULT ok|blocked|offline|failed
+  site-ladder list                            every remembered site
+  site-ladder forget DOMAIN                   start that site from fetch again
+
+Runs as the calling agent user, no sudo. Stores host names, levels, results and dates only. Every call writes an
+action event (tracing.write_action: the site's host, level, result; never URLs). Exit 0 ok, 2 bad arguments.
+"""
+
+import pathlib
+import sys
+
+# host/lib (this file is linked into /usr/local/bin, so resolve the link first).
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import site_ladder  # noqa: E402
+from tracing import tracing  # noqa: E402
+
+USAGE = ("usage: site-ladder get DOMAIN | record DOMAIN LEVEL RESULT | list | forget DOMAIN\n"
+         f"  LEVEL: {', '.join(site_ladder.LEVELS[:-1])}; RESULT: {', '.join(site_ladder.RESULTS)}")
+
+
+def run(argv):
+    cmd, args = (argv[0], argv[1:]) if argv else ("", [])
+    want = {"get": 1, "record": 3, "list": 0, "forget": 1}
+    if cmd not in want or len(args) != want[cmd]:
+        tracing.write_action("site-ladder", "site_ladder.usage", "refused", reason="usage")
+        print(USAGE, file=sys.stderr)
+        return 2
+    try:
+        if cmd == "get":
+            domain = site_ladder.site(args[0])
+            level, entry = site_ladder.start(domain)
+            tracing.write_action("site-ladder", "site_ladder.get", "ok", domain=domain, level=level,
+                                 known=entry is not None)
+            print(site_ladder.describe(domain, entry, level))
+        elif cmd == "record":
+            domain = site_ladder.site(args[0])
+            new = site_ladder.record(domain, args[1], args[2])
+            tracing.write_action("site-ladder", "site_ladder.record", "ok", domain=domain, level=args[1],
+                                 result=args[2], start=new)
+            print(f"{domain}: {args[1]} {args[2]} recorded; next time start at {new}")
+        elif cmd == "list":
+            sites = site_ladder.load()["sites"]
+            tracing.write_action("site-ladder", "site_ladder.list", "ok", sites=len(sites))
+            for domain in sorted(sites):
+                level, entry = site_ladder.start(domain)
+                print(site_ladder.describe(domain, entry, level))
+            if not sites:
+                print("no sites remembered yet")
+        else:
+            domain = site_ladder.site(args[0])
+            gone = site_ladder.forget(domain)
+            tracing.write_action("site-ladder", "site_ladder.forget", "ok" if gone else "noop", domain=domain)
+            print(f"{domain}: forgotten" if gone else f"{domain}: nothing remembered")
+    except ValueError as e:
+        tracing.write_action("site-ladder", f"site_ladder.{cmd}", "refused", reason="bad_argument")
+        print(f"site-ladder: {e}\n{USAGE}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run(sys.argv[1:]))

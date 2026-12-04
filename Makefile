@@ -232,6 +232,23 @@ home-proxy-uninstall: ## On the Mac: stop and remove the home-line proxy (PURGE=
 home-proxy-status: ## On the Mac: is the home-line proxy running, its config (no token), last log lines
 	./laptop/home-proxy/home-proxy.sh status
 
+##@ Laptop agent browser (docs/setup/laptop-browser.md; run these on the Mac, after make home-line-setup)
+.PHONY: agent-browser-install
+agent-browser-install: ## On the Mac: install/update the agent Chrome daemon (launchd agent, own Chrome profile)
+	./laptop/agent-browser/agent-browser.sh install
+
+.PHONY: agent-browser-uninstall
+agent-browser-uninstall: ## On the Mac: stop and remove the agent Chrome daemon (PURGE=1 also deletes its token + profile)
+	PURGE=$(PURGE) ./laptop/agent-browser/agent-browser.sh uninstall
+
+.PHONY: agent-browser-status
+agent-browser-status: ## On the Mac: is the agent Chrome daemon running, its config (no token), profile checks, log
+	./laptop/agent-browser/agent-browser.sh status
+
+.PHONY: agent-browser-reset
+agent-browser-reset: ## On the Mac: stop the daemon and delete the agent Chrome profile (cookies, logins, history)
+	./laptop/agent-browser/agent-browser.sh reset
+
 ##@ Telegram /deploy (one-time; README: "Deploying from Telegram")
 # The SSM path comes from envs/deployer, which exists before Telegram deploys are enabled in prod.
 DEPLOY_PREFIX = $(shell $(TF_ENV) $(TERRAFORM) -chdir=terraform/envs/deployer output -raw parameter_prefix 2>/dev/null)

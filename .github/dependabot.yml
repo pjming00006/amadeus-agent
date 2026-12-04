@@ -43,6 +43,7 @@ updates:
       - "/host/mcp/servers/browser"
       - "/host/mcp/servers/google-flights"
       - "/host/mcp/servers/google-hotels"
+      - "/host/mcp/servers/laptop-browser"
       - "/host/mcp/servers/nitan"
       - "/host/gateway"
     schedule:
