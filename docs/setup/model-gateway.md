@@ -19,7 +19,7 @@ RAM and 850 MB of disk.
 3. Set the keys from the laptop (asked for hidden, or `FILE=path`); each restarts the gateway:
    ```bash
    make gateway-secret NAME=openai_api_key      # for luna
-   make gateway-secret NAME=vllm_api_key        # for local-qwen: the key vLLM on the GPU box expects
+   make gpu-key                                 # for local-qwen: copies the GPU box's vLLM key, sealed (box running)
    ```
 4. Check: `make gateway-status` (units, health, aliases, which keys are set).
 

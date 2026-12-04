@@ -215,3 +215,15 @@ def invoke_bot(payload, env_file, cfg=None):
     if not isinstance(out, dict) or not out.get("ok"):
         raise Refused(f"the Telegram bot didn't take it: {out.get('error') if isinstance(out, dict) else out}")
     return out
+
+
+def invoke_bot_async(payload, env_file):
+    """Fire-and-forget invoke of the wake-bot Lambda (InvocationType Event): returns once Lambda queued it, in a
+    few seconds at most (short timeouts, one try), without its answer. For a host that is shutting down (ra-gpu
+    stop --host-shutdown). Raises whatever boto3 raises."""
+    cfg = chat_config(env_file)
+    boto3, region, _ = aws(env_file)
+    from botocore.config import Config
+    lam = boto3.client("lambda", region_name=region,
+                       config=Config(connect_timeout=2, read_timeout=4, retries={"max_attempts": 1}))
+    lam.invoke(FunctionName=cfg["function_name"], InvocationType="Event", Payload=json.dumps(payload).encode())

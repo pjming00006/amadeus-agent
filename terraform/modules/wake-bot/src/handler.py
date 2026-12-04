@@ -60,6 +60,7 @@ Direct invocations (no URL):
   {"homeline_proposal": ...} host's ra-homeline: show an over-budget home-line page open for approval
   {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
   {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
+  {"gpu_request": ...}      host's ra-gpu: status/start/stop of the GPU model box, root-signed (gpu.py)
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
@@ -1042,6 +1043,9 @@ def handler(event, context):
     if "repo_discard" in event:
         import repo_create
         return repo_create.handle_discard(event["repo_discard"])
+    if "gpu_request" in event:
+        import gpu
+        return gpu.handle_request(event["gpu_request"])
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
     path = event.get("rawPath", "/").rstrip("/")
     try:
