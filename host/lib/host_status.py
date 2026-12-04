@@ -132,14 +132,15 @@ def jobs_line():
     try:
         from devjobs import dev_jobs  # lazy so a job-module bug can't break /host
         jobs = dev_jobs.list_jobs()
-        active = dev_jobs.ACTIVE_FILE.exists()
+        active = bool(dev_jobs.active_ids())  # one marker per running job
     except Exception as e:  # noqa: BLE001
         return f"Dev jobs: unavailable ({type(e).__name__})", False
     running = [j for j in jobs if j.get("status") == "running"]
     queued = [j for j in jobs if j.get("status") == "queued"]
     text = f"Dev jobs: {len(running)} running, {len(queued)} queued"
     for j in running:
-        text += f"\n  {j['id']} {(j.get('title') or j.get('task') or '')[:50]}"
+        paused = " (paused)" if j.get("waiting") else ""
+        text += f"\n  {j['id']}{paused} {(j.get('title') or j.get('task') or '')[:50]}"
     return text, active or bool(running)
 
 

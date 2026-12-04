@@ -2,9 +2,9 @@
 """Background dev jobs: a dev agent writes a change, a reviewer agent reviews it.
 
 Runs on the host as the agent user, via remote-agent-jobs.service, separate from
-the Telegram chat bridge so chatting isn't blocked while a job runs. One job at a
-time: chat + one job = at most two agent sessions, which fits a t4g.medium with room for Chromium.
-Queue order (next_job): sync jobs (lib/devjobs/pr_sync.py) first, then the rest, oldest first; never preempts the running job.
+the Telegram chat bridge so chatting isn't blocked while a job runs. Up to dev_jobs_parallel (default 2) jobs at
+once, one thread each (lib/devjobs/dev_job_worker.py), on file-scope leases (lib/devjobs/dev_job_leases.py).
+Queue order (queue_order): sync jobs (lib/devjobs/pr_sync.py) first, then oldest first; never preempts a job.
 
 A job (queued with bin/agent-dev):
   1. gets its own git worktree on a new agent/<slug>-<id> branch off the default branch (zdiff3 + rerere set
@@ -52,7 +52,6 @@ sessions both run on it. Jobs from before accounts existed have none: main.
 Job files live in ~/.local/state/remote-agent/jobs/ (<id>.json, <id>.log).
 """
 
-import hashlib
 import json
 import os
 import pathlib
@@ -89,12 +88,15 @@ from devjobs.dev_job_recovery import (JOB_BRANCH_PREFIX, LAST_COMMENT_CHARS, Sal
 # Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
 from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line, set_worktree_config
 from devjobs import job_failures
+from devjobs import dev_job_leases as leases
+from devjobs.dev_job_leases import LeaseSteps
+from devjobs import dev_job_worker
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 HOME = pathlib.Path.home()
 JOBS_DIR = HOME / ".local/state/remote-agent/jobs"
-# Present while a job runs; agentctl reads it (idle auto-stop, deploy restarts).
-ACTIVE_FILE = JOBS_DIR / "ACTIVE"
+# Running jobs: one marker per job in JOBS_DIR/active/ (dev_job_leases.mark_active); agentctl (idle auto-stop,
+# deploy restarts), ra-sleep and /host read them.
 WORKTREES = HOME / ".local/state/remote-agent/worktrees"
 WORKSPACE = HOME / "workspace"
 MAX_ROUNDS = dev_job_cards.MAX_ROUNDS  # review rounds per job
@@ -144,12 +146,28 @@ def queue_order(jobs):
     return sorted((j for j in jobs if j.get("status") == "queued"), key=lambda j: (not j.get("sync"), j.get("created", "")))
 
 
-def next_job(jobs):  # the job main() runs next, or None
+def next_job(jobs):  # the first job in queue order, or None
     return next(iter(queue_order(jobs)), None)
 
 
+def running_jobs(jobs):
+    return [j for j in jobs if j.get("status") == "running"]
+
+
+def startable(jobs, mem_mb=None, limit=None):
+    """dev_job_leases.schedule() over the job records: (queued jobs that may start now in queue order,
+    {job id: why it waits}). mem_mb: MemAvailable now (None: not measured yet)."""
+    return leases.schedule(queue_order(jobs), running_jobs(jobs), limit or leases.max_parallel(), mem_mb,
+                           leases.min_free_mb())
+
+
+def active_ids():
+    """Ids of the running jobs' markers (dev_job_leases.active_ids)."""
+    return leases.active_ids(JOBS_DIR)
+
+
 def jobs_ahead(jobs, job_id):
-    """The jobs that run before queued job `job_id`: the running one, then the queued ones before it."""
+    """The jobs ahead of queued job `job_id`: the running ones, then the queued ones before it."""
     queued = queue_order(jobs)
     cut = next((n for n, j in enumerate(queued) if j.get("id") == job_id), len(queued))
     return [j for j in jobs if j.get("status") == "running"] + queued[:cut]
@@ -200,12 +218,16 @@ def jobs_summary(tz_name=None, now=None):
     jobs = list_jobs()
     if not jobs:
         return "🛠 Dev jobs\nNo jobs yet."
-    running = [j for j in jobs if j.get("status") == "running"]
+    running = running_jobs(jobs)
     queued = queue_order(jobs)  # the order main() runs them: sync jobs first
     finished = sorted((j for j in jobs if j not in running and j not in queued),
                       key=lambda j: j.get("finished") or j.get("created") or "", reverse=True)[:RECENT_FINISHED]
+    try:
+        _, waits = startable(jobs, leases.mem_available_mb())
+    except Exception:  # noqa: BLE001  (a settings or /proc problem mustn't break /jobs)
+        waits = {}
     cards = [job_card(j, now, tz_name) for j in running]
-    cards += [job_card(j, now, tz_name, position=n) for n, j in enumerate(queued, 1)]
+    cards += [job_card(j, now, tz_name, position=n, waits=waits.get(j["id"])) for n, j in enumerate(queued, 1)]
     cards += [job_card(j, now, tz_name) for j in finished]
     return "🛠 Dev jobs\n\n" + "\n\n".join(cards)
 
@@ -225,7 +247,15 @@ class Cancelled(Exception):
 
 
 def git(cwd, *args, check=True):
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+    """git in cwd; writes to a clone's shared .git (dev_job_leases.LOCKED_GIT) under the repo's lock."""
+    if leases.needs_git_lock(args):
+        try:
+            with leases.git_lock(leases.repo_name(str(cwd))):
+                p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
+        except TimeoutError as e:
+            raise JobError(f"git {args[0]}: {e}") from None
+    else:
+        p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300)
     if check and p.returncode != 0:
         raise JobError(f"git {' '.join(args)}: {(p.stderr or p.stdout).strip()[-400:]}")
     return p.stdout.strip()
@@ -319,7 +349,7 @@ def load_rules(path, **values):
     return text
 
 
-class Runner(SalvageSteps, SyncSteps, ReviewSteps):
+class Runner(SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
@@ -333,6 +363,12 @@ class Runner(SalvageSteps, SyncSteps, ReviewSteps):
 
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
+
+    def _list_jobs(self):  # for LeaseSteps (lib/devjobs/dev_job_leases.py)
+        return list_jobs()
+
+    def _load_job(self, job_id):
+        return load_job(job_id)
 
     def load(self, name, **values):
         return load_rules(PROMPT_FILES[name], **values)
@@ -505,6 +541,7 @@ class Runner(SalvageSteps, SyncSteps, ReviewSteps):
             if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
                 raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
 
+            self.lease_check("push")  # the changed files inside the lease, or wait (lib/devjobs/dev_job_leases.py)
             git(dev_dir, "push", "--quiet", "-u", "origin", branch)
             if gh:
                 if extract_pr_body(summary) is None:
@@ -661,6 +698,7 @@ class Runner(SalvageSteps, SyncSteps, ReviewSteps):
         if git(dev_dir, "rev-parse", "HEAD") == head:
             self.note("dev agent made no new commits")
         else:
+            self.lease_check("push")
             git(dev_dir, "push", "--quiet", "origin", branch)
         self.refresh_pr_body(gh, pr_number, reply)
 
@@ -688,27 +726,22 @@ class Runner(SalvageSteps, SyncSteps, ReviewSteps):
 
 # --- Worker ------------------------------------------------------------------
 
-def telegram():
-    """(Telegram client, default chat id) from the bridge's SSM config, or (None, None)."""
-    try:
-        sys.path.insert(0, str(RA_ROOT / "lib"))
-        from chat import telegram_bridge as tb
-        cfg = tb.load_chat_config()
-        if not cfg:
-            return None, None
-        users = host_config.chat_users(cfg)
-        # In a private chat the chat id is the user's id.
-        return tb.Telegram(host_config.bot_token(cfg, tb.ssm)), (users[0] if users else None)
-    except Exception as e:  # noqa: BLE001
-        log(f"telegram unavailable: {e!r}")
-        return None, None
+def claim(job):
+    """Mark a job running with its lease (its scope) and marker; main() does it before the job's thread starts,
+    so the next scheduling pass already sees the lease. Idempotent."""
+    if job.get("status") != "running":
+        job.update(status="running", started=now_iso())
+    if not tracing.valid_trace_id(job.get("trace_id")):
+        job["trace_id"] = tracing.new_trace_id()
+    job.setdefault("lease", leases.scope_of(job))
+    save_job(job)
+    leases.mark_active(JOBS_DIR, job["id"])
 
 
 def run_job(job, tg, default_chat):
-    job.update(status="running", started=now_iso())
-    save_job(job)
-    ACTIVE_FILE.write_text(job["id"])
+    claim(job)
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
+    runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
     try:
         verdict, result = runner.run()
         status = "done"
@@ -752,44 +785,14 @@ def run_job(job, tg, default_chat):
             runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:
         runner.cleanup()
-        ACTIVE_FILE.unlink(missing_ok=True)
+        leases.unmark_active(JOBS_DIR, job["id"])
+        leases.drop_pauses(job["id"])
         (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
 
 
-def code_hash():
-    h = hashlib.sha256()
-    for p in sorted((RA_ROOT / "lib").glob("**/*.py")):
-        h.update(p.read_bytes())
-    return h.hexdigest()
-
-
-def main():
-    JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    started_with = code_hash()
-    tg, default_chat = telegram()
-    # A restart mid-job (reboot, crash, a deploy's needrestart) leaves it "running": mark it failed and say so;
-    # its checkouts get removed.
-    for j in list_jobs():
-        if j["status"] == "running":
-            j.update(status="failed", error="the job worker restarted mid-job", finished=now_iso())
-            save_job(j)
-            remove_checkouts(j)
-            job_failures.report(j)
-            msg = "❌ " + notice(f"Job {j['id']} failed", ("Reason", j["error"]))
-            tg and dev_chat.send(tg, j.get("chat_id") or default_chat, msg, default_chat, j["id"])
-    ACTIVE_FILE.unlink(missing_ok=True)
-    log("dev job worker up")
-    while True:
-        job = next_job(list_jobs())  # only between jobs: a running job is never interrupted
-        if job and not root_checked(job, tg, default_chat):
-            continue
-        if job:
-            run_job(job, tg, default_chat)
-            # A deploy doesn't restart this worker mid-job; pick up new code between jobs.
-            if code_hash() != started_with:
-                log("new code deployed; exiting so systemd restarts the worker")
-                return 0
-        time.sleep(5)
+# The worker loop (threads, scheduling, early check, restart after a deploy): lib/devjobs/dev_job_worker.py.
+spawn, early_check, main = dev_job_worker.spawn, dev_job_worker.early_check, dev_job_worker.main
+telegram, code_hash = dev_job_worker.telegram, dev_job_worker.code_hash
 
 
 if __name__ == "__main__":
