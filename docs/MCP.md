@@ -18,6 +18,7 @@ work) and every context (Telegram chats, scheduled tasks, dev jobs, Remote Contr
 - [Nitan (uscardforum.com)](#nitan-uscardforumcom), the first server
 - [seats.aero (hosted)](#seatsaero-hosted), the first hosted server, with its OAuth login runbook
 - [Google Flights](#google-flights), the first Python server (cash fares, unofficial)
+- [Google Hotels](#google-hotels), hotel cash prices (unofficial), with our stand-in for an sdist-only dependency
 - [Browser](#browser), our own server: headless Chromium for JS-heavy pages (read and navigate only)
 
 ## How it works
@@ -178,7 +179,7 @@ Example: an npm package `@acme/weather-mcp`, version 1.4.0.
 | `memory_max` | no | systemd `MemoryMax`, default `300M` (it covers the bridge, the server and anything it spawns) |
 | `python` | no | node only: `{"packages": ["name==1.2.3", ...]}`, the server's own Python env (`{python}`), locked in `python-requirements.txt` |
 | `extras` | no | python only: the package's extras to lock with it (`["mcp"]` → `package[mcp]==version`) |
-| `omit` | no | python only: declared dependencies it never imports, left out of `requirements.txt` (e.g. sdist-only ones) |
+| `omit` | no | python only: declared dependencies it never imports (or that the server's own code here replaces, as for [Google Hotels](#google-hotels)), left out of `requirements.txt` (e.g. sdist-only ones) |
 | `with` | no | python only: more top-level pins locked into `requirements.txt` with the package (`["mcp==1.30.0"]`), for a server whose own code is in this directory (`"bin": "python"`, `"args": ["{files}/server.py"]`) |
 | `host_lib` | no | stdlib-only modules of `host/lib` copied next to the server's files in the build (`["sandbox_net.py"]`); part of the build's hash |
 | `downloads` | no | `{"<name>": {"arm64": {"url": "https://….zip", "sha256": "…"}, "x64": …}}`: a pinned zip (e.g. a browser), checked and unpacked once into `/opt/ra-mcp/downloads/<sha256>/` at install, as `{downloads}/<name>` (its single top folder dropped; no links, no `..`) |
@@ -537,6 +538,67 @@ the owner on **2026-11-29** for low-volume, read-only personal use. No API key, 
 3. Redo the wheel-vs-tag check and update `source.commit` / `source.verified` and this section.
 4. `make validate`, merge, `/deploy <sha>`; then on the host `sudo agentctl mcp status` and the live
    smoke test: `RA_MCP_LIVE=1 make test` (it runs one `search_flights` through the running server).
+
+## Google Hotels
+
+[stays](https://github.com/him229/stays) (MIT, Python, PyPI project `stays`, by Himank Yadav) searches
+**Google Hotels** for **cash prices**. Like Fli it calls the endpoint the Google Hotels page itself uses
+(`www.google.com/_/TravelFrontendUi/data/batchexecute`, Chrome TLS impersonation through curl_cffi).
+**Unofficial**, approved by the owner on **2026-12-03** for low-volume, read-only personal use. No API key,
+no login, no Google account.
+
+- **Package**: `stays` **0.1.1** (fastmcp, mcp, curl_cffi, tenacity, pydantic-settings), the whole tree hash-locked
+  in `requirements.txt`. Checked 2026-12-04: the PyPI wheel (`sha256 2888096b…`) has a `stays/` identical to
+  tag `v0.1.1` = commit `2b4717b`. Source review: it talks only to `www.google.com`, reads `STAYS_RPS` (its
+  rate limit), `STAYS_MCP_*` (search defaults; none set here) and `HOST`/`PORT` in its HTTP mode (unused),
+  has no `eval`, and runs subprocesses only in `stays setup` (it registers itself in Claude/Codex), which
+  never runs here.
+- **`ratelimit` is replaced, not just omitted**: unlike Fli, stays imports it
+  (`from ratelimit import limits, sleep_and_retry` in `stays/search/client.py`), and it is sdist-only, which
+  the wheels-only install refuses. So `"omit": ["ratelimit"]` leaves it out of the lock, and our
+  `server.py` (in the server's directory, `"bin": "python"`) puts a small stdlib module with those two names
+  into `sys.modules`, with ratelimit 2.2.1's behavior (a fixed window of N calls per period behind one lock;
+  `sleep_and_retry` sleeps out the window), then starts stays' own stdio server
+  (`stays.mcp.server.run`, what `stays mcp` calls) without its CLI. `tests/test_mcp.py` checks the stand-in.
+- **Rate limit**: `STAYS_RPS=2` (upstream default 10 calls/s): every agent shares the host's one IP.
+- **Transport**: stdio behind the bridge.
+- **Tools**: all three are annotated `readOnlyHint: true` and allowed: `search_hotels` (list view: name,
+  nightly price, star class, rating, review count, amenities, check-in/out times, coordinates and an
+  `entity_key`), `get_hotel_details` (one hotel by `entity_key`: address, phone, description, rooms with
+  per-site rates) and `search_hotels_with_details` (a search plus details for its top N, at most 15).
+  stays also offers two prompts (`when-to-deep-search`, `compare-hotels-in-city`) and one resource
+  (`resource://stays-mcp/configuration`, its defaults). Our registration only approves tools; the
+  prompts and the resource are static text the CLIs may list, nothing to approve.
+- **Results** carry **no Google Hotels link**. Each rate's `deeplink_url` is Google's redirect
+  (`www.google.com/aclk?…`, an ad click) to that booking site. Agents say when they searched, that prices are
+  cash prices as Google showed them then and change, and whether taxes are included
+  (`includes_taxes_and_fees`); they give a link only if the output has one, and never book.
+- **Live check, 2026-12-04**, in `ra-sandbox` from this host's IP, installed exactly like the host does
+  (`pip --require-hashes --no-deps --only-binary=:all:` on arm64 Python 3.12) and run behind the pinned
+  `mcp-proxy`: `search_hotels` Honolulu 2027-01-15..18, 2 adults: 20 results in 1.2 s, all with a nightly
+  price, some vacation rentals among them (no star class). `get_hotel_details`: Waikiki Beach Marriott: one
+  "Standard Room" with 4 rates (the hotel's own site, Expedia, Hotels.com, Priceline; $411, taxes excluded,
+  free cancellation until a date, a link each); The Modern Honolulu: one room, one Expedia rate
+  (non-refundable); Hilton Hawaiian Village: `success` but no rooms. So details are thin: usually one room
+  type, sometimes none, and the detail price can differ from the search price ($279 vs $411 for the
+  Marriott). `search_hotels_with_details` (2 hotels): 1.9 s. Only `www.google.com` was contacted.
+- **Risk**: Google can change its pages or block the host's IP at any time; then searches fail with a tool
+  error and agents fall back to web search or the browser.
+- **Cost**: ~225 MB RAM (bridge ~55 MB + server ~170 MB), `memory_max` 400M; ~250 MB of disk for the env; no
+  AWS cost.
+
+### Upgrade stays
+
+1. Check the [releases](https://github.com/him229/stays/releases) and the diff for new tools, env variables,
+   network hosts, and whether it still imports `ratelimit` (and only `limits` and `sleep_and_retry`).
+2. Set `version`, then resolve the lock in the sandbox, as for [Fli](#upgrade-fli) (pip-compile builds
+   `ratelimit`'s metadata from its sdist): `ra-sandbox fetch --ref <tag> https://github.com/him229/stays`,
+   then `ra-sandbox run --net on` with a venv holding the repo's `pip-tools` version and
+   `pip-compile --generate-hashes --strip-extras --allow-unsafe` on `stays==<version>`; then
+   `python3 host/lib/mcp_host/mcp_registry.py omit google-hotels host/mcp/servers/google-hotels/requirements.txt`.
+3. Redo the wheel-vs-tag check and update `source.commit` / `source.verified` and this section.
+4. `make validate`, merge, `/deploy <sha>`; then on the host `sudo agentctl mcp status` and
+   `RA_MCP_LIVE=1 make test` (one `search_hotels` through the running server).
 
 ## Browser
 
