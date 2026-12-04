@@ -1400,13 +1400,31 @@ flowchart LR
   supply with `put-file`, JSON-checked) and `verbs`. A verb is `read` (runs at once) or `approve` (dry run now,
   apply after your tap); its argv starts with `{python}` (the app's venv), `{code}` appears only in an approve
   verb's apply argv, and options are only the declared ones, each value matched by its regex. Variable names
-  like `PATH`, `LD_*`, `PYTHON*` are refused. Unknown keys, unused secrets, `..` or `.git` paths fail validation.
+  like `PATH`, `LD_*`, `PYTHON*`, `HTTP(S)_PROXY`, `NO_PROXY` are refused. Unknown keys, unused secrets, `..` or
+  `.git` paths fail validation. Optional: `egress` (the only hosts a run may reach, see **Network** below) and
+  `watch` (paths whose changes are flagged on an update proposal).
 - **Code pinning.** The app never runs from `~/workspace`. `ra-app APP update` fetches `origin/<branch>` into a
   root-owned bare repo with the app's **own read-only deploy key** (`/srv/agent/secrets/ra-app/<app>/deploy_key`,
   `make app-add`; not the agent's write key, which lives in `~/.ssh` where the agent could swap it), with git
-  hooks off and GitHub's host key pinned. It proposes the new commit (subjects, diffstat, a compare link,
-  warnings for a force-push, a changed requirements file or install/import-time files such as `setup.py` or
-  `.pth`). Your tap pins it; a request made against another pinned commit is refused. Each run exports exactly
+  hooks off and GitHub's host key pinned. It proposes the new commit on a phone-sized card:
+  - **Merged PRs** (`PR #7 Title`, newest first), read root-side from the first-parent commits in `old..new`:
+    GitHub merge commits (`Merge pull request #N from …`, title = first body line) and squash/rebase subjects
+    (`Title (#N)`); a count of first-parent commits that aren't PRs. Without PRs: the newest 3 commit subjects.
+    Commit text is untrusted (anyone who pushes or opens a PR writes it): cleaned like all card text.
+  - **The agent's summary** (`update --summary TEXT`, up to 3 lines, 200 characters each, 400 in all, hidden
+    characters and newlines refused), under a heading saying the agent wrote it and the system didn't check it.
+    It's part of the request, so the request hash and the signed tap cover it. Traces get only
+    `summary` (bool), `summary_lines` and `summary_chars`; `ra-app.log` gets `[summary]` in place of the text.
+  - **Facts the system checked:** `⚠️` warnings (force-push or a vanished pinned commit, a changed requirements
+    file, install/import-time files such as `setup.py` or `.pth`, and manifest `watch` paths the diff touches:
+    `dir/` = anything under it, else the exact file; the matching `watch` entries, not file names), then
+    `22 files · +410 −880` (`git diff --shortstat`). Changed paths come from `git diff --name-only --no-renames -z`,
+    so both sides of a rename count and odd names aren't quoted.
+  - `Expires: Fri 20:23` in the owner's zone (`ra_common.owner_tz`; the zone is stored in the request, so the
+    `--approval` re-render doesn't depend on an SSM lookup) and the compare link (`tree/<sha>` for a first pin).
+  The request hash isn't printed: the Lambda's callback data carries it and the signed tap covers the sha256 of
+  the text you saw. Requests proposed before this layout (`"v": 1`) keep the old card (`render_preview_v1`).
+  Your tap pins it; a request made against another pinned commit is refused. Each run exports exactly
   the pinned commit (`git archive`) into a fresh run dir, extracted as the app user with tarfile's `data` filter.
 - **Venv.** Built when you approve an update, keyed by python + the requirements file's content (reused when it
   doesn't change): `python -m venv` and `pip install -r` run as the app user in the same sandbox without the data
@@ -1414,9 +1432,9 @@ flowchart LR
   symlinks the build may have left). Its "complete" marker is `venvs/<key>.ok`, root's, beside the venv dir and
   never inside what the app user owned. The key includes the real interpreter path (`python3` → `python3.12`), so
   after an OS upgrade `update` rebuilds the pinned commit's venv without a new approval (same commit). Without
-  `--require-hashes` in the file, pip resolves versions at build time; the diffstat warns whenever the file
-  changes. An update preview too long for one message drops diffstat lines first, then the oldest commit lines,
-  and says how many of each are left out; warnings and the link always stay.
+  `--require-hashes` in the file, pip resolves versions at build time; the card warns whenever the file
+  changes. An update card too long for one message drops the agent's summary lines first (last first), then the
+  oldest PR lines (`… and N more PRs`); the newest PR line, warnings, the size line and the link always stay.
 - **Isolation.** Each app has a system user `ra-app-<app>` (no login, no home; `ra-app --install`, run by
   `agentctl install`). A run is `systemd-run` with `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
   `PrivateTmp`, no capabilities, `IPAddressDeny` for the instance metadata endpoint (no instance role),
@@ -1425,13 +1443,37 @@ flowchart LR
   0700, so neither the agent nor other apps can read them. The uid is whatever `useradd` gives; after an instance
   rebuild `ra-app --install` re-owns the app's data and secret files that belong to no user any more
   (`chown --from=<old uid>`, symlinks not followed) and refuses ones another existing user owns.
+- **Network (`egress`).** Without the key a run reaches any host but the metadata endpoint. With
+  `"egress": ["production.plaid.com", "*.example.org", ...]` (lowercase hostnames; `*.` = any subdomain, never
+  wider; `[]` = no network) every run of the app (read verbs, dry runs, applies; not the venv build, which needs
+  PyPI) gets `PrivateNetwork=yes` (its own namespace: only its own loopback, no route out, so no metadata
+  endpoint, VPC or host services), `IPAddressDeny=any` with `IPAddressAllow=localhost`, and an empty read-only
+  `/run` (`TemporaryFileSystem=/run:ro`): the network namespace doesn't cover path-named Unix sockets, and
+  systemd-resolved's varlink socket or the system D-Bus there would be a way out as DNS lookups. Its one way out:
+  `sandbox_net`'s CONNECT proxy (the same code as `ra-sandbox --net on` and the browser; `agentctl install`
+  copies `host/lib/sandbox_net.py` and `sandbox_relay.py` into the checked `ra_common` package) with the list as
+  `allow_hosts`: any other name or IP literal is refused (403) before a DNS lookup, and the listed ones still need
+  public addresses on port 80/443. ra-app forks the proxy before the unit starts; the child drops to `nobody`, so
+  the code parsing the app's requests is neither root nor the app user, and it runs outside the app's sandbox
+  and cgroup. It listens on a Unix socket in `/srv/agent/apps/<app>/net/` (dir `root:ra-app-<app>` 0750,
+  socket the app user's 0600: only that run can use it); the unit's command starts `sandbox_relay.py`, which
+  serves it on `127.0.0.1:3128` inside the run's namespace (exit 125 if it can't), then execs the app with
+  `HTTPS_PROXY`/`https_proxy`/`HTTP_PROXY`/`http_proxy` there and `NO_PROXY` empty. Python's `urllib.request` and
+  `requests` (so `google-auth` and `gspread`) honour those. A loopback TCP port on the host was the simpler
+  option, but allowing the host's localhost would have opened every local service (MCP servers) to the app and
+  the port to every local user. The proxy stops with the run (`finally`, also on SIGTERM/SIGHUP); after a
+  SIGKILL of ra-app, the child exits when its control pipe closes and the next run replaces the `net/` dir.
+  Refused connections are listed at the end of the run's output (`[ra-app: network: refused HOST: not on the
+  app's egress list]`, plus the allowed list) so the agent and you see why a run failed; the run's action event
+  gets `egress_allowed`/`egress_refused` counts, the allowed and refused hostnames and reason codes (no paths,
+  no data). `status` prints the app's network rule.
 - **Builds vs runs.** pip (setup.py, build backends from PyPI) runs as the app user, the same user whose
   secret files sit in `run/` during a run, so a venv build takes the app's run lock as well (order repo → run):
   builds and runs never overlap, and a SIGKILLed run's leftover `run/` is removed before a build. systemd-run gets
   `--expand-environment=no` (otherwise `${VAR}` in argv is expanded from the unit's environment, secrets included,
   into a command line any user can read), and `$` is refused in manifest argv and option values.
 - **Stopping.** SIGTERM/SIGHUP (an agent tool timeout, a bridge restart during an apply) become an exception: the
-  run's transient unit is stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
+  run's transient unit is stopped, its egress proxy stopped, its EnvironmentFile removed, writeback files kept, the run dir removed. After a
   SIGKILL, the next run (under the app's run lock) stops leftover `ra-app-<app>.run-*` units and removes stale
   `run-*.env` files; the next venv build (under the repo lock) does the same for `ra-app-<app>.build-*` and
   `build-*.env`. Each kind clears only its own, so a run never stops a build going on meanwhile, and `.` (never in
@@ -1451,8 +1493,10 @@ flowchart LR
   `PLAID_ENV`. Best effort: an app that prints a transformed secret (base64, a substring) isn't caught.
 - **Approve verbs.** `sudo ra-app APP apply` runs the dry-run argv, takes the approval code from its output with
   the verb's `code` regex (letters, digits, `_`, `-`, never starting with `-`), and freezes a request: app, verb,
-  options, code, the pinned SHA, the sha256 of the inputs the verb reads, and the last lines of the redacted
-  output (with a note when earlier lines were left out or long ones cut). Your tap runs the apply argv with
+  options, code, the pinned SHA, the sha256 of the inputs the verb reads, up to 3 output lines matching the verb's
+  optional `summary` regex (shown first, under "Summary"), and the last 15 lines of the redacted output (with a
+  note when earlier lines were left out or long ones cut). The trace gets only how many lines matched
+  (`highlights`). Your tap runs the apply argv with
   exactly that code; it's refused if the pinned commit or an input changed since the dry run. Both checks happen
   under the app's run lock right before the run, and the request records the commit and input hashes the dry run
   itself used (read under the same lock); `put-file` and pinning wait for that lock, so what was checked is what
@@ -1482,7 +1526,8 @@ dry runs, write the declared input files and read redacted output. It can't make
 pushed runs with the secrets before you approved that commit (review the diff: an approved commit can do
 anything with its own secrets and data), and no apply step runs without your tap on that request. It can't read
 the secrets, the deploy key, the data dir or another app's anything, and can't change a manifest except through
-a remote-agent PR you merge and deploy.
+a remote-agent PR you merge and deploy. With `egress`, even approved code (or a compromised dependency) can send
+the secrets only to the listed hosts; without it, anywhere.
 
 ### GitHub PR status (ra-github)
 
@@ -1574,6 +1619,10 @@ never import `host/lib` or anything else from the bundle or the agent's home. Wh
 - `activity.py` + `activity_event.py`: the [activity log](#activity-log)'s host writer (`record()`,
   `from_audit()` from each tool's `log_event`, a `record` entry point for ra-sleep and agentctl), its reader and
   its schema (`activity_event.py` is byte-identical with the wake-bot Lambda's copy).
+- `sandbox_net.py` + `sandbox_relay.py`: not kept in `host/rootlib`. `agentctl install` copies them from
+  `host/lib` (the one source; `ra-sandbox` and the browser use the same files) into the package, where the
+  loader checks them like the rest. ra-app's `egress` proxy and the relay inside its runs (see
+  [Apps with secrets](#apps-with-secrets-ra-app)).
 
 How root gets it:
 

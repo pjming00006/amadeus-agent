@@ -235,13 +235,13 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
 
 Found while writing this guide. Fix them when the code is touched next, or in a dedicated PR.
 
-- **UTC shown to the owner:** approval previews show `Expires: … UTC` (`ra-email`, `ra-drive`, `ra-repo`,
-  `ra-app` `utc()`; wake-bot `repo_create.render()`); provider usage-limit reset times can arrive as
+- **UTC shown to the owner:** approval previews show `Expires: … UTC` (`ra-email`, `ra-drive`, `ra-repo`;
+  ra-app's cards use local time since their rework; wake-bot `repo_create.render()`); provider usage-limit reset times can arrive as
   `9pm (UTC)`.
 - **Buttons with emoji:** `repo_create.LABELS` (`✅ Create private repo`, `🗑 Discard`) and the ra-app
   approval buttons in `email_approval.KINDS["app"]` (`✅ Approve`, `🗑 Discard`) break "no emoji on
   buttons". Check how taps are verified before renaming (`/sendas` still accepts its old emoji labels).
-- **⚠ without U+FE0F** in approval previews (`ra-email`, `ra-drive`, `ra-app`); everywhere else it is `⚠️`.
+- **⚠ without U+FE0F** in approval previews (`ra-email`, `ra-drive`); everywhere else it is `⚠️`.
   Byte-compared previews: changing it needs care with drafts already waiting.
 - **Double meanings:** 🚀 for deploys and for `🚀 Starting host` (wake bot); 💤 for host stopping and
   for an idle conversation; 🚫 (jobs) vs 🗑 (tasks, drafts) for "cancelled"; 📧 vs ✉️ for email; 📦 for

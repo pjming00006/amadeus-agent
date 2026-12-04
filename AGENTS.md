@@ -193,7 +193,10 @@ host/bin/ra-app             root-owned copy in /usr/local/bin: agent may sudo it
                             manifest-only verbs, run as ra-app-<app> in a systemd-run sandbox from an owner-approved
                             commit (root bare repo + own read-only deploy key); approve verbs and new commits only via
                             a Lambda-signed Telegram approval; secrets in /srv/agent/secrets/apps/<app>/, output
-                            redacted; ARCHITECTURE "Apps with secrets", "Repo trust tiers")
+                            redacted; manifest "egress": runs in their own netns, out only through lib/sandbox_net.py's
+                            proxy with a hostname allowlist (as nobody, via sandbox_relay.py; agentctl install copies
+                            both into ra_common); "watch": flagged paths on update cards;
+                            ARCHITECTURE "Apps with secrets", "Repo trust tiers")
 host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trace.py (action events), files.py
                             (root-only files, sudo caller, drop privileges, audit log), activity.py (the owner's
                             activity log: record()/from_audit() for every root tool, ra-sleep and agentctl, and
@@ -206,7 +209,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             google.py (OAuth setup with exact scopes: ra-email, ra-mail, ra-drive, ra-calendar;
                             HTTP without redirects: ra-calendar, ra-github, the older tools still have their own), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
-                            (the owner's zone: chat config "timezone", ra-mail), signed.py (root-signed agent-tasks
+                            (the owner's zone: chat config "timezone", ra-mail); + sandbox_net.py/sandbox_relay.py,
+                            copied from host/lib by agentctl install (ra-app egress), signed.py (root-signed agent-tasks
                             requests and dev jobs: ra-turn sign/check), sent_ids.py
                             (Gmail ids of ra-email's sends: ra-mail skips the bot's own copy by id), turn.py (root's turn records:
                             ra-turn writes, kind_of()/refuse_side_effect() read). agentctl install copies it to /usr/local/lib/remote-agent (root:root 0755/0644,

@@ -15,6 +15,7 @@ import json
 import os
 import pathlib
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -149,10 +150,78 @@ class ManifestTest(unittest.TestCase):
         for text in ("Re-run: python run_monthly.py --apply --confirm 7F3A9C", "Confirmation code: abcd1234"):
             self.assertTrue(re.search(m["verbs"]["apply"]["code"], text))
 
+    def test_example_app_egress_watch_redact(self):
+        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
+                                 "exampleApp")
+        self.assertEqual(m["egress"], ["production.plaid.com", "oauth2.googleapis.com", "sheets.googleapis.com",
+                                       "www.googleapis.com"])
+        self.assertEqual(m["watch"], ["plaid_integration/", "gsheets/", "requirements.txt", "requirements.in"])
+        self.assertFalse(m["secrets"]["plaid-accounts.json"]["redact"], "card labels/names/masks, not credentials")
+        self.assertTrue(m["secrets"]["plaid-items.json"]["redact"], "access tokens stay redacted")
+
+    def test_example_app_card_summaries(self):
+        """The upload's per-year line and approval code lead the apply card; AMOUNT CHECK and the rows-to-change
+        line lead review-apply's (lines as gsheets/upload.py and gsheets/review.py print them)."""
+        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
+                                 "exampleApp")
+        upload = ("Reading statements...\n  RED  2026-11-02 SOME MERCHANT  12.00  odd\n"
+                  "\n2026 logs: 75 rows to append (2 red, 39 yellow), 0 already in the sheet (807 existing rows); "
+                  "total $7,709.15\n  RED  2026-11-03 OTHER 3.00  odd\n"
+                  "\nDry run - nothing written (read-only access). 75 rows would be appended.\n"
+                  "Approval code: 7f3a9c1d   ->  python3 -m gsheets.upload --apply --confirm 7f3a9c1d\n")
+        self.assertEqual(ra.dry_run_highlights(m["verbs"]["apply"]["summary"], upload), [
+            "2026 logs: 75 rows to append (2 red, 39 yellow), 0 already in the sheet (807 existing rows); "
+            "total $7,709.15",
+            "Approval code: 7f3a9c1d   ->  python3 -m gsheets.upload --apply --confirm 7f3a9c1d"])
+        review = ("2026 logs latest batch rows 800-860 (LogDate 2026-11-30). 4 rows to change:\n"
+                  "  ID   12  SOME MERCHANT  split\n"
+                  "\nAMOUNT CHECK  batch total 7,709.15 -> 7,650.00  (change -59.15); rows 61 -> 62\n"
+                  "  splits: 1, each verified\n\nRead-only - nothing written. Approval code: abcd1234\n")
+        self.assertEqual(ra.dry_run_highlights(m["verbs"]["review-apply"]["summary"], review), [
+            "2026 logs latest batch rows 800-860 (LogDate 2026-11-30). 4 rows to change:",
+            "AMOUNT CHECK  batch total 7,709.15 -> 7,650.00  (change -59.15); rows 61 -> 62",
+            "Read-only - nothing written. Approval code: abcd1234"])
+        self.assertIsNone(m["verbs"]["sync"].get("summary"))
+
+    def test_verb_summary_key(self):
+        m = ra.validate_manifest(mutate(verbs__apply__summary="^Total"), "demo")
+        self.assertEqual(m["verbs"]["apply"]["summary"], "^Total")
+        self.assertIsNone(ra.validate_manifest(MANIFEST, "demo")["verbs"]["apply"]["summary"])
+        for bad in (mutate(verbs__show__summary="x"), mutate(verbs__apply__summary="(unclosed"),
+                    mutate(verbs__apply__summary="")):
+            with self.assertRaises(ra.ManifestError):
+                ra.validate_manifest(bad, "demo")
+
     def test_valid(self):
         m = ra.validate_manifest(MANIFEST, "demo")
         self.assertEqual(m["user"], "ra-app-demo")
         self.assertEqual(m["timeout"], 900)
+        self.assertIsNone(m["egress"], "no egress key: network as before")
+        self.assertEqual(m["watch"], [])
+
+    def test_egress_and_watch(self):
+        m = ra.validate_manifest(mutate(egress=["api.example.com", "*.example.org"],
+                                        watch=["pkg/", "requirements.txt"]), "demo")
+        self.assertEqual(m["egress"], ["api.example.com", "*.example.org"])
+        self.assertEqual(ra.validate_manifest(mutate(egress=[]), "demo")["egress"], [], "[] = no network at all")
+        self.assertEqual(ra.watched_changes(m, ["pkg/a.py", "README.md"]), ["pkg/"])
+        self.assertEqual(ra.watched_changes(m, ["pkgx/a.py", "requirements.txt.bak", "x/requirements.txt"]), [])
+        self.assertEqual(ra.watched_changes(m, ["requirements.txt", "pkg/sub/b.py"]), ["pkg/", "requirements.txt"])
+        bad = {"egress not a list": mutate(egress="api.example.com"),
+               "egress wildcard only": mutate(egress=["*"]), "egress tld wildcard": mutate(egress=["*.com"]),
+               "egress ip": mutate(egress=["93.184.216.34"]), "egress port": mutate(egress=["a.example.com:443"]),
+               "egress upper": mutate(egress=["API.example.com"]), "egress url": mutate(egress=["https://a.com"]),
+               "egress twice": mutate(egress=["a.example.com", "a.example.com"]),
+               "egress mid wildcard": mutate(egress=["a.*.example.com"]),
+               "egress too many": mutate(egress=[f"h{i}.example.com" for i in range(ra.MAX_EGRESS + 1)]),
+               "watch traversal": mutate(watch=["../x"]), "watch absolute": mutate(watch=["/etc/"]),
+               "watch not a list": mutate(watch="pkg/"), "watch twice": mutate(watch=["a", "a"]),
+               "watch empty": mutate(watch=[""]), "watch dir only slash": mutate(watch=["/"]),
+               "proxy env": mutate(env__HTTPS_PROXY={"value": "http://evil:1"}),
+               "no_proxy env": mutate(env__NO_PROXY={"value": "*"})}
+        for what, mm in bad.items():
+            with self.subTest(what), self.assertRaises(ra.ManifestError):
+                ra.validate_manifest(mm, "demo")
 
     def test_rejects(self):
         bad = {
@@ -286,6 +355,30 @@ class SandboxTest(unittest.TestCase):
         self.assertIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", argv)
         self.assertEqual(argv[-3:], ["--", "/v/bin/python", "app.py"])
         self.assertIn("--expand-environment=no", argv[:argv.index("--")])
+
+    def test_egress_run_has_no_direct_network(self):
+        spec = {"app": "demo", "user": "ra-app-demo", "argv": ["/v/bin/python", "app.py"], "cwd": "/r/src",
+                "writable": ["/r", "/d"], "timeout": 60, "env": {"DEMO_TOKEN": TOKEN},
+                "proxy_socket": "/srv/agent/apps/demo/net/proxy.sock"}
+        argv = ra.sandbox_argv(spec, "/srv/agent/secrets/ra-app/demo/run-x.env")
+        props = argv[:argv.index("--")]
+        for prop in ("PrivateNetwork=yes", "IPAddressDeny=any", "IPAddressAllow=localhost",
+                     "TemporaryFileSystem=/run:ro"):  # resolved's varlink and D-Bus sockets: DNS/IPC out
+            self.assertIn(f"--property={prop}", props)
+        self.assertNotIn("--property=IPAddressDeny=169.254.169.254/32 fd00:ec2::254/128", props)
+        cmd = argv[argv.index("--") + 1:]
+        self.assertEqual(cmd[:2], ["/bin/sh", "-c"])
+        self.assertEqual(cmd[3:], ["ra-app-relay", ra.RELAY, "3128", "/srv/agent/apps/demo/net/proxy.sock",
+                                   "/v/bin/python", "app.py"])
+        self.assertEqual(ra.RELAY, "/usr/local/lib/remote-agent/ra_common/sandbox_relay.py")
+        # the script itself: the relay first (exit 125 if it can't bind), then exactly the app's argv
+        out = subprocess.run(["/bin/sh", "-c", cmd[2].replace("/usr/bin/python3 -I", "echo relay"), *cmd[3:7],
+                              "printf", "%s|", "a b", "$HOME"], capture_output=True, text=True).stdout
+        self.assertEqual(out, f"relay {ra.RELAY} 3128 /srv/agent/apps/demo/net/proxy.sock\na b|$HOME|")
+        self.assertNotIn(TOKEN, " ".join(argv))
+        self.assertEqual(ra.env_file_text(ra.proxy_env()),
+                         "".join(f'{k}="http://127.0.0.1:3128"\n' for k in ra.PROXY_ENV)
+                         + 'NO_PROXY=""\nno_proxy=""\n')
 
     def test_stopped_run_stops_its_unit(self):
         tmp = tempfile.TemporaryDirectory()
@@ -429,6 +522,7 @@ class Base(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})
         env.start()
         self.addCleanup(env.stop)
+        ra.owner_tz.remember("America/Los_Angeles")  # no SSM lookup in tests
         self.m = ra.load_manifest("demo")
         ra.ensure_app_dirs(self.m, ident)
         ra.write_private(ra.path("approval.key"), KEY + "\n")
@@ -445,6 +539,12 @@ class Base(unittest.TestCase):
             (self.remote / "requirements.txt").write_text("")
             self.commit("v1", "first version")
             ra.write_private(ra.deploy_key("demo"), "not a real key\n")  # fetch() wants one; local remote ignores it
+
+    def set_manifest(self, manifest):
+        f = self.tmp / "apps-manifests" / "demo.json"
+        f.write_text(json.dumps(manifest))
+        os.chmod(f, 0o644)
+        self.m = ra.load_manifest("demo")
 
     def git(self, *args, cwd=None):
         env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
@@ -532,7 +632,7 @@ class PinTest(Base):
         out = self.ok("demo", "update")
         prop, = self.proposals()
         self.assertIn("first version", prop["text"])
-        self.assertIn("nothing pinned yet", prop["text"])
+        self.assertIn("First version: nothing is pinned yet", prop["text"])
         self.assertIn("https://github.com/owner/demo/tree/", prop["text"])
         self.assertIn(prop["id"], out)
         self.assertIn("Pinned: nothing yet", self.ok("demo", "status"))
@@ -556,7 +656,6 @@ class PinTest(Base):
         self.ok("demo", "update")
         prop = self.proposals()[-1]
         self.assertIn("agent pushed this", prop["text"])
-        self.assertIn(f"From: {old[:12]}", prop["text"])
         self.assertIn(f"compare/{old[:12]}...", prop["text"])
         self.assertIn("version v1", self.ok("demo", "show"), "still v1 until the owner approves")
         self.assertEqual(self.approve(self.token(prop))[0], 0)
@@ -566,7 +665,7 @@ class PinTest(Base):
         self.pin_latest()
         self.git("commit", "-q", "--amend", "-m", "rewritten")
         self.ok("demo", "update")
-        self.assertIn("Not a fast-forward", self.proposals()[-1]["text"])
+        self.assertIn("⚠️ History rewritten (force-push?)", self.proposals()[-1]["text"])
 
     def test_long_update_is_trimmed_to_fit(self):
         long = "x" * 90
@@ -581,11 +680,60 @@ class PinTest(Base):
         prop = self.proposals()[-1]
         text = prop["text"]
         self.assertLessEqual(ra.utf16_len(text), ra.PREVIEW_LIMIT)
-        self.assertIn("more file(s) (see Review)", text)
-        self.assertRegex(text, r"… and \d+ more")
+        lines = text.splitlines()
+        self.assertTrue(lines[1].startswith("24 🚀"), "no PRs: the newest commit subjects")
+        self.assertTrue(lines[3].startswith("22 🚀"), lines)
+        self.assertEqual(lines[4], "… and 23 more commits")
         self.assertIn("setup.py", text)  # warnings are never dropped
+        self.assertIn("29 files · +", text)
         self.assertIn("https://github.com/owner/demo/tree/", text)
         self.assertEqual(self.approve(self.token(prop))[0], 0)
+
+    def test_many_prs_and_a_long_summary_trimmed_to_fit(self):
+        self.pin_latest()
+        for i in range(1, 61):
+            self.commit(f"r{i}", f"Make the monthly flow handle case {i} {'😀' * 90} (#{i})")  # 2 UTF-16 units each
+        summary = ["s" * 130 + f" {k}" for k in range(3)]
+        args = [x for b in summary for x in ("--summary", b)]
+        out = self.ok("demo", "update", *args)
+        text = self.proposals()[-1]["text"]
+        self.assertLessEqual(ra.utf16_len(text), ra.PREVIEW_LIMIT)
+        self.assertIn("PR #60 Make the monthly flow handle case 60", text.splitlines()[1])
+        self.assertRegex(text, r"… and \d+ more PRs")
+        self.assertNotIn("What changed", text, "the agent's summary goes before any PR line")
+        self.assertIn("only 0 of your 3 summary lines fit", out)
+        self.assertIn("Facts the system checked:", text)
+        self.assertIn("/compare/", text)
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 0)
+
+    def test_watched_paths_flagged_at_the_top(self):
+        self.pin_latest()
+        self.set_manifest(mutate(watch=["pkg/", "requirements.txt", "other.txt"]))
+        (self.remote / "pkg").mkdir()
+        (self.remote / "pkg" / "client.py").write_text("x = 1\n")
+        (self.remote / "requirements.txt").write_text("requests==2.32.3\n")
+        self.commit("v2", "touch watched paths")
+        self.ok("demo", "update")
+        prop = self.proposals()[-1]
+        lines = prop["text"].splitlines()
+        self.assertTrue(lines[0].startswith("📦 demo: approve new code?"))
+        facts = lines[lines.index("Facts the system checked:") + 1:]
+        self.assertEqual(facts[:2], ["⚠️ Dependencies changed (requirements.txt) → approving reinstalls them",
+                                     "⚠️ Touches watched paths: pkg/, requirements.txt"])
+        self.assertEqual(self.approve(self.token(prop))[0], 0, "the preview stays deterministic (signed hash)")
+        self.commit("v3", "only the version file")
+        self.ok("demo", "update")
+        self.assertNotIn("watched paths", self.proposals()[-1]["text"])
+        self.assertEqual(self.approve(self.token(self.proposals()[-1]))[0], 0)
+        # a rename out of a watched dir counts (both sides), and so does an oddly named file (no quoting)
+        self.git("mv", "pkg/client.py", "moved.py")
+        (self.remote / "pkg" / "naïve ü.py").write_text("y = 2\n")
+        self.commit("v4", "move the client")
+        self.ok("demo", "update")
+        self.assertIn("⚠️ Touches watched paths: pkg/", self.proposals()[-1]["text"])
+        self.assertEqual(ra.watched_changes(self.m, ra.changed_names("demo", [self.git("rev-parse", "HEAD~1").strip(),
+                                                                              self.git("rev-parse", "HEAD").strip()])),
+                         ["pkg/"])
 
     def test_venv_rebuilt_when_missing(self):
         self.pin_latest()
@@ -695,6 +843,200 @@ class PinTest(Base):
         self.assertIn("version v3", self.ok("demo", "show"))
 
 
+class CardTest(unittest.TestCase):
+    """The approval cards' text, without git: PR titles, the agent's summary, local times, what fit_* leave out."""
+
+    def update_meta(self, **kw):
+        meta = {"v": 2, "type": "update", "id": "a" * 12, "app": "demo", "repo": "owner/demo", "branch": "main",
+                "sha": "b" * 40, "old": "c" * 40, "warnings": ["Dependencies changed (requirements.txt) → approving "
+                                                               "reinstalls them"],
+                "changes_kind": "pr", "changes": ["PR #7 Remove the legacy flow", "PR #6 Pin dependencies"],
+                "changes_total": 2, "others": 0, "count": 5, "files": 22, "added": 410, "removed": 880,
+                "url": "https://github.com/owner/demo/compare/cccccccccccc...bbbbbbbbbbbb",
+                "expires": 1796444580, "tz": "America/Los_Angeles"}  # 2026-12-05 04:23 UTC = Fri 20:23 PST
+        meta.update(kw)
+        return meta
+
+    def test_update_card_shape(self):
+        meta = self.update_meta(summary=["Removed the CSV import nobody uses", "Pinned every dependency"],
+                                warnings=["Dependencies changed (requirements.txt) → approving reinstalls them",
+                                          "Touches watched paths: plaid_integration/, gsheets/"])
+        text = ra.render_preview(meta, "f" * 32)
+        self.assertEqual(text, "\n".join([
+            "📦 demo: approve new code? (request aaaaaaaaaaaa)",
+            "PR #7 Remove the legacy flow",
+            "PR #6 Pin dependencies",
+            "",
+            "What changed (written by the agent, NOT checked by the system):",
+            "• Removed the CSV import nobody uses",
+            "• Pinned every dependency",
+            "",
+            "Facts the system checked:",
+            "⚠️ Dependencies changed (requirements.txt) → approving reinstalls them",
+            "⚠️ Touches watched paths: plaid_integration/, gsheets/",
+            "22 files · +410 −880",
+            "Expires: Fri 20:23 · View full changes: https://github.com/owner/demo/compare/cccccccccccc...bbbbbbbbbbbb",
+            "Approve pins this exact commit; it then runs with the app's secrets. Nothing changes until you tap "
+            "Approve."]))
+        self.assertEqual(text, ra.render_preview(json.loads(json.dumps(meta)), "0" * 32),
+                         "deterministic: a stored request renders the same, whatever the hash")
+        self.assertNotIn("f" * 32, text)
+        no_summary = ra.render_preview(self.update_meta(), "f" * 32)
+        self.assertNotIn("What changed", no_summary)
+        self.assertNotIn("NOT checked", no_summary)
+
+    def test_expiry_in_the_requests_zone(self):
+        self.assertIn("Expires: Fri 20:23 ·", ra.render_preview(self.update_meta(), "0" * 32))
+        self.assertIn("Expires: Sat 13:23 ·", ra.render_preview(self.update_meta(tz="Asia/Tokyo"), "0" * 32))
+        self.assertEqual(ra.local(1796444580, "America/Los_Angeles"), "Fri Dec 4 20:23 PST")
+        with mock.patch.object(ra.owner_tz, "name", side_effect=AssertionError("no lookup")):
+            ra.render_preview(self.update_meta(), "0" * 32)  # the stored zone, never a fresh lookup
+
+    def test_pr_titles_from_merge_and_squash_commits(self):
+        self.assertEqual(ra.pr_of("Merge pull request #12 from owner/agent/fix-x",
+                                  "\nRemove the legacy flow, pin dependencies\n\nmore text"),
+                         (12, "Remove the legacy flow, pin dependencies"))
+        self.assertEqual(ra.pr_of("Merge pull request #3 from owner/x", ""), (3, "(no title)"))
+        self.assertEqual(ra.pr_of("Pin dependencies (#7)", ""), (7, "Pin dependencies"))
+        self.assertEqual(ra.pr_of("Fix (#7) in the middle", ""), None)
+        self.assertEqual(ra.pr_of("Merge branch 'main' into x", ""), None)
+        self.assertEqual(ra.pr_of("plain commit", ""), None)
+        n, title = ra.pr_of("Merge pull request #9 from a/b", "Hidden\u200b\u202etitle " + "z" * 200)
+        self.assertNotIn("\u200b", title)
+        self.assertNotIn("\u202e", title)
+        self.assertLessEqual(len(title), 120)
+
+    def test_size_line(self):
+        self.assertEqual(ra.diff_size(" 22 files changed, 410 insertions(+), 880 deletions(-)"), (22, 410, 880))
+        self.assertEqual(ra.diff_size(" 1 file changed, 1 deletion(-)"), (1, 0, 1))
+        self.assertEqual(ra.diff_size(""), (0, 0, 0))
+        self.assertIn("\n1 file · +0 −1\n", ra.render_preview(self.update_meta(files=1, added=0, removed=1), "0"))
+        self.assertIn("\nNo file changes\n", ra.render_preview(self.update_meta(files=0), "0"))
+
+    def test_fit_update_drops_summary_last_first_then_older_prs(self):
+        changes = [f"PR #{i} " + "t" * 110 for i in range(20, 0, -1)]
+        warnings = ["w" * 290 for _ in range(4)]
+        summary = [f"{k} " + "s" * 190 for k in range(3)]
+        meta = self.update_meta(changes=list(changes), changes_total=20, warnings=warnings, summary=list(summary))
+        def size(m):
+            with mock.patch.object(ra, "PREVIEW_LIMIT", 10 ** 6):
+                return ra.utf16_len(ra.render_preview(m, "0"))
+        full = size(dict(meta, changes=changes[:1], summary=[]))
+        # room for everything but about one summary line: only the last one goes
+        with mock.patch.object(ra, "PREVIEW_LIMIT", size(meta) - 100):
+            ra.fit_update(meta)
+        self.assertEqual(meta["summary"], summary[:2])
+        self.assertEqual(meta["changes"], changes)
+        # room for less: every summary line goes first, then the oldest PR lines
+        meta = self.update_meta(changes=list(changes), changes_total=20, warnings=warnings, summary=list(summary))
+        with mock.patch.object(ra, "PREVIEW_LIMIT", full + 600):
+            ra.fit_update(meta)
+            text = ra.render_preview(meta, "0")
+        self.assertNotIn("summary", meta)
+        self.assertEqual(meta["changes"], changes[:len(meta["changes"])])
+        self.assertLess(len(meta["changes"]), 20)
+        self.assertIn(f"… and {20 - len(meta['changes'])} more PRs", text)
+        for w in warnings:
+            self.assertIn(w, text)
+        self.assertIn("22 files · +410 −880", text)
+        self.assertIn("View full changes:", text)
+        with mock.patch.object(ra, "PREVIEW_LIMIT", full - 10), self.assertRaises(ra.Refused):
+            ra.fit_update(self.update_meta(changes=list(changes), warnings=warnings))
+
+    def test_summary_checks(self):
+        self.assertEqual(ra.check_summary([]), [])
+        self.assertEqual(ra.check_summary(["--summary", "- Removed the old flow ", "--summary", "• Pinned deps"]),
+                         ["Removed the old flow", "Pinned deps"])
+        for bad in (["--summary"], ["--other", "x"], ["--summary", "a\nb"], ["--summary", "zero\u200bwidth"],
+                    ["--summary", "bidi\u202eflip"], ["--summary", "tab\there"], ["--summary", "  "],
+                    ["--summary", "x" * 201], [x for k in range(4) for x in ("--summary", f"line {k}")],
+                    [x for k in range(3) for x in ("--summary", "y" * 150)]):
+            with self.subTest(bad=bad), self.assertRaises(ra.Refused):
+                ra.check_summary(bad)
+
+    def test_verb_card_shape(self):
+        meta = {"v": 2, "type": "verb", "app": "demo", "verb": "apply", "id": "a" * 12, "sha": "b" * 40,
+                "display": "python run.py --apply --confirm X1", "inputs": {}, "expires": 1796444580,
+                "tz": "America/Los_Angeles", "highlights": ["2026 logs: 75 rows to append", "Approval code: X1"]}
+        ra.fit_tail(meta, "\n".join(f"line {i}" for i in range(40)))
+        lines = ra.render_preview(meta, "0").splitlines()
+        self.assertEqual(lines[:4], ["🧾 demo: approve apply? (request aaaaaaaaaaaa)", "Summary:",
+                                     "2026 logs: 75 rows to append", "Approval code: X1"])
+        self.assertEqual(lines[-2:], ["Expires: Fri 20:23", "Nothing is applied until you tap Approve."])
+        self.assertIn("(25 earlier line(s) not shown; the agent got the full output)", lines)
+        self.assertNotIn("line 24", lines)
+
+    def test_requests_from_before_keep_their_card(self):
+        """A request proposed before this layout (no "v": 2) renders exactly as the owner saw it then."""
+        meta = {"v": 1, "type": "update", "id": "a" * 12, "app": "demo", "repo": "owner/demo", "branch": "main",
+                "sha": "b" * 40, "old": None, "warnings": [], "commits": ["abc first (t)"], "count": 1,
+                "shortstat": "1 file changed", "stat": [], "stat_more": 0, "url": "https://github.com/x/y/tree/b",
+                "expires": 0}
+        text = ra.render_preview(meta, "f" * 32)
+        self.assertTrue(text.startswith("📦 Approve new code for demo? (request aaaaaaaaaaaa)\n"))
+        self.assertIn("Expires: 1970-01-01 00:00 UTC  ·  hash " + "f" * 32, text)
+
+
+@unittest.skipUnless(HAVE_GIT, "needs git")
+class UpdateCardTest(Base):
+    def test_prs_lead_the_card(self):
+        self.pin_latest()
+        self.git("checkout", "-q", "-b", "feature")
+        self.commit("v2", "wip inside the branch")
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "feature", "-m", "Merge pull request #5 from owner/feature",
+                 "-m", "Add the review flow")
+        self.commit("v3", "Pin dependencies (#6)")
+        self.commit("v4", "direct push")
+        self.ok("demo", "update")
+        lines = self.proposals()[-1]["text"].splitlines()
+        self.assertEqual(lines[1:4], ["PR #6 Pin dependencies", "PR #5 Add the review flow",
+                                      "Also 1 commit not from a PR"])
+        self.assertNotIn("wip inside the branch", self.proposals()[-1]["text"])
+        self.assertEqual(ra.TRACE["meta"]["prs"], 2)
+
+    def test_summary_shown_as_the_agents_and_never_traced(self):
+        self.pin_latest()
+        self.commit("v2", "two")
+        secret_words = "Removed the legacy import path"
+        out = self.ok("demo", "update", "--summary", secret_words, "--summary", "Pinned requests")
+        self.assertIn("NOT pinned yet", out)
+        prop = self.proposals()[-1]
+        self.assertIn("What changed (written by the agent, NOT checked by the system):\n"
+                      f"• {secret_words}\n• Pinned requests\n", prop["text"])
+        meta = json.loads(pathlib.Path(ra.request_file(prop["id"])).read_text())
+        self.assertEqual(meta["summary"], [secret_words, "Pinned requests"])
+        t = ra.TRACE["meta"]
+        self.assertEqual((t["summary"], t["summary_lines"], t["summary_chars"]),
+                         (True, 2, len(secret_words) + len("Pinned requests")))
+        self.assertNotIn(secret_words, json.dumps(ra.TRACE))
+        self.assertNotIn(secret_words, pathlib.Path(ra.path("ra-app", "ra-app.log")).read_text())
+        self.assertEqual(self.approve(self.token(prop))[0], 0, "the summary is part of the signed request")
+
+    def test_summary_tampering_refused(self):
+        self.pin_latest()
+        self.commit("v2", "two")
+        self.ok("demo", "update", "--summary", "small fix")
+        prop = self.proposals()[-1]
+        p = ra.request_file(prop["id"])
+        meta = json.loads(pathlib.Path(p).read_text())
+        meta["summary"] = ["something else"]
+        ra.write_private(p, json.dumps(meta))
+        self.assertEqual(self.approve(self.token(prop))[0], 3)
+
+    def test_hidden_chars_in_summary_refused(self):
+        self.pin_latest()
+        self.commit("v2", "two")
+        code, _, err = self.main("demo", "update", "--summary", "fine\u200bnot")
+        self.assertEqual(code, 3)
+        self.assertIn("hidden or control characters", err)
+        code, _, err = self.main("demo", "update", "extra")
+        self.assertEqual(code, 3)
+        self.assertEqual(len(self.proposals()), 1, "only the first pin's")
+        self.assertFalse(self.main("demo", "update")[0], "without a summary it's fine")
+        self.assertFalse(ra.TRACE["meta"]["summary"])
+
+
 @unittest.skipUnless(HAVE_GIT, "needs git")
 class ApprovalTest(Base):
     def setUp(self):
@@ -773,6 +1115,88 @@ class RunTest(Base):
         runs = ra.last_runs("demo")
         self.assertEqual((runs[-1]["verb"], runs[-1]["exit"]), ("show", 0))
         self.assertNotIn(TOKEN, pathlib.Path(ra.state_root(), "ra-app.log").read_text())
+
+    def egress_manifest(self):
+        self.set_manifest(mutate(egress=["api.example.com"]))
+        ident = (os.getuid(), os.getgid())
+        p = mock.patch.object(ra, "proxy_ident", lambda: ident)  # not root here: the proxy child stays this user
+        p.start()
+        self.addCleanup(p.stop)
+
+    def ask_proxy(self, sock, request):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(sock)
+        s.sendall(request)
+        data = s.recv(65536)
+        s.close()
+        return data
+
+    def test_egress_run_goes_through_the_proxy(self):
+        """The run gets the proxy env and socket; a host not on the list is refused (403), and the refusal is in
+        the output and the trace (hostname only). The proxy is gone after the run."""
+        self.egress_manifest()
+        seen = {}
+
+        def during(spec):
+            sock = spec["proxy_socket"]
+            seen["mode"] = oct(os.stat(sock).st_mode & 0o777)
+            seen["dir_mode"] = oct(os.stat(os.path.dirname(sock)).st_mode & 0o777)
+            seen["evil"] = self.ask_proxy(sock, b"CONNECT evil.example.net:443 HTTP/1.1\r\n\r\n")
+            seen["ip"] = self.ask_proxy(sock, b"GET http://169.254.169.254/latest/ HTTP/1.1\r\n\r\n")
+        self.during_run = during
+        out = self.ok("demo", "show")
+        spec = self.runs[-1]
+        self.assertEqual(spec["proxy_socket"], os.path.join(ra.app_dir("demo"), "net", "proxy.sock"))
+        for k in ra.PROXY_ENV:
+            self.assertEqual(spec["env"][k], "http://127.0.0.1:3128")
+        self.assertEqual((spec["env"]["NO_PROXY"], spec["env"]["no_proxy"]), ("", ""))
+        self.assertEqual((seen["mode"], seen["dir_mode"]), ("0o600", "0o750"))
+        self.assertTrue(seen["evil"].startswith(b"HTTP/1.1 403"), seen["evil"])
+        self.assertTrue(seen["ip"].startswith(b"HTTP/1.1 403"), seen["ip"])
+        self.assertIn("[ra-app: network: refused evil.example.net: not on the app's egress list]", out)
+        self.assertIn("[ra-app: network: refused 169.254.169.254: not on the app's egress list]", out)
+        self.assertIn("[ra-app: the app may reach only api.example.com", out)
+        self.assertIn("secret [redacted]", out, "the app's own output is still there and redacted")
+        meta = ra.TRACE["meta"]
+        self.assertEqual((meta["egress_allowed"], meta["egress_refused"]), (0, 2))
+        self.assertEqual(meta["egress_refused_hosts"], ["169.254.169.254", "evil.example.net"])
+        self.assertEqual(meta["egress_refused_reasons"], ["not_listed"])
+        self.assertFalse(os.path.exists(os.path.join(ra.app_dir("demo"), "net")), "socket dir removed")
+
+    def test_egress_proxy_stopped_when_the_run_is(self):
+        self.egress_manifest()
+        seen = {}
+
+        def during(spec):
+            seen["sock"] = spec["proxy_socket"]
+            self.ask_proxy(spec["proxy_socket"], b"CONNECT evil.example.net:443 HTTP/1.1\r\n\r\n")
+            raise ra.Stopped("stopped by signal SIGTERM")
+        self.during_run = during
+        forked = []
+        real_fork = os.fork
+
+        def fork():
+            pid = real_fork()
+            if pid:
+                forked.append(pid)
+            return pid
+        with mock.patch.object(ra.os, "fork", fork):
+            code, out, err = self.main("demo", "show")
+        self.assertEqual(code, 1, err)
+        self.assertFalse(os.path.exists(os.path.dirname(seen["sock"])))
+        for pid in forked:  # every child (the proxy, the as_app helpers) has been reaped
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        self.assertEqual(ra.TRACE["meta"]["egress_refused"], 1, "traced even though the run was stopped")
+
+    def test_no_egress_key_no_proxy(self):
+        self.ok("demo", "show")
+        spec = self.runs[-1]
+        self.assertNotIn("proxy_socket", spec)
+        for k in ra.PROXY_ENV + ra.NO_PROXY_ENV:
+            self.assertNotIn(k, spec["env"])
+        self.assertNotIn("egress_allowed", ra.TRACE.get("meta", {}))
 
     def test_refused_verbs_and_args(self):
         for argv in (["demo", "show", "--month", "13"], ["demo", "show", "x"], ["demo", "rm"],
@@ -865,15 +1289,29 @@ class RunTest(Base):
         self.assertFalse(any("--confirm" in s["argv"] for s in self.runs))
 
     def test_long_dry_run_says_what_is_left_out(self):
-        meta = {"type": "verb", "app": "demo", "verb": "apply", "id": "a" * 12, "sha": "b" * 40, "display": "x",
-                "inputs": {}, "expires": 0}
-        ra.fit_summary(meta, "\n".join(f"line {i} " + "y" * 250 for i in range(100)))
-        self.assertIn("earlier line(s) not shown", meta["summary"])
-        self.assertIn("cut at 200 characters", meta["summary"])
-        self.assertIn("line 99", meta["summary"])
+        meta = {"v": 2, "type": "verb", "app": "demo", "verb": "apply", "id": "a" * 12, "sha": "b" * 40,
+                "display": "x", "inputs": {}, "expires": 0, "tz": "UTC", "highlights": []}
+        ra.fit_tail(meta, "\n".join(f"line {i} " + "y" * 250 for i in range(100)))
+        self.assertIn("85 earlier line(s) not shown", meta["tail"])
+        self.assertIn("cut at 200 characters", meta["tail"])
+        self.assertIn("line 99", meta["tail"])
+        self.assertEqual(len(meta["tail"].splitlines()), 2 + ra.MAX_TAIL)
         self.assertLessEqual(ra.utf16_len(ra.render_preview(meta, "0" * 32)), ra.PREVIEW_LIMIT)
-        ra.fit_summary(meta, "one\ntwo")
-        self.assertEqual(meta["summary"], "one\ntwo")
+        ra.fit_tail(meta, "one\ntwo")
+        self.assertEqual(meta["tail"], "one\ntwo")
+
+    def test_approve_verb_card_leads_with_the_summary_lines(self):
+        self.set_manifest(mutate(verbs__apply__summary="^(version|Re-run)"))
+        self.ok("demo", "put-file", "plan.json", stdin=b'{"rows": [1]}')
+        self.ok("demo", "apply")
+        self.assertEqual(ra.TRACE["meta"]["highlights"], 2)
+        prop = self.proposals()[-1]
+        lines = prop["text"].splitlines()
+        self.assertEqual(lines[1:4], ["Summary:", "version v1", "Re-run with --confirm CODE1234"])
+        self.assertIn("Dry run, last lines (secrets redacted):", lines)
+        self.assertRegex(lines[-2], r"^Expires: (Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d:\d\d$")
+        self.assertNotIn(prop["hash"], prop["text"])
+        self.assertEqual(self.approve(self.token(prop))[0], 0)
 
     def test_missing_secret_named(self):
         os.unlink(os.path.join(ra.secret_dir("demo"), "sa.json"))
@@ -905,7 +1343,8 @@ class RunTest(Base):
         self.assertIn("code CODE1234", out)
         self.assertNotIn(TOKEN, out)
         prop = self.proposals()[-1]
-        self.assertIn("Approve demo apply?", prop["text"])
+        self.assertTrue(prop["text"].startswith("🧾 demo: approve apply? (request "), prop["text"])
+        self.assertNotIn("Summary:", prop["text"], "no summary regex in this manifest")
         self.assertIn("Runs: python app.py --confirm CODE1234", prop["text"])
         self.assertIn("Re-run with --confirm CODE1234", prop["text"])
         self.assertNotIn(TOKEN, prop["text"])
