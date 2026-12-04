@@ -75,3 +75,11 @@ github_repo     = "owner/remote-agent"
 # Repos whose GitHub webhook may ask the host to re-check open agent PRs for conflicts (README: "PRs that
 # start to conflict"; then `make github-webhook REPO=owner/name` per repo). Default: github_repo only.
 # github_webhook_repos = ["owner/remote-agent", "owner/other-repo"]
+
+# On-demand GPU model box (docs/setup/gpu-model.md). Off: no GPU resources. On: one g6.xlarge, created
+# stopped ($0.805/h only while running; its 80 GB disk $6.40/month while it exists). Laptop-only (make apply).
+# gpu_model_enabled = true
+# alert_email       = "you@example.com"   # the GPU budget alert (default $60/month)
+# gpu_model_availability_zone = "us-west-2b"   # only if g6 isn't offered in the host's zone
+# gpu_model_budget_usd = 60
+# gpu_model_disk_throughput = 125

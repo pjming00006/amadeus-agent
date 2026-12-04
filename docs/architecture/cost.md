@@ -19,6 +19,7 @@ us-west-2, on-demand prices, November 2026.
 | Cost Explorer API (Telegram `/bill`) | $0.01 per call, 2 calls per `/bill` | per `/bill` (2¢) |
 | Tailscale (browser home line, optional): free Personal plan; tailscaled on the host ≈ 30 MB RAM; traffic goes out the host's normal egress (direct UDP or Tailscale's DERP relays over 443) | free | — |
 | Telegram bot, GitHub private repo, Gmail API (`ra-email`, `ra-mail`), Drive API (`ra-drive`), Calendar API (`ra-calendar`), wake-bot repo-request parameters (SSM standard, `ra-repo`) | free | — |
+| GPU model box (optional, `gpu_model_enabled`, off by default; [GPU model box](gpu-model.md#cost)) | g6.xlarge $0.805/h + IPv4 $0.005/h; 80 GB gp3 $6.40/mo; throughput above 125 MB/s $0.04 per MB/s-month | running; disk while the box exists; nothing when off |
 | **Claude Pro** (outside AWS) | **$20/month** | always; chats and tasks use its limits |
 
 Running costs **$0.0386/hour**. Shared MCP servers add no AWS cost (RAM: about 140 MB for Nitan, 230 MB for Google Flights, 225 MB for Google Hotels, 60 MB for the browser server idle and up to 1.5 GB (3 conversations' tabs) for 5 minutes after a browser call). Monthly AWS total by how much the host is on:

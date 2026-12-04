@@ -34,10 +34,12 @@ resource "aws_iam_role" "bot" {
 }
 
 data "aws_iam_policy_document" "bot" {
+  # The host, and the GPU model box when it exists. The box's power stays off the host role: the agent user can
+  # use that role (docs/architecture/gpu-model.md "Who can start it").
   statement {
     sid       = "PowerThisInstanceOnly"
     actions   = ["ec2:StartInstances", "ec2:StopInstances"]
-    resources = ["arn:aws:ec2:${local.region}:${local.account}:instance/${var.instance_id}"]
+    resources = [for id in compact([var.instance_id, var.gpu_instance_id]) : "arn:aws:ec2:${local.region}:${local.account}:instance/${id}"]
   }
 
   # DescribeInstances has no resource-level permissions.
