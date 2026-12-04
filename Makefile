@@ -164,6 +164,37 @@ gpu-key: host-ids ## Copy the GPU box's vLLM API key to the gateway (vllm_api_ke
 gateway-status: host-ids ## Model gateway: units, health, aliases, which keys are set (names only)
 	$(EXEC) /usr/local/bin/agentctl gateway status
 
+##@ GPU model box from the laptop (docs/setup/gpu-model.md; bypasses the host's ra-gpu and its daily cap)
+# The box's instance id from the gpu_model output (empty when gpu_model_enabled = false).
+GPU_BOX = $(eval GPU_BOX := $(shell $(TF_ENV) $(TF) output -json gpu_model 2>/dev/null | python3 -c 'import json,sys; v=json.load(sys.stdin); print((v or {}).get("instance_id", ""))' 2>/dev/null))$(GPU_BOX)
+# Running On-Demand G and VT instances, in vCPUs (a g6.xlarge needs 4; new accounts have 0).
+GPU_QUOTA = --service-code ec2 --quota-code L-DB2E81BA
+
+.PHONY: gpu-ids
+gpu-ids: host-ids
+	@[ -n "$(GPU_BOX)" ] || { echo "error: no GPU box in the Terraform outputs (gpu_model_enabled = true? make init?)" >&2; exit 1; }
+
+.PHONY: gpu-start
+gpu-start: gpu-ids ## Start the GPU box ($0.805/h from now on; it stops itself when idle)
+	$(AWS) ec2 start-instances --instance-ids $(GPU_BOX) --query 'StartingInstances[0].CurrentState.Name' --output text
+
+.PHONY: gpu-stop
+gpu-stop: gpu-ids ## Stop the GPU box (its disk stays)
+	$(AWS) ec2 stop-instances --instance-ids $(GPU_BOX) --query 'StoppingInstances[0].CurrentState.Name' --output text
+
+.PHONY: gpu-status
+gpu-status: gpu-ids ## The GPU box's EC2 state (vLLM's health: sudo ra-gpu status on the host)
+	@$(AWS) ec2 describe-instances --instance-ids $(GPU_BOX) --output text \
+	  --query 'Reservations[0].Instances[0].[InstanceId,InstanceType,State.Name,LaunchTime]'
+
+.PHONY: gpu-quota
+gpu-quota: host-ids ## The account's vCPU quota for G instances (a g6.xlarge needs 4) and its increase requests
+	@echo "Quota (vCPUs):"; $(AWS) service-quotas get-service-quota $(GPU_QUOTA) --query 'Quota.Value' --output text \
+	  || echo "  not applied yet: the default, 0 for a new account"
+	@echo "Increase requests (created, vCPUs, status):"; \
+	  $(AWS) service-quotas list-requested-service-quota-change-history-by-quota $(GPU_QUOTA) \
+	  --query 'RequestedQuotas[].[Created,DesiredValue,Status]' --output text
+
 ##@ Wake from phone (Telegram bot / iOS Shortcut)
 WAKE = ./scripts/wake-setup.sh $(VENV)/bin/aws $(REGION) "$(call tf_output,wake_url)" "$(call tf_output,wake_secrets_prefix)"
 
