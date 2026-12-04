@@ -10,6 +10,8 @@
 #     deletes the used auth key and gives the browser its config.
 #  4. The Mac proxy's config (this Mac's Tailscale address, the host's, the token) goes to
 #     ~/Library/Application Support/remote-agent-home-proxy/config.json (0600). Then: make home-proxy-install.
+#  5. The same for the laptop agent browser (laptop/agent-browser, its own token from the same key, port 8788):
+#     ~/Library/Application Support/remote-agent-agent-browser/config.json. Then: make agent-browser-install.
 # MAC_IP= overrides this Mac's Tailscale address, PORT= the proxy port (8787).
 # Usage: home-line-setup.sh <aws-cli> <region> <instance-id>
 set -euo pipefail
@@ -66,5 +68,11 @@ r = subprocess.run([sys.executable, "-I", f"{here}/../laptop/home-proxy/home_pro
                     "--port", port, "--peer", m.group(1), "--token-stdin"], input=token + "\n", text=True)
 if r.returncode != 0:
     sys.exit("error: couldn't write the Mac proxy's config")
+r = subprocess.run([sys.executable, "-I", f"{here}/../laptop/agent-browser/agent_browser.py", "configure", "--listen",
+                    mac_ip, "--port", str(ra.LAPTOP_PORT), "--peer", m.group(1), "--token-stdin"],
+                   input=sealed.derive(key, ra.LAPTOP_TOKEN_PURPOSE) + "\n", text=True)
+if r.returncode != 0:
+    sys.exit("error: couldn't write the agent browser's config")
 print("Next: make home-proxy-install (on this Mac), then send /homeline on in Telegram.")
+print("Laptop agent browser (optional, docs/setup/laptop-browser.md): make agent-browser-install.")
 PY

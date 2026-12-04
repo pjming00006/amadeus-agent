@@ -851,3 +851,22 @@ break Playwright's protocol, so move to a newer major together with Playwright:
    checks it against Playwright's copy at `https://cdn.playwright.dev/builds/cft/<version>/…` and sets `sha256`).
 3. Check the zip's `deb.deps` and Playwright's Ubuntu 24.04 dependency list for new libraries (`"apt"`).
 4. `make validate`, merge, `/deploy <sha>`, then the checks above.
+
+## Laptop browser (optional, off by default)
+
+Our own server (`host/mcp/servers/laptop-browser/`: `server.py` declares the tools, `laptop_core.py` has the
+logic) lets agents read pages in a **separate Chrome on the owner's Mac** (`laptop/agent-browser/`), for sites
+that block the host's browser even through the home line. It's the last automatic level of the web ladder
+(the `web-ladder` skill, `site-ladder` memory). Architecture:
+[architecture/laptop-browser.md](architecture/laptop-browser.md); setup and trial:
+[setup/laptop-browser.md](setup/laptop-browser.md).
+
+- **Packages**: only the MCP SDK `mcp` **1.30.0** (hash-locked `requirements.txt`); no browser on the host.
+- **Tools** (all allowed once enabled): `laptop_open(url, max_chars)`, `laptop_read(cursor)`, `laptop_links`,
+  `laptop_click(target)`, `laptop_type(selector, text, submit)`, `laptop_screenshot` (the agent tab only, a PNG
+  in `/run/ra-mcp/laptop-browser/`), `laptop_close`.
+- **Shared rules**: the URL, field, click and bot-check rules are `host/lib/web_rules.py`, the same module the
+  browser server uses (`"host_lib"`) and the Mac daemon copies; phase 1 adds refusals of anything that sends,
+  submits, deletes or books.
+- **Network**: like the browser's home line, only this unit's drop-in (`ra-homeline --install`) lets it reach
+  the Mac's Tailscale address, with its own token in a systemd credential.

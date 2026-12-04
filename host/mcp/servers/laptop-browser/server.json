@@ -1,0 +1,45 @@
+{
+  "name": "laptop-browser",
+  "description": "The owner's laptop agent Chrome (own profile, DOM level, read and navigate only), the last automatic level for sites that block the host's browser.",
+  "enabled": false,
+  "runtime": "python",
+  "package": "mcp",
+  "version": "1.30.0",
+  "source": {
+    "repo": "https://github.com/modelcontextprotocol/python-sdk",
+    "license": "MIT (mcp)",
+    "verified": "2026-12-04: the server's code is ours (server.py, laptop_core.py; the Mac side is laptop/agent-browser). Only the mcp SDK is installed, the same pin as the browser server."
+  },
+  "bin": "python",
+  "transport": "http",
+  "args": ["{files}/server.py", "--port", "{port}", "--outbox", "{outbox}", "--state", "{state}"],
+  "port": 39105,
+  "env": {},
+  "secrets": [],
+  "state": true,
+  "host_lib": ["sandbox_net.py", "web_rules.py"],
+  "memory_max": "200M",
+  "outbox": true,
+  "tools": {
+    "allow": [
+      "laptop_open",
+      "laptop_read",
+      "laptop_links",
+      "laptop_click",
+      "laptop_type",
+      "laptop_screenshot",
+      "laptop_close"
+    ]
+  },
+  "providers": [
+    "claude",
+    "codex",
+    "local"
+  ],
+  "accounts": [
+    "main",
+    "alt"
+  ],
+  "startup_timeout_sec": 30,
+  "notes": "Off by default (enabled: false): turn it on after the laptop side works (docs/setup/laptop-browser.md). No browser runs here: it talks to laptop/agent-browser/agent_browser.py on the owner's Mac over Tailscale, with its own token (ra-homeline --install: a systemd credential readable only by ra-mcp-laptop-browser, and a drop-in that allows only the Mac's address through the template's tailnet deny). Tool calls and sessions go to its outbox in {state} as metadata only; ra-homeline --spool-laptop (systemd/remote-agent-laptop-browser.path) turns them into trace events and activity-log lines. See docs/architecture/laptop-browser.md."
+}

@@ -122,7 +122,9 @@ runner, PR sync/validate, the pre-push guard):
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.compare`
   (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job` (ra-turn); `homeline.on`,
   `homeline.off`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
-  `homeline.setup`, `homeline.install` (ra-homeline); `gpu.status`, `gpu.start` (meta `from_state`, `started`,
+  `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event
+  `laptop_browser.call` (meta `tool`, `domain`, `level: laptop`, `result`) and `laptop_browser.session` (meta
+  `phase`, `sites`, counts; [laptop-browser](laptop-browser.md#tracing-and-the-activity-log)) (ra-homeline); `gpu.status`, `gpu.start` (meta `from_state`, `started`,
   `result` healthy / starting / timeout / stopped, `waited_s`), `gpu.stop`, `gpu.refresh` (ra-gpu; the bridge's
   own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.
@@ -137,6 +139,9 @@ runner, PR sync/validate, the pre-push guard):
   `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `git.push_refused` (tool
   `git`: the pre-push guard refused a push to main/master; reason `protected_branch`, the caller's
   `RA_TRACE_ID`, no ref or branch names; written with `tracing.py action`, best effort).
+  `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
+  `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
+  `bad_argument` / `usage`; never URLs).
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
   `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
@@ -235,7 +240,7 @@ flowchart LR
   agent's action events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
   contributes only actions whose family is on an explicit list of agent families (`agent_action_families()`
   in `macros/action_families.sql`: `tg`, `tasks`, `chats`, `devchat`, `overview`, `chat`, `bridge`, `elsewhere`,
-  `decision`, `dev_job`, `pr_validate`, `pr_sync`, `git`; a test checks it against the code's `write_action`
+  `decision`, `dev_job`, `pr_validate`, `pr_sync`, `git`, `site_ladder`; a test checks it against the code's `write_action`
   calls), so a line the agent writes there in a root tool's family (an `email.send`, a `turn.begin`, whatever
   its `writer` claims) counts nowhere: root action numbers come only from the root-owned `actions/`.
   `counts_as_request` is true for root actions and the agent's own side effects (`tg`, `tasks`), false for
