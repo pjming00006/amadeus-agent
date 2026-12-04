@@ -135,9 +135,16 @@ class TurnRecordsTest(unittest.TestCase):
         self.assertEqual(kind, {50: None, 60: None, 100: "jobfail", 101: "jobfail", 200: "jobfail", 300: None,
                                 400: None})
         shutil.rmtree(self.turns)
-        fp.record(self.turns, "followup", 100)  # not read-only: ancestry only
-        kind = {pid: turn.kind_of(pid, self.turns, proc) for pid in (50, 101, 200)}
-        self.assertEqual(kind, {50: None, 101: "followup", 200: None})
+        fp.record(self.turns, "followup", 100)  # a detached child of a follow-up's run counts too (no chains)
+        kind = {pid: turn.kind_of(pid, self.turns, proc) for pid in (50, 60, 101, 200, 300)}
+        self.assertEqual(kind, {50: None, 60: None, 101: "followup", 200: "followup", 300: None})
+        # A concurrent turn (500 under the bridge) next to the follow-up's run isn't part of it.
+        fp2 = FakeProc({50: (1, 5, chat), 100: (50, 10, chat), 500: (50, 50, chat), 501: (500, 51, chat)})
+        self.addCleanup(shutil.rmtree, fp2.root)
+        shutil.rmtree(self.turns)
+        fp2.record(self.turns, "followup", 100)
+        self.assertEqual({pid: turn.kind_of(pid, self.turns, str(fp2.root)) for pid in (500, 501)},
+                         {500: None, 501: None})
 
     def test_a_user_session_cgroup_is_not_specific_enough(self):
         fp = FakeProc({100: (1, 10, "/user.slice/user-1000.slice/session-3.scope"),
@@ -420,6 +427,94 @@ class BridgeRecordsTest(unittest.TestCase):
             with self.assertRaises(OSError) as cm:
                 accounts.start_chat("fake", "main", None, {"RA_TASK_KIND": "jobfail", "OUT": str(tmp)}, tmp)
         self.assertIn("couldn't record this read-only turn", str(cm.exception))
+
+
+class RootCallsTest(unittest.TestCase):
+    """sign/check/verify hand root the trace id (RA_TRACE_ID through sudo) and read its answers."""
+
+    def test_trace_id_goes_to_root(self):
+        seen = []
+
+        def run(argv, **kw):
+            seen.append((argv[3:], kw["env"].get("RA_TRACE_ID"), json.loads(kw["input"])))
+            return subprocess.CompletedProcess(argv, 0, '{"v": 1}', "")
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_0123456789abcdef"}):
+            self.assertEqual(turn_record.sign("job", {"id": "abc123"}, run, trace_id="t_00000000aaaaaaaa")[0],
+                             {"v": 1})
+            self.assertEqual(turn_record.check_job({"id": "abc123"}, run, trace_id="t_00000000bbbbbbbb")[0], True)
+            self.assertEqual(turn_record.verify_job({"id": "abc123"}, run)[0], {"v": 1})
+        self.assertEqual(seen, [(["sign", "job"], "t_00000000aaaaaaaa", {"id": "abc123"}),
+                                (["check", "job"], "t_00000000bbbbbbbb", {"id": "abc123"}),
+                                (["verify", "job"], "t_0123456789abcdef", {"id": "abc123"})])
+
+    def test_a_refused_verify(self):
+        run = mock.Mock(return_value=subprocess.CompletedProcess([], 3, "", "ra-turn: refused: the job record "
+                                                                 "changed after it was queued (task), so it isn't "
+                                                                 "retried\n"))
+        self.assertEqual(turn_record.verify_job({"id": "abc123"}, run),
+                         (None, "the job record changed after it was queued (task), so it isn't retried", True))
+
+
+class DetachedTest(unittest.TestCase):
+    """turn.detached() and the bridge's kill_strays(): processes left in the chat service, no longer under the bridge."""
+
+    CHAT = "/system.slice/remote-agent-chat.service"
+
+    def setUp(self):
+        # 50 the bridge, 60 its own call, 100 a turn and 101 its child, 500 a concurrent turn, 200 and 201 detached
+        # (setsid nohup ... &: parent gone, now under pid 1), 300 another service, 400 root's sudo'd tool, detached
+        self.fp = FakeProc({50: (1, 5, self.CHAT), 60: (50, 6, self.CHAT), 100: (50, 10, self.CHAT),
+                            101: (100, 11, self.CHAT), 500: (50, 50, self.CHAT), 200: (1, 20, self.CHAT),
+                            201: (200, 21, self.CHAT), 300: (1, 30, "/system.slice/remote-agent.service"),
+                            400: (1, 40, self.CHAT)})
+        self.addCleanup(shutil.rmtree, self.fp.root)
+        self.proc = str(self.fp.root)
+        cg = self.fp.root / "cgroupfs" / self.CHAT.lstrip("/")
+        cg.mkdir(parents=True)
+        (cg / "cgroup.procs").write_text("50\n60\n100\n101\n500\n200\n201\n400\n")
+        self.cgfs = str(self.fp.root / "cgroupfs")
+        uid = os.getuid()
+        real_uid = turn.proc_uid
+        p = mock.patch.object(turn, "proc_uid", lambda pid, proc=None: 0 if int(pid) == 400 else real_uid(pid, proc))
+        p.start()
+        self.addCleanup(p.stop)
+        self.uid = uid
+
+    def test_detached(self):
+        got = {pid: turn.detached(pid, 50, self.proc) for pid in (50, 60, 100, 101, 500, 200, 201, 300)}
+        self.assertEqual(got, {50: False, 60: False, 100: False, 101: False, 500: False, 200: True, 201: True,
+                               300: False})
+        self.assertTrue(turn.detached(101, 0, self.proc), "no known bridge: fail closed")
+
+    def test_strays_only_from_the_bridge_and_only_the_agents(self):
+        find = dict(proc=self.proc, cgroup_fs=self.cgfs, uid=self.uid)
+        self.assertEqual(turn_record.strays(50, bridge_pid=50, **find), [200, 201])
+        self.assertEqual(turn_record.strays(100, bridge_pid=50, **find), [], "only the bridge's main process kills")
+        self.assertEqual(turn_record.strays(300, bridge_pid=300, **find), [], "only in the chat service")
+        self.assertEqual(turn_record.strays(), [], "tests don't run as the bridge")
+
+    def test_kill_strays_kills_and_traces_a_count(self):
+        rounds = [[200, 201], [202], []]
+        killed = []
+        n = turn_record.kill_strays("t_00000000cccccccc", find=lambda: rounds.pop(0),
+                                    kill=lambda pid, sig: killed.append((pid, sig)))
+        self.assertEqual(n, 3)
+        self.assertEqual(killed, [(200, 9), (201, 9), (202, 9)])
+        ev = support.agent_actions("bridge.kill_strays")[-1]
+        self.assertEqual((ev["trace_id"], ev["outcome"], ev["meta"]), ("t_00000000cccccccc", "ok", {"count": 3}))
+        before = len(support.agent_actions("bridge.kill_strays"))
+        self.assertEqual(turn_record.kill_strays(find=lambda: []), 0)
+        self.assertEqual(len(support.agent_actions("bridge.kill_strays")), before, "nothing killed: no event")
+
+    def test_the_bridge_kills_strays_after_every_turn(self):
+        support.stub_boto3()
+        from chat import telegram_bridge as tb
+        calls = []
+        with mock.patch.object(tb, "_run_agent", lambda *a, **k: ((None, "x", None), "error", "start_failed", "")), \
+                mock.patch.object(tb.turn_record, "kill_strays", lambda trace_id=None: calls.append(trace_id)):
+            trace = {}
+            tb.run_agent("claude", None, "hi", "42", "42", trace=trace)
+        self.assertEqual(calls, [trace["trace_id"]])
 
 
 class BridgeTurnsTest(unittest.TestCase):

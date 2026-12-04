@@ -9,10 +9,12 @@ kind_of(pid) answers "which recorded turn is this process part of?" from what ro
 the environment:
   - ancestry: the process, or one of its ancestors, is a recorded turn's provider_chat process (same pid and
     start time, so a reused pid doesn't match);
-  - cgroup: for a read-only kind, the process is in the same systemd service as that turn (the chat bridge
-    runs a read-only turn alone: no other turn runs next to it, lib/chat/telegram_bridge.py pick()), so a child
-    that detached itself (setsid, nohup) still counts. Except the bridge's
-    own calls (the turn's parent is an ancestor, the turn isn't): its owner-tap relays and task-failure emails.
+  - cgroup: the process is in the same systemd service as that turn but no longer under the bridge (the turn's
+    parent isn't an ancestor: it detached itself with setsid/nohup and its parent exited), so it still counts.
+    Every process still under the bridge is left out: the bridge itself, its own calls (owner-tap relays,
+    task-failure emails) and a concurrent turn (only ancestry decides those). For a read-only kind the bridge
+    runs the turn alone (lib/chat/telegram_bridge.py pick()); a follow-up's run may share the service with
+    another turn, so while one runs, any detached process there counts as part of it (no follow-up chains).
 A record counts only while its process lives: nobody ends it, so the agent can't either. ra-turn has no
 verb that removes a live one. Only the chat bridge itself can make one (begin(): the process that ran sudo is
 the bridge unit's MainPID and the turn is its own child), so a turn can't record a sibling, a detached process
@@ -24,9 +26,13 @@ anything with a side effect (refuse_side_effect()), and root won't sign an agent
 runs ("followup") are recorded too, so "no follow-up from a follow-up" doesn't rest on the environment either:
 root signs no followup or move request for them; they keep every other tool.
 
+detached(pid, bridge_pid): a process in the chat bridge's service that isn't under the bridge any more. ra-turn
+signs nothing for one (a detached child waiting until its turn is over), and the bridge kills them at the end of
+every turn (lib/tracing/turn_record.py kill_strays()).
+
 Limits (docs/ARCHITECTURE.md "Read-only turns"): a process that leaves the service's cgroup (e.g.
-`systemd-run --user`) or waits until the turn is over isn't covered; git push uses the agent's own keys and
-isn't gated. This is a second layer under the prompt, not a sandbox.
+`systemd-run --user`: the agent user has linger, so its user manager runs) isn't covered; git push uses the
+agent's own keys and isn't gated. This is a second layer under the prompt, not a sandbox.
 
 bridge_turns()/other_turns(): how many chat-bridge turns run right now, from /proc alone (ra-sleep, agentctl
 idle-check and install): the bridge's children that lead their own session are its provider_chat processes.
@@ -46,6 +52,7 @@ from ra_common import Failed, Refused
 TURNS_DIR = "/run/remote-agent/turns"
 PROC = "/proc"
 BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
+BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
 KINDS = ("jobfail", "followup")
 READ_ONLY = ("jobfail",)
@@ -223,12 +230,26 @@ def kind_of(pid=None, turns_dir=None, proc=None):
     chain = set(ancestry(pid, proc))
     found = [r["kind"] for r in live if (r["pid"], r["start"]) in chain]
     cg = proc_cgroup(pid, proc)
-    found += [r["kind"] for r in live if r["kind"] in READ_ONLY and service_cgroup(r.get("cgroup"))
+    found += [r["kind"] for r in live if service_cgroup(r.get("cgroup"))
               and r.get("cgroup") == cg and (r.get("parent"), r.get("parent_start")) not in chain]
     for k in READ_ONLY:
         if k in found:
             return k
     return found[0] if found else None
+
+
+def detached(pid=None, bridge_pid=None, proc=None):
+    """True when process `pid` (default: this one) runs in the chat bridge's service but the bridge (bridge_pid, its
+    MainPID; None: ask systemd, bridge_main_pid()) isn't among its ancestors: a turn's child that detached itself.
+    Anything outside that service: False. An unknown MainPID counts as detached (fail closed)."""
+    pid = os.getpid() if pid is None else pid
+    if proc_cgroup(pid, proc) != BRIDGE_CGROUP:
+        return False
+    try:
+        bridge_pid = int((bridge_main_pid() if bridge_pid is None else bridge_pid) or 0)
+    except (TypeError, ValueError):
+        bridge_pid = 0
+    return bridge_pid <= 1 or bridge_pid not in {p for p, _ in ancestry(pid, proc)}
 
 
 def read_only(pid=None, turns_dir=None, proc=None):
