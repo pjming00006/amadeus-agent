@@ -399,11 +399,19 @@ record:
   own `sudo ra-turn begin` comes from the turn's processes, not the bridge's main process, so it can't mark a
   detached `sleep` (and through the cgroup rule the whole service) read-only.
 - **Match** (`ra_common/turn.py` `kind_of()`, from `/proc`, never the environment). A caller belongs to the
-  turn when the recorded process is the caller or one of its ancestors. For a read-only kind also when the
-  caller is in the same systemd service cgroup (`/system.slice/*.service`): the bridge runs a read-only turn
-  alone (no other turn beside it, `Bridge.pick`), so a child that detached itself (`setsid`, `nohup`) still counts; the bridge's own calls (the turn's parent is
-  an ancestor, the turn isn't: owner-tap relays, task-failure emails) don't. Records dir or file not root's, a
-  symlink or writable by others: the tools refuse to act (fail closed).
+  turn when the recorded process is the caller or one of its ancestors, or when it is in the same systemd
+  service cgroup (`/system.slice/*.service`) but no longer under the bridge: a child that detached itself
+  (`setsid`, `nohup`, its parent gone) still counts, for both kinds. Everything still under the bridge is matched
+  by ancestry only: the bridge's own calls (owner-tap relays, task-failure emails) and a concurrent turn next to a
+  follow-up's run don't count as the turn (a read-only turn runs alone, `Bridge.pick`). Records dir or file not
+  root's, a symlink or writable by others: the tools refuse to act (fail closed).
+- **Detached processes.** Root signs nothing (`ra-turn sign`, trace reason `detached`) for a process in
+  `remote-agent-chat.service` that isn't under the bridge's `MainPID` (`turn.detached()`; an unknown `MainPID`
+  counts as detached), turn or no turn. And after every turn the bridge kills the agent user's processes in its
+  service that aren't under it any more (`turn_record.kill_strays()`: SIGKILL, up to 5 rounds; action
+  `bridge.kill_strays`, meta `count`), so a `setsid nohup sh -c 'sleep 5; agent-tasks followup …'` neither
+  signs during the turn nor outlives it. Processes still under the bridge (the bridge, its own calls, a
+  concurrent turn) are never touched.
 - **What's refused** in a `jobfail` turn: `ra-email` sending (and every other non-read mode), `ra-drive`
   put/mkdir/mv/copy/trash/share/link/--discard, `ra-calendar` add/move/delete/--discard, `ra-repo`
   request/--discard, `ra-app` everything but `--list`, `--list-pending`, `--status`, `--history` and an app's
@@ -427,15 +435,27 @@ record:
     valid stamp, unchanged record (except `status`), at most 14 days old, and an id root hasn't checked before
     (root-only `/srv/agent/secrets/dev-jobs-checked.json`), so a finished job set back to `queued` doesn't run
     again. A job that fails the check is marked failed with `not run: …` and the owner is told; no
-    investigation turn.
-  Every begin/sign/check writes a root action event (`ra-turn`, `turn.begin|sign_task|sign_job|check_job`,
-  kind and action only); a refusal also an activity event (`task sign`, `job queue`, `job run`, `chat turn`).
+    investigation turn. `sign job` also keeps root's own copy of the signed record
+    (`/srv/agent/secrets/dev-jobs-signed/<id>.json`, root 0600, pruned after 15 days) for Retry.
+  - `sudo ra-turn verify job` (the bridge's Retry tap only: the sudo caller must be the bridge's `MainPID`):
+    root's copy of the failed job, when the record's task, repo, title, agent, account, chat, origin and
+    `continues` are still what root signed; else refused (trace reason `unsigned`). Check only: the job's
+    run-once id isn't touched.
+  Every begin/sign/check/verify writes a root action event (`ra-turn`,
+  `turn.begin|sign_task|sign_job|check_job|verify_job`, kind, the action and the job id only when they are a
+  signed action / a job id, else `other`); a refusal also an activity event (`task sign`, `job queue`,
+  `job run`, `job retry` (actor owner), `chat turn`). The runner traces a job root wouldn't run as
+  `dev_job.root_check` (`refused`/`root_refused` or `error`/`root_unavailable`, the job's trace id).
+  `queue_job` gives every new job its trace id (`trace_id`) and the queuing turn's (`origin_trace_id`:
+  `RA_TRACE_ID`, or the tap's own id) before root signs it, and passes `RA_TRACE_ID` through sudo, so root's
+  `turn.sign_job` / `turn.check_job` / `turn.verify_job` events share the job's or the queuing trace.
   The Lambda's own refusals (unsigned, expired, replayed) are its usual `refused` activity events.
 - **Follow-ups** use the same record for "no follow-up from a follow-up": root won't sign their followup or
   move requests, and the Lambda refuses a signed `origin_kind: followup`. They keep every other tool. Another
   kind is one entry in `ra_common/turn.py` `KINDS` (and `READ_ONLY` if it should be read-only).
 - **Not covered** (a second layer under the prompt, not a sandbox): a process that leaves the service's cgroup
-  (e.g. `systemd-run --user`, if the agent has a user manager) or waits until the turn is over; `git push` with
+  (e.g. `systemd-run --user`: the agent user has linger, so its user manager runs; such a unit is neither
+  matched, nor refused as detached, nor killed at turn end); `git push` with
   the agent's own deploy keys; `tg-send` (only to the owner's chat); `ra-mail` (marks forwards read); MCP tools;
   `agent-tasks cancel` straight to the Lambda (unsigned by design); running an agent CLI itself as the agent
   user. A signed task request could be replayed within its 5 minutes by a process that got hold of it (a
@@ -443,4 +463,11 @@ record:
 - **Retry.** The reply (and any "not investigated" notice) has a `Retry` button (`chat:retry:<job id>`; the
   Lambda queues `{"command": "retry_job"}` only for a `Retry` label under that job's `🛠 Job <id> failed` message). Only that tap re-queues the job, once (`retried_as` / `retry_of`):
   same task, title, repo, agent, account, chat and origin; `--continue` its branch when `git ls-remote` finds
-  it on origin, else a fresh job. Never automatic.
+  it on origin, else a fresh job. Never automatic. Any turn (the investigation too) can write the job file, so
+  the new job is built from root's copy (`ra-turn verify job` above), never from the file: a record whose task,
+  repo, agent, account, chat or origin changed since root signed it is not retried (`⚠️ Not retried`, root's
+  `job retry refused` activity entry). The branch is continued only when it is the job's own
+  (`agent/<slug>-<id>`) or the one root's copy continued; a job that continued a PR continues that PR again.
+  One `dev_job.retry` action per tap (`ok`, meta `job_id`, `new_job`, `continued`; or `refused` with
+  `not_found`, `not_failed`, `already_retried`, `unverified`, `root_unavailable`, `not_logged_in`,
+  `not_signed`).

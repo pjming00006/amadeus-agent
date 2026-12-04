@@ -111,7 +111,7 @@ import idle_stop, task_alerts
 from devjobs import job_failures, pr_sync
 from chat import mail_turns
 from chat import telegram_files, telegram_reply
-from tracing import tracing
+from tracing import tracing, turn_record
 from chat import unattended_turn
 from chat.telegram_format import BUTTON, continue_button, notice
 from chat.bridge_controls import Controls
@@ -231,6 +231,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None))
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
+    turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
                                                         error=result[1] if outcome == "error" else None)
     if turn is not None:

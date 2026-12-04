@@ -502,7 +502,7 @@ def tap(token, chat_id=None):
             return notice("⚠️ Nothing queued", ("Repo", card["repo"]), f"#{p['number']} · already has a job queued "
                           "or running")
         try:
-            job = queue_sync(card, p, chat_id or card.get("chat_id"))
+            job = queue_sync(card, p, chat_id or card.get("chat_id"), trace_id)
         except ValueError as e:
             set_status(card_id, "failed")
             tracing.write_action("pr_sync", "pr_sync.sync", "refused", "not_logged_in", trace_id, repo=card["repo"])
@@ -571,10 +571,10 @@ def card_origins(card_id, pr=None):
     return list(out.values())
 
 
-def queue_sync(card, pr, chat_id):
+def queue_sync(card, pr, chat_id, trace_id=None):
     """Queue one sync job for PR `pr` of the card: the earlier job's task, agent and account when there is one
     (else the host's default agent, personal). ValueError when that account isn't logged in or root didn't sign
-    the job (dev_jobs.queue_job)."""
+    the job (dev_jobs.queue_job). trace_id: the tap's, the job's origin_trace_id."""
     dj = dev_jobs()
     cont = {"pr": pr["number"], "branch": pr["branch"]}
     earlier = dj.find_earlier_job(dj.list_jobs(), card["repo"], cont) or {}
@@ -588,6 +588,6 @@ def queue_sync(card, pr, chat_id):
     files = changed_files(dj.WORKSPACE / card["repo"], f"origin/{card['base']}", f"refs/remotes/origin/{pr['branch']}")
     job = dj.new_job(card["repo"], task, f"Sync #{pr['number']} with {card['base']}", agent, account, chat_id,
                      continues=cont, sync=True, scope=sorted(literal(f) for f in files) or None)
-    dj.queue_job(job)
+    dj.queue_job(job, trace_id=trace_id)
     log(f"sync job {job['id']} queued for {card['repo']} #{pr['number']}")
     return job

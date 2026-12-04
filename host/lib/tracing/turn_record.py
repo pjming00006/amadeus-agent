@@ -11,14 +11,24 @@ current(): the recorded kind of the turn this process is part of (agent-dev, age
 treat it as read-only: fail closed).
 
 sign(what, obj): `sudo ra-turn sign task|job` -> root's signed request / job stamp (agent-tasks, dev_jobs.queue_job);
-check_job(job): `sudo ra-turn check job` (the dev-job runner, before it runs a job). Both return (result, problem,
-refused): refused is True when root said no (exit 3), not when it couldn't be asked.
+check_job(job): `sudo ra-turn check job` (the dev-job runner, before it runs a job); verify_job(job): `sudo ra-turn
+verify job` (the bridge's Retry tap: root's own copy of the failed job, when its record wasn't changed). All return
+(result, problem, refused): refused is True when root said no (exit 3), not when it couldn't be asked. trace_id:
+passed to root as RA_TRACE_ID (sudo keeps it), so root's action event joins the job's trace.
+
+kill_strays(): the bridge, after every turn: kills the agent user's processes left in the bridge's service that are
+no longer under the bridge (a turn's child that detached itself, e.g. `setsid nohup ... &`), so nothing a turn
+started outlives it. Processes still under the bridge (the bridge, its own calls, a concurrent turn) are never
+touched. Not covered: a process that left the service (`systemd-run --user`, the agent user has linger).
 """
 
 import json
+import os
 import pathlib
+import signal
 import subprocess
 import sys
+import time
 
 from chat import chat_turn
 import host_config  # same directory
@@ -33,6 +43,8 @@ RA_TURN = "/usr/local/bin/ra-turn"
 RECORDED = turn.KINDS
 READ_ONLY = turn.READ_ONLY
 TIMEOUT = 20
+CGROUP_FS = "/sys/fs/cgroup"
+STRAY_PASSES = 5  # a stray that keeps forking gets this many SIGKILL rounds
 
 
 def record(kind, pid, run=None):
@@ -76,11 +88,15 @@ def read_only(pid=None):
     return k == "unknown" or k in READ_ONLY
 
 
-def _root(argv, data, run=None):
-    """sudo -n ra-turn ARGV with data (JSON) on stdin -> (stdout, problem, refused)."""
+def _root(argv, data, run=None, trace_id=None):
+    """sudo -n ra-turn ARGV with data (JSON) on stdin -> (stdout, problem, refused). trace_id: RA_TRACE_ID for root
+    (else this process's own, if any)."""
+    env = dict(os.environ)
+    if trace_id:
+        env["RA_TRACE_ID"] = trace_id
     try:
         p = (run or subprocess.run)(["sudo", "-n", RA_TURN, *argv], input=json.dumps(data, ensure_ascii=False),
-                                    capture_output=True, text=True, timeout=TIMEOUT)
+                                    capture_output=True, text=True, timeout=TIMEOUT, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, f"ra-turn didn't run ({e.__class__.__name__})", False
     if p.returncode != 0:
@@ -89,10 +105,7 @@ def _root(argv, data, run=None):
     return p.stdout, None, False
 
 
-def sign(what, obj, run=None):
-    """Root's signature for an agent-tasks request (what="task": the signed request) or a new dev job ("job": its
-    "signed" stamp). -> (dict, problem, refused)."""
-    out, problem, refused = _root(["sign", what], obj, run)
+def _json_answer(out, problem, refused):
     if problem:
         return None, problem, refused
     try:
@@ -102,8 +115,60 @@ def sign(what, obj, run=None):
     return (res, None, False) if isinstance(res, dict) else (None, "ra-turn's answer isn't an object", False)
 
 
-def check_job(job, run=None):
+def sign(what, obj, run=None, trace_id=None):
+    """Root's signature for an agent-tasks request (what="task": the signed request) or a new dev job ("job": its
+    "signed" stamp). -> (dict, problem, refused)."""
+    return _json_answer(*_root(["sign", what], obj, run, trace_id))
+
+
+def check_job(job, run=None, trace_id=None):
     """Root checks a queued job's stamp before the runner runs it (once per job). -> (True, None, False) or
     (None, problem, refused)."""
-    out, problem, refused = _root(["check", "job"], job, run)
+    out, problem, refused = _root(["check", "job"], job, run, trace_id)
     return (True, None, False) if problem is None else (None, problem, refused)
+
+
+def verify_job(job, run=None, trace_id=None):
+    """Root's own copy of failed job `job` (what it signed) when the record's Retry fields still match it.
+    -> (dict, problem, refused)."""
+    return _json_answer(*_root(["verify", "job"], job, run, trace_id))
+
+
+def strays(me=None, proc=None, cgroup_fs=None, uid=None, bridge_pid=None):
+    """[pid] of the agent user's processes in the chat bridge's service that aren't under it. Only when this process
+    is the bridge's main process (systemd's MainPID; bridge_pid for tests): anything else, e.g. tests run from inside
+    a chat turn, finds none."""
+    me = os.getpid() if me is None else me
+    cg = turn.proc_cgroup(me, proc)
+    if cg != turn.BRIDGE_CGROUP or me != (turn.bridge_main_pid() if bridge_pid is None else bridge_pid):
+        return []
+    uid = os.getuid() if uid is None else uid
+    try:
+        with open(f"{cgroup_fs or CGROUP_FS}{cg}/cgroup.procs", encoding="ascii") as f:
+            pids = [int(x) for x in f.read().split()]
+    except (OSError, ValueError):
+        return []
+    return [p for p in pids if p != me and turn.proc_uid(p, proc) == uid
+            and me not in {a for a, _ in turn.ancestry(p, proc)}]
+
+
+def kill_strays(trace_id=None, find=None, kill=os.kill):
+    """Kill what strays() finds (SIGKILL, up to STRAY_PASSES rounds). -> how many were killed. One bridge.kill_strays
+    action event (count only) when any were."""
+    find, killed = find or strays, 0
+    for _ in range(STRAY_PASSES):
+        found = find()
+        if not found:
+            break
+        for p in found:
+            try:
+                kill(p, signal.SIGKILL)
+                killed += 1
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.05)
+    if killed:
+        from tracing import tracing  # lazily: tracing isn't needed for the common case
+        host_config.log(f"killed {killed} process(es) a turn left behind detached")
+        tracing.write_action("bridge", "bridge.kill_strays", "ok", None, trace_id, count=killed)
+    return killed

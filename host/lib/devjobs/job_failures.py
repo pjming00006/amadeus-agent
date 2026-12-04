@@ -30,7 +30,12 @@ in is skipped with a "↪️ Sent here" line under the label (the body's "chat_n
 
 Retry (retry(), only on the owner's tap: chat:retry:<job id> -> {"command": "retry_job"}, bridge_controls):
 the job again, once, as a new job with the same task, title, repo, agent, account, chat and origin:
-`--continue` its branch when that branch is on origin, else a fresh job. Never automatic.
+`--continue` its branch when that branch is on origin, else a fresh job. Never automatic. The job file is the
+agent's (any turn, the read-only investigation too, can write it), so root checks it first (`sudo ra-turn verify
+job`): the new job is built from root's own copy of what it signed, and a record whose task, repo, agent, account,
+chat or origin changed since is refused (root writes "job retry refused" to the activity log). The branch to
+continue is taken only when it is the job's own (agent/<slug>-<id>) or the one root's copy continued. One
+dev_job.retry action event per tap (fixed reason codes, the new job's trace id when queued).
 """
 
 import json
@@ -48,7 +53,7 @@ from chat import dev_chat
 from devjobs import dev_job_recovery
 import host_config  # same directory
 import idle_stop  # same directory
-from tracing import tracing
+from tracing import tracing, turn_record
 from chat import unattended_turn
 from chat.telegram_format import BUTTON, notice
 
@@ -373,35 +378,53 @@ def retry(job_id, branch_on_origin=None):
     dj = dev_jobs()
     on_origin = branch_on_origin or dev_job_recovery.branch_on_origin
     job_id = str(job_id or "")
+    trace_id = tracing.new_trace_id()
+
+    def refused(reason, why, **meta):
+        tracing.write_action("dev_job", "dev_job.retry", "refused", reason, trace_id, **meta)
+        return notice("⚠️ Not retried", ("Job", job_id), ("Reason", why))
+
     with _retry_lock:
         try:
             job = dj.load_job(job_id)
         except (ValueError, OSError):
+            tracing.write_action("dev_job", "dev_job.retry", "refused", "not_found", trace_id)
             return notice("❓ Job not found", ("Job", job_id), "See /jobs.")
-        why = (f"it is {job.get('status')}" if job.get("status") != "failed" else
-               f"already retried as job {job['retried_as']}" if job.get("retried_as") else None)
-        account = dj.job_account(job)
+        if job.get("status") != "failed":
+            return refused("not_failed", f"it is {job.get('status')}", job_id=job_id)
+        if job.get("retried_as"):
+            return refused("already_retried", f"already retried as job {job['retried_as']}", job_id=job_id)
+        kept, problem, root_said_no = turn_record.verify_job(job, trace_id=trace_id)
+        if problem:
+            log(f"job {job_id} not retried: {problem}")
+            return refused("unverified" if root_said_no else "root_unavailable", problem, job_id=job_id)
+        account = dj.job_account(kept)
         try:
-            why = why or accounts.require_logged_in(job.get("agent") or "", account)
+            accounts.require_logged_in(kept.get("agent") or "", account)
         except ValueError as e:
-            why = str(e)
-        if why:
-            return notice("⚠️ Not retried", ("Job", job_id), ("Reason", why))
+            return refused("not_logged_in", str(e), job_id=job_id)
+        kept_cont = kept.get("continues") if isinstance(kept.get("continues"), dict) else None
         branch, cont = job.get("branch"), None
+        if not (isinstance(branch, str) and (branch.endswith(f"-{job_id}") or branch == (kept_cont or {}).get("branch"))):
+            branch = None  # not this job's own branch: the record may have been changed
         try:
             dj.check_job_branch(branch or "", job.get("base"))
-            if on_origin(dj.WORKSPACE / job["repo"], branch):
+            if on_origin(dj.WORKSPACE / kept["repo"], branch):
                 cont = {"branch": branch}
         except ValueError:
             pass
-        new = dj.new_job(job["repo"], job["task"], job.get("title"), job.get("agent"), account, job.get("chat_id"),
-                         origin=job.get("origin"), continues=cont, retry_of=job_id)
+        if cont is None and kept_cont and kept_cont.get("pr"):
+            cont, branch = {"pr": kept_cont["pr"]}, f"#{kept_cont['pr']}"
+        new = dj.new_job(kept["repo"], kept["task"], kept.get("title"), kept.get("agent"), account,
+                         kept.get("chat_id"), origin=kept.get("origin"), continues=cont, retry_of=job_id)
         try:
-            dj.queue_job(new)
+            dj.queue_job(new, trace_id=trace_id)
         except ValueError as e:
-            return notice("⚠️ Not retried", ("Job", job_id), ("Reason", str(e)))
+            return refused("not_signed", str(e), job_id=job_id)
         job["retried_as"] = new["id"]
         dj.save_job(job)
+    tracing.write_action("dev_job", "dev_job.retry", "ok", None, trace_id, job_id=job_id, new_job=new["id"],
+                         continued=bool(cont))
     log(f"job {job_id} retried as {new['id']}" + (f", continuing {branch}" if cont else ""))
     return notice(f"🛠 Job {new['id']} queued", ("Retry of", job_id), ("Branch", f"{branch} (continued)" if cont else None),
                   None if cont else "It starts over from the default branch.", f"/stopjob {new['id']} cancels it.")

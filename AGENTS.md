@@ -247,7 +247,10 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             ancestry + service cgroup. During a jobfail turn ra-email/ra-drive/ra-calendar/ra-repo/
                             ra-app refuse side effects. `sign task|job` / `check job` (ra_common/signed.py): root
                             signs agent-tasks create/followup/move (the Lambda requires it, origin_kind from root)
-                            and new dev jobs only for turns that may ask (ARCHITECTURE "Read-only turns")
+                            and new dev jobs only for turns that may ask, never for a process detached from its
+                            turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
+                            rebuilds from it); the bridge kills a turn's detached leftovers at its end
+                            (turn_record.kill_strays) (ARCHITECTURE "Read-only turns")
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
