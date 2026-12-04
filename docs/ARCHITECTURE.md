@@ -765,7 +765,7 @@ through the Gmail API. No AWS resources, no SMTP or app password.
 flowchart LR
   agent["agent (user agent)"] -->|"sudo ra-email --subject … [--attach F]<br/>body: --body / --body-file / stdin"| ra["/usr/local/bin/ra-email<br/>(root)"]
   ra -->|"fork, drop to SUDO_UID,<br/>open F, stream over a pipe"| rd["reader child<br/>(user agent)"]
-  ra -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail.json · email-allowlist<br/>email-sent.json · email.log"]
+  ra -->|read| sec["/srv/agent/secrets (root 0700)<br/>gmail.json · email-allowlist<br/>email-sent.json · email-sent-ids.json · email.log"]
   ra -->|"refresh token → access token"| tok["oauth2.googleapis.com/token"]
   ra -->|"POST upload/…/messages/send?uploadType=media<br/>(message/rfc822)"| gm["gmail.googleapis.com"]
   owner["owner (make shell)"] -->|"sudo ra-email --setup / --add-recipient"| sec
@@ -864,6 +864,16 @@ flowchart LR
   `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
   `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
+- **The bot's own sends are skipped by id.** In "me" mode ra-email sends through the bot Gmail's "Send mail as"
+  alias (the owner's address), so the bot's stored copy has the owner's From and no `Authentication-Results`, and
+  can sit in its inbox. After every successful send (direct or Telegram-approved) ra-email records the id
+  `users.messages.send` returned in root's `email-sent-ids.json` (`ra_common/sent_ids.py`: ids and send times
+  only, newest 500 within 90 days; seeded once from `email.log`'s `sent` lines). ra-mail skips exactly those ids
+  before any Gmail call: no refusal, no `ra/refused` label, no heads-up, no archive, no turn, only an `own_sent`
+  count in the run's action event; `show`/`mark-read` refuse them as "the bot's own sent mail", and `refused`
+  hides older refusals of them. Every other message is verified as before, and if the id file can't be read
+  ra-mail checks everything. Never Gmail's `SENT` label (or `in:sent`): the owner's address is an alias of the
+  bot account, so Gmail labels genuine owner mail `SENT` too (PR #117 filtered on it and dropped every owner email).
   Verified isn't enough for a turn: see `check_scope` under "Archive and owner's notes" below.
 - **Refusals are visible, never their content.** `list` and `archive` record each refusal in root's
   `mail-refused.json` (Gmail id, Gmail's date, a fixed reason code: `REFUSALS`) and in the run's action event

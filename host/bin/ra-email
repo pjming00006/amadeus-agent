@@ -46,6 +46,8 @@ which the agent can't read or change:
   approval.key      HMAC key shared with the wake-bot Lambda only (hex); signs the owner's Telegram taps
   pending/          drafts: <id>.json (metadata) + <id>.eml (the exact message bytes); <id>.used.json once
                     approved or discarded (single use), all pruned after USED_KEEP
+  email-sent-ids.json  {Gmail id: send time}: every message this tool sent (ra_common.sent_ids, newest 500,
+                    90 days, no content), so ra-mail skips the bot's own copy instead of refusing it
   email.log         JSON lines: "attempt" before each API call (no log line, no send; lists each
                     attachment's name, size and sha256), then "sent" (Gmail message id) or "failed";
                     "proposed", "approved", "discarded", "approval-refused", "temp-allow" with the draft
@@ -177,6 +179,7 @@ from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
 from ra_common import activity, approval, files, google, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
+from ra_common import sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.text import BIDI_CONTROLS, size_text  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason, trace_write  # noqa: E402
@@ -760,7 +763,20 @@ def deliver(raw, rcpts, subject, counts_external, **extra):
         outcome("failed", rcpts, subject, error=str(e), **{k: v for k, v in extra.items() if k == "draft"})
         raise
     outcome("sent", rcpts, subject, gmail_id=msg_id, **{k: v for k, v in extra.items() if k == "draft"})
+    record_sent_id(msg_id)
     return msg_id
+
+
+def record_sent_id(msg_id):
+    """The sent message's Gmail id into ra_common.sent_ids, so ra-mail skips the bot's own copy instead of
+    refusing it as a spoof of the owner. It's sent: trouble here only warns."""
+    try:
+        sent_ids.record(SECRETS_DIR, msg_id)
+        trace(sent_id_recorded=True)
+    except (OSError, Failed) as e:
+        trace(sent_id_recorded=False)
+        print(f"ra-email: warning: couldn't record the sent Gmail id ({e}); ra-mail may flag this copy",
+              file=sys.stderr)
 
 
 def cc_note(cc):
