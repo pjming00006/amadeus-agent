@@ -772,6 +772,7 @@ cmd_install() {
   prune_traces
   ensure_shared_memory
   ensure_skills
+  ensure_git_hooks
   refresh_work_accounts
   log "installing provider $(provider_name)"
   # Installing is account-independent: personal, so a work Remote Control account without a
@@ -1138,9 +1139,34 @@ cmd_clone() {
       GIT_SSH_COMMAND="$ssh_cmd" git clone "git@github.com:$REPO.git" "$DEST"
       git -C "$DEST" config core.sshCommand "$ssh_cmd"
     fi
-    git -C "$DEST" push --dry-run origin HEAD >/dev/null 2>&1 && echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
+    # Read-only probe: a dry run to a branch name nobody uses, past the pre-push guard (it refuses main).
+    git -C "$DEST" push --dry-run --no-verify origin HEAD:refs/heads/agent/write-check >/dev/null 2>&1 &&
+      echo "write access: ok" || echo "write access: NO (deploy key read-only?)"
     echo "cloned: $DEST ($(git -C "$DEST" rev-parse --abbrev-ref HEAD) @ $(git -C "$DEST" log -1 --format=%h))"'
+  install_pre_push "$1"
   github_repo_allow "$1"
+}
+
+# The pre-push guard (lib/git-hooks/pre-push: refuses pushes to main/master, so code goes on agent/* branches
+# and PRs) for the clone of one owner/repo, installed as the agent user by lib/git-hooks/install-pre-push.sh
+# (which holds the list of exempt repos that push their main on purpose). Never fails.
+install_pre_push() {
+  local name=${1#*/}
+  sudo -u "$AGENT_USER" -H bash "$RA_ROOT/lib/git-hooks/install-pre-push.sh" "$AGENT_HOME/workspace/$name" "$name" </dev/null ||
+    log "warning: pre-push guard not installed in ~/workspace/$name"
+}
+
+# agentctl install: the guard again for every clone on root's repo list (replaces hand-made or older copies,
+# covers a new host). Repos not cloned here are skipped.
+ensure_git_hooks() {
+  local repo
+  [ -f "$GITHUB_REPOS_FILE" ] && [ ! -L "$GITHUB_REPOS_FILE" ] || return 0
+  while IFS= read -r repo || [ -n "$repo" ]; do
+    [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || continue
+    case "${repo#*/}" in . | ..) continue ;; esac
+    [ -d "$AGENT_HOME/workspace/${repo#*/}" ] || continue
+    install_pre_push "$repo"
+  done <"$GITHUB_REPOS_FILE"
 }
 
 case "${1:-}" in

@@ -14,6 +14,7 @@
 #   5. stages everything, unstages files that look like secrets (logged by name only), and commits
 #      "sync YYYY-MM-DD: N changed" when anything changed;
 #   6. pushes main when it is ahead of origin/main (also retries an earlier failed push). Never --force.
+#      (This repo is exempt from the pre-push guard: EXEMPT in lib/git-hooks/install-pre-push.sh.)
 # The last result goes to ~/.local/state/remote-agent/memory-backup.status (shown by `agentctl status`).
 # Exit: 0 ok / nothing to do / not set up; 1 failure or a secret-like file was held back.
 # RA_MEMORY_DIR / RA_MEMORY_BACKUP_DIR override the folders (tests).

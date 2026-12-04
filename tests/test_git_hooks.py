@@ -1,0 +1,299 @@
+"""The pre-push guard (host/lib/git-hooks/pre-push): the agent never pushes main/master in the owner's clones;
+code goes on agent/* branches and PRs. agentctl clone and agentctl install put it into every clone on root's repo
+list (lib/git-hooks/install-pre-push.sh), except repos that push their main on purpose. A guardrail, not a
+security boundary (README "Giving the agent repos").
+
+Run: make test   (or: python -m unittest discover -s tests)
+"""
+
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+
+import support  # noqa: F401  (host/lib on sys.path)
+from support import ROOT, agentctl_function
+
+HOOKS = ROOT / "host/lib/git-hooks"
+HOOK = HOOKS / "pre-push"
+INSTALL = HOOKS / "install-pre-push.sh"
+ZERO = "0" * 40
+SHA = "1" * 40
+# The hook hand-installed on 2026-12-03 in ~/workspace/remote-agent and ~/workspace/personalAccounting.
+LEGACY = """#!/bin/sh
+while read -r local_ref local_sha remote_ref remote_sha; do
+  case "$remote_ref" in
+    refs/heads/main|refs/heads/master)
+      echo "pre-push: refusing to push to ${remote_ref#refs/heads/}. Push an agent/* branch and open a PR." >&2
+      exit 1 ;;
+  esac
+done
+exit 0
+"""
+GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+NEEDS = unittest.skipUnless(shutil.which("git") and shutil.which("bash") and shutil.which("sh"), "needs git + bash")
+
+
+def line(remote_ref, local_ref=None, local_sha=SHA):
+    return f"{local_ref or remote_ref} {local_sha} {remote_ref} {ZERO}\n"
+
+
+def run_hook(stdin, hook=HOOK):
+    return subprocess.run([str(hook), "origin", "git@github.com:o/r.git"], input=stdin, capture_output=True,
+                          text=True)
+
+
+def git(cwd, *args, check=True):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, env=GIT_ENV, check=check)
+
+
+class HookTest(unittest.TestCase):
+    @NEEDS
+    def test_refuses_main_and_master(self):
+        for ref in ("refs/heads/main", "refs/heads/master"):
+            with self.subTest(ref=ref):
+                r = run_hook(line(ref))
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"refusing to push to {ref[11:]}", r.stderr)
+                self.assertIn("agent/*", r.stderr)
+
+    @NEEDS
+    def test_refuses_deleting_main(self):
+        self.assertEqual(run_hook(f"(delete) {ZERO} refs/heads/main {SHA}\n").returncode, 1)
+
+    @NEEDS
+    def test_allows_agent_branches_and_tags(self):
+        self.assertEqual(run_hook(line("refs/heads/agent/x")).returncode, 0)
+        self.assertEqual(run_hook(line("refs/heads/agent/x") + line("refs/tags/v1")).returncode, 0)
+        self.assertEqual(run_hook("").returncode, 0)  # nothing to push
+        # names that only contain main
+        self.assertEqual(run_hook(line("refs/heads/agent/main") + line("refs/heads/mainline")).returncode, 0)
+
+    @NEEDS
+    def test_several_refs_at_once(self):
+        for refs in (["refs/heads/agent/x", "refs/heads/main"], ["refs/heads/master", "refs/heads/agent/y"],
+                     ["refs/heads/agent/a", "refs/heads/agent/b", "refs/heads/main", "refs/heads/agent/c"]):
+            with self.subTest(refs=refs):
+                self.assertEqual(run_hook("".join(line(r) for r in refs)).returncode, 1)
+
+    @NEEDS
+    def test_chains_a_local_hook_with_the_same_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            hook = pathlib.Path(d, "pre-push")
+            shutil.copy(HOOK, hook)
+            local = pathlib.Path(d, "pre-push.local")
+            local.write_text(f'#!/bin/sh\necho "$@" > {d}/args\ncat > {d}/input\nexit 7\n')
+            local.chmod(0o755)
+            stdin = line("refs/heads/agent/x") + line("refs/tags/v1")
+            self.assertEqual(run_hook(stdin, hook).returncode, 7)
+            self.assertEqual(pathlib.Path(d, "input").read_text(), stdin)
+            self.assertEqual(pathlib.Path(d, "args").read_text(), "origin git@github.com:o/r.git\n")
+            # the guard's refusal comes first: the local hook doesn't run
+            pathlib.Path(d, "input").unlink()
+            self.assertEqual(run_hook(line("refs/heads/main"), hook).returncode, 1)
+            self.assertFalse(pathlib.Path(d, "input").exists())
+            local.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n")
+            self.assertEqual(run_hook(line("refs/heads/agent/x"), hook).returncode, 0)
+
+    @NEEDS
+    def test_real_push(self):
+        """With the guard installed, `git push` of main fails and an agent/* branch goes through."""
+        with tempfile.TemporaryDirectory() as d:
+            remote, clone = pathlib.Path(d, "remote.git"), pathlib.Path(d, "repo")
+            git(d, "init", "-q", "--bare", "-b", "main", str(remote))
+            git(d, "init", "-q", "-b", "main", str(clone))
+            git(clone, "commit", "-q", "--allow-empty", "-m", "one")
+            git(clone, "remote", "add", "origin", str(remote))
+            subprocess.run(["bash", str(INSTALL), str(clone), "repo"], check=True, capture_output=True, env=GIT_ENV)
+            r = git(clone, "push", "origin", "main", check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("refusing to push to main", r.stderr)
+            r = git(clone, "push", "origin", "main:refs/heads/agent/x", "HEAD:refs/heads/main", check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(git(remote, "for-each-ref").stdout, "")  # nothing went through
+            git(clone, "push", "-q", "origin", "main:refs/heads/agent/x")
+            self.assertIn("refs/heads/agent/x", git(remote, "for-each-ref").stdout)
+
+    @NEEDS
+    def test_write_access_check_is_not_blocked_and_pushes_nothing(self):
+        """cmd_clone's write-access probe (run here with HEAD on main) gets past the guard and stays a dry run."""
+        body = (ROOT / "host/bin/agentctl").read_text().split("cmd_clone() {", 1)[1].split("\n}\n", 1)[0]
+        probe = re.search(r'^\s*(git -C "\$DEST" push --dry-run [^>]*?)\s*>/dev/null', body, re.M).group(1)
+        self.assertIn("--no-verify", probe)
+        self.assertNotRegex(probe, r"\b(main|master)\b")
+        with tempfile.TemporaryDirectory() as d:
+            remote, clone = pathlib.Path(d, "remote.git"), pathlib.Path(d, "repo")
+            git(d, "init", "-q", "--bare", "-b", "main", str(remote))
+            git(d, "init", "-q", "-b", "main", str(clone))
+            git(clone, "commit", "-q", "--allow-empty", "-m", "one")
+            git(clone, "remote", "add", "origin", str(remote))
+            subprocess.run(["bash", str(INSTALL), str(clone), "repo"], check=True, capture_output=True, env=GIT_ENV)
+            # the old probe would now report "write access: NO"
+            self.assertNotEqual(git(clone, "push", "--dry-run", "origin", "HEAD", check=False).returncode, 0)
+            r = subprocess.run(["bash", "-c", probe], env={**GIT_ENV, "DEST": str(clone)}, capture_output=True,
+                               text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(git(remote, "for-each-ref").stdout, "")
+
+
+@NEEDS
+class InstallTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = pathlib.Path(self.tmp.name)
+
+    def clone(self, name):
+        path = self.d / name
+        git(self.d, "init", "-q", "-b", "main", str(path))
+        return path
+
+    def install(self, path, name=None):
+        return subprocess.run(["bash", str(INSTALL), str(path), name or path.name], capture_output=True, text=True,
+                              env=GIT_ENV)
+
+    def hook(self, path, suffix=""):
+        return path / ".git/hooks" / f"pre-push{suffix}"
+
+    def test_installs_the_repo_copy(self):
+        repo = self.clone("remote-agent")
+        r = self.install(repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("installed in remote-agent", r.stdout)
+        self.assertEqual(self.hook(repo).read_bytes(), HOOK.read_bytes())
+        self.assertEqual(stat.S_IMODE(self.hook(repo).stat().st_mode), 0o755)
+        # again: nothing to do, nothing printed
+        r = self.install(repo)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
+    def test_replaces_the_hand_installed_hook(self):
+        repo = self.clone("personalAccounting")
+        self.hook(repo).write_text(LEGACY)
+        self.hook(repo).chmod(0o755)
+        self.assertEqual(self.install(repo).returncode, 0)
+        self.assertEqual(self.hook(repo).read_bytes(), HOOK.read_bytes())
+        self.assertFalse(self.hook(repo, ".local").exists())
+
+    def test_replaces_an_older_copy_of_the_guard(self):
+        repo = self.clone("r")
+        self.hook(repo).write_text("#!/bin/sh\n# remote-agent pre-push guard (old)\nexit 0\n")
+        self.install(repo)
+        self.assertEqual(self.hook(repo).read_bytes(), HOOK.read_bytes())
+        self.assertFalse(self.hook(repo, ".local").exists())
+
+    def test_keeps_an_unrelated_hook_by_chaining(self):
+        repo = self.clone("r")
+        own = "#!/bin/sh\necho owner-hook\n"
+        self.hook(repo).write_text(own)
+        r = self.install(repo)
+        self.assertIn("kept r's own pre-push as pre-push.local", r.stdout)
+        self.assertEqual(self.hook(repo, ".local").read_text(), own)
+        self.assertEqual(self.hook(repo).read_bytes(), HOOK.read_bytes())
+        self.install(repo)  # a second run doesn't move the guard onto the owner's hook
+        self.assertEqual(self.hook(repo, ".local").read_text(), own)
+
+    def test_leaves_both_when_pre_push_local_exists_too(self):
+        repo = self.clone("r")
+        self.hook(repo).write_text("#!/bin/sh\necho a\n")
+        self.hook(repo, ".local").write_text("#!/bin/sh\necho b\n")
+        r = self.install(repo)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("guard NOT installed", r.stderr)
+        self.assertEqual(self.hook(repo).read_text(), "#!/bin/sh\necho a\n")
+        self.assertEqual(self.hook(repo, ".local").read_text(), "#!/bin/sh\necho b\n")
+
+    def test_exempt_repos_get_no_guard(self):
+        for name in ("my-vault", "remote-agent-memory", "owner-Brain"):
+            with self.subTest(name=name):
+                repo = self.clone(name)
+                r = self.install(repo)
+                self.assertEqual((r.returncode, r.stdout), (0, ""))
+                self.assertFalse(self.hook(repo).exists())
+
+    def test_exempt_repo_loses_an_earlier_guard_and_gets_its_own_hook_back(self):
+        repo = self.clone("my-vault")
+        self.hook(repo).write_text(LEGACY)
+        self.assertIn("removed from my-vault", self.install(repo).stdout)
+        self.assertFalse(self.hook(repo).exists())
+        shutil.copy(HOOK, self.hook(repo))
+        self.hook(repo, ".local").write_text("#!/bin/sh\necho mine\n")
+        self.install(repo)
+        self.assertEqual(self.hook(repo).read_text(), "#!/bin/sh\necho mine\n")
+        self.assertFalse(self.hook(repo, ".local").exists())
+        # an exempt repo's own hook is left alone
+        self.install(repo)
+        self.assertEqual(self.hook(repo).read_text(), "#!/bin/sh\necho mine\n")
+
+    def test_exempt_list_covers_every_repo_that_pushes_main(self):
+        text = INSTALL.read_text()
+        exempt = re.search(r"^EXEMPT=\(([^)]*)\)", text, re.M).group(1).split()
+        self.assertEqual(sorted(exempt), ["my-vault", "remote-agent-memory"])
+        # memory-backup.sh pushes the backup clone's main
+        backup = (ROOT / "host/lib/memory-backup.sh").read_text()
+        self.assertIn("workspace/remote-agent-memory", backup)
+        self.assertIn('push -q origin "HEAD:refs/heads/$BRANCH"', backup)
+
+    def test_not_a_clone(self):
+        r = self.install(self.d / "missing", "missing")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not a git clone", r.stderr)
+
+
+@NEEDS
+class AgentctlTest(unittest.TestCase):
+    def test_clone_installs_the_guard_before_allowing_the_repo(self):
+        body = (ROOT / "host/bin/agentctl").read_text().split("cmd_clone() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertTrue(body.rstrip().endswith('install_pre_push "$1"\n  github_repo_allow "$1"'))
+        install = (ROOT / "host/bin/agentctl").read_text().split("cmd_install() {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("\n  ensure_git_hooks\n", install)
+
+    def test_install_reapplies_to_every_listed_clone(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = pathlib.Path(d, "home")
+            ws = home / "workspace"
+            ws.mkdir(parents=True)
+            for name in ("remote-agent", "personalAccounting", "my-vault"):
+                git(d, "init", "-q", "-b", "main", str(ws / name))
+            (ws / "personalAccounting/.git/hooks/pre-push").write_text(LEGACY)
+            (ws / "my-vault/.git/hooks/pre-push").write_text(LEGACY)
+            repos = pathlib.Path(d, "repos")
+            repos.write_text("o/remote-agent\no/personalAccounting\no/my-vault\no/not-cloned\no/..\nbad line\n")
+            script = (f"AGENT_USER=agent; AGENT_HOME='{home}'; RA_ROOT='{ROOT / 'host'}'; GITHUB_REPOS_FILE='{repos}'\n"
+                      'log() { echo "LOG $*"; }\n'
+                      'sudo() { [ "$1 $2 $3" = "-u agent -H" ] || exit 9; shift 3; "$@"; }\n'
+                      + agentctl_function("install_pre_push") + agentctl_function("ensure_git_hooks")
+                      + "ensure_git_hooks\n")
+            r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=GIT_ENV)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            for name in ("remote-agent", "personalAccounting"):
+                self.assertEqual((ws / name / ".git/hooks/pre-push").read_bytes(), HOOK.read_bytes())
+            self.assertFalse((ws / "my-vault/.git/hooks/pre-push").exists())
+            self.assertNotIn("LOG", r.stdout)  # no warnings: not-cloned and bad lines are skipped quietly
+
+    def test_install_without_a_repo_list(self):
+        script = ("GITHUB_REPOS_FILE=/nonexistent/repos\n" + agentctl_function("ensure_git_hooks")
+                  + "ensure_git_hooks && echo ok\n")
+        self.assertEqual(subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout, "ok\n")
+
+
+class DevJobPushTest(unittest.TestCase):
+    """Dev jobs push only their agent/* branch (never the default branch): the guard never gets in their way."""
+
+    def test_every_dev_job_push_is_the_job_branch(self):
+        pushes = []
+        for f in sorted((ROOT / "host/lib/devjobs").glob("*.py")):
+            for m in re.finditer(r'git\([^\n]*"push"[^\n]*', f.read_text()):
+                pushes.append((f.name, m.group(0)))
+        self.assertGreaterEqual(len(pushes), 4)
+        for name, call in pushes:
+            with self.subTest(file=name, call=call):
+                self.assertRegex(call, r'"origin", (self\.)?branch\)')
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,28 @@
+#!/bin/sh
+# remote-agent pre-push guard (host/lib/git-hooks/pre-push). agentctl clone and every deploy (agentctl install)
+# put this copy into each clone on root's repo list, replacing older copies: edit the repo file, not this one.
+#
+# Refuses any push that updates or deletes main/master: on this host, code goes on agent/* branches and the
+# owner merges the PR. A guardrail against habit and mistakes, not a security boundary: the agent owns the
+# clone and could delete this file or pass --no-verify. A clone's own earlier pre-push hook is kept as
+# pre-push.local and runs after this check, with the same arguments and input.
+refs=$(cat)
+printf '%s\n' "$refs" | while read -r _ _ remote_ref _; do
+  case "$remote_ref" in
+    refs/heads/main | refs/heads/master)
+      echo "pre-push: refusing to push to ${remote_ref#refs/heads/}. Push an agent/* branch and open a PR." >&2
+      exit 1
+      ;;
+  esac
+done || exit 1
+
+local_hook="$(dirname "$0")/pre-push.local"
+if [ -x "$local_hook" ]; then
+  if [ -n "$refs" ]; then
+    printf '%s\n' "$refs" | "$local_hook" "$@"
+  else
+    "$local_hook" "$@" </dev/null
+  fi
+  exit $?
+fi
+exit 0

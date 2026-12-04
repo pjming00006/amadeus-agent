@@ -1066,15 +1066,26 @@ the repo under `host/skills/<name>/`: `award-trip-search` (award round trips wit
 make repo-add REPO=pjming00006/my-vault
 ```
 
-This does four things:
+This does five things:
 1. The host creates a per-repo SSH key at `~/.ssh/deploy_<owner>__<repo>`.
 2. Your local `gh` (which needs admin on the repo) registers the key as a **write deploy key** titled "remote-agent (aws)".
 3. The host clones the repo to `~/workspace/<repo>`, with `core.sshCommand` pinned to that key.
-4. The repo goes on root's list of repos [`ra-github`](#github-pr-status-ra-github) may read.
+4. The clone gets the pre-push guard (below).
+5. The repo goes on root's list of repos [`ra-github`](#github-pr-status-ra-github) may read.
 
 The command is idempotent: re-running it just fast-forwards the clone. Each key reaches only its own repo, never
 your whole GitHub account. To revoke access, delete the key under the repo's Settings → Deploy keys. Commits made
 on the host are authored as `remote-agent`.
+
+**Pre-push guard.** The agent never pushes `main`/`master` of your repos: code goes on `agent/*` branches and PRs
+that you merge. GitHub's free plan has no branch protection for private repos, so a git pre-push hook
+(`host/lib/git-hooks/pre-push`) refuses those pushes in each clone. `agentctl clone` installs it (new and existing
+clones), and every deploy puts it back into every clone on root's repo list, replacing older copies. A different
+pre-push hook already in a clone is kept as `.git/hooks/pre-push.local` and runs after the guard. Repos that push
+their main on purpose get no guard: `my-vault` (auto-commit and push) and `remote-agent-memory` (the
+nightly memory backup); the list is `EXEMPT` in `host/lib/git-hooks/install-pre-push.sh`. It's a guardrail
+against habit and mistakes, **not a security boundary**: the agent owns the clone and could remove the hook or
+pass `--no-verify`.
 
 ### New GitHub repos (ra-repo)
 
