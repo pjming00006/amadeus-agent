@@ -1,0 +1,283 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+## 4. Scheduled tasks
+
+Tasks are EventBridge Scheduler schedules in the `remote-agent-wake-tasks` group. The schedule's target is
+the Lambda, and its input carries the task (chat, agent, prompt, summary). Terraform owns the group, role
+and permissions; the schedules themselves are runtime data created by the bot.
+
+- **Agent:** `auto` unless the owner names one (`agent-tasks --agent`). The bridge resolves `auto` to the
+  default agent when the task fires, so changing `agent_provider` later also moves existing `auto` tasks.
+  Tasks created before `auto` existed keep the agent they were created with.
+- **Times are local** (`timezone`, the schedule's `ScheduleExpressionTimezone`), never UTC. The agent
+  passes `--at "YYYY-MM-DD HH:MM"` for one-time tasks (or `--schedule` with `cron(…)`/`rate(…)`; raw
+  `at(…)` still works). Values with a trailing `Z` or a UTC offset are rejected with "Times are local
+  <zone>, not UTC". This exists because on 2026-11-24 a reminder for "8:30pm PT" was created as
+  `at(2026-11-26T04:30:00)`: Codex converted to UTC first, and on a resumed conversation it saw a stale
+  "now" (see the `[Now: …]` line in section 3).
+- **Next run:** the create reply (`next_run`) and the Confirm message show the next run in plain local
+  time plus how far away it is, e.g. `Next run: Tue Nov 24 20:30 PST (in 1h 2m)`, worked out from
+  `at(…)` and `cron(…)` (a `rate(…)` counts from when it's switched on). A one-time task whose summary
+  says today/tonight/tomorrow but runs on another day gets a ⚠️ line saying the summary and the time
+  don't match (also `warning` in the reply, so the agent can fix it before the owner confirms).
+
+### Creating a task in plain words (agent + Confirm button)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as You (Telegram)
+  participant B as Bridge + agent (host)
+  participant L as Lambda
+  participant S as EventBridge Scheduler
+
+  U->>B: "every weekday at 9 summarize new commits, until Christmas" (via Lambda and SQS)
+  Note over B: agent reads lib/prompts/agent-tasks.md (time zone, now, rules)
+  B->>L: agent-tasks create --schedule cron(0 9 ? * MON-FRI *) --until 2026-12-25 ...
+  L->>S: CreateSchedule, State DISABLED, agent "auto"
+  L->>U: "⏰ New task: confirm?", "Next run: Wed Nov 25 09:00 PST (in 14h 32m)", Confirm / Cancel
+  L-->>B: {"ok", "id", "next_run", "warning"?}
+  Note over B: agent checks next_run against what the owner meant
+  B-->>U: "Created, tap Confirm to activate"
+  U->>L: taps Confirm (callback_query, the owner only)
+  Note over L: label is Confirm, text equals the confirmation re-rendered from the schedule at the message's date
+  L->>S: UpdateSchedule, State ENABLED
+  L-->>U: message edited: "Active"
+```
+
+### Follow-ups (agent-set check-backs, no Confirm)
+
+`agent-tasks followup --in 2d|36h|90m | --at 'YYYY-MM-DD HH:MM' --reason TEXT --prompt TEXT` is the agent's
+one-time "check back on this later" (the follow-up timer of an always-on agent). A Confirm tap would kill
+it, so it's bounded instead, all in `tasks.py` (`create_followup`):
+
+- **One time, 15 min to 7 days ahead** (`--in` is counted in real hours, so 36h across DST stays 36h; one
+  landing in the repeated fall-back hour moves to its end, since an `at()` wall time means the first pass).
+- **At most 5 waiting, 10 created per local day;** reason ≤ 200 and prompt ≤ 2,000 characters (UTF-16, as
+  Telegram counts). Over a limit it's refused with an error pointing at `agent-tasks create` (Confirm).
+  Follow-ups don't take any of the 20 task slots, so they never block your `/at`, `/every` or a confirmed task.
+- **Owner's private chat only:** `chat_id` and `user_id` must both be allowlisted (a private chat's ID is
+  the user's), so the FYI, the Cancel button and the run's reply can't go to a chat the host names.
+- **ENABLED at once**, named `f<hex>` with `"kind": "followup"` in the target input; the owner gets
+  "⏰ Follow-up set" (Task, Next run: <local time> (in …), Reason) plus the **whole** prompt, with a Cancel button
+  (`task:del:f…`; `task:on:f…` is refused). If that message fails (Telegram error, timeout, `ok: false`),
+  the schedule is deleted again and the agent gets an error: a follow-up never runs unannounced.
+  `agent-tasks list` shows `kind: followup`.
+- **Read/check and report only** (policy): the stored prompt starts with `FOLLOWUP_PREAMBLE` (no email,
+  Drive shares, dev jobs or new tasks; suggest them instead; `NO_UPDATE` if nothing changed). ra-email and
+  ra-drive approvals still gate the risky actions whatever a run does.
+- **No chains:** the Lambda passes `kind` with the queued task, the bridge sets `RA_TASK_KIND=followup`
+  for that run (`task` for other task runs, unset in chat) and has root record it
+  ([Read-only turns](dev-jobs.md#read-only-turns)). Root signs no followup (or move) request for that run, and the Lambda
+  acts only on root-signed requests and refuses a signed `origin_kind: followup`, so invoking the Lambda directly
+  doesn't get around it. Plain `create` still works (it needs Confirm).
+- **Daily count without extra storage:** follow-ups use `ActionAfterCompletion: NONE` and cancel
+  disables them instead of deleting, so the day's ones stay in the group (by `CreationDate`). Finished ones
+  are hidden from `/tasks` and `list`, and deleted (`prune`) once created before today and either cancelled
+  or over an hour past their time (Scheduler retries delivery for up to an hour, so not sooner).
+  No new IAM permissions.
+
+**NO_UPDATE:** any scheduled run (task or follow-up) whose whole reply is `NO_UPDATE` (spaces, backticks or
+a trailing period allowed) sends nothing to Telegram; the bridge logs it (`host/lib/chat/chat_reply.py`).
+Error and limit messages are always sent.
+
+### Strict commands (no agent, works while the host is broken)
+
+`/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,
+`/cancel ID`. The Lambda parses these itself and creates the schedule already enabled, since you typed it,
+with agent `auto`. The reply shows the next run.
+
+### When a task fires
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant S as EventBridge Scheduler
+  participant L as Lambda
+  participant Q as SQS
+  participant E as EC2
+  participant B as Bridge (host)
+  participant A as Task's agent
+  participant U as You (Telegram)
+
+  S->>L: invoke {"scheduled_task": ...} (retries 2x within 1 h)
+  L->>Q: queue prompt with task id and agent
+  L->>E: start if stopped (waits out a shutdown in progress)
+  B->>Q: long poll
+  Q-->>B: task message
+  Note over B: agent "auto" → default agent now
+  B->>A: provider_chat with a fresh conversation
+  A-->>B: result
+  opt agent hit its usage limit
+    B->>A: same prompt on the chat_fallback agent (no buttons)
+  end
+  B->>U: "⏰ t1a2b · Weekdays 09:00" + result (nothing if the reply is NO_UPDATE)
+  opt run failed (❌ Not run, start_failed, timeout, provider error)
+    B--)U: email via sudo ra-email, after the Telegram message (lib/task_alerts.py, own thread, rate-limited)
+  end
+  Note over B: last-turn marker: task t1a2b finished at T
+  Note over E: host stops at T + task_idle_stop_minutes if nothing else happened (else idle_stop_minutes)
+```
+
+### Shorter idle stop after a task
+
+This is the full rule for what counts as **owner activity** (README and `host/lib/idle_stop.py` link here). The bridge keeps a small "last turn" marker
+(`~/.local/state/remote-agent/last-turn.json`, `host/lib/idle_stop.py`), written under its queue lock so the
+main thread and the worker can't overwrite each other out of order:
+
+| Event (bridge) | Marker |
+|---|---|
+| a task is queued (also a forwarded-email turn from `ra-mail archive`, id `mail-…`, or a failed job's investigation, id `jobfail-…`) | `busy` (keeps the owner's last activity: last chat, or the agent's transcript time just before) |
+| a message from the owner reaches the bridge (chat text, any command the Lambda routes to the bridge: `BRIDGE`/`BRIDGE_IF_UP` in `COMMANDS` of `terraform/modules/wake-bot/src/handler.py`, today `/new`, `/agent`, `/host`, `/usage`, `/jobs`, `/job`, `/stopjob`; a "Continue with" tap) or a chat turn ends | `chat`; while `busy`, stays `busy` and records the time |
+| a task turn ends with nothing else waiting | `task` with `finished_at` and the owner's last activity |
+| the bridge (re)starts with a `busy` marker (restart or power-off mid-task) | `chat` at that time, so a stale `human_at` isn't reused |
+
+Commands the Lambda handles alone (`LAMBDA` in `COMMANDS`: `/wake`, `/status`, `/at`, `/every`, `/tasks`,
+`/cancel`, `/deploy`, `/bill`, ...; task and deploy buttons, "Wait") never reach the bridge and don't touch the
+marker, so `/wake` right after a task doesn't keep the host on. Owner activity from before a task still gets the
+full `idle_stop_minutes`; anything after it puts the normal clock back. Transcripts
+written while a task is queued or running count as the task's, so Remote Control use only during the task
+doesn't keep the normal clock.
+
+`agentctl idle-check` (root, every 5 min) first applies the normal rule: idle since the newest of boot,
+`provider_last_activity` of the main provider **and** every `chat_fallback` provider (so a Telegram chat that
+continued on codex after a usage limit counts), the marker's owner activity (`at` of `chat`, `human_at` of
+`busy`/`task`; `idle_stop.py owner-at`), plus SSM session, dev job, active `ra-app-*` unit, `ra-sandbox run` or load meaning "now". If that doesn't stop
+the host, it asks `idle_stop.py check`: power off when the marker is `task`, the task finished after this boot, no
+transcript (main or fallback agent) was written after it (60 s grace), there's no SSM session, dev job (`jobs/ACTIVE`) or load, at
+least `task_idle_stop_minutes` passed since the task **and** `idle_stop_minutes` since the owner's last
+activity. So a chat right after the task, a second task close behind (`busy` until both ran), Remote
+Control use or a dev job all keep the normal clock. `task_idle_stop_minutes = 0` (or `idle_stop_minutes = 0`)
+turns it off. Same small race as the normal rule: a message the Lambda queues in the second before the
+poweroff waits in SQS for the next wake.
+
+### When the task's chat is gone
+
+A task delivers to the chat it was created in; `/tasks` shows it on each card (`Chat: private`, the group's
+title in quotes, kept from `getChat` when the task was created, else the id; `agent-tasks list`: `chat`). When
+Telegram refuses a send because that chat is gone or unusable (chat not found, bot kicked, not a member or
+blocked, no right to post, a group migrated to a supergroup: `telegram_api.chat_gone`), `host/lib/chat/chat_delivery.py`
+delivers it anyway. Every unattended sender that targets a stored chat id goes through it: task and follow-up
+results and their "❌ Not run" notices, failed-job investigations (and their notices), decision wake turns.
+
+```mermaid
+flowchart LR
+  send["bridge: result to the stored chat"] -->|"Telegram refuses: chat gone"| kind{"migrate_to_chat_id?"}
+  kind -->|yes| new["same message to the new supergroup"]
+  kind -->|"no (or that fails too)"| owner["owner's private chat,<br/>'↪️ Sent here: task t1a2b's chat isn't reachable (…)'"]
+  owner --> mail["task_alerts: email (⚠️ Task t1a2b: chat not reachable)"]
+  new --> rep["Lambda: task_request chat_gone"]
+  owner --> rep
+  rep -->|"getChat says migrated"| move["schedule target: new chat_id<br/>activity: move_chat done"]
+  rep -->|"getChat refuses too"| gone["activity: deliver failed (system)"]
+  rep -->|"getChat still works"| claim["activity: deliver failed (agent)"]
+```
+
+- **Owner's chat.** The message goes to the private chat of the run's user (`user_id`, an allowlisted user) with
+  one `↪️ Sent here: task t1a2b's chat isn't reachable (<Telegram's reason>).` line under its title; buttons stay.
+  The reply's conversation is parked there, so replying to it goes on as usual. When the stored chat is the
+  owner's own, there's nowhere else to go: logged only.
+- **Failure email** (tasks and follow-ups): `⚠️ Task t1a2b: chat not reachable: <summary>` (❌ when the owner's
+  chat failed too), with `Chat`, `Delivered to` and `What to do` (`/cancel t1a2b`, then create it again from
+  another chat) lines, same rate limits as other failure emails. Nothing changes the task by itself: it keeps
+  running, and its results keep coming to the private chat, until the owner cancels or moves it.
+- **Migrated group.** Telegram's answer names the new supergroup id: the message goes there (no note, no email),
+  and the Lambda rewrites the schedule's target `chat_id` (and title), so later runs go straight there.
+- **The Lambda's part.** The bridge runs as the agent user and can't write the activity log, so it reports every
+  case through the agent-tasks path (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
+  "reason"}}`, `tasks.chat_gone_request`). The host's word is only a claim: a task must deliver to that chat, and
+  Telegram's `getChat` on it decides. Only a `migrate_to_chat_id` from Telegram moves a task; a refusal is
+  recorded as `deliver failed` by `system`, a chat Telegram still knows (e.g. no right to post) as the agent's
+  report. Failed-job and decision cases are recorded under source `chat`. No new AWS permissions (the Lambda
+  already updates schedules for Confirm).
+
+### Topic groups: which chat a turn is in, moving a task
+
+The owner may use several groups (each only the owner and the bot) besides the private chat, one per topic.
+
+- **Which chat.** Every agent turn the bridge runs (chat, task, follow-up, mail, failed-job check, decision) gets a
+  `[Chat: private]` or `[Chat: group "<title>"]` line under its `[Now: …]` line (`host/lib/chat/chat_titles.py`:
+  `getChat` once per group per 6 h, cached in `~/.local/state/remote-agent/chat-titles.json`; no title: the id).
+  `lib/prompts/agent-tasks.md` tells the agent to check it before `agent-tasks create` and to suggest a better-fitting
+  group when one exists, never refusing.
+- **Which chats exist.** `agent-tasks chats` (read-only, also in read-only turns) asks the Lambda
+  (`tasks.chats_request`): the owner's private chat, every chat a task delivers to, and the groups the host has seen
+  (the bridge's state and the title cache, sent as `known`; listed only when `getChat` still answers), each with its
+  title and task count. Tasks created before titles were kept get theirs from `getChat` on every list (`with_titles`,
+  in memory: nothing is written, so a confirmed task's `active_since` doesn't move).
+- **Moving a task.** `agent-tasks move ID` sends `{"action": "move", "id", "chat_id": RA_CHAT_ID}`: the chat the
+  turn is in, set by the bridge, as for `create`; there is no argument for another chat and no fallback chat
+  (refused without `RA_CHAT_ID`, in a follow-up's run and in read-only turns). The Lambda (`tasks.move_request`)
+  refuses a task that already delivers there, a finished follow-up and a chat no allowlisted user is in
+  (`getChatMember`), then posts **⏰ Move task here?** (Task, Summary, Now delivers to) with Confirm / Cancel in
+  that chat. Nothing changes until the owner's Confirm: the Lambda checks the tap like a task Confirm (owner only,
+  the card's text re-rendered and compared, only the Confirm label, at most a day old) and moves the schedule's
+  target to the chat the tapped card is in (`retarget`, the same rewrite as a migrated group's, with the new
+  title). The agent holds the bot token, so it could copy the card into another chat the bot is in; the owner
+  would then see it there and decide there. Cancel changes nothing. Request and tap are activity events (above),
+  the request also an `agent-tasks` trace action. No new AWS permissions.
+
+If the agent hits its usage limit, the run retries on the first logged-in `chat_fallback` agent and the
+reply says so: `⏰ t1a2b · Weekdays 09:00 (claude hit its limit, ran on codex)` then `[codex] …`. If there's
+no fallback (or it's limited too), the message says the task didn't run and why. A pinned agent falls
+back the same way. `/new` never stops a task run.
+
+Guardrails: at most 20 tasks (`max_tasks`), at least 15 minutes between runs, prompts up to 4,000
+characters, one-time tasks delete themselves after running, and messages wait in the queue for up to a day.
+
+### Failure emails and the weekly report
+
+Both are plain Python on the host (no agent turn), send with one `sudo -n ra-email --subject S --body-file F`
+(to the owner, the first allowlisted address) and carry metadata only, like the traces: never a prompt or
+reply (Reason holds at most the first line of an error message, 160 characters).
+
+```mermaid
+flowchart LR
+  rt["bridge run_task"] -->|"❌ Not run / trace outcome error"| run["lib/task_alerts.py Run<br/>(thread, after the Telegram message)"]
+  run -->|"schedule, next run"| list["agent-tasks list<br/>(Lambda; else tasks-seen.json)"]
+  run -->|"≤1/task/h, ≤5/24 h"| mail["sudo ra-email → owner"]
+  run --> st["task-alerts.json<br/>failures (emailed / suppressed)"]
+  timer["remote-agent-task-report.timer<br/>Mon 08:00 America/Los_Angeles, Persistent"] --> rep["lib/tracing/task_report.py"]
+  list --> rep
+  tr["traces/turns/*.jsonl<br/>entry scheduled"] --> rep
+  st --> rep
+  rep --> mail
+```
+
+- **Failure email** (`lib/task_alerts.py`): `run_task` makes a `Run` per task/follow-up run. Every "❌ Not run"
+  path sends its Telegram notice, then calls `Run.failed()`; a turn whose trace outcome is `error`
+  (`start_failed`, `timeout`, `provider_error`, e.g. a logged-out account; `run_agent` copies the outcome into
+  the caller's trace dict) calls it after the error reply went to Telegram; a run whose chat is gone calls it
+  too (`Run.chat_gone`, see "When the task's chat is gone"). The email goes out on a daemon
+  thread, so it never delays or breaks the notice; every exception is caught and logged. Body: Task, Summary,
+  Kind (task / followup), Schedule (raw expression, plain words, time zone), Scheduled for (the last firing at
+  or before the SQS send time; for unlisted one-time tasks the queue time), Started, Agent, Account, Fallback
+  (tried? which, result), Reason, Next run, Trace ID, Host. The schedule comes from `agent-tasks list`, which also
+  refreshes the registry; when that fails, from the registry.
+- **Rate limits** (`~/.local/state/remote-agent/task-alerts.json`): one email per task per rolling hour and five
+  failure emails per rolling 24 h (ra-email's own cap is 20/day for all mail). A suppressed email is recorded
+  (`"emailed": "suppressed"`) and shown in the weekly report. The send time is recorded before ra-email runs,
+  so a hanging send can't turn into a burst.
+- **Registry** (`tasks-seen.json`): id, kind, summary, schedule, time zone, until, agent, account, `active_since`,
+  first/last seen, for every task seen in a run or a list (no prompts; dropped after 60 days unseen). One-time
+  tasks are deleted by the Scheduler after they fire and finished follow-ups are hidden from the list, so this
+  is how the report still knows them.
+- **Schedules** (`lib/task_schedule.py`): the host's only expander for `at()`, `rate()` and AWS `cron()`. The
+  Lambda's `tasks.py` lives in a different zip (the host bundle is `host/` only), so the host can't import it;
+  `tests/test_task_report.py` checks both give the same next run.
+- **Weekly report** (`lib/tracing/task_report.py`, `systemd/remote-agent-task-report.{service,timer}`, agent user):
+  Mondays 08:00 America/Los_Angeles, `Persistent=true`; right after a boot it first waits until 10 minutes of
+  uptime so tasks queued while the host was off run before it counts. Week = last Monday 00:00 to Sunday 24:00
+  in the owner's time zone. Expected runs per task: firings between `active_since` (the Lambda's
+  `LastModificationDate` of an enabled schedule, i.e. the Confirm tap, else creation; without it, the first
+  time the host saw the task) and the end of its `--until` day; a recurring task no longer listed only up to
+  when the host last saw it (cancelled); pending tasks none; `rate()` = whole intervals (shown as ≈). Runs: one
+  per trace id of `entry: scheduled` turn events (a fallback turn shares it; the last turn's outcome counts),
+  plus failure records without a trace (the agent never started). Each expected time takes the first run from
+  10 minutes before it until the next expected time (at most 24 h, the queue's retention), so a late run still
+  counts; unmatched expected times are missing. Subject `Scheduled tasks weekly: all OK` or `⚠️ N issue(s)`
+  (failed + missing); tasks with issues first. Gaps: a one-time task created and cancelled (or deleted after
+  firing without reaching the host) before the host ever listed it is invisible; a missing one-time task that
+  is no longer listed says "cancelled?" because the host can't tell.
+- Installed by `agentctl install` (`install_report_timer`, after the other units). The timer's few seconds of work
+  write no agent transcripts, so they never count as activity for idle stop.

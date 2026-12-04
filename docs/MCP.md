@@ -749,7 +749,7 @@ namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter
 
 Many sites block AWS addresses. With the home line set up and switched on, `browser_open` retries a page
 that came back `Blocked by site` **once** through a small proxy on the owner's Mac, reached over Tailscale,
-so the site sees the owner's home IP. Setup: README, [Browser home line](../README.md#browser-home-line).
+so the site sees the owner's home IP. Setup: README, [Browser home line](setup/home-line.md#browser-home-line).
 
 - **What it helps with**: blocks on the AWS address only. Live test 2026-12-02: Cloudflare, DataDome,
   PerimeterX and Reddit's CAPTCHA blocked the page again via the home line, since they react to the

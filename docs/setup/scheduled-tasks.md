@@ -1,0 +1,72 @@
+Part of the setup and usage guides. Index: [README](../../README.md).
+
+### Scheduled tasks
+
+Ask the bot in plain words, e.g. *"every weekday at 9 summarize new commits in my-vault, until
+Christmas"* or *"tomorrow at 6pm check whether CI passed"*. The agent turns that into a schedule, and you get
+a message with the parsed schedule and **Confirm / Cancel** buttons. Nothing runs until you tap Confirm.
+You can also ask *"what's scheduled?"* or *"cancel the commit summary"*.
+
+When a task is due, EventBridge Scheduler wakes the host if needed, the task's agent runs the prompt in a
+fresh conversation, and the result arrives as **⏰ ID · summary**.
+
+- **Which agent:** the default agent (`agent_provider`) at the time the task runs, unless you named one when
+  asking ("…with codex"). If it has hit its usage limit, the task runs on your `chat_fallback` agent
+  automatically and the reply says *"(claude hit its limit, ran on codex)"*; with no fallback available, you
+  get a message saying it didn't run and why.
+- **Times** are always your `timezone`, never UTC. The Confirm message shows the next run in plain local time,
+  e.g. *Next run: Tue Nov 24 20:30 PST (in 1h 2m)*, and warns with ⚠️ when a one-time task's summary says
+  "today"/"tonight"/"tomorrow" but the time is on another day. Check that line before tapping Confirm.
+
+| Command | Does |
+|---|---|
+| `/tasks` | lists tasks (active or pending confirmation) |
+| `/cancel ID` | deletes a task |
+| `/at in 2h: PROMPT` | one-time task; also `/at tomorrow 18:00: …`, `/at 2026-12-01 09:00: …` |
+| `/every weekday 09:00 until 2026-12-31: PROMPT` | recurring; also `day`, `weekend`, `mon,thu`, `hourly`, `6h` |
+
+`/at` and `/every` are handled by the Lambda alone (no agent, active right away), so they work even when
+the host is broken; they run on the default agent at run time. Times use `timezone` from `terraform.tfvars`. Limits: 20 tasks, 15 minutes between
+runs. When a task wakes the host and nothing else happens, the host stops again `task_idle_stop_minutes`
+(10) after it instead of `idle_stop_minutes` (see "Waking from your phone"), so a daily task costs about
+$0.30/month (about $1.35 with `task_idle_stop_minutes = 0`).
+
+Any agent with a `provider_chat` adapter can run tasks, and any that can run shell commands can create
+them (it gets the `agent-tasks` instructions through `RA_INSTRUCTIONS`).
+
+**Topic groups.** Besides the private chat you can use groups with just you and the bot, one per topic (learning,
+reminders, maintenance reports, dev). Each agent turn knows which chat it's in (a `[Chat: private]` or
+`[Chat: group "<title>"]` line), and `agent-tasks chats` lists the chats the bot knows with how many tasks deliver
+to each. Before scheduling, the agent suggests a better-fitting group if there is one (say "here is fine" to keep it
+here). To move a task, ask for it in the chat it should move to: the agent runs `agent-tasks move ID`, you get
+**⏰ Move task here?** with Confirm / Cancel in that chat, and only your Confirm moves it. The agent can't name
+another chat.
+
+**Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
+replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25
+09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. They're bounded instead: one time only, 15 minutes to
+7 days ahead, at most 5 waiting and 10 a day; the run may only read/check and report (no email, Drive
+shares, dev jobs or new tasks: it suggests those to you), and it can't set another follow-up (no chains).
+Over a limit the agent falls back to a normal task you confirm. Follow-ups show in `/tasks` as
+"Follow-up: …"; `/cancel ID` works too.
+
+**NO_UPDATE.** A scheduled run (follow-up or task) whose whole reply is `NO_UPDATE` sends nothing (the
+bridge logs it), so "tell me only if something changed" stays quiet. Follow-ups are told to use it; for a
+task, ask for it in plain words (*"…only message me if the price dropped"*).
+
+**Failure emails.** When a scheduled task or follow-up doesn't succeed (any **❌ Not run**: agent not
+available, usage limit with no fallback, fallback limited too; or the agent couldn't start, timed out, or
+returned an error such as a logged-out account), you also get an email after the Telegram message:
+*[remote-agent] ❌ Task t1a2b failed: Daily digest*, one `Label: value` line each for Task, Summary, Kind,
+Schedule (raw + plain words + time zone), Scheduled for, Started, Agent, Account, Fallback, Reason, Next run,
+Trace ID and Host. No prompt or reply text. At most one email per task per hour and five a day (the rest are
+counted in the weekly report); the Telegram message always goes out, even when email fails. Needs
+[Email (Gmail)](email.md#email-gmail) set up; it goes to the first allowlisted address.
+
+**Weekly report.** Mondays at 08:00 America/Los_Angeles (or at the next boot, after 10 minutes of uptime,
+if the host was stopped) `remote-agent-task-report.timer` emails *Scheduled tasks weekly: all OK* or
+*⚠️ N issue(s)*: for last Monday–Sunday, one block per task (issues first) with its schedule, agent/account,
+`expected 7 · ok 6 · failed 1 · missing 0` and the date and reason of each run that failed or never happened.
+It's plain Python over the trace files and `agent-tasks list` (no agent turn). Preview it any time:
+`python3 /opt/remote-agent/lib/tracing/task_report.py --dry-run --no-wait` (as the agent user), or send it now with
+`sudo systemctl start remote-agent-task-report.service`. Logs: `journalctl -u remote-agent-task-report`.
