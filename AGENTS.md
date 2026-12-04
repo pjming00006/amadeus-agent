@@ -137,6 +137,8 @@ host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ pac
                             on via "chromium_sandbox" (AppArmor userns profile, checked every start), egress
                             through lib/sandbox_net.py via "host_lib";
                             home_line.py: budgets + the Mac hop for a blocked page, see host/bin/ra-homeline)
+                            google-hotels/server.py: stdlib stand-in for stays' sdist-only `ratelimit`
+                            ("omit"), then stays' own stdio server
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
 host/lib/mcp_host/mcp_apparmor.py    AppArmor userns profile for a server's pinned Chromium ("chromium_sandbox"; mcp_runtime install)
