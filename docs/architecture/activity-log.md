@@ -38,6 +38,10 @@ flowchart LR
   build records its result with the full SHA, and passes it to the host as `RA_DEPLOY_SHA`, which `agentctl
   update` uses for its update / rollback events. So `merge()` and the bridge's decision lines
   (`host/lib/chat/chat_decisions.py`) fold the owner's `/deploy`, the result and a rollback into one request.
+- **In other conversations.** The same reads feed the "[Elsewhere since …]" line of every other chat
+  conversation (`host/lib/chat/chat_elsewhere.py`, [telegram.md](telegram.md#what-happened-elsewhere)): ids and
+  outcomes only. Only the agent's own request events carry their origin (`conv`, `chat`); an owner's tap carries
+  just the request id, so it's matched to its request, and owner commands and deploy results have no origin.
 - **Host half.** The root tools record through `ra_common.activity`: `from_audit()` maps `proposed`, `approved`,
   `discarded`, `expired`, `sent`/`shared`/`changed`/`pinned`/`applied`, failures and refused taps (lines about a
   whole command are left out). ra-repo records its request, discard, expiry and clone; ra-mail every mark-read,

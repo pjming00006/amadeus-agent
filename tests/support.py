@@ -254,7 +254,15 @@ _isolate_chat_files()
 def _isolate_chat_decisions():
     from chat import chat_decisions  # host/lib: any Bridge with an owner reads decisions after each poll
 
+    from chat import chat_elsewhere  # the "[Elsewhere …]" line reads dev job records
+
     chat_decisions.DONE = JOB_FAILURES / "decisions.json"
+    chat_elsewhere.JOBS_DIR = JOB_FAILURES / "jobs"
+    # Other tests' activity events end up in the shared digest: a chat turn's prompt gets no "[Elsewhere …]"
+    # line unless a test puts the real reader back (ELSEWHERE_STORED, tests/test_chat_elsewhere.py).
+    global ELSEWHERE_STORED
+    ELSEWHERE_STORED = chat_elsewhere.stored
+    chat_elsewhere.stored = lambda path: []
 
 
 _isolate_chat_decisions()

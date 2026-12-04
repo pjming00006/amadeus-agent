@@ -91,6 +91,8 @@ host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (
                             reads of the activity log, and a catch-up read before each chat turn; origin conv in the request's
                             "proposed" details) -> context lines for that conversation (chat_reactions.add_line), or
                             one rate-limited turn for --notify-agent requests / failed deploys (lib/prompts/decision-wake.md)
+host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
+                            turn, first line of a chat turn (digest fed by chat_decisions' reads + job records; ids only)
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
