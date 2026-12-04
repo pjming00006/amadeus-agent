@@ -863,12 +863,7 @@ flowchart LR
   Comments are stripped before parsing, so
   `(dkim=pass ...)` in a comment doesn't count. `show` checks Gmail's metadata first and the raw
   message's own headers again before printing anything; `mark-read` checks too. Anything else is never printed;
-  `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner> -in:sent` in the inbox (the
-  newest 100). The bot account's own sends (ra-email "Send mail as" the owner's alias) have the owner's From but
-  no `Authentication-Results`; Gmail's `SENT` label, which inbound mail never gets, marks them. They're left out
-  of the list query, and any that still turn up are skipped on that label before verification: not incoming mail,
-  so no refusal, no `ra/refused` label, no heads-up, no archive and no turn (only an `own_sent` count in the
-  run's action event). A message without `SENT` is verified as before.
+  `list` says only "N other messages ignored". `list` asks Gmail for `from:<owner>` in the inbox (the newest 100).
   Verified isn't enough for a turn: see `check_scope` under "Archive and owner's notes" below.
 - **Refusals are visible, never their content.** `list` and `archive` record each refusal in root's
   `mail-refused.json` (Gmail id, Gmail's date, a fixed reason code: `REFUSALS`) and in the run's action event
