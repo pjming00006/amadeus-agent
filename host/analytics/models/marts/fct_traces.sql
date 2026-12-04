@@ -1,6 +1,8 @@
 -- One row per request (trace_id): a Telegram chat turn, a scheduled task run (and its fallback run)
 -- or a dev job (all its dev and review turns). Events without a trace id (Remote Control, SSM shells,
--- Telegram approval taps) aren't requests and are left out.
+-- Telegram approval taps) aren't requests and are left out, and so are traces with only the bridge's or
+-- runners' housekeeping actions (stg_actions.counts_as_request false: an overview refresh, a PR scan);
+-- on a trace that is a request, those count in its actions.
 --   outcome: the last turn's outcome; no_turn when only actions or tool calls were recorded (a turn
 --            still running, or its event lost).
 --   duration_ms: summed wall time of the trace's turns (what the caller waited).
@@ -19,7 +21,7 @@ tools as (
 
 trace_ids as (
   select trace_id, event_at, event_date from turns
-  union all select trace_id, event_at, event_date from actions
+  union all select trace_id, event_at, event_date from actions where counts_as_request
   union all select trace_id, event_at, event_date from tools
 ),
 

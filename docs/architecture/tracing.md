@@ -38,8 +38,8 @@ offset, to the millisecond. All of them are on the persistent EBS volume, create
 
 | Directory | Owner | Written by | Holds |
 |---|---|---|---|
-| `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, tg-send, agent-tasks (agent user) | `turn` events; tg-send's, agent-tasks' and `/devchat`'s `action` events (`writer: "agent"`) |
-| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
+| `/srv/agent/traces/turns/` | agent, 0755 | bridge, task runner, dev-job runner, PR sync/validate, tg-send, agent-tasks, the pre-push guard (agent user) | `turn` events; the agent side's `action` events (`writer: "agent"`): tg-send, agent-tasks, the bridge's commands and housekeeping, the dev-job runner, PR sync/validate, refused pushes (list below) |
+| `/srv/agent/traces/actions/` | root:root 0755, files 0644 | ra-email, ra-mail, ra-drive, ra-calendar, ra-repo, ra-app, ra-github, ra-turn, ra-homeline (root) | `action` events (`writer: "root"`): the agent can read them but not forge, edit or delete them |
 | `/srv/agent/traces/tools/` | agent, 0755 | Claude's tool hook, Codex's stream tracer (agent user) | `tool` events, one per tool call (denied and unfinished ones too); `.pending/` holds Claude's start markers |
 | `/srv/agent/traces/warehouse/` | agent, 0755 | `agentctl traces build` (agent user) | `warehouse.duckdb` + dbt `target/`, `logs/`: derived tables, rebuilt from the JSONL each run, not pruned (see "Analytics") |
 
@@ -63,7 +63,7 @@ root-only, as before.
 | Field | Meaning |
 |---|---|
 | `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
-| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `jobfail` (failed dev job's investigation) \| `dev_job` |
+| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `jobfail` (failed dev job's investigation) \| `decision` (a turn the owner's decision on a `--notify-agent` request or a failed deploy wakes, `lib/chat/chat_decisions.py`) \| `dev_job` |
 | `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
 | `task_id`, `job_id` | the scheduled task's or dev job's id; null otherwise |
 | `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
@@ -79,8 +79,9 @@ root-only, as before.
 The provider.sh maps its CLI's output to these keys in an optional `"metrics"` object on the `provider_chat` line
 (`claude_chat_json`, `codex_parse`), so the callers stay provider-neutral. A dev-job or chat turn whose line has `"limited": true` is `limited`.
 
-**Action event** (`type: "action"`), one per root-tool run (and per tg-send, per `agent-tasks` run, and per
-`/devchat here|off` and `/overview` refresh or toggle the bridge carries out):
+**Action event** (`type: "action"`), one per root-tool run (in `actions/`), and one per agent-side side effect or
+bridge/runner step (in `turns/`: tg-send, `agent-tasks`, the bridge's commands and housekeeping, the dev-job
+runner, PR sync/validate, the pre-push guard):
 `{v, ts, trace_id, type, writer: root|agent, tool, action, outcome, reason, meta}`.
 
 - `action`: `email.send`, `email.propose`, `email.discard`, `email.sendas`, `email.approval` (a refused tap),
@@ -112,6 +113,27 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   `grant` / `widen` / `pause` / `resume` / `overlap` / `early_conflict`; meta counts and job ids only, never globs or
   file names: [dev-jobs](dev-jobs.md)) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
   `error`/`no_verdict`) (tool `dev_job`).
+  More root actions (`actions/`): `calendar.calendars`, `calendar.agenda`, `calendar.show`, `calendar.find`,
+  `calendar.free`, `calendar.add_request`, `calendar.move_request`, `calendar.delete_request`,
+  `calendar.approval` (a refused tap), `calendar.add` / `calendar.move` / `calendar.delete` (an approved change
+  carried out), `calendar.discard` (ra-calendar); `app.status`, `app.run`, `app.update_request`, `app.put_file`,
+  `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
+  `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.compare`
+  (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job` (ra-turn); `homeline.on`,
+  `homeline.off`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
+  `homeline.setup`, `homeline.install` (ra-homeline). `mail.archive` (root's 2-minute timer) is written only
+  for a run that did something, like its `mail.log` line.
+  More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
+  refused `off` / `bad_event`) and `decision.catch_up` (the read of the activity log before a chat turn; `error`
+  on a timeout) (tool `bridge`); `elsewhere.digest` (tool `bridge`: the "[Elsewhere since …]" line, meta
+  `items`, `more` counts); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
+  or group; meta `group`, `emoji` and `emoji_before` (how many emoji now and before), `kept`, `removed`; reason
+  `not_kept` (not an indexed message, or it cancelled a pending one) or `unknown_chat`; refused `not_owner`;
+  never the emoji or the message's text); `pr_sync.scan`, `pr_sync.rescan`, `pr_sync.sync`, `pr_sync.ignore`
+  (tool `pr_sync`: the conflict scan and the Sync / Ignore taps, [dev-jobs](dev-jobs.md)); `pr_validate.run`,
+  `pr_validate.wait`, `pr_validate.status`, `pr_validate.notify` (tool `pr_validate`); `git.push_refused` (tool
+  `git`: the pre-push guard refused a push to main/master; reason `protected_branch`, the caller's
+  `RA_TRACE_ID`, no ref or branch names; written with `tracing.py action`, best effort).
 - `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
   `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
   `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
@@ -123,7 +145,8 @@ The provider.sh maps its CLI's output to these keys in an optional `"metrics"` o
   (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`; agent-tasks: `task` (id), `tasks`, `chats` (counts);
-  devchat: `replaced`, `old`/`new` (migrated); dev_job: `job_id`, `round`, `attempt`, `exit_code`, `duration_ms` (check), `source`,
+  devchat: `replaced`, `old`/`new` (migrated); chat.reaction: `group`, `emoji`, `emoji_before`, `kept`,
+  `removed` (counts and flags); dev_job: `job_id`, `round`, `attempt`, `exit_code`, `duration_ms` (check), `source`,
   `verdict` (verdict).
 
 **Tool event** (`type: "tool"`), one per tool call, in `tools/`: finished, denied, or given up on:
@@ -187,7 +210,7 @@ A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl
 ```mermaid
 flowchart LR
   turns["turns/*.jsonl"] --> st["stg_turns"]
-  turns --> sa["stg_actions<br/>(tg-send's, writer agent)"]
+  turns --> sa["stg_actions<br/>(the agent's own families, writer agent)"]
   actions["actions/*.jsonl"] --> sa
   tools["tools/*.jsonl"] --> sc["stg_tool_calls"]
   st --> f["fct_traces<br/>one row per trace_id"]
@@ -206,12 +229,19 @@ flowchart LR
   `event_date` is the local (America/Los_Angeles) date from `ts`, the same as the file name. Codex's
   `input_tokens` lose the cache reads they include, so `input_tokens` means the same for both CLIs (the
   "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
-  tg-send events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
-  contributes only tg-send's own `tg.*` actions, so a line the agent writes there (an `email.send` claiming
-  `writer: "root"`) counts nowhere: root action numbers come only from the root-owned `actions/`. Rows
+  agent's action events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
+  contributes only actions whose family is on an explicit list of agent families (`agent_action_families()`
+  in `macros/action_families.sql`: `tg`, `tasks`, `chats`, `devchat`, `overview`, `chat`, `bridge`, `elsewhere`,
+  `decision`, `dev_job`, `pr_validate`, `pr_sync`, `git`; a test checks it against the code's `write_action`
+  calls), so a line the agent writes there in a root tool's family (an `email.send`, a `turn.begin`, whatever
+  its `writer` claims) counts nowhere: root action numbers come only from the root-owned `actions/`.
+  `counts_as_request` is true for root actions and the agent's own side effects (`tg`, `tasks`), false for
+  the bridge's and runners' housekeeping. Rows
   without a parsable `ts` or their key fields (provider/outcome, action/outcome) are dropped in staging, so one
   bad line in an agent-writable file can't stop the marts from building.
-- **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none): entry,
+- **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none) that has a
+  turn, a tool call or a `counts_as_request` action (a trace with only housekeeping actions, e.g. an overview
+  refresh or a PR scan with its own new id, isn't a request; on a request's trace they count): entry,
   first provider, turns, summed cost and tokens, `duration_ms` (summed turn wall time), tool calls and
   failures, action counts (`action_counts` map, emails sent / waiting for approval, refused, failed),
   `outcome` = the last turn's (`no_turn` if only actions or tools were seen, e.g. a job still running),

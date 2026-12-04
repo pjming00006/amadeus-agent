@@ -172,6 +172,8 @@ class BridgeReactionTest(unittest.TestCase):
         for k, v in patches.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
+        self.addCleanup(os.environ.__setitem__, "RA_TRACES", os.environ["RA_TRACES"])
+        os.environ["RA_TRACES"] = str(pathlib.Path(self.tmp.name) / "traces")  # this test's own trace events
         self.tg = FakeTelegram(ids=True)
         self.state = {}
         self.sqs = support.SQSDeletes()
@@ -261,6 +263,39 @@ class BridgeReactionTest(unittest.TestCase):
         self.say("group again", chat=-100)
         self.assertIn('[owner reacted 👍 to your message from', self.calls[-1])
         self.assertTrue(self.calls[-1].endswith("group again"))
+
+    def traced(self):
+        """The reactions' trace events (bridge actions in turns/)."""
+        events = []
+        for f in (pathlib.Path(self.tmp.name) / "traces" / "turns").glob("*.jsonl"):
+            events += [json.loads(x) for x in f.read_text().splitlines()]
+        return [e for e in events if e.get("action") == "chat.reaction"]
+
+    def test_every_reaction_is_traced_with_counts_only(self):
+        """Group reactions used to reach only bridge.log: each one is an action event, never its emoji."""
+        group_reply = self.say("group topic", chat=-100)
+        self.react(group_reply, ["👍", "🔥"], chat=-100)
+        self.react(group_reply, [], old=["👍", "🔥"], chat=-100)
+        self.react(5, ["👍"], chat=-555)
+        self.react(group_reply, ["👍"], user="7", chat=-100)
+        events = self.traced()
+        self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in events], [
+            ("ok", None, {"group": True, "emoji": 2, "emoji_before": 0, "kept": True, "removed": False}),
+            ("ok", "not_kept", {"group": True, "emoji": 0, "emoji_before": 2, "kept": False, "removed": False}),
+            ("ok", "unknown_chat", {"group": True, "emoji": 1, "emoji_before": 0, "kept": False, "removed": False}),
+            ("refused", "not_owner", {"group": True, "emoji": 1, "emoji_before": 0}),
+        ])
+        for e in events:
+            self.assertEqual((e["type"], e["writer"], e["tool"]), ("action", "agent", "bridge"))
+            self.assertRegex(e["trace_id"], r"^t_[0-9a-f]+$")
+            self.assertNotIn("👍", json.dumps(e, ensure_ascii=False))
+            self.assertNotIn("group topic", json.dumps(e, ensure_ascii=False))
+
+    def test_a_private_reaction_is_traced_too(self):
+        reply = self.say("book it")
+        self.react(reply, ["👍"])
+        [e] = self.traced()
+        self.assertEqual(e["meta"], {"group": False, "emoji": 1, "emoji_before": 0, "kept": True, "removed": False})
 
     def test_a_group_the_bridge_does_not_know_keeps_nothing(self):
         self.react(5, ["👍"], chat=-555)

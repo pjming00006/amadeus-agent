@@ -238,7 +238,7 @@ def metrics(days=7, today=None, con=None):
         where event_date between ? and ? group by tool_name order by n desc, tool_name limit 5""", p)]
     m["action_counts"] = [[r["action"], int(r["n"])] for r in _rows(con, """
         select action, count(*) as n from staging.stg_actions where event_date between ? and ?
-        group by action order by n desc, action""", p)]
+        group by action order by n desc, action limit 10""", p)]  # the bridge's housekeeping adds many kinds
     top = _rows(con, f"select metric_date, cost_usd, traces from {mart} order by cost_usd desc, metric_date limit 1", p)
     m["costliest_day"] = ({"date": top[0]["metric_date"].isoformat(), "cost_usd": float(top[0]["cost_usd"]),
                            "traces": int(top[0]["traces"])} if top and top[0]["cost_usd"] else None)

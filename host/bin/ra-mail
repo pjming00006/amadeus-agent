@@ -2369,11 +2369,13 @@ def cmd_archive(now=None):
                marked_read=len(archived) - unread_failed, failed=bool(error),
                turns={k: sum(e["meta"]["turn"] == k for e in entries.values())
                       for k in {e["meta"]["turn"] for e in entries.values()}})
-    if not archive_run_empty(run):  # an empty run every 2 min would only be noise in mail.log
+    if archive_run_empty(run):  # an empty run every 2 min would only be noise in mail.log and the traces
+        TRACE.pop("action", None)  # trace_write writes nothing without an action
+    else:
         log_event("archive", **run)
-    trace(archived=len(result["done"]), ignored=ignored, errors=len(errors), turn=bool(turn), noted=len(noted),
-          no_turn=len(no_turn), own_sent=sent,
-          backfill=backfill, rechecked=rechecked, alerts=len(alerted), labeled=labeled, unlabeled=unlabeled)
+        trace(archived=len(result["done"]), ignored=ignored, errors=len(errors), turn=bool(turn), noted=len(noted),
+              no_turn=len(no_turn), own_sent=sent, backfill=backfill, rechecked=rechecked, alerts=len(alerted),
+              labeled=labeled, unlabeled=unlabeled)
     n = len(result["done"])
     out = [f"Archived {n} email{'s' * (n != 1)} to {os.path.join(ident[3], 'mail', 'archive')}/"
            + (f"; agent turn queued for {len(noted)} with a note" if turn else "") + "."]
