@@ -6,6 +6,7 @@ security boundary (README "Giving the agent repos").
 Run: make test   (or: python -m unittest discover -s tests)
 """
 
+import json
 import os
 import pathlib
 import re
@@ -43,9 +44,10 @@ def line(remote_ref, local_ref=None, local_sha=SHA):
     return f"{local_ref or remote_ref} {local_sha} {remote_ref} {ZERO}\n"
 
 
-def run_hook(stdin, hook=HOOK):
+def run_hook(stdin, hook=HOOK, **env):
+    """The hook with this repo's host/lib as its tracer (not the host's installed copy)."""
     return subprocess.run([str(hook), "origin", "git@github.com:o/r.git"], input=stdin, capture_output=True,
-                          text=True)
+                          text=True, env={**os.environ, "RA_LIB": str(ROOT / "host/lib"), **env})
 
 
 def git(cwd, *args, check=True):
@@ -61,6 +63,36 @@ class HookTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(f"refusing to push to {ref[11:]}", r.stderr)
                 self.assertIn("agent/*", r.stderr)
+
+    @NEEDS
+    def test_a_refusal_is_traced_with_the_callers_trace_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = run_hook(line("refs/heads/main"), RA_TRACES=d, RA_TRACE_ID="t_0123456789abcdef")
+            self.assertEqual(r.returncode, 1)
+            [f] = pathlib.Path(d, "turns").glob("*.jsonl")
+            [event] = [json.loads(x) for x in f.read_text().splitlines()]
+            self.assertEqual({k: event[k] for k in ("trace_id", "type", "writer", "tool", "action", "outcome",
+                                                    "reason", "meta")},
+                             {"trace_id": "t_0123456789abcdef", "type": "action", "writer": "agent", "tool": "git",
+                              "action": "git.push_refused", "outcome": "refused", "reason": "protected_branch",
+                              "meta": {}})
+            self.assertNotIn("main", f.read_text().replace("git.push_refused", ""), "no ref names")
+            # an allowed push writes nothing
+            self.assertEqual(run_hook(line("refs/heads/agent/x"), RA_TRACES=d).returncode, 0)
+            self.assertEqual(len(f.read_text().splitlines()), 1)
+
+    @NEEDS
+    def test_a_missing_or_failing_tracer_never_changes_the_decision(self):
+        with tempfile.TemporaryDirectory() as d:
+            broken = pathlib.Path(d, "lib/tracing")
+            broken.mkdir(parents=True)
+            (broken / "tracing.py").write_text("import sys\nsys.stdin.read()\nsys.exit(5)\n")
+            for lib in (pathlib.Path(d, "lib"), pathlib.Path(d, "nowhere")):
+                with self.subTest(lib=lib):
+                    r = run_hook(line("refs/heads/agent/x") + line("refs/heads/main"), RA_LIB=str(lib))
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn("refusing to push to main", r.stderr)
+                    self.assertEqual(run_hook(line("refs/heads/agent/x"), RA_LIB=str(lib)).returncode, 0)
 
     @NEEDS
     def test_refuses_deleting_main(self):

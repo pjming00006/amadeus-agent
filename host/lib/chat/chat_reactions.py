@@ -28,6 +28,7 @@ from datetime import datetime
 
 from chat import conversations
 import host_config  # same directory
+from tracing import tracing
 
 log = host_config.log
 
@@ -141,16 +142,23 @@ def with_lines(text, lines):
 def receive(bridge, body, save):
     """Main thread: a queued reaction (the SQS message is already deleted). Only the owner's count; a chat
     the bridge doesn't know yet has nothing to react to."""
+    reaction = body.get("reaction") if isinstance(body.get("reaction"), dict) else {}
+    # the trace: counts and flags only, never the emoji or the message's text
+    meta = {"group": str(body.get("chat_id") or "").startswith("-"), "emoji": len(labels(reaction.get("emoji"))),
+            "emoji_before": len(labels(reaction.get("old")))}
     if str(body.get("user_id")) not in bridge.allowed:
         log(f"ignored reaction from user {body.get('user_id')}")
+        tracing.write_action("bridge", "chat.reaction", "refused", "not_owner", tracing.new_trace_id(), **meta)
         return
     with bridge.lock:
         chat = bridge.state.get(str(body.get("chat_id")))
-        kept = note(chat, body.get("reaction")) if chat is not None else None
+        kept = note(chat, reaction) if chat is not None else None
         save(bridge.state)
-    mid = (body.get("reaction") or {}).get("message_id")
-    log(f"chat {body.get('chat_id')}: reaction to message {mid} "
+    log(f"chat {body.get('chat_id')}: reaction to message {reaction.get('message_id')} "
         f"{'kept for conversation ' + kept['conv_id'] if kept else 'not kept'}")
+    reason = None if kept else ("unknown_chat" if chat is None else "not_kept")
+    tracing.write_action("bridge", "chat.reaction", "ok", reason, tracing.new_trace_id(), kept=bool(kept),
+                         removed=bool(kept and kept["removed"]), **meta)
 
 
 def for_turn(state, key, turn, text, tz, save):
