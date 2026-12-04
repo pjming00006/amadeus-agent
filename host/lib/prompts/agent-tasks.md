@@ -378,9 +378,11 @@ secrets are never in your reach: `sudo ra-app` runs them as their own user from 
 - `sudo ra-app APP put-file NAME --file PATH`: hand the app one of its declared input files (e.g. a review
   plan JSON). The file is read with your own permissions. Use `--file` (one plain command; a `< PATH` redirect
   also works where the shell allows it, but not in every sandbox).
-- `sudo ra-app APP update`: after you pushed to the app's repo, this proposes the new commit to the owner
-  (commit list + diffstat). Until they approve it, the app keeps running the old commit. Say so when you
-  hand over a change.
+- `sudo ra-app APP update --summary "..." [--summary "..."]`: after you pushed to the app's repo, this proposes the
+  new commit to the owner (merged PR titles, checked warnings, size, a link to the diff). Always pass a short
+  `--summary` of what changed and why, in plain words: 1-3 lines, one per `--summary`, under about 400
+  characters in all, no newlines. The card shows it as your summary, not checked by the system, so keep it
+  factual. Until the owner approves, the app keeps running the old commit. Say so when you hand over a change.
 - `sudo ra-app --notify-agent APP VERB|update ...` (the flag first): once the owner decides and the step ran,
   you get a turn in this conversation with the outcome, e.g. to report what the apply did. Without it, the
   outcome only shows up at your next message here.
