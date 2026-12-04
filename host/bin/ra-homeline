@@ -8,19 +8,23 @@
                                      "Open … via the home line?" request (the chat bridge runs this)
   ra-homeline --spool                the browser's outbox: uses -> the owner's activity log, approval requests ->
                                      Telegram (root only: systemd/remote-agent-home-line.path runs it)
+  ra-homeline --spool-laptop         the laptop browser's outbox: calls -> trace events, sessions -> trace events
+                                     + the activity log (root only: systemd/remote-agent-laptop-browser.path)
   ra-homeline --transfer-key         owner only: this host's Diffie-Hellman public value (make home-line-setup)
   ra-homeline --setup PEER MAC_IP PORT SEALED|-
                                      owner only: store the home line's config and the Tailscale auth key
                                      (make home-line-setup, over SSM; the token and key never cross in the clear)
   ra-homeline --install              owner only (agentctl install): join the tailnet with a stored auth key, give
                                      the browser its config (systemd credential + a drop-in that allows the
-                                     Mac's address), restart the browser when that changed
+                                     Mac's address), restart the browser when that changed; the same for the
+                                     laptop browser (ra-mcp@laptop-browser, the Mac's agent Chrome daemon)
 
 `agentctl install` copies this file to /usr/local/bin/ra-homeline (root:root, 755) and lets the agent user run
 exactly that path as root (sudoers). Files:
   /srv/agent/secrets/home-line/ (root 0700): config.json (the Mac's Tailscale address and port, the proxy token,
-      derived from the Diffie-Hellman key; this host's Tailscale address), browser.json (what the browser gets,
-      via LoadCredential), tailscale-auth-key (until the host joined), transfer.json (this host's DH key),
+      derived from the Diffie-Hellman key; this host's Tailscale address; the laptop browser's own token, derived
+      the same way), browser.json (what the browser gets, via LoadCredential), laptop-browser.json (what the
+      laptop browser gets: the Mac's address, the agent Chrome daemon's port and token), tailscale-auth-key (until the host joined), transfer.json (this host's DH key),
       pending/ (approval requests), proposed.json (rate slot), switch-nonces.json, homeline.log (audit, JSON
       lines; its events also go to the owner's activity log)
   /var/lib/ra-homeline/ (root 0755, files 0644: the browser reads them, nobody else writes them):
@@ -123,7 +127,7 @@ from ra_common import Failed, Refused  # noqa: E402
 from ra_common import activity, approval, files, sealed  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
-from ra_common.trace import TRACE, trace, trace_reason, trace_write  # noqa: E402
+from ra_common.trace import TRACE, TRACE_DOMAIN, trace, trace_reason, trace_write  # noqa: E402
 
 SECRETS_DIR = "/srv/agent/secrets"
 PUBLIC_DIR = "/var/lib/ra-homeline"
@@ -142,6 +146,19 @@ SWITCH_DOMAIN = "ra-homeline-switch/v1"
 OPEN_DOMAIN = "ra-homeline-open/v1"
 SETUP_DOMAIN = b"ra-homeline-setup/v1"
 TOKEN_PURPOSE = "home-proxy-token"         # the laptop derives the same (scripts/home-line-setup.sh)
+# The laptop browser (docs/architecture/laptop-browser.md): host/mcp/servers/laptop-browser, as its own user,
+# talks to the agent Chrome daemon on the Mac (laptop/agent-browser) with a second token from the same key.
+LAPTOP_TOKEN_PURPOSE = "agent-browser-token"
+LAPTOP_PORT = 8788                         # agent_browser.py configure's default
+LAPTOP_STATE = "/var/lib/ra-mcp/laptop-browser"
+LAPTOP_OUTBOX = "laptop-outbox"            # laptop_core.OUTBOX_NAME
+LAPTOP_USER = "ra-mcp-laptop-browser"
+LAPTOP_UNIT = "ra-mcp@laptop-browser.service"
+LAPTOP_DROPIN = "/etc/systemd/system/ra-mcp@laptop-browser.service.d/60-laptop.conf"
+LAPTOP_SPOOL_NAME = re.compile(r"(call|session)-([0-9a-f]{12})\.json")
+LAPTOP_TOOLS = ("laptop_open", "laptop_read", "laptop_links", "laptop_click", "laptop_type", "laptop_screenshot",
+                "laptop_close")
+LAPTOP_RESULTS = ("ok", "blocked", "refused", "offline", "busy", "error", "not_setup")
 AUTH_LABEL = "tailscale-auth-key"
 ACTIONS = ("approve", "discard")
 REQUEST_TTL = 3600                         # an approval request not tapped by then is dropped
@@ -231,7 +248,8 @@ def need_owner(what):
 
 # The audit-log events that become activity (activity.from_audit): the usual approval ones (an "open" request)
 # plus the switch and the browser's reported uses.
-HOMELINE_EVENTS = dict(activity.AUDIT_EVENTS, switched=(None, "done", None), used=("open", None, "agent"))
+HOMELINE_EVENTS = dict(activity.AUDIT_EVENTS, switched=(None, "done", None), used=("open", None, "agent"),
+                       **{"laptop-session": ("laptop-session", None, "agent")})
 
 
 def log_event(kind, actor=None, ev_outcome=None, subject=None, details=None, **extra):
@@ -590,23 +608,21 @@ def record_use(ev, eid):
               by="browser", id=eid, host=host, how=how, result=result, request=req, day_count=count)
 
 
-def cmd_spool(base=None, uid=None):
-    """Handle the browser's outbox, then empty it (every file goes, handled or not)."""
-    need_owner("--spool")
-    d = os.path.join(base or BROWSER_STATE, OUTBOX_NAME)
-    uid = browser_uid() if uid is None else uid
+def drain_outbox(d, uid, name_re, handle, what):
+    """Handle an unprivileged server's outbox d (its user's directory), then empty it: every file goes, handled or
+    not. handle(kind, event, id). Returns (handled, dropped)."""
     try:
         st = os.lstat(d)
     except FileNotFoundError:
-        return "outbox empty", {"handled": 0}
+        return 0, 0
     if not stat.S_ISDIR(st.st_mode) or uid is None or st.st_uid != uid:
-        raise Failed(f"{d} isn't the browser's directory")
+        raise Failed(f"{d} isn't the {what}'s directory")
     dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     handled = dropped = 0
     try:
         names = sorted(os.listdir(dfd))
         for i, name in enumerate(names):
-            m = SPOOL_NAME.fullmatch(name)
+            m = name_re.fullmatch(name)
             ev = read_spooled(dfd, name, uid) if m and i < MAX_SPOOL else None
             try:
                 os.unlink(name, dir_fd=dfd)
@@ -616,18 +632,96 @@ def cmd_spool(base=None, uid=None):
                 dropped += 1
                 continue
             try:
-                if m[1] == "use":
-                    record_use(ev, m[2])
-                else:
-                    propose(ev.get("url"), m[2], time.time())
+                handle(m[1], ev, m[2])
                 handled += 1
             except (Refused, Failed, OSError) as e:
                 dropped += 1
                 outcome("spool-refused", reason=str(e), kind=m[1])
     finally:
         os.close(dfd)
+    return handled, dropped
+
+
+def cmd_spool(base=None, uid=None):
+    """Handle the browser's outbox, then empty it (every file goes, handled or not)."""
+    need_owner("--spool")
+
+    def handle(kind, ev, eid):
+        if kind == "use":
+            record_use(ev, eid)
+        else:
+            propose(ev.get("url"), eid, time.time())
+    handled, dropped = drain_outbox(os.path.join(base or BROWSER_STATE, OUTBOX_NAME),
+                                    browser_uid() if uid is None else uid, SPOOL_NAME, handle, "browser")
     trace("homeline.spool", handled=handled, dropped=dropped)
     return f"outbox: {handled} handled, {dropped} dropped", {"handled": handled, "dropped": dropped}
+
+
+# ---- the laptop browser's outbox (metadata only: tool, site, result, counts) ---------------------
+
+def laptop_uid():
+    try:
+        return pwd.getpwnam(LAPTOP_USER).pw_uid
+    except KeyError:
+        return None
+
+
+def trace_event(action, ev_outcome, **meta):
+    """One more action event in this run (besides the run's own): a reported laptop-browser call or session."""
+    saved = {k: dict(v) if isinstance(v, dict) else v for k, v in TRACE.items()}
+    TRACE.clear()
+    trace(action, ev_outcome, **meta)
+    trace_write("ra-homeline", 0)
+    TRACE.clear()
+    TRACE.update(saved)
+
+
+def site_name(value):
+    """A host name the laptop browser reported, if it looks like one (anything else is dropped)."""
+    text = value.lower().rstrip(".") if isinstance(value, str) else ""
+    return text if TRACE_DOMAIN.fullmatch(text) else None
+
+
+def record_laptop(kind, ev, eid):
+    """One laptop-browser event: a call -> a trace event; a session start/end -> a trace event and an activity
+    line. Only fixed values, counts and host names get through."""
+    if kind == "call":
+        tool = ev.get("tool") if ev.get("tool") in LAPTOP_TOOLS else "unknown"
+        result = ev.get("outcome") if ev.get("outcome") in LAPTOP_RESULTS else "error"
+        trace_event("laptop_browser.call", "ok" if result == "ok" else "refused" if result in ("refused", "busy")
+                    else "error", tool=tool, domain=site_name(ev.get("domain")), level="laptop", result=result,
+                    reported_by="laptop-browser")
+        return
+    phase = ev.get("phase") if ev.get("phase") in ("start", "end") else None
+    if phase is None:
+        raise Refused("a session event without a phase")
+
+    def count(k):
+        return ev.get(k) if type(ev.get(k)) is int and 0 <= ev.get(k) < 100000 else 0
+    raw = ev.get("sites") if isinstance(ev.get("sites"), list) else []
+    sites = sorted({s for s in (site_name(x) for x in raw[:50]) if s})[:10]
+    counts = {k: count(k) for k in ("opens", "calls", "blocked", "refused", "seconds")}
+    trace_event("laptop_browser.session", "ok", phase=phase, sites=sites, **counts)
+    if phase == "start":
+        subject = "laptop browser session started (reported by the laptop browser)"
+    else:
+        on = f" on {', '.join(sites[:3])}" + (" …" if len(sites) > 3 else "") if sites else ""
+        subject = (f"laptop browser session: {counts['opens']} page(s){on}, {counts['calls']} calls "
+                   "(reported by the laptop browser)")
+    sid = ev.get("id") if isinstance(ev.get("id"), str) and re.fullmatch(r"[0-9a-f]{12}", ev["id"]) else eid
+    log_event("laptop-session", actor="agent", ev_outcome="started" if phase == "start" else "done",
+              subject=subject, details={"phase": phase, "sites": sites, "reported_by": "laptop-browser", **counts},
+              by="laptop-browser", id=sid, phase=phase, sites=sites, **counts)
+
+
+def cmd_spool_laptop(base=None, uid=None):
+    """Handle the laptop browser's outbox, then empty it."""
+    need_owner("--spool-laptop")
+    handled, dropped = drain_outbox(os.path.join(base or LAPTOP_STATE, LAPTOP_OUTBOX),
+                                    laptop_uid() if uid is None else uid, LAPTOP_SPOOL_NAME, record_laptop,
+                                    "laptop browser")
+    trace("homeline.spool_laptop", handled=handled, dropped=dropped)
+    return f"laptop outbox: {handled} handled, {dropped} dropped", {"handled": handled, "dropped": dropped}
 
 
 # ---- status --------------------------------------------------------------------------------------
@@ -664,6 +758,9 @@ def cmd_status():
     else:
         lines.append(f"Set up: yes (Mac {cfg['address']}:{cfg['port']})")
         lines.append(f"Mac proxy: {'reachable' if reachable(cfg) else 'offline'}")
+        lc = laptop_config(cfg)
+        lines.append(f"Laptop browser: {'reachable' if reachable(lc) else 'offline'} (Mac {lc['address']}:{lc['port']})"
+                     if lc else "Laptop browser: not paired (rerun make home-line-setup on the laptop)")
     n, day = budget_today()
     today = datetime.datetime.now(zone()).strftime("%Y-%m-%d")
     lines.append(f"Today: {n if day == today else 0} of {PER_DAY} automatic opens")
@@ -705,7 +802,8 @@ def cmd_setup(peer, mac, port, blob):
     token = sealed.derive(key, TOKEN_PURPOSE)
     old = read_json(path("config.json"), {}) or {}
     cfg = {"v": 1, "address": address, "port": int(port), "token": token, "set": int(time.time()),
-           "host_address": old.get("host_address") if isinstance(old, dict) else None}
+           "host_address": old.get("host_address") if isinstance(old, dict) else None,
+           "laptop_port": LAPTOP_PORT, "laptop_token": sealed.derive(key, LAPTOP_TOKEN_PURPOSE)}
     if blob != "-":
         auth = sealed.open_sealed(key, SETUP_DOMAIN, AUTH_LABEL, blob).decode("utf-8", "replace").strip()
         if not re.fullmatch(r"tskey-[A-Za-z0-9_-]{10,200}", auth):
@@ -755,12 +853,43 @@ def join_tailnet():
     return ip, "joined" if ip else "joined, but no Tailscale IPv4 address yet"
 
 
-def dropin_text(cfg):
-    """ra-mcp@browser only: its credential (systemd lets just the unit's own user, ra-mcp-browser, read it) and
-    the one tailnet address the template's IPAddressDeny= lets through (IPAddressAllow= wins)."""
+def dropin_text(cfg, credential="home-line", source="browser.json"):
+    """One server's unit only (ra-mcp@browser; ra-mcp@laptop-browser with credential/source): its credential
+    (systemd lets just the unit's own user read it) and the one tailnet address the template's IPAddressDeny=
+    lets through (IPAddressAllow= wins)."""
     return (f"# Written by ra-homeline --install (the home line, docs/MCP.md); changes are overwritten.\n"
-            f"[Service]\nLoadCredential=home-line:{path('browser.json')}\n"
+            f"[Service]\nLoadCredential={credential}:{path(source)}\n"
             f"IPAddressAllow={cfg['address']}/{32 if '.' in cfg['address'] else 128}\n")
+
+
+def laptop_config(cfg):
+    """The laptop browser's view of config.json ({"address", "port", "token"}), or None before a setup that
+    derived its token (an older pairing: rerun make home-line-setup)."""
+    if not cfg or not isinstance(cfg.get("laptop_token"), str) or len(cfg["laptop_token"]) < 32:
+        return None
+    port = cfg.get("laptop_port") if type(cfg.get("laptop_port")) is int else LAPTOP_PORT
+    return {"address": cfg["address"], "port": port, "token": cfg["laptop_token"]}
+
+
+def install_laptop(cfg):
+    """Give ra-mcp@laptop-browser its credential and drop-in (or take them away); restart it when that changed
+    (try-restart: only if it runs, i.e. its server.json is enabled). Returns whether anything changed."""
+    lc = laptop_config(cfg)
+    changed = False
+    if lc is None:
+        for p in (LAPTOP_DROPIN, path("laptop-browser.json")):
+            if os.path.lexists(p):
+                os.unlink(p)
+                changed = True
+    else:
+        creds = json.dumps(dict(lc, tz=TZ_NAME))
+        changed = write_if_changed(path("laptop-browser.json"), creds, 0o600, private=True)
+        changed = write_if_changed(LAPTOP_DROPIN, dropin_text(lc, "laptop-browser", "laptop-browser.json"),
+                                   0o644) or changed
+    if changed:
+        systemctl("daemon-reload")
+        systemctl("try-restart", LAPTOP_UNIT)
+    return changed
 
 
 def write_if_changed(p, text, mode, private=False):
@@ -795,6 +924,7 @@ def cmd_install():
         if changed:
             systemctl("daemon-reload")
             systemctl("try-restart", BROWSER_UNIT)
+        install_laptop(None)
         trace("homeline.install", set_up=False)
         return "home line: not set up (make home-line-setup on the laptop; README: Home line)", {}
     ip, note = join_tailnet()
@@ -807,18 +937,24 @@ def cmd_install():
     if changed:
         systemctl("daemon-reload")
         systemctl("try-restart", BROWSER_UNIT)
-    trace("homeline.install", set_up=True, changed=changed)
+    laptop_changed = install_laptop(cfg)
+    trace("homeline.install", set_up=True, changed=changed, laptop=laptop_config(cfg) is not None)
     lines = [f"home line: Mac {cfg['address']}:{cfg['port']}; Tailscale: {note}",
              f"host address: {ip or 'unknown'}",
              f"switch: {'on' if switch_state().get('on') is True else 'off'} (Telegram /homeline on|off)"]
     if changed:
         lines.append(f"browser config updated; {BROWSER_UNIT} restarted if it was running")
+    lc = laptop_config(cfg)
+    lines.append(f"laptop browser: Mac {lc['address']}:{lc['port']}" if lc else
+                 "laptop browser: not paired (rerun make home-line-setup on the laptop)")
+    if laptop_changed:
+        lines.append(f"laptop browser config updated; {LAPTOP_UNIT} restarted if it was running")
     return "\n".join(lines), {}
 
 
 # ---- main ----------------------------------------------------------------------------------------
 
-USAGE = ("usage: ra-homeline --status | --off | --approval < TOKEN | --spool | --transfer-key | "
+USAGE = ("usage: ra-homeline --status | --off | --approval < TOKEN | --spool | --spool-laptop | --transfer-key | "
          "--setup PEER MAC_IP PORT SEALED|- | --install")
 
 
@@ -828,7 +964,8 @@ def run(argv, stdin=None):
     if not is_root():
         raise Failed("needs root; run: sudo ra-homeline " + " ".join(argv))
     cmd, args = argv[0], argv[1:]
-    want = {"--status": 0, "--off": 0, "--approval": 0, "--spool": 0, "--transfer-key": 0, "--setup": 4,
+    want = {"--status": 0, "--off": 0, "--approval": 0, "--spool": 0, "--spool-laptop": 0, "--transfer-key": 0,
+            "--setup": 4,
             "--install": 0}
     if cmd not in want or len(args) != want[cmd]:
         raise Refused(USAGE)
@@ -841,6 +978,8 @@ def run(argv, stdin=None):
         text = cmd_off()
     elif cmd == "--spool":
         text, _ = cmd_spool()
+    elif cmd == "--spool-laptop":
+        text, _ = cmd_spool_laptop()
     elif cmd == "--transfer-key":
         text, _ = cmd_transfer_key()
     elif cmd == "--setup":
