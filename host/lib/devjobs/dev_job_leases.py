@@ -2,7 +2,7 @@
 
 A job declares the files it expects to touch (agent-dev start --scope GLOB, repeatable): job["scope"], a list of
 globs relative to the repo root, signed with the rest of the record (lib/devjobs/job_queue.py). No --scope =
-["**"], the whole repo. Sync jobs (lib/devjobs/pr_sync.py) get the PR's changed files. Leases are keyed by repo,
+["**"], the whole repo. Sync jobs (lib/devjobs/pr_sync.py) get the PR's changed files (literal()). Leases are keyed by repo,
 so jobs in different repos never overlap.
 
 Globs: `/`-separated; `*`, `?` and `[...]` within one path segment, `**` for any number of segments; a pattern
@@ -24,7 +24,8 @@ While a job runs (LeaseSteps, a mixin of the Runner): job["lease"] starts as its
   - outside and held by another running job: the job pauses after the current step (job["waiting"]: whom it waits
     for and why; the worktree stays) until that job ends, then syncs with the fresh default branch and checks again.
     The job deadline stops while it waits. A job never waits for a job that (directly or through others) waits
-    for it: then it widens anyway and the waiting one syncs when it resumes.
+    for it: then it widens anyway and the waiting one syncs when it resumes. The wait is recorded under LOCK in
+    the same step as that check, so two jobs holding each other's files never both wait.
 Early check (early_conflicts(), every EARLY_CHECK in main()): `git merge-tree` of each pair of running same-repo
 branches; a real textual conflict asks the younger job to pause at its next check (request_pause()).
 
@@ -85,6 +86,11 @@ def normalize(pattern):
     if ".." in p.split("/"):
         raise ValueError(f"scope glob leaves the repo: {pattern}")
     return p
+
+
+def literal(path):
+    """A file path from git as a glob that matches only that file ("[id].js" -> "[[]id].js")."""
+    return re.sub(r"([*?[])", r"[\1]", path)
 
 
 def has_magic(segment):
@@ -371,36 +377,40 @@ class LeaseSteps:
 
     def lease_check(self, stage):
         """Before a push or a sync (module docstring): widen the lease, or pause until the job holding the
-        files ends (then sync with the fresh default branch and check again). -> True when it waited."""
+        files ends (then sync with the fresh default branch and check again). -> True when it waited.
+        A wait is recorded (job["waiting"]) under LOCK in the same step that checked for a cycle, so two
+        jobs that each hold files the other needs never both wait: the second one sees the first's wait."""
         waited = False
         while True:
             self.check_cancel()
             pause = take_pause(self.job["id"])
             if pause and self._still_running(pause["for"]):
-                if not waits_on(self.job["id"], pause["for"], self._list_jobs()):
-                    self.wait_for(pause["for"], pause["cause"],
-                                  f"its branch conflicts with {pause['for']}'s; waiting for that job to end")
+                why = f"its branch conflicts with {pause['for']}'s; waiting for that job to end"
+                with LOCK:
+                    recorded = (not waits_on(self.job["id"], pause["for"], self._list_jobs())
+                                and self._record_wait(pause["for"], why))
+                if recorded:
+                    self.wait_for(pause["for"], pause["cause"], why)
                     waited = True
                     self.resync()
                     continue
-            holder, files = self._decide(stage)
+            holder, why = self._decide(stage)
             if not holder:
                 return waited
-            self.wait_for(holder, "held", f"{len(files)} changed file(s) are in {holder}'s lease: "
-                                          + ", ".join(files[:SHOWN]) + ("…" if len(files) > SHOWN else ""))
+            self.wait_for(holder, "held", why)
             waited = True
             self.resync()
 
     def _decide(self, stage):
-        """Under LOCK: widen the lease to unheld files outside it. -> (holder id, its files) when another
-        running job holds some, else (None, [])."""
+        """Under LOCK: widen the lease to unheld files outside it. -> (holder id, reason) when another
+        running job holds some (the wait is already recorded then), else (None, "")."""
         job = self.job
         changed = self.changed_files()
         with LOCK:
             lease = lease_of(job)
             outside = [f for f in changed if not covers(lease, f)]
             if not outside:
-                return None, []
+                return None, ""
             jobs = self._list_jobs()
             others = [j for j in jobs if j.get("status") == "running" and j.get("id") != job["id"]
                       and j.get("repo") == job.get("repo")]
@@ -413,11 +423,20 @@ class LeaseSteps:
                               "for this job; taking them (it syncs when it resumes)")
                     self.lease_event("overlap", holder=other["id"], files=len(held), stage=stage)
                     continue
-                return other["id"], held
-            self.update(lease=lease + outside)
+                why = (f"{len(held)} changed file(s) are in {other['id']}'s lease: "
+                       + ", ".join(held[:SHOWN]) + ("…" if len(held) > SHOWN else ""))
+                self._record_wait(other["id"], why)
+                return other["id"], why
+            self.update(lease=lease + [literal(f) for f in outside])
         self.note(f"lease widened by {len(outside)} file(s) ({stage}): {', '.join(outside[:20])}")
         self.lease_event("widen", files=len(outside), globs=len(lease) + len(outside), stage=stage)
-        return None, []
+        return None, ""
+
+    def _record_wait(self, holder, why):
+        """Caller holds LOCK: save job["waiting"] so other jobs' cycle checks see it. -> True."""
+        since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.update(waiting={"for": holder, "reason": why, "since": since})
+        return True
 
     def _still_running(self, job_id):
         try:
@@ -426,9 +445,9 @@ class LeaseSteps:
             return False
 
     def wait_for(self, holder, cause, why):
-        """Pause until job `holder` isn't running any more; the job deadline stops meanwhile."""
-        started, since = time.monotonic(), datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        self.update(waiting={"for": holder, "reason": why, "since": since})
+        """Pause until job `holder` isn't running any more (job["waiting"] already recorded under LOCK by
+        _record_wait); the job deadline stops meanwhile."""
+        started = time.monotonic()
         self.lease_event("pause", holder=holder, cause=cause)
         self.tell("paused", ("Reason", why), "It continues with a sync once that job ends.", emoji="⏸️")
         try:
