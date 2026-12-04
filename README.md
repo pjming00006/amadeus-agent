@@ -41,6 +41,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [Shared agent memory](docs/setup/memory.md#shared-agent-memory)
     - [Nightly backup to GitHub](docs/setup/memory.md#nightly-backup-to-github)
   - [MCP servers (extra tools for the agents)](docs/setup/mcp.md#mcp-servers-extra-tools-for-the-agents)
+  - [Model gateway (LiteLLM)](docs/setup/model-gateway.md#model-gateway-litellm)
   - [Browser home line](docs/setup/home-line.md#browser-home-line)
     - [One-time setup (after this change is deployed; on the Mac, from this checkout)](docs/setup/home-line.md#one-time-setup-after-this-change-is-deployed-on-the-mac-from-this-checkout)
   - [GPU model box (on-demand, off by default)](docs/setup/gpu-model.md#gpu-model-box-on-demand-off-by-default)
