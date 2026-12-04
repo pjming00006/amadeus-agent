@@ -203,6 +203,51 @@ class SendTest(Base):
         self.assertEqual(events[0]["to"], [OWNER])
         self.assertIn("boom", events[1]["error"])
 
+    def test_sent_gmail_id_recorded_for_ra_mail(self):
+        """Every direct send's Gmail id goes into ra_common.sent_ids (ra-mail skips the bot's own copy by it);
+        a failed send records nothing; trouble recording only warns (it's sent)."""
+        self.setup_files()
+        self.google.send_status = 500
+        self.assertEqual(self.main("--subject", "Report", "--body", "y")[0], 1)
+        self.assertEqual(ra.sent_ids.load(ra.SECRETS_DIR), set())
+        self.google.send_status = 200
+        code, out, err = self.main("--subject", "Report", "--body", "y")
+        self.assertEqual(code, 0, err)
+        gid = out.split("Gmail id ")[1].rstrip(").\n")
+        self.assertEqual(ra.sent_ids.load(ra.SECRETS_DIR), {gid})
+        self.assertEqual(ra.TRACE["meta"]["sent_id_recorded"], True)
+        with mock.patch.object(ra.sent_ids, "record", mock.Mock(side_effect=OSError("disk full"))):
+            code, out, err = self.main("--subject", "Report", "--body", "y")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Sent to", out)
+        self.assertIn("couldn't record the sent Gmail id", err)
+        self.assertEqual(ra.TRACE["meta"]["sent_id_recorded"], False)
+
+    def test_sent_ids_seeded_from_the_log_capped_and_pruned(self):
+        """The first load seeds the record from email.log's "sent" lines (sends from before it existed)."""
+        sid = ra.sent_ids
+        ra.ensure_dir()
+        now = 1797000000  # 2026-12-10, after the log lines
+        lines = [ra.files.log_line("attempt", {"to": [OWNER], "subject": "s"}),
+                 json.dumps({"time": "2026-12-03T20:00:00-08:00", "event": "sent", "gmail_id": "1a23ed40429b79ec"}),
+                 json.dumps({"time": "2026-12-02T20:00:00-08:00", "event": "failed", "gmail_id": "nope"}),
+                 json.dumps({"time": "2026-12-02T20:00:00-08:00", "event": "sent", "gmail_id": "../bad"}),
+                 "not json"]
+        ra.write_private(ra.path("email.log"), "\n".join(lines) + "\n")
+        self.assertEqual(sid.load(ra.SECRETS_DIR, now), {"1a23ed40429b79ec"})
+        self.assertTrue(os.path.exists(ra.path(sid.FILE)), "seeded once")
+        os.unlink(ra.path("email.log"))
+        self.assertEqual(sid.load(ra.SECRETS_DIR, now), {"1a23ed40429b79ec"}, "from the record now")
+        self.assertEqual(sid.load(ra.SECRETS_DIR, now + sid.MAX_AGE), set(), "older than MAX_AGE")
+        for i in range(sid.KEEP + 5):
+            sid.record(ra.SECRETS_DIR, f"id{i}", now + i)
+        ids = sid.load(ra.SECRETS_DIR, now + sid.KEEP + 5)
+        self.assertEqual(len(ids), sid.KEEP)
+        self.assertIn(f"id{sid.KEEP + 4}", ids)
+        self.assertNotIn("id0", ids)
+        sid.record(ra.SECRETS_DIR, "../evil", now)
+        self.assertNotIn("../evil", sid.load(ra.SECRETS_DIR, now + sid.KEEP + 5))
+
     def test_attempt_logged_before_api_call(self):
         self.setup_files()
         seen = []
