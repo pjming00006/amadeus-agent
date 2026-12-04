@@ -32,8 +32,8 @@ the same agent to be:
   creates the schedule; it only becomes active after I tap Confirm.
 - **Email, Calendar, Drive**: send me reports, draft mail to others (I tap Send), read emails I forward
   to it, read my calendar and propose changes (I tap Approve), file documents in Drive (shares wait for me).
-- **Travel and life tools** through shared MCP servers: award seat search, Google Flights cash fares, a
-  credit-card forum, a headless browser.
+- **Travel and life tools** through shared MCP servers: award seat search, Google Flights cash fares,
+  Google Hotels prices, a credit-card forum, a headless browser.
 - **Background dev jobs**: "add X to repo Y" becomes a PR written by a dev agent and reviewed by a second
   agent, without blocking the chat. I review and merge.
 - **Deploy from the phone**: `/deploy` builds the commit I pick in CodeBuild, with automatic rollback if
@@ -64,8 +64,8 @@ flowchart LR
   when idle and the Lambda wakes it when a message or scheduled task arrives. Typical cost is single-digit
   dollars a month of AWS plus the Claude subscription.
 - **No inbound ports, no SSH**: the host only makes outbound connections; admin is through AWS SSM.
-- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 59k lines
-  of Python/shell/Terraform and ~1,800 tests.
+- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 61k lines
+  of Python/shell/Terraform and ~1,900 tests.
 
 ## Engineering highlights
 
@@ -86,17 +86,19 @@ Web pages, forwarded emails, calendar invites, GitHub comments and MCP results a
 as untrusted data. Forwarded mail is only shown if Google verified it really came from me (DKIM/DMARC).
 Third-party GitHub code only runs in a network-restricted sandbox after a review step. Apps that need real
 secrets (bank sync) run as their own user from a commit I approved, so the agent can develop them but can't
-read their secrets.
+read their secrets. Each such app can also be limited to a short list of hosts it may reach (its bank
+API, say), so even approved code or a compromised dependency can't send data anywhere else.
 
 ### 3. Agents building the system that runs them
 
 Most of this repo was written by agents through the dev-job loop: a dev agent makes the change on a branch,
-a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 11 days:
-**~325 commits, ~120 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
+a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 12 days:
+**~340 commits, ~150 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
 became product owner and reviewer: deciding what to build, reviewing PRs, approving deploys.
 
-Things I had to build to make that work: automatic sync with main when PRs conflict, one sync card at a
-time in PR order, a pre-push guard so agents can't push to main, and deploys with auto-rollback.
+Things I had to build to make that work: automatic sync with main when PRs conflict (git resolves what
+it can first, with shared conflict memory), one sync card at a time in PR order, a pre-push guard
+against accidental pushes to main, and deploys with auto-rollback.
 
 ### 4. Observability for agents, not just for me
 
