@@ -465,15 +465,18 @@ class BridgeAccountTest(TempHome):
 
         class FakePopen:
             def __init__(self, *a, env=None, **k):
-                seen.update(env)
+                if env is not None:  # the agent CLI's env; other subprocesses (none expected) inherit ours
+                    seen.update(env)
                 raise OSError("stop here")
 
         self.addCleanup(setattr, tb, "run_agent", tb.run_agent)
         tb.run_agent = self.real_run_agent
         with mock.patch.object(accounts.subprocess, "Popen", FakePopen), \
                 mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/leak"}):
+            kills = len(support.STRAY_KILLS)
             tb.run_agent("claude", None, "hi", account="main")
             self.assertNotIn("CLAUDE_CONFIG_DIR", seen)
+            self.assertEqual(len(support.STRAY_KILLS), kills + 1, "the turn-end cleanup still runs (support's stub)")
             tb.run_agent("claude", None, "hi", account="alt")
             self.assertTrue(seen["CLAUDE_CONFIG_DIR"].endswith("/.claude-alt"))
             self.assertEqual(seen["RA_ACCOUNT"], "alt")

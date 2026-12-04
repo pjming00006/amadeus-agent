@@ -116,13 +116,13 @@ class MemoryBackup(unittest.TestCase):
     def test_secret_files_held_back(self):
         self.setup_remote()
         self.run_backup()
-        (self.mem / "leak.md").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n")
+        (self.mem / "leak.md").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsecretkeybody\n")
         (self.mem / "a.md").write_text("token ghp_" + "x" * 36 + "\n")
         (self.mem / "ok.md").write_text("fine\n")
         err = self.run_backup(1)
         self.assertIn("refused to commit secret-looking file(s)", err)
         self.assertIn("leak.md", err)
-        self.assertNotIn("abc", err)  # names only, never content
+        self.assertNotIn("secretkeybody", err)  # names only, never content (not hex: a commit sha can contain "abc")
         files = self.origin_files()
         self.assertIn("ok.md", files)
         self.assertNotIn("leak.md", files)

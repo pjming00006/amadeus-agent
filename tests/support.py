@@ -22,7 +22,9 @@
   `sudo ra-turn` (calls go to TURN_RECORDS) unless a test passes its own runner; its sign(), check_job() and
   verify_job() run ra_common.signed in-process with SIGN_KEY (the turn's kind from live_turn records, as root would
   read it; root's kept job copies in SIGNED_COPIES, keep_signed(); every call's trace id in ROOT_CALLS), and
-  signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY)
+  signed_task() signs a request for the Lambda tests (they patch its approval_key to SIGN_KEY); kill_strays() finds
+  nothing (never asks systemd or kills a real process, e.g. `make validate` run from the bridge's own service by
+  pr_validate) unless a test passes its own finder (calls in STRAY_KILLS)
 - add_wake_bot_src(): the Lambda's activity events go to LAMBDA_ACTIVITY, never S3
 - agentctl_function(): one function of host/bin/agentctl as bash source
 - load_tool(): a host/bin tool as a module; FakeTelegram, FakeBotAPI, FakeSSM, FakeGitHub: the shared test doubles
@@ -109,6 +111,18 @@ def _record(kind, pid, run=None):
 
 
 turn_record.record = _record
+STRAY_KILLS = []  # trace id of every turn-end kill_strays() the code under test ran
+_real_kill_strays = turn_record.kill_strays
+
+
+def _kill_strays(trace_id=None, find=None, kill=None):
+    if find is not None:
+        return _real_kill_strays(trace_id, find, *(() if kill is None else (kill,)))
+    STRAY_KILLS.append(trace_id)
+    return 0
+
+
+turn_record.kill_strays = _kill_strays
 
 # Root's signatures (ra_common.signed, `sudo ra-turn sign/check`): in-process with a test key.
 import ra_common.signed  # noqa: E402
