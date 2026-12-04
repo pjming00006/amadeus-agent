@@ -7,9 +7,16 @@ record keeps the base commit it last checked (job["base_sha"]).
 Inside a job:
   - before every review round (ensure_synced) and before reporting done (final_check), the runner checks
     with `git merge-tree` whether the branch still merges cleanly;
-  - if not, a sync turn: a fresh dev session with lib/prompts/dev-job-sync.md, the only turn of a job allowed to
-    merge the default branch (lib/prompts/dev-job-rules.md): `git merge <base_ref>` as a merge commit (never a
-    rebase or force-push), conflicts resolved keeping both sides' intent, committed. The turn doesn't run
+  - if not, git goes first: the runner starts `git merge --no-edit <base_ref>` itself in the dev worktree, whose
+    per-worktree config (merge_settings, MERGE_CONFIG) has zdiff3 conflict markers (with the merge base's lines)
+    and rerere on with autoUpdate. rerere's cache is the clone's .git/rr-cache, shared by every job worktree of
+    the repo, so a conflict some earlier job resolved and committed comes back resolved and staged. When git
+    leaves nothing unmerged, the runner commits the merge itself and no agent turn runs;
+  - otherwise a sync turn: a fresh dev session with lib/prompts/dev-job-sync.md, the only turn of a job allowed to
+    merge the default branch (lib/prompts/dev-job-rules.md): it finishes the merge as a merge commit (never a
+    rebase or force-push), editing only the hunks still conflicting (files git merged or rerere resolved stay
+    as they are), keeping both sides' intent, committed. Its prompt has both intents: the job's task and the
+    default branch's commits since the merge-base that touch the conflicting files (base_changes). The turn doesn't run
     the repo's full check (only targeted tests, in the foreground; no wait loops). The runner checks the
     result itself (the base is an ancestor of HEAD, nothing conflicts, no merge left half done), then runs
     the repo's check (check_merge: `make validate` when the Makefile has that target, CHECK_TIMEOUT) in
@@ -54,6 +61,12 @@ FETCH_RETRY = 5  # s before the one retry of a failed fetch
 CHECK_TIMEOUT = 15 * 60  # s for one run of the repo's check after a sync turn
 CHECK_OUTPUT_CHARS = 6000  # the end of a failed check's output in the fix turn's prompt
 VALIDATE_TARGET = re.compile(r"^validate[ \t]*::?(?!=)", re.M)  # a `validate:` rule, not `validate := …`
+# Per-worktree git config of a job's dev worktree (merge_settings): conflict markers with the merge base's lines,
+# and rerere recording every committed resolution and replaying (and staging) it on an identical conflict.
+MERGE_CONFIG = (("merge.conflictStyle", "zdiff3"), ("rerere.enabled", "true"), ("rerere.autoUpdate", "true"))
+BASE_COMMITS = 15  # default-branch commits shown in the sync turn's prompt
+BASE_BODY_CHARS = 600  # of each one's message body
+BASE_CHANGES_CHARS = 6000  # of all of them
 
 
 class NeedsAttention(Exception):
@@ -89,6 +102,21 @@ def repo_check(worktree):
     return None
 
 
+def set_worktree_config(git, repo_dir, worktree, pairs):
+    """Set config `pairs` in `worktree` only (`git config --worktree`; the clone's own config is untouched)."""
+    # Grandfathered for repositoryformatversion 0 (git >= 2.20); lets `config --worktree` stay per worktree.
+    git(repo_dir, "config", "extensions.worktreeConfig", "true")
+    for key, value in pairs:
+        git(worktree, "config", "--worktree", key, value)
+
+
+def unmerged_files(cwd):
+    """Files a merge in progress still has conflicts in (rerere's autoUpdate stages the ones it resolved)."""
+    p = subprocess.run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=cwd, capture_output=True, text=True,
+                       timeout=300)
+    return sorted({ln.strip() for ln in p.stdout.splitlines() if ln.strip()})
+
+
 def tail(text, chars):
     text = (text or "").strip()
     return text if len(text) <= chars else "… (cut)\n" + text[-chars:].lstrip()
@@ -98,6 +126,60 @@ class SyncSteps:
     """Needs from the Runner: job, repo_dir, dev_dir, base, base_ref, branch, dev_rules, pr_number, _git(),
     note(), tell(), update(), agent_turn(), wait_killable(), pr_comment(), review_checkout(), review_turn(),
     load()."""
+
+    def merge_settings(self, repo_dir, worktree):
+        """MERGE_CONFIG in a job's dev worktree. A git that refuses it is noted, never a failed job."""
+        try:
+            set_worktree_config(self._git, repo_dir, worktree, MERGE_CONFIG)
+        except Exception as e:  # noqa: BLE001  (JobError from dev_jobs.git)
+            self.note(f"couldn't set zdiff3/rerere in the worktree ({str(e)[:200]}); merges use git's defaults")
+
+    def base_changes(self, files):
+        """The default branch's side of a conflict, for the sync turn: its commits since the merge-base that touch
+        `files` (newest first, subjects + message bodies, capped). -> Markdown text."""
+        try:
+            mb = self._git(self.dev_dir, "merge-base", "HEAD", self.base_ref)
+            log = self._git(self.dev_dir, "log", "--no-merges", f"--max-count={BASE_COMMITS + 1}",
+                            "--format=%h %s%n%b%x00", f"{mb}..{self.base_ref}", "--", *files)
+        except Exception as e:  # noqa: BLE001
+            return f"(couldn't read it: {str(e)[:200]})"
+        entries = [e.strip() for e in log.split("\x00") if e.strip()]
+        out = []
+        for entry in entries[:BASE_COMMITS]:
+            head, _, body = entry.partition("\n")
+            body = body.strip()
+            if len(body) > BASE_BODY_CHARS:
+                body = body[:BASE_BODY_CHARS].rstrip() + " … (cut)"
+            out.append(f"- {head}" + "".join(f"\n  {ln}" if ln.strip() else "\n" for ln in body.splitlines()))
+        if len(entries) > BASE_COMMITS:
+            out.append(f"- … more: `git log {mb[:7]}..{self.base_ref} -- <file>`")
+        text = "\n".join(out) or "(no commits found; read `git log` on the merge-base yourself)"
+        return text if len(text) <= BASE_CHANGES_CHARS else text[:BASE_CHANGES_CHARS].rstrip() + "\n… (cut)"
+
+    def git_merge_first(self, conflicts, rnd):
+        """The runner starts the merge (module docstring). -> (still conflicting files, files rerere resolved,
+        merged: True when nothing is left for an agent). When git couldn't start the merge at all, ([conflicts],
+        [], False): the sync turn runs it itself. One dev_job.git_merge trace event (counts only)."""
+        self._git(self.dev_dir, "merge", "--no-edit", self.base_ref, check=False)
+        left, reused, merged, outcome = list(conflicts), [], False, "not_started"
+        if merge_in_progress(self.dev_dir):
+            left = unmerged_files(self.dev_dir)
+            reused = [f for f in conflicts if f not in left]
+            merged, outcome = not left, ("resolved" if not left else "conflicts")
+            if reused:
+                self.note(f"rerere resolved from recorded resolutions: {', '.join(reused)}")
+            if merged:
+                self._git(self.dev_dir, "commit", "--quiet", "-m", f"Merge {self.base_ref} into {self.branch}", "-m",
+                          f"git rerere resolved the conflicts in {', '.join(reused)} from recorded resolutions "
+                          "(no agent turn).")
+        elif is_ancestor(self.dev_dir, self.base_ref, "HEAD"):
+            left, merged, outcome = [], True, "resolved"
+        else:
+            self.note("the runner couldn't start the merge; the sync turn runs it")
+        tracing.write_action("dev_job", "dev_job.git_merge", "error" if outcome == "not_started" else "ok", outcome,
+                             self.job.get("trace_id"), job_id=self.job.get("id"), round=str(rnd),
+                             conflicts=len(conflicts), rerere=len(reused), left=len(left))
+        return left, reused, merged
 
     def refresh_conflicts(self):
         """Fetch origin, then the files that conflict with the fresh base ([] when clean, or when this git
@@ -143,15 +225,25 @@ class SyncSteps:
         job = self.job
         before = self._git(self.dev_dir, "rev-parse", "HEAD")
         self.tell(f"merging {self.base}", ("Branch", self.branch), ("Conflicts", files_line(conflicts)),
-                  f"{self.base} moved since the branch started; a dev session merges it in.")
-        ask = self.load("sync", branch=self.branch, base=self.base, base_ref=self.base_ref, files=bullets(conflicts),
-                        task=job["task"])
+                  f"{self.base} moved since the branch started; git merges it in, a dev session resolves what git can't.")
+        changes = self.base_changes(conflicts)
         self.phase = ("sync", rnd)
         passed = False
         try:
-            session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
-            self.update(dev_sessions=(job.get("dev_sessions") or []) + [session], syncs=(job.get("syncs") or 0) + 1)
-            self.note(f"sync:\n{reply}")
+            left, reused, merged = self.git_merge_first(conflicts, rnd)
+            if merged:
+                reply = (f"No agent turn: git merged {self.base_ref}"
+                         + (f"; rerere resolved {', '.join(reused)} from recorded resolutions." if reused else "."))
+                self.update(syncs=(job.get("syncs") or 0) + 1)
+                self.note(f"sync: {reply}")
+            else:
+                ask = self.load("sync", branch=self.branch, base=self.base, base_ref=self.base_ref,
+                                files=bullets(left), reused=bullets(reused) if reused else "- (none)",
+                                task=job["task"], base_changes=changes)  # commit messages last: never expanded
+                session, reply = self.agent_turn(None, ask, self.dev_dir, self.dev_rules)
+                self.update(dev_sessions=(job.get("dev_sessions") or []) + [session],
+                            syncs=(job.get("syncs") or 0) + 1)
+                self.note(f"sync:\n{reply}")
             if merge_in_progress(self.dev_dir):
                 self._git(self.dev_dir, "merge", "--abort", check=False)
                 self.note("aborted the merge the sync turn left unfinished")

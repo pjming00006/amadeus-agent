@@ -112,8 +112,16 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
 - **Fresh base.** Before every review round and before reporting done, the runner fetches `origin` and runs
   `git merge-tree` of the branch into `origin/<default>` as it is now (`job["base_sha"]`: the base it last
   checked). Every review prompt ends with a `Merge check:` line.
-- **Sync turn.** On a conflict: a fresh dev session with `lib/prompts/dev-job-sync.md`: `git merge <base_ref>` (a
-  merge commit; never rebase, reset or force-push), resolve keeping both sides' intent, commit. It may run
+- **Git first.** Every job's dev worktree gets per-worktree `merge.conflictStyle=zdiff3` (markers show the merge
+  base's lines in a `|||||||` section), `rerere.enabled` and `rerere.autoUpdate` (`dev_job_sync.MERGE_CONFIG`).
+  rerere's cache is the clone's `.git/rr-cache`, shared by every job worktree of that repo. On a conflict the
+  runner starts `git merge --no-edit <base_ref>` itself: a conflict an earlier job resolved and committed comes
+  back resolved and staged. Nothing left unmerged: the runner commits the merge, no agent turn runs (a
+  `dev_job.git_merge` action event either way, counts only), and the checks and merge review below still run.
+- **Sync turn.** On a conflict git can't resolve: a fresh dev session with `lib/prompts/dev-job-sync.md`: `git merge <base_ref>` (a
+  merge commit; never rebase, reset or force-push), resolve keeping both sides' intent, commit. Its prompt lists
+  only the files still conflicting (files git merged or rerere resolved aren't touched) and both intents: the
+  job's task and `<base_ref>`'s commits since the merge-base that touch those files (subjects and bodies, capped). It may run
   targeted tests in the foreground, but not the repo's full check and no wait loops. It's the only turn
   allowed to merge (`lib/prompts/dev-job-rules.md`). The runner checks the result itself (base is an ancestor of
   HEAD, nothing conflicts, no half-done merge: aborted). A reply starting `NEEDS DECISION:` stops for the

@@ -162,7 +162,9 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             in lib/devjobs/github_auth.py; PR body + verdict parsing in dev_job_pr.py; --continue checks + salvage/
                             continue texts + new_job/origin in dev_job_recovery.py; lib/cli_guard.py:
                             RA_CLI_GUARD stubs so job sessions can't call other agent CLIs;
-                            lib/devjobs/dev_job_sync.py: fresh-base checks, sync turns (lib/prompts/dev-job-sync.md), the
+                            lib/devjobs/dev_job_sync.py: fresh-base checks, git first (zdiff3 + shared rerere, runner-started
+                            merge), sync turns (lib/prompts/dev-job-sync.md: only the files still conflicting + main's
+                            commits on them), the
                             runner's repo check after them (+ one fix turn, lib/prompts/dev-job-check-fix.md), merge-only
                             reviews (lib/prompts/review-merge.md), final check, sync jobs;
                             lib/devjobs/dev_job_review.py: review turns, the verdict from the whole turn ("texts",
