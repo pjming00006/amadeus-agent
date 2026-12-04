@@ -153,6 +153,16 @@ def mcp_line():
         return f"MCP: unavailable ({type(e).__name__})"
 
 
+def gateway_line():
+    """"Model gateway: active, local-qwen (not set up), luna" when it's on (lib/gateway/model_gateway.py brief),
+    else None."""
+    try:
+        from gateway import model_gateway  # lazy so a gateway bug can't break /host
+        return model_gateway.brief()
+    except Exception as e:  # noqa: BLE001
+        return f"Model gateway: unavailable ({type(e).__name__})"
+
+
 def report(bridge_note=None):
     """The /host reply. bridge_note: optional line about the chat bridge's own queue."""
     lines = [f"🖥 {socket.gethostname()} · up {duration(uptime_seconds())}"]
@@ -182,6 +192,9 @@ def report(bridge_note=None):
     if bridge_note:
         lines.append(bridge_note)
     lines.append(mcp_line())
+    gateway = gateway_line()
+    if gateway:
+        lines.append(gateway)
     if RESTART_FLAG.exists():
         lines.append("Agent restart pending (runs once the agent is quiet)")
     try:
