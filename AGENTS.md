@@ -142,6 +142,10 @@ host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firin
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
 host/lib/tracing/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
                             expected runs vs the trace files -> ok / failed / missing per task
+host/lib/browser_experiment.py  agent_settings.browser_experiment = "on" (agentctl install): Xvfb, fonts, GTK and a
+                            sha256-pinned full Chrome for Testing + its AppArmor userns profile for
+                            scripts/browser-experiment/ (run.py: headless shell vs full Chrome, headless vs headed);
+                            off removes Chrome and the profile
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
 host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ package-lock.json / requirements.txt
