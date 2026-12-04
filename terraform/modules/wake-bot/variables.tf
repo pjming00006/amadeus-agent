@@ -8,6 +8,12 @@ variable "instance_id" {
   type        = string
 }
 
+variable "gpu_instance_id" {
+  description = "The GPU model box (modules/gpu-model) the bot may also start and stop. null = none (the box is off)."
+  type        = string
+  default     = null
+}
+
 variable "host_label" {
   description = "How the bot refers to the host in replies."
   type        = string

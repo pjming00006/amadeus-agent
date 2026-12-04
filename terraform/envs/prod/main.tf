@@ -30,6 +30,7 @@ module "wake_bot" {
 
   name              = "${var.name}-wake"
   instance_id       = module.agent_host.instance_id
+  gpu_instance_id   = one(module.gpu_model[*].instance_id)
   host_label        = lookup(var.agent_settings, "name", var.name)
   telegram_user_ids = var.telegram_user_ids
   open_url          = var.wake_open_url
@@ -53,4 +54,33 @@ module "wake_bot" {
     # The dev jobs' PR token (make github-pr-token), so /deploy can show main with Deploy buttons.
     github_token_parameter = "/${var.name}/secrets/github-pr-token"
   } : null
+}
+
+# On-demand GPU model box (docs/architecture/gpu-model.md). Off by default: no resources at all. When on, the
+# box is created stopped and only the wake bot may start and stop it. Turning it on is laptop-only
+# (`make apply`): Telegram deploys can't launch instances or create roles.
+module "gpu_model" {
+  source = "../../modules/gpu-model"
+  count  = var.gpu_model_enabled ? 1 : 0
+
+  name = var.name
+  tags = local.tags
+
+  vpc_id                 = module.agent_host.vpc_id
+  vpc_cidr               = module.agent_host.vpc_cidr
+  host_subnet_id         = module.agent_host.public_subnet_id
+  host_subnet_az         = module.agent_host.public_subnet_az
+  public_route_table_id  = module.agent_host.public_route_table_id
+  host_security_group_id = module.agent_host.security_group_id
+  availability_zone      = var.gpu_model_availability_zone
+
+  instance_type   = var.gpu_model_instance_type
+  ami_id          = var.gpu_model_ami_id
+  disk_gb         = var.gpu_model_disk_gb
+  disk_throughput = var.gpu_model_disk_throughput
+  model_port      = var.gpu_model_port
+
+  permissions_boundary = local.permissions_boundary
+  budget_usd           = var.gpu_model_budget_usd
+  budget_email         = var.alert_email
 }

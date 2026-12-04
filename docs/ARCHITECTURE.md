@@ -32,6 +32,7 @@ unrelated changes don't edit the same file.
   - [Third-party repos (ra-sandbox)](architecture/trust-tiers.md#third-party-repos-ra-sandbox)
   - [Tracing](architecture/tracing.md#tracing)
     - [Analytics (DuckDB + dbt)](architecture/tracing.md#analytics-duckdb--dbt)
+  - [GPU model box (on-demand, off by default)](architecture/gpu-model.md#gpu-model-box-on-demand-off-by-default)
 - [3. Telegram message routing](architecture/telegram.md#3-telegram-message-routing)
   - [Files (photos and documents)](architecture/telegram.md#files-photos-and-documents)
   - [Replies and quotes](architecture/telegram.md#replies-and-quotes)
