@@ -66,6 +66,17 @@ data "aws_iam_policy_document" "host_chat" {
     )
   }
 
+  # Schedules are written only by the Lambda: when one fires, the Lambda runs the task stored in it
+  # (tasks.fired), so a host-written schedule would skip Confirm and root's signature. The host role has no
+  # scheduler permissions at all; this keeps it that way.
+  statement {
+    sid    = "DenyChangingTaskSchedules"
+    effect = "Deny"
+    actions = ["scheduler:CreateSchedule", "scheduler:UpdateSchedule", "scheduler:DeleteSchedule",
+    "scheduler:TagResource", "scheduler:UntagResource"]
+    resources = ["arn:aws:scheduler:${local.region}:${local.account}:schedule/${aws_scheduler_schedule_group.tasks.name}/*"]
+  }
+
   # New-repo requests are written only by the Lambda: a host-written one would skip its checks.
   # (The host role has no parameter writes and the boundary allows none; this keeps it that way.)
   statement {

@@ -1,5 +1,6 @@
 # Scheduled tasks: EventBridge Scheduler calls the Lambda at the scheduled time,
 # which queues the task's prompt for the host (waking it if needed).
+# The Lambda runs the task stored in the schedule, never what the invoking event says (src/tasks.py fired).
 #
 # Terraform owns the group, the role and the permissions. The schedules inside
 # the group are runtime data the bot creates (like messages in the queue):
