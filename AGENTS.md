@@ -64,7 +64,8 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
-                            PRs instead; a guardrail, not a security boundary); install-pre-push.sh puts it in a clone
+                            PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
+                            via `tracing.py action`); install-pre-push.sh puts it in a clone
                             as the agent (agentctl clone, and every agentctl install for root's repo list), keeps
                             another pre-push as pre-push.local, holds EXEMPT (repos that push main on purpose)
 host/lib/memory-backup.sh   nightly git backup of ~/agent-memory into ~/workspace/remote-agent-memory (push, never
@@ -110,7 +111,8 @@ host/lib/tracing/tracing.py         trace ids (RA_TRACE_ID, kept through sudo fo
                             schema + privacy rule (metadata only) in ARCHITECTURE "Tracing"
 host/lib/tracing/trace_analytics.py `agentctl traces install|build|report|sql`: pinned dbt-duckdb venv (agent user),
                             dbt build of host/analytics, weekly summary (bold label -> value, no tables)
-host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls) ->
+host/analytics/             dbt project over the trace JSONL: staging (stg_turns/actions/tool_calls; turns/ actions only
+                            from the agent families in macros/action_families.sql) ->
                             fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock

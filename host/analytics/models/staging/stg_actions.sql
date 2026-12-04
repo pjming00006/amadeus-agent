@@ -1,8 +1,12 @@
 -- One row per action event: the root tools' (actions/, root-written: the agent can't forge them) and
--- tg-send's (turns/, agent-writable). `writer` comes from the directory, never from the event, and
--- turns/ contributes only tg-send's own actions: a line there claiming to be an email.send or
--- writer "root" is dropped. Rows without a parsable time, action or outcome are dropped too
--- (turns/ is agent-writable: one bad line must not stop the marts from building).
+-- the agent's own (turns/, agent-writable: tg-send, agent-tasks, the chat bridge, the dev-job runner, PR
+-- sync/validate, the pre-push guard). `writer` comes from the directory, never from the event, and turns/
+-- contributes only actions whose family is on agent_action_families() (macros/action_families.sql): a
+-- line there claiming to be an email.send (or any other root tool's family) or writer "root" counts
+-- nowhere. Rows without a parsable time, action or outcome are dropped too (turns/ is agent-writable:
+-- one bad line must not stop the marts from building).
+-- counts_as_request: a root action or the agent's own side effect (tg-send, agent-tasks); false for
+-- the bridge's and runners' housekeeping, which fct_traces doesn't count as a request of its own.
 -- meta stays JSON; the few keys the marts use get columns.
 {% set cols = trace_base_columns() -%}
 {%- do cols.update({'writer': 'VARCHAR', 'tool': 'VARCHAR', 'action': 'VARCHAR', 'outcome': 'VARCHAR',
@@ -13,7 +17,9 @@ with raw as (
   union all by name
   select * replace ('agent' as writer)
   from {{ read_traces('turns', cols) }}
-  where tool = 'tg-send' and starts_with(action, 'tg.')
+  where split_part(action, '.', 1) in (
+    {%- for f in agent_action_families() %}'{{ f }}'{{ ", " if not loop.last }}{% endfor -%}
+  )
 )
 
 select
@@ -25,6 +31,9 @@ select
   tool,
   action,
   split_part(action, '.', 1) as action_family,
+  writer = 'root' or split_part(action, '.', 1) in (
+    {%- for f in agent_request_families() %}'{{ f }}'{{ ", " if not loop.last }}{% endfor -%}
+  ) as counts_as_request,
   outcome,
   reason,
   meta ->> 'via' as via,

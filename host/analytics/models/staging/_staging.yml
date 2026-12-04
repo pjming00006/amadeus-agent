@@ -12,7 +12,7 @@ models:
         data_tests:
           - accepted_values:
               arguments:
-                values: [telegram, scheduled, mail, jobfail, dev_job]
+                values: [telegram, scheduled, mail, jobfail, decision, dev_job]
               config: {severity: warn}
       - name: provider
         data_tests: [not_null]
@@ -25,11 +25,24 @@ models:
               config: {severity: warn}
 
   - name: stg_actions
-    description: One row per ra-email / ra-mail / ra-drive / ra-repo / ra-app (root) and tg-send (agent) action event.
+    description: >-
+      One row per root-tool action event (actions/) and per agent action event in turns/ whose family is on
+      agent_action_families() (tg-send, agent-tasks, the chat bridge, the dev-job runner, PR sync/validate, the
+      pre-push guard).
     columns:
       - name: event_date
         data_tests: [not_null]
       - name: action
+        data_tests: [not_null]
+      - name: action_family
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [email, mail, drive, calendar, app, repo, turn, homeline, github,
+                         tg, tasks, chats, devchat, overview, chat, bridge, elsewhere, decision, dev_job,
+                         pr_validate, pr_sync, git]
+              config: {severity: warn}
+      - name: counts_as_request
         data_tests: [not_null]
       - name: writer
         data_tests:

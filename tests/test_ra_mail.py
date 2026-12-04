@@ -1694,19 +1694,20 @@ class ArchiveTest(Base):
         return [r for r in lines if r.get("event") == "archive"]
 
     def test_empty_runs_leave_no_mail_log_line(self):
-        """Every 2 min: a run that did nothing writes no mail.log line, but is still traced; any count or a
-        failure is logged as before."""
+        """Every 2 min: a run that did nothing writes no mail.log line and no trace event; any count or a
+        failure is logged and traced as before."""
         self.gmail.add("m1", make_raw(), date=(self.NOW - 60) * 1000)
         self.first_run()
         [line] = self.archive_lines()
         self.assertEqual((line["archived"], line["failed"]), (1, False))
 
-        with mock.patch.object(rm, "trace", wraps=rm.trace) as traced:
-            text, ok = self.archive(self.NOW + 120)
+        rm.TRACE.clear()
+        rm.trace("mail.archive")  # as run() notes it before cmd_archive
+        text, ok = self.archive(self.NOW + 120)
         self.assertTrue(ok, text)
         self.assertIn("Archived 0 emails", text)
         self.assertEqual(len(self.archive_lines()), 1, "an empty run isn't logged")
-        self.assertEqual(traced.call_args.kwargs["archived"], 0, "but still traced")
+        self.assertNotIn("action", rm.TRACE, "nor traced: trace_write skips a run without an action")
         self.assertTrue(rm.archive_run_empty({"archived": 0, "turn": None, "failed": False, "turns": {}}))
         for key, value in (("labeled", 1), ("unlabeled", 1), ("turn", "x.json"), ("failed", True),
                            *((k, 1) for k in rm.ARCHIVE_COUNTS)):
@@ -1725,9 +1726,12 @@ class ArchiveTest(Base):
         self.assertFalse(ok)
         line = self.archive_lines()[-1]
         self.assertEqual((line["archived"], line["failed"]), (0, True), "a failed run is logged with no counts")
-        self.assertEqual(traced.call_args.kwargs["archived"], 0)
+        self.assertEqual(traced.call_args.kwargs["archived"], 0, "a failed run is still traced")
 
+        rm.TRACE.clear()
+        rm.trace("mail.archive")
         self.archive(self.NOW + 360)
+        self.assertEqual((rm.TRACE["action"], rm.TRACE["meta"]["archived"]), ("mail.archive", 1))
         line = self.archive_lines()[-1]
         self.assertEqual((len(self.archive_lines()), line["archived"], line["failed"]), (3, 1, False))
 
