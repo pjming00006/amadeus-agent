@@ -35,6 +35,14 @@ connection goes through that hop instead of straight to the checked address. Wit
 auth, a per-load (username, password): every request must carry it as Proxy-Authorization: Basic, or gets a
 407 (the home line's local relay listens on 127.0.0.1, where any local process could find it).
 ra-sandbox passes none of these.
+
+ra-app (host/bin/ra-app, root) runs the same proxy for an app whose manifest has "egress": agentctl install copies
+this file (and sandbox_relay.py) into the root tools' shared package (/usr/local/lib/remote-agent/ra_common), and
+ra-app serves it from a child that has dropped to `nobody`. It passes allow_hosts, the manifest's hostnames
+("*.example.com" = any subdomain of example.com): a request for any other host, or an IP literal, is refused
+before any DNS lookup; the public-address and port checks above still run for the listed ones. on_decision(ok,
+host, reason) gets each decision as metadata (host None when there was none; reason one of DECISION_REASONS), so
+ra-app can report refused hosts and trace them without parsing log lines.
 """
 
 import base64
@@ -55,6 +63,11 @@ HEAD_TIMEOUT = 20  # seconds for the whole request head, not per recv
 MAX_CONNECTIONS = 32  # each is one thread here (two while tunnelling)
 HOSTNAME_RE = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,251}[A-Za-z0-9_.])?\.?")
 METHOD_RE = re.compile(r"[A-Z]{1,16}")
+# An allow_hosts entry: a lowercase DNS name with at least two labels, optionally "*." in front (any subdomain).
+ALLOW_PATTERN = re.compile(r"(\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+# on_decision's reason codes: allowed; not_listed (allow_hosts); not_public (address or port check);
+# unreachable (DNS or connect failed); malformed (bad request); auth (proxy credentials); busy (connection limit)
+DECISION_REASONS = ("allowed", "not_listed", "not_public", "unreachable", "malformed", "auth", "busy")
 
 
 def printable(text, limit=300):
@@ -72,6 +85,22 @@ def check_host(host):
     except ValueError:
         raise ValueError("bad host") from None
     return host
+
+
+def host_allowed(host, allow):
+    """True when host (a DNS name, any case, one trailing dot allowed) is on allow (ALLOW_PATTERN entries):
+    an exact name, or "*.domain" for any name ending in ".domain" (not domain itself). IP literals never match."""
+    name = str(host).lower()
+    name = name[:-1] if name.endswith(".") else name
+    if not name or plain_address(name) is not None:
+        return False
+    for pattern in allow:
+        if pattern.startswith("*."):
+            if name.endswith(pattern[1:]) and len(name) > len(pattern) - 1:
+                return True
+        elif name == pattern:
+            return True
+    return False
 
 
 def plain_address(ip):
@@ -207,10 +236,13 @@ class Proxy:
     slot instead of only the very first one (still not one line per refused connection).
     upstream: (host, port) -> a socket already tunnelled to host:port, used instead of a direct connection
     once the resolver allowed the target (None: direct, ra-sandbox's default).
-    auth: (username, password) every request must send as Proxy-Authorization: Basic (None: no check)."""
+    auth: (username, password) every request must send as Proxy-Authorization: Basic (None: no check).
+    allow_hosts: the only host names a request may name (host_allowed; None: any public host, ra-sandbox's default).
+    on_decision: called as on_decision(ok, host, reason) for each decision (see the module docstring)."""
 
     def __init__(self, path=None, log=None, resolver=resolve, listener=None, max_connections=MAX_CONNECTIONS,
-                 idle_timeout=None, log_each_busy=False, upstream=None, auth=None):
+                 idle_timeout=None, log_each_busy=False, upstream=None, auth=None, allow_hosts=None,
+                 on_decision=None):
         self.path = str(path) if path is not None else None
         self.log = log or (lambda line: None)
         self.resolver = resolver
@@ -223,6 +255,8 @@ class Proxy:
         self.log_each_busy = log_each_busy
         self.upstream = upstream
         self.auth = None if auth is None else base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
+        self.allow_hosts = None if allow_hosts is None else tuple(allow_hosts)
+        self.on_decision = on_decision
         self._busy_logged = False  # with log_each_busy: logged since the last freed slot
         self._lock = threading.Lock()
         self._slots = threading.BoundedSemaphore(max_connections)
@@ -263,6 +297,7 @@ class Proxy:
                     elif self.busy == 1:  # one line, not one per connection
                         self.log(f"{time.strftime('%H:%M:%S')} REFUSE {self.max_connections} connections already open"
                                  " (further ones are closed and only counted)")
+                self._decided(False, None, "busy")
                 conn.close()
                 continue
             threading.Thread(target=self._handle_slot, args=(conn,), daemon=True).start()
@@ -275,13 +310,21 @@ class Proxy:
                 self._busy_logged = False
             self._slots.release()
 
-    def _record(self, ok, line):
+    def _record(self, ok, line, host=None, reason=None):
         with self._lock:
             if ok:
                 self.allowed += 1
             else:
                 self.refused += 1
         self.log(f"{time.strftime('%H:%M:%S')} {'ALLOW' if ok else 'REFUSE'} {printable(line)}")
+        self._decided(ok, host, reason or ("allowed" if ok else "malformed"))
+
+    def _decided(self, ok, host, reason):
+        if self.on_decision is not None:
+            try:
+                self.on_decision(ok, host, reason)
+            except Exception:  # noqa: BLE001  (a reporting problem never breaks the proxy)
+                pass
 
     def _read_head(self, conn, deadline, head=b""):
         """(head, bytes after it), or None (closed, too slow, too big)."""
@@ -321,7 +364,8 @@ class Proxy:
                 # Chromium sends credentials only after a 407 challenge, on the same connection or a new one.
                 # Wrong ones, or none after the challenge: refused and closed.
                 if ok is False or challenged:
-                    self._record(False, "proxy credentials " + ("wrong" if ok is False else "missing"))
+                    self._record(False, "proxy credentials " + ("wrong" if ok is False else "missing"),
+                                 reason="auth")
                     conn.sendall(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n"
                                  b"Connection: close\r\n\r\n")
                     return
@@ -343,14 +387,19 @@ class Proxy:
                 conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
                 return
             target = f"{host}:{port}"
+            if self.allow_hosts is not None and not host_allowed(host, self.allow_hosts):
+                self._record(False, f"{method} {target}: not on the allowlist", host, "not_listed")
+                conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n"
+                             b"X-Ra-Sandbox: host not on the allowlist\r\n\r\n")
+                return
             try:
                 addrs = self.resolver(host, port)
             except PermissionError as e:
-                self._record(False, f"{method} {target}: {e}")
+                self._record(False, f"{method} {target}: {e}", host, "not_public")
                 conn.sendall(f"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nX-Ra-Sandbox: {printable(e)}\r\n\r\n".encode())
                 return
             except (OSError, UnicodeError) as e:
-                self._record(False, f"{method} {target}: {e}")
+                self._record(False, f"{method} {target}: {e}", host, "unreachable")
                 conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
             last = None
@@ -371,10 +420,10 @@ class Proxy:
                     upstream.close()
                     upstream = None
             if upstream is None:
-                self._record(False, f"{method} {target}: {last}")
+                self._record(False, f"{method} {target}: {last}", host, "unreachable")
                 conn.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
-            self._record(True, f"{method} {target} ({sockaddr[0]})")
+            self._record(True, f"{method} {target} ({sockaddr[0]})", host, "allowed")
             conn.settimeout(self.idle_timeout)
             upstream.settimeout(self.idle_timeout)
             if request is None:

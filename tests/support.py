@@ -4,6 +4,7 @@
 - host/lib on sys.path (and the wake-bot Lambda src with add_wake_bot_src())
 - stub_boto3(): modules that create boto3 clients at import time stay offline
 - write_provider(): a fake host/providers/<name>/provider.sh under a temporary RA_ROOT
+- ra_common.sandbox_net -> host/lib/sandbox_net.py (agentctl install copies it into the installed package)
 - RA_TRACES -> a temporary dir (turn/action trace events), RA_TRACE_ID and RA_CHAT_ID removed
 - ra_common.activity.ACTIVITY_DIR (the activity log's host half) -> a temporary dir
 - RA_CLI_GUARD (a dev job's stub dir, also taken off PATH) removed
@@ -51,6 +52,13 @@ ROOTLIB = ROOT / "host/rootlib"
 if str(ROOTLIB) not in sys.path:
     sys.path.insert(0, str(ROOTLIB))
 import ra_common.trace  # noqa: E402
+
+# agentctl install copies host/lib/sandbox_net.py into the installed ra_common (ra-app's egress proxy); here the
+# repo's host/lib copy stands in for it, so `from ra_common import sandbox_net` gets the same module.
+import sandbox_net as _sandbox_net  # noqa: E402
+
+sys.modules.setdefault("ra_common.sandbox_net", _sandbox_net)
+ra_common.sandbox_net = _sandbox_net
 
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
              "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND"):
