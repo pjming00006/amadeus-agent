@@ -40,6 +40,10 @@ names a provider that can chat and is logged in, the bridge offers "Continue wit
 {"command": "fallback", "agent": ...} message; the bridge then starts a new
 conversation with that agent, hands over the history (labeled as context) plus the
 unanswered message, and answers. /new <agent> switches back.
+A reply that says "unavailable" (the provider couldn't reach its model: providers/local's gateway is off, its
+alias isn't set up, the GPU box didn't start, the turn timed out) does the same handoff at once, without
+buttons, after one plain line saying why; with no fallback logged in, a "⚠️ Agent unavailable" notice (the
+message stays kept as "stalled").
 
 Accounts (lib/accounts.py): every turn runs on the chat's account, set by /new and kept in the
 chat state, so a conversation never changes account. The usage-limit fallback runs on the same
@@ -70,7 +74,8 @@ provider_chat contract (in host/providers/<name>/provider.sh):
                                     runs in its own process group (/new kills it); prints one JSON line:
                                     {"session_id": "...", "text": "...", "error": null|"..."}
                                     plus "limited": true, "resets": "<text>" when the
-                                    provider's usage limit is hit
+                                    provider's usage limit is hit, or "unavailable": "<plain reason>"
+                                    when it couldn't reach its model (then the fallback answers)
   Environment it gets:
     RA_INSTRUCTIONS   extra instructions for the agent (lib/prompts/agent-tasks.md, filled in, plus
                       lib/prompts/agent-memory.md unless provider.sh defines provider_native_memory);
@@ -419,14 +424,19 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     if not commit_turn(state, key, turn, agent, account, session, "turn", update):
         return
     parts = []  # an answered reply's sent parts: its last one carries the idle notice (lib/chat/chat_idle.py)
+    auto = limit is not None and limit.get("unavailable") and fb[0]  # its model is down: fall back at once
     if limit is not None:
-        offer_fallback(tg, msg, agent, limit, fb, account)
+        if not auto:
+            offer_fallback(tg, msg, agent, limit, fb, account)
         ids = []
     else:
         ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True,
                       sent=parts)
     index_messages(state, key, turn.lock, conv, [msg.get("message_id")])
     index_messages(state, key, turn.lock, conv, ids or [], reply, parts)
+    if auto:
+        switch_agent(tg, state, key, dict(msg, command="fallback", agent=fb[0]), chat_agents(), turn,
+                     why=limit_note(agent, limit))
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
@@ -476,6 +486,8 @@ def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account
 
 
 def limit_note(agent, limit):
+    if (limit or {}).get("unavailable"):
+        return f"{agent} isn't available ({limit['unavailable']})"
     resets = (limit or {}).get("resets")
     return f"{agent} hit its usage limit{f' (resets {resets})' if resets else ''}"
 
@@ -491,7 +503,10 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
     offer to continue with fb (pick_fallback's (agent, account), or (None, None)). The button
     carries only the agent (the tap re-picks the account from the chat's when it's handled);
     its text names the account when it isn't the chat's own, so leaving it is a visible choice."""
-    head = notice("⏳ Usage limit reached", ("Agent", agent), ("Resets", (limit or {}).get("resets")))
+    if (limit or {}).get("unavailable"):
+        head = notice("⚠️ Agent unavailable", ("Agent", agent), ("Reason", limit["unavailable"]))
+    else:
+        head = notice("⏳ Usage limit reached", ("Agent", agent), ("Resets", (limit or {}).get("resets")))
     fb, fb_account = fb
     if fb:
         text = continue_button(fb if fb_account == account else accounts.label(fb, fb_account))
@@ -501,10 +516,11 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
     tg.send(msg["chat_id"], notice(head, no_fallback_reason(agent)), reply_to=msg.get("message_id"))
 
 
-def switch_agent(tg, state, key, msg, agents, turn=None):
+def switch_agent(tg, state, key, msg, agents, turn=None, why=None):
     """'Continue with <agent>' was tapped: new conversation with it, history as context,
     then the message the previous agent couldn't answer. A stale button (the stalled message
-    was answered since, or /new reset the chat) changes nothing."""
+    was answered since, or /new reset the chat) changes nothing. why: chat_turn's automatic
+    handoff (the agent's model unavailable): one plain line with the reason instead of the notice."""
     turn = turn or Turn(key)
     chat_id, agent = msg["chat_id"], msg.get("agent") or ""
     if agent not in agents:
@@ -546,9 +562,13 @@ def switch_agent(tg, state, key, msg, agents, turn=None):
     moved = None if same else f"{agent} has no {old_account} account, so this runs on {account}."
     if turn.aborted:  # a /new came in since: don't announce a switch it already undid
         return
-    tg.send(chat_id, notice("🔀 Switched agent", ("Agent", accounts.label(agent, account)),
-                            ("Context", f"the last {len(history)} messages"), moved,
-                            f"{back}{back_cmd} switches back."))
+    if why:
+        tg.send(chat_id, " ".join(filter(None, (f"{why}, so {agent} answers this.", moved,
+                                                f"{back_cmd} switches back."))))
+    else:
+        tg.send(chat_id, notice("🔀 Switched agent", ("Agent", accounts.label(agent, account)),
+                                ("Context", f"the last {len(history)} messages"), moved,
+                                f"{back}{back_cmd} switches back."))
     images = stalled.get("images") or []
     trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "fallback": True,
              "attachments": 1 if stalled.get("need") or images else 0}

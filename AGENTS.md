@@ -37,6 +37,10 @@ host/providers/<name>/cli-pin.json  the CLI's pinned version + sha256s (scripts/
                             only through common.sh pinned_download; .github/workflows/cli-pin.yml checks weekly)
 host/providers/<name>/usage.py  optional: usage-limit windows for Telegram /usage (contract in lib/usage_limits.py)
 host/providers/<name>/mcp.py    optional: writes MCP servers + tool approvals into the CLI's config (lib/mcp_host/mcp_sync.py)
+host/providers/local/       Codex on the model gateway (docs/architecture/local-provider.md): sources codex/provider.sh,
+                            own CODEX_HOME (.codex-local), gateway_config.py (the [model_providers.ra-gateway] table),
+                            "unavailable" -> the bridge's automatic fallback; USES_MODEL_GATEWAY=1 (agentctl
+                            gateway_providers: installed only while model_gateway = on)
 host/lib/                   generic helpers at the top; the rest in packages (`from chat import telegram_api`,
                             host/lib on sys.path): chat/ (bridge + Telegram), devjobs/ (dev jobs, PRs, GitHub),
                             mcp_host/ (MCP servers), tracing/ (traces, turn records, task report), prompts/ (*.md)

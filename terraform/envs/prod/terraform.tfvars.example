@@ -31,6 +31,11 @@ agent_provider = "claude"
 # For codex (as a chat agent):
 #   codex_chat_sandbox = read-only | workspace-write (default, with network) | danger-full-access
 #   codex_model        = optional model override
+# For local (Codex on the model gateway, needs model_gateway = "on"; docs/architecture/local-provider.md):
+#   local_model_alias  = gateway alias: local-qwen (default) | luna
+#   local_chat_sandbox = like codex_chat_sandbox (default workspace-write)
+#   local_turn_timeout_minutes = a longer turn stops and falls back to chat_fallback (default "15")
+#   local_wake_timeout_minutes = wait this long for the GPU box (default "10")
 agent_settings = {
   spawn    = "same-dir"
   name     = "aws-agent"

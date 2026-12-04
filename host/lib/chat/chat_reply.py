@@ -1,7 +1,10 @@
 """What the bridge makes of a provider_chat reply (host/lib/chat/telegram_bridge.py re-exports these).
 
 parse_reply: provider_chat's JSON line (or raw output when the CLI failed early) -> (session id,
-reply text without the echoed "[Now: …]" line, usage limit or None).
+reply text without the echoed "[Now: …]" line, limit or None). limit: {"resets"} for a usage limit, or
+{"resets": None, "unavailable": "<plain reason>"} when the provider couldn't reach its model (provider_chat's
+"unavailable", e.g. providers/local: the gateway is off or the GPU box didn't start). Both go to the
+fallback; an unavailable one in a chat without asking (lib/chat/telegram_bridge.py chat_turn).
 
 NO_UPDATE: a scheduled run (task or agent-tasks follow-up) whose whole reply is NO_UPDATE has
 nothing worth telling the owner; the bridge logs it and sends nothing (lib/prompts/agent-tasks.md).
@@ -46,6 +49,8 @@ def parse_reply(agent, returncode, stdout, stderr):
         tail = raw.strip()[-800:]
         return None, f"{agent} returned invalid JSON (exit {returncode}):\n{tail}", usage_limit(raw)
     limit = {"resets": out.get("resets")} if out.get("limited") else None
+    if limit is None and out.get("unavailable"):
+        limit = {"resets": None, "unavailable": " ".join(str(out["unavailable"]).split())[:200]}
     if limit is None and out.get("error"):
         limit = usage_limit(out["error"])
     if out.get("error"):
