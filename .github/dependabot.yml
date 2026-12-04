@@ -56,6 +56,23 @@ updates:
         applies-to: security-updates
         patterns: ["*"]
 
+  # The GPU model box's vLLM lock (scripts/gpu-model/pins.py lock; x86_64-only hashes): vLLM and model
+  # go together, so version bumps are deliberate (docs/architecture/gpu-model-server.md). Security only.
+  - package-ecosystem: pip
+    directory: "/scripts/gpu-model"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+    open-pull-requests-limit: 0
+    labels: [dependencies]
+    commit-message:
+      prefix: "deps(gpu-model)"
+    groups:
+      gpu-model-security:
+        applies-to: security-updates
+        patterns: ["*"]
+
   # Actions stay pinned by commit SHA; Dependabot moves the SHA and its "# vX" comment together.
   - package-ecosystem: github-actions
     directory: "/"

@@ -1,0 +1,7 @@
+# One self-shutdown check (scripts/gpu-model/gpu_idle.py); gpu-model-idle.timer runs it every minute.
+[Unit]
+Description=GPU model: power off when idle or over the daily cap
+
+[Service]
+Type=oneshot
+ExecStart=/opt/gpu-model/bin/gpu_idle.py

@@ -1,0 +1,113 @@
+{
+ "repo": "Intel/Qwen3.6-27B-int4-AutoRound",
+ "revision": "abc86de19eb1ebbf6a7df4582341325c22ddcb7d",
+ "license": "apache-2.0",
+ "vllm_args": [
+  "--language-model-only",
+  "--reasoning-parser=qwen3",
+  "--enable-auto-tool-choice",
+  "--tool-call-parser=qwen3_coder"
+ ],
+ "files": [
+  {
+   "path": "chat_template.jinja",
+   "size": 7764,
+   "sha256": "e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259"
+  },
+  {
+   "path": "config.json",
+   "size": 15515,
+   "sha256": "c5680f226a9aebf2b07b8ea07062863b22daf18a3be0f8deafffd137c0e27fc7"
+  },
+  {
+   "path": "generation_config.json",
+   "size": 213,
+   "sha256": "65c8aaff6079c3b613be6d90d146844edc3cc0bf7b5633510d9e344a3bfa504f"
+  },
+  {
+   "path": "model-00001-of-00010.safetensors",
+   "size": 2139874528,
+   "sha256": "a9d998ed87fa8ca52e60646e4465b366f782bd582c6a60c6de9e814aa2a1df95"
+  },
+  {
+   "path": "model-00002-of-00010.safetensors",
+   "size": 2133383296,
+   "sha256": "3b4041c646e177a4f58a75130c13a50b2667e3eb80f9912a47d3d4cc28cf4692"
+  },
+  {
+   "path": "model-00003-of-00010.safetensors",
+   "size": 2133383296,
+   "sha256": "a7790f9a2476f425a8d77f83e2c8ff97a0383f89910fac530e5c1f5cc533f875"
+  },
+  {
+   "path": "model-00004-of-00010.safetensors",
+   "size": 2125209320,
+   "sha256": "39d83b9d26a894533ac39eddb68517376967ba301d39b916ed2c6375947508cb"
+  },
+  {
+   "path": "model-00005-of-00010.safetensors",
+   "size": 2133362544,
+   "sha256": "91876cbe43669eea0f5092af80fde603e80dc04723c1dea66ea1ffd4b779aac1"
+  },
+  {
+   "path": "model-00006-of-00010.safetensors",
+   "size": 2146938240,
+   "sha256": "0734cbfe9b42a8335a4ccbf6944ad82030c3aa41c4996e5000d3edbbdbfeb4fa"
+  },
+  {
+   "path": "model-00007-of-00010.safetensors",
+   "size": 800644800,
+   "sha256": "0cf2cb72a8489fa2fee767d3197095f85a28f572cf902c553fbf0c026be9d4ee"
+  },
+  {
+   "path": "model-00008-of-00010.safetensors",
+   "size": 2542796928,
+   "sha256": "523519d7fa60253296b229d2486060d7e5c457e24a422c3fd1ae4e8c2287ebd8"
+  },
+  {
+   "path": "model-00009-of-00010.safetensors",
+   "size": 10344,
+   "sha256": "e72381d38bbf07df91aa6671d874ee0b00ab54070c53934ba30e9365293c9365"
+  },
+  {
+   "path": "model-00010-of-00010.safetensors",
+   "size": 2542796896,
+   "sha256": "abed7b0a601b5837427b299e44faad8ad0ec64bdce16da2147736eeff4bb86a9"
+  },
+  {
+   "path": "model.safetensors.index.json",
+   "size": 192182,
+   "sha256": "383abf17ac09556b1a769b2afa2654f6da0c98e5224b9d3770a9a4a69f1b2a6f"
+  },
+  {
+   "path": "model_extra_tensors.safetensors",
+   "size": 298305576,
+   "sha256": "7cc0f34cc732905a487bb4e4b5704f34090b61019cf282750f093aeca01de612"
+  },
+  {
+   "path": "preprocessor_config.json",
+   "size": 443,
+   "sha256": "3a159dfec9978a186a72ba085e0ad6a050f3968d8b364218d7bd13f5c89381f2"
+  },
+  {
+   "path": "processor_config.json",
+   "size": 1191,
+   "sha256": "d89ef49ce9cd37fbf510158e13c1ef063d9286411c1ec9049932dbe0487143b1"
+  },
+  {
+   "path": "quantization_config.json",
+   "size": 10905,
+   "sha256": "690b12b034509bf5ec0101b765fd670b0e50f320cca126ba6b9dcb932d7e953f"
+  },
+  {
+   "path": "tokenizer.json",
+   "size": 19989325,
+   "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"
+  },
+  {
+   "path": "tokenizer_config.json",
+   "size": 1165,
+   "sha256": "792fa3f0cb88b111e54ef3134c873531008c4df471d108da17903426e308aa7b"
+  }
+ ]
+}
