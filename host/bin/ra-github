@@ -163,7 +163,7 @@ MAX_COMMENTS = 30         # newest comments shown per kind
 MAX_FILES = 100
 MAX_COMMITS = 30
 LIST_LIMIT = 100
-ISSUE_PAGES = 3           # pages `issues` reads at most to fill --limit (the list has PRs in it too)
+ISSUE_PAGES = 3           # 100-item pages `issues` reads at most to fill --limit (the list has PRs in it too)
 MAX_LABELS = 20           # labels / assignees shown per issue
 MAX_LINKED = 20           # linked PRs shown per issue
 MAX_RUNS = 3              # workflow runs looked at per commit: the newest of each workflow
@@ -956,14 +956,23 @@ NO_ISSUES = ("the credential can't read issues: the GitHub App (or the PR token)
              "grants it on the App and accepts it on the installation (README: GitHub PR status)")
 
 
-def issues_unreadable(c, e, missing_is_permission=True):
-    """A GitHubFailed on an issues endpoint -> Failed(NO_ISSUES) when a missing Issues: Read explains it (403; a
-    404 too when the App's installation lacks the permission, or on the list itself); anything else as it is."""
-    lacks = c.kind == "app" and "issues" not in RUN.get("app_permissions", set())
-    if e.status == 403 or (e.status == 404 and (lacks or missing_is_permission)):
+def issues_unreadable(e, missing_is_permission=True):
+    """A GitHubFailed on an issues endpoint -> Failed(NO_ISSUES) when a missing Issues: Read explains it (403, or a
+    404 on the list itself); anything else as it is."""
+    if e.status == 403 or (e.status == 404 and missing_is_permission):
         trace(issues_unreadable=1)
         return Failed(NO_ISSUES)
     return e
+
+
+def issues_client(repo):
+    """Client for the issue verbs. An App installation without Issues: Read fails here, before any request:
+    GitHub lets Pull requests: Read list a repo's issues too, so the list would answer 200 with only PRs in it."""
+    c = Client(repo)
+    if c.kind == "app" and "issues" not in RUN.get("app_permissions", set()):
+        trace(issues_unreadable=1)
+        raise Failed(NO_ISSUES)
+    return c
 
 
 def issue_state(issue):
@@ -989,16 +998,18 @@ def assignee_names(items):
 
 
 def cmd_issues(repo, state="open", label=None, limit=30):
-    c = Client(repo)
-    query = {"state": state, "per_page": limit, "sort": "updated", "direction": "desc"}
+    c = issues_client(repo)
+    query = {"state": state, "per_page": LIST_LIMIT, "sort": "updated", "direction": "desc"}
     if label:
         query["labels"] = label
-    issues, skipped, more = [], 0, False
+    # Full pages, whatever --limit is: PRs share the list, so a page of `limit` items may hold few issues.
+    issues, skipped, more, full = [], 0, False, False
     for page in range(1, ISSUE_PAGES + 1):
         try:
             got = as_list(c.get("/issues", **query, **({"page": page} if page > 1 else {})))
         except GitHubFailed as e:
-            raise issues_unreadable(c, e) from None
+            raise issues_unreadable(e) from None
+        full = len(got) >= LIST_LIMIT
         for item in got:
             if "pull_request" in item:  # the issues API lists PRs too
                 skipped += 1
@@ -1006,7 +1017,7 @@ def cmd_issues(repo, state="open", label=None, limit=30):
                 issues.append(item)
             else:
                 more = True
-        if len(issues) >= limit or len(got) < limit:
+        if len(issues) >= limit or not full:
             break
     data = [f"Label filter: {one_line(label, 60)}"] if label else []
     for it in issues:
@@ -1017,20 +1028,27 @@ def cmd_issues(repo, state="open", label=None, limit=30):
             data.append("  labels: " + label_names(it.get("labels")))
     head = (f"{repo}: {len(issues)} issues, state {state}{', one label' if label else ''} (most recently updated "
             f"first, up to {limit}; pull requests left out: sudo ra-github prs)")
-    if more or len(got) == limit:
+    if len(issues) >= limit and (more or full):
         head += "\nMore issues may match: raise --limit, or filter with --state or --label"
+    elif full:
+        head += (f"\nOnly the {ISSUE_PAGES * LIST_LIMIT} most recently updated issues and PRs were read; older "
+                 "issues may match: filter with --state or --label")
+    if not issues and skipped and c.kind == "pat":
+        head += ("\nOnly pull requests came back: the PR token may lack Issues: Read (the owner adds it to the "
+                 "token; README: GitHub PR status)")
     return "\n".join([head] + (wrap(data) if data else [])), {"count": len(issues), "prs_skipped": skipped}
 
 
 def linked_prs(c, number):
-    """(untrusted lines naming the PRs that cross-reference the issue, problem or None). The timeline is one
-    request (oldest first, the first page only); a timeline the credential can't read is said, not fatal."""
+    """(untrusted lines naming the PRs that cross-reference the issue, problem or None, cut). The timeline is one
+    request (oldest first, the first page only: cut says it was full); a timeline the credential can't read is
+    said, not fatal."""
     try:
         events = as_list(c.get(f"/issues/{number}/timeline", per_page=LIST_LIMIT))
     except GitHubFailed as e:
         if e.status not in (403, 404):
             raise
-        return [], "not readable (the credential can't read the issue's timeline)"
+        return [], "not readable (the credential can't read the issue's timeline)", False
     seen, lines = set(), []
     for ev in events:
         src = ev.get("source") if ev.get("event") == "cross-referenced" else None
@@ -1046,24 +1064,25 @@ def linked_prs(c, number):
         merged = (it.get("pull_request") or {}).get("merged_at")
         st = f"merged {when(merged)}" if merged else issue_state(it)
         lines.append(f"  {where}#{key[1]} {st}: {one_line(it.get('title'), 200)}")
-    return lines, None
+    return lines, None, len(events) >= LIST_LIMIT
 
 
 def cmd_issue(repo, number, comments=False):
-    c = Client(repo)
+    c = issues_client(repo)
     try:
         issue = c.get(f"/issues/{number}")
     except GitHubFailed as e:
-        raise issues_unreadable(c, e, missing_is_permission=False) from None
+        raise issues_unreadable(e, missing_is_permission=False) from None
     if not isinstance(issue, dict):
         raise Failed("GitHub returned no issue")
     if "pull_request" in issue:
         raise Refused(f"#{number} is a pull request, not an issue: sudo ra-github pr {repo.split('/', 1)[1]} {number}")
-    prs, problem = linked_prs(c, number)
+    prs, problem, cut = linked_prs(c, number)
     lines = [f"Issue #{number} in {repo}",
              f"State: {issue_state(issue)}",
              f"Comments: {num(issue.get('comments'))}",
              f"Linked PRs: {len(prs)}" + (f" (first {MAX_LINKED} shown)" if len(prs) > MAX_LINKED else "")
+             + (f" (from the first {LIST_LIMIT} timeline events only)" if cut else "")
              if not problem else f"Linked PRs: {problem}",
              f"Created: {when(issue.get('created_at'), False)} · updated {when(issue.get('updated_at'), False)}",
              f"Link: https://github.com/{repo}/issues/{number}"]
@@ -1078,7 +1097,7 @@ def cmd_issue(repo, number, comments=False):
         try:
             conv = newest(as_list(c.get(f"/issues/{number}/comments", per_page=100)), "created_at")
         except GitHubFailed as e:
-            raise issues_unreadable(c, e) from None
+            raise issues_unreadable(e) from None
         n_comments = len(conv)
         data.append(f"Comments ({len(conv)}, newest {MAX_COMMENTS} at most):")
         for r in conv:

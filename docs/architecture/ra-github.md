@@ -52,8 +52,10 @@ flowchart LR
   3 failed jobs' logs, or one job of those runs (`--job`), timestamps and ANSI codes stripped.
 - **Issues.** `issues` lists the repo's issues, most recently updated first (`--state`, one `--label`, `--limit`
   up to 100). GitHub's issues list has pull requests in it too: they are left out, and `issues` reads up to 3
-  pages to fill the limit. `issue N` shows state, labels, assignees, the body, and the PRs that cross-reference it
-  (one `timeline` request, its first 100 events; a timeline it can't read is said, not fatal); `--comments` adds
+  pages of 100 to fill the limit, whatever `--limit` is. When those 300 items end before the limit is filled, the
+  answer says older issues may match and to filter with `--state` or `--label`. `issue N` shows state, labels,
+  assignees, the body, and the PRs that cross-reference it (one `timeline` request, its first 100 events, said when
+  the timeline has more; a timeline it can't read is said, not fatal); `--comments` adds
   the newest 30 comments. A PR number given to `issue` is refused with the `pr` command to use instead. The label
   argument (1-50 characters, no commas, no hidden characters) is checked before any request.
 - **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests per run
@@ -64,9 +66,11 @@ flowchart LR
   `ra_common.text`); outside it only numbers, fixed words, validated SHAs and times in the owner's zone.
 - **Missing check permissions** (the App or token without Checks / Commit statuses / Actions read): the checks
   or failed-jobs line says so and names the permission; the rest of the answer still comes. `logs` without
-  Actions read fails with the same note. Without **Issues: Read** (a 403, or a 404 while the App's installation
-  lacks the permission) `issues` and `issue` fail with one plain line naming the permission the owner must grant
-  (traced `issues_unreadable`).
+  Actions read fails with the same note. Without **Issues: Read** `issues` and `issue` fail with one plain line
+  naming the permission the owner must grant (traced `issues_unreadable`). For the App this is checked before any
+  issues request, from the permissions its installation reports: GitHub also lets Pull requests: Read list a repo's
+  issues, so the list could answer with PRs only. For the PR token, whose permissions can't be read, a 403 (or a
+  404 on the list) says it, and a list that returns only PRs adds a line saying the token may lack Issues: Read.
 - **Tracing.** One `action` event per run (`github.<verb>`; meta: repo once resolved, PR or issue number, auth
   kind, counts (checks, failed jobs, annotations; for `logs` jobs, log bytes and lines; for `issues` issues and
   PRs left out; for `issue` comments, labels and linked PRs), request count, duration; never log text, titles,
