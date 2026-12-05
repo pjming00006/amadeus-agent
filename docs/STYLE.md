@@ -172,6 +172,8 @@ Adding a new emoji: add it here first, with one meaning, and check it isn't take
 
 ## 6. Agent replies (chat and scheduled runs)
 
+- The agent's name is Kurisu (it signs notes to Muse, the owner's external AI secretary, with it); a
+  name only, the voice stays as below.
 - Language and basics as in sections 1-2. Markdown is rendered to Telegram HTML (bold, italic, code,
   links, quotes, bullets); keep it light.
 - Confirm actions in **one line**: what was done, with names and IDs ("Task t1a2b waits for your Confirm;
