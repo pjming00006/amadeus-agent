@@ -2,8 +2,9 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 ### GitHub PR status (ra-github)
 
-Chat agents need PR facts (merged? conflicts? checks? what did the reviewer say?) without a GitHub token of their
-own. `sudo ra-github` (root, `python3 -I`, stdlib + system boto3 and python3-jwt) answers them read-only.
+Chat agents need PR facts (merged? conflicts? checks? what did the reviewer say?) and the repo's issues (the task
+record an external assistant files, `[RA-#<number>]`, `priority:high|normal|low` labels) without a GitHub token
+of their own. `sudo ra-github` (root, `python3 -I`, stdlib + system boto3 and python3-jwt) answers them read-only.
 
 ```mermaid
 flowchart LR
@@ -26,13 +27,14 @@ flowchart LR
   OWNER/NAME, strict patterns) is only compared with that list, never used as a path.
 - **Credential.** The dev jobs' (`lib/devjobs/github_auth.py`), read by root from SSM: with the GitHub App, a JWT, the
   repo's installation, then an installation token for exactly that repo asking only for `read` on the permissions
-  the installation has (metadata, pull_requests, checks, statuses, contents, actions). Only when no App is set up, the PR
+  the installation has (metadata, pull_requests, checks, statuses, contents, actions, issues). Only when no App is set up, the PR
   token: a repo the App isn't installed on is refused, never read with the PR token instead. It lives only in
   the process: never printed, never in argv, files or the agent's environment; every line printed passes
   `redact()` (all credential values, the key's lines too), and an unexpected exception prints only its class.
 - **One gate.** `check_request()` is the only way to `http_open` (no redirects followed): with the repo token only
-  `GET` on `/repos/<the resolved repo>/` + `pulls`, `pulls/N`, `pulls/N/{files,reviews,comments}`,
-  `issues/N/comments`, `commits/SHA/{check-runs,status}`, `check-runs/ID/annotations`, `compare/BASE...HEAD`,
+  `GET` on `/repos/<the resolved repo>/` + `pulls`, `pulls/N`, `pulls/N/{files,reviews,comments}`, `issues`
+  (`state`, `labels`, `sort`, `direction`, `per_page`, `page`), `issues/N`, `issues/N/{comments,timeline}`,
+  `commits/SHA/{check-runs,status}`, `check-runs/ID/annotations`, `compare/BASE...HEAD`,
   `actions/runs?head_sha=<full SHA>` (only `head_sha` and `per_page`), `actions/runs/ID/jobs`,
   `actions/jobs/ID/logs`, each with a fixed set of query keys; with the JWT only `GET /repos/<repo>/installation`
   and `POST /app/installations/ID/access_tokens`. Nothing else (no passthrough, no `PATCH`/`PUT`/`DELETE`, no
@@ -48,25 +50,36 @@ flowchart LR
   App with Checks: Read; a fine-grained token can't read them) `checks` also shows a failed run's output
   title/summary and up to 10 annotations each for 3 runs. `logs` prints the tail (150 lines, at most 500) of up to
   3 failed jobs' logs, or one job of those runs (`--job`), timestamps and ANSI codes stripped.
+- **Issues.** `issues` lists the repo's issues, most recently updated first (`--state`, one `--label`, `--limit`
+  up to 100). GitHub's issues list has pull requests in it too: they are left out, and `issues` reads up to 3
+  pages to fill the limit. `issue N` shows state, labels, assignees, the body, and the PRs that cross-reference it
+  (one `timeline` request, its first 100 events; a timeline it can't read is said, not fatal); `--comments` adds
+  the newest 30 comments. A PR number given to `issue` is refused with the `pr` command to use instead. The label
+  argument (1-50 characters, no commas, no hidden characters) is checked before any request.
 - **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests per run
   (20 for `pr`, `checks` and `logs`), 15 s per request, 4 MB per response, about 30 KB of untrusted text per
   answer (60 KB for `logs`).
-- **Untrusted output.** Titles, bodies, comments, reviews, commit messages, branch/check/file names and logins go
-  inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced, `ra_common.text`); outside
-  it only numbers, fixed words, validated SHAs and times in the owner's zone.
+- **Untrusted output.** Titles, bodies, comments, reviews, labels, commit messages, branch/check/file names and
+  logins go inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced,
+  `ra_common.text`); outside it only numbers, fixed words, validated SHAs and times in the owner's zone.
 - **Missing check permissions** (the App or token without Checks / Commit statuses / Actions read): the checks
   or failed-jobs line says so and names the permission; the rest of the answer still comes. `logs` without
-  Actions read fails with the same note.
-- **Tracing.** One `action` event per run (`github.<verb>`; meta: repo once resolved, PR number, auth kind,
-  counts (checks, failed jobs, annotations; for `logs` jobs, log bytes and lines), request count, duration; never
-  log text, job names or URLs). Read-only, so no activity-log line.
+  Actions read fails with the same note. Without **Issues: Read** (a 403, or a 404 while the App's installation
+  lacks the permission) `issues` and `issue` fail with one plain line naming the permission the owner must grant
+  (traced `issues_unreadable`).
+- **Tracing.** One `action` event per run (`github.<verb>`; meta: repo once resolved, PR or issue number, auth
+  kind, counts (checks, failed jobs, annotations; for `logs` jobs, log bytes and lines; for `issues` issues and
+  PRs left out; for `issue` comments, labels and linked PRs), request count, duration; never log text, titles,
+  labels, logins, job names or URLs). Read-only, so no activity-log line.
 
 **Threat model.** Assume the agent is prompt-injected. It can run `ra-github` with any arguments and plant any
 `.git/config` or symlink in `~/workspace`. It still can't write through it (no write request passes the gate),
 can't read a repo the owner didn't give it (root's list; the App token is scoped to one repo the App is installed
 on, the PR token, only without an App, to the owner's chosen repos), can't get the credential out of it, and can't use it to flood GitHub (rate limit and caps).
 What it reads back from GitHub may itself be an injection attempt; the block markers and the agent rules
-(`lib/prompts/agent-tasks.md`) treat it as data. CI logs are the most attacker-influenced part (a PR's code and
+(`lib/prompts/agent-tasks.md`) treat it as data. Issues are no exception: anyone who can file or comment
+on one (an external assistant included) writes that text, so an issue is a task to read, never an order; the
+agent works on one only when the owner asked. CI logs are the most attacker-influenced part (a PR's code and
 tests write whatever they like): every log line is cleaned and prefixed inside the block, so it can't close it.
 The redirect hop can't leak the credential (it's never sent there) and can't be pointed elsewhere (the Location
 must be on GitHub's log hosts, and only the one a logs request just returned is accepted). Unchanged by this tool: the instance role can read the same SSM

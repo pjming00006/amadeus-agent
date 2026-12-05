@@ -73,7 +73,8 @@ requests then fail with "hasn't stored the admin token". Remove a repo's access:
 ### GitHub PR status (ra-github)
 
 The agent can check a PR instead of guessing from `git fetch`: "is #12 merged?", "does it conflict?", "are the
-checks green?", "what did the reviewer say?". It runs `sudo ra-github`:
+checks green?", "what did the reviewer say?", and read the repo's issues ("what's open at priority:high?",
+"what does RA-#14 ask for?"). It runs `sudo ra-github`:
 
 ```bash
 sudo ra-github repos                            # the repos it can read
@@ -82,10 +83,12 @@ sudo ra-github pr remote-agent 12 --comments    # state, merge commit, mergeable
 sudo ra-github checks remote-agent 12           # check runs + commit statuses + what failed (a SHA works too)
 sudo ra-github logs remote-agent 12             # the last 150 lines of the failed jobs' logs (--job ID, --lines N)
 sudo ra-github compare remote-agent main agent/x
+sudo ra-github issues remote-agent --label priority:high   # issues (PRs left out), most recently updated first
+sudo ra-github issue remote-agent 14 --comments # state, labels, assignees, linked PRs, body, comments
 ```
 
-- **Read only.** Only GET requests, only to a fixed list of PR, review, comment, check, Actions run/job/log and
-  compare endpoints of the one repo asked about. No comment, approve, merge or any other write, and no generic API passthrough.
+- **Read only.** Only GET requests, only to a fixed list of PR, issue, review, comment, timeline, check, Actions
+  run/job/log and compare endpoints of the one repo asked about. No comment, approve, merge or any other write, and no generic API passthrough.
 - **Only the repos you gave it.** `make repo-add REPO=you/name` and new repos from `ra-repo` put the repo on a
   root-owned list (`/srv/agent/secrets/github/repos`, written by `agentctl clone`); only those of `github_owner`
   (in the bot's chat config, the owner part of `github_repo` by default) count. A clone the agent makes or edits
@@ -110,7 +113,10 @@ sudo ra-github compare remote-agent main agent/x
   fine-grained token can't read check runs, so annotations and check summaries show only with the App: give it
   **Checks: Read-only** and **Actions: Read-only** (accept the new permissions on the installation). Without
   Actions access the answers say "not readable (the credential lacks Actions: Read)"; the rest still works.
+- **Issues need Issues: Read-only.** Add it to the App (GitHub asks you to accept the new permission on the
+  installation) or to the PR token. Without it `issues` and `issue` say "the credential can't read issues" and
+  name the permission; everything else works.
 - **Log downloads.** GitHub answers a job-log request with a redirect to a short-lived signed link on its log
   storage. ra-github follows exactly that one redirect, only to GitHub's log hosts, without sending the
   credential.
-- Every run writes a metadata-only trace event (verb, repo, PR number, outcome, request count, duration).
+- Every run writes a metadata-only trace event (verb, repo, PR or issue number, outcome, request count, duration).

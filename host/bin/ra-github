@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-"""ra-github: read-only GitHub PR status for the agent (open/merged, mergeable, checks, reviews, comments).
+"""ra-github: read-only GitHub PR status and issues for the agent (open/merged, mergeable, checks, reviews,
+comments; issues, their labels and comments).
 
   sudo ra-github repos                              the repos it may read: root's list (/srv/agent/secrets/github/repos,
                                                     written by `agentctl clone`: make repo-add, ra-repo), only the chat
@@ -15,6 +16,10 @@
                                                     the failed jobs' logs in the newest runs for that commit (at most
                                                     3 jobs), or of one job of those runs
   sudo ra-github compare REPO BASE HEAD             ahead/behind, commits and files between two refs
+  sudo ra-github issues REPO [--state open|closed|all] [--label NAME] [--limit N]   the repo's issues (pull
+                                                    requests left out), most recently updated first (default open, 30)
+  sudo ra-github issue REPO NUMBER [--comments]     one issue: state, labels, assignees, linked PRs (the timeline's
+                                                    cross-references), body; --comments adds its comments
 
 REPO is a listed repo's NAME (`remote-agent`, its clone's directory name in ~/workspace) or its OWNER/NAME.
 Anything else is refused, including repos not on root's list, another owner's repo, and path tricks: the argument
@@ -30,7 +35,7 @@ uses (host/lib/devjobs/github_auth.py); this tool can't import that (root, -I), 
 
 Read only: check_request() is the one gate in front of http_open. With the repo token it allows only GET, only to
 an explicit list of REST endpoints of the one resolved repo (pulls list/get, pull files, reviews, review comments,
-issue comments, a commit's check-runs and status, a check run's annotations, compare, the Actions runs of one full
+issues list/get, issue comments, an issue's timeline, a commit's check-runs and status, a check run's annotations, compare, the Actions runs of one full
 commit SHA, a run's jobs, a job's logs). No generic API path, no POST/PATCH/PUT/DELETE. The one POST is GitHub's
 token mint (/app/installations/<id>/access_tokens, with the App's JWT, asking only for read permissions on the one
 repo); with the JWT the gate allows nothing else but the GET of the repo's installation.
@@ -42,14 +47,14 @@ further redirect is not followed. Each request has a timeout, each run a request
 verbs that look up jobs), each response a size cap; at most RATE_LIMIT runs per minute (root-only state in
 /srv/agent/secrets/github/).
 
-Untrusted output: titles, bodies, comments, review text, commit messages, branch names, logins, check names and file
-names come from other people (and agents). They are printed only inside an "untrusted GitHub data" block with a
+Untrusted output: titles, bodies, comments, review text, labels, commit messages, branch names, logins, check names
+and file names come from other people (and agents). They are printed only inside an "untrusted GitHub data" block with a
 fresh tag (ra_common.text.untrusted_block, as ra-calendar), hidden/control characters replaced. Outside it are only
 numbers, fixed words, validated SHAs and times (the owner's zone). Job logs are attacker-influenced too (a PR's
 code writes them): ANSI codes and timestamps stripped, each line cleaned, all inside the block.
 
-Each run appends one metadata-only action event to /srv/agent/traces/actions/ (verb, repo, PR number, outcome,
-request count, duration; for logs the job count, bytes and lines; never PR or log text). Read-only, so no activity-log line (that log is for changes).
+Each run appends one metadata-only action event to /srv/agent/traces/actions/ (verb, repo, PR or issue number,
+outcome, request count, duration; for logs the job count, bytes and lines; never PR, issue, label or log text). Read-only, so no activity-log line (that log is for changes).
 
 `agentctl install` copies this file to /usr/local/bin/ra-github (root:root, 755) and lets the agent user run exactly
 that path as root (sudoers). Runs as root: stdlib only (plus the system python3-boto3 for SSM and python3-jwt for the
@@ -145,19 +150,22 @@ API_HOST = "api.github.com"
 # The same SSM parameters as host/lib/devjobs/github_auth.py (under /<name>/secrets/).
 PAT_PARAM, APP_ID_PARAM, APP_KEY_PARAM = "github-pr-token", "github-app-id", "github-app-private-key"
 # What the installation token asks for (only those the installation has; all read).
-APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents", "actions")
+APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents", "actions", "issues")
 RATE_LIMIT = 10           # runs per rolling minute
 TIMEOUT = 15              # seconds per GitHub request
 MAX_REQUESTS = 12         # GitHub requests per run (the token mint and a log hop included) ...
 REQUEST_CAPS = {"pr": 20, "checks": 20, "logs": 20}  # ... except for the verbs that also look up runs and jobs
 RESPONSE_LIMIT = 4 << 20  # bytes per response
 OUTPUT_LIMIT = 30000      # characters of untrusted data per run
-BODY_LIMIT = 4000         # characters of a PR body
+BODY_LIMIT = 4000         # characters of a PR or issue body
 COMMENT_LIMIT = 1500      # characters per comment / review
 MAX_COMMENTS = 30         # newest comments shown per kind
 MAX_FILES = 100
 MAX_COMMITS = 30
 LIST_LIMIT = 100
+ISSUE_PAGES = 3           # pages `issues` reads at most to fill --limit (the list has PRs in it too)
+MAX_LABELS = 20           # labels / assignees shown per issue
+MAX_LINKED = 20           # linked PRs shown per issue
 MAX_RUNS = 3              # workflow runs looked at per commit: the newest of each workflow
 MAX_FAILED_JOBS = 5       # failed jobs shown per answer
 MAX_ANNOTATED = 3         # failed check runs whose annotations are fetched (checks)
@@ -184,6 +192,7 @@ NUMBER_RE = re.compile(r"[1-9][0-9]{0,8}")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
 ID = r"[1-9][0-9]{0,15}"  # run, job and check-run ids
 ID_RE = re.compile(ID)
+LABEL_RE = re.compile(r"[^,\s](?:[^,]{0,48}[^,\s])?")  # GitHub label names: at most 50 characters; no commas here
 
 # The only GitHub requests: (method, credential kind, path pattern, allowed query keys, required query values).
 # check_request() enforces it.
@@ -192,7 +201,9 @@ REPO_GETS = (
     (re.compile(r"/pulls"), {"state", "per_page", "sort", "direction"}, {}),
     (re.compile(r"/pulls/[1-9][0-9]{0,8}"), set(), {}),
     (re.compile(r"/pulls/[1-9][0-9]{0,8}/(?:files|reviews|comments)"), {"per_page", "page"}, {}),
-    (re.compile(r"/issues/[1-9][0-9]{0,8}/comments"), {"per_page", "page"}, {}),
+    (re.compile(r"/issues"), {"state", "labels", "per_page", "page", "sort", "direction"}, {}),
+    (re.compile(r"/issues/[1-9][0-9]{0,8}"), set(), {}),
+    (re.compile(r"/issues/[1-9][0-9]{0,8}/(?:comments|timeline)"), {"per_page", "page"}, {}),
     (re.compile(r"/commits/[0-9a-f]{7,40}/(?:check-runs|status)"), {"per_page"}, {}),
     (re.compile(rf"/check-runs/{ID}/annotations"), {"per_page"}, {}),
     (re.compile(rf"/compare/{REF}\.\.\.{REF}"), {"per_page"}, {}),
@@ -341,7 +352,7 @@ def github_error(status, body):
         pass
     msg = one_line(msg or "", 200)
     if status == 404:
-        return ("GitHub: not found (404): no such PR, commit or ref, or the credential can't see it"
+        return ("GitHub: not found (404): no such PR, issue, commit or ref, or the credential can't see it"
                 + (f": {msg}" if msg else ""))
     if 300 <= status < 400:
         return f"GitHub answered with a redirect ({status}; repo renamed or moved?); not followed"
@@ -422,6 +433,7 @@ def app_token(repo, app_id, private_key):
         raise Refused(f"the GitHub App isn't installed on {repo} (README: GitHub PR status)")
     have = inst.get("permissions") if isinstance(inst.get("permissions"), dict) else {}
     want = {p: "read" for p in APP_PERMISSIONS if p in have}
+    RUN["app_permissions"] = set(want)
     out = gh("POST", f"/app/installations/{inst_id}/access_tokens", token, kind="jwt",
              body={"repositories": [repo.split("/", 1)[1]], "permissions": want})
     if not isinstance(out, dict) or not isinstance(out.get("token"), str) or not out["token"]:
@@ -516,8 +528,8 @@ def wrap(lines, limit=None):
             out.append("  | ... (cut: output limit)")
             break
         out.append(line)
-    return untrusted_block(out, "GitHub data", "titles, bodies, comments, reviews, commit messages, branch, check, "
-                           "job, step and file names, annotations and logs come from GitHub users and agents")
+    return untrusted_block(out, "GitHub data", "titles, bodies, comments, reviews, labels, commit messages, branch, "
+                           "check, job, step and file names, annotations and logs come from GitHub users and agents")
 
 
 def branches(pr, limit):
@@ -940,11 +952,152 @@ def cmd_compare(repo, base, head):
     return "\n".join(lines + wrap(data)), {"commits": len(commits)}
 
 
+NO_ISSUES = ("the credential can't read issues: the GitHub App (or the PR token) lacks Issues: Read; the owner "
+             "grants it on the App and accepts it on the installation (README: GitHub PR status)")
+
+
+def issues_unreadable(c, e, missing_is_permission=True):
+    """A GitHubFailed on an issues endpoint -> Failed(NO_ISSUES) when a missing Issues: Read explains it (403; a
+    404 too when the App's installation lacks the permission, or on the list itself); anything else as it is."""
+    lacks = c.kind == "app" and "issues" not in RUN.get("app_permissions", set())
+    if e.status == 403 or (e.status == 404 and (lacks or missing_is_permission)):
+        trace(issues_unreadable=1)
+        return Failed(NO_ISSUES)
+    return e
+
+
+def issue_state(issue):
+    if issue.get("state") == "closed":
+        reason = issue.get("state_reason")
+        why = {"completed": "completed", "not_planned": "not planned", "duplicate": "duplicate"}.get(reason)
+        return f"closed {when(issue.get('closed_at'))}" + (f" ({why})" if why else "")
+    return "open"
+
+
+def names(items, key, limit=MAX_LABELS):
+    """Untrusted names (labels, assignees) as one cleaned line."""
+    got = [one_line(x.get(key) if key else login(x), 60) for x in as_list(items)]
+    return ", ".join(got[:limit]) + (f" (+{len(got) - limit} more)" if len(got) > limit else "") if got else "none"
+
+
+def label_names(items):
+    return names(items, "name")
+
+
+def assignee_names(items):
+    return names(items, None)
+
+
+def cmd_issues(repo, state="open", label=None, limit=30):
+    c = Client(repo)
+    query = {"state": state, "per_page": limit, "sort": "updated", "direction": "desc"}
+    if label:
+        query["labels"] = label
+    issues, skipped, more = [], 0, False
+    for page in range(1, ISSUE_PAGES + 1):
+        try:
+            got = as_list(c.get("/issues", **query, **({"page": page} if page > 1 else {})))
+        except GitHubFailed as e:
+            raise issues_unreadable(c, e) from None
+        for item in got:
+            if "pull_request" in item:  # the issues API lists PRs too
+                skipped += 1
+            elif len(issues) < limit:
+                issues.append(item)
+            else:
+                more = True
+        if len(issues) >= limit or len(got) < limit:
+            break
+    data = [f"Label filter: {one_line(label, 60)}"] if label else []
+    for it in issues:
+        data.append(f"#{num(it.get('number'))} {issue_state(it)} · updated {when(it.get('updated_at'))} · "
+                    f"{num(it.get('comments'))} comments · by {login(it.get('user'))}")
+        data.append("  | " + one_line(it.get("title"), 300))
+        if as_list(it.get("labels")):
+            data.append("  labels: " + label_names(it.get("labels")))
+    head = (f"{repo}: {len(issues)} issues, state {state}{', one label' if label else ''} (most recently updated "
+            f"first, up to {limit}; pull requests left out: sudo ra-github prs)")
+    if more or len(got) == limit:
+        head += "\nMore issues may match: raise --limit, or filter with --state or --label"
+    return "\n".join([head] + (wrap(data) if data else [])), {"count": len(issues), "prs_skipped": skipped}
+
+
+def linked_prs(c, number):
+    """(untrusted lines naming the PRs that cross-reference the issue, problem or None). The timeline is one
+    request (oldest first, the first page only); a timeline the credential can't read is said, not fatal."""
+    try:
+        events = as_list(c.get(f"/issues/{number}/timeline", per_page=LIST_LIMIT))
+    except GitHubFailed as e:
+        if e.status not in (403, 404):
+            raise
+        return [], "not readable (the credential can't read the issue's timeline)"
+    seen, lines = set(), []
+    for ev in events:
+        src = ev.get("source") if ev.get("event") == "cross-referenced" else None
+        it = src.get("issue") if isinstance(src, dict) else None
+        if not isinstance(it, dict) or not isinstance(it.get("pull_request"), dict):
+            continue
+        full = (it.get("repository") or {}).get("full_name") if isinstance(it.get("repository"), dict) else None
+        where = "" if not isinstance(full, str) or full.lower() == c.repo.lower() else one_line(full, 140)
+        key = (where.lower(), num(it.get("number")))
+        if key in seen:
+            continue
+        seen.add(key)
+        merged = (it.get("pull_request") or {}).get("merged_at")
+        st = f"merged {when(merged)}" if merged else issue_state(it)
+        lines.append(f"  {where}#{key[1]} {st}: {one_line(it.get('title'), 200)}")
+    return lines, None
+
+
+def cmd_issue(repo, number, comments=False):
+    c = Client(repo)
+    try:
+        issue = c.get(f"/issues/{number}")
+    except GitHubFailed as e:
+        raise issues_unreadable(c, e, missing_is_permission=False) from None
+    if not isinstance(issue, dict):
+        raise Failed("GitHub returned no issue")
+    if "pull_request" in issue:
+        raise Refused(f"#{number} is a pull request, not an issue: sudo ra-github pr {repo.split('/', 1)[1]} {number}")
+    prs, problem = linked_prs(c, number)
+    lines = [f"Issue #{number} in {repo}",
+             f"State: {issue_state(issue)}",
+             f"Comments: {num(issue.get('comments'))}",
+             f"Linked PRs: {len(prs)}" + (f" (first {MAX_LINKED} shown)" if len(prs) > MAX_LINKED else "")
+             if not problem else f"Linked PRs: {problem}",
+             f"Created: {when(issue.get('created_at'), False)} · updated {when(issue.get('updated_at'), False)}",
+             f"Link: https://github.com/{repo}/issues/{number}"]
+    data = [f"Title: {one_line(issue.get('title'), 300)}", f"Author: {login(issue.get('user'))}",
+            f"Labels: {label_names(issue.get('labels'))}",
+            f"Assignees: {assignee_names(issue.get('assignees'))}"]
+    if prs:
+        data += ["Linked PRs:"] + prs[:MAX_LINKED]
+    data += ["Body:"] + block_lines(issue.get("body") or "(empty)", BODY_LIMIT)
+    n_comments = 0
+    if comments:
+        try:
+            conv = newest(as_list(c.get(f"/issues/{number}/comments", per_page=100)), "created_at")
+        except GitHubFailed as e:
+            raise issues_unreadable(c, e) from None
+        n_comments = len(conv)
+        data.append(f"Comments ({len(conv)}, newest {MAX_COMMENTS} at most):")
+        for r in conv:
+            data += comment_lines(f"  {when(r.get('created_at'))} {login(r.get('user'))}:", r.get("body"))
+    return "\n".join(lines + wrap(data)), {"issue": number, "comments": n_comments, "linked_prs": len(prs),
+                                            "labels": len(as_list(issue.get("labels")))}
+
+
 # ---- main -----------------------------------------------------------------------------------------------------
 
-def check_number(value):
+def check_number(value, what="PR"):
     if not NUMBER_RE.fullmatch(value or ""):
-        raise Refused(f"{one_line(value, 40)!r} isn't a PR number")
+        raise Refused(f"{one_line(value, 40)!r} isn't {'an issue' if what == 'issue' else 'a PR'} number")
+    return value
+
+
+def check_label(value):
+    if not LABEL_RE.fullmatch(value or "") or one_line(value, 60) != value:
+        raise Refused("--label takes one label name: 1-50 characters, no commas, no hidden characters")
     return value
 
 
@@ -963,7 +1116,8 @@ def rate_slot():
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="ra-github", description="Read-only GitHub PR status for the owner's repos.")
+    p = argparse.ArgumentParser(prog="ra-github", description="Read-only GitHub PR status and issues for the "
+                                "owner's repos.")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("repos", help="the repos ra-github may read")
     s = sub.add_parser("prs", help="a repo's PRs")
@@ -987,6 +1141,15 @@ def parser():
     s.add_argument("repo")
     s.add_argument("base")
     s.add_argument("head")
+    s = sub.add_parser("issues", help="a repo's issues (pull requests left out)")
+    s.add_argument("repo")
+    s.add_argument("--state", choices=("open", "closed", "all"), default="open")
+    s.add_argument("--label", metavar="NAME", help="only issues with this label (e.g. priority:high)")
+    s.add_argument("--limit", type=int, default=30, help=f"1-{LIST_LIMIT} (default 30)")
+    s = sub.add_parser("issue", help="one issue")
+    s.add_argument("repo")
+    s.add_argument("number")
+    s.add_argument("--comments", action="store_true", help="the issue's comments")
     return p
 
 
@@ -1001,11 +1164,16 @@ def run(argv):
         text, details = cmd_repos()
     else:
         # Input first (no network for a bad argument), then the allowlist.
-        if args.cmd == "prs" and not 1 <= args.limit <= LIST_LIMIT:
+        if args.cmd in ("prs", "issues") and not 1 <= args.limit <= LIST_LIMIT:
             raise Refused(f"--limit must be 1-{LIST_LIMIT}")
         if args.cmd == "pr":
             check_number(args.number)
             trace(pr=int(args.number))
+        if args.cmd == "issues" and args.label is not None:
+            check_label(args.label)
+        if args.cmd == "issue":
+            check_number(args.number, "issue")
+            trace(issue=int(args.number))
         if args.cmd in ("checks", "logs"):
             if NUMBER_RE.fullmatch(args.target):
                 trace(pr=int(args.target))
@@ -1028,9 +1196,13 @@ def run(argv):
             text, details = cmd_checks(repo, args.target)
         elif args.cmd == "logs":
             text, details = cmd_logs(repo, args.target, args.job, args.lines)
+        elif args.cmd == "issues":
+            text, details = cmd_issues(repo, args.state, args.label, args.limit)
+        elif args.cmd == "issue":
+            text, details = cmd_issue(repo, args.number, args.comments)
         else:
             text, details = cmd_compare(repo, args.base, args.head)
-    trace(**{k: v for k, v in details.items() if k != "pr"})
+    trace(**{k: v for k, v in details.items() if k not in ("pr", "issue")})
     print(redact(text))
     return 0
 
