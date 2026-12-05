@@ -269,8 +269,8 @@ host/apps/<app>.json        ra-app manifests (schema: validate_manifest() in hos
 host/bin/ra-repo            root-owned copy in /usr/local/bin: agent may sudo it (ask for a NEW private GitHub repo:
                             deploy key via agentctl repo-key, the wake-bot Lambda shows Create/Discard, creates it
                             on the tap with its Lambda-only admin token, then `ra-repo --created` clones it)
-host/bin/ra-github          root-owned copy in /usr/local/bin: agent may sudo it (read-only PR status of the repos on
-                            root's list (agentctl clone: make repo-add, ra-repo): prs/pr/checks/logs/compare; root reads the GitHub App key or PR token
+host/bin/ra-github          root-owned copy in /usr/local/bin: agent may sudo it (read-only PR status and issues of the
+                            repos on root's list (agentctl clone: make repo-add, ra-repo): prs/pr/checks/logs/compare/issues/issue; root reads the GitHub App key or PR token
                             from SSM and mints a read-only one-repo token; GET only through check_request's fixed
                             endpoint list; output in an untrusted-data block; ARCHITECTURE "GitHub PR status")
 host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` records a bridge turn's kind in
