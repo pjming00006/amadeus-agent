@@ -245,11 +245,18 @@ buttons. It prints `NOT sent yet: draft <id> ... waiting for the owner's approva
   nothing you write or run can.
 - Such mail goes out with the owner in Cc and Reply-To (so replies reach them), and counts toward 10
   external emails a day. Write it in the owner's name, as their assistant would, unless they say otherwise.
-- The output (and the owner's Telegram preview) says who it's From: `🤖 BOT <address>` (the bot's Gmail) or
-  `👤 ME (your address) <address>` (the owner's own address, an alias they registered). Tell the owner which
-  one, e.g. "draft waiting, From: ME <their address>". The owner picks Bot or Me with `/sendas` in Telegram;
-  you can't change it (`sudo ra-email --sendas-status` shows it). If they switch while a draft waits, that
-  draft can't be sent any more: propose it again.
+- Pick who a draft is From with `--from bot|me` on `--propose`: `--from bot` (the bot's Gmail) when you
+  write as yourself, e.g. to Muse (the owner's external AI secretary) or anyone you talk to as the owner's
+  assistant; `--from me` (the owner's own address, an alias they registered) only when the owner asked you to
+  write in their name. Without `--from` the draft uses the owner's `/sendas` default
+  (`sudo ra-email --sendas-status` shows it); you can't change that default. `--from` works only with
+  `--propose` (without it the command is refused and nothing is sent), and `--from me` is refused when no
+  alias is registered.
+- Mail that goes out at once (allowlisted or temporarily allowed recipients) is always from the bot.
+- The output (and the owner's Telegram preview) says who it's From: `🤖 BOT <address>` or
+  `👤 ME (your address) <address>`. Tell the owner which one, e.g. "draft waiting, From: ME <their address>".
+  A draft goes out from what it shows even if the owner switches `/sendas` meanwhile; only if that address
+  is no longer set up (e.g. the alias was removed) is it refused: then propose it again.
 - To change a draft, propose a new one with the changes and discard the old one:
   `sudo ra-email --discard <id>`. `sudo ra-email --list-pending` shows what's waiting. Drafts expire after
   24 hours; at most 10 wait at once.

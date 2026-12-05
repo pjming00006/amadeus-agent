@@ -53,11 +53,20 @@ sequenceDiagram
   `--set-from ADDR`), the mode (`bot`|`me`) and the bot's own address (asked by `--setup`, or
   `--set-bot-address`; the `gmail.send` token can't read it, and ra-email doesn't use ra-mail's separate read token). At proposal time the
   From (alias in mode `me`, else the bot's address; no header if that's unknown and Gmail fills it in) goes
-  into the message bytes and the mode and address into the hashed metadata. The preview's first lines are
-  `From: 🤖 BOT <addr>` or `⚠ SENDING AS YOU` + `From: 👤 ME (your address) <alias>`. On approval
-  ra-email refuses (Send/allow; Discard still works) if the current setting would give a different
-  mode or address than the draft shows: a switch between proposal and tap never sends from an address you
-  didn't see. Drafts from before this change (`v: 1`) keep their old preview.
+  into the message bytes and the mode and address into the hashed metadata. The agent may pick the mode
+  for one draft with `--propose --from bot|me` (stored as `sender_choice: agent`, else `default`: the
+  `/sendas` mode); `--from` without `--propose` is refused before anything is read or sent. The preview's
+  first line is `From: 🤖 as the bot (addr)` or `From: 👤 as you (alias)` + `⚠ SENDING AS YOU`, then the
+  `📧 Approve this email?` title. On approval the draft goes out exactly From what it shows, whatever
+  `/sendas` says now; ra-email refuses (Send/allow; Discard still works) only if that address is no longer
+  set up: a `me` draft whose alias was removed or changed, a `bot` draft whose recorded bot address
+  changed. So nothing goes out from an address you didn't see. Drafts from before this change keep their
+  old preview (`v: 1`: before `/sendas`, still checked against the current setting; `v: 2`: the From line
+  under the title).
+- **No tap, no Me.** Mail sent at once (every recipient on the allowlist, or temporarily allowed by
+  "Send + Allow To 7 Days") is always From the bot's address, whatever the default is: only a draft the
+  owner approved can carry their own address. The temporary allowlist holds To addresses only, never a
+  sender.
 - **`/sendas` (Bot/Me).** The Lambda answers `/sendas` with two buttons; if the host runs it also queues
   `{"sendas_status": true}`, and the bridge posts `sudo ra-email --sendas-status` below ("reported by the
   host": display only, the agent controls the bridge). On a tap the Lambda checks the webhook secret (from
@@ -70,8 +79,8 @@ sequenceDiagram
   Root ra-email checks shape, signature, expiry, that the nonce wasn't used (kept until expiry), and that
   `iat` isn't older than the last change (the previous tap's `iat`, or the time of the owner's last SSM
   change), so a tap the agent held back can't undo a later choice. "Me" with no registered alias is
-  refused. Then it switches, logs `sendas`, and confirms through `email_notice`, naming waiting drafts that
-  now show the other From. Telegram only toggles; the alias address itself changes only from SSM.
+  refused. Then it switches, logs `sendas`, and confirms through `email_notice`, naming the drafts still
+  waiting (they keep the From they show). Telegram only toggles; the alias address itself changes only from SSM.
 - **What you see is what's approved.** The preview (headers, the whole body, attachment names/sizes, hash)
   is rendered by root from the stored draft, deterministically. A draft whose body doesn't fit one Telegram
   message, or whose subject, body or attachment names contain invisible characters (controls, format
@@ -134,7 +143,8 @@ instance role's AWS credentials and the Telegram bot token. What it can do, and 
 | change the allowlist, the From alias, the bot address, or make a new key | `--add/--remove-recipient`, `--set-from`, `--forget-from`, `--set-bot-address` and `--new-approval-key` are refused when `SUDO_USER` is `agent` |
 | switch Bot/Me, or show you a fake `/sendas` menu | a switch needs a Lambda-signed tap; the Lambda signs only a tap on a button labelled for that mode; the alias must already be registered from SSM |
 | replay or reorder `/sendas` taps it relays | each nonce works once, 1 h expiry, and a tap older than the last change is refused |
-| switch while a draft waits, so it goes out from another address | the draft's From is frozen in its bytes and hash; approval is refused if the setting no longer matches |
+| switch while a draft waits, so it goes out from another address | the draft's From is frozen in its bytes and hash and goes out as shown; approval is refused if that address is no longer set up |
+| pick Me (`--from me`) for mail that skips the tap | `--from` only works with `--propose`; mail sent without a tap is always From the bot |
 | write files anywhere it can | `pending/`, the key and the allowlists are in `/srv/agent/secrets` (root 0700); ra-email refuses non-root or writable files |
 
 Left open: what you approve is only as good as what you read. Attachments are listed by name/size only, and
