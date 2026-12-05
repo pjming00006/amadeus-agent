@@ -488,7 +488,7 @@ class ChatContextTest(HostBase):
         self.assertFalse(chat_titles.record_migration("-5405", "-1006"), "not news")
         chat_titles.STATE.unlink()
         sent = support.FakeTelegram(ids=True, refuse={"-5407": dict(moved, parameters={"migrate_to_chat_id": -1008})})
-        with mock.patch.object(chat_delivery, "report", lambda *a: None):
+        with mock.patch.object(chat_delivery, "report", lambda *a, **kw: None):
             chat_delivery.send(sent, -5407, "t", OWNER, ("task", "t1"))
         self.assertEqual(chat_titles.migrations(), {"-5407": "-1008"})
 
@@ -757,7 +757,7 @@ class DevChatTest(HostBase):
         tg = FakeBotAPI(members={(-1001, 42): "member"}, refuse={"-1001": support.FakeTelegram.GONE})
         dev_chat.save("-1001", "Dev")
         reports = []
-        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason: reports.append((what, chat))):
+        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None: reports.append((what, chat))):
             dev_chat.send(tg, OWNER, "✅ Job ab12cd done", OWNER, "ab12cd")
         self.assertEqual(tg.sent[-1]["chat_id"], OWNER)
         self.assertIn("↪️ Sent here: job ab12cd's chat isn't reachable", tg.sent[-1]["text"])
@@ -772,7 +772,7 @@ class DevChatTest(HostBase):
 
     def reports(self):
         reports = []
-        p = mock.patch.object(chat_delivery, "report", lambda what, chat, reason: reports.append((what, chat, reason)))
+        p = mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None: reports.append((what, chat, reason)))
         p.start()
         self.addCleanup(p.stop)
         return reports

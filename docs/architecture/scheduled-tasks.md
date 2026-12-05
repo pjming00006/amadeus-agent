@@ -186,7 +186,7 @@ flowchart LR
   owner --> mail["task_alerts: email (⚠️ Task t1a2b: chat not reachable)"]
   new --> rep["Lambda: task_request chat_gone"]
   owner --> rep
-  rep -->|"getChat says migrated"| move["schedule target: new chat_id<br/>activity: move_chat done"]
+  rep -->|"getChat says migrated"| move["EVERY live task on the old id: new chat_id<br/>activity: move_chat done, one each"]
   rep -->|"getChat refuses too"| gone["activity: deliver failed (system)"]
   rep -->|"getChat still works"| claim["activity: deliver failed (agent)"]
 ```
@@ -199,15 +199,22 @@ flowchart LR
   chat failed too), with `Chat`, `Delivered to` and `What to do` (`/cancel t1a2b`, then create it again from
   another chat) lines, same rate limits as other failure emails. Nothing changes the task by itself: it keeps
   running, and its results keep coming to the private chat, until the owner cancels or moves it.
-- **Migrated group.** Telegram's answer names the new supergroup id: the message goes there (no note, no email),
-  and the Lambda rewrites the schedule's target `chat_id` (and title), so later runs go straight there.
+- **Migrated group.** Telegram's answer names the new supergroup id: the same message goes there at once (no
+  note, no email; the owner's chat only if that send fails too), so the result isn't lost. The Lambda then
+  rewrites the target `chat_id` (and title) of **every** live task and follow-up on the old id, not only the one
+  that reported it (`tasks.move_chat_tasks`, one `move_chat done` event each; the others carry `reported_by`), so
+  later runs of all of them go straight there. This works too when the reporter is a one-time task the Scheduler
+  already deleted after it fired, a failed-job turn or a dev-chat message (the reporter itself then gets a
+  `deliver failed` event with `to`, the new id).
 - **Migrated group, before any run.** When a group becomes a supergroup Telegram posts a service message
   (`migrate_to_chat_id` in the old group, `migrate_from_chat_id` in the new one; whether a bot's webhook gets
   both is unverified). The Lambda (`handler.handle_telegram` -> `tasks.chat_migrated`) checks it with Telegram
   (`tasks.migrated_to`, below), which must name the same new id for the old one, then moves every live task of the
-  old id there (`retarget`), one `move_chat done` activity event each (actor `system`). Not confirmed: one
+  old id there (`move_chat_tasks`), one `move_chat done` activity event each (actor `system`). Not confirmed: one
   `move_chat refused` event per task on the old id (reason `not confirmed`), nothing moves. No Confirm: Telegram itself says it's the same group, as
-  on delivery. Tasks that service message missed (the 2026-12-04 migrations) move on their next delivery.
+  on delivery. If that service message never reached this code (the 2026-12-03/04 migrations happened before
+  `chat_migrated` was deployed on 2026-12-04), the first refused delivery to the old id moves all of that group's
+  tasks at once (above); until 2026-12-05 it moved only the reporting task.
 - **How a migration is detected.** `tasks.migrated_to`: `migrate_to_chat_id` on a `getChat` refusal, or, when
   `getChat` still answers for a basic group (type `group`), on a `getChatMember` refusal for the owner. The only
   shape seen live (2026-12-04, the dev chat, #131) is the `getChatMember` one; whether `getChat` refuses an old
@@ -219,8 +226,9 @@ flowchart LR
   `chats.migrated` trace action. `known()` then sends the new id only.
 - **The Lambda's part.** The bridge runs as the agent user and can't write the activity log, so it reports every
   case through the agent-tasks path (`{"task_request": {"action": "chat_gone", "kind", "id", "chat_id",
-  "reason"}}`, `tasks.chat_gone_request`). The host's word is only a claim: a task must deliver to that chat, and
-  Telegram's `getChat` on it decides. Only a `migrate_to_chat_id` from Telegram moves a task; a refusal is
+  "reason", "sent_to"}}`, `tasks.chat_gone_request`; `sent_to`: where the message went instead, only recorded).
+  The host's word is only a claim: a task must deliver to that chat, and Telegram's `getChat` on it decides. Only
+  a `migrate_to_chat_id` from Telegram moves tasks (all of the old id's); a refusal is
   recorded as `deliver failed` by `system`, a chat Telegram still knows (e.g. no right to post) as the agent's
   report. Failed-job and decision cases are recorded under source `chat`. No new AWS permissions (the Lambda
   already updates schedules for Confirm).
