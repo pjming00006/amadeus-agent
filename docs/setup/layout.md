@@ -51,7 +51,7 @@ host/                   everything that runs on the box (zipped to S3 by Terrafo
   bin/ra-app            runs your apps with secrets: approved commits only, own user + sandbox, manifest verbs (sudo rule)
   apps/<app>.json       ra-app manifests (first: exampleApp)
   bin/ra-repo           lets the agent ask for a NEW private GitHub repo; the wake bot creates it after your tap (sudo rule)
-  bin/ra-github         lets the agent read PR status (state, conflicts, checks, reviews) of the repos you gave it; read-only,
+  bin/ra-github         lets the agent read PR status (state, conflicts, checks, what failed, CI logs, reviews) of the repos you gave it; read-only,
                         root holds the GitHub credential (sudo rule)
   bin/ra-homeline       the browser's home line, root side: /homeline switch, approvals, outbox → activity log, setup
   bin/ra-turn           root's record of a failed job's investigation (or follow-up) turn: during one, the ra-* tools,

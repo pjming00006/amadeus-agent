@@ -13,6 +13,7 @@ flowchart LR
   rg -->|"SSM SecureString (instance role)"| ssm["github-app-id + key<br/>or github-pr-token"]
   rg -->|"App JWT: GET installation,<br/>POST access_tokens (read perms, 1 repo)"| gh["api.github.com"]
   rg -->|"token: GET only, fixed endpoints"| gh
+  rg -->|"job log: 1 hop, no credential"| logs["GitHub log storage<br/>(productionresultssa*.blob.core.windows.net,<br/>*.actions.githubusercontent.com)"]
   rg -->|"untrusted-data block"| agent
   rg --> tr["traces/actions (metadata)"]
 ```
@@ -25,29 +26,48 @@ flowchart LR
   OWNER/NAME, strict patterns) is only compared with that list, never used as a path.
 - **Credential.** The dev jobs' (`lib/devjobs/github_auth.py`), read by root from SSM: with the GitHub App, a JWT, the
   repo's installation, then an installation token for exactly that repo asking only for `read` on the permissions
-  the installation has (metadata, pull_requests, checks, statuses, contents). Only when no App is set up, the PR
+  the installation has (metadata, pull_requests, checks, statuses, contents, actions). Only when no App is set up, the PR
   token: a repo the App isn't installed on is refused, never read with the PR token instead. It lives only in
   the process: never printed, never in argv, files or the agent's environment; every line printed passes
   `redact()` (all credential values, the key's lines too), and an unexpected exception prints only its class.
 - **One gate.** `check_request()` is the only way to `http_open` (no redirects followed): with the repo token only
   `GET` on `/repos/<the resolved repo>/` + `pulls`, `pulls/N`, `pulls/N/{files,reviews,comments}`,
-  `issues/N/comments`, `commits/SHA/{check-runs,status}`, `compare/BASE...HEAD`, each with a fixed set of query
-  keys; with the JWT only `GET /repos/<repo>/installation` and `POST /app/installations/ID/access_tokens`.
-  Nothing else (no passthrough, no `PATCH`/`PUT`/`DELETE`, no other `POST`).
-- **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests and
-  15 s per request per run, 4 MB per response, about 30 KB of untrusted text per answer.
+  `issues/N/comments`, `commits/SHA/{check-runs,status}`, `check-runs/ID/annotations`, `compare/BASE...HEAD`,
+  `actions/runs?head_sha=<full SHA>` (only `head_sha` and `per_page`), `actions/runs/ID/jobs`,
+  `actions/jobs/ID/logs`, each with a fixed set of query keys; with the JWT only `GET /repos/<repo>/installation`
+  and `POST /app/installations/ID/access_tokens`. Nothing else (no passthrough, no `PATCH`/`PUT`/`DELETE`, no
+  other `POST`).
+- **The one redirect hop.** `actions/jobs/ID/logs` answers 302 with a short-lived signed URL on GitHub's log
+  storage. `Client.job_log()` hands exactly that `Location` to the gate once (kind `log`): https only, host on
+  `LOG_HOSTS` (`productionresultssa<N>.blob.core.windows.net`, `*.actions.githubusercontent.com`; GitHub's meta
+  API lists these for job logs), no user, password or port, `GET`, and **no `Authorization` header** (the signed
+  URL is its own credential); same timeout, request count and 4 MB cap. A Location elsewhere is refused (traced
+  `log_host_refused`), a second redirect is not followed, and the signed URL is never printed or traced.
+- **Failure details.** `checks` and `pr` list the newest Actions run of each workflow for the head commit (at most
+  3), and for failed runs their failed jobs with failed step names (Actions: Read). With readable check runs (the
+  App with Checks: Read; a fine-grained token can't read them) `checks` also shows a failed run's output
+  title/summary and up to 10 annotations each for 3 runs. `logs` prints the tail (150 lines, at most 500) of up to
+  3 failed jobs' logs, or one job of those runs (`--job`), timestamps and ANSI codes stripped.
+- **Limits.** 10 runs per rolling minute (`/srv/agent/secrets/github/rate.json`, root 0600), 12 requests per run
+  (20 for `pr`, `checks` and `logs`), 15 s per request, 4 MB per response, about 30 KB of untrusted text per
+  answer (60 KB for `logs`).
 - **Untrusted output.** Titles, bodies, comments, reviews, commit messages, branch/check/file names and logins go
   inside an `untrusted GitHub data <tag>` block (fresh tag, hidden characters replaced, `ra_common.text`); outside
   it only numbers, fixed words, validated SHAs and times in the owner's zone.
-- **Missing check permissions** (the App or token without Checks / Commit statuses read): the checks line says
-  so; the rest of the answer still comes.
+- **Missing check permissions** (the App or token without Checks / Commit statuses / Actions read): the checks
+  or failed-jobs line says so and names the permission; the rest of the answer still comes. `logs` without
+  Actions read fails with the same note.
 - **Tracing.** One `action` event per run (`github.<verb>`; meta: repo once resolved, PR number, auth kind,
-  counts, request count, duration). Read-only, so no activity-log line.
+  counts (checks, failed jobs, annotations; for `logs` jobs, log bytes and lines), request count, duration; never
+  log text, job names or URLs). Read-only, so no activity-log line.
 
 **Threat model.** Assume the agent is prompt-injected. It can run `ra-github` with any arguments and plant any
 `.git/config` or symlink in `~/workspace`. It still can't write through it (no write request passes the gate),
 can't read a repo the owner didn't give it (root's list; the App token is scoped to one repo the App is installed
 on, the PR token, only without an App, to the owner's chosen repos), can't get the credential out of it, and can't use it to flood GitHub (rate limit and caps).
 What it reads back from GitHub may itself be an injection attempt; the block markers and the agent rules
-(`lib/prompts/agent-tasks.md`) treat it as data. Unchanged by this tool: the instance role can read the same SSM
+(`lib/prompts/agent-tasks.md`) treat it as data. CI logs are the most attacker-influenced part (a PR's code and
+tests write whatever they like): every log line is cleaned and prefixed inside the block, so it can't close it.
+The redirect hop can't leak the credential (it's never sent there) and can't be pointed elsewhere (the Location
+must be on GitHub's log hosts, and only the one a logs request just returned is accepted). Unchanged by this tool: the instance role can read the same SSM
 parameters, so the agent could already fetch them directly (README "Dev jobs").
