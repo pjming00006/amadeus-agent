@@ -11,10 +11,10 @@ kicked, not a member or blocked, no right to post, a group migrated to a supergr
   "↪️ Sent here: task t1a2b's chat isn't reachable (Forbidden: bot was kicked from the group chat)."
 
 Every such case is reported to the wake-bot Lambda through the agent-tasks path ({"task_request":
-{"action": "chat_gone", "kind", "id", "chat_id", "reason"}}, tasks.chat_gone_request). The bridge runs as the
+{"action": "chat_gone", "kind", "id", "chat_id", "reason", "sent_to"}}, tasks.chat_gone_request). The bridge runs as the
 agent user and can't write the activity log; the Lambda can. It asks Telegram about the chat itself (getChat),
-records the event, and for a migrated task's chat moves the schedule's target to the new id, so later runs go
-straight there. A report that fails is only logged: the message was delivered either way.
+records the event (with "sent_to": where the message went instead), and for a migrated group moves every task and
+follow-up on the old id to the new one at once, so later runs of all of them go straight there. A report that fails is only logged: the message was delivered either way.
 
 The caller gets a Delivery (where it went and why): task_alerts.Run emails the owner when a task's chat is gone,
 and the callers park the reply's conversation in the chat that actually got it.
@@ -58,12 +58,15 @@ def with_note(text, line, markdown=False):
     return f"{head}\n{line}" + (f"\n{rest}" if rest else "")
 
 
-def report(what, chat_id, reason):
-    """Tell the Lambda (activity log; a migrated task's new chat id). Never raises."""
+def report(what, chat_id, reason, sent_to=None):
+    """Tell the Lambda (activity log; a migrated group's tasks all move to its new id). sent_to: the chat that got
+    the message instead (None: none). Never raises."""
     kind, ident = what
     try:
         cfg = host_config.chat_config()
         req = {"action": "chat_gone", "kind": kind, "id": str(ident), "chat_id": str(chat_id), "reason": reason}
+        if sent_to:
+            req["sent_to"] = str(sent_to)
         r = host_config.aws_client("lambda").invoke(FunctionName=cfg["function_name"],
                                                     Payload=json.dumps({"task_request": req}).encode())
         out = json.loads(r["Payload"].read() or "null")
@@ -87,13 +90,14 @@ def send(tg, chat_id, text, owner, what, **kw):
         ids = tg.send(new, text, errors=errors, **kw) or []
         if ids:
             log(f"{what[0]} {what[1]}: chat {chat_id} became {new}; sent there")
-            report(what, str(chat_id), reason)
+            report(what, str(chat_id), reason, sent_to=new)
             return Delivery(ids, new, reason, moved_to=new, asked=str(chat_id))
         again = chat_gone(errors[-1]) if errors else None
         reason = again[0] if again else reason
-    report(what, str(chat_id), reason)
     if not owner or str(owner) == str(chat_id):
+        report(what, str(chat_id), reason)
         return Delivery([], str(chat_id), reason, asked=str(chat_id))
     ids = tg.send(owner, with_note(text, note(what, reason), kw.get("markdown")), **kw) or []
     log(f"{what[0]} {what[1]}: chat {chat_id} gone ({reason}); sent to the owner's chat")
+    report(what, str(chat_id), reason, sent_to=owner if ids else None)
     return Delivery(ids, str(owner), reason, fell_back=True, asked=str(chat_id))
