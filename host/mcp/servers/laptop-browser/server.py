@@ -26,7 +26,8 @@ INSTRUCTIONS = (
     "says to start here. One attempt, at a human pace; record what happened with `site-ladder record`. Read and "
     "navigate only: never log in, buy, book, send, post or delete, never type passwords, card numbers or personal "
     "details (it refuses). A CAPTCHA or bot check is never solved or worked around: tell the owner. If it says "
-    "'Laptop browser offline' or 'busy', say so and stop; don't loop. " + UNTRUSTED_NOTE)
+    "'Laptop browser offline' or 'busy', say so and stop; don't loop. If it says it is switched off by the owner, "
+    "tell the owner and stop (they switch it on with /laptop on in Telegram). " + UNTRUSTED_NOTE)
 
 TOOLS = {
     "laptop_open": "Open a public http(s) URL in the owner's laptop agent Chrome and return the page title and "

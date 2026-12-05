@@ -64,7 +64,7 @@ Direct invocations (no URL):
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
-/sleep, /deploy, /sendas, /homeline, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
+/sleep, /deploy, /sendas, /homeline, /laptop, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
 /stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued: forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
@@ -519,6 +519,11 @@ def cmd_homeline(text, chat_id, user_id):
     return homeline.cmd_homeline(text, chat_id, user_id)
 
 
+def cmd_laptop(text, chat_id, user_id):
+    import homeline
+    return homeline.cmd_laptop(text, chat_id, user_id)
+
+
 def cmd_reply(fn):
     return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
 
@@ -542,6 +547,7 @@ COMMANDS = {
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
     "homeline": (LAMBDA, cmd_homeline),
+    "laptop": (LAMBDA, cmd_laptop),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "overview"),
                     (BRIDGE, None)),

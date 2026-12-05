@@ -7,6 +7,10 @@ so the offline tests (tests/test_laptop_browser.py) run it against a fake daemon
 - Set up: ra-homeline --install gives this unit its config as a systemd credential (CREDENTIAL: the Mac's
   Tailscale address, the daemon's port and token, from `make home-line-setup`) and a drop-in that lets exactly
   that address through the template's tailnet deny. No credential: every tool says so (NOT_SET_UP).
+- The owner's switch (/laptop on|off in Telegram; docs/setup/laptop-browser.md): SWITCH_FILE, root-written by
+  ra-homeline, read before every call. Missing, unreadable, not root's or writable by others: off. Off: every
+  tool answers SWITCHED_OFF at once and nothing is sent to the Mac (a session still open is dropped here without
+  a /close; the daemon lets it go after its own idle time).
 - Fail fast: a TCP connect within HEALTH_TIMEOUT before a session; the Mac asleep, Tailscale or the daemon
   stopped -> OFFLINE, once, no retries (the agent tells the owner instead of looping).
 - One daemon session per MCP session (one agent CLI process: a chat turn, a dev job, a Remote Control session):
@@ -35,6 +39,7 @@ import os
 import pathlib
 import secrets
 import socket
+import stat
 import sys
 import threading
 import time
@@ -44,6 +49,7 @@ import web_rules  # host/lib/web_rules.py, copied next to this file by the insta
 
 CREDENTIAL = "laptop-browser"  # LoadCredential name (ra-homeline --install writes the drop-in)
 OUTBOX_NAME = "laptop-outbox"
+SWITCH_FILE = "/var/lib/ra-homeline/laptop-switch.json"  # ra-homeline's LAPTOP_SWITCH (root 0644)
 HEALTH_TIMEOUT = 1.5
 CONTROL_TIMEOUT = 10
 CALL_TIMEOUT = 90  # an open: the daemon's pacing + a 30 s load + settling
@@ -57,6 +63,8 @@ MAX_FILE = 64 * 1024
 TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 LADDER = "web-ladder skill"
 
+SWITCHED_OFF = ("Laptop browser is switched off by the owner (/laptop on in Telegram). Nothing was opened. "
+                "Tell the owner the page needs it and stop; they can switch it on with /laptop on.")
 NOT_SET_UP = ("The laptop browser isn't set up on this host (docs/setup/laptop-browser.md). Use another source, "
               "or tell the owner the page needs it.")
 OFFLINE = ("Laptop browser offline: the owner's Mac didn't answer (asleep, off, or Tailscale or the agent browser "
@@ -101,6 +109,25 @@ def config_from_environment(environ=None):
     except (OSError, ValueError, TypeError) as e:
         log(f"config unusable: {e}")
         return None
+
+
+def switch_on(p=SWITCH_FILE, owner=0):
+    """The owner's switch: True only if p is a regular file owned by `owner`, not writable by group or others,
+    holding {"on": true}."""
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_mode & 0o022 or st.st_size > MAX_FILE:
+            return False
+        data = json.loads(os.read(fd, MAX_FILE).decode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    finally:
+        os.close(fd)
+    return isinstance(data, dict) and data.get("on") is True
 
 
 def write_atomic(p, data):
@@ -170,10 +197,12 @@ class Session:
 
 class LaptopBrowser:
     """The server's state: config (None = not set up), state_dir (the outbox), outbox (screenshots, readable by
-    the agent user). client: DaemonClient (tests: a fake). clock: epoch seconds."""
+    the agent user). client: DaemonClient (tests: a fake). clock: epoch seconds. switch: the owner's switch
+    (tests: a function)."""
 
-    def __init__(self, cfg, state_dir, outbox, client=None, clock=time.time):
+    def __init__(self, cfg, state_dir, outbox, client=None, clock=time.time, switch=switch_on):
         self.cfg = cfg
+        self.switch = switch
         self.client = client or (DaemonClient(cfg) if cfg else None)
         self.state_dir = pathlib.Path(state_dir) if state_dir else None
         self.outbox = pathlib.Path(outbox) if outbox else None
@@ -260,10 +289,14 @@ class LaptopBrowser:
     # --- tools (blocking: server.py runs them in threads) --------------------------------------
 
     def run(self, key, tool, fn, *args):
-        """One tool call: set-up check, the per-session lock, the call event."""
+        """One tool call: set-up check, the owner's switch, the per-session lock, the call event."""
         if self.client is None:
             self.record(tool, None, "not_setup")
             return NOT_SET_UP
+        if not self.switch():
+            self.drop_sessions()
+            self.record(tool, None, "switched_off")
+            return SWITCHED_OFF
         s = self.session(key)
         with s.lock:
             s.last = self.clock()
@@ -406,14 +439,26 @@ class LaptopBrowser:
                           "owner's screen). It shows untrusted third-party content."), host_of(s.snap.url)
         return self.run(key, "laptop_screenshot", go)
 
+    def drop_sessions(self):
+        """Switched off: forget every open session without contacting the Mac (their end events still go out)."""
+        with self.lock:
+            keys = list(self.sessions)
+        for k in keys:
+            self.close(k, "switched_off")
+
     def close(self, key, why="closed"):
+        if why == "closed" and self.client is not None and not self.switch():
+            self.drop_sessions()
+            self.record("laptop_close", None, "switched_off")
+            return SWITCHED_OFF
         with self.lock:
             s = self.sessions.pop(key, None)
         if s is None:
-            self.record("laptop_close", None, "ok")
+            if why == "closed":
+                self.record("laptop_close", None, "ok")
             return NOTHING_OPEN
         with s.lock:
-            if s.sid and self.client is not None:
+            if s.sid and self.client is not None and why != "switched_off" and self.switch():
                 try:
                     self.client.post("/close", {}, session=s.sid, timeout=CONTROL_TIMEOUT)
                 except Offline:
