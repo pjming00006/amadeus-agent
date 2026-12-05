@@ -27,6 +27,7 @@ from test_chat_decisions import GROUP, OWNER, Base
 from chat import chat_decisions as cd  # noqa: E402
 from chat import chat_elsewhere as ce  # noqa: E402
 from chat import chat_titles  # noqa: E402
+from ra_common import activity_event  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 GROUP_ENV = {"RA_CONV_ID": "0a0b0c0d", "RA_CHAT_ID": GROUP, "RA_ACCOUNT": "main"}
@@ -177,8 +178,27 @@ class WatermarkTest(unittest.TestCase):
                                      decisions_file=self.file), "hi")
 
 
+def pin_clock(test, at):
+    """Run the test's clock from `at` (time.time and the activity log's event stamps), so the "[Elsewhere since
+    HH:MM: …]" line doesn't depend on when the suite runs (near midnight UTC "since" is on the previous day and
+    gets its date)."""
+    start, real = time.time(), time.time
+
+    def clock():
+        return at + (real() - start)
+
+    for patcher in (mock.patch("time.time", clock),
+                    mock.patch.object(activity_event, "now_ts",
+                                      lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock())))):
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class BridgeTest(Base):
+    NOW = T0 + 10 * 3600  # 12:00 UTC: two hours back is the same day
+
     def setUp(self):
+        pin_clock(self, self.NOW)
         super().setUp()
         real_reader(self)
         self.group = self.group_chat()
@@ -210,6 +230,18 @@ class BridgeTest(Base):
         line, _, _ = ce.digest(ce.stored(cd.DONE), GROUP, "grp00001", self.now - 3600,
                                "UTC", self.now + 5)
         self.assertIn("deploy aaaaaaa ok", line)
+
+
+class BridgeJustAfterMidnightTest(BridgeTest):
+    """The same turns with the clock at 00:30 UTC (CI's zone): "since" is yesterday, so it carries its date."""
+    NOW = T0 - 5400  # 2025-12-05 00:30 UTC
+
+    def test_a_task_confirmed_in_a_group_shows_once_in_the_private_chat(self):
+        self.record("task", "create", "proposed", "t9a1", "agent", "Remind me", None, env=GROUP_ENV)
+        self.record("task", "confirm", "confirmed", "t9a1", "owner")
+        self.tick()
+        self.assertRegex(self.say("what's new?").splitlines()[0],
+                         r'^\[Elsewhere since 12/04 22:30: 00:30 task t9a1 confirmed in group "Reminders"\]$')
 
 
 if __name__ == "__main__":
