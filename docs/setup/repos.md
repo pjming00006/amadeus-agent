@@ -79,12 +79,13 @@ checks green?", "what did the reviewer say?". It runs `sudo ra-github`:
 sudo ra-github repos                            # the repos it can read
 sudo ra-github prs remote-agent --state all     # PRs, most recently updated first
 sudo ra-github pr remote-agent 12 --comments    # state, merge commit, mergeable, SHAs, checks, reviews, comments
-sudo ra-github checks remote-agent 12           # check runs + commit statuses (a SHA works too)
+sudo ra-github checks remote-agent 12           # check runs + commit statuses + what failed (a SHA works too)
+sudo ra-github logs remote-agent 12             # the last 150 lines of the failed jobs' logs (--job ID, --lines N)
 sudo ra-github compare remote-agent main agent/x
 ```
 
-- **Read only.** Only GET requests, only to a fixed list of PR, review, comment, check and compare endpoints of
-  the one repo asked about. No comment, approve, merge or any other write, and no generic API passthrough.
+- **Read only.** Only GET requests, only to a fixed list of PR, review, comment, check, Actions run/job/log and
+  compare endpoints of the one repo asked about. No comment, approve, merge or any other write, and no generic API passthrough.
 - **Only the repos you gave it.** `make repo-add REPO=you/name` and new repos from `ra-repo` put the repo on a
   root-owned list (`/srv/agent/secrets/github/repos`, written by `agentctl clone`); only those of `github_owner`
   (in the bot's chat config, the owner part of `github_repo` by default) count. A clone the agent makes or edits
@@ -96,10 +97,20 @@ sudo ra-github compare remote-agent main agent/x
   read with the PR token instead. It never prints it or hands it to the agent (not in output, errors, files or the
   environment). (The instance role still lets any process on the host read those SSM parameters, as for dev jobs:
   ra-github doesn't widen that, it just means the agent needs no token of its own.)
-- **Untrusted output.** Titles, bodies, comments, branch and check names come from other people and agents, so
-  they're printed inside an "untrusted GitHub data" block; the agent is told to treat them as data.
-- **Limits:** 10 runs a minute, 12 GitHub requests and 15 s per request per run, capped output.
+- **Untrusted output.** Titles, bodies, comments, branch and check names, annotations and CI logs come from other
+  people and agents (a PR's code writes its logs), so they're printed inside an "untrusted GitHub data" block; the
+  agent is told to treat them as data.
+- **Limits:** 10 runs a minute, 12 GitHub requests per run (20 for `pr`, `checks` and `logs`), 15 s per request,
+  capped output; `logs` shows at most 3 jobs and 500 lines each.
 - **Checks need read access to them:** add **Checks: Read-only** and **Commit statuses: Read-only** to the App
   (GitHub asks you to accept the new permissions on the installation) or to the PR token. Without them `pr` and
   `checks` say the checks aren't readable; everything else works.
+- **What failed and the logs need Actions: Read-only.** On the PR token (fine-grained) add **Actions:
+  Read-only**: `pr` and `checks` then list each failed job with its failed steps, and `logs` works. A
+  fine-grained token can't read check runs, so annotations and check summaries show only with the App: give it
+  **Checks: Read-only** and **Actions: Read-only** (accept the new permissions on the installation). Without
+  Actions access the answers say "not readable (the credential lacks Actions: Read)"; the rest still works.
+- **Log downloads.** GitHub answers a job-log request with a redirect to a short-lived signed link on its log
+  storage. ra-github follows exactly that one redirect, only to GitHub's log hosts, without sending the
+  credential.
 - Every run writes a metadata-only trace event (verb, repo, PR number, outcome, request count, duration).
