@@ -119,7 +119,7 @@ runner, PR sync/validate, the pre-push guard):
   `calendar.approval` (a refused tap), `calendar.add` / `calendar.move` / `calendar.delete` (an approved change
   carried out), `calendar.discard` (ra-calendar); `app.status`, `app.run`, `app.update_request`, `app.put_file`,
   `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
-  `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.compare`
+  `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.logs`, `github.compare`
   (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job` (ra-turn); `homeline.on`,
   `homeline.off`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
   `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event

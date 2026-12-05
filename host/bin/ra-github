@@ -8,7 +8,12 @@
   sudo ra-github pr REPO NUMBER [--comments] [--files]             one PR: state, merged + merge commit, mergeable,
                                                     head/base SHAs, checks summary, reviews; --comments adds reviews,
                                                     review comments and conversation comments; --files the changed files
-  sudo ra-github checks REPO SHA|NUMBER             check runs + commit statuses of a commit (or of a PR's head)
+  sudo ra-github checks REPO SHA|NUMBER             check runs + commit statuses of a commit (or of a PR's head),
+                                                    and what failed: each failed job's failed steps (Actions API),
+                                                    a failed check run's output title/summary and annotations
+  sudo ra-github logs REPO SHA|NUMBER [--job ID] [--lines N]       the last N lines (default 150, at most 500) of
+                                                    the failed jobs' logs in the newest runs for that commit (at most
+                                                    3 jobs), or of one job of those runs
   sudo ra-github compare REPO BASE HEAD             ahead/behind, commits and files between two refs
 
 REPO is a listed repo's NAME (`remote-agent`, its clone's directory name in ~/workspace) or its OWNER/NAME.
@@ -25,20 +30,26 @@ uses (host/lib/devjobs/github_auth.py); this tool can't import that (root, -I), 
 
 Read only: check_request() is the one gate in front of http_open. With the repo token it allows only GET, only to
 an explicit list of REST endpoints of the one resolved repo (pulls list/get, pull files, reviews, review comments,
-issue comments, a commit's check-runs and status, compare). No generic API path, no POST/PATCH/PUT/DELETE. The one
-POST is GitHub's token mint (/app/installations/<id>/access_tokens, with the App's JWT, asking only for read
-permissions on the one repo); with the JWT the gate allows nothing else but the GET of the repo's installation.
-Redirects are never followed (urllib would resend the Authorization header). Each request has a timeout, each run
-a request cap, each response a size cap; at most RATE_LIMIT runs per minute (root-only state in
+issue comments, a commit's check-runs and status, a check run's annotations, compare, the Actions runs of one full
+commit SHA, a run's jobs, a job's logs). No generic API path, no POST/PATCH/PUT/DELETE. The one POST is GitHub's
+token mint (/app/installations/<id>/access_tokens, with the App's JWT, asking only for read permissions on the one
+repo); with the JWT the gate allows nothing else but the GET of the repo's installation.
+Redirects are never followed by urllib (it would resend the Authorization header). The one exception is a job's
+log: GitHub answers /actions/jobs/<id>/logs with a 302 to a short-lived signed URL on its log storage. job_log()
+takes exactly that one hop itself, through the same gate (kind "log"): only the Location of that answer, only
+https to LOG_HOSTS (GitHub's log hosts), GET, WITHOUT the Authorization header, same timeout and size cap; a
+further redirect is not followed. Each request has a timeout, each run a request cap (REQUEST_CAPS: more for the
+verbs that look up jobs), each response a size cap; at most RATE_LIMIT runs per minute (root-only state in
 /srv/agent/secrets/github/).
 
 Untrusted output: titles, bodies, comments, review text, commit messages, branch names, logins, check names and file
 names come from other people (and agents). They are printed only inside an "untrusted GitHub data" block with a
 fresh tag (ra_common.text.untrusted_block, as ra-calendar), hidden/control characters replaced. Outside it are only
-numbers, fixed words, validated SHAs and times (the owner's zone).
+numbers, fixed words, validated SHAs and times (the owner's zone). Job logs are attacker-influenced too (a PR's
+code writes them): ANSI codes and timestamps stripped, each line cleaned, all inside the block.
 
 Each run appends one metadata-only action event to /srv/agent/traces/actions/ (verb, repo, PR number, outcome,
-request count, duration; never PR text). Read-only, so no activity-log line (that log is for changes).
+request count, duration; for logs the job count, bytes and lines; never PR or log text). Read-only, so no activity-log line (that log is for changes).
 
 `agentctl install` copies this file to /usr/local/bin/ra-github (root:root, 755) and lets the agent user run exactly
 that path as root (sudoers). Runs as root: stdlib only (plus the system python3-boto3 for SSM and python3-jwt for the
@@ -134,10 +145,11 @@ API_HOST = "api.github.com"
 # The same SSM parameters as host/lib/devjobs/github_auth.py (under /<name>/secrets/).
 PAT_PARAM, APP_ID_PARAM, APP_KEY_PARAM = "github-pr-token", "github-app-id", "github-app-private-key"
 # What the installation token asks for (only those the installation has; all read).
-APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents")
+APP_PERMISSIONS = ("metadata", "pull_requests", "checks", "statuses", "contents", "actions")
 RATE_LIMIT = 10           # runs per rolling minute
 TIMEOUT = 15              # seconds per GitHub request
-MAX_REQUESTS = 12         # GitHub requests per run (the token mint included)
+MAX_REQUESTS = 12         # GitHub requests per run (the token mint and a log hop included) ...
+REQUEST_CAPS = {"pr": 20, "checks": 20, "logs": 20}  # ... except for the verbs that also look up runs and jobs
 RESPONSE_LIMIT = 4 << 20  # bytes per response
 OUTPUT_LIMIT = 30000      # characters of untrusted data per run
 BODY_LIMIT = 4000         # characters of a PR body
@@ -146,6 +158,19 @@ MAX_COMMENTS = 30         # newest comments shown per kind
 MAX_FILES = 100
 MAX_COMMITS = 30
 LIST_LIMIT = 100
+MAX_RUNS = 3              # workflow runs looked at per commit: the newest of each workflow
+MAX_FAILED_JOBS = 5       # failed jobs shown per answer
+MAX_ANNOTATED = 3         # failed check runs whose annotations are fetched (checks)
+MAX_ANNOTATIONS = 10      # annotations per check run
+SUMMARY_LIMIT = 800       # characters of a check run's output summary
+LOG_LINES, MAX_LOG_LINES = 150, 500   # log lines per job: default, hard cap
+MAX_LOGS = 3              # job logs per logs run
+LOG_LINE_LIMIT = 400      # characters per log line
+LOG_OUTPUT_LIMIT = 60000  # characters of untrusted data per logs run
+# GitHub's job-log storage (the 302 target of /actions/jobs/<id>/logs; GitHub's docs and meta API list these hosts
+# for job logs): the Actions results storage accounts and the older *.actions.githubusercontent.com hosts.
+LOG_HOSTS = (re.compile(r"productionresultssa[0-9]{1,3}\.blob\.core\.windows\.net"),
+             re.compile(r"[a-z0-9-]{1,63}\.actions\.githubusercontent\.com"))
 
 OWNER = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
 NAME = r"(?!\.\.?(?:\.git)?$)[A-Za-z0-9._-]{1,100}"
@@ -157,16 +182,23 @@ SHA_RE = re.compile(r"[0-9a-f]{7,40}")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 NUMBER_RE = re.compile(r"[1-9][0-9]{0,8}")
 LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
+ID = r"[1-9][0-9]{0,15}"  # run, job and check-run ids
+ID_RE = re.compile(ID)
 
-# The only GitHub requests: (method, credential kind, path pattern, allowed query keys). check_request() enforces it.
+# The only GitHub requests: (method, credential kind, path pattern, allowed query keys, required query values).
+# check_request() enforces it.
 REPO_PATH = re.compile(rf"/repos/({OWNER})/({NAME})(/.*)")
 REPO_GETS = (
-    (re.compile(r"/pulls"), {"state", "per_page", "sort", "direction"}),
-    (re.compile(r"/pulls/[1-9][0-9]{0,8}"), set()),
-    (re.compile(r"/pulls/[1-9][0-9]{0,8}/(?:files|reviews|comments)"), {"per_page", "page"}),
-    (re.compile(r"/issues/[1-9][0-9]{0,8}/comments"), {"per_page", "page"}),
-    (re.compile(r"/commits/[0-9a-f]{7,40}/(?:check-runs|status)"), {"per_page"}),
-    (re.compile(rf"/compare/{REF}\.\.\.{REF}"), {"per_page"}),
+    (re.compile(r"/pulls"), {"state", "per_page", "sort", "direction"}, {}),
+    (re.compile(r"/pulls/[1-9][0-9]{0,8}"), set(), {}),
+    (re.compile(r"/pulls/[1-9][0-9]{0,8}/(?:files|reviews|comments)"), {"per_page", "page"}, {}),
+    (re.compile(r"/issues/[1-9][0-9]{0,8}/comments"), {"per_page", "page"}, {}),
+    (re.compile(r"/commits/[0-9a-f]{7,40}/(?:check-runs|status)"), {"per_page"}, {}),
+    (re.compile(rf"/check-runs/{ID}/annotations"), {"per_page"}, {}),
+    (re.compile(rf"/compare/{REF}\.\.\.{REF}"), {"per_page"}, {}),
+    (re.compile(r"/actions/runs"), {"head_sha", "per_page"}, {"head_sha": FULL_SHA}),
+    (re.compile(rf"/actions/runs/{ID}/jobs"), {"filter", "per_page"}, {}),
+    (re.compile(rf"/actions/jobs/{ID}/logs"), set(), {}),
 )
 JWT_GET = re.compile(rf"/repos/({OWNER})/({NAME})/installation")
 JWT_POST = re.compile(r"/app/installations/[0-9]{1,15}/access_tokens")
@@ -253,9 +285,21 @@ def resolve_repo(arg):
 
 # ---- GitHub: the one gate, the client, the credential ---------------------------------------------------------
 
+def log_host(parts):
+    """Whether a split URL is https on one of GitHub's log hosts (no user, password or port)."""
+    host = parts.netloc.lower()
+    return parts.scheme == "https" and host == parts.netloc and any(h.fullmatch(host) for h in LOG_HOSTS)
+
+
 def check_request(method, url, kind):
     """Refused for every request but the allowlisted ones (module docstring). The only gate to http_open."""
     parts = urllib.parse.urlsplit(url)
+    if kind == "log":
+        # The one redirect hop: exactly the Location job_log() just got from GitHub, once, to a log host.
+        hop = RUN.pop("log_hop", None)
+        if method == "GET" and hop == url and log_host(parts) and not parts.fragment:
+            return
+        raise Refused("not an allowed GitHub request")
     if parts.scheme != "https" or parts.netloc != API_HOST or parts.fragment or "%" in parts.path:
         raise Refused("not an allowed GitHub request")
     query = urllib.parse.parse_qs(parts.query, keep_blank_values=True)
@@ -268,8 +312,9 @@ def check_request(method, url, kind):
     elif kind == "token" and method == "GET":
         m = REPO_PATH.fullmatch(parts.path)
         if m and f"{m.group(1)}/{m.group(2)}" == RUN.get("repo"):
-            for pattern, keys in REPO_GETS:
-                if pattern.fullmatch(m.group(3)) and set(query) <= keys:
+            for pattern, keys, required in REPO_GETS:
+                if (pattern.fullmatch(m.group(3)) and set(query) <= keys
+                        and all(len(query.get(k, ())) == 1 and v.fullmatch(query[k][0]) for k, v in required.items())):
                     return
     raise Refused("not an allowed GitHub request")
 
@@ -303,24 +348,33 @@ def github_error(status, body):
     return f"GitHub request failed ({status}){': ' + msg if msg else ''}"
 
 
-def gh(method, api_path, secret, kind="token", body=None):
-    """One GitHub REST call -> parsed JSON. kind: "token" (the repo's) or "jwt" (the App's). Never logs `secret`."""
-    url = API + api_path
+def request(method, url, secret, kind="token", body=None):
+    """One request through the gate -> (status, headers, body up to RESPONSE_LIMIT + 1 bytes). kind: "token" (the
+    repo's), "jwt" (the App's) or "log" (job_log()'s one hop: no credential at all). Never logs `secret`."""
     check_request(method, url, kind)
-    if RUN.get("requests", 0) >= MAX_REQUESTS:
-        raise Refused(f"too many GitHub requests in one run (at most {MAX_REQUESTS})")
+    cap = RUN.get("cap", MAX_REQUESTS)
+    if RUN.get("requests", 0) >= cap:
+        raise Refused(f"too many GitHub requests in one run (at most {cap})")
     RUN["requests"] = RUN.get("requests", 0) + 1
-    headers = {"Authorization": f"Bearer {secret}", "Accept": "application/vnd.github+json",
-               "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "remote-agent-ra-github"}
+    headers = {"User-Agent": "remote-agent-ra-github"}
+    if kind != "log":
+        headers.update({"Authorization": f"Bearer {secret}", "Accept": "application/vnd.github+json",
+                        "X-GitHub-Api-Version": "2022-11-28"})
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
-    status, _, resp = http_open(method, url, data, headers)
+    status, resp_headers, resp = http_open(method, url, data, headers)
     try:
         raw = resp.read(RESPONSE_LIMIT + 1)
     finally:
         resp.close()
+    return status, resp_headers if isinstance(resp_headers, dict) else {}, raw
+
+
+def gh(method, api_path, secret, kind="token", body=None):
+    """One GitHub REST call -> parsed JSON."""
+    status, _, raw = request(method, API + api_path, secret, kind, body)
     if status not in (200, 201):
         raise GitHubFailed(status, github_error(status, raw[:4096]))
     if len(raw) > RESPONSE_LIMIT:
@@ -404,6 +458,26 @@ class Client:
         q = ("?" + urllib.parse.urlencode(query)) if query else ""
         return gh("GET", f"/repos/{self.repo}{rest}{q}", self._token)
 
+    def job_log(self, job_id):
+        """A job's plain-text log -> (bytes, cut): GitHub's 302 to a short-lived signed URL on its log storage,
+        followed exactly once, without the Authorization header (module docstring)."""
+        status, headers, raw = request("GET", f"{API}/repos/{self.repo}/actions/jobs/{job_id}/logs", self._token)
+        if status == 200:  # served directly: fine, it came from api.github.com
+            return raw[:RESPONSE_LIMIT], len(raw) > RESPONSE_LIMIT
+        if status == 410:
+            raise GitHubFailed(status, f"the log of job {job_id} is gone (GitHub keeps logs for a limited time)")
+        if status not in (301, 302, 303, 307, 308):
+            raise GitHubFailed(status, github_error(status, raw[:4096]))
+        location = headers.get("location")
+        if not isinstance(location, str) or not log_host(urllib.parse.urlsplit(location)):
+            trace(log_host_refused=1)
+            raise Refused("GitHub sent the log to a host that isn't one of its log hosts; not followed")
+        RUN["log_hop"] = location
+        status, _, raw = request("GET", location, None, kind="log")
+        if status != 200:  # a further redirect included: never followed
+            raise GitHubFailed(status, f"the log download failed ({status})")
+        return raw[:RESPONSE_LIMIT], len(raw) > RESPONSE_LIMIT
+
 
 # ---- formatting -----------------------------------------------------------------------------------------------
 
@@ -433,17 +507,17 @@ def as_list(value):
     return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
 
 
-def wrap(lines):
+def wrap(lines, limit=None):
     """Untrusted lines inside the marker block, cut to OUTPUT_LIMIT characters (the end marker always stays)."""
     out, size = [], 0
     for line in lines:
         size += len(line) + 1
-        if size > OUTPUT_LIMIT:
+        if size > (limit or OUTPUT_LIMIT):
             out.append("  | ... (cut: output limit)")
             break
         out.append(line)
     return untrusted_block(out, "GitHub data", "titles, bodies, comments, reviews, commit messages, branch, check, "
-                           "file and user names come from GitHub users and agents")
+                           "job, step and file names, annotations and logs come from GitHub users and agents")
 
 
 def branches(pr, limit):
@@ -497,6 +571,122 @@ def commit_checks(c, ref):
     return runs, status, (f"{' and '.join(missing)} {NO_CHECKS}" if missing else None)
 
 
+NO_ACTIONS = "not readable (the credential lacks Actions: Read; README: GitHub PR status)"
+
+
+def actionable(problem, e):
+    """A GitHubFailed the credential's missing permission explains (403/404) -> its note; anything else raises."""
+    if e.status not in (403, 404):
+        raise e
+    trace(actions_unreadable=1)
+    return problem
+
+
+def an_id(value):
+    """A run, job or check-run id from GitHub, or None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and ID_RE.fullmatch(str(value)) else None
+
+
+def workflow_runs(c, head_sha):
+    """(the newest run of each workflow for the commit, at most MAX_RUNS, newest first; problem or None)."""
+    if not FULL_SHA.fullmatch(head_sha):
+        return [], "job details need a PR number or the full 40-character SHA"
+    try:
+        got = c.get("/actions/runs", head_sha=head_sha, per_page=LIST_LIMIT)
+    except GitHubFailed as e:
+        return [], actionable(f"workflow runs {NO_ACTIONS}", e)
+    runs = [r for r in as_list(got.get("workflow_runs") if isinstance(got, dict) else None) if an_id(r.get("id"))]
+    newest = {}
+    for r in sorted(runs, key=lambda r: (str(r.get("created_at") or ""), r["id"]), reverse=True):
+        newest.setdefault(str(r.get("workflow_id") or r.get("path") or r.get("name")), r)
+    return list(newest.values())[:MAX_RUNS], None
+
+
+def run_jobs(c, runs, only_failed=True):
+    """[(run, job, failed step names)] of the runs' latest jobs (only failed runs' failed jobs by default);
+    problem or None."""
+    out = []
+    for r in runs:
+        if only_failed and run_bucket(r) != "failed":
+            continue
+        try:
+            got = c.get(f"/actions/runs/{r['id']}/jobs", filter="latest", per_page=LIST_LIMIT)
+        except GitHubFailed as e:
+            return out, actionable(f"workflow jobs {NO_ACTIONS}", e)
+        for j in as_list(got.get("jobs") if isinstance(got, dict) else None):
+            if an_id(j.get("id")) and (not only_failed or run_bucket(j) == "failed"):
+                out.append((r, j, [s.get("name") for s in as_list(j.get("steps")) if run_bucket(s) == "failed"]))
+    return out, None
+
+
+def failed_jobs(c, head_sha):
+    """(failed jobs of the commit's newest runs, problem or None)."""
+    runs, problem = workflow_runs(c, head_sha)
+    if problem:
+        return [], problem
+    return run_jobs(c, runs)
+
+
+def job_head(run, job):
+    """One untrusted line naming a job: id (a number), name, conclusion, workflow and run number."""
+    detail = job.get("conclusion") if job.get("status") == "completed" else job.get("status")
+    return (f"job {an_id(job.get('id'))}: {one_line(job.get('name'), 120)} ({one_line(detail or '?', 30)}) in "
+            f"{one_line(run.get('name'), 120)} #{num(run.get('run_number'))}")
+
+
+def job_lines(jobs, problem):
+    lines = []
+    if jobs or problem:
+        lines.append(f"Failed jobs ({len(jobs)}, first {MAX_FAILED_JOBS} at most):")
+    for run, job, steps in jobs[:MAX_FAILED_JOBS]:
+        lines.append("  " + job_head(run, job))
+        lines += [f"    failed step: {one_line(name, 200)}" for name in steps[:MAX_FAILED_JOBS]]
+    if problem:
+        lines.append(f"  ({problem})")
+    return lines
+
+
+def jobs_summary(jobs, problem, repo, label):
+    if problem:
+        return f"Failed jobs: {problem}"
+    if not jobs:
+        return None
+    return f"Failed jobs: {len(jobs)} (logs: sudo ra-github logs {repo.split('/', 1)[1]} {label})"
+
+
+def run_details(c, runs):
+    """{check-run id: untrusted lines}: a failed check run's output title/summary and, for the first
+    MAX_ANNOTATED, its annotations (a 403/404 there is said, not fatal)."""
+    out, fetched = {}, 0
+    for r in runs:
+        rid = an_id(r.get("id"))
+        if not rid or run_bucket(r) != "failed":
+            continue
+        lines = []
+        output = r.get("output") if isinstance(r.get("output"), dict) else {}
+        if output.get("title"):
+            lines.append(f"    title: {one_line(output.get('title'), 200)}")
+        if output.get("summary"):
+            lines += ["    summary:"] + block_lines(output.get("summary"), SUMMARY_LIMIT, "      | ")
+        if num(output.get("annotations_count")) and fetched < MAX_ANNOTATED:
+            fetched += 1
+            try:
+                got = as_list(c.get(f"/check-runs/{rid}/annotations", per_page=MAX_ANNOTATIONS))
+            except GitHubFailed as e:
+                if e.status not in (403, 404):
+                    raise
+                got = None
+                lines.append(f"    annotations {NO_CHECKS}")
+            for a in (got or [])[:MAX_ANNOTATIONS]:
+                lines.append(f"    {one_line(a.get('annotation_level') or '?', 20)}: {one_line(a.get('path'), 200)}:"
+                             f"{num(a.get('start_line'))}: {one_line(a.get('message'), 300)}")
+            if got is not None:
+                trace(annotations=len(got))
+        if lines:
+            out[rid] = lines
+    return out
+
+
 def checks_summary(runs, status, problem=None):
     if problem and not runs and not status:
         return problem
@@ -513,12 +703,13 @@ def checks_summary(runs, status, problem=None):
     return text + (f"; {problem}" if problem else "")
 
 
-def check_lines(runs, status):
+def check_lines(runs, status, details=None):
     lines = []
     for r in runs:
         detail = r.get("conclusion") if r.get("status") == "completed" else r.get("status")
         lines.append(f"{run_bucket(r)}: {one_line(r.get('name'), 120)} ({one_line(detail or '?', 30)}, "
                      f"{when(r.get('completed_at') or r.get('started_at'))})")
+        lines += (details or {}).get(an_id(r.get("id")), [])
     for s in as_list(status.get("statuses")) if isinstance(status, dict) else []:
         lines.append(f"status {one_line(s.get('state') or '?', 20)}: {one_line(s.get('context'), 120)}"
                      f"{' - ' + one_line(s.get('description'), 200) if s.get('description') else ''}")
@@ -602,6 +793,7 @@ def cmd_pr(repo, number, comments=False, show_files=False):
     reviews = as_list(c.get(f"/pulls/{number}/reviews", per_page=100))
     latest, n_comment_reviews = latest_reviews(reviews)
     runs, status, problem = commit_checks(c, head_sha) if head_sha != "?" else ([], {}, None)
+    jobs, jobs_problem = failed_jobs(c, head_sha) if head_sha != "?" else ([], None)
     mergeable = pr.get("mergeable")
     mstate = pr.get("mergeable_state") if pr.get("mergeable_state") in MERGEABLE_STATES else "other"
     lines = [f"PR #{number} in {repo}",
@@ -612,8 +804,9 @@ def cmd_pr(repo, number, comments=False, show_files=False):
         lines.append("Mergeable: " + ("yes" if mergeable is True else "no (conflicts)" if mergeable is False
                                       else "unknown (GitHub is still computing it; run again)") + f" · state {mstate}")
     lines += [f"Head: {head_sha}", f"Base: {base_sha}",
-              f"Checks: {checks_summary(runs, status, problem)}",
-              f"Reviews: {reviews_summary(latest, n_comment_reviews)}",
+              f"Checks: {checks_summary(runs, status, problem)}"]
+    lines += [x for x in [jobs_summary(jobs, jobs_problem, repo, number)] if x]
+    lines += [f"Reviews: {reviews_summary(latest, n_comment_reviews)}",
               f"Commits: {num(pr.get('commits'))} · Files: {num(pr.get('changed_files'))} · "
               f"+{num(pr.get('additions'))} -{num(pr.get('deletions'))}",
               f"Comments: {num(pr.get('comments'))} conversation, {num(pr.get('review_comments'))} review",
@@ -623,6 +816,7 @@ def cmd_pr(repo, number, comments=False, show_files=False):
             f"Branch: {branches(pr, 200)}"]
     data += [f"Review: {who} {st} {when(t)}" for who, (st, t) in latest.items()]
     data += ["Checks:"] + ["  " + x for x in check_lines(runs, status)] if runs or status.get("statuses") else []
+    data += job_lines(jobs, None) if jobs else []
     data += ["Body:"] + block_lines(pr.get("body") or "(empty)", BODY_LIMIT)
     n_comments = 0
     if comments:
@@ -646,23 +840,85 @@ def cmd_pr(repo, number, comments=False, show_files=False):
         data.append(f"Files ({len(got)}, first {MAX_FILES} at most):")
         data += [f"  {one_line(f.get('status') or '?', 20)} +{num(f.get('additions'))} -{num(f.get('deletions'))} "
                  f"{one_line(f.get('filename'), 300)}" for f in got]
-    return "\n".join(lines + wrap(data)), {"pr": number, "checks": len(runs), "reviews": len(reviews),
-                                           "comments": n_comments}
+    return "\n".join(lines + wrap(data)), {"pr": number, "checks": len(runs), "failed_jobs": len(jobs),
+                                           "reviews": len(reviews), "comments": n_comments}
+
+
+def commit_of(c, target):
+    """SHA|NUMBER -> (commit, label): a PR's head commit (one look, no mergeability wait)."""
+    if not NUMBER_RE.fullmatch(target):
+        return target, target
+    pr = c.get(f"/pulls/{target}")
+    head = sha(((pr if isinstance(pr, dict) else {}).get("head") or {}).get("sha"))
+    if head == "?":
+        raise Failed(f"PR #{target} has no head commit")
+    return head, f"{head} (head of PR #{target})"
 
 
 def cmd_checks(repo, target):
     c = Client(repo)
-    label = target
-    if NUMBER_RE.fullmatch(target):
-        pr = get_pr(c, target)
-        target = sha((pr.get("head") or {}).get("sha"))
-        if target == "?":
-            raise Failed(f"PR #{label} has no head commit")
-        label = f"{target} (head of PR #{label})"
-    runs, status, problem = commit_checks(c, target)
+    ref, label = commit_of(c, target)
+    runs, status, problem = commit_checks(c, ref)
+    details = run_details(c, runs)
+    jobs, jobs_problem = failed_jobs(c, ref)
     lines = [f"Checks for {label} in {repo}: {checks_summary(runs, status, problem)}"]
-    data = check_lines(runs, status)
-    return "\n".join(lines + (wrap(data) if data else [])), {"checks": len(runs)}
+    lines += [x for x in [jobs_summary(jobs, jobs_problem, repo, target)] if x]
+    data = check_lines(runs, status, details) + job_lines(jobs, None)
+    return "\n".join(lines + (wrap(data) if data else [])), {"checks": len(runs), "failed_jobs": len(jobs)}
+
+
+ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
+STAMP_RE = re.compile(r"\ufeff?[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z ?")
+
+
+def log_tail(raw, cut, n):
+    """The last n non-empty lines of a job log: timestamps and ANSI codes stripped, each line cleaned (untrusted)."""
+    text = raw.decode("utf-8", "replace")
+    if cut:  # the last line read may be partial
+        text = text.rsplit("\n", 1)[0]
+    lines = []
+    for line in text.splitlines():
+        line = ANSI_RE.sub("", STAMP_RE.sub("", line, count=1) if STAMP_RE.match(line) else line).rstrip()
+        if line.strip() and line.strip() != "##[endgroup]":
+            lines.append(line)
+    return ["  | " + one_line(x, LOG_LINE_LIMIT) for x in lines[-n:]]
+
+
+def cmd_logs(repo, target, job_id=None, n=LOG_LINES):
+    c = Client(repo)
+    ref, label = commit_of(c, target)
+    if not FULL_SHA.fullmatch(ref):
+        raise Refused("logs needs a PR number or the full 40-character SHA")
+    runs, problem = workflow_runs(c, ref)
+    if problem:
+        raise Failed(f"can't list the commit's jobs: {problem}")
+    if job_id:
+        jobs, problem = run_jobs(c, runs, only_failed=False)
+        jobs = [x for x in jobs if str(x[1]["id"]) == job_id]
+        if not jobs and not problem:
+            raise Refused(f"job {job_id} isn't a job of the newest runs for {ref} (sudo ra-github checks)")
+    else:
+        jobs, problem = run_jobs(c, runs)
+    if problem:
+        raise Failed(f"can't list the commit's jobs: {problem}")
+    meta = {"jobs": 0, "log_bytes": 0, "lines": 0, "failed_jobs": 0 if job_id else len(jobs)}
+    if not jobs:
+        return (f"No failed jobs in the newest workflow runs for {label} in {repo} ({len(runs)} runs)."), meta
+    data = []
+    for run, job, steps in jobs[:MAX_LOGS]:
+        raw, cut = c.job_log(job["id"])
+        tail = log_tail(raw, cut, n)
+        meta["jobs"] += 1
+        meta["log_bytes"] += len(raw)
+        meta["lines"] += len(tail)
+        data.append(job_head(run, job))
+        data += [f"  failed step: {one_line(name, 200)}" for name in steps[:MAX_FAILED_JOBS]]
+        data.append(f"  last {len(tail)} lines" + (f" of its first {RESPONSE_LIMIT >> 20} MB (log cut)" if cut else "")
+                    + ":")
+        data += tail
+    head = [f"Logs for {label} in {repo}: {meta['jobs']} job{'' if meta['jobs'] == 1 else 's'}, last {n} lines each"
+            + (f" (first {MAX_LOGS} of {len(jobs)} failed jobs; one job: --job ID)" if len(jobs) > MAX_LOGS else "")]
+    return "\n".join(head + wrap(data, LOG_OUTPUT_LIMIT)), meta
 
 
 def cmd_compare(repo, base, head):
@@ -722,6 +978,11 @@ def parser():
     s = sub.add_parser("checks", help="check runs and statuses of a commit or a PR's head")
     s.add_argument("repo")
     s.add_argument("target", metavar="SHA|NUMBER")
+    s = sub.add_parser("logs", help="the tail of the failed jobs' logs of a commit or a PR's head")
+    s.add_argument("repo")
+    s.add_argument("target", metavar="SHA|NUMBER")
+    s.add_argument("--job", metavar="ID", help="one job of the commit's newest runs (any result)")
+    s.add_argument("--lines", type=int, default=LOG_LINES, help=f"1-{MAX_LOG_LINES} (default {LOG_LINES})")
     s = sub.add_parser("compare", help="ahead/behind, commits and files between two refs")
     s.add_argument("repo")
     s.add_argument("base")
@@ -734,6 +995,7 @@ def run(argv):
     if not is_root():
         raise Failed("needs root; run: sudo ra-github " + " ".join(argv))
     trace(f"github.{args.cmd}")
+    RUN["cap"] = REQUEST_CAPS.get(args.cmd, MAX_REQUESTS)
     rate_slot()
     if args.cmd == "repos":
         text, details = cmd_repos()
@@ -744,11 +1006,16 @@ def run(argv):
         if args.cmd == "pr":
             check_number(args.number)
             trace(pr=int(args.number))
-        if args.cmd == "checks":
+        if args.cmd in ("checks", "logs"):
             if NUMBER_RE.fullmatch(args.target):
                 trace(pr=int(args.target))
             elif not SHA_RE.fullmatch(args.target):
                 raise Refused(f"{one_line(args.target, 60)!r} isn't a commit SHA (7-40 lowercase hex) or a PR number")
+        if args.cmd == "logs":
+            if not 1 <= args.lines <= MAX_LOG_LINES:
+                raise Refused(f"--lines must be 1-{MAX_LOG_LINES}")
+            if args.job is not None and not ID_RE.fullmatch(args.job):
+                raise Refused(f"{one_line(args.job, 40)!r} isn't a job id (a number: sudo ra-github checks)")
         if args.cmd == "compare":
             check_ref(args.base, "base ref")
             check_ref(args.head, "head ref")
@@ -759,6 +1026,8 @@ def run(argv):
             text, details = cmd_pr(repo, args.number, args.comments, args.files)
         elif args.cmd == "checks":
             text, details = cmd_checks(repo, args.target)
+        elif args.cmd == "logs":
+            text, details = cmd_logs(repo, args.target, args.job, args.lines)
         else:
             text, details = cmd_compare(repo, args.base, args.head)
     trace(**{k: v for k, v in details.items() if k != "pr"})
