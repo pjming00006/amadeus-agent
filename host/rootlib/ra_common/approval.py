@@ -124,6 +124,23 @@ def check_token(token, key, now, domain, actions, again="ask the agent to make t
     return token
 
 
+def check_signed_command(token, key, now, shape, signing_input, command, label):
+    """Verify a Lambda-signed command with its own field layout and signing domain."""
+    if not (isinstance(token, dict) and set(token) == set(shape) and all(
+            (isinstance(token[k], str) or k in ("v", "iat", "exp")) and valid(token[k])
+            for k, valid in shape.items())):
+        raise Refused(f"not a well-formed {label}")
+    if not hmac.compare_digest(hmac.new(key, signing_input(token), hashlib.sha256).hexdigest(), token["sig"]):
+        raise Refused(f"the {label}'s signature is wrong (not from the owner's Telegram)")
+    if token["exp"] <= now:
+        raise Refused(f"the {label} expired; send {command} again")
+    if token["exp"] > now + APPROVAL_TTL + 300:
+        raise Refused(f"the {label}'s expiry is too far ahead")
+    if token["iat"] > now + 300 or token["exp"] - token["iat"] != APPROVAL_TTL:
+        raise Refused(f"the {label}'s times don't add up")
+    return token
+
+
 def request_chat(environ=None):
     """The Telegram chat the agent's turn came from (RA_CHAT_ID: set by the chat bridge, kept through sudo by
     env_keep), as an int, or None. Untrusted (the agent sets its own environment): the Lambda checks it."""

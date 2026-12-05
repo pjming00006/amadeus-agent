@@ -336,6 +336,7 @@ CALLBACKS = {
     "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
     "email": (callback_handler("email_approval", "handle_callback"), "email"),
+    "peer": (callback_handler("email_approval", "handle_peer_callback"), "peer"),
     "sendas": (callback_handler("email_approval", "handle_sendas_callback"), "sendas"),
     "drive": (callback_handler("email_approval", "handle_drive_callback"), "drive"),
     "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
@@ -509,6 +510,11 @@ def cmd_bill(text, chat_id, user_id):
     return telegram_reply(chat_id, bill.report())
 
 
+def cmd_peer(text, chat_id, user_id):
+    import email_approval
+    return email_approval.cmd_peer(text, chat_id, user_id)
+
+
 def cmd_sendas(text, chat_id, user_id):
     import email_approval
     return email_approval.cmd_sendas(text, chat_id, user_id)
@@ -546,10 +552,11 @@ COMMANDS = {
     "deploy": (LAMBDA, cmd_deploy),
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
+    "peer": (LAMBDA, cmd_peer),
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "overview"),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
                     (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
@@ -672,6 +679,8 @@ def bridge_command_event(text, msg):
         chat = (msg.get("chat") or {}).get("id")
         return ("devchat", "started", None, "dev chat here" if word == "here" else "dev chat off",
                 {"set": word, "chat": str(chat) if chat is not None else None})
+    if name == "mailchat" and len(words) == 1 and words[0].lower() in ("here", "off"):
+        return "mailchat", "started", None, "", {"set": words[0].lower()}
     if name == "overview" and words and words[0].lower() in ("on", "off"):
         word = words[0].lower()
         return "overview", "started", None, f"pinned overview {word}", {"set": word}
@@ -679,7 +688,12 @@ def bridge_command_event(text, msg):
 
 
 def forward_command(chat_id, user_id, msg, text):
-    """A BRIDGE command: queued like chat (forward_to_chat), recorded once the queue has it (failed if not)."""
+    """Queue a bridge command and record changes when queued."""
+    if command_name(text) == "mailchat":
+        from email_approval import is_owner
+        if not is_owner(user_id):
+            activity.record("chat", "mailchat", "refused", actor=who(user_id), details={"reason": "not_owner"})
+            return telegram_reply(chat_id, notice("⛔ Owner only"))
     event = bridge_command_event(text, msg)
     if not event or not CHAT_QUEUE_URL:
         return forward_to_chat(chat_id, user_id, msg, text)

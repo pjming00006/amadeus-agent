@@ -77,6 +77,35 @@ class Controls:
         except Exception as e:  # noqa: BLE001
             log(f"error answering {name}: {e!r}")
 
+    def command(self, body, text, mid, receipt, sent):
+        """A slash command: answered now, never queued behind an agent turn."""
+        if str(body.get("user_id")) not in self.allowed:
+            self.delete(receipt)
+            log(f"ignored command from user {body.get('user_id')}")
+            return
+        how = self.tb.COMMANDS.get(self.tb.command_name(text))
+        if how == "mailchat" and str(body.get("user_id")) != str(self.owner):
+            self.delete(receipt)
+            tracing.write_action("bridge", "mailchat.command", "refused", "not_owner",
+                                 trace_id=tracing.new_trace_id())
+            return self.tg.send(body["chat_id"], notice("⛔ Owner only"))
+        if how in ("new", "here"):  # may queue a turn: keep the SQS message until it runs
+            getattr(self, f"cmd_{how}")(body, text, mid, receipt, sent)
+            return
+        self.delete(receipt)
+        if how is None:
+            self.tg.send(body["chat_id"], self.tb.UNKNOWN)
+            return
+        getattr(self, f"cmd_{how}")(body["chat_id"], text)
+
+    def cmd_mailchat(self, chat_id, text):
+        from chat import mail_turns
+
+        def run():
+            return mail_turns.command(self.tg, self.owner, chat_id, text)
+
+        threading.Thread(target=self.answer, args=(chat_id, "/mailchat", run), daemon=True).start()
+
     def cmd_devchat(self, chat_id, text):  # the owner's (Bridge.command checked the user); getChat: own thread
         def run():
             name = chat_titles.title_of(chat_id, tg=self.tg) if str(chat_id).startswith("-") else None

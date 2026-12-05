@@ -650,7 +650,7 @@ def agent_report(chat, agents, features=None, checker=None):
 # (Their handlers and the conversation buttons: lib/chat/bridge_controls.py.)
 COMMANDS = {"new": "new", "agent": "agent", "host": "report", "jobs": "report", "job": "report",
             "stopjob": "report", "usage": "slow", "here": "here", "where": "where",
-            "chats": "chats", "devchat": "devchat", "overview": "overview"}
+            "chats": "chats", "devchat": "devchat", "mailchat": "mailchat", "overview": "overview"}
 
 
 def command_name(text):
@@ -844,22 +844,6 @@ class Bridge(Controls, Workers):
                 idle_stop.write_marker(self.marker_path, marker)
             except OSError as e:
                 log(f"couldn't write {self.marker_path}: {e!r}")
-
-    def command(self, body, text, mid, receipt, sent):
-        """A slash command: answered now, never queued behind an agent turn."""
-        if str(body.get("user_id")) not in self.allowed:
-            self.delete(receipt)
-            log(f"ignored command from user {body.get('user_id')}")
-            return
-        how = COMMANDS.get(command_name(text))
-        if how in ("new", "here"):  # may queue a turn: keep the SQS message until it runs
-            getattr(self, f"cmd_{how}")(body, text, mid, receipt, sent)
-            return
-        self.delete(receipt)
-        if how is None:
-            self.tg.send(body["chat_id"], UNKNOWN)
-            return
-        getattr(self, f"cmd_{how}")(body["chat_id"], text)
 
     def delete(self, receipt):
         if not receipt:  # an in-memory message (a re-run): nothing in SQS

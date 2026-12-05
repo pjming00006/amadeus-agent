@@ -358,6 +358,15 @@ def receive(bridge, body, now=None):
     -> lines attached (count). Never raises."""
     trace = tracing.new_trace_id()
     ev = activity_event.check(body.get(PUSH_KEY))
+    if ev and ev["source"] == "peer" and ev["details"].get("tap") is True:
+        action = ev["action"] if ev["action"] in ("process", "hold", "ignore") else "unknown"
+        outcome = {"refused": "refused", "failed": "error"}.get(ev["outcome"], "ok")
+        tracing.write_action("bridge", "peer.tap", outcome, None, trace, button=action,
+                             request_id=ev["request_id"])
+        return 0
+    if ev and ev["source"] == "chat" and ev["action"] == "mailchat" and ev["outcome"] == "refused":
+        tracing.write_action("bridge", "mailchat.command", "refused", "not_owner", trace)
+        return 0
     if not bridge.owner or not ev or ev["source"] not in REMOTE_SOURCES:
         tracing.write_action("bridge", "decision.push", "refused", "off" if not bridge.owner else "bad_event", trace)
         return log("decisions: pushed event dropped (malformed, or not one we read)") or 0

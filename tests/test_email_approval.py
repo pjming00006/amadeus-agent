@@ -115,6 +115,78 @@ class EmailBase(Base):
         return [json.loads(line)["event"] for line in pathlib.Path(ra.path("email.log")).read_text().splitlines()]
 
 
+class CorrespondentApprovalTest(EmailBase):
+    def setUp(self):
+        super().setUp()
+        self.registry = ra.correspondents.Registry()
+        patch = mock.patch.object(ra.correspondents, "load", lambda: self.registry)
+        patch.start()
+        self.addCleanup(patch.stop)
+        ra.save_settings({"mode": "bot", "bot_address": "bot@example.com"})
+
+    def test_peer_in_cc_ignores_temporary_allow_and_keeps_budget_blocked_draft(self):
+        entry = ra.correspondents.new_entry("muse", "peer", HOTEL, outbound=1)
+        self.registry.entries = [entry]
+        ra.save_temp_allowlist({HOTEL: int(time.time()) + 3600})
+        self.propose("--cc", HOTEL, to=(OWNER,))
+        proposal = self.bot.proposals()[-1]
+        self.assertFalse(proposal["allow"])
+        did, hsh, preview = proposal["id"], proposal["hash"], proposal["text"]
+        self.assertEqual(self.approve(self.token(did, hsh, preview))[0], 0)
+        self.assertFalse(os.path.exists(ra.path("email-external-sent.json")))
+        self.assertEqual(self.google.sent()[0][0]["Reply-To"], "bot@example.com")
+        second = self.propose()
+        result = self.approve(self.token(*second))
+        self.assertEqual(result[0], 3)
+        self.assertIn("stays pending", result[1]["text"])
+        self.assertTrue(os.path.exists(ra.draft_file(second[0])))
+        self.assertEqual(len(self.google.sent()), 1)
+
+    def test_registered_owner_defaults_to_registry_and_old_allow_cannot_send_to_peer(self):
+        previous = self.propose()
+        self.registry.entries = [ra.correspondents.new_entry("owner", "owner", "new@example.com"),
+                                 ra.correspondents.new_entry("muse", "peer", HOTEL)]
+        self.assertEqual(self.approve(self.token(*previous, action="allow"))[0], 3)
+        self.assertEqual(self.google.sent(), [])
+        self.assertEqual(self.main("--subject", "Owner copy", stdin=b"Hello")[0], 0)
+        self.assertEqual(self.google.sent()[0][0]["To"], "new@example.com")
+
+    def test_signed_peer_commands_and_card_reach_root(self):
+        from support import load_tool
+
+        mail = load_tool("ra-mail")
+        with mock.patch.object(mail, "SECRETS_DIR", ra.SECRETS_DIR), \
+                mock.patch.object(mail, "registry", lambda: self.registry), \
+                mock.patch.object(mail, "TURNS_DIR", os.path.join(self.dir, "spool")), \
+                mock.patch.object(mail, "agent_identity", lambda: (os.getuid(), os.getgid(), [], self.dir)):
+            entry = ra.correspondents.new_entry("muse", "peer", HOTEL)
+            self.registry.entries = [entry]
+            now = int(time.time())
+            rid = mail.make_card({"id": "abc123", "path": "/archive/abc123"}, entry, os.getgid(), now)
+            meta = json.loads(mail.read_private(mail.card_file(rid)))
+            digest = mail.approval.request_hash(meta)
+            preview = mail.render_card(meta, digest)
+            self.tap(f"peer:p:{rid}:{digest}", preview, user=7)
+            self.assertEqual(self.queued, [])
+            with mock.patch.object(mail, "trace") as traces, mock.patch.object(mail, "log_event") as events:
+                ea.cmd_peer("/peer off muse", 42, OWNER_TG)
+                off = self.queued.pop()["peer_approval"]
+                key = bytes.fromhex(KEY)
+                mail.apply_switch(off, key, now)
+                self.tap(f"peer:p:{rid}:{digest}", preview)
+                tap = self.queued.pop()["peer_approval"]
+                with self.assertRaisesRegex(mail.Refused, "paused"):
+                    mail.apply_card(tap, key, now)
+                ea.cmd_peer("/peer on muse", 42, OWNER_TG)
+                mail.apply_switch(self.queued.pop()["peer_approval"], key, now)
+                mail.apply_card(tap, key, now)
+                self.assertTrue(any(c.args[:1] == ("mail.card_process",) for c in traces.call_args_list))
+                self.assertTrue(any(c.args[0] == "peer-process" for c in events.call_args_list))
+                with self.assertRaises(mail.Refused):
+                    mail.apply_card(tap, key, now)
+            self.assertEqual(len(list(pathlib.Path(mail.TURNS_DIR).glob("*.peer.json"))), 1)
+
+
 class ProposeTest(EmailBase):
     def test_off_allowlist_makes_a_frozen_draft_and_sends_nothing(self):
         did, dh, text = self.propose()

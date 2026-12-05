@@ -56,3 +56,20 @@ flowchart LR
 A prompt-injected agent can at worst send up to 20 emails a day to people already on the allowlist (plus
 recipients you temporarily allowed, below), from the bot account, with files it could already read (up to
 25 MB each email). Anyone else needs your tap on that exact draft.
+
+### Email to a registered correspondent
+
+Every draft with a registered peer in To or Cc requires the owner's **Send** tap.
+`ra-email` checks the registry when proposing and again when applying a signed approval.
+A peer cannot be added to the permanent allowlist. A previous temporary entry never
+authorizes sending to a current peer. A draft proposed before registration needs a new
+preview. New peer drafts offer **Send** and **Discard** and set Reply-To to the bot's Gmail.
+
+Each peer has its own rolling 24-hour send budget. Peer-only mail with the automatic owner
+copy leaves the usual send and external buckets available. If an email also goes to an
+ordinary recipient, it uses the applicable ordinary bucket as well. An over-budget peer
+draft stays pending and its Send button can be tapped again. Successful peer sends update
+the shared issue-thread loop ledger.
+
+The registry's owner entry supplies the default recipient and the owner copy. The first
+allowlist entry supplies those values on existing hosts without an explicit owner.

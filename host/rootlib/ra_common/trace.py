@@ -72,15 +72,16 @@ def trace_reason(error):
     return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
 
 
-def trace_write(tool, code, error=None):
+def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=None):
     """Append this run's action event (if one was noted). code: the exit code. Never raises."""
     try:
-        if not TRACE.get("action"):
+        event_data = TRACE if action is None else {"action": action, "outcome": outcome, "meta": meta}
+        if not event_data.get("action"):
             return
-        outcome = TRACE.get("outcome") or "ok"
+        outcome = event_data.get("outcome") or "ok"
         if code:
             outcome = "refused" if code == 3 else "error"
-        reason = trace_reason(error) if error is not None else TRACE.get("reason")
+        reason = trace_reason(error) if error is not None else event_data.get("reason")
         try:
             import zoneinfo
             now = datetime.datetime.now(zoneinfo.ZoneInfo(owner_tz.cached()))
@@ -89,8 +90,8 @@ def trace_write(tool, code, error=None):
         tid = os.environ.get("RA_TRACE_ID") or ""
         event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
                  "trace_id": tid if TRACE_ID.fullmatch(tid) else None, "type": "action", "writer": "root",
-                 "tool": tool, "action": TRACE["action"], "outcome": outcome, "reason": reason,
-                 "meta": TRACE.get("meta") or {}}
+                 "tool": tool, "action": event_data["action"], "outcome": outcome, "reason": reason,
+                 "meta": event_data.get("meta") or {}}
         line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()
         if not os.path.isdir(TRACE_DIR):
             os.makedirs(TRACE_DIR, 0o755, exist_ok=True)

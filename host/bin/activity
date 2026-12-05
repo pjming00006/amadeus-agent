@@ -4,7 +4,7 @@
   activity                         the last 7 days, newest first (at most 50 lines)
   activity --since 2d|12h|YYYY-MM-DD   from then on (a date: from its local midnight)
   activity --source deploy         one feature: email drive app calendar repo task followup deploy power
-                                   sendas chat job homeline mail
+                                   sendas chat job homeline mail peer
   activity -n 200                  more lines (at most 1000)
 
 One line per event: local time · source action · outcome · actor (owner / agent / system) · request id ·
