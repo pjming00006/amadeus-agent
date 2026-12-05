@@ -19,6 +19,7 @@ for _p in (ROOT / "host/lib", ROOT / "host/mcp/servers/browser"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 import browser_core  # noqa: E402
+import web_rules  # noqa: E402  (host/lib: the block regexes; browser_core imports only what it uses)
 
 HIDDEN = {"script", "style", "noscript", "template", "head", "svg"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
@@ -103,7 +104,7 @@ def html_markers(tags):
 
 
 def matched_phrase(title, text):
-    for rx, s in ((browser_core.BLOCK_TITLE_RE, title), (browser_core.BLOCK_TEXT_RE, (text or "")[:3000])):
+    for rx, s in ((web_rules.BLOCK_TITLE_RE, title), (web_rules.BLOCK_TEXT_RE, (text or "")[:3000])):
         m = rx.search(s or "")
         if m:
             return m.group(0).lower()
