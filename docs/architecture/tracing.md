@@ -152,7 +152,8 @@ runner, PR sync/validate, the pre-push guard):
   kept only when they look like hostnames, `--export` only when it looks like a format. The writer sets 0644 on the
   day's file whatever the caller's umask.
 - `meta` examples: email: `recipients`, `recipient_domains`, `external`, `temp_allowlisted`, `body_bytes`,
-  `html`, `attachments`, `attachment_bytes`, `attachment_exts`, `sendas`, `draft_id`, `via`
+  `html`, `attachments`, `attachment_bytes`, `attachment_exts`, `sendas` (bot \| me), `sendas_choice` (agent:
+  `--from`, \| default: `/sendas`), `draft_id`, `via`
   (`cli` \| `telegram_approval`); mail: `shown`, `ignored`, `id`, `attachments`, `saved`, `saved_bytes`;
   drive: `size`, `ext`, `ref_depth`/`to_depth`/`dest_depth`, `role`, `recipient_domains`, `request_id`;
   tg-send: `ext`, `bytes`, `kind`, `caption_chars`; agent-tasks: `task` (id), `tasks`, `chats` (counts);

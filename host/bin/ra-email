@@ -2,12 +2,14 @@
 """ra-email: send email from the host's dedicated Gmail account: allowlisted people at once, anyone else
 only after the owner taps Send in Telegram.
 
-  sudo ra-email --subject TEXT [--to ADDR ...] [--cc ADDR ...] [--html] [--attach PATH ...] [--propose]
-               (--body TEXT | --body-file PATH | stdin)
+  sudo ra-email --subject TEXT [--to ADDR ...] [--cc ADDR ...] [--html] [--attach PATH ...]
+               [--propose [--from bot|me]] (--body TEXT | --body-file PATH | stdin)
                                        send (no --to: the first allowlist entry, the owner). A To or Cc
                                        recipient not on the allowlist (or --propose) makes it a draft for
                                        the owner to approve in Telegram instead: nothing is sent until they
-                                       tap Send. Mail to anyone but the owner always Cc's the owner
+                                       tap Send. Mail to anyone but the owner always Cc's the owner.
+                                       --from picks this draft's sender (bot: the bot's address, me: the
+                                       owner's alias); only with --propose. Without it: the /sendas default
   sudo ra-email --list-recipients      show the allowlist (temporary entries with their expiry)
   sudo ra-email --list-pending         drafts waiting for the owner;  --discard ID  drops one
   sudo ra-email --history [N]          the last N (default 20) drafts and sends, newest first, with their
@@ -21,7 +23,7 @@ only after the owner taps Send in Telegram.
                                        or (none) go back to the bot's address, keeping the alias (owner)
   sudo ra-email --forget-from          unregister the alias (owner);  --set-bot-address ADDR  the bot's own
                                        Gmail address, shown in previews (owner; --setup asks for it)
-  sudo ra-email --sendas-status        who external mail is From now (Telegram /sendas switches Bot/Me)
+  sudo ra-email --sendas-status        the default From for drafts (Telegram /sendas switches Bot/Me)
   ra-email --new-approval-key PUB      new Telegram approval key by DH with the laptop (owner: make email-approval-key)
   ra-email --approval < TOKEN          apply a signed Telegram approval or /sendas tap (the chat bridge runs this)
 
@@ -69,8 +71,12 @@ an SSM shell, changes who may be emailed and from which address.
 
 Owner copy: any email with a To or Cc recipient other than the owner (first allowlist entry) also goes to
 the owner in Cc, unless they're already in To or Cc (owner_cc).
-External mail (any To or Cc recipient not on the permanent allowlist): Cc the owner as above, Reply-To the owner, From the registered alias in mode "me", else the bot's address; at
-most MAX_EXTERNAL_PER_DAY a day on top of MAX_PER_DAY. The mode changes only from the owner's SSM shell
+External mail (any To or Cc recipient not on the permanent allowlist): Cc the owner as above, Reply-To the owner; at
+most MAX_EXTERNAL_PER_DAY a day on top of MAX_PER_DAY.
+Sender: mail sent without the owner's tap (the allowlist, permanent or temporary) is always From the bot's
+address, never the alias. A draft is From what `--from bot|me` says (only with --propose), else from the
+default: the registered alias in mode "me" for external mail, else the bot's address. The mode (the
+default) changes only from the owner's SSM shell
 (--set-from) or with a Lambda-signed /sendas tap ({mode, nonce, iat, exp, user}, its own signing domain,
 single use, never older than the last change); the alias address itself only from SSM. A draft is frozen when proposed (message bytes and metadata hashed) and shown to
 the owner in full (a body that doesn't fit one Telegram message, or invisible characters, are refused) through
@@ -82,8 +88,9 @@ is exactly this draft's preview; then it uses the draft up (single use) and send
 allows the To recipients the preview names (never Cc) for TEMP_ALLOW_DAYS. The agent can't read approval.key (root here, Lambda-only in
 SSM), so nothing it writes (files, SQS messages via the Lambda, Telegram messages via the bot token) can
 approve an email or switch the sender. Every draft freezes its From (an explicit header: the alias,
-or the bot's address when known) and shows it at the top of the preview; a draft whose From no longer
-matches the current setting is refused on approval. Threat model: docs/ARCHITECTURE.md, "Email to anyone else".
+or the bot's address when known) and shows it on the preview's first line; on approval it goes out From
+exactly that (a later /sendas switch doesn't change or block it), refused only if that address is no
+longer set up (the alias removed or changed, the bot's address changed). Threat model: docs/ARCHITECTURE.md, "Email to anyone else".
 
 Runs as root: stdlib only, isolated mode (-I), nothing from the bundle or the agent's home is imported. Shared
 code (ra_common: host/rootlib) comes only from agentctl's root-owned copy in /usr/local/lib/remote-agent.
@@ -216,6 +223,8 @@ DRAFT_ID = re.compile(r"[0-9a-f]{12}")
 ACTIONS = ("send", "allow", "discard")
 SIGNING_DOMAIN = "ra-email-approval/v1"  # the Lambda's signing_input(); /sendas taps: "ra-email-sendas/v1"
 SENDAS_MODES = ("bot", "me")
+FROM_NEEDS_PROPOSE = ("--from only works with --propose (a draft the owner approves in Telegram); nothing was "
+                      "sent. Mail that goes out without the owner's tap is always from the bot")
 NONCE = re.compile(r"[0-9a-f]{32}")
 
 ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}")
@@ -635,7 +644,12 @@ def record_activity(event, rcpts, subject, extra):
     rcpts = [r for r in rcpts if isinstance(r, str)] if isinstance(rcpts, list) else []
     text = (f"to {', '.join(rcpts[:3])}{' +' + str(len(rcpts) - 3) if len(rcpts) > 3 else ''}"
             + (f": {subject}" if subject else "")) if rcpts else subject
-    details = {"from": extra.get("from")} if event == "sendas" else {"until": extra.get("until")}
+    if event == "sendas":
+        details = {"from": extra.get("from")}
+    elif event == "proposed":  # who the draft is From (bot|me) and who picked it (agent: --from, or default)
+        details = {"sender": extra.get("sender"), "sender_choice": extra.get("sender_choice")}
+    else:
+        details = {"until": extra.get("until")}
     activity.from_audit("email", event, extra, extra.get("draft"), text, details, "ra-email")
 
 
@@ -711,11 +725,14 @@ def gmail_send(cfg, raw):
     return resp["id"]
 
 
-def send(to, subject, body_bytes, html=False, attach=(), propose=False, cc=()):
+def send(to, subject, body_bytes, html=False, attach=(), propose=False, cc=(), choice=None):
     """Validate everything, then either send now (every To and Cc recipient allowlisted, permanently or for
-    now) or store a draft for the owner to approve in Telegram (anyone else, or propose=True).
+    now; always From the bot) or store a draft for the owner to approve in Telegram (anyone else, or
+    propose=True), From `choice` (bot|me, only with propose) or the /sendas default.
     Returns the line to print."""
     trace(body_bytes=len(body_bytes or b""), html=bool(html), attachments=len(attach), propose=bool(propose))
+    if choice is not None and not propose:
+        raise Refused(FROM_NEEDS_PROPOSE)
     subject = check_subject(subject)
     body = check_body(body_bytes)
     allowlist = load_allowlist()
@@ -727,11 +744,11 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False, cc=()):
     trace(recipients=len(everyone), cc=len(cc), recipient_domains=trace_domains(everyone),
           external=sum(a not in allowlist for a in everyone), temp_allowlisted=sum(a in temp for a in everyone))
     if propose or any(a not in allowlist and a not in temp for a in everyone):
-        return propose_draft(rcpts, cc, allowlist, subject, body, html, attach)
+        return propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice)
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
     trace_attachments(attachments)
     headers = mail_headers(rcpts, cc, allowlist, external)
-    mode, addr = sender(external)
+    mode, addr = direct_sender()  # no owner tap: never the owner's own address
     trace(sendas=mode)
     raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     extra = {"attachments": [a.record() for a in attachments]} if attachments else {}
@@ -836,6 +853,23 @@ def sender(external, settings=None):
     return "bot", s.get("bot_address")
 
 
+def direct_sender(settings=None):
+    """Who mail sent without the owner's tap (allowlisted, permanently or temporarily) goes out From: always
+    the bot, whatever /sendas says. Only a draft the owner approved can be From their own address."""
+    s = load_settings() if settings is None else settings
+    return "bot", s.get("bot_address")
+
+
+def chosen_sender(choice, settings=None):
+    """The From for a draft the agent proposed with --from bot|me."""
+    s = load_settings() if settings is None else settings
+    if choice == "me":
+        if not s.get("alias"):
+            raise Refused("--from me: " + NO_ALIAS + " (or propose it with --from bot)")
+        return "me", s["alias"]
+    return "bot", s.get("bot_address")
+
+
 def sender_label(mode, addr):
     """How a From is shown in previews, notices and CLI output: never ambiguous about who."""
     if mode == "me":
@@ -848,6 +882,33 @@ def draft_sender(meta):
     if meta.get("v", 1) == 1:
         return ("me" if meta.get("from") else "bot"), meta.get("from")
     return meta["sender"], meta.get("from")
+
+
+def card_from_line(mode, addr):
+    """The approval card's first line: who the draft is From, in plain words."""
+    if mode == "me":
+        return f"From: 👤 as you ({addr})"
+    return f"From: 🤖 as the bot ({addr or 'address unknown: sudo ra-email --set-bot-address ADDR'})"
+
+
+def sender_still_set_up(meta, settings=None):
+    """None if the draft can still go out From what it shows, else why not. Drafts since v2 keep their own
+    From whatever /sendas says now; only an address that is no longer set up stops them. v1 drafts (from
+    before /sendas) must still match what a new proposal would get."""
+    s = load_settings() if settings is None else settings
+    shown = draft_sender(meta)
+    if meta.get("v", 1) == 1:
+        current = current_sender_for(meta, s)
+        return None if shown == current else (
+            f"it shows From {sender_label(*shown)}, but mail now goes out From {sender_label(*current)}")
+    mode, addr = shown
+    if mode == "me" and s.get("alias") != addr:
+        now = f"the registered alias is now {s['alias']}" if s.get("alias") else "no alias is registered now"
+        return f"it shows From {sender_label(mode, addr)}, but {now} (changed with --set-from or --forget-from)"
+    if mode == "bot" and addr and s.get("bot_address") != addr:
+        return (f"it shows From {sender_label(mode, addr)}, but the bot's address is now "
+                f"{s.get('bot_address') or 'unknown'} (changed with --set-bot-address)")
+    return None
 
 
 def current_sender_for(meta, settings=None):
@@ -984,14 +1045,21 @@ def refuse_hidden(what, text):
 def render_preview(meta, h):
     """The Telegram message for a draft: everything that is sent, the whole body. Deterministic:
     --approval renders it again and compares with the text the owner tapped under."""
-    lines = [f"📧 Approve this email? (draft {meta['id']})"]
-    if meta.get("v", 1) == 1:  # proposed before /sendas: its preview, as the owner saw it then
+    v = meta.get("v", 1)
+    lines = [] if v >= 3 else [f"📧 Approve this email? (draft {meta['id']})"]
+    if v == 1:  # proposed before /sendas: its preview, as the owner saw it then
         lines.append(f"From: {meta.get('from') or 'the bot Gmail account'}")
-    else:
+    elif v == 2:  # proposed before the From line moved to the top: as the owner saw it then
         mode, addr = draft_sender(meta)
         if mode == "me":
             lines.append("⚠ SENDING AS YOU: this goes out under your own address, not the bot's")
         lines.append(f"From: {sender_label(mode, addr)}")
+    else:  # who it's From comes first, then the question
+        mode, addr = draft_sender(meta)
+        lines.append(card_from_line(mode, addr))
+        if mode == "me":
+            lines.append("⚠ SENDING AS YOU: this goes out under your own address, not the bot's")
+        lines.append(f"📧 Approve this email? (draft {meta['id']})")
     lines.append(f"To: {', '.join(meta['to'])}")
     if meta.get("cc"):
         lines.append(f"Cc: {', '.join(meta['cc'])}")
@@ -1023,8 +1091,9 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
-def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
-    """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram."""
+def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None):
+    """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram. choice: the
+    agent's --from (bot|me), else the /sendas default."""
     trace("email.propose")
     refuse_hidden("subject", subject)
     refuse_hidden("body", body)
@@ -1034,8 +1103,10 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
         refuse_hidden(f"attachment name {a.name!r}", a.name)
     external = any(a not in allowlist for a in rcpts + cc)
     headers = mail_headers(rcpts, cc, allowlist, external)
-    mode, addr = sender(external)  # frozen: an explicit From (when known) in the bytes, the mode in the hash
-    trace(sendas=mode)
+    # Frozen: an explicit From (when known) in the bytes, the mode in the hash.
+    mode, addr = chosen_sender(choice) if choice else sender(external)
+    how = "agent" if choice else "default"
+    trace(sendas=mode, sendas_choice=how)
     raw = serialize(build_message(rcpts, subject, body, html, attachments, sender=addr, **headers), attachments)
     now = int(time.time())
     with Lock("email-pending"):
@@ -1050,9 +1121,9 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
             did = secrets.token_hex(6)
             if not any(n.startswith(did + ".") for n in os.listdir(d)):
                 break
-        meta = {"v": 2, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
+        meta = {"v": 3, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
                 "cc": list(headers["cc"]), "reply_to": headers["reply_to"],
-                "sender": mode, "from": addr, "subject": subject, "html": bool(html), "body": body,
+                "sender": mode, "sender_choice": how, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
                 "allow": temp_allow_candidates(rcpts, allowlist),
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
@@ -1065,7 +1136,7 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach):
         write_private(draft_file(did), json.dumps(meta, ensure_ascii=False))
     try:
         log_event("proposed", rcpts, subject, draft=did, hash=h, cc=meta["cc"], eml_sha256=meta["eml_sha256"],
-                  sender=mode, expires=meta["expires"], **({"from": addr} if addr else {}),
+                  sender=mode, sender_choice=how, expires=meta["expires"], **({"from": addr} if addr else {}),
                   **({"attachments": meta["attachments"]} if attachments else {}))
         invoke_bot({"email_proposal": approval.with_chat({"id": did, "hash": h, "text": preview,
                                                           "allow": bool(meta["allow"])}, chat)})
@@ -1147,10 +1218,9 @@ def apply_sendas(token, now=None):
     trace("email.sendas", mode=token["mode"], via="telegram")
     outcome("sendas", [], "", mode=token["mode"], by=token["u"], **({"from": current[1]} if current[1] else {}))
     text = f"✅ Sender changed\nFrom: {sender_label(*current)}"
-    stale = [m["id"] for m in pending_drafts() if m.get("external") and draft_sender(m) != current_sender_for(m, s)]
-    if stale:
-        text += (f"\nStale drafts: {', '.join(stale)}\nThey show the other From and can't be sent now; ask the "
-                 "agent to propose them again.")
+    waiting = [m["id"] for m in pending_drafts()]
+    if waiting:
+        text += f"\nDrafts waiting keep the From they show: {', '.join(waiting)}"
     return text
 
 
@@ -1172,11 +1242,9 @@ def take_draft(token, now):
             raise Refused(f"draft {did} expired")
         if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
-        shown, current = draft_sender(meta), current_sender_for(meta)
-        if token["a"] != "discard" and shown != current:
-            raise Refused(f"draft {did} shows From {sender_label(*shown)}, but mail now goes out From "
-                          f"{sender_label(*current)} (changed with /sendas or --set-from since it was proposed); "
-                          "ask the agent to propose it again")
+        why = sender_still_set_up(meta) if token["a"] != "discard" else None
+        if why:
+            raise Refused(f"draft {did} can't be sent: {why}; ask the agent to propose it again")
         raw = b""
         if token["a"] != "discard":
             check_private(draft_file(did, "eml"), "file")
@@ -1439,10 +1507,12 @@ def cmd_set_bot_address(addr):
 def sendas_status(s=None):
     s = load_settings() if s is None else s
     alias = s.get("alias")
-    return (f"From: {sender_label(*sender(True, s))}\n"
+    return (f"Default From: {sender_label(*sender(True, s))}\n"
             f"Alias (Me): {alias or 'none (owner: sudo ra-email --set-from ADDR)'}\n"
             f"Bot address: {s.get('bot_address') or 'unknown (owner: sudo ra-email --set-bot-address ADDR)'}\n"
-            "Mail to the allowlist always comes from the bot. Switch Bot/Me: /sendas in Telegram.")
+            "This is the default for drafts; the agent may pick Bot or Me per draft, and every draft shows "
+            "its From.\nMail sent without your tap (the allowlist) always comes from the bot. "
+            "Switch the default: /sendas in Telegram.")
 
 
 # Key agreement for --new-approval-key: finite-field Diffie-Hellman, RFC 3526 group 14 (2048-bit MODP,
@@ -1569,7 +1639,8 @@ def list_recipients():
     lines = list(allow) or ["(allowlist is empty)"]
     lines += [f"{a}  (temporary, until {utc(t)})" for a, t in sorted(temp.items()) if a not in allow]
     if load_settings().get("alias"):
-        lines.append(f"(external mail goes out as {sender_label(*sender(True))})")
+        lines.append(f"(sent at once: always {sender_label(*direct_sender())}; drafts default to "
+                     f"{sender_label(*sender(True))})")
     return "\n".join(lines)
 
 
@@ -1623,6 +1694,9 @@ def parser():
                         "allowlist makes it a draft, as with --to. The owner is Cc'd anyway on mail to others")
     p.add_argument("--propose", action="store_true",
                    help="always ask the owner in Telegram first, even for allowlisted recipients")
+    p.add_argument("--from", dest="sender", choices=SENDAS_MODES,
+                   help="with --propose: who this draft is From (bot: the bot's address; me: the owner's "
+                        "registered alias). Default: the /sendas setting")
     p.add_argument("--subject", help="subject line")
     body = p.add_mutually_exclusive_group()
     body.add_argument("--body", help="body text (otherwise read from stdin)")
@@ -1649,8 +1723,9 @@ def run(argv, stdin=None):
              or args.set_from is not None or args.new_approval_key is not None
              or args.approval or args.forget_from or args.set_bot_address is not None or args.sendas_status)
     if modes and (args.to or args.cc or args.subject or args.body is not None
-                  or args.body_file is not None or args.html or args.attach or args.propose):
-        parser().error("--to/--cc/--subject/--body/--body-file/--html/--attach/--propose are only for sending")
+                  or args.body_file is not None or args.html or args.attach or args.propose or args.sender):
+        parser().error("--to/--cc/--subject/--body/--body-file/--html/--attach/--propose/--from are only for "
+                       "sending")
     if not is_root():
         raise Failed("needs root; run: sudo ra-email " + " ".join(argv))
     stdin = sys.stdin.buffer if stdin is None else stdin
@@ -1658,6 +1733,10 @@ def run(argv, stdin=None):
                              "discard", "history", "status", "set_from", "forget_from", "set_bot_address", "sendas_status",
                              "new_approval_key", "approval") if getattr(args, k) not in (None, False)), "send")
     trace(f"email.{mode}")
+    if args.sender is not None:
+        trace(sendas_choice="agent", sendas=args.sender)
+    if args.sender is not None and not args.propose:  # before the body or any file is read
+        raise Refused(FROM_NEEDS_PROPOSE)
     if mode not in READ_ONLY_MODES:  # a failed job's investigation turn (ra_common.turn), not RA_TASK_KIND
         turn.refuse_side_effect(f"ra-email {'send' if mode == 'send' else '--' + mode.replace('_', '-')}")
     if mode in ("add_recipient", "remove_recipient"):
@@ -1695,7 +1774,7 @@ def run(argv, stdin=None):
             if stdin.isatty():
                 parser().error("give the body with --body TEXT, --body-file PATH or on stdin")
             raw = stdin.read(MAX_BODY + 1)
-        print(send(args.to, args.subject, raw, args.html, args.attach, args.propose, args.cc))
+        print(send(args.to, args.subject, raw, args.html, args.attach, args.propose, args.cc, args.sender))
     return None
 
 

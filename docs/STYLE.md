@@ -93,12 +93,13 @@ Reason: the hotel should have replied by then
 
 ra-email / ra-drive / ra-calendar / ra-app / ra-repo / ra-homeline approval previews and the `/sendas` menu are sent **without**
 formatting entities: a tap only counts under the exact, byte-compared text. They use a question title with
-the request ID, `Label: value` lines, `⚠ ` warning lines and a closing line saying nothing happens until
+the request ID (an email preview puts its `From:` line first, so who sends it is the first thing read),
+`Label: value` lines, `⚠ ` warning lines and a closing line saying nothing happens until
 the tap:
 
 ```
+From: 🤖 as the bot (bot@example.com)
 📧 Approve this email? (draft d1e2f3)
-From: 🤖 BOT <bot@example.com>
 To: hotel@example.com
 Subject: Late check-in
 ── body ──

@@ -574,13 +574,15 @@ class SendAsTest(EmailBase):
         code, out, _ = self.main("--to", HOTEL, "--subject", "x", "--body", "y")
         self.assertIn(f"from 👤 ME (your address) <{OWNER}>", out)  # the agent can tell the owner
         did, dh, text = self.propose()
-        self.assertIn(f"\nFrom: 👤 ME (your address) <{OWNER}>\n", text)
+        self.assertTrue(text.startswith(f"From: 👤 as you ({OWNER})\n"), text)  # the card's first line
         self.assertIn("⚠ SENDING AS YOU", text)
         self.assertLess(text.index("SENDING AS YOU"), text.index("To:"))  # at the top
         self.approve(self.token(did, dh, text))
         self.assertEqual(self.google.sent()[-1][0]["From"], OWNER)
         self.main("--subject", "internal", "--body", "y")
         self.assertIsNone(self.google.sent()[-1][0]["From"])  # allowlist: the bot (address unknown here)
+        self.main("--to", FRIEND, "--subject", "internal", "--body", "y")
+        self.assertIsNone(self.google.sent()[-1][0]["From"])
         with as_owner():
             self.main("--set-from", "none")
         s = ra.load_settings()
@@ -593,7 +595,8 @@ class SendAsTest(EmailBase):
         with as_owner():
             self.assertEqual(self.main("--set-bot-address", BOT)[0], 0)
         did, dh, text = self.propose()
-        self.assertIn(f"\nFrom: 🤖 BOT <{BOT}>\n", text)
+        self.assertTrue(text.startswith(f"From: 🤖 as the bot ({BOT})\n📧 Approve this email? (draft {did})\n"),
+                        text)
         self.assertNotIn("SENDING AS YOU", text)
         raw = pathlib.Path(ra.draft_file(did, "eml")).read_bytes()
         self.assertIn(f"From: {BOT}".encode(), raw)  # in the hashed bytes
@@ -602,7 +605,7 @@ class SendAsTest(EmailBase):
 
     def test_unknown_bot_address_is_labelled(self):
         _, _, text = self.propose()
-        self.assertIn("From: 🤖 BOT (address unknown", text)
+        self.assertIn("From: 🤖 as the bot (address unknown", text)
         self.assertIn("--set-bot-address", text)
 
     def test_settings_of_earlier_versions(self):
@@ -624,6 +627,150 @@ class SendAsTest(EmailBase):
         text1 = ra.render_preview(meta, h1)
         self.assertIn("From: the bot Gmail account", text1)
         self.assertEqual(self.approve(self.token(did, h1, text1))[0], 0)
+
+    def test_v2_draft_keeps_its_preview_and_its_from(self):
+        """A draft proposed before the From line moved to the top: same preview, and a later /sendas
+        switch doesn't block it either."""
+        with as_owner():
+            self.main("--set-bot-address", BOT)
+        did, dh, text = self.propose()
+        meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
+        meta.pop("sender_choice")
+        meta["v"] = 2
+        ra.write_private(ra.draft_file(did), json.dumps(meta))
+        h2 = ra.approval.request_hash(meta)
+        text2 = ra.render_preview(meta, h2)
+        self.assertTrue(text2.startswith(f"📧 Approve this email? (draft {did})\nFrom: 🤖 BOT <{BOT}>\n"), text2)
+        with as_owner():
+            self.main("--set-from", OWNER)  # the default is Me now
+        self.assertEqual(self.approve(self.token(did, h2, text2))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], BOT)
+
+
+class FromChoiceTest(EmailBase):
+    """--from bot|me: the agent picks one draft's sender; mail without the owner's tap is always the bot's."""
+
+    def setUp(self):
+        super().setUp()
+        with as_owner():
+            self.main("--set-bot-address", BOT)
+            self.main("--set-from", OWNER)
+            self.main("--set-from", "none")  # alias registered, default Bot
+
+    def test_from_without_propose_refused_and_nothing_sent(self):
+        for choice in ("me", "bot"):
+            for to in (FRIEND, HOTEL):  # allowlisted (would go at once) or not (would be a draft)
+                code, out, err = self.main("--to", to, "--from", choice, "--subject", "x", "--body", "y")
+                self.assertEqual(code, 3, (choice, to, out))
+                self.assertIn("--from only works with --propose", err)
+                self.assertIn("nothing was sent", err)
+        self.assertEqual(self.google.calls, [])
+        self.assertEqual(self.bot.proposals(), [])
+        self.assertFalse(os.path.exists(ra.path("email.log")))
+        self.assertEqual(ra.TRACE["meta"].get("sendas_choice"), "agent")
+        code, _, err = self.main("--list-pending", "--from", "me")
+        self.assertEqual(code, 2)
+        self.assertIn("only for sending", err)
+
+    def test_from_me_overrides_the_bot_default(self):
+        did, dh, text = self.propose("--propose", "--from", "me")
+        self.assertTrue(text.startswith(f"From: 👤 as you ({OWNER})\n⚠ SENDING AS YOU"), text)
+        meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
+        self.assertEqual((meta["sender"], meta["sender_choice"], meta["from"]), ("me", "agent", OWNER))
+        self.assertEqual(ra.TRACE["meta"]["sendas"], "me")
+        self.assertEqual(ra.TRACE["meta"]["sendas_choice"], "agent")
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], OWNER)
+
+    def test_from_bot_overrides_the_me_default(self):
+        with as_owner():
+            self.main("--set-from", OWNER)
+        did, dh, text = self.propose("--propose", "--from", "bot")
+        self.assertTrue(text.startswith(f"From: 🤖 as the bot ({BOT})\n"), text)
+        self.assertNotIn("SENDING AS YOU", text)
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], BOT)
+
+    def test_from_me_to_an_allowlisted_recipient_still_needs_the_tap(self):
+        did, dh, text = self.propose("--propose", "--from", "me", to=(FRIEND,))
+        self.assertIn(f"From: 👤 as you ({OWNER})", text)
+        self.assertEqual(self.google.calls, [])
+        self.assertEqual(self.approve(self.token(did, dh, text))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], OWNER)
+
+    def test_default_choice_is_recorded(self):
+        did, _, _ = self.propose("--propose")
+        meta = json.loads(pathlib.Path(ra.draft_file(did)).read_text())
+        self.assertEqual((meta["sender"], meta["sender_choice"]), ("bot", "default"))
+        self.assertEqual(ra.TRACE["meta"]["sendas_choice"], "default")
+
+    def test_identity_in_the_log_and_activity(self):
+        did, _, _ = self.propose("--propose", "--from", "me")
+        ev = [json.loads(line) for line in pathlib.Path(ra.path("email.log")).read_text().splitlines()][-1]
+        self.assertEqual((ev["event"], ev["sender"], ev["sender_choice"], ev["from"]),
+                         ("proposed", "me", "agent", OWNER))
+        acts = [e for e in ra.activity.read_local(ra.activity.parse_since("1d")) if e["request_id"] == did]
+        self.assertEqual(acts[-1]["details"].get("sender"), "me")
+        self.assertEqual(acts[-1]["details"].get("sender_choice"), "agent")
+        self.assertIn("From: me (", self.main("--status", did)[1])
+
+    def test_from_me_without_alias_refused(self):
+        with as_owner():
+            self.main("--forget-from")
+        code, _, err = self.main("--to", HOTEL, "--propose", "--from", "me", "--subject", "x", "--body", "y")
+        self.assertEqual(code, 3)
+        self.assertIn("no alias is registered", err)
+        self.assertEqual(self.bot.proposals(), [])
+
+    def test_draft_keeps_its_identity_across_sendas_switches(self):
+        mine, mh, mtext = self.propose("--propose", "--from", "me")
+        bots, bh, btext = self.propose("--propose")  # the default: Bot
+        with as_owner():
+            self.main("--set-from", OWNER)  # default: Me
+        self.assertEqual(self.approve(self.token(bots, bh, btext))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], BOT)
+        with as_owner():
+            self.main("--set-from", "none")  # default: Bot again
+        self.assertEqual(self.approve(self.token(mine, mh, mtext))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], OWNER)
+
+    def test_me_draft_refused_once_the_alias_is_gone(self):
+        did, dh, text = self.propose("--propose", "--from", "me")
+        with as_owner():
+            self.main("--forget-from")
+        code, result, _ = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 3, result)
+        self.assertIn("no alias is registered now", result["text"])
+        self.assertIn("propose it again", result["text"])
+        self.assertEqual(self.google.calls, [])
+        self.assertEqual(self.approve(self.token(did, dh, text, action="discard"))[0], 0)
+
+    def test_bot_draft_refused_once_the_bot_address_changed(self):
+        did, dh, text = self.propose("--propose", "--from", "bot")
+        with as_owner():
+            self.main("--set-bot-address", "other.bot@gmail.example")
+        code, result, _ = self.approve(self.token(did, dh, text))
+        self.assertEqual(code, 3, result)
+        self.assertIn("bot's address is now", result["text"])
+        self.assertEqual(self.google.calls, [])
+
+    def test_mail_without_a_tap_is_always_from_the_bot(self):
+        """The invariant: Me only ever goes out on the owner's tap. With the default on Me, mail to the
+        allowlist and to addresses a "Send + Allow To 7 Days" tap allowed still comes from the bot."""
+        with as_owner():
+            self.main("--set-from", OWNER)  # default: Me
+        did, dh, text = self.propose("--propose", "--from", "me")
+        self.assertEqual(self.approve(self.token(did, dh, text, action="allow"))[0], 0)
+        self.assertEqual(self.google.sent()[-1][0]["From"], OWNER)  # the tapped draft: as shown
+        self.assertIn(HOTEL, ra.load_temp_allowlist())  # only its To, as a recipient
+        for to in (HOTEL, FRIEND, OWNER):
+            code, out, err = self.main("--to", to, "--subject", "no tap", "--body", "y")
+            self.assertEqual(code, 0, err)
+            self.assertIn(f"from 🤖 BOT <{BOT}>", out)
+            self.assertEqual(self.google.sent()[-1][0]["From"], BOT)
+            self.assertEqual(ra.TRACE["meta"]["sendas"], "bot")
+        self.assertEqual(len(self.bot.proposals()), 1)
+        self.assertEqual(ra.direct_sender(), ("bot", BOT))
 
 
 class SendAsTapTest(EmailBase):
@@ -731,21 +878,16 @@ class SendAsTapTest(EmailBase):
         t["mode"] = "alias"
         self.refused(t, "not a well-formed")
 
-    def test_mode_change_between_propose_and_approve_refused(self):
+    def test_mode_change_between_propose_and_approve_keeps_the_drafts_from(self):
         self.register_alias()
         did, dh, text = self.propose()
-        self.assertIn(f"From: 🤖 BOT <{BOT}>", text)
+        self.assertIn(f"From: 🤖 as the bot ({BOT})", text)
         code, result, _ = self.approve(self.sendas_token("me"))
         self.assertEqual(code, 0)
-        self.assertIn(did, result["text"])  # the confirmation names the draft that can't go now
+        self.assertIn(f"Drafts waiting keep the From they show: {did}", result["text"])
         code, result, _ = self.approve(self.token(did, dh, text))
-        self.assertEqual(code, 3, result)
-        self.assertIn("propose it again", result["text"])
-        self.assertEqual(self.google.calls, [])
-        self.assertTrue(os.path.exists(ra.draft_file(did)))
-        # Switching back makes it match what the owner saw again; discarding always works.
-        self.assertEqual(self.approve(self.sendas_token("bot"))[0], 0)
-        self.assertEqual(self.approve(self.token(did, dh, text, action="discard"))[0], 0)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.google.sent()[-1][0]["From"], BOT)  # what the owner saw, not the new default
 
     def test_alias_change_after_propose_refused(self):
         self.register_alias(mode="me")
@@ -759,8 +901,9 @@ class SendAsTapTest(EmailBase):
         self.register_alias()
         code, out, _ = self.main("--sendas-status")
         self.assertEqual(code, 0)
-        self.assertIn(f"From: 🤖 BOT <{BOT}>", out)
+        self.assertIn(f"Default From: 🤖 BOT <{BOT}>", out)
         self.assertIn(f"\nAlias (Me): {OWNER}\n", out)
+        self.assertIn("always comes from the bot", out)
 
 
 class SendAsLambdaTest(EmailBase):
