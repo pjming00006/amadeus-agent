@@ -1,0 +1,40 @@
+{
+ "url": "https://api.github.com/repos/owner/repo/issues/9",
+ "repository_url": "https://api.github.com/repos/owner/repo",
+ "html_url": "https://github.com/owner/repo/pull/9",
+ "id": 3000000009,
+ "node_id": "I_x",
+ "number": 9,
+ "title": "A pull request",
+ "user": {
+  "login": "remote-agent-bot[bot]",
+  "id": 32064640,
+  "node_id": "U_x",
+  "type": "User",
+  "site_admin": false,
+  "html_url": "https://github.com/remote-agent-bot[bot]"
+ },
+ "labels": [],
+ "state": "open",
+ "locked": false,
+ "assignee": null,
+ "assignees": [],
+ "milestone": null,
+ "comments": 0,
+ "created_at": "2026-12-01T18:00:00Z",
+ "updated_at": "2026-12-03T09:00:00Z",
+ "closed_at": null,
+ "author_association": "COLLABORATOR",
+ "active_lock_reason": null,
+ "body": "PR body",
+ "reactions": {
+  "total_count": 0
+ },
+ "state_reason": null,
+ "draft": false,
+ "pull_request": {
+  "url": "https://api.github.com/repos/owner/repo/pulls/9",
+  "html_url": "https://github.com/owner/repo/pull/9",
+  "merged_at": null
+ }
+}
