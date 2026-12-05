@@ -5,7 +5,8 @@ Part of the setup and usage guides. Index: [README](../../README.md).
 For sites that block this host's browser even through the home line (Zocdoc's DataDome, for example): host
 agents read the page in a **separate Chrome on your Mac**, with its own profile. It never touches your own
 Chrome profiles, logins or passwords; it's never signed in to Google; it works at the page level (no screen
-capture, no taking over your mouse or keyboard). Off by default. How it works:
+capture, no taking over your mouse or keyboard). **Off by default: you switch it on and off yourself** with
+`/laptop on`, `/laptop off` and `/laptop status` in Telegram. How it works:
 [docs/architecture/laptop-browser.md](../architecture/laptop-browser.md).
 
 - **What agents can do**: open public pages, read text and links, click links, tabs, filters and pagination,
@@ -13,12 +14,16 @@ capture, no taking over your mouse or keyboard). Off by default. How it works:
 - **What it refuses**: logins, passwords, card numbers, email/phone and other personal fields, message boxes,
   and anything that buys, books, sends, submits, posts or deletes. CAPTCHAs and bot checks are never solved:
   the agent tells you.
-- **When agents use it**: last, after plain fetch, the host browser and the home line (the `web-ladder`
+- **Your switch**: `/laptop on` lets agents use it; `/laptop off` stops it at once (the tools refuse with
+  "switched off by the owner" and nothing reaches your Mac; the agent asks you instead). Only you can switch
+  it on; an agent may switch it off (`sudo ra-homeline --laptop-off`). It stays as you left it across deploys.
+  `/laptop status`: the switch, whether your Mac's agent browser answers, today's page opens.
+- **When agents use it**: only while it's on, and last, after plain fetch, the host browser and the home line (the `web-ladder`
   skill). Each site's working level is remembered (`site-ladder list` on the host) so the next task starts there.
 - **Mac asleep or daemon stopped**: the agent says `Laptop browser offline` once and stops.
 - **Limits**: 40 page opens an hour (12 per site), at a human pace; one conversation at a time.
-- **Records**: every session is in the activity log (`activity --source homeline`), every call in the traces
-  (site name and result only). The Mac's log: `~/Library/Logs/remote-agent-agent-browser.log`.
+- **Records**: every switch (`laptop-on`, `laptop-off`) and every session is in the activity log
+  (`activity --source homeline`), every call in the traces (site name and result only). The Mac's log: `~/Library/Logs/remote-agent-agent-browser.log`.
 - **Cost**: none (Tailscale's free plan, your Mac).
 
 ### One-time setup (after this change is deployed; on the Mac, from this checkout)
@@ -34,12 +39,13 @@ in `/Applications`.
 3. **Start the daemon**: `make agent-browser-install` (a launchd agent that starts at login; Chrome itself starts
    only when an agent opens a page and quits after 15 idle minutes). macOS may ask whether Python may accept
    incoming connections: allow it. Check: `make agent-browser-status`.
-4. **Turn the host side on**: ask for a PR (or a dev job) that sets `"enabled": true` in
-   `host/mcp/servers/laptop-browser/server.json`, merge it, `/deploy`. The agents then get the `laptop_*` tools.
-5. **Try it** (the checklist below).
+4. **Switch it on**: `/laptop on` in Telegram (the host side is already enabled; the tools refuse until then).
+   `/laptop status` should say `Mac agent browser: reachable`.
+5. **Try it** (the checklist below). `/laptop off` when you're done, if you only want it now and then.
 
-Remove: `make agent-browser-uninstall` (`PURGE=1` also deletes the token and the agent's Chrome profile), and
-set `"enabled": false` again. `make agent-browser-reset` deletes only the profile (cookies, history).
+Remove: `/laptop off`, then `make agent-browser-uninstall` (`PURGE=1` also deletes the token and the agent's
+Chrome profile); to drop the host side too, set `"enabled": false` in
+`host/mcp/servers/laptop-browser/server.json`. `make agent-browser-reset` deletes only the profile (cookies, history).
 
 ### Trial checklist (not verified before you run it)
 
@@ -57,3 +63,5 @@ Nobody has tried yet whether a fresh agent profile on your IP gets past Zocdoc's
    `zocdoc.com: start at laptop` (or `owner` if it stayed blocked); the Mac's log shows `OPEN zocdoc.com -> ok`
    or `-> blocked`.
 6. Put the Mac to sleep and ask again: the answer should say `Laptop browser offline` within a few seconds.
+7. `/laptop off` and ask again: the agent should say the laptop browser is switched off and ask you, and the
+   Mac's log shows no new line.

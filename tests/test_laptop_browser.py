@@ -11,6 +11,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -62,8 +63,9 @@ class Base(unittest.TestCase):
         self.dir = pathlib.Path(tmp.name)
         self.daemon = FakeDaemon()
         self.now = [1_000_000.0]
+        self.on = [True]  # the owner's switch (/laptop on)
         self.lb = lc.LaptopBrowser(CFG, self.dir / "state", self.dir / "outbox", client=self.daemon,
-                                   clock=lambda: self.now[0])
+                                   clock=lambda: self.now[0], switch=lambda: self.on[0])
 
     def events(self):
         d = self.dir / "state" / lc.OUTBOX_NAME
@@ -221,6 +223,76 @@ class SessionTest(Base):
         self.assertEqual(self.lb.read("b"), lc.NOTHING_OPEN)
 
 
+class SwitchTest(Base):
+    """The owner's switch (/laptop on|off): off refuses every tool at once and nothing reaches the Mac."""
+
+    def test_off_refuses_every_tool_without_contacting_the_mac(self):
+        self.on[0] = False
+        outs = [self.lb.open("k", "https://www.zocdoc.com/"), self.lb.read("k"), self.lb.links("k"),
+                self.lb.click("k", "1"), self.lb.type("k", "#q", "x"), self.lb.screenshot("k"), self.lb.close("k")]
+        self.assertEqual(outs, [lc.SWITCHED_OFF] * 7)
+        self.assertIn("switched off by the owner (/laptop on in Telegram)", lc.SWITCHED_OFF)
+        self.assertEqual(self.daemon.calls, [])
+        self.assertEqual({e["outcome"] for e in self.calls()}, {"switched_off"})
+        self.assertEqual([e["tool"] for e in self.calls()][-1], "laptop_close")
+        for outcome in {e["outcome"] for e in self.calls()}:
+            self.assertIn(outcome, rh.LAPTOP_RESULTS)
+
+    def test_switching_off_mid_session_drops_it_without_a_close_to_the_mac(self):
+        self.assertIn("Dr. A", self.lb.open("k", "https://www.zocdoc.com/"))
+        n = len(self.daemon.calls)
+        self.on[0] = False
+        self.assertEqual(self.lb.read("k"), lc.SWITCHED_OFF)
+        self.assertEqual(len(self.daemon.calls), n)  # no /read, no /close
+        self.assertEqual(self.lb.sessions, {})
+        ends = [e for e in self.events() if e["kind"] == "session" and e["phase"] == "end"]
+        self.assertEqual([e["why"] for e in ends], ["switched_off"])
+        self.now[0] += lc.IDLE_CLOSE_SEC + 1
+        self.assertEqual(self.lb.close_idle(), [])
+
+    def test_idle_close_while_off_doesnt_contact_the_mac(self):
+        self.lb.open("k", "https://www.zocdoc.com/")
+        n = len(self.daemon.calls)
+        self.on[0] = False
+        self.now[0] += lc.IDLE_CLOSE_SEC + 1
+        self.assertEqual(self.lb.close_idle(), ["k"])
+        self.assertEqual(len(self.daemon.calls), n)
+
+    def test_on_again_works_as_before(self):
+        self.on[0] = False
+        self.lb.open("k", "https://www.zocdoc.com/")
+        self.on[0] = True
+        self.assertIn("Dr. A", self.lb.open("k", "https://www.zocdoc.com/"))
+        self.assertEqual([c[0] for c in self.daemon.calls], ["/session", "/open"])
+
+    def test_not_set_up_still_says_so_first(self):
+        lb = lc.LaptopBrowser(None, self.dir / "state", self.dir / "outbox", switch=lambda: False)
+        self.assertEqual(lb.open("k", "https://example.com/"), lc.NOT_SET_UP)
+
+    def test_switch_file_must_be_the_owners_and_say_on(self):
+        p = self.dir / "laptop-switch.json"
+        me = os.getuid()
+        self.assertFalse(lc.switch_on(str(p), me))  # missing: off
+        p.write_text(json.dumps({"on": True}))
+        os.chmod(p, 0o644)
+        self.assertTrue(lc.switch_on(str(p), me))
+        self.assertFalse(lc.switch_on(str(p), me + 1))  # not root's (owner's) file
+        os.chmod(p, 0o666)
+        self.assertFalse(lc.switch_on(str(p), me))  # others could write it
+        os.chmod(p, 0o644)
+        for data in ({"on": False}, {"on": "true"}, [True]):
+            p.write_text(json.dumps(data))
+            self.assertFalse(lc.switch_on(str(p), me), data)
+        p.write_text("not json")
+        self.assertFalse(lc.switch_on(str(p), me))
+        link = self.dir / "link.json"
+        q = self.dir / "real.json"
+        q.write_text(json.dumps({"on": True}))
+        os.chmod(q, 0o644)
+        link.symlink_to(q)
+        self.assertFalse(lc.switch_on(str(link), me))
+
+
 class ClientTest(unittest.TestCase):
     def test_token_and_session_headers(self):
         sent = {}
@@ -251,10 +323,14 @@ class ClientTest(unittest.TestCase):
 
 
 class RegistryTest(unittest.TestCase):
-    def test_off_by_default_and_registered_tools(self):
+    def test_server_runs_and_the_owners_switch_gates_it(self):
+        """The server is enabled (its tools are announced); /laptop on|off decides whether they do anything, and
+        the switch file it reads is the one ra-homeline writes."""
         import mcp_host.mcp_registry as reg
         s = json.loads((ROOT / "host/mcp/servers/laptop-browser/server.json").read_text())
-        self.assertIs(s["enabled"], False)
+        self.assertIs(s["enabled"], True)
+        self.assertEqual(lc.SWITCH_FILE, f"/var/lib/ra-homeline/{rh.LAPTOP_SWITCH}")
+        self.assertIn('PUBLIC_DIR = "/var/lib/ra-homeline"', (ROOT / "host/bin/ra-homeline").read_text())
         self.assertEqual(s["host_lib"], ["sandbox_net.py", "web_rules.py"])
         self.assertEqual(set(s["tools"]["allow"]), set(rh.LAPTOP_TOOLS))
         self.assertEqual(reg.validate(s, ROOT / "host/mcp/servers/laptop-browser", ROOT / "host"), [])
@@ -267,7 +343,7 @@ class RegistryTest(unittest.TestCase):
 
 # --- root: ra-homeline's laptop part ---------------------------------------------------------------
 
-class RootLaptopTest(thl.RootBase):
+class RootLaptopBase(thl.RootBase):
     def setUp(self):
         super().setUp()
         self.as_root()
@@ -291,6 +367,8 @@ class RootLaptopTest(thl.RootBase):
     def spool(self, name, data):
         (self.lstate / rh.LAPTOP_OUTBOX / name).write_text(json.dumps(data) if isinstance(data, dict) else data)
 
+
+class RootLaptopTest(RootLaptopBase):
     def test_setup_derives_the_laptop_token_too(self):
         code, peer, _ = self.main("--transfer-key")
         private, public = sealed.keypair()
@@ -371,6 +449,147 @@ class RootLaptopTest(thl.RootBase):
         self.assertIn("remote-agent-laptop-browser.path", agentctl)
         self.assertIn('LAPTOP_DROPIN = "/etc/systemd/system/ra-mcp@laptop-browser.service.d/60-laptop.conf"',
                       (ROOT / "host/bin/ra-homeline").read_text())
+
+
+class RootSwitchTest(RootLaptopBase):
+    """ra-homeline's side of /laptop on|off: the owner's signed command only; the agent may only switch off."""
+
+    def token(self, mode, act="laptop", key=thl.KEY):
+        import homeline
+        now = int(time.time())
+        t = {"v": 1, "act": act, "mode": mode, "n": os.urandom(16).hex(), "iat": now, "exp": now + 600,
+             "u": thl.OWNER_TG}
+        t["sig"] = homeline.sign_switch(bytes.fromhex(key), t)
+        return t
+
+    def apply(self, token):
+        code, out, _ = self.main("--approval", stdin=json.dumps(token))
+        return code, json.loads(out.strip().splitlines()[-1])
+
+    def public(self, name):
+        p = self.dir / "public" / name
+        return json.loads(p.read_text()) if p.exists() else None
+
+    def test_on_off_by_the_owners_signed_command_only(self):
+        self.assertIsNone(self.public(rh.LAPTOP_SWITCH))  # missing = off: the default after deploy
+        code, r = self.apply(self.token("on"))
+        self.assertEqual(code, 0, r)
+        self.assertTrue(r["text"].startswith("💻 Laptop browser on"), r)
+        self.assertIs(self.public(rh.LAPTOP_SWITCH)["on"], True)
+        self.assertIsNone(self.public("switch.json"))  # the home line's switch is untouched
+        self.assertEqual(oct((self.dir / "public" / rh.LAPTOP_SWITCH).stat().st_mode & 0o777), "0o644")
+        tok = self.token("off")
+        self.assertEqual(self.apply(dict(tok, act="switch"))[0], 3)  # a /laptop token isn't a /homeline one
+        self.assertEqual(self.apply(dict(tok, mode="on"))[0], 3)
+        code, r = self.apply(self.token("on", key="ee" * 32))
+        self.assertEqual(code, 3)
+        self.assertIn("signature", r["text"])
+        self.assertEqual(self.apply(tok)[0], 0)
+        self.assertIs(self.public(rh.LAPTOP_SWITCH)["on"], False)
+        code, r = self.apply(tok)
+        self.assertEqual(code, 3)
+        self.assertIn("/laptop command was used already", r["text"])
+        ev = [(e["action"], e["outcome"], e["actor"]) for e in self.events()
+              if e["source"] == "homeline" and e["outcome"] == "done"]
+        self.assertEqual(ev, [("laptop-on", "done", "owner"), ("laptop-off", "done", "owner")])
+        self.assertEqual([e["subject"] for e in self.events() if e["action"] == "laptop-off"],
+                         ["laptop browser switched off"])
+        self.assertEqual(rh.TRACE["action"], "laptop_browser.off")  # main() writes this run's event
+
+    def test_agent_may_switch_off_never_on(self):
+        self.apply(self.token("on"))
+        env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})
+        env.start()
+        self.addCleanup(env.stop)
+        code, out, _ = self.main("--laptop-off")
+        self.assertEqual(code, 0)
+        self.assertIn("Only the owner can switch it on (/laptop on)", out)
+        self.assertIs(self.public(rh.LAPTOP_SWITCH)["on"], False)
+        self.assertEqual([e["actor"] for e in self.events() if e["action"] == "laptop-off"], ["agent"])
+        self.assertEqual([e["meta"].get("via") for e in self.actions() if e["action"] == "laptop_browser.off"][-1:],
+                         ["cli"])
+        self.assertEqual(self.main("--laptop-on")[0], 3)  # no such verb
+
+    def test_status_switch_reachability_and_todays_opens(self):
+        code, out, _ = self.main("--laptop-status")
+        self.assertEqual(code, 0)
+        self.assertIn("Switch: off (/laptop on | off)", out)
+        self.assertIn("Set up: no", out)
+        self.assertIn("Today: 0 page opens", out)
+        rh.write_private(rh.path("config.json"), json.dumps(
+            {"address": "100.64.0.2", "port": 8787, "token": thl.TOKEN, "laptop_token": "b" * 40}))
+        self.apply(self.token("on"))
+        for i, outcome in enumerate(("ok", "blocked", "offline")):
+            self.spool(f"call-01234567890{i}.json", {"kind": "call", "tool": "laptop_open", "domain": "zocdoc.com",
+                                                    "outcome": outcome})
+        self.spool("call-0123456789a0.json", {"kind": "call", "tool": "laptop_read", "outcome": "ok"})
+        self.assertEqual(self.main("--spool-laptop")[0], 0)
+        code, out, _ = self.main("--laptop-status")
+        self.assertIn("Switch: on since", out)
+        self.assertIn("Mac agent browser: offline (Mac 100.64.0.2:8788)", out)
+        self.assertIn("Today: 2 page opens", out)
+        self.assertIn("laptop_browser.status", [e["action"] for e in self.actions()])
+
+
+class LaptopLambdaTest(thl.LambdaTest):
+    def say(self, text):
+        r = self.hl.cmd_laptop(text, 7, thl.OWNER_TG)
+        return json.loads(r["body"]).get("text") if r["body"].startswith("{") else None
+
+    def test_on_off_are_signed_for_ra_homeline(self):
+        self.assertIsNone(self.say("/laptop on"))
+        tok = self.queued[-1]["homeline_approval"]
+        self.assertEqual((tok["act"], tok["mode"], tok["u"]), ("laptop", "on", thl.OWNER_TG))
+        rh.check_switch_token(tok, bytes.fromhex(thl.KEY), int(time.time()))
+        self.assertEqual(self.hl.switch_signing_input(tok), rh.switch_signing_input(tok))
+        self.assertIn(rh.LAPTOP_SWITCH_DOMAIN.encode(), rh.switch_signing_input(tok))
+        self.say("/laptop off")
+        self.assertEqual(self.queued[-1]["homeline_approval"]["mode"], "off")
+        ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
+        self.assertEqual(ev, [("homeline", "laptop-on", "approved"), ("homeline", "laptop-off", "approved")])
+
+    def test_only_the_owner_switches(self):
+        with mock.patch.object(self.h, "ALLOWED_USER_IDS", {thl.OWNER_TG, "7"}), \
+                mock.patch.dict(os.environ, {"ALLOWED_USER_IDS": f"{thl.OWNER_TG},7"}):
+            r = self.hl.cmd_laptop("/laptop on", 7, "7")
+        self.assertIn("Only the owner can switch the laptop browser", json.loads(r["body"])["text"])
+        self.assertEqual(self.queued, [])
+        ev = [(e["source"], e["action"], e["outcome"]) for e in support.LAMBDA_ACTIVITY]
+        self.assertEqual(ev, [("homeline", "laptop-on", "refused")])
+
+    def test_status_and_usage(self):
+        self.assertIsNone(self.say("/laptop"))
+        self.assertEqual((self.sent[-1]["homeline_status"], self.sent[-1]["laptop"]), (True, True))
+        self.state["Name"] = "stopped"
+        out = self.say("/laptop status")
+        self.assertIn("Laptop browser", out)
+        self.assertIn("unknown (agent host is stopped)", out)
+        self.assertIn("/laptop on | off | status", self.say("/laptop maybe"))
+        self.assertEqual(self.queued, [])
+
+    def test_routed_and_in_the_menu(self):
+        import commands
+        self.assertEqual(self.h.COMMANDS["laptop"], (self.h.LAMBDA, self.h.cmd_laptop))
+        self.assertIn("laptop", dict(commands.MENU))
+        self.assertIn("/laptop on | off | status", commands.HELP)
+
+    def test_homeline_status_has_no_laptop_flag(self):
+        self.hl.cmd_homeline("/homeline status", 7, thl.OWNER_TG)
+        self.assertNotIn("laptop", self.sent[-1])
+
+
+class LaptopBridgeTest(unittest.TestCase):
+    def test_status_goes_to_laptop_status(self):
+        calls, sent = [], []
+        tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
+
+        def runner(argv, input, capture_output, timeout):
+            calls.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout=b"Switch: off", stderr=b"")
+
+        thl.email_relay.run_homeline_status(tg, {"chat_id": 7, "homeline_status": True, "laptop": True}, runner)
+        self.assertEqual(calls, [["sudo", "-n", "/usr/local/bin/ra-homeline", "--laptop-status"]])
+        self.assertEqual(sent, ["💻 Laptop browser\nSwitch: off"])
 
 
 if __name__ == "__main__":

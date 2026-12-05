@@ -51,7 +51,8 @@ flowchart LR
   whole command are left out). ra-repo records its request, discard, expiry and clone; ra-mail every mark-read,
   each refused message (Gmail id + a fixed reason code), the Gmail labels of an archive run, an archive run that
   did something (counts), and each mail turn it queues (request id `mail-<id>`, the bridge's turn id), never a
-  subject, address or text; ra-homeline the switch (`/homeline`, `--off`), its approval requests and the browser's
+  subject, address or text; ra-homeline the switches (`/homeline`, `--off`; `/laptop`, `--laptop-off`: actions
+  `laptop-on` / `laptop-off`), its approval requests and the browser's
   uses. A use comes from the browser's outbox, so it's logged as `reported_by: browser`, and its "approved" only
   stands when root's used-request record shows the owner's Approve for that request and site (else
   `approved-unverified`). ra-sleep records its power-off / cancel / refusal; `agentctl update` the host update

@@ -63,7 +63,7 @@ flowchart LR
 #### The host side (`host/mcp/servers/laptop-browser/`)
 
 - A shared MCP server like the others ([mcp.md](mcp.md)): its own user `ra-mcp-laptop-browser`, 127.0.0.1 only,
-  `"enabled": false` until the owner turns it on. No browser runs here.
+  enabled; the owner's switch decides whether it does anything (below). No browser runs here.
 - **Reaching the Mac.** Every `ra-mcp@` unit denies the tailnet. `ra-homeline --install` gives only this unit a
   drop-in that allows the Mac's address and a systemd credential (the Mac's address, port 8788, its token) that
   only its user can read. The token comes from the same Diffie-Hellman pairing as the home line
@@ -71,6 +71,20 @@ flowchart LR
   this one are different and each server holds only its own.
 - **Before anything leaves the host:** `web_rules.check_url` (public http(s) only) and card numbers in typed
   text. A 1.5 s TCP check first: Mac asleep, Tailscale or the daemon stopped -> `Laptop browser offline`, once.
+- **The owner's switch** (`/laptop on | off | status` in Telegram, off by default): the same pattern as the
+  home line's `/homeline`. The wake-bot Lambda (`src/homeline.py`, `cmd_laptop`) signs `/laptop on|off` from the
+  owner only (own signing domain `ra-laptop-switch/v1`, `"act": "laptop"`) and queues it for the bridge, which
+  hands it to `sudo -n ra-homeline --approval`; root checks the signature, that it's newer than the last change
+  and its nonce, and writes `/var/lib/ra-homeline/laptop-switch.json` (root 0644; missing = off, so it stays off
+  after a deploy until the owner switches it on, and keeps its state across deploys). `laptop_core` reads that
+  file before every call: off (or missing, unreadable, not root's) -> every `laptop_*` tool answers "Laptop
+  browser is switched off by the owner (/laptop on in Telegram)" at once and nothing is sent to the Mac; a session
+  still open is dropped without a `/close` (the daemon frees it after its own idle time). The agent may switch it
+  off (`sudo ra-homeline --laptop-off`), never on. `/laptop status` and `sudo ra-homeline --laptop-status`: the
+  switch, whether the Mac's daemon answers, today's page opens (counted by `--spool-laptop`).
+- **The tools stay announced while off**: the server runs (`"enabled": true`) and refuses. Agent CLIs read their
+  tool list when a session starts, so hiding the tools would only take effect in new sessions (and need a
+  re-registration on every switch); the refusal works at once and tells the agent to ask the owner.
 - **Sessions:** one daemon session per MCP session, closed by `laptop_close` or after 5 idle minutes.
 - **Results:** page text and links between random markers, labeled untrusted (`web_rules.render`), and a line
   reminding the agent to record the result in the site memory.
@@ -102,7 +116,10 @@ The rule agents follow is the `web-ladder` skill (`host/skills/web-ladder/SKILL.
 - `laptop_core` writes one outbox file per call (tool, site host, result) and at each session's start and end
   (counts, up to 10 site hosts). `remote-agent-laptop-browser.path` runs `ra-homeline --spool-laptop`, which
   writes them as root `action` events (`laptop_browser.call`, `laptop_browser.session`, `level: "laptop"`) and the
-  sessions as activity-log lines (`source: homeline`, `action: laptop-session`, started / done). Malformed files,
+  sessions as activity-log lines (`source: homeline`, `action: laptop-session`, started / done). A call refused
+  by the switch is `result: "switched_off"`. The switch itself: `/laptop on|off` -> activity `laptop-on` /
+  `laptop-off` (approved by the Lambda, done by `ra-homeline`; refused for anyone but the owner), trace
+  `laptop_browser.on|off` (`via: telegram|cli`), `laptop_browser.status`. Malformed files,
   unknown kinds, symlinks and files not owned by the server's user are dropped. Never URLs, page text, typed text
   or selectors.
 - `site-ladder` writes agent `action` events (`site_ladder.get|record|list|forget`: domain, level, result).
