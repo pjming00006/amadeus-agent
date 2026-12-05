@@ -66,7 +66,7 @@ class ChatGoneTest(unittest.TestCase):
 class DeliveryTest(unittest.TestCase):
     def setUp(self):
         self.reports = []
-        patch = mock.patch.object(chat_delivery, "report", lambda *a: self.reports.append(a))
+        patch = mock.patch.object(chat_delivery, "report", lambda *a, **kw: self.reports.append(a + (kw.get("sent_to"),)))
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -85,13 +85,25 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(tg.sent[-1]["text"], "🛠 Job ab12cd not investigated\n↪️ Sent here: job ab12cd's chat isn't "
                                               "reachable (Forbidden: bot was kicked from the group chat).\nReason: x")
         self.assertEqual(tg.sent[-1]["buttons"], [("Retry", "chat:retry:ab12cd")], "the same buttons")
-        self.assertEqual(self.reports, [(("jobfail", "ab12cd"), "-5", FakeTelegram.GONE["description"])])
+        self.assertEqual(self.reports, [(("jobfail", "ab12cd"), "-5", FakeTelegram.GONE["description"], OWNER)])
 
     def test_the_owners_own_chat_has_no_fallback(self):
         tg = FakeTelegram(ids=True, refuse={OWNER: FakeTelegram.GONE})
         sent = chat_delivery.send(tg, OWNER, "x", OWNER, ("task", "t1"))
         self.assertEqual((sent.ids, sent.fell_back, len(tg.sent)), ([], False, 1))
         self.assertTrue(sent.reason)
+
+    def test_a_migrated_group_gets_the_same_result_at_its_new_id(self):
+        # 2026-12-05 tf234: the old group refuses with migrate_to_chat_id; the result must not be lost.
+        tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED})
+        with mock.patch.object(chat_delivery.chat_titles, "record_migration") as recorded:
+            sent = chat_delivery.send(tg, -5, "⏰ One time: reminder\nRent the car", OWNER, ("task", "tf234"),
+                                      markdown=True)
+        self.assertEqual([m["chat_id"] for m in tg.sent], [-5, "-1001234"], "straight to the new id, not the owner")
+        self.assertEqual(tg.sent[-1]["text"], "⏰ One time: reminder\nRent the car", "the same text, no note")
+        self.assertEqual((sent.chat_id, sent.moved_to, sent.fell_back, len(sent.ids)), ("-1001234", "-1001234", False, 1))
+        recorded.assert_called_once_with(-5, "-1001234")
+        self.assertEqual(self.reports, [(("task", "tf234"), "-5", MIGRATED["description"], "-1001234")])
 
     def test_a_migrated_group_that_fails_too_falls_back_to_the_owner(self):
         tg = FakeTelegram(ids=True, refuse={"-5": MIGRATED, "-1001234": FakeTelegram.GONE})

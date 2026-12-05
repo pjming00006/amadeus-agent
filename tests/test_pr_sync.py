@@ -163,7 +163,7 @@ class ScanTest(GitCase):
         FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
         self.merge_on_main(["f.txt"])
         reports = []
-        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason: reports.append((what, chat))):
+        with mock.patch.object(chat_delivery, "report", lambda what, chat, reason, sent_to=None: reports.append((what, chat))):
             self.assertEqual(pr_sync.scan("r", self.tg, old, gh=self.gh, owner=1), 76)
         self.assertEqual([s["chat_id"] for s in self.tg.sent], [old, str(new)])
         self.assertTrue(self.tg.sent[-1]["text"].startswith("⚠️ PR conflicts with main\nRepo: r"))
@@ -181,7 +181,7 @@ class ScanTest(GitCase):
         self.branch("agent/a-aaaaaa", ["f.txt"])
         FakeGitHub.open_list = [pr(76, "agent/a-aaaaaa", "Activity log")]
         self.merge_on_main(["f.txt"])
-        with mock.patch.object(chat_delivery, "report", lambda *a: None):
+        with mock.patch.object(chat_delivery, "report", lambda *a, **kw: None):
             self.assertEqual(pr_sync.scan("r", self.tg, "-1001", gh=self.gh, owner=1), 76)
         self.assertEqual(self.tg.sent[-1]["chat_id"], 1)
         self.assertEqual(self.tg.sent[-1]["text"].split("\n")[1],

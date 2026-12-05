@@ -41,17 +41,22 @@ from_chat_id, only for the activity log and the decision line back to that conve
 signature; the owner must be in the target chat and the card must arrive there, else nothing is created. A group's title is kept with the task (chat_title, from getChat
 at creation) so /tasks can say where each task delivers ("private" or the group's title, else the id). When the
 host's bridge can't send there any more (group deleted, bot removed, group migrated to a supergroup: host
-lib/chat/chat_delivery.py), it sends the result to the owner's private chat and reports {"action": "chat_gone"} here
-(chat_gone_request): Telegram's getChat decides what happened; a migrated group's task gets the new chat id
-(the schedule's target is rewritten), and every report is one activity event.
+lib/chat/chat_delivery.py), it sends the result to a migrated group's new id (Telegram's migrate_to_chat_id), else
+the owner's private chat, and reports {"action": "chat_gone"} here (chat_gone_request): Telegram's getChat decides
+what happened. A confirmed migration moves EVERY live task and follow-up on the old id to the new one at once
+(move_chat_tasks: the schedule's target is rewritten, one move_chat activity event per task), whichever task, job or
+dev-chat message reported it, even a one-time task the Scheduler already deleted; any other report is one deliver
+event.
 
 Titles: tasks created before chat_title was kept show a group's id; list, /tasks and chats refresh them from getChat
 (with_titles: once per chat per call, nothing written). `agent-tasks chats` (chats_request) lists the chats the bot
 knows: the owner's private chat, every chat a task delivers to and the groups the host has seen the owner use, each
 with its title and task count. Each group is checked with getChat: "reachable" only when Telegram answers with the
 chat; a group that became a supergroup (migrate_to_chat_id on getChat's refusal, or, for a basic group getChat still
-answers, on getChatMember's: migrated_to) is folded into its new id, the old id under "was". Telegram's own migrate service message (handler.py -> chat_migrated) moves that group's tasks to
-the new id at once, after getChat confirms it; tasks it missed move on their next delivery (chat_gone_request).
+answers, on getChatMember's: migrated_to) is folded into its new id, the old id under "was" (read-only: nothing moves here). Telegram's own migrate service
+message (handler.py -> chat_migrated) moves that group's tasks to the new id at once, after getChat confirms it; if
+it never came (or came before this code ran), the first refused delivery to the old id moves them all
+(chat_gone_request).
 
 Moving a task (`agent-tasks move ID`, move_request): the destination is always the chat the request came from (the
 host's RA_CHAT_ID, as for create), never a chat the agent names apart from that. The Lambda checks an allowlisted user
@@ -963,13 +968,17 @@ GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "deci
 
 def chat_gone_request(req):
     """The bridge couldn't use a stored chat and sent to the owner's private chat or a migrated group's new id
-    (host lib/chat/chat_delivery.py). The host's word is only the agent user's claim, so Telegram decides (getChat on
-    that chat): a group that became a supergroup moves the task's schedule to the new id; a chat Telegram can't use
-    either is recorded as gone (actor system); one Telegram still knows (the bot may only have lost the right to
-    post) as the agent's report. One activity event each; nothing else changes."""
+    (host lib/chat/chat_delivery.py; req "sent_to": where the message went instead, only recorded). The host's word
+    is only the agent user's claim, so Telegram decides (getChat on that chat): a group that became a supergroup
+    moves EVERY live task and follow-up delivering to the old id to the new one (move_chat_tasks, as chat_migrated
+    does), one move_chat event each, also when the report comes from a one-time task the Scheduler already deleted,
+    a job or the dev chat (then the reporter itself gets the deliver event below). A chat Telegram can't use either
+    is recorded as gone (actor system); one Telegram still knows (the bot may only have lost the right to post) as
+    the agent's report. Nothing else changes."""
     kind, rid, chat = req.get("kind"), str(req.get("id") or ""), str(req.get("chat_id") or "")
+    sent_to = str(req.get("sent_to") or "")
     if kind not in GONE_SOURCES or not re.fullmatch(r"-?[0-9]{1,20}", chat) or \
-            not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid):
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", rid) or sent_to and not re.fullmatch(r"-?[0-9]{1,20}", sent_to):
         raise ValueError("bad chat_gone request")
     source, s, t = GONE_SOURCES[kind], None, None
     if source != "chat":
@@ -978,21 +987,40 @@ def chat_gone_request(req):
         try:
             s, t = get(rid)
         except sched.exceptions.ResourceNotFoundException:
-            pass  # a one-time task the Scheduler deleted after it fired: only recorded
+            pass  # a one-time task the Scheduler deleted after it fired: its chat's other tasks still move
         if t is not None and str(t.get("chat_id")) != chat:
             raise ValueError(f"task {rid} doesn't deliver to chat {chat}")
     answer = h.telegram_answer("getChat", chat_id=int(chat))
     new = migrated_to(chat, answer)  # a getChat or getChatMember refusal naming the supergroup
     refused = isinstance(answer, dict) and not answer.get("ok") or bool(new)
     details = {"chat": chat, "reason": " ".join(str(req.get("reason") or "").split())[:160] or None,
-               "telegram": answer.get("description") if refused and not answer.get("ok") else None}
+               "telegram": answer.get("description") if refused and not answer.get("ok") else None,
+               "sent_to": sent_to or None}
     summary = (t or {}).get("summary") or ""
-    if new and t is not None:
-        retarget(rid, t, new)
-        activity.record(source, "move_chat", "done", rid, "system", summary, dict(details, to=str(new)))
-        return {"ok": True, "id": rid, "moved_to": str(new)}
+    if new:
+        items = ([(s, t)] if t is not None else []) + live(list_all())  # the reporter even if no longer live
+        moved = move_chat_tasks(chat, new, dict(details, to=str(new)), items, reporter=rid)
+        if rid in moved:
+            return {"ok": True, "id": rid, "moved_to": str(new), "moved": moved}
+        activity.record(source, "deliver", "failed", rid, "system", summary, dict(details, to=str(new)))
+        return {"ok": True, "id": rid, "confirmed": True, "moved_to": str(new), "moved": moved}
     activity.record(source, "deliver", "failed", rid, "system" if refused else "agent", summary, details)
     return {"ok": True, "id": rid, "confirmed": refused}
+
+
+def move_chat_tasks(old, new, details, items, reporter=None):
+    """A confirmed migration old -> new (the caller asked Telegram): every task in items [(schedule, task)]
+    delivering to old (once each) moves to new (retarget), one move_chat "done" event each (actor system;
+    details, plus "reported_by" for the tasks that didn't report it). -> the moved ids."""
+    here = {s["Name"]: (s, t) for s, t in items if str(t.get("chat_id")) == str(old)}
+    moved = []
+    for rid, (s, t) in here.items():
+        retarget(rid, t, new)
+        d = dict(details) if reporter in (None, rid) else dict(details, reported_by=reporter)
+        activity.record("followup" if is_followup(s, t) else "task", "move_chat", "done", rid, "system",
+                        t.get("summary") or "", d)
+        moved.append(rid)
+    return moved
 
 # --- Chats and moving a task to another chat (agent-tasks chats / move) ---------------------------------
 
@@ -1193,7 +1221,7 @@ def chat_migrated(msg):
     """Telegram's service message for a group that became a supergroup (webhook "message" with
     migrate_to_chat_id in the old group, migrate_from_chat_id in the new one; both may come). Telegram must name
     the same new id for the old one (migrated_to: getChat, else getChatMember); then every live task delivering to
-    the old id moves there (retarget, as chat_gone_request does on delivery), one move_chat activity event each
+    the old id moves there (move_chat_tasks, as chat_gone_request does on a delivery refusal), one move_chat activity event each
     (actor system). Not confirmed: one move_chat "refused" event per such task (reason "not confirmed"), nothing
     moves. No task on the old id: nothing is asked or recorded."""
     chat = (msg.get("chat") or {}).get("id")
@@ -1208,15 +1236,8 @@ def chat_migrated(msg):
             activity.record("followup" if is_followup(s, t) else "task", "move_chat", "refused", s["Name"], "system",
                             t.get("summary") or "", {"chat": str(old), "to": str(new), "reason": "not confirmed"})
         return []
-    moved = []
-    for s, t in here:
-        rid = s["Name"]
-        retarget(rid, t, new)
-        activity.record("followup" if is_followup(s, t) else "task", "move_chat", "done", rid, "system",
-                        t.get("summary") or "", {"chat": str(old), "to": str(new),
-                                                 "reason": "the group became a supergroup"})
-        moved.append(rid)
-    return moved
+    return move_chat_tasks(old, new, {"chat": str(old), "to": str(new), "reason": "the group became a supergroup"},
+                           here)
 
 
 def confirm_text(d, warning):
