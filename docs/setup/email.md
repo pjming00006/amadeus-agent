@@ -71,8 +71,8 @@ Say in Telegram "email the hotel at reservations@… and ask for a quiet room an
 writes it and runs `sudo ra-email --to … --subject … --propose` (it always adds `--propose` for someone off
 the allowlist). Since the hotel isn't on the allowlist,
 nothing is sent: ra-email stores the exact message as a root-only draft and the bot shows it to you, with
-**who it's From at the top** (`From: 🤖 BOT <bot address>`, or `⚠ SENDING AS YOU` and
-`From: 👤 ME (your address) <alias>`), recipients, Cc/Reply-To, subject, the **whole** body and each
+**who it's From on the first line** (`From: 🤖 as the bot (bot address)`, or `From: 👤 as you (alias)`
+followed by `⚠ SENDING AS YOU`), recipients, Cc/Reply-To, subject, the **whole** body and each
 attachment's name and size, under three buttons.
 A body too long for one Telegram message (about 3,500 characters) or with invisible characters (zero-width,
 tag or bidi characters …) is refused, so what you see is what is sent; attachments you only see by name.
@@ -121,7 +121,7 @@ scope), so `--setup` asks for it. On an install from before this, record it once
 `sudo ra-email --set-bot-address you.agent@gmail.com`. Until then previews say `🤖 BOT (address unknown)`
 and Gmail fills in the address itself.
 
-**Optional: send as your own address (`/sendas`).** By default external mail comes from the bot's Gmail
+**Optional: send as your own address (`/sendas`, `--from`).** By default external mail comes from the bot's Gmail
 address. To be able to send it from your main address instead:
 
 1. In the **bot** Gmail account: *Settings (gear) → See all settings → Accounts and Import → Send mail as →
@@ -131,12 +131,18 @@ address. To be able to send it from your main address instead:
 3. On the host (`make shell`): `sudo ra-email --set-from you@example.com`. This **registers** the alias and
    switches to it. `--set-from none` switches back to the bot's address but keeps the alias registered;
    `--forget-from` unregisters it. Only the owner's SSM shell can register or change the address.
-   Only external mail (approved drafts and temporarily allowed recipients) uses it; mail to the allowlist
-   always comes from the bot. If the alias isn't verified, Gmail silently uses the bot's own address.
+   Only drafts you approve in Telegram can use it: mail that goes out without your tap (the allowlist, and
+   addresses a "Send + Allow To 7 Days" tap allowed) always comes from the bot. If the alias isn't verified,
+   Gmail silently uses the bot's own address.
 4. From then on, **`/sendas`** in Telegram toggles between **Bot** and **Me (My Address)**. A tap is signed by the
    Lambda with the approval key, like an email approval (its own signing domain, single use, 1 h, and never
    older than the last change), and root on the host applies it and confirms ("✅ Sender changed", From:
    …). The current setting under the buttons is reported by the host (only while it runs). "Me" without a
    registered alias is refused. Telegram can only switch between the two; the agent can't switch at all.
-   Every draft freezes its From when proposed: if you switch while a draft waits, that draft is refused
-   on Send (propose it again), so nothing goes out from an address other than the one you saw.
+   `/sendas` is the **default** for new drafts. The agent can also pick the sender for one draft
+   (`sudo ra-email --propose --from bot|me …`): Bot when it writes as itself (e.g. to Muse), Me only when
+   you asked it to write in your name. `--from` works only with `--propose`, so it never changes mail
+   that goes out without your tap.
+   Every draft freezes its From when proposed and goes out exactly as shown, even if you switch `/sendas`
+   while it waits. It's refused on Send (propose it again) only if that address is no longer set up: the
+   alias was removed or changed (`--forget-from`, `--set-from`) or the bot's address changed.

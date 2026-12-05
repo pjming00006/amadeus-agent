@@ -420,8 +420,9 @@ def sendas_text(status):
             "🤖 Bot: the bot Gmail account's own address.\n"
             "👤 Me: your own address (the Gmail \"Send mail as\" alias you registered from an SSM shell: "
             "sudo ra-email --set-from ADDR).\n"
-            "Only mail to people off the allowlist; every draft still shows its From before you approve it. "
-            "Drafts waiting with the other From can't be sent after a switch.\n\n"
+            "The default for drafts: the agent may still pick Bot or Me for one draft, and every draft shows "
+            "its From before you approve it. Drafts already waiting keep theirs. Mail sent without your tap "
+            "always comes from the bot.\n\n"
             f"Current setting: {status}")
 
 
