@@ -963,7 +963,7 @@ def run_request(req):
 
 
 GONE_SOURCES = {"task": "task", "followup": "followup", "jobfail": "chat", "decision": "chat", "job": "chat",
-                "devchat": "chat"}  # devchat: the /devchat group (host lib/chat/dev_chat.py), e.g. it migrated
+                "devchat": "chat", "mail": "chat", "peer_mail": "chat"}  # devchat: the /devchat group (host lib/chat/dev_chat.py), e.g. it migrated
 
 
 def chat_gone_request(req):

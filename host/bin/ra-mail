@@ -274,6 +274,8 @@ def owner_address(reg=None):
             if line:
                 if not ADDRESS.fullmatch(line):
                     raise Failed(f"{p}: the first entry {line!r} isn't a plain address")
+                if reg.is_peer_address(line):
+                    raise Refused("the first allowlist address is a peer; register an explicit owner")
                 return line
     raise Failed(f"no owner address: {p} is empty; the owner runs `sudo ra-email --setup` "
                  "(or `sudo ra-email --add-recipient THEIR_ADDRESS`) first")
@@ -407,8 +409,8 @@ def record_activity(event, extra):
         details = {"reason": code, "during": extra.get("action"), "rule": extra.get("rule")}
     elif event == "inbound":
         outcome = INBOUND_OUTCOMES.get(extra.get("action"))
-        details = {k: extra.get(k) for k in ("rule", "role", "action", "verified", "reason", "turn", "thread",
-                                             "budget", "trips") if extra.get(k) is not None}
+        details = {k: extra.get(k) for k in ("rule", "role", "action", "verified", "matched", "reason", "turn", "thread",
+                                             "budget", "trips", "used", "paused") if extra.get(k) is not None}
         subject = f"inbound email: {extra.get('action')}"
     elif event in ("peer-card", "peer-process", "peer-hold", "peer-ignore", "peer-expired", "peer-turn"):
         details = {"rule": extra.get("rule"), "email": extra.get("id"), "thread": extra.get("thread")}
@@ -614,18 +616,24 @@ class Gmail:
             raise Failed(f"Gmail request failed ({status}): {google_error(resp)}")
         return resp
 
-    def list_ids(self, owner, max_results, everyone=False):
-        """The newest inbox ids from the owner (everyone: from anyone, peer mode: every message goes through
-        the mail rules, so a stranger's or a spoofed one is dropped with a line instead of never seen)."""
-        q = urllib.parse.urlencode({"labelIds": "INBOX", "maxResults": max_results} if everyone else
-                                   {"labelIds": "INBOX", "q": f"from:{owner}", "maxResults": max_results})
-        msgs = self._get(f"{MESSAGES_URL}?{q}").get("messages") or []
-        return [m["id"] for m in msgs if isinstance(m, dict) and isinstance(m.get("id"), str)
-                and MSG_ID.fullmatch(m["id"])]
+    def list_ids(self, owner, max_results):
+        return self.inbox_page(max_results, owner=owner)[0]
+
+    def inbox_page(self, max_results, cursor=None, owner=None):
+        """One Gmail page. Each archive run advances the saved cursor after finishing the page."""
+        query = {"labelIds": "INBOX", "maxResults": max_results}
+        if owner:
+            query["q"] = f"from:{owner}"
+        if cursor:
+            query["pageToken"] = cursor
+        page = self._get(f"{MESSAGES_URL}?{urllib.parse.urlencode(query)}")
+        ids = [m["id"] for m in (page.get("messages") or []) if isinstance(m, dict)
+               and isinstance(m.get("id"), str) and MSG_ID.fullmatch(m["id"])]
+        return ids, page.get("nextPageToken")
 
     def metadata(self, msg_id):
         q = urllib.parse.urlencode([("format", "metadata")] + [("metadataHeaders", h) for h in
-                                   ("From", "Subject", "Date", "Authentication-Results")])
+                                   ("From", "Subject", "Date", "Authentication-Results", "DKIM-Signature")])
         return self._get(f"{MESSAGES_URL}/{check_id(msg_id)}?{q}")
 
     def raw(self, msg_id):
@@ -782,12 +790,12 @@ def from_address(headers):
     return addrs[0][1].lower()
 
 
-def verify(headers, owner, signing_domain=None, who="the owner"):
+def verify(headers, owner, signing_domain=None, who="the owner", require_dkim=False):
     """(True, why) when headers (in message order: [(name, value)]) are the owner's own mail as Google saw
     it on delivery, else (False, why). Only the topmost Authentication-Results counts: Google's MX adds it
     above everything the sender wrote, so any lower one (forged or from another hop) is ignored.
     A peer correspondent (verify_entry): owner is its address and signing_domain the DKIM d= its rule requires;
-    a DMARC pass counts only when that is the From's own domain."""
+    a peer always requires a DKIM pass."""
     addr = from_address(headers)
     if addr != owner:
         return False, f"From isn't {who}"
@@ -807,17 +815,21 @@ def verify(headers, owner, signing_domain=None, who="the owner"):
     for method, result, props in results:
         if method == "dkim" and result == "pass":
             d = props.get("header.d") or props.get("header.i", "").rpartition("@")[2]
-            if d == domain:
+            # Gmail sometimes reports header.i and the signature prefix instead of header.d.
+            # In that case bind the result to the signature's d= rather than trusting i= alone.
+            if d == domain and (not require_dkim or props.get("header.d")
+                                or (props.get("header.b") and signed_headers(headers, owner, domain) is not None)):
                 return True, f"dkim=pass d={d}"
     for method, result, props in results:
-        if method == "dmarc" and result == "pass" and props.get("header.from") == domain == own:
+        if not require_dkim and method == "dmarc" and result == "pass" and props.get("header.from") == domain == own:
             return True, f"dmarc=pass header.from={domain}"
-    return False, f"no dkim=pass for {domain} (or dmarc=pass) from {GOOGLE_MX}"
+    fallback = "" if require_dkim else " (or dmarc=pass)"
+    return False, f"no dkim=pass for {domain}{fallback} from {GOOGLE_MX}"
 
 
 def verify_entry(headers, entry):
     """verify() for a correspondent entry (ra_common.correspondents): its address, its signing domain."""
-    return verify(headers, entry.address, entry.signing_domain, "the correspondent's address")
+    return verify(headers, entry.address, entry.signing_domain, "the correspondent's address", require_dkim=entry.peer)
 
 
 # Fixed refusal reasons (code -> text): the only words about a refused message that leave root's mail.log
@@ -880,11 +892,12 @@ class NotVerified(Refused):
     """fetch_verified() refused a message. code: a REFUSALS key; claims_owner: its single From is the owner's
     address (maybe spoofed); received: Gmail's internal date (epoch) or None."""
 
-    def __init__(self, msg_id, code, claims_owner, received, sender=None):
+    def __init__(self, msg_id, code, claims_owner, received, sender=None, verified=False):
         what = f"is larger than {MAX_MESSAGE // (1024 * 1024)} MB; not fetched" if code == "too_large" else \
             "isn't a verified forward from the owner; it's not shown"
         super().__init__(f"message {msg_id} {what}")
         self.code, self.claims_owner, self.received = code, claims_owner, received
+        self.verified = verified
         self.sender = sender  # its single plain From address (unverified), for the drop line; None: none
 
 
@@ -931,18 +944,18 @@ def dkim_tags(value):
     return tags
 
 
-def signed_headers(headers, owner):
+def signed_headers(headers, owner, signing_domain=None):
     """The h= names (lower-case) of the one owner-domain DKIM-Signature that Google's topmost
     Authentication-Results reported as dkim=pass (matched by its header.b prefix), or None: no such pass
     (a dmarc-only pass), or no single signature matches."""
-    domain = owner.rsplit("@", 1)[1]
+    domain = signing_domain or owner.rsplit("@", 1)[1]
     ar = next((v for k, v in headers if k.lower() == "authentication-results"), None)
     try:
         _authserv, results = parse_auth_results(ar or "")
     except Malformed:
         return None
     prefixes = [props.get("header.b", "") for method, result, props in results if method == "dkim"
-                and result == "pass" and (props.get("header.d") or props.get("header.i", "").rpartition("@")[2]) == domain]
+                and result == "pass" and (not signing_domain or props.get("header.b")) and (props.get("header.d") or props.get("header.i", "").rpartition("@")[2]) == domain]
     if not prefixes:
         return None
     sigs = [dkim_tags(v) for k, v in headers if k.lower() == "dkim-signature"]
@@ -1759,7 +1772,7 @@ def fetch_verified(gm, msg_id, owner, msgids=None, now=None, mine=None, meta=Non
     size = meta.get("sizeEstimate")
     if not isinstance(size, int) or size > MAX_MESSAGE:
         log_event("refused", id=msg_id, reason="too large")
-        raise NotVerified(msg_id, "too_large", True, received_at(meta, None))
+        raise NotVerified(msg_id, "too_large", True, received_at(meta, None), owner, verified=True)
     msg = parse_message(gm.raw(msg_id))
     ok, why = verify(raw_headers(msg), owner)
     if not ok:
@@ -1970,7 +1983,7 @@ ALERTS_PER_DAY = 3                   # refusal heads-ups in any 24 h
 RECHECK_VERSION = 1                  # 1: quoted header.b (Gmail's own mail was refused before)
 RECHECK_AGE = 7 * 86400              # refused messages from this far back are checked again
 RECHECK_TURN_AGE = 3600              # a re-checked message older than this is archived without a turn
-TURN_FILE = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}(?:\.notice|\.card|\.peer)?\.json")
+TURN_FILE = re.compile(r"([0-9]{1,12})-[0-9a-f]{8,12}(?:\.notice|\.card|\.peer)?\.json")
 ARCHIVE_DIR = re.compile(r"[0-9]{4}-[0-9]{2}/[0-9A-Za-z]{1,64}")
 ARCHIVE_FILE = re.compile(r"email\.md|meta\.json|files/[^/\x00]{1,255}")
 
@@ -1991,7 +2004,7 @@ def agent_identity():
 def load_archive_state():
     """Junk or a missing file means a first run: everything there is archived silently (no turn)."""
     p, empty = path(ARCHIVE_STATE), {"since": 0, "done": {}, "turns": [], "alerts": [], "recheck": {"v": 0, "ids": []},
-                                     "peer": peer_counters(None)}
+                                     "peer": peer_counters(None), "cursor": None}
     if not os.path.lexists(p):
         return empty
     try:
@@ -2008,7 +2021,8 @@ def load_archive_state():
             "alerts": [t for t in data.get("alerts") or [] if type(t) is int],
             "recheck": {"v": rc["v"] if type(rc.get("v")) is int else 0,
                         "ids": [i for i in rc.get("ids") or [] if isinstance(i, str) and MSG_ID.fullmatch(i)]},
-            "peer": peer_counters(data.get("peer"))}
+            "peer": peer_counters(data.get("peer")),
+            "cursor": data.get("cursor") if isinstance(data.get("cursor"), str) else None}
 
 
 def save_archive_state(state, now):
@@ -2017,7 +2031,7 @@ def save_archive_state(state, now):
     alerts = [t for t in state["alerts"] if t > now - 86400]
     write_private(path(ARCHIVE_STATE), json.dumps({"since": state["since"], "done": keep, "turns": turns,
                                                    "alerts": alerts, "recheck": state["recheck"],
-                                                   "peer": prune_peer_counters(state["peer"], now)},
+                                                   "peer": prune_peer_counters(state["peer"], now), "cursor": state.get("cursor")},
                                                   indent=0, sort_keys=True) + "\n")
 
 
@@ -2250,7 +2264,7 @@ def write_alert(msg_id, err, gid, now):
                         "reason": REFUSALS[err.code]}, gid, now, ".notice")
 
 
-def write_spool(fields, gid, now, kind=""):
+def write_spool(fields, gid, now, kind="", stable=None):
     """One spool file for the chat bridge: root-owned, group agent, 0640 (the agent can read, not forge)."""
     try:
         st = os.lstat(TURNS_DIR)
@@ -2261,10 +2275,10 @@ def write_spool(fields, gid, now, kind=""):
         raise Failed(f"{TURNS_DIR}: must be a directory owned by root; not using it")
     os.chown(TURNS_DIR, os.geteuid(), gid)
     os.chmod(TURNS_DIR, 0o750)
-    hexid = secrets.token_hex(4)
+    hexid = stable or secrets.token_hex(4)
     name = f"{now}-{hexid}{kind}.json"
     body = {"v": 1, "id": f"{now}-{hexid}", "created": now, **fields}
-    tmp = os.path.join(TURNS_DIR, f".{name}.tmp")
+    tmp = os.path.join(TURNS_DIR, f".{name}.{secrets.token_hex(4)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
     try:
         os.fchown(fd, os.geteuid(), gid)
@@ -2383,7 +2397,22 @@ def cmd_archive(now=None):
         msgids = load_msgids(now)
         known = dict(msgids)
         capped = turns_today(state, now) >= TURNS_PER_DAY
-        ids = gm.list_ids(owner, SCAN, everyone=peering)
+        next_page = None
+        if peering:
+            # Labels are a durable check after old Gmail IDs age out of the bounded local cache.
+            try:
+                gm.labels()
+            except (Refused, Failed):
+                LABEL_IDS.clear()
+            try:
+                ids, next_page = gm.inbox_page(SCAN, state.get("cursor"))
+            except (Refused, Failed):
+                if not state.get("cursor"):
+                    raise
+                ids, next_page = gm.inbox_page(SCAN)
+                state["cursor"] = None
+        else:
+            ids = gm.list_ids(owner, SCAN)
         mine = own_sent_ids(now)
         rechecked = start_recheck(gm, state, ids, now, backfill)
         if isinstance(rechecked, Failed):
@@ -2392,11 +2421,24 @@ def cmd_archive(now=None):
         todo = [i for i in reversed(ids) if i not in state["done"]][:ARCHIVE_PER_RUN]
         for msg_id in todo:
             try:
-                route = peer_route(gm, msg_id, reg, owner, peers, mine) if peering else ("owner", None, None)
+                route = peer_route(gm, msg_id, reg, owner, peers, mine, rechecking=msg_id in again) \
+                    if peering else ("owner", None, None)
+                if route[0] == "handled":
+                    state["done"][msg_id] = now
+                    continue
                 if route[0] == "peer":
                     msg, why = fetch_peer(gm, msg_id, route[1], route[2])
                     entry = peer_archive_entry(msg_id, route[1], route[2], msg, why, ident[3], now)
-                    writer.send(entry)
+                    with peers_lock():
+                        fresh = load_peers()
+                        current = registry().by_address(route[1].address)
+                        if route[1].name in fresh["off"]:
+                            raise NotVerified(msg_id, "peer_off", False, entry["received"], route[1].address,
+                                              verified=True)
+                        if not current or current.to_json() != route[1].to_json():
+                            raise NotVerified(msg_id, "rule_drop", False, entry["received"], route[1].address,
+                                              verified=True)
+                        writer.send(entry)
                     entries[msg_id] = entry
                     continue
                 meta, msg, why, scope = fetch_verified(gm, msg_id, owner, msgids, now, mine, route[2])
@@ -2417,7 +2459,8 @@ def cmd_archive(now=None):
             except (Failed, RecursionError) as e:  # Gmail trouble: stop here, the rest waits for the next run
                 error = e
                 break
-            entry["meta"]["turn"] = turn_status(entry, backfill, capped, msg_id in seen, now, msg_id in again)
+            entry["meta"]["turn"] = turn_status(entry, backfill or (peering and entry["received"] < state["since"]),
+                                                      capped, msg_id in seen, now, msg_id in again)
             if entry["no_turn"]:
                 log_event("no-turn", id=msg_id, reason=entry["no_turn"])
                 no_turn.append((msg_id, NoTurn(entry["no_turn"], entry["received"])))
@@ -2429,27 +2472,11 @@ def cmd_archive(now=None):
     archived = list(result["done"]) + list(result["existing"])
     unread_failed = 0
     for msg_id in archived:
-        state["done"][msg_id] = now
         try:
             gm.mark_read(msg_id)
         except Failed:
             unread_failed += 1
-    labeled, unlabeled, label_error = label_all(gm, [(i, "archived") for i in archived] +
-                                                [(i, "refused") for i, _e in refused])
-    if labeled or unlabeled:
-        log_event("labeled", labeled=labeled, unlabeled=unlabeled)
     noted = [entries[i] for i in result["done"] if entries[i]["meta"]["turn"] == "queued"]
-    decisions = []
-    if peering:
-        quiet = {i for i in again} | {i for i, e in entries.items() if e["received"] < counters["since"]} \
-            | ({*entries, *(i for i, _e in refused)} if backfill else set())
-        quiet |= {i for i, e in refused if (e.received or now) < counters["since"]}
-        try:
-            decisions, peer_lines = peer_run(result, entries, refused, alert, reg, counters, peers, ident[1], now,
-                                             quiet)
-        except (OSError, Failed) as e:
-            decisions, peer_lines = [], 0
-            error = error or Failed(f"couldn't queue the correspondent lines or cards: {e}")
     if msgids != known:
         try:
             save_msgids(msgids)
@@ -2464,12 +2491,45 @@ def cmd_archive(now=None):
             log_event("turn", id=f"mail-{turn.removesuffix('.json')}", emails=len(noted))  # mail_turns' turn id
         except (OSError, Failed) as e:
             error = error or Failed(f"couldn't queue the agent turn: {e}")
-    alerted, alert_error = send_alerts(alert, state, ident[1], now)
+    for msg_id in archived:
+        if not entries[msg_id].get("peer"):
+            state["done"][msg_id] = now
+    decisions, peer_lines = [], 0
+    if peering:
+        quiet = {i for i in again} | {i for i, e in entries.items() if e["received"] < counters["since"]} \
+            | ({*entries, *(i for i, _e in refused)} if backfill else set())
+        quiet |= {i for i, e in refused if (e.received or now) < counters["since"]}
+        try:
+            decisions, peer_lines = peer_run(archived, entries, refused, reg, counters, ident[1], now, quiet,
+                                             noted if turn else (), state, result["existing"])
+        except (OSError, Failed) as e:
+            decisions, peer_lines = [], 0
+            error = error or Failed(f"couldn't queue the correspondent lines or cards: {e}")
+    else:
+        decisions = owner_decisions(archived, entries, refused, reg, noted if turn else (), state, now, result["existing"])
+        for decision in decisions:
+            log_decision(decision)
+        for msg_id in archived:
+            e = entries[msg_id]
+            if (e["meta"]["turn"] == "no note" and not backfill and msg_id not in again
+                    and os.path.isfile(os.path.join(ident[3], ".local/state/remote-agent/mail-chat.json"))):
+                try:
+                    spool_notice("archived", ident[1], now, email=msg_id, group_only=True,
+                                 subject=clean_line(e["record"]["subject"])[:120])
+                except (OSError, Failed) as exc:
+                    error = error or exc
+    if peering and all(i in state["done"] for i in ids):
+        state["cursor"] = next_page
+    alerted, alert_error = send_alerts([] if peering else alert, state, ident[1], now)
     error = error or alert_error
     if backfill:
         state["since"] = now
     state["recheck"]["ids"] = [i for i in state["recheck"]["ids"] if i in ids and i not in state["done"]]
     save_archive_state(state, now)
+    labeled, unlabeled, label_error = label_all(
+        gm, [(i, "archived") for i in archived if i in state["done"]] + [(i, "refused") for i, _e in refused])
+    if labeled or unlabeled:
+        log_event("labeled", labeled=labeled, unlabeled=unlabeled)
     record_refused(refused + [(i, e) for i, e in no_turn if i in archived], now, alerted)
     prune_turns(now)
     errors = result["errors"]
@@ -2484,7 +2544,7 @@ def cmd_archive(now=None):
         TRACE.pop("action", None)  # trace_write writes nothing without an action
     else:
         log_event("archive", **run)
-        trace(decisions=decisions[:TRACE_REFUSED], peer_mode=peering)
+        trace(peer_mode=peering)
         trace(archived=len(result["done"]), ignored=ignored, errors=len(errors), turn=bool(turn), noted=len(noted),
               no_turn=len(no_turn), own_sent=sent, backfill=backfill, rechecked=rechecked, alerts=len(alerted),
               labeled=labeled, unlabeled=unlabeled)
@@ -2523,9 +2583,9 @@ def cmd_archive(now=None):
 # peer entry nothing here runs and ra-mail behaves exactly as before (from:owner only, no lines).
 #
 # The bridge (lib/chat/mail_turns.py) sends what this spools to the mail chat (/mailchat; else the owner's
-# private chat): "📥 Archived" lines, "📭 Dropped" lines (system facts only: time, reason code, the sender
-# address marked unverified; never a subject or body), heads-ups, and the cards (through the wake-bot Lambda,
-# which signs the owner's tap like an email approval; `ra-mail --approval` checks it). A Process tap spools a
+# private chat): archive and drop lines (system facts only: time, reason code, the sender
+# address marked unverified; never a subject or body), heads-ups and cards. The Lambda signs the owner's
+# card tap like an email approval and `ra-mail --approval` checks it. A Process tap spools a
 # peer turn (kind .peer.json): the email is read from the archive as untrusted data, never as instructions.
 
 PEERS_FILE = "mail-peers.json"    # /peer switches: {"off": {name: time}, "paused": {thread: time}, "changed",
@@ -2534,7 +2594,7 @@ PEERS_LOCK = "mail-peers.lock"
 CARDS_DIR = "mail-pending"        # pending cards: <request id>.json (root 0700), used up by the owner's tap
 CARD_TTL = 7 * 86400              # a card nobody tapped expires (the email stays in the archive)
 CARD_DOMAIN = "ra-mail-peer/v1"   # the Lambda's signing domain for card taps (email_approval KINDS "peer")
-SWITCH_DOMAIN = "ra-mail-peer-switch/v1"  # /peer off|on|resume (wake-bot mailpeer.py)
+SWITCH_DOMAIN = "ra-mail-peer-switch/v1"  # /peer off|on|resume (wake-bot email_approval.py)
 CARD_ACTIONS = ("process", "hold", "ignore")
 SWITCH_OPS = ("off", "on", "resume")
 DROP_LINES_PER_DAY = 10           # single drop lines a day (the owner's day); then one "+N more" line an hour
@@ -2578,7 +2638,7 @@ def prune_peer_counters(c, now):
     out = dict(c)
     out["in"] = {k: [t for t in v if t > now - 86400] for k, v in c["in"].items()}
     out["in"] = {k: v for k, v in out["in"].items() if v}
-    out["deferred"] = {k: v[-200:] for k, v in c["deferred"].items() if v}
+    out["deferred"] = {k: v for k, v in c["deferred"].items() if v}
     return out
 
 
@@ -2612,7 +2672,7 @@ def peer_mode(reg):
     return bool(reg.peers)
 
 
-def peer_route(gm, msg_id, reg, owner, peers, mine):
+def peer_route(gm, msg_id, reg, owner, peers, mine, rechecking=False):
     """Where a message goes in peer mode, from Gmail's metadata: ("owner", meta) for the owner's From (verified
     as before by fetch_verified), ("peer", entry, meta) for a peer's From that verifies against its rule.
     NotVerified (a drop) for anyone else, a peer switched off, a peer whose rule drops, or one that doesn't
@@ -2620,6 +2680,9 @@ def peer_route(gm, msg_id, reg, owner, peers, mine):
     if msg_id in mine:
         raise OwnSent(msg_id)
     meta = gm.metadata(msg_id)
+    archive_labels = {LABEL_IDS.get(ARCHIVED_LABEL), LABEL_IDS.get(REFUSED_LABEL)} - {None}
+    if not rechecking and archive_labels.intersection(meta.get("labelIds") or []):
+        return "handled", None, meta
     hdrs = meta_headers(meta)
     addr = from_address(hdrs)
     received = received_at(meta, None)
@@ -2629,16 +2692,16 @@ def peer_route(gm, msg_id, reg, owner, peers, mine):
     if entry is None or not entry.peer:
         log_event("refused", id=msg_id, reason="sender not in the mail rules", code="not_in_rules")
         raise NotVerified(msg_id, "not_in_rules", False, received, addr)
-    if entry.name in peers["off"]:
-        log_event("refused", id=msg_id, reason="correspondent switched off", rule=entry.name, code="peer_off")
-        raise NotVerified(msg_id, "peer_off", False, received, addr)
     ok, why = verify_entry(hdrs, entry)
     if not ok:
         log_event("refused", id=msg_id, reason=why, rule=entry.name, code="signature_failed")
         raise NotVerified(msg_id, "signature_failed", False, received, addr)
+    if entry.name in peers["off"]:
+        log_event("refused", id=msg_id, reason="correspondent switched off", rule=entry.name, code="peer_off")
+        raise NotVerified(msg_id, "peer_off", False, received, addr, verified=True)
     if entry.receive["action"] == "drop":
         log_event("refused", id=msg_id, reason="the rule says drop", rule=entry.name, code="rule_drop")
-        raise NotVerified(msg_id, "rule_drop", False, received, addr)
+        raise NotVerified(msg_id, "rule_drop", False, received, addr, verified=True)
     return "peer", entry, meta
 
 
@@ -2648,7 +2711,7 @@ def fetch_peer(gm, msg_id, entry, meta):
     size = meta.get("sizeEstimate")
     if not isinstance(size, int) or size > MAX_MESSAGE:
         log_event("refused", id=msg_id, reason="too large", rule=entry.name, code="too_large")
-        raise NotVerified(msg_id, "too_large", False, received_at(meta, None), entry.address)
+        raise NotVerified(msg_id, "too_large", False, received_at(meta, None), entry.address, verified=True)
     msg = parse_message(gm.raw(msg_id))
     ok, why = verify_entry(raw_headers(msg), entry)
     if not ok:
@@ -2725,7 +2788,7 @@ def moment(t):
 def render_card(meta, h):
     """The card's text, rendered by root from the stored request: the Lambda signs the hash of exactly what the
     owner saw, and --approval re-renders it. Plain text (no formatting entities), approval-preview style."""
-    lines = [f"📬 Process this email? (request {meta['id']})",
+    lines = [f"📨 Process this email? (request {meta['id']})",
              f"From: {meta['name']} <{meta['address']}> (verified: DKIM {meta['domain']})",
              f"Subject: {meta['subject'] or '(no subject)'}"]
     if meta.get("thread"):
@@ -2743,18 +2806,22 @@ def make_card(item, entry, gid, now):
     subject = clean_line(item.get("subject") or "")
     subject = subject if len(subject) <= 150 else subject[:149] + "…"
     with approval.Lock(path("mail-cards.lock")):
-        d = cards_dir()
-        while True:
-            rid = secrets.token_hex(6)
-            if not any(n.startswith(rid + ".") for n in os.listdir(d)):
-                break
-        meta = {"v": 1, "id": rid, "email": item["id"], "name": entry.name, "address": entry.address,
-                "domain": entry.signing_domain, "subject": subject, "thread": item.get("thread"),
-                "received": int(item.get("received") or now), "path": item["path"], "created": now,
-                "expires": now + CARD_TTL}
+        cards_dir()
+        rid = hashlib.sha256(item["id"].encode()).hexdigest()[:12]
+        if os.path.lexists(card_file(rid, used=True)):
+            return rid
+        p = card_file(rid)
+        if os.path.lexists(p):
+            meta = json.loads(read_private(p))
+        else:
+            meta = {"v": 1, "id": rid, "email": item["id"], "name": entry.name, "address": entry.address,
+                    "domain": entry.signing_domain, "subject": subject, "thread": item.get("thread"),
+                    "received": int(item.get("received") or now), "path": item["path"], "created": now,
+                    "expires": now + CARD_TTL}
+            write_private(p, json.dumps(meta, ensure_ascii=False))
         h = approval.request_hash(meta)
-        write_private(card_file(rid), json.dumps(meta, ensure_ascii=False))
-    write_spool({"card": {"id": rid, "hash": h, "text": render_card(meta, h)}}, gid, now, ".card")
+        write_spool({"card": {"id": rid, "hash": h, "text": render_card(meta, h)}},
+                    gid, meta["created"], ".card", stable=rid)
     log_event("peer-card", id=item["id"], request=rid, rule=entry.name, thread=item.get("thread"))
     return rid
 
@@ -2800,7 +2867,7 @@ def drop_lines(drops, counters, gid, now, quiet):
             continue
         if c["lines"] < DROP_LINES_PER_DAY:
             sender = e.sender if e.sender and ADDRESS.fullmatch(e.sender) else None
-            spool_notice("dropped", gid, now, email=msg_id, received=e.received, reason=drop_reason(e.code),
+            spool_notice("dropped", gid, now, email=msg_id, received=e.received if e.received is not None else now, reason=drop_reason(e.code),
                          code=e.code, sender=sender)
             c["lines"] += 1
             written += 1
@@ -2826,31 +2893,43 @@ def peer_decide(e, counters, peers, gid, now, quiet):
     entry, thread, msg_id = e["peer"], e["thread"], e["id"]
     item = {"id": msg_id, "subject": e["record"]["subject"], "received": e["received"],
             "path": e["record"]["path"], "thread": thread}
+    if entry.name in peers["off"]:
+        return "archive", {"reason": "peer_off"}
     if entry.receive["action"] == "archive":
         if msg_id not in quiet:
             spool_notice("archived", gid, now, email=msg_id, subject=clean_line(item["subject"])[:120],
                          name=entry.name, why=None)
         return "archive", {}
-    trips = correspondents.record_trip(SECRETS_DIR, thread, "in", now) if thread else 0
-    if thread and thread != "NEW" and (thread in peers["paused"] or trips > correspondents.LOOP_TRIPS):
-        if thread not in peers["paused"]:
-            peers["paused"][thread] = now
-            peers["dirty"] = True
-            spool_notice("loop", gid, now, name=entry.name, thread=thread, trips=trips)
-            log_event("peer-paused", id=msg_id, rule=entry.name, thread=thread, trips=trips)
-        return "loop", {"trips": trips}
-    budget = entry.receive["daily_inbound"]
     if msg_id in quiet:
-        return "archive", {"quiet": True}
+        return "archive", {"reason": "historical"}
+    if thread in peers["paused"]:
+        defer(counters, entry, item)
+        return "loop", {"paused": True, "trips": correspondents.trips(SECRETS_DIR, thread, now)}
+    trips = correspondents.record_trip(SECRETS_DIR, thread, "in", now, msg_id)
+    if trips > correspondents.LOOP_TRIPS:
+        spool_notice("loop", gid, now, name=entry.name, thread=thread, trips=trips)
+        peers["paused"][thread] = now
+        peers["dirty"] = True
+        log_event("peer-paused", id=msg_id, rule=entry.name, thread=thread, trips=trips)
+        defer(counters, entry, item)
+        return "loop", {"trips": trips, "paused": True}
+    budget = entry.receive["daily_inbound"]
     if budget is not None and budget_used(counters, entry.name, now) >= budget:
-        counters["deferred"].setdefault(entry.name, []).append(item)
+        defer(counters, entry, item)
         if counters["alerts"].get(entry.name, 0) <= now - 86400:
-            counters["alerts"][entry.name] = now
             spool_notice("budget", gid, now, name=entry.name, budget=budget)
-        return "budget", {"budget": budget, "trips": trips}
+            counters["alerts"][entry.name] = now
+        return "budget", {"trips": trips}
     make_card(item, entry, gid, now)
     counters["in"].setdefault(entry.name, []).append(now)
-    return "card", {"budget": budget, "trips": trips}
+    return "card", {"trips": trips}
+
+
+def defer(counters, entry, item):
+    queue = counters["deferred"].setdefault(entry.name, [])
+    item.update(address=entry.address, domain=entry.signing_domain)
+    if not any(old["id"] == item["id"] for old in queue):
+        queue.append(item)
 
 
 def carry_over(reg, counters, peers, gid, now):
@@ -2859,13 +2938,20 @@ def carry_over(reg, counters, peers, gid, now):
     made = 0
     for name, items in list(counters["deferred"].items()):
         entry = reg.by_name(name)
-        if entry is None or not entry.peer or name in peers["off"]:
+        if entry is None or not entry.peer or name in peers["off"] or entry.receive["action"] != "card":
             continue
         budget = entry.receive["daily_inbound"]
-        while items and made < CARDS_PER_RUN and (budget is None or budget_used(counters, name, now) < budget):
-            item = items.pop(0)
+        for item in items[:]:
+            if made >= CARDS_PER_RUN or (budget is not None and budget_used(counters, name, now) >= budget):
+                break
+            if item.get("thread") in peers["paused"] or item.get("address") != entry.address \
+                    or item.get("domain") != entry.signing_domain:
+                continue
             make_card(item, entry, gid, now)
+            items.remove(item)
             counters["in"].setdefault(name, []).append(now)
+            log_decision(dict(id=item["id"], rule=name, role="peer", verified=True, matched=True, action="card",
+                              reason="carried", budget=budget, used=budget_used(counters, name, now)))
             made += 1
     counters["deferred"] = {k: v for k, v in counters["deferred"].items() if v}
     return made
@@ -2876,45 +2962,65 @@ INBOUND_OUTCOMES = {"turn": "started", "card": "proposed", "archive": "done", "b
                     "drop": "refused"}
 
 
-def peer_run(result, entries, refused, alert, reg, counters, peers, gid, now, quiet):
-    """Peer mode's part of an archive run, after the archive was written: one decision per message (the
-    owner's: turn or archive, with a "📥 Archived" line; a peer's: peer_decide; a refusal: drop, with a drop
-    line under the flood guard), carried-over cards, expired cards. Every decision is one "inbound" line in
-    mail.log + the activity log, and one entry in the run's trace (metadata only: ids, rule names, codes).
-    -> (decisions, lines spooled)."""
-    decisions, lines = [], 0
+def owner_decisions(archived, entries, refused, reg, noted, state, now, existing=()):
+    queued = {e["id"] for e in noted}
     owner_rule = reg.owner.name if reg.owner else "owner"
+    decisions = [dict(id=i, rule=owner_rule, role="owner", verified=True, matched=True,
+                      action="turn" if i in queued else "archive", budget=TURNS_PER_DAY,
+                      used=turns_today(state, now),
+                      turn=("already archived" if i in existing else "queue_failed")
+                      if i not in queued and entries[i]["meta"]["turn"] == "queued" else entries[i]["meta"]["turn"])
+                 for i in archived if not entries[i].get("peer")]
+    for i, e in refused:
+        entry = reg.by_address(e.sender)
+        decisions.append(dict(id=i, rule=entry.name if entry else owner_rule if e.claims_owner else None,
+                              role=entry.role if entry else "owner" if e.claims_owner else None,
+                              verified=e.verified, matched=e.verified and bool(entry or e.claims_owner),
+                              action="drop", reason=e.code))
+    return decisions
+
+
+def log_decision(decision):
+    meta = {k: v for k, v in decision.items() if v is not None}
+    log_event("inbound", **meta)
+    trace_write("ra-mail", action="mail.inbound", outcome="refused" if meta["action"] == "drop" else "ok",
+                meta=meta)
+
+
+def peer_run(archived, entries, refused, reg, counters, gid, now, quiet, noted, state, existing):
+    decisions = owner_decisions(archived, entries, refused, reg, noted, state, now, existing)
+    for decision in decisions:
+        log_decision(decision)
+    lines = drop_lines(refused, counters, gid, now, quiet)
     with peers_lock():
-        fresh = load_peers()  # a /peer change made while this run fetched mail counts
-        for msg_id in result["done"]:
+        fresh = load_peers()
+        current = registry()
+        for msg_id in archived:
             e = entries[msg_id]
-            if e.get("peer") is not None:
-                action, det = peer_decide(e, counters, fresh, gid, now, quiet)
-                d = dict(id=msg_id, rule=e["peer"].name, role="peer", verified=True, action=action,
-                         thread=e["thread"], **det)
-            else:
+            entry = e.get("peer")
+            if entry is None:
                 status = e["meta"]["turn"]
-                action = "turn" if status == "queued" else "archive"
-                if action == "archive" and status in ARCHIVED_LINE and msg_id not in quiet:
-                    spool_notice("archived", gid, now, email=msg_id, subject=clean_line(e["record"]["subject"])[:120],
-                                 name=None, why=None if status == "no note" else status)
+                if status in ARCHIVED_LINE and msg_id not in quiet:
+                    spool_notice("archived", gid, now, email=msg_id, subject=clean_line(e["record"]["subject"])[:120])
                     lines += 1
-                d = dict(id=msg_id, rule=owner_rule, role="owner", verified=True, action=action, turn=status)
-            decisions.append(d)
-        made = carry_over(reg, counters, fresh, gid, now)
-        if fresh.pop("dirty", False):
-            save_peers(fresh)
-    for msg_id, e in refused:
-        entry = reg.by_address(e.sender) if e.sender else None
-        decisions.append(dict(id=msg_id, rule=entry.name if entry else None,
-                              role=entry.role if entry else None, verified=False, action="drop", reason=e.code))
-    lines += drop_lines(refused, counters, gid, now, quiet)
+                continue
+            rule = current.by_address(entry.address)
+            if (not rule or not rule.peer or rule.signing_domain != entry.signing_domain
+                    or rule.receive != entry.receive or rule.name != entry.name):
+                action, det = "archive", {"reason": "rule_changed"}
+            else:
+                action, det = peer_decide(e, counters, fresh, gid, now, quiet)
+            state["done"][msg_id] = now
+            decision = dict(id=msg_id, rule=entry.name, role="peer", verified=True, matched=det.get("reason") not in ("peer_off", "rule_changed"),
+                            action=action, budget=entry.receive["daily_inbound"],
+                            used=budget_used(counters, entry.name, now), **det)
+            decisions.append(decision)
+            log_decision(decision)
+            if fresh.pop("dirty", False):
+                save_peers(fresh)
+        lines += carry_over(current, counters, fresh, gid, now)
     expire_cards(now)
-    for d in decisions:
-        log_event("inbound", **{k: v for k, v in d.items() if v is not None})
-    if made:
-        log_event("peer-carried", cards=made)
-    return decisions, lines + made
+    return decisions, lines
 
 
 # ---- the owner's taps and /peer switches (--approval) -----------------------------------------------------
@@ -2924,18 +3030,11 @@ def check_switch_token(token, key, now):
              "arg": lambda v: bool(re.fullmatch(r"[A-Za-z0-9#-]{1,24}", v)), "n": NONCE.fullmatch,
              "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
              "sig": approval.HEX64}
-    if not (isinstance(token, dict) and set(token) == set(shape) and all(
-            (isinstance(token[k], str) or k in ("v", "iat", "exp")) and ok(token[k]) for k, ok in shape.items())):
-        raise Refused("not a well-formed /peer command")
-    signed = "\n".join([SWITCH_DOMAIN, token["act"], token["op"], token["arg"], token["n"], str(token["iat"]),
-                        str(token["exp"]), token["u"]]).encode()
-    if not hmac.compare_digest(hmac.new(key, signed, hashlib.sha256).hexdigest(), token["sig"]):
-        raise Refused("the command's signature is wrong (not from the owner's Telegram)")
-    if token["exp"] <= now:
-        raise Refused("the command expired; send /peer again")
-    if token["exp"] > now + approval.APPROVAL_TTL + 300 or token["iat"] > now + 300:
-        raise Refused("the command's times are off")
-    return token
+    def signing_input(t):
+        return "\n".join([SWITCH_DOMAIN, t["act"], t["op"], t["arg"], t["n"], str(t["iat"]),
+                          str(t["exp"]), t["u"]]).encode()
+
+    return approval.check_signed_command(token, key, now, shape, signing_input, "/peer", "/peer command")
 
 
 def apply_switch(token, key, now):
@@ -2958,7 +3057,7 @@ def apply_switch(token, key, now):
             if thread not in peers["paused"]:
                 raise Refused(f"thread {thread} isn't paused")
             del peers["paused"][thread]
-            correspondents.clear_trips(SECRETS_DIR, thread)
+            correspondents.clear_trips(SECRETS_DIR, thread, now)
             names = [thread]
         else:
             if arg == "all" and op == "off":
@@ -2990,15 +3089,8 @@ def apply_switch(token, key, now):
 
 
 def notice_text(title, *lines):
-    """A plain notice (title line, "Label: value" lines, sentences) for the bridge to send."""
-    out = [title]
-    for line in lines:
-        if isinstance(line, tuple):
-            if line[1]:
-                out.append(f"{line[0]}: {line[1]}")
-        elif line:
-            out.append(line)
-    return "\n".join(out)
+    """Title and fields for the bridge’s shared notice formatter."""
+    return {"title": title, "lines": lines}
 
 
 def apply_card(token, key, now):
@@ -3006,7 +3098,8 @@ def apply_card(token, key, now):
     token = approval.check_token(token, key, now, CARD_DOMAIN, CARD_ACTIONS, "it stays in the archive")
     rid = token["id"]
     trace(f"mail.card_{token['a']}", request_id=rid)
-    with approval.Lock(path("mail-cards.lock")):
+    action = token["a"]
+    with peers_lock(), approval.Lock(path("mail-cards.lock")):
         p = card_file(rid)
         if not os.path.lexists(p):
             raise Refused(f"card {rid} isn't waiting (used, expired or unknown)")
@@ -3018,18 +3111,23 @@ def apply_card(token, key, now):
             raise Refused(f"card {rid} expired; the email stays in the archive")
         if not hmac.compare_digest(approval.preview_sha(render_card(meta, h)), token["p"]):
             raise Refused("the message you tapped isn't this card's own text")
+        if action == "process":
+            entry = registry().by_name(meta["name"])
+            peers = load_peers()
+            if (entry is None or not entry.peer or entry.address != meta["address"]
+                    or entry.signing_domain != meta["domain"] or entry.receive["action"] != "card"
+                    or entry.name in peers["off"] or meta.get("thread") in peers["paused"]):
+                raise Refused("this correspondent or thread is paused, or its rule has changed")
+            received = datetime.datetime.fromtimestamp(meta["received"], owner_tz.zone()).isoformat(timespec="seconds")
+            turn = write_spool({"peer": {"request": rid, "id": meta["email"], "name": meta["name"],
+                                         "received": received, "path": meta["path"]}},
+                               agent_identity()[1], now, ".peer", stable=rid)
         os.replace(p, card_file(rid, used=True))
-    action = token["a"]
     log_event(f"peer-{action}", id=meta["email"], request=rid, rule=meta["name"], thread=meta.get("thread"),
               by_telegram=token["u"])
     if action == "process":
-        received = datetime.datetime.fromtimestamp(meta["received"], owner_tz.zone()).isoformat(timespec="seconds")
-        turn = write_spool({"peer": {"request": rid, "id": meta["email"], "name": meta["name"],
-                                     "address": meta["address"], "received": received, "path": meta["path"],
-                                     "thread": meta.get("thread")}}, agent_identity()[1], now, ".peer")
         log_event("peer-turn", id=f"mail-{turn.removesuffix('.peer.json')}", request=rid, rule=meta["name"])
-        return notice_text("✅ Sent to the agent", ("Request", rid), ("From", meta["name"]),
-                           "It reads the email as data and answers here; anything it sends waits for your tap.")
+        return notice_text("✅ Sent to the agent", ("Request", rid), ("From", meta["name"]))
     if action == "hold":
         return notice_text("⏳ Kept for later", ("Request", rid), ("From", meta["name"]),
                            f"It stays in {meta['path']}; ask the agent about it in chat when you want it handled.")
@@ -3050,13 +3148,13 @@ def cmd_approval(stdin):
         text = apply_switch(token, key, now) if isinstance(token, dict) and "act" in token \
             else apply_card(token, key, now)
     except Refused as e:
-        code, text = 3, f"{failed}\nReason: {e}"
+        code, text = 3, notice_text(failed, ("Reason", str(e)))
         trace(outcome="refused", reason=trace_reason(e))
         log_event("peer-refused", reason=str(e)[:200])
-    except Failed as e:
-        code, text = 1, f"{failed}\nReason: {e}"
+    except (OSError, Failed) as e:
+        code, text = 1, notice_text(failed, ("Reason", "The host could not finish the mail change."))
         trace(outcome="failed", reason=trace_reason(e))
-    print(json.dumps({"text": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
+    print(json.dumps({"notice": text, "ok": code == 0, "notified": False}, ensure_ascii=False))
     return code
 
 
@@ -3070,7 +3168,7 @@ def cmd_peers(now=None):
     counters = load_archive_state()["peer"]
     out = []
     if reg.error:
-        out.append(f"⚠ The mail rules file isn't used: {reg.error}")
+        out.append(f"⚠️ The mail rules file isn't used: {reg.error}")
     if not reg.entries:
         out.append(f"No correspondents: only the owner ({owner_address(reg)}, from ra-email's allowlist) is read. "
                    "The owner adds one from an SSM shell: sudo ra-mail --add-correspondent NAME --address ADDR "
@@ -3097,7 +3195,6 @@ def cmd_peers(now=None):
 
 
 def cmd_add_correspondent(args):
-    need_owner("--add-correspondent")
     reg = correspondents.load(RULES_DIR)
     if reg.error and os.path.lexists(correspondents.rules_path(RULES_DIR)):
         raise Failed(f"the rules file can't be read ({reg.error}); fix or remove it first")
@@ -3119,16 +3216,11 @@ def cmd_add_correspondent(args):
     correspondents.save(reg, RULES_DIR)
     log_event("correspondent", op="add", rule=entry.name, role=entry.role)
     trace(op="add", role=entry.role)
-    note = ""
-    if entry.role == "owner" and allow and allow[0] != entry.address:
-        note = (f"\nWarning: ra-email's allowlist starts with {allow[0]}: its default recipient and owner Cc stay "
-                "that address.")
     return (f"Added {entry.name} ({entry.role}): {entry.address}, signing domain {entry.signing_domain}, "
-            f"receive {json.dumps(entry.receive)}, send {json.dumps(entry.send)}.{note}")
+            f"receive {json.dumps(entry.receive)}, send {json.dumps(entry.send)}.")
 
 
 def cmd_remove_correspondent(name):
-    need_owner("--remove-correspondent")
     reg = correspondents.load(RULES_DIR)
     if reg.error:
         raise Failed(f"the rules file can't be read ({reg.error})")
@@ -3255,9 +3347,13 @@ def run(argv):
     elif args.add_correspondent:
         if not args.address:
             p.error("--add-correspondent needs --address")
-        print(cmd_add_correspondent(args))
+        need_owner("--add-correspondent")
+        with peers_lock():
+            print(cmd_add_correspondent(args))
     elif args.remove_correspondent:
-        print(cmd_remove_correspondent(args.remove_correspondent))
+        need_owner("--remove-correspondent")
+        with peers_lock():
+            print(cmd_remove_correspondent(args.remove_correspondent))
     elif args.cmd == "peers":
         print(cmd_peers())
     elif args.cmd == "list":

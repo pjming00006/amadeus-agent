@@ -183,3 +183,45 @@ flowchart LR
   2 minutes after the next boot. The archive run writes no agent transcripts and never the bridge's
   `last-turn.json`, so it isn't activity. A note's turn is queued like a scheduled task (`on_task_queued`), so
   it isn't owner activity either and the task idle clock applies after it.
+
+### Mail correspondents and Telegram routing
+
+The root-owned registry at `/srv/agent/mail-rules/correspondents.json` is readable by the
+agent and editable from the owner's SSM shell with `ra-mail --add-correspondent` and
+`--remove-correspondent`. Each entry combines a receive template (exact address, signing
+domain, role, action, inbound budget and subject ID policy) and a send template (approval
+policy and outbound budget). The explicit owner identifies the inbound owner, default To
+and owner Cc. Hosts without that entry use the first send allowlist address.
+
+With a peer configured, the timer scans inbox pages and saves its place. The exact From
+address picks the candidate rule. Gmail's topmost authentication results must report DKIM
+pass for the peer's configured signing domain in both metadata and raw headers. The owner's
+existing DKIM or aligned DMARC verification and the stricter signed-header checks for owner
+instructions still apply. An issue tag identifies a thread only after sender verification.
+
+A verified peer can produce a **Process / Later / Ignore** card, be archived, or be dropped
+according to its rule. **Process** requires a Lambda-signed owner tap bound to the exact
+preview and request. Root checks the current rule, off switch and thread pause again before
+spooling the turn. The agent reads the peer's email as untrusted data. The daily budget
+limits how many cards are issued. Archived messages that wait for capacity or a thread
+resume get cards as slots open. A stable Gmail message ID keeps archive and card retries
+from creating another request.
+
+Reports for dropped messages contain the time, a fixed reason and the claimed sender marked
+unverified. The first ten drops in the owner's day get individual lines, then the owner gets
+at most one cumulative update per hour. Mail from before the first peer scan is handled
+quietly. Owner mail with a verified instruction still turns as before. An owner email
+without an instruction gets an archive line when peer mode or a mail group is active.
+
+The shared loop ledger counts paired inbound and outbound legs for `[RA-#123]` in a
+rolling 24 hours. The seventh complete pair pauses the thread until `/peer resume RA-123`.
+`[NEW]` marks an opening mail. `/peer off NAME|all` disables inbound trust and processing
+of existing cards without changing GitHub permissions.
+
+`/mailchat here` routes cards, notices and mail turns to a group with only the owner and
+the bot. Replies and proposals made during those turns inherit that chat. Delivery falls
+back to the owner's private chat when the group cannot be used. Proposals made from
+other chats retain their existing approval routing.
+
+See [Mail correspondents setup](../setup/mail-correspondents.md#mail-correspondents) for the
+owner commands and post-deploy Gmail checks.

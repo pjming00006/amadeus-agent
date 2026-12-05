@@ -32,13 +32,19 @@ import time
 import host_config  # same directory
 import idle_stop  # same directory
 from tracing import tracing
-from chat import unattended_turn
+from chat import chat_delivery, dev_chat, unattended_turn
 from chat.telegram_format import notice
 
 SPOOL = pathlib.Path("/srv/agent/mail-turns")
+CHAT = pathlib.Path.home() / ".local/state/remote-agent/mail-chat.json"
 DONE = pathlib.Path.home() / ".local/state/remote-agent/mail-turns.json"
 PROMPT = pathlib.Path(__file__).resolve().parent.parent / "prompts/mail-turn.md"
-NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}\.json")
+NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}(?:[0-9a-f]{4}\.peer)?\.json")
+CARD_NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{12}\.card\.json")
+REQUEST = re.compile(r"[0-9a-f]{12}")
+RULE_NAME = re.compile(r"[a-z][a-z0-9-]{0,23}")
+CARD_BUTTONS = (("Process", "p"), ("Later", "h"), ("Ignore", "i"))
+PEER_PROMPT = PROMPT.with_name("peer-mail-turn.md")
 NOTICE_NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}\.notice\.json")
 MSG_ID = re.compile(r"[0-9A-Za-z]{1,64}")
 MAX_AGE = 3 * 86400       # an older file (the bridge was down that long) is skipped, not run
@@ -47,8 +53,54 @@ MAX_NOTE = 2000
 MAX_FILE = 64 * 1024
 DONE_KEEP = 30 * 86400
 LABEL = "📨 Forwarded email"
+PEER_LABEL = "📨 Correspondent email"
 DIRECT_LABEL = "📨 Email from you"
 log = host_config.log
+
+
+def group():
+    try:
+        value = str(json.loads(CHAT.read_text())["chat_id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return value if re.fullmatch(r"-[0-9]+", value) else None
+
+
+def private_group(tg, chat, owner):
+    if dev_chat.owner_in(tg, chat, owner, follow_migration=False, cached=False) is not True:
+        return False
+    try:
+        result = tg.call("getChatMemberCount", chat_id=int(chat)) or {}
+    except Exception:  # noqa: BLE001
+        return False
+    count = result.get("result")
+    return result.get("ok") and type(count) is int and count == 2
+
+
+def target(tg, owner):
+    chat = group()
+    return chat if chat and private_group(tg, chat, owner) else owner
+
+
+def command(tg, owner, chat, text):
+    words = text.lower().split()[1:] or ["status"]
+    trace_id = tracing.new_trace_id()
+    if words == ["here"]:
+        if not str(chat).startswith("-") or not private_group(tg, chat, owner):
+            tracing.write_action("bridge", "mailchat.set", "refused", "not_private_group", trace_id=trace_id)
+            return notice("❌ Mail chat not set", "Use /mailchat here in a group with just you and the bot.")
+        host_config.write_json(CHAT, {"chat_id": str(chat)})
+        tracing.write_action("bridge", "mailchat.set", "ok", None, trace_id=trace_id)
+        return notice("✅ Mail chat set", "Mail cards, notices, turns and their replies come here.")
+    if words == ["off"]:
+        CHAT.unlink(missing_ok=True)
+        tracing.write_action("bridge", "mailchat.off", "ok", None, trace_id=trace_id)
+        return notice("✅ Mail chat off", "Mail goes to your private chat.")
+    if words == ["status"]:
+        tracing.write_action("bridge", "mailchat.status", "ok", None, trace_id=trace_id)
+        return notice("📨 Mail chat", ("Chat", group() or "Private chat"))
+    tracing.write_action("bridge", "mailchat.command", "refused", "bad_option", trace_id=trace_id)
+    return notice("❓ Unknown /mailchat option", "Use /mailchat here, /mailchat off or /mailchat status.")
 
 
 def load_done(path=None):
@@ -71,6 +123,13 @@ def parse(text):
     try:
         v = json.loads(text)
     except ValueError:
+        return None
+    if isinstance(v, dict) and v.get("v") == 1 and isinstance(v.get("peer"), dict):
+        peer = v["peer"]
+        if (REQUEST.fullmatch(str(peer.get("request"))) and MSG_ID.fullmatch(str(peer.get("id")))
+                and RULE_NAME.fullmatch(str(peer.get("name")))
+                and isinstance(peer.get("path"), str) and pathlib.Path(peer["path"]).is_absolute()):
+            return {"id": peer["request"], "peer": peer}
         return None
     if not isinstance(v, dict) or v.get("v") != 1 or not isinstance(v.get("forwards"), list):
         return None
@@ -95,7 +154,7 @@ def spooled(pattern, now, spool, done_path):
     done, out = load_done(done_path), []
     for name in names:
         m = pattern.fullmatch(name)
-        if not m or name in done or int(m.group(1)) < now - MAX_AGE:
+        if not m or name in done or int(m.group(1)) < now - (7 * 86400 if pattern is CARD_NAME else MAX_AGE):
             continue
         try:
             out.append((name, (pathlib.Path(spool or SPOOL) / name).read_text(encoding="utf-8")[:MAX_FILE]))
@@ -110,13 +169,28 @@ def notice_text(text, tz="UTC"):
         v = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(v, dict) or v.get("v") != 1 or v.get("notice") != "refused" \
-            or not MSG_ID.fullmatch(str(v.get("email"))):
+    if not isinstance(v, dict) or v.get("v") != 1:
         return None
+    kind = v.get("notice")
     when = None
     if type(v.get("received")) is int:
         dt = datetime.datetime.fromtimestamp(v["received"], host_config.zone(tz))
         when = f"{dt:%a %b} {dt.day} {dt:%H:%M %Z}"
+    if kind == "archived":
+        return f"📥 Archived: {v.get('subject') or '(no subject)'}"
+    if kind == "dropped":
+        sender = v.get("sender") or "unknown sender"
+        reason = {"not_in_rules": "sender not in rules", "peer_off": "correspondent off",
+                  "rule_drop": "receive rule drops mail", "too_large": "size limit"}.get(v.get("code"), "signature failed")
+        return f"❌ Dropped · {when or 'time unavailable'} · {reason} · {sender} (unverified)"
+    if kind == "more_dropped" and type(v.get("count")) is int:
+        return f"❌ +{v['count']} more dropped today"
+    if kind == "budget":
+        return notice("⏳ Mail budget reached", ("From", v.get("name")), "Archived and waiting for an inbox slot.")
+    if kind == "loop":
+        return notice("⏳ Mail thread paused", ("Thread", v.get("thread")), f"Send /peer resume {v.get('thread')}.")
+    if kind != "refused" or not MSG_ID.fullmatch(str(v.get("email"))):
+        return None
     return notice("❌ Email refused", "A message claiming to be from you was refused. Nothing in it was read.",
                   ("Reason", " ".join(str(v.get("reason") or "not verified").split())[:100]),
                   ("Email", v["email"]), ("Received", when),
@@ -124,16 +198,40 @@ def notice_text(text, tz="UTC"):
 
 
 def send_notices(bridge, now):
-    """Send the heads-ups not sent yet to the owner (each file once: recorded as done before sending)."""
+    """Deliver pending notices and exact approval previews, retrying failed deliveries."""
     tz = getattr(getattr(bridge, "tb", None), "TIMEZONE", "UTC")
-    for name, text in spooled(NOTICE_NAME, now, None, None):
-        mark_done(name, now)
+    notices = spooled(NOTICE_NAME, now, None, None)
+    cards = spooled(CARD_NAME, now, None, None)
+    if not notices and not cards:
+        return
+    owner = bridge.owner
+    chat = target(bridge.tg, owner)
+    for name, text in notices:
         body = notice_text(text, tz)
-        if body:
-            bridge.tg.send(bridge.owner, body)
-            log(f"refused-email heads-up {name} sent")
-        else:
-            log(f"mail notice {name}: not a valid spool file, skipped")
+        if body and json.loads(text).get("group_only") and not group():
+            body = None
+        if not body:
+            mark_done(name, now)
+        elif str(chat) == str(owner):
+            if bridge.tg.send(owner, body):
+                mark_done(name, now)
+        elif chat_delivery.send(bridge.tg, chat, body, owner, ("mail", name.split(".", 1)[0])).ids:
+            mark_done(name, now)
+    for name, text in cards:
+        try:
+            card = json.loads(text)["card"]
+            rid, digest, preview = card["id"], card["hash"], card["text"]
+            valid = REQUEST.fullmatch(rid) and re.fullmatch(r"[0-9a-f]{32}", digest) and isinstance(preview, str)
+        except (ValueError, KeyError, TypeError):
+            valid = False
+        if not valid:
+            mark_done(name, now)
+            continue
+        buttons = [(label, f"peer:{verb}:{rid}:{digest}") for label, verb in CARD_BUTTONS]
+        sent = chat_delivery.send(bridge.tg, chat, preview, owner, ("mail", rid), exact=True,
+                                  title=False, buttons=buttons)
+        if sent.ids:
+            mark_done(name, now)
 
 
 def waiting(now=None, spool=None, done_path=None):
@@ -156,6 +254,9 @@ def quote(text):
 
 def prompt(batch):
     """The agent's prompt (lib/prompts/mail-turn.md filled in)."""
+    if batch.get("peer"):
+        peer = batch["peer"]
+        return PEER_PROMPT.read_text().replace("{PATH}", peer["path"]).replace("{NAME}", peer["name"])
     fw = batch["forwards"]
     kinds = {"direct": "the owner's own email to the bot", "forward": "forwarded",
              "bcc": "the owner's email to someone else, the bot Bcc'd; the note is their \"Bot:\" lines"}
@@ -169,6 +270,8 @@ def prompt(batch):
 
 def task(batch):
     """The task-like dict the bridge's conversation index and trace use."""
+    if batch.get("peer"):
+        return {"id": f"mail-{batch['id']}", "icon": "📨", "summary": "Correspondent email"}
     n = len(batch["forwards"])
     return {"id": f"mail-{batch['id']}", "icon": "📨",
             "summary": ("Email from you" if label(batch) == DIRECT_LABEL else "Forwarded email") + (f" ×{n}" if n > 1 else "")}
@@ -176,6 +279,8 @@ def task(batch):
 
 def label(batch):
     """The turn's title: "📨 Email from you" when every email in it is the owner's own, else forwarded."""
+    if batch.get("peer"):
+        return PEER_LABEL
     return DIRECT_LABEL if all(f["kind"] in ("direct", "bcc") for f in batch["forwards"]) else LABEL
 
 
@@ -193,12 +298,13 @@ def tick(bridge, now=None):
         with bridge.cond:
             if mid in bridge.pending or mid in bridge.done:
                 continue
+        chat = target(bridge.tg, bridge.owner)
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "mail_name": name,
-                                 "body": {"chat_id": bridge.owner, "user_id": bridge.owner, "mail": batch}})
+                                 "body": {"chat_id": chat, "user_id": bridge.owner, "mail": batch}})
             bridge.mark(idle_stop.on_task_queued(bridge.marker, task(batch)["id"], activity, now))
-        log(f"forwarded-email turn {name} queued ({len(batch['forwards'])} email(s))")
+        log(f"forwarded-email turn {name} queued ({len(batch.get('forwards') or [batch])} email(s))")
 
 
 def taken(item):
@@ -213,13 +319,20 @@ def taken(item):
 class Run:
     """unattended_turn's bookkeeping for a forwarded-email turn: a "❌ Not run" notice, no emails."""
 
-    def __init__(self, batch):
-        self.emails = ("Email", ", ".join(f["id"] for f in batch["forwards"]))
+    def __init__(self, batch, owner=None):
+        self.owner = owner
+        self.emails = ("Email", ", ".join(f["id"] for f in batch.get("forwards", [batch.get("peer")])))
         self.fallback_note = None
 
+    def reply_chat(self, tg, chat):
+        if self.owner and str(chat) != str(self.owner) and not private_group(tg, chat, self.owner):
+            return self.owner
+        return chat
+
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
-        tg.send(chat_id, notice(label, "❌ Not run", ("Reason", reason), self.emails, *extra,
-                                "The emails are archived in ~/mail/archive/: ask about them in chat."))
+        chat_delivery.send(tg, self.reply_chat(tg, chat_id), notice(label, "❌ Not run", ("Reason", reason), self.emails, *extra,
+                                "The emails are archived in ~/mail/archive/: ask about them in chat."),
+                           self.owner, ("mail", self.emails[1]))
 
     def use_fallback(self, agent, account, trace):
         return dict(trace, fallback=True)
@@ -231,10 +344,13 @@ class Run:
 def run(tb, tg, agents, msg, state=None, lock=None):
     """The worker runs one spooled batch (telegram_bridge.handle)."""
     batch = msg["mail"]
-    t, r, agent = task(batch), Run(batch), tb.default_agent()
+    owner = msg.get("user_id")
+    if owner and str(msg["chat_id"]) != str(owner) and not private_group(tg, msg["chat_id"], owner):
+        msg = dict(msg, chat_id=owner)
+    t, r, agent = task(batch), Run(batch, owner), tb.default_agent()
     if agent not in agents:
         return r.not_run(tg, msg["chat_id"], label(batch), f"agent {agent} isn't available here")
     account = tb.accounts.DEFAULT
     log(f"running forwarded-email turn {t['id']} with {tb.accounts.label(agent, account)}")
     trace = {"trace_id": tracing.new_trace_id(), "entry": "mail", "task_id": t["id"], "attachments": 0}
-    unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t, None, state, lock)
+    unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t, "peer_mail" if batch.get("peer") else None, state, lock)

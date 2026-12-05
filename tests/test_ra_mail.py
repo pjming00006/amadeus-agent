@@ -1165,6 +1165,154 @@ class ArchiveTest(Base):
         names = sorted(os.listdir(self.turns)) if os.path.isdir(self.turns) else []
         return [json.loads(pathlib.Path(self.turns, n).read_text()) for n in names]
 
+    def registered_peer(self, name="peer", address="desk@muse.example", **kwargs):
+        rules = os.path.join(self.tmp, "rules")
+        patch = mock.patch.object(rm, "RULES_DIR", rules)
+        patch.start()
+        self.addCleanup(patch.stop)
+        reg = rm.registry()
+        entry = rm.correspondents.new_entry(name, "peer", address, **kwargs)
+        reg.entries.append(entry)
+        rm.correspondents.save(reg, rules)
+        return entry
+
+    def add_peer_mail(self, entry, msg_id, now=None, ar=None, subject="[RA-#123] private subject"):
+        ar = ar or f"mx.google.com; dkim=pass header.d={entry.signing_domain}"
+        self.gmail.add(msg_id, make_raw(from_=entry.address, ar=ar, subject=subject, body="private body"),
+                       date=(now or self.NOW + 1) * 1000)
+
+    def test_peer_requires_dkim_and_sender_match_and_logs_metadata(self):
+        entry = self.registered_peer()
+        self.first_run()
+        self.add_peer_mail(entry, "good")
+        self.add_peer_mail(entry, "spoof", ar="mx.google.com; dkim=fail header.d=muse.example;"
+                                             " spf=pass smtp.mailfrom=desk@muse.example;"
+                                             " dmarc=pass header.from=muse.example")
+        self.gmail.add("other", make_raw(from_="outsider@example.com", subject="[RA-#123] unrelated"),
+                       date=(self.NOW + 1) * 1000)
+        with mock.patch.object(rm, "trace_write", wraps=rm.trace_write) as traces:
+            text, ok = self.archive(self.NOW + 10)
+        self.assertTrue(ok, text)
+        self.assertEqual([r["id"] for r in self.index()], ["good"])
+        cards = [x["card"] for x in self.spooled() if "card" in x]
+        self.assertEqual(len(cards), 1)
+        self.assertIn("verified: DKIM muse.example", cards[0]["text"])
+        drops = [x for x in self.spooled() if x.get("notice") == "dropped"]
+        self.assertEqual({d["code"] for d in drops}, {"signature_failed", "not_in_rules"})
+        self.assertTrue(all("subject" not in d and "body" not in d for d in drops))
+        by_id = {call.kwargs["meta"]["id"]: call.kwargs["meta"] for call in traces.call_args_list}
+        self.assertTrue(by_id["good"]["matched"])
+        self.assertFalse(by_id["spoof"]["verified"])
+        self.assertFalse(by_id["other"]["matched"])
+        events = rm.activity.read_local(rm.activity.parse_since("2d"), owner_uid=os.getuid())
+        self.assertTrue(any(e["request_id"] == "spoof" and e["action"] == "inbound" for e in events))
+        self.assertNotIn("private", json.dumps(by_id) + json.dumps(events))
+
+    def test_peer_pagination_keeps_owner_forward_and_peer_behind_full_page(self):
+        peer = self.registered_peer()
+        self.first_run()
+        self.add_peer_mail(peer, "peerolder")
+        self.gmail.add("ownerolder", make_raw(), date=(self.NOW + 2) * 1000)
+        for n in range(rm.SCAN):
+            self.gmail.add(f"other{n}", make_raw(from_="other@example.net"), date=(self.NOW + 10 + n) * 1000)
+
+        def paginate(method, url, data, headers):
+            status, body = self.gmail(method, url, data, headers)
+            if rm.check_request(method, url, data) == "list":
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+                start = int(q.get("pageToken", [0])[0])
+                end = start + int(q["maxResults"][0])
+                if end < len(body["messages"]):
+                    body["nextPageToken"] = str(end)
+                body["messages"] = body["messages"][start:end]
+            return status, body
+
+        with mock.patch.object(rm, "http_request", paginate):
+            for n in range(1, 7):
+                text, ok = self.archive(self.NOW + n * 120)
+                self.assertTrue(ok, text)
+        self.assertEqual({r["id"] for r in self.index()}, {"ownerolder", "peerolder"})
+        self.assertTrue(any(x.get("forwards", [{}])[0].get("id") == "ownerolder" for x in self.spooled()))
+        self.assertTrue(any("card" in x for x in self.spooled()))
+        self.assertEqual(sum(x.get("notice") == "dropped" for x in self.spooled()), 10)
+        self.assertEqual(sum(x.get("notice") == "more_dropped" for x in self.spooled()), 1)
+
+    def test_deferred_carry_over_is_per_peer_and_durable(self):
+        a = self.registered_peer(name="a", inbound=1)
+        b = self.registered_peer(name="b", address="second@muse.example", inbound=1)
+        self.first_run()
+        for entry, msg in ((a, "a1"), (a, "a2"), (b, "b1")):
+            self.add_peer_mail(entry, msg)
+        self.assertTrue(self.archive(self.NOW + 2)[1])
+        counters = rm.load_archive_state()["peer"]
+        self.assertEqual(set(counters["in"]), {"a", "b"})
+        self.assertEqual(len(counters["deferred"]["a"]), 1)
+        old = counters["deferred"]["a"][0]
+        counters["deferred"]["a"] += [dict(old, id=f"other{i}") for i in range(220)]
+        self.assertEqual(len(rm.prune_peer_counters(counters, self.NOW)["deferred"]["a"]), 221)
+        peers = {"off": {}, "paused": {"RA-123": self.NOW}}
+        reg = rm.registry()
+        now = self.NOW + 86410
+        self.assertEqual(rm.carry_over(reg, counters, peers, os.getgid(), now), 0)
+        peers["paused"].clear()
+        with mock.patch.object(rm, "write_spool", side_effect=OSError("spool unavailable")):
+            with self.assertRaises(OSError):
+                rm.carry_over(reg, counters, peers, os.getgid(), now)
+        self.assertEqual(len(counters["deferred"]["a"]), 221)
+        self.assertEqual(rm.carry_over(reg, counters, peers, os.getgid(), now), 1)
+        self.assertEqual(len(counters["deferred"]["a"]), 220)
+
+    def test_existing_archive_retries_failed_card_spool(self):
+        entry = self.registered_peer()
+        self.first_run()
+        self.add_peer_mail(entry, "retry")
+        with mock.patch.object(rm, "write_spool", side_effect=OSError("spool unavailable")):
+            self.assertFalse(self.archive(self.NOW + 10)[1])
+        self.assertEqual([x["id"] for x in self.index()], ["retry"])
+        for delta in (20, 30):
+            text, ok = self.archive(self.NOW + delta)
+            self.assertTrue(ok, text)
+        self.assertEqual(len(self.index()), 1)
+        self.assertEqual(len([x for x in self.spooled() if "card" in x]), 1)
+
+    def test_switch_changed_during_fetch_is_applied(self):
+        entry = self.registered_peer()
+        self.first_run()
+        self.add_peer_mail(entry, "coming")
+        original = rm.fetch_peer
+
+        def fetch(*args):
+            msg = original(*args)
+            peers = rm.load_peers()
+            peers["off"][entry.name] = self.NOW + 2
+            rm.save_peers(peers)
+            return msg
+
+        with mock.patch.object(rm, "fetch_peer", fetch):
+            text, ok = self.archive(self.NOW + 10)
+        self.assertTrue(ok, text)
+        self.assertEqual(self.index(), [])
+        self.assertEqual([x["code"] for x in self.spooled()], ["peer_off"])
+
+    def test_loop_counts_pairs_and_pauses_seventh_round_trip(self):
+        entry = self.registered_peer(inbound=50)
+        self.first_run()
+        now = self.NOW + 1
+        for n in range(7):
+            rm.correspondents.record_trip(self.dir, "RA-123", "in", now, f"leg{n}")
+        self.assertEqual(rm.correspondents.trips(self.dir, "RA-123", now), 0)
+        for n in range(6):
+            rm.correspondents.record_trip(self.dir, "RA-123", "out", now, f"out{n}")
+        self.add_peer_mail(entry, "stillopen", now + 1)
+        self.assertTrue(self.archive(now + 2)[1])
+        self.assertEqual(rm.load_peers()["paused"], {})
+        rm.correspondents.record_trip(self.dir, "RA-123", "out", now + 3, "out6")
+        self.add_peer_mail(entry, "loop", now + 4)
+        self.assertTrue(self.archive(now + 5)[1])
+        self.assertIn("RA-123", rm.load_peers()["paused"])
+        self.assertEqual([x.get("notice") for x in self.spooled() if x.get("notice")], ["loop"])
+        self.assertEqual(rm.load_archive_state()["peer"]["deferred"][entry.name][0]["id"], "loop")
+
     def test_first_run_archives_silently(self):
         self.gmail.add("m1", make_raw())
         text, ok = self.archive()
@@ -1205,11 +1353,14 @@ class ArchiveTest(Base):
 
         turn_id = f"mail-{batch['id']}"  # what lib/chat/mail_turns.py calls the turn
         got = [a for a in self.activity() if a[0] != "archive" or a[4].get("archived") == 3]
-        self.assertEqual([a[:4] for a in got], [("label", "done", "system", None),
-                                                ("turn", "started", "system", turn_id),
+        self.assertEqual([a[:4] for a in got], [("turn", "started", "system", turn_id),
+                                                ("inbound", "started", "system", "m1"),
+                                                ("inbound", "started", "system", "m2"),
+                                                ("inbound", "done", "system", "m3"),
+                                                ("label", "done", "system", None),
                                                 ("archive", "done", "system", None)])
-        self.assertEqual(got[1][4], {"emails": 2})
-        self.assertEqual(got[2][4], {"archived": 3, "marked_read": 3, "noted": 2})
+        self.assertEqual(got[0][4], {"emails": 2})
+        self.assertEqual(got[-1][4], {"archived": 3, "marked_read": 3, "noted": 2})
         before = len(self.activity())
 
         text, ok = self.archive(self.NOW + 900)  # the next run: nothing new

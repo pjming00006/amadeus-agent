@@ -65,12 +65,12 @@ def title():
         return None
 
 
-def owner_in(tg, chat_id, owner, follow_migration=True):
+def owner_in(tg, chat_id, owner, follow_migration=True, cached=True):
     """Telegram says the owner is in chat_id (True) or left / was kicked (False); None when it couldn't tell (not
     cached). A group that became a supergroup: follow() it, then the answer for the new id."""
     key = (str(chat_id), str(owner))
     hit = _checked.get(key)
-    if hit and time.monotonic() - hit[0] < CHECK_TTL:
+    if cached and hit and time.monotonic() - hit[0] < CHECK_TTL:
         return hit[1]
     try:
         r = tg.call("getChatMember", chat_id=int(chat_id), user_id=int(owner))

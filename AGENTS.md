@@ -228,7 +228,9 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
                             request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
                             (root only, systemd/remote-agent-mail-archive.timer: every 2 min + after boot) archives
                             them as the agent to ~/mail/archive/ and spools noted ones (and refusal heads-ups) for
-                            lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
+                            lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content).
+                            Registered peers use root-owned rules in ra_common/correspondents.py, owner-signed
+                            taps in wake-bot email_approval.py and /mailchat routing in lib/chat/mail_turns.py.
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)

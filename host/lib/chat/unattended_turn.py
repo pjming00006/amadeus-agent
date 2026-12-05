@@ -65,7 +65,8 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if tb.no_update(reply):
         tb.log(f"task {task.get('id')}: {tb.NO_UPDATE}, nothing sent")
         return
-    sent = send(tb, tg, chat_id, label, note, agent, reply, account, buttons, msg.get("user_id"),
+    reply_chat = run.reply_chat(tg, chat_id) if hasattr(run, "reply_chat") else chat_id
+    sent = send(tb, tg, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
                 (task_kind or "mail", task.get("id")))
     if sent.reason and hasattr(run, "chat_gone"):
         run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner

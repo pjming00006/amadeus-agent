@@ -23,8 +23,10 @@ with "laptop": true (/laptop status) to `--laptop-status`.
 import json
 import subprocess
 
+from chat.telegram_format import notice
 from host_config import log  # noqa: F401  (same directory)
 
+RA_MAIL = "/usr/local/bin/ra-mail"
 RA_EMAIL = "/usr/local/bin/ra-email"
 RA_DRIVE = "/usr/local/bin/ra-drive"
 RA_REPO = "/usr/local/bin/ra-repo"
@@ -54,9 +56,19 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         if not isinstance(result, dict):
             result = {}
         log(f"{key.replace('_', ' ')}: exit {p.returncode}, notified {result.get('notified')}")
+        if result.get("ok") and body.get("keep_approval") and chat_id and body.get("message_id"):
+            try:
+                tg.edit_buttons(chat_id, body["message_id"])
+            except Exception as e:  # noqa: BLE001
+                log(f"{key}: could not remove approval buttons ({e.__class__.__name__})")
         if result.get("notified"):
             return
-        text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
+        structured = result.get("notice")
+        if structured:
+            text = notice(structured["title"], *(tuple(line) if isinstance(line, list) else line
+                                                 for line in structured["lines"]))
+        else:
+            text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
     except Exception as e:  # noqa: BLE001
         log(f"{key.replace('_', ' ')} error: {e!r}")
         text = f"{failed}\nReason: on the host: {e}"
@@ -124,12 +136,23 @@ def wanted(body):
     return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
                                        or "app_approval" in body or "calendar_approval" in body
                                        or "repo_created" in body or "homeline_approval" in body
+                                       or "peer_approval" in body or bool(body.get("peer_status"))
                                        or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
 
 
 def relay(tg, body):
     """The bridge's entry point (in a thread): a signed approval / tap, or a /sendas status request."""
-    if "email_approval" in body:
+    if "peer_approval" in body:
+        run_email_approval(tg, body, tool=RA_MAIL, key="peer_approval", failed="❌ Mail change failed")
+    elif body.get("peer_status"):
+        try:
+            p = subprocess.run(["sudo", "-n", RA_MAIL, "peers"], capture_output=True, timeout=60)
+            text = notice("📨 Mail correspondents", p.stdout.decode("utf-8", "replace").strip()) if p.returncode == 0 \
+                else notice("❌ Mail status unavailable")
+        except (OSError, subprocess.TimeoutExpired):
+            text = notice("❌ Mail status unavailable")
+        tg.send(body["chat_id"], text)
+    elif "email_approval" in body:
         run_email_approval(tg, body)
     elif "drive_approval" in body:
         run_drive_approval(tg, body)

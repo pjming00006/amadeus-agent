@@ -9,8 +9,8 @@ agent user). {"v": 1, "correspondents": [entry, ...]}, each entry:
   name            short id: lower-case letters, digits, '-' ("owner", "muse"); /peer off NAME uses it
   role            "owner" (at most one) or "peer"
   address         the one From address it matches, exactly (lower-cased)
-  signing_domain  the DKIM d= Google must report as dkim=pass for that From (a DMARC pass counts only when it
-                  equals the From's own domain). Every rule names a verified sender: there is no rule by
+  signing_domain  the DKIM d= Google must report as dkim=pass for a peer. The owner retains the existing
+                  aligned DMARC fallback. Every rule names a verified sender: there is no rule by
                   subject or by domain alone.
   receive         the receive template's fields: action (owner: "turn"; peer: "card" | "archive" | "drop"),
                   daily_inbound (peers: emails a day that get a card; null: no cap, the owner's own caps stay),
@@ -242,35 +242,39 @@ def _read_trips(secrets_dir, now):
     out = {}
     for k, v in (data.items() if isinstance(data, dict) else ()):
         if isinstance(k, str) and re.fullmatch(r"RA-[0-9]{1,9}", k) and isinstance(v, list):
-            times = [[t, d] for t, d in (x for x in v if isinstance(x, list) and len(x) == 2)
-                     if type(t) is int and d in ("in", "out") and now - t < TRIP_WINDOW]
+            times = [x for x in v if isinstance(x, list) and len(x) in (2, 3) and type(x[0]) is int
+                     and x[1] in ("in", "out") and 0 <= now - x[0] < TRIP_WINDOW]
             if times:
                 out[k] = times
     return out
 
 
+def round_trips(events):
+    """Each round trip requires an inbound and an outbound leg within the window."""
+    return min(sum(row[1] == direction for row in events) for direction in ("in", "out"))
+
+
 def trips(secrets_dir, thread, now=None):
-    """How many emails (in + out) thread had in the last 24 h."""
     now = int(time.time() if now is None else now)
-    return len(_read_trips(secrets_dir, now).get(thread, [])) if thread and thread != "NEW" else 0
+    return round_trips(_read_trips(secrets_dir, now).get(thread, [])) if thread and thread != "NEW" else 0
 
 
-def record_trip(secrets_dir, thread, direction, now=None):
-    """Count one email of thread ("RA-n"; NEW and None aren't counted) -> its count in the last 24 h."""
+def record_trip(secrets_dir, thread, direction, now=None, message_id=None):
     now = int(time.time() if now is None else now)
     if not thread or thread == "NEW":
         return 0
     with Lock(os.path.join(secrets_dir, TRIPS_LOCK)):
         store = _read_trips(secrets_dir, now)
-        store.setdefault(thread, []).append([now, direction])
-        keep = dict(sorted(store.items(), key=lambda kv: kv[1][-1][0])[-500:])
-        files.write_private(os.path.join(secrets_dir, TRIPS_FILE), json.dumps(keep, sort_keys=True) + "\n")
-        return len(store[thread])
+        events = store.setdefault(thread, [])
+        if message_id is None or not any(row[1:] == [direction, message_id] for row in events):
+            events.append([now, direction, message_id])
+            files.write_private(os.path.join(secrets_dir, TRIPS_FILE), json.dumps(store, sort_keys=True) + "\n")
+        return round_trips(events)
 
 
-def clear_trips(secrets_dir, thread):
-    """Forget thread's round trips (/peer resume: its count starts over)."""
+def clear_trips(secrets_dir, thread, now=None):
+    """Forget a thread's round trips when the owner resumes it."""
     with Lock(os.path.join(secrets_dir, TRIPS_LOCK)):
-        store = _read_trips(secrets_dir, int(time.time()))
+        store = _read_trips(secrets_dir, int(time.time() if now is None else now))
         if store.pop(thread, None) is not None:
             files.write_private(os.path.join(secrets_dir, TRIPS_FILE), json.dumps(store, sort_keys=True) + "\n")

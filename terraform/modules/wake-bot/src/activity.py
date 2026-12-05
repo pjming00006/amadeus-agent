@@ -74,7 +74,10 @@ def push(ev):
     """A PUSHED source's event -> the bridge's chat queue (no wake). Never raises: the bridge also reads the
     bucket, so a lost push only means the line comes with its next read."""
     handler = sys.modules.get("handler")  # the Lambda's entry module, which owns the chat queue
-    if ev["source"] not in PUSHED or handler is None or not getattr(handler, "CHAT_QUEUE_URL", ""):
+    mail_tap = ev["source"] == "peer" and ev["details"].get("tap") is True
+    mailchat_refusal = ev["source"] == "chat" and ev["action"] == "mailchat" and ev["outcome"] == "refused"
+    if (not (ev["source"] in PUSHED or mail_tap or mailchat_refusal)
+            or handler is None or not getattr(handler, "CHAT_QUEUE_URL", "")):
         return False
     try:
         handler.send_to_bridge({PUSH_KEY: ev})

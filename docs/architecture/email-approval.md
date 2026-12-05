@@ -154,3 +154,12 @@ late or never; you get a Telegram message either way only when ra-email runs. Th
 `/sendas` taps, and the "current setting" line under `/sendas` comes from the bridge, so a compromised
 agent could misreport it; the signed confirmation and each draft's From line come from root. Rotating the key
 (`make email-approval-key` again) invalidates approvals in flight.
+
+### Correspondent cards
+
+The host spools a root-owned preview with a stable request ID and request hash. The bridge
+posts it without formatting the preview. The Lambda checks the webhook secret, owner and
+button label and signs the tap in the `ra-mail-peer/v1` domain. Root checks the request and
+preview hashes, expiry, and single use. A Process tap also rechecks the current receive rule,
+off switch and loop pause before it queues a fresh mail turn. `/peer` changes use the
+separate `ra-mail-peer-switch/v1` domain.

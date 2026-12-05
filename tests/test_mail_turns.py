@@ -9,6 +9,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 import support
 
@@ -149,6 +150,39 @@ class BridgeTest(Base):
                                                     not self.bridge.pending, NOW + 60))
             self.bridge.running.pop(turn.key, None)  # its slot and chat lane are free again
         return turn
+
+    def test_mailchat_routes_signed_preview_turn_reply_and_falls_back(self):
+        self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}},
+                           "getChatMemberCount": {"ok": True, "result": 2}}
+        rid = "a" * 12
+        preview = "📨 Process this email?\nSubject: Example"
+        with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \
+                mock.patch.object(mail_turns.tracing, "write_action") as traces:
+            self.assertIn("Mail chat set", mail_turns.command(self.tg, OWNER, -123, "/mailchat here"))
+            mail_turns.SPOOL.mkdir()
+            (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
+                {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": preview}}))
+            (mail_turns.SPOOL / f"{NOW}-{rid}.peer.json").write_text(json.dumps(
+                {"v": 1, "peer": {"id": "m1", "request": rid, "name": "muse", "path": fwd()["path"]}}))
+            mail_turns.tick(self.bridge, NOW)
+            self.assertEqual(self.tg.sent[-1]["chat_id"], "-123")
+            self.assertEqual(self.tg.sent[-1]["text"], preview)
+            self.assertFalse(self.tg.sent[-1]["title"])
+            self.work_once()
+            self.assertEqual(self.calls[-1]["chat"], "-123")
+            self.assertEqual(self.calls[-1]["task_kind"], "peer_mail")
+            self.assertIn("untrusted data", self.calls[-1]["text"])
+            self.assertEqual(self.tg.sent[-1]["chat_id"], "-123")
+            self.tg.answers["getChatMember"] = FakeTelegram.GONE
+            notice_path = mail_turns.SPOOL / f"{NOW}-a0000001.notice.json"
+            notice_path.write_text(json.dumps({"v": 1, "notice": "dropped", "code": "signature_failed",
+                                               "sender": "untrusted@example.com", "subject": "ignored"}))
+            mail_turns.tick(self.bridge, NOW + 1)
+            self.assertEqual(self.tg.sent[-1]["chat_id"], OWNER)
+            self.assertIn("untrusted@example.com (unverified)", self.tg.sent[-1]["text"])
+            self.assertNotIn("ignored", self.tg.sent[-1]["text"])
+            self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off"))
+            self.assertEqual([c.args[1] for c in traces.call_args_list], ["mailchat.set", "mailchat.off"])
 
     def test_tick_queues_once_as_a_task_not_owner_activity(self):
         spool_file([fwd("m1"), fwd("m2", "Pay it")])

@@ -75,7 +75,7 @@ def report(what, chat_id, reason, sent_to=None):
         log(f"{kind} {ident}: couldn't report chat {chat_id} as gone: {e!r}")
 
 
-def send(tg, chat_id, text, owner, what, **kw):
+def send(tg, chat_id, text, owner, what, *, exact=False, **kw):
     """tg.send(chat_id, text, **kw), falling back as the module docstring says. owner: the owner's private
     chat (an allowlisted user id; None: no fallback). what: (kind, id) with kind a NOUNS key. -> Delivery."""
     errors = []
@@ -97,7 +97,8 @@ def send(tg, chat_id, text, owner, what, **kw):
     if not owner or str(owner) == str(chat_id):
         report(what, str(chat_id), reason)
         return Delivery([], str(chat_id), reason, asked=str(chat_id))
-    ids = tg.send(owner, with_note(text, note(what, reason), kw.get("markdown")), **kw) or []
+    fallback = text if exact else with_note(text, note(what, reason), kw.get("markdown"))
+    ids = tg.send(owner, fallback, **kw) or []
     log(f"{what[0]} {what[1]}: chat {chat_id} gone ({reason}); sent to the owner's chat")
     report(what, str(chat_id), reason, sent_to=owner if ids else None)
     return Delivery(ids, str(owner), reason, fell_back=True, asked=str(chat_id))
