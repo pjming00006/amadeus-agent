@@ -1,4 +1,5 @@
-"""/homeline on | off | status: the owner's switch for the browser's home line (host/bin/ra-homeline).
+"""/homeline on | off | status and /laptop on | off | status: the owner's switches for the browser's home line and
+for the laptop browser (both kept by host/bin/ra-homeline).
 
 The home line lets the host's browser retry a page a site blocked once through a small proxy on the owner's Mac
 (docs/MCP.md "Home line"). Only the owner may switch it on: a typed /homeline on|off reaches this function through
@@ -11,6 +12,11 @@ bot token, can't make the signature, so it can't switch the home line on.
   {"homeline_approval": {"v": 1, "act": "switch", "mode": on|off, "n", "iat", "exp", "u", "sig"}}
 /homeline status asks the running host's bridge ({"homeline_status": true}: `sudo -n ra-homeline --status`);
 a stopped host isn't woken for it.
+
+/laptop is the same for the laptop browser (the agents' laptop_* tools, docs/setup/laptop-browser.md): its own
+signing domain LAPTOP_SWITCH_DOMAIN, "act": "laptop" in the same {"homeline_approval": ...} body, and
+{"homeline_status": true, "laptop": true} for /laptop status (`sudo -n ra-homeline --laptop-status`). Activity:
+source "homeline", actions "laptop-on" / "laptop-off".
 
 Over-budget page opens (the "Open … via the home line?" Approve / Discard card) are an email_approval KINDS entry
 ("homeline"), like calendar changes.
@@ -29,14 +35,25 @@ from email_approval import APPROVAL_TTL, approval_key, is_owner
 from tgfmt import notice
 
 SWITCH_DOMAIN = "ra-homeline-switch/v1"
-TITLE = "🏠 Home line"
+LAPTOP_SWITCH_DOMAIN = "ra-laptop-switch/v1"
 MODES = ("on", "off", "status")
-USAGE = notice("❓ Unknown /homeline option", ("Usage", "/homeline on | off | status"))
+# Per command: token "act", signing domain, titles, the name in messages, the activity action's prefix, what
+# /<command> status says about a stopped host.
+SWITCHES = {
+    "homeline": {"act": "switch", "domain": SWITCH_DOMAIN, "title": "🏠 Home line", "label": "Home line",
+                 "name": "the home line", "action": "",
+                 "stopped": "The switch is kept on the host; nothing is opened while it's off."},
+    "laptop": {"act": "laptop", "domain": LAPTOP_SWITCH_DOMAIN, "title": "💻 Laptop browser",
+               "label": "Laptop browser", "name": "the laptop browser", "action": "laptop-",
+               "stopped": "The switch is kept on the host; agents can't use your Mac while it's off."},
+}
+DOMAINS = {sw["act"]: sw["domain"] for sw in SWITCHES.values()}
 
 
 def switch_signing_input(t):
-    """Same as switch_signing_input() in host/bin/ra-homeline."""
-    return "\n".join([SWITCH_DOMAIN, t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]), t["u"]]).encode()
+    """Same as switch_signing_input() in host/bin/ra-homeline (the domain follows the act)."""
+    return "\n".join([DOMAINS[t["act"]], t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]),
+                      t["u"]]).encode()
 
 
 def sign_switch(key, token):
@@ -44,38 +61,51 @@ def sign_switch(key, token):
 
 
 def cmd_homeline(text, chat_id, user_id):
+    return cmd_switch("homeline", text, chat_id, user_id)
+
+
+def cmd_laptop(text, chat_id, user_id):
+    return cmd_switch("laptop", text, chat_id, user_id)
+
+
+def cmd_switch(command, text, chat_id, user_id):
+    sw = SWITCHES[command]
     parts = text.split()
     mode = parts[1].lower() if len(parts) > 1 else "status"
     if mode not in MODES or len(parts) > 2:
-        return h.telegram_reply(chat_id, USAGE)
+        return h.telegram_reply(chat_id, notice(f"❓ Unknown /{command} option",
+                                                ("Usage", f"/{command} on | off | status")))
+    action, said = sw["action"] + mode, f"/{command} {mode}"
     if not h.CHAT_QUEUE_URL:
         if mode != "status":
-            activity.record("homeline", mode, "failed", None, h.who(user_id), f"/homeline {mode}",
+            activity.record("homeline", action, "failed", None, h.who(user_id), said,
                             {"reason": "Telegram chat isn't set up"})
         return h.telegram_reply(chat_id, notice("⚠️ Telegram chat isn't set up", "The host can't get it."))
     if mode == "status":
         state = h.instance()["State"]["Name"]
         if state == "running":
-            h.send_to_bridge({"homeline_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""})
+            body = {"homeline_status": True, "chat_id": chat_id, "user_id": user_id, "text": ""}
+            if command == "laptop":
+                body["laptop"] = True
+            h.send_to_bridge(body)
             return h.http(200, "ok")  # the bridge answers within seconds
-        return h.telegram_reply(chat_id, notice(TITLE, ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
-                                                "The switch is kept on the host; nothing is opened while it's off."))
+        return h.telegram_reply(chat_id, notice(sw["title"], ("Status", f"unknown ({h.HOST_LABEL} is {state})"),
+                                                sw["stopped"]))
     if not is_owner(user_id):  # the switch is the owner's alone, like every approval
-        activity.record("homeline", mode, "refused", None, h.who(user_id), f"/homeline {mode}",
-                        {"reason": "not the owner"})
-        return h.telegram_reply(chat_id, notice("⛔ Not allowed", "Only the owner can switch the home line."))
+        activity.record("homeline", action, "refused", None, h.who(user_id), said, {"reason": "not the owner"})
+        return h.telegram_reply(chat_id, notice("⛔ Not allowed", f"Only the owner can switch {sw['name']}."))
     key = approval_key()
     if not key or not str(user_id).isdigit():
-        activity.record("homeline", mode, "failed", None, h.who(user_id), f"/homeline {mode}",
+        activity.record("homeline", action, "failed", None, h.who(user_id), said,
                         {"reason": "approvals aren't set up"})
-        return h.telegram_reply(chat_id, notice("❌ Home line not changed",
+        return h.telegram_reply(chat_id, notice(f"❌ {sw['label']} not changed",
                                                 ("Reason", "approvals aren't set up"),
                                                 "Run make email-approval-key on the laptop."))
     now = int(time.time())
-    token = {"v": 1, "act": "switch", "mode": mode, "n": secrets.token_hex(16), "iat": now,
+    token = {"v": 1, "act": sw["act"], "mode": mode, "n": secrets.token_hex(16), "iat": now,
              "exp": now + APPROVAL_TTL, "u": str(user_id)}
     token["sig"] = sign_switch(key, token)
-    activity.record("homeline", mode, "approved", None, h.who(user_id), f"/homeline {mode}")
-    print(f"homeline {mode} by {user_id}")
+    activity.record("homeline", action, "approved", None, h.who(user_id), said)
+    print(f"{command} {mode} by {user_id}")
     note = h.queue_for_bridge({"homeline_approval": token, "chat_id": chat_id, "user_id": user_id, "text": ""})
     return h.telegram_reply(chat_id, note) if note else h.http(200, "ok")  # running: the host confirms

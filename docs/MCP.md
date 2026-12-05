@@ -862,7 +862,11 @@ that block the host's browser even through the home line. It's the last automati
 [setup/laptop-browser.md](setup/laptop-browser.md).
 
 - **Packages**: only the MCP SDK `mcp` **1.30.0** (hash-locked `requirements.txt`); no browser on the host.
-- **Tools** (all allowed once enabled): `laptop_open(url, max_chars)`, `laptop_read(cursor)`, `laptop_links`,
+- **The owner's switch**: `/laptop on | off | status` in Telegram (off by default; only the owner switches it
+  on; kept across deploys in `/var/lib/ra-homeline/laptop-switch.json`). Off: every `laptop_*` tool answers
+  "Laptop browser is switched off by the owner (/laptop on in Telegram)" at once and nothing reaches the Mac.
+  Agents: `sudo ra-homeline --laptop-status`, `sudo ra-homeline --laptop-off` (never on).
+- **Tools** (announced while the server runs; they refuse while the switch is off): `laptop_open(url, max_chars)`, `laptop_read(cursor)`, `laptop_links`,
   `laptop_click(target)`, `laptop_type(selector, text, submit)`, `laptop_screenshot` (the agent tab only, a PNG
   in `/run/ra-mcp/laptop-browser/`), `laptop_close`.
 - **Shared rules**: the URL, field, click and bot-check rules are `host/lib/web_rules.py`, the same module the

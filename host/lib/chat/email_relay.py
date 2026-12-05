@@ -15,8 +15,9 @@ A new GitHub repo the owner approved ({"repo_created": {"id", "owner", "name"}},
 created the repo; nothing to sign: it only names a repo to clone) goes to `sudo -n ra-repo --created`, which
 clones it if it's one of the host's own waiting requests; the bridge sends the owner its outcome line.
 Home-line taps and /homeline on|off ({"homeline_approval": {...}}, signed by the Lambda in their own domains) go to
-`sudo -n ra-homeline --approval`, which replies through the bridge; {"homeline_status": true} (/homeline status,
-host running) to `sudo -n ra-homeline --status`, display only.
+`sudo -n ra-homeline --approval`, which replies through the bridge (/laptop on|off too: "act": "laptop");
+{"homeline_status": true} (/homeline status, host running) to `sudo -n ra-homeline --status`, display only;
+with "laptop": true (/laptop status) to `--laptop-status`.
 """
 
 import json
@@ -98,15 +99,17 @@ def run_homeline_approval(tg, body, runner=subprocess.run):
 
 
 def run_homeline_status(tg, body, runner=subprocess.run):
-    """/homeline status: what root-run ra-homeline reports (read-only)."""
+    """/homeline status or /laptop status ("laptop": true): what root-run ra-homeline reports (read-only)."""
     chat_id = body.get("chat_id")
+    title, name, flag = (("💻 Laptop browser", "the laptop browser", "--laptop-status") if body.get("laptop") is True
+                         else ("🏠 Home line", "the home line", "--status"))
     try:
-        p = runner(["sudo", "-n", RA_HOMELINE, "--status"], input=b"", capture_output=True, timeout=60)
+        p = runner(["sudo", "-n", RA_HOMELINE, flag], input=b"", capture_output=True, timeout=60)
         out = p.stdout.decode("utf-8", "replace").strip()
-        text = (f"🏠 Home line\n{out}" if p.returncode == 0 and out else
-                f"❌ Couldn't read the home line\nReason: {stderr_tail(p, 300)}")
+        text = (f"{title}\n{out}" if p.returncode == 0 and out else
+                f"❌ Couldn't read {name}\nReason: {stderr_tail(p, 300)}")
     except Exception as e:  # noqa: BLE001
-        text = f"❌ Couldn't read the home line\nReason: {e}"
+        text = f"❌ Couldn't read {name}\nReason: {e}"
     if chat_id:
         tg.send(chat_id, text)
 
