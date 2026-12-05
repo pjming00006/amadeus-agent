@@ -95,6 +95,8 @@ class FakeGitHubAPI:
         self.urls = []  # every full URL asked for
         self.app_issues = True  # the App's installation has Issues: Read
         self.no_issues = None  # status (403/404) the issue endpoints answer: the credential lacks Issues: Read
+        self.extra_prs = 0  # PRs listed ahead of the fixture's issues (updated more recently)
+        self.only_prs = False  # the list answers 200 with its PRs only (Pull requests: Read, no Issues: Read)
 
     def reply(self, status, body, headers=None):
         return status, headers or {}, Resp(json.dumps(body).encode())
@@ -210,8 +212,11 @@ class FakeGitHubAPI:
         if self.no_issues:
             return self.reply(self.no_issues, {"message": "Resource not accessible by integration"})
         if p == "/repos/owner/repo/issues":
-            items = [i for i in fixture("issues.json")
-                     if q.get("state", "open") in ("all", i["state"])
+            prs = [{"number": 1000 + n, "state": "open", "title": "pr", "pull_request": {}, "labels": []}
+                   for n in range(self.extra_prs)]
+            items = [i for i in prs + fixture("issues.json")
+                     if (not self.only_prs or "pull_request" in i)
+                     and q.get("state", "open") in ("all", i["state"])
                      and ("labels" not in q or q["labels"] in [x["name"] for x in i["labels"]])]
             per, page = int(q.get("per_page", 30)), int(q.get("page", 1))
             return self.reply(200, items[(page - 1) * per:page * per])
@@ -691,7 +696,7 @@ class IssuesTest(Base):
         self.assertIn("  labels: priority:normal", inside)
         self.assertFalse(any(x.startswith("#9 ") for x in inside))  # the PR is left out
         (q,) = [c[2] for c in self.api.calls if c[1] == "/repos/owner/repo/issues"]
-        self.assertEqual(q, {"state": "open", "per_page": "30", "sort": "updated", "direction": "desc"})
+        self.assertEqual(q, {"state": "open", "per_page": "100", "sort": "updated", "direction": "desc"})
 
     def test_issues_state_and_label(self):
         out = self.ok("issues", "repo", "--state", "all", "--label", "priority:low")
@@ -707,16 +712,35 @@ class IssuesTest(Base):
                 self.assertIn("--label takes one label name", self.refused("issues", "repo", "--label", bad))
         self.assertIn("--limit must be", self.refused("issues", "repo", "--limit", "0"))
 
-    def test_issues_pages_past_prs_to_fill_the_limit(self):
+    def test_issues_reads_full_pages_past_prs(self):
+        def pages():
+            got = [c[2] for c in self.api.calls if c[1] == "/repos/owner/repo/issues"]
+            self.assertTrue(all(q["per_page"] == "100" for q in got))
+            self.api.calls.clear()
+            return [q.get("page", "1") for q in got]
+
         out = self.ok("issues", "repo", "--state", "all", "--limit", "3")
-        pages = [c[2].get("page", "1") for c in self.api.calls if c[1] == "/repos/owner/repo/issues"]
-        self.assertEqual(pages, ["1", "2"])  # the first page had the PR in it
+        self.assertEqual(pages(), ["1"])  # one page, PR and all: that was everything
         self.assertIn("owner/repo: 3 issues, state all", out)
-        self.assertNotIn("More issues", out)  # the second page wasn't full: that was all
-        self.api.calls.clear()
+        self.assertNotIn("may match", out)
         out = self.ok("issues", "repo", "--state", "all", "--limit", "1")
-        self.assertEqual(len([c for c in self.api.calls if c[1] == "/repos/owner/repo/issues"]), 1)
+        self.assertEqual(pages(), ["1"])
         self.assertIn("\nMore issues may match: raise --limit, or filter with --state or --label\n<<<", out)
+        # Far more PRs than 3 x --limit ahead of the issues: still found, on the third page.
+        self.api.extra_prs = 250
+        out = self.ok("issues", "repo", "--state", "all", "--limit", "2")
+        self.assertEqual(pages(), ["1", "2", "3"])
+        self.assertIn("owner/repo: 2 issues, state all", out)
+        self.assertIn("More issues may match: raise --limit", out)
+        # The issues sit past the pages read: said, with the way to reach them.
+        self.api.extra_prs = 300
+        out = self.ok("issues", "repo", "--state", "all", "--limit", "2")
+        self.assertEqual(pages(), ["1", "2", "3"])
+        self.assertIn("owner/repo: 0 issues, state all", out)
+        self.assertIn("\nOnly the 300 most recently updated issues and PRs were read; older issues may match: filter "
+                      "with --state or --label", out)
+        self.assertNotIn("raise --limit", out)
+        self.assertNotIn("may lack Issues: Read", out)  # the App has it
 
     def test_issue(self):
         out = self.ok("issue", "repo", "12")
@@ -767,17 +791,29 @@ class IssuesTest(Base):
         self.assertIn("not found (404): no such PR, issue", err)
 
     def test_app_without_issues_read_says_so(self):
+        # Pull requests: Read lets the list answer 200 with only PRs: refused before any issues request.
         self.api.app_issues = False
-        for status in (403, 404):
-            for argv in (("issues", "repo"), ("issue", "repo", "12"), ("issue", "repo", "404")):
-                with self.subTest(status=status, argv=argv):
-                    self.api.no_issues = status
-                    code, out, err = self.main(*argv)
-                    self.assertEqual(code, 1, err)
-                    self.assertIn("the credential can't read issues: the GitHub App (or the PR token) lacks Issues: "
-                                  "Read", err)
+        self.api.only_prs = True
+        for argv in (("issues", "repo"), ("issue", "repo", "12"), ("issue", "repo", "404")):
+            with self.subTest(argv=argv):
+                self.api.calls.clear()
+                code, out, err = self.main(*argv)
+                self.assertEqual(code, 1, err)
+                self.assertEqual(out, "")
+                self.assertIn("the credential can't read issues: the GitHub App (or the PR token) lacks Issues: "
+                              "Read", err)
+                self.assertFalse([c for c in self.api.calls if "/issues" in c[1]])
         mint = [c for c in self.api.calls if c[0] == "POST"]
         self.assertTrue(mint and all("issues" not in c[4]["permissions"] for c in mint))
+
+    def test_issues_endpoints_refusing_say_so(self):
+        # A 404 on issues/N is a missing issue (the App has the permission); on the list it's the permission.
+        for status, argv in ((403, ("issues", "repo")), (404, ("issues", "repo")), (403, ("issue", "repo", "12"))):
+            with self.subTest(status=status, argv=argv):
+                self.api.no_issues = status
+                code, out, err = self.main(*argv)
+                self.assertEqual(code, 1, err)
+                self.assertIn("lacks Issues: Read", err)
 
     def test_pat_without_issues_read_says_so(self):
         del self.ssm[rg.APP_ID_PARAM]
@@ -785,6 +821,24 @@ class IssuesTest(Base):
         code, out, err = self.main("issue", "repo", "12")
         self.assertEqual(code, 1)
         self.assertIn("lacks Issues: Read", err)
+
+    def test_pat_listing_only_prs_may_lack_issues_read(self):
+        del self.ssm[rg.APP_ID_PARAM]
+        self.api.only_prs = True
+        out = self.ok("issues", "repo")
+        self.assertIn("owner/repo: 0 issues, state open", out)
+        self.assertIn("\nOnly pull requests came back: the PR token may lack Issues: Read", out)
+
+    def test_a_full_timeline_says_it_was_cut(self):
+        real = self.api.issues
+
+        def busy_timeline(p, q):
+            if p.endswith("/timeline"):
+                return self.api.reply(200, fixture("issue-12-timeline.json") + [{"event": "labeled"}] * 100)
+            return real(p, q)
+        self.api.issues = busy_timeline
+        out = self.ok("issue", "repo", "12")
+        self.assertIn("Linked PRs: 3 (from the first 100 timeline events only)\n", out)
 
     def test_timeline_not_readable_is_said_not_fatal(self):
         real = self.api.issues
@@ -948,6 +1002,12 @@ class LimitsAndTraceTest(Base):
         self.main("issues", "repo")
         (e,) = trace_events()
         self.assertEqual((e["action"], e["outcome"], e["meta"]["issues_unreadable"]), ("github.issues", "error", 1))
+
+    def test_app_without_issues_read_is_traced(self):
+        self.api.app_issues = False
+        self.main("issue", "repo", "12")
+        (e,) = trace_events()
+        self.assertEqual((e["action"], e["outcome"], e["meta"]["issues_unreadable"]), ("github.issue", "error", 1))
 
     def test_refused_repo_is_traced_without_the_argument(self):
         self.refused("pr", "evil-name-here/x", "7")
