@@ -4,8 +4,12 @@
   sudo ra-homeline --status          switch, setup, whether the Mac answers, today's uses, waiting approvals
   sudo ra-homeline --off             switch the home line off (anyone may; only the owner switches it on, with
                                      /homeline on in Telegram)
-  ra-homeline --approval < TOKEN     a signed Telegram tap: /homeline on|off, or Approve / Discard under an
-                                     "Open … via the home line?" request (the chat bridge runs this)
+  sudo ra-homeline --laptop-status   the laptop browser's switch, whether the Mac's agent browser answers,
+                                     today's page opens
+  sudo ra-homeline --laptop-off      switch the laptop browser off (anyone may; only the owner switches it on,
+                                     with /laptop on in Telegram)
+  ra-homeline --approval < TOKEN     a signed Telegram tap: /homeline on|off, /laptop on|off, or Approve / Discard
+                                     under an "Open … via the home line?" request (the chat bridge runs this)
   ra-homeline --spool                the browser's outbox: uses -> the owner's activity log, approval requests ->
                                      Telegram, full-browser retries -> trace events
                                      Telegram (root only: systemd/remote-agent-home-line.path runs it)
@@ -26,16 +30,19 @@ exactly that path as root (sudoers). Files:
       derived from the Diffie-Hellman key; this host's Tailscale address; the laptop browser's own token, derived
       the same way), browser.json (what the browser gets, via LoadCredential), laptop-browser.json (what the
       laptop browser gets: the Mac's address, the agent Chrome daemon's port and token), tailscale-auth-key (until the host joined), transfer.json (this host's DH key),
-      pending/ (approval requests), proposed.json (rate slot), switch-nonces.json, homeline.log (audit, JSON
-      lines; its events also go to the owner's activity log)
+      pending/ (approval requests), proposed.json (rate slot), switch-nonces.json, laptop-switch-nonces.json,
+      laptop-today.json (today's laptop page opens, from its outbox), homeline.log (audit, JSON lines; its events
+      also go to the owner's activity log)
   /var/lib/ra-homeline/ (root 0755, files 0644: the browser reads them, nobody else writes them):
-      switch.json {"on", "changed", "by"} (missing = off) and grants.json (approved URLs, single use, 1 hour)
+      switch.json {"on", "changed", "by"} (missing = off), grants.json (approved URLs, single use, 1 hour) and
+      laptop-switch.json (the laptop browser's switch, same shape; laptop_core.SWITCH_FILE reads it)
 
 Policy: the browser (host/mcp/servers/browser/home_line.py, as its own ra-mcp-browser user in its sandbox)
 enforces the budget (2 per conversation, 5 per day) and writes one outbox file per use or approval request; it
 can't write anything here.
 Switching on needs the owner's /homeline on (signed by the wake-bot Lambda in domain SWITCH_DOMAIN, newer than
-the last change, nonce used once). Approving an over-budget URL needs the owner's tap (domain OPEN_DOMAIN, exactly
+the last change, nonce used once); the laptop browser's the same with /laptop on (domain LAPTOP_SWITCH_DOMAIN).
+Approving an over-budget URL needs the owner's tap (domain OPEN_DOMAIN, exactly
 this request's preview). The proxy token is root-only here and in the browser's credential (readable only by
 ra-mcp-browser): neither the agent nor the other MCP servers can reach the Mac's proxy themselves (every ra-mcp@
 unit denies the tailnet; only this drop-in allows the Mac's address, for the browser).
@@ -144,6 +151,7 @@ TZ_NAME = "America/Los_Angeles"
 TAILSCALE = "/usr/bin/tailscale"
 
 SWITCH_DOMAIN = "ra-homeline-switch/v1"
+LAPTOP_SWITCH_DOMAIN = "ra-laptop-switch/v1"
 OPEN_DOMAIN = "ra-homeline-open/v1"
 SETUP_DOMAIN = b"ra-homeline-setup/v1"
 TOKEN_PURPOSE = "home-proxy-token"         # the laptop derives the same (scripts/home-line-setup.sh)
@@ -159,7 +167,13 @@ LAPTOP_DROPIN = "/etc/systemd/system/ra-mcp@laptop-browser.service.d/60-laptop.c
 LAPTOP_SPOOL_NAME = re.compile(r"(call|session)-([0-9a-f]{12})\.json")
 LAPTOP_TOOLS = ("laptop_open", "laptop_read", "laptop_links", "laptop_click", "laptop_type", "laptop_screenshot",
                 "laptop_close")
-LAPTOP_RESULTS = ("ok", "blocked", "refused", "offline", "busy", "error", "not_setup")
+LAPTOP_RESULTS = ("ok", "blocked", "refused", "offline", "busy", "error", "not_setup", "switched_off")
+LAPTOP_SWITCH = "laptop-switch.json"       # in PUBLIC_DIR; laptop_core.SWITCH_FILE
+# Each switch: its token's "act", signing domain, public state file, nonce file, display name, Telegram command.
+SWITCHES = {
+    "switch": (SWITCH_DOMAIN, "switch.json", "switch-nonces.json", "Home line", "/homeline"),
+    "laptop": (LAPTOP_SWITCH_DOMAIN, LAPTOP_SWITCH, "laptop-switch-nonces.json", "Laptop browser", "/laptop"),
+}
 AUTH_LABEL = "tailscale-auth-key"
 ACTIONS = ("approve", "discard")
 REQUEST_TTL = 3600                         # an approval request not tapped by then is dropped
@@ -298,13 +312,13 @@ def load_config():
     return cfg
 
 
-def switch_state():
-    data = read_public("switch.json", {})
+def switch_state(name="switch.json"):
+    data = read_public(name, {})
     return data if isinstance(data, dict) else {}
 
 
-def set_switch(on, changed, by):
-    write_public("switch.json", {"on": bool(on), "changed": int(changed), "by": by})
+def set_switch(on, changed, by, name="switch.json"):
+    write_public(name, {"on": bool(on), "changed": int(changed), "by": by})
 
 
 def reachable(cfg):
@@ -471,22 +485,23 @@ def apply_open(token, now):
 # ---- the switch ----------------------------------------------------------------------------------
 
 def switch_signing_input(t):
-    """Same as switch_signing_input() in the wake bot's homeline.py."""
-    return "\n".join([SWITCH_DOMAIN, t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]), t["u"]]).encode()
+    """Same as switch_signing_input() in the wake bot's homeline.py (the domain follows the act)."""
+    domain = SWITCHES[t["act"]][0]
+    return "\n".join([domain, t["act"], t["mode"], t["n"], str(t["iat"]), str(t["exp"]), t["u"]]).encode()
 
 
 def check_switch_token(token, key, now):
-    shape = {"v": lambda v: v == 1, "act": lambda v: v == "switch", "mode": ("on", "off").__contains__,
+    shape = {"v": lambda v: v == 1, "act": SWITCHES.__contains__, "mode": ("on", "off").__contains__,
              "n": NONCE.fullmatch, "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int,
              "u": approval.USER_ID, "sig": approval.HEX64}
     if not (isinstance(token, dict) and set(token) == set(shape) and all(
             (isinstance(token[k], str) or k in ("v", "iat", "exp")) and ok(token[k]) for k, ok in shape.items())):
-        raise Refused("not a well-formed /homeline command")
+        raise Refused("not a well-formed /homeline or /laptop command")
     want = hmac.new(key, switch_signing_input(token), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(want, token["sig"]):
         raise Refused("the command's signature is wrong (not from the owner's Telegram)")
     if token["exp"] <= now:
-        raise Refused("the command expired; send /homeline again")
+        raise Refused(f"the command expired; send {SWITCHES[token['act']][4]} again")
     if token["exp"] > now + approval.APPROVAL_TTL + 300 or token["iat"] > now + 300:
         raise Refused("the command's times are off")
     return token
@@ -496,16 +511,20 @@ def apply_switch(token, now):
     token = check_switch_token(token, approval.load_approval_key(os.path.join(SECRETS_DIR, "approval.key"),
                                                                   SECRETS_DIR), now)
     on = token["mode"] == "on"
-    trace(f"homeline.{token['mode']}", via="telegram")
+    _, state, nonces, _, command = SWITCHES[token["act"]]
+    trace(f"homeline.{token['mode']}" if token["act"] == "switch" else f"laptop_browser.{token['mode']}",
+          via="telegram")
     with lock():
-        used = read_json(path("switch-nonces.json"), [])
+        used = read_json(path(nonces), [])
         used = used if isinstance(used, list) else []
         if token["n"] in used:
-            raise Refused("this /homeline command was used already")
-        if token["iat"] < switch_state().get("changed", 0):
-            raise Refused("a newer change was made since this command; send /homeline again")
-        write_private(path("switch-nonces.json"), json.dumps((used + [token["n"]])[-100:]))
-        set_switch(on, token["iat"], f"telegram:{token['u']}")
+            raise Refused(f"this {command} command was used already")
+        if token["iat"] < switch_state(state).get("changed", 0):
+            raise Refused(f"a newer change was made since this command; send {command} again")
+        write_private(path(nonces), json.dumps((used + [token["n"]])[-100:]))
+        set_switch(on, token["iat"], f"telegram:{token['u']}", state)
+    if token["act"] == "laptop":
+        return laptop_switched(token, on)
     log_event("switched", action=token["mode"], mode=token["mode"], by_telegram=token["u"],
               subject=f"home line switched {token['mode']}", details={"via": "/homeline"})
     cfg = load_config()
@@ -519,6 +538,32 @@ def apply_switch(token, now):
     else:
         lines.append("The browser uses only this host's AWS address.")
     return "\n".join(lines)
+
+
+def laptop_switched(token, on):
+    log_event("switched", action=f"laptop-{token['mode']}", mode=token["mode"], by_telegram=token["u"],
+              subject=f"laptop browser switched {token['mode']}", details={"via": "/laptop"})
+    lc = laptop_config(load_config())
+    lines = [f"💻 Laptop browser {token['mode']}"]
+    if not on:
+        lines.append("Agents can't use your Mac's agent Chrome; they ask you instead.")
+    elif lc is None:
+        lines.append("⚠️ Not set up yet: see docs/setup/laptop-browser.md (make home-line-setup on the laptop).")
+    else:
+        lines.append("Agents may use your Mac's agent Chrome as the last step for sites that block the host.")
+        if not reachable(lc):
+            lines.append("Mac agent browser: offline right now (Mac asleep, or the daemon isn't running).")
+    return "\n".join(lines)
+
+
+def cmd_laptop_off():
+    with lock():
+        set_switch(False, int(time.time()), os.environ.get("SUDO_USER") or "root", LAPTOP_SWITCH)
+    log_event("switched", actor="agent" if os.environ.get("SUDO_USER") else "owner", action="laptop-off",
+              mode="off", subject="laptop browser switched off (ra-homeline --laptop-off)", details={"via": "cli"})
+    trace("laptop_browser.off", via="cli")
+    return ("Laptop browser off: the laptop_* tools refuse and nothing reaches the Mac. Only the owner can switch "
+            "it on (/laptop on).")
 
 
 def cmd_off():
@@ -706,9 +751,11 @@ def record_laptop(kind, ev, eid):
     if kind == "call":
         tool = ev.get("tool") if ev.get("tool") in LAPTOP_TOOLS else "unknown"
         result = ev.get("outcome") if ev.get("outcome") in LAPTOP_RESULTS else "error"
-        trace_event("laptop_browser.call", "ok" if result == "ok" else "refused" if result in ("refused", "busy")
-                    else "error", tool=tool, domain=site_name(ev.get("domain")), level="laptop", result=result,
-                    reported_by="laptop-browser")
+        trace_event("laptop_browser.call", "ok" if result == "ok" else "refused"
+                    if result in ("refused", "busy", "switched_off") else "error", tool=tool,
+                    domain=site_name(ev.get("domain")), level="laptop", result=result, reported_by="laptop-browser")
+        if tool == "laptop_open" and result in ("ok", "blocked"):
+            count_laptop_open()
         return
     phase = ev.get("phase") if ev.get("phase") in ("start", "end") else None
     if phase is None:
@@ -730,6 +777,22 @@ def record_laptop(kind, ev, eid):
     log_event("laptop-session", actor="agent", ev_outcome="started" if phase == "start" else "done",
               subject=subject, details={"phase": phase, "sites": sites, "reported_by": "laptop-browser", **counts},
               by="laptop-browser", id=sid, phase=phase, sites=sites, **counts)
+
+
+def today():
+    return datetime.datetime.now(zone()).strftime("%Y-%m-%d")
+
+
+def laptop_opens_today():
+    data = read_json(path("laptop-today.json"), {})
+    return data.get("opens", 0) if isinstance(data, dict) and data.get("day") == today() \
+        and type(data.get("opens")) is int else 0
+
+
+def count_laptop_open():
+    """One more page the laptop browser opened today (as it reported: for --laptop-status)."""
+    with lock():
+        write_private(path("laptop-today.json"), json.dumps({"day": today(), "opens": laptop_opens_today() + 1}))
 
 
 def cmd_spool_laptop(base=None, uid=None):
@@ -788,6 +851,22 @@ def cmd_status():
     if waiting:
         lines.append(f"Waiting approvals: {waiting}")
     return "\n".join(lines), {"on": sw.get("on") is True, "set_up": cfg is not None}
+
+
+def cmd_laptop_status():
+    trace("laptop_browser.status")
+    sw = switch_state(LAPTOP_SWITCH)
+    on = sw.get("on") is True
+    when = f" since {moment(sw['changed'])}" if type(sw.get("changed")) is int and sw.get("changed") else ""
+    lines = [f"Switch: {'on' if on else 'off'}{when} (/laptop on | off)"]
+    lc = laptop_config(load_config())
+    if lc is None:
+        lines.append("Set up: no (docs/setup/laptop-browser.md)")
+    else:
+        lines.append(f"Mac agent browser: {'reachable' if reachable(lc) else 'offline'} "
+                     f"(Mac {lc['address']}:{lc['port']})")
+    lines.append(f"Today: {laptop_opens_today()} page opens")
+    return "\n".join(lines), {"on": on, "set_up": lc is not None}
 
 
 # ---- setup (owner, from the laptop over SSM) -----------------------------------------------------
@@ -972,8 +1051,8 @@ def cmd_install():
 
 # ---- main ----------------------------------------------------------------------------------------
 
-USAGE = ("usage: ra-homeline --status | --off | --approval < TOKEN | --spool | --spool-laptop | --transfer-key | "
-         "--setup PEER MAC_IP PORT SEALED|- | --install")
+USAGE = ("usage: ra-homeline --status | --off | --laptop-status | --laptop-off | --approval < TOKEN | --spool | "
+         "--spool-laptop | --transfer-key | --setup PEER MAC_IP PORT SEALED|- | --install")
 
 
 def run(argv, stdin=None):
@@ -982,7 +1061,8 @@ def run(argv, stdin=None):
     if not is_root():
         raise Failed("needs root; run: sudo ra-homeline " + " ".join(argv))
     cmd, args = argv[0], argv[1:]
-    want = {"--status": 0, "--off": 0, "--approval": 0, "--spool": 0, "--spool-laptop": 0, "--transfer-key": 0,
+    want = {"--status": 0, "--off": 0, "--laptop-status": 0, "--laptop-off": 0, "--approval": 0, "--spool": 0,
+            "--spool-laptop": 0, "--transfer-key": 0,
             "--setup": 4,
             "--install": 0}
     if cmd not in want or len(args) != want[cmd]:
@@ -994,6 +1074,10 @@ def run(argv, stdin=None):
         text, _ = cmd_status()
     elif cmd == "--off":
         text = cmd_off()
+    elif cmd == "--laptop-status":
+        text, _ = cmd_laptop_status()
+    elif cmd == "--laptop-off":
+        text = cmd_laptop_off()
     elif cmd == "--spool":
         text, _ = cmd_spool()
     elif cmd == "--spool-laptop":

@@ -32,6 +32,7 @@ MENU = [
     ("overview", "Pinned overview: /overview on | off"),
     ("sendas", "External email From: Bot or Me"),
     ("homeline", "Browser home line: /homeline on | off | status"),
+    ("laptop", "Laptop browser for agents: /laptop on | off | status"),
 ]
 
 HELP = (
@@ -67,7 +68,9 @@ HELP = (
     "/bill  AWS account cost this month, top services, forecast\n"
     "/deploy  show main and ship it with one tap (if enabled)\n"
     "/sendas  send external email as the bot or as you (your registered alias)\n"
-    "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)"
+    "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)\n"
+    "/laptop on | off | status  let agents use the agent Chrome on your Mac for sites that block the host "
+    "(off by default)"
 )
 
 

@@ -773,6 +773,7 @@ class RootBase(unittest.TestCase):
         (self.state / rh.OUTBOX_NAME).mkdir(parents=True)
         for target, value in (("SECRETS_DIR", str(self.dir / "secrets")), ("PUBLIC_DIR", str(self.dir / "public")),
                               ("BROWSER_STATE", str(self.state)), ("DROPIN", str(self.dir / "dropin/60.conf")),
+                              ("LAPTOP_DROPIN", str(self.dir / "ldrop/60.conf")),
                               ("is_root", lambda: True), ("invoke_bot", self.bot),
                               ("browser_uid", lambda: os.getuid()), ("reachable", lambda cfg: False)):
             p = mock.patch.object(rh, target, value)

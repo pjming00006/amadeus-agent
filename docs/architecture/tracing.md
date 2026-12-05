@@ -121,7 +121,8 @@ runner, PR sync/validate, the pre-push guard):
   `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.logs`, `github.compare`
   (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job` (ra-turn); `homeline.on`,
-  `homeline.off`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
+  `homeline.off`, `laptop_browser.on`, `laptop_browser.off` (meta `via`: telegram / cli),
+  `laptop_browser.status`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
   `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event
   `laptop_browser.call` (meta `tool`, `domain`, `level: laptop`, `result`) and `laptop_browser.session` (meta
   `phase`, `sites`, counts; [laptop-browser](laptop-browser.md#tracing-and-the-activity-log)), and per reported
