@@ -33,6 +33,7 @@ import host_config  # same directory
 import idle_stop  # same directory
 from tracing import tracing
 from chat import chat_delivery, dev_chat, unattended_turn
+from peer_keyboard import PEER_BUTTONS
 from chat.telegram_format import notice
 
 SPOOL = pathlib.Path("/srv/agent/mail-turns")
@@ -43,7 +44,6 @@ NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}(?:[0-9a-f]{4}\.peer)?\.json")
 CARD_NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{12}\.card\.json")
 REQUEST = re.compile(r"[0-9a-f]{12}")
 RULE_NAME = re.compile(r"[a-z][a-z0-9-]{0,23}")
-CARD_BUTTONS = (("Process", "p"), ("Later", "h"), ("Ignore", "i"))
 PEER_PROMPT = PROMPT.with_name("peer-mail-turn.md")
 NOTICE_NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}\.notice\.json")
 MSG_ID = re.compile(r"[0-9A-Za-z]{1,64}")
@@ -67,11 +67,13 @@ def group():
 
 
 def private_group(tg, chat, owner):
-    if dev_chat.owner_in(tg, chat, owner, follow_migration=False, cached=False) is not True:
-        return False
     try:
+        if dev_chat.owner_in(tg, chat, owner, follow_migration=False, cached=False) is not True:
+            return False
         result = tg.call("getChatMemberCount", chat_id=int(chat)) or {}
     except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(result, dict):
         return False
     count = result.get("result")
     return result.get("ok") and type(count) is int and count == 2
@@ -205,8 +207,8 @@ def send_notices(bridge, now):
     if not notices and not cards:
         return
     owner = bridge.owner
-    chat = target(bridge.tg, owner)
     for name, text in notices:
+        chat = target(bridge.tg, owner)
         body = notice_text(text, tz)
         if body and json.loads(text).get("group_only") and not group():
             body = None
@@ -215,7 +217,8 @@ def send_notices(bridge, now):
         elif str(chat) == str(owner):
             if bridge.tg.send(owner, body):
                 mark_done(name, now)
-        elif chat_delivery.send(bridge.tg, chat, body, owner, ("mail", name.split(".", 1)[0])).ids:
+        elif chat_delivery.send(bridge.tg, chat, body, owner, ("mail", name.split(".", 1)[0]),
+                                check_migration=private_group).ids:
             mark_done(name, now)
     for name, text in cards:
         try:
@@ -227,9 +230,10 @@ def send_notices(bridge, now):
         if not valid:
             mark_done(name, now)
             continue
-        buttons = [(label, f"peer:{verb}:{rid}:{digest}") for label, verb in CARD_BUTTONS]
+        chat = target(bridge.tg, owner)
+        buttons = [(label, f"peer:{verb}:{rid}:{digest}") for verb, label in PEER_BUTTONS[0]]
         sent = chat_delivery.send(bridge.tg, chat, preview, owner, ("mail", rid), exact=True,
-                                  title=False, buttons=buttons)
+                                  check_migration=private_group, title=False, buttons=buttons)
         if sent.ids:
             mark_done(name, now)
 
@@ -332,7 +336,9 @@ class Run:
     def not_run(self, tg, chat_id, label, reason, *extra, trace=None):
         chat_delivery.send(tg, self.reply_chat(tg, chat_id), notice(label, "❌ Not run", ("Reason", reason), self.emails, *extra,
                                 "The emails are archived in ~/mail/archive/: ask about them in chat."),
-                           self.owner, ("mail", self.emails[1]))
+                           self.owner, ("mail", self.emails[1]), check_migration=private_group)
+
+    check_migration = staticmethod(private_group)
 
     def use_fallback(self, agent, account, trace):
         return dict(trace, fallback=True)

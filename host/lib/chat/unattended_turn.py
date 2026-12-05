@@ -17,12 +17,13 @@ from chat import chat_delivery
 from chat.telegram_format import md_escape
 
 
-def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None, owner=None, what=None):
+def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None, owner=None, what=None,
+         check_migration=None):
     """The labeled reply: bold label, an optional note line, the agent's reply. owner, what: chat_delivery.send's
     fallback (owner None: none). -> chat_delivery.Delivery (ids: the sent message ids, chat_id: where)."""
     head = f"**{md_escape(label)}**" + (f"\n{md_escape(note)}" if note else "")
     return chat_delivery.send(tg, chat_id, f"{head}\n\n{tb.labeled(agent, reply, account)}", owner,
-                              what or ("task", "?"), markdown=True, buttons=buttons)
+                              what or ("task", "?"), check_migration=check_migration, markdown=True, buttons=buttons)
 
 
 def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session, text, reply):
@@ -67,7 +68,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
         return
     reply_chat = run.reply_chat(tg, chat_id) if hasattr(run, "reply_chat") else chat_id
     sent = send(tb, tg, reply_chat, label, note, agent, reply, account, buttons, msg.get("user_id"),
-                (task_kind or "mail", task.get("id")))
+                (task_kind or "mail", task.get("id")), check_migration=getattr(run, "check_migration", None))
     if sent.reason and hasattr(run, "chat_gone"):
         run.chat_gone(sent, trace)  # the stored chat is gone: task_alerts emails the owner
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert

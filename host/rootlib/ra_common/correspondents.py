@@ -9,6 +9,7 @@ agent user). {"v": 1, "correspondents": [entry, ...]}, each entry:
   name            short id: lower-case letters, digits, '-' ("owner", "muse"); /peer off NAME uses it
   role            "owner" (at most one) or "peer"
   address         the one From address it matches, exactly (lower-cased)
+  activated_at    epoch milliseconds when a peer was registered (optional on existing entries)
   signing_domain  the DKIM d= Google must report as dkim=pass for a peer. The owner retains the existing
                   aligned DMARC fallback. Every rule names a verified sender: there is no rule by
                   subject or by domain alone.
@@ -70,6 +71,7 @@ class Entry:
     def __init__(self, d):
         self.name, self.role, self.address = d["name"], d["role"], d["address"]
         self.signing_domain = d["signing_domain"]
+        self.activated_at = d.get("activated_at")
         self.receive, self.send = dict(d["receive"]), dict(d["send"])
 
     @property
@@ -77,8 +79,11 @@ class Entry:
         return self.role == "peer"
 
     def to_json(self):
-        return {"name": self.name, "role": self.role, "address": self.address,
+        data = {"name": self.name, "role": self.role, "address": self.address,
                 "signing_domain": self.signing_domain, "receive": self.receive, "send": self.send}
+        if self.activated_at is not None:
+            data["activated_at"] = self.activated_at
+        return data
 
 
 class Registry:
@@ -144,7 +149,9 @@ def check_entry(d):
     _budget(send["daily_outbound"], f"{name}: daily_outbound")
     if send["approval"] not in APPROVALS or (role == "peer" and send["approval"] != "always"):
         raise ValueError(f"{name}: a peer's send approval is always \"always\" (never on the allowlist)")
-    extra = set(d) - {"name", "role", "address", "signing_domain", "receive", "send"}
+    if "activated_at" in d and (type(d["activated_at"]) is not int or d["activated_at"] < 0 or role != "peer"):
+        raise ValueError(f"{name}: activated_at must be an epoch timestamp in milliseconds for a peer")
+    extra = set(d) - {"name", "role", "address", "signing_domain", "receive", "send", "activated_at"}
     if extra:
         raise ValueError(f"{name}: unknown fields {sorted(extra)}")
     return Entry(d)

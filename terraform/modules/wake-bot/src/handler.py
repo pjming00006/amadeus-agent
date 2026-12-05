@@ -399,6 +399,8 @@ def handle_telegram(event, headers):
         return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
     where, run = COMMANDS.get(command_name(text), (None, None))
     if where == LAMBDA:
+        if run is cmd_peer:
+            return run(text, chat_id, user_id, msg.get("date"), update.get("update_id"))
         return run(text, chat_id, user_id)
     if where == BRIDGE:
         return forward_command(chat_id, user_id, msg, text)
@@ -510,9 +512,9 @@ def cmd_bill(text, chat_id, user_id):
     return telegram_reply(chat_id, bill.report())
 
 
-def cmd_peer(text, chat_id, user_id):
+def cmd_peer(text, chat_id, user_id, date, update_id):
     import email_approval
-    return email_approval.cmd_peer(text, chat_id, user_id)
+    return email_approval.cmd_peer(text, chat_id, user_id, date, update_id)
 
 
 def cmd_sendas(text, chat_id, user_id):

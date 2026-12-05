@@ -78,6 +78,7 @@ import unicodedata
 
 import activity
 import handler as h
+from peer_keyboard import PEER_BUTTONS
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
@@ -375,7 +376,7 @@ def handle_peer_callback(cq, headers):
     return handle_callback(cq, headers, "peer")
 
 
-def cmd_peer(text, chat_id, user_id):
+def cmd_peer(text, chat_id, user_id, date, update_id):
     """Queue a status request or sign a change from the owner."""
     if not is_owner(user_id):
         activity.record("peer", "command", "refused", actor=h.who(user_id), details={"reason": "not_owner"})
@@ -386,15 +387,18 @@ def cmd_peer(text, chat_id, user_id):
         body = {"peer_status": True}
     elif (op in ("off", "on", "resume") and len(words) == 2
           and re.fullmatch(r"[a-z0-9#-]{1,24}", words[1])):
+        if type(date) is not int or date < 0 or type(update_id) is not int or update_id < 0:
+            activity.record("peer", op, "refused", actor=h.who(user_id), details={"reason": "missing_update"})
+            return h.telegram_reply(chat_id, notice("❌ Mail request failed", "Send the command again."))
         key = approval_key()
         if not key:
             activity.record("peer", op, "failed", actor=h.who(user_id), details={"reason": "no_key"})
             return h.telegram_reply(chat_id, notice("❌ Approvals unavailable", "Run make email-approval-key."))
         now = int(time.time())
-        token = {"v": 1, "act": "peer", "op": op, "arg": words[1], "n": secrets.token_hex(16),
-                 "iat": now, "exp": now + APPROVAL_TTL, "u": user_id}
-        signed = "\n".join(["ra-mail-peer-switch/v1", "peer", op, words[1], token["n"], str(now),
-                            str(token["exp"]), user_id]).encode()
+        token = {"v": 2, "act": "peer", "op": op, "arg": words[1], "n": secrets.token_hex(16),
+                 "order": f"{date}:{update_id}", "iat": now, "exp": now + APPROVAL_TTL, "u": user_id}
+        signed = "\n".join(["ra-mail-peer-switch/v2", "peer", op, words[1], token["n"], token["order"],
+                            str(now), str(token["exp"]), user_id]).encode()
         token["sig"] = hmac.new(key, signed, hashlib.sha256).hexdigest()
         body = {"peer_approval": token}
     else:
@@ -428,7 +432,7 @@ def handle_homeline_callback(cq, headers):
 KINDS = {
     "peer": {"re": re.compile(r"peer:([phi]):([0-9a-f]{12}):([0-9a-f]{32})"),
              "actions": {"p": "process", "h": "hold", "i": "ignore"}, "sign": sign_peer,
-             "queue": "peer_approval", "buttons": [[("p", "Process"), ("h", "Later"), ("i", "Ignore")]],
+             "queue": "peer_approval", "buttons": PEER_BUTTONS,
              "results": {"process": "Processing…", "hold": "Keeping for later…", "ignore": "Ignoring…"},
              "not_preview": "This message can't approve processing an email."},
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",

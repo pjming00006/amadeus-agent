@@ -6,9 +6,19 @@
 
 data "archive_file" "bot" {
   type        = "zip"
-  source_dir  = "${path.module}/src"
   output_path = "${path.root}/.build/${var.name}.zip"
-  excludes    = ["__pycache__"]
+
+  dynamic "source" {
+    for_each = merge(
+      { for name in fileset("${path.module}/src", "**") : name => "${path.module}/src/${name}"
+      if !startswith(name, "__pycache__/") },
+      { "peer_keyboard.py" = "${path.module}/../../../host/lib/peer_keyboard.py" },
+    )
+    content {
+      filename = source.key
+      content  = file(source.value)
+    }
+  }
 }
 
 resource "aws_cloudwatch_log_group" "bot" {

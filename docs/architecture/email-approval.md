@@ -162,4 +162,4 @@ posts it without formatting the preview. The Lambda checks the webhook secret, o
 button label and signs the tap in the `ra-mail-peer/v1` domain. Root checks the request and
 preview hashes, expiry, and single use. A Process tap also rechecks the current receive rule,
 off switch and loop pause before it queues a fresh mail turn. `/peer` changes use the
-separate `ra-mail-peer-switch/v1` domain.
+separate `ra-mail-peer-switch/v2` domain and bind the Telegram message time and update ID.
