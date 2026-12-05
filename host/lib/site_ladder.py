@@ -4,7 +4,8 @@ host/skills/web-ladder/SKILL.md): which level last worked for a site, so the nex
 Levels, cheapest and safest first (LEVELS):
   fetch    an API, an MCP server or plain web fetch
   browser  the host's headless browser (the browser MCP server)
-  home     the same browser through the owner's home line (the browser retries a blocked page there itself)
+  fullbrowser  full Chrome headed on a virtual display, on the host (the browser retries a blocked page there itself)
+  home     the browser through the owner's home line (it retries a page blocked in both there itself)
   laptop   the owner's laptop agent Chrome (the laptop-browser MCP server)
   owner    nothing automatic worked: the owner does it (CAPTCHA, login, a block on every level)
 One attempt per level. A result moves the site's start level: "ok" at a level starts there next time; "blocked"
@@ -26,7 +27,7 @@ import urllib.parse
 import host_config
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/site-ladder.json"
-LEVELS = ("fetch", "browser", "home", "laptop", "owner")
+LEVELS = ("fetch", "browser", "fullbrowser", "home", "laptop", "owner")
 RESULTS = ("ok", "blocked", "offline", "failed")
 STALE_DAYS = 60
 MAX_SITES = 500

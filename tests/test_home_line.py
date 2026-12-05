@@ -661,7 +661,7 @@ class HomeSessionTest(unittest.TestCase):
         self.assertIn("isn't reloaded", self.call("read"))
         self.page().title, self.page().text, self.page().status = "Shop", "Page two", 200
         self.assertIn("Page two", self.call("click", "1"))  # opens the link directly
-        self.assertIsNone(self.tab().home_links)
+        self.assertIsNone(self.tab().copy_links)
 
     def test_each_session_asks_with_its_own_key_and_keeps_its_own_copy(self):
         self.client = "A"
@@ -672,7 +672,7 @@ class HomeSessionTest(unittest.TestCase):
         asyncio.run(self._prepare_block())
         self.assertIn("Home line used", self.call("open", "https://www.example.com/other"))
         self.assertEqual(self.line.client, "B")
-        self.assertIsNotNone(self.tab("A").home_links)
+        self.assertIsNotNone(self.tab("A").copy_links)
         self.call("close_tool")  # B's copy goes, A's stays
         self.assertIn("isn't reloaded", self.call("read", "", client="A"))
 

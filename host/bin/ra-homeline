@@ -7,6 +7,7 @@
   ra-homeline --approval < TOKEN     a signed Telegram tap: /homeline on|off, or Approve / Discard under an
                                      "Open … via the home line?" request (the chat bridge runs this)
   ra-homeline --spool                the browser's outbox: uses -> the owner's activity log, approval requests ->
+                                     Telegram, full-browser retries -> trace events
                                      Telegram (root only: systemd/remote-agent-home-line.path runs it)
   ra-homeline --spool-laptop         the laptop browser's outbox: calls -> trace events, sessions -> trace events
                                      + the activity log (root only: systemd/remote-agent-laptop-browser.path)
@@ -171,7 +172,9 @@ MAX_EVENT = 8 * 1024
 MAX_URL = 2048
 HEALTH_TIMEOUT = 1.5
 PER_DAY = 5                                # home_line.PER_DAY (for --status)
-SPOOL_NAME = re.compile(r"(use|request)-([0-9a-f]{12})\.json")
+SPOOL_NAME = re.compile(r"(use|request|full)-([0-9a-f]{12})\.json")
+FULL_RESULTS = ("opened", "blocked", "failed", "busy")  # the browser's full-browser level (full_browser.py)
+BLOCK_KIND = re.compile(r"[a-z0-9-]{1,24}")  # browser_core.BLOCK_KINDS codes (never page text)
 NONCE = re.compile(r"[0-9a-f]{32}")
 TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 # tailscale up: join as tag:ra-host, accept no connections (shields up), keep the host's DNS and routes.
@@ -608,6 +611,19 @@ def record_use(ev, eid):
               by="browser", id=eid, host=host, how=how, result=result, request=req, day_count=count)
 
 
+def record_full(ev, eid):
+    """One full-browser retry the browser reports (its outbox): a trace event with fixed values, counts and the
+    host name only. No activity line: it needs no approval and goes nowhere but this host's address."""
+    def count(k, top):
+        return ev.get(k) if type(ev.get(k)) is int and 0 <= ev.get(k) <= top else None
+    result = ev.get("result") if ev.get("result") in FULL_RESULTS else "failed"
+    kind = ev.get("block_kind") if isinstance(ev.get("block_kind"), str) and BLOCK_KIND.fullmatch(ev["block_kind"]) \
+        else None
+    trace_event("browser.full_browser", "ok" if result == "opened" else "refused" if result == "busy" else "error",
+                level="fullbrowser", domain=site_name(ev.get("host")), result=result, block_kind=kind,
+                load_ms=count("load_ms", 600000), peak_mb=count("peak_mb", 100000), reported_by="browser")
+
+
 def drain_outbox(d, uid, name_re, handle, what):
     """Handle an unprivileged server's outbox d (its user's directory), then empty it: every file goes, handled or
     not. handle(kind, event, id). Returns (handled, dropped)."""
@@ -649,6 +665,8 @@ def cmd_spool(base=None, uid=None):
     def handle(kind, ev, eid):
         if kind == "use":
             record_use(ev, eid)
+        elif kind == "full":
+            record_full(ev, eid)
         else:
             propose(ev.get("url"), eid, time.time())
     handled, dropped = drain_outbox(os.path.join(base or BROWSER_STATE, OUTBOX_NAME),

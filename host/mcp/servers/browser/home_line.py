@@ -23,8 +23,8 @@ decide() checks, in order:
    approval: a new approval request through the outbox (one per URL per
    REQUEST_EVERY, at most REQUESTS_PER_DAY a day): "needs approval".
 
-The outbox (OUTBOX_DIR in the state dir) is how this sandboxed, unprivileged server reaches root: every use and
-every approval request is one small JSON file; a systemd path unit runs `ra-homeline --spool`, which records
+The outbox (OUTBOX_NAME in the state dir) is how this sandboxed, unprivileged server reaches root: every use and
+every approval request is one small JSON file (and every full-browser retry, spool_event); a systemd path unit runs `ra-homeline --spool`, which records
 uses in the owner's activity log and shows requests in Telegram with Approve / Discard.
 
 The page load itself: browser_core starts a second sandbox_net.Proxy whose upstream is connector(): the
@@ -143,6 +143,16 @@ def read_head(sock, limit=8192):
     return int(parts[1]), head.decode("latin-1"), rest
 
 
+def spool_event(state_dir, kind, clock=time.time, **fields):
+    """One small JSON event in the browser's outbox (OUTBOX_NAME in its state dir) for root's ra-homeline --spool:
+    home-line uses and approval requests, and full-browser retries (browser_core). Returns its id."""
+    d = pathlib.Path(state_dir) / OUTBOX_NAME
+    d.mkdir(mode=0o700, exist_ok=True)
+    eid = secrets.token_hex(6)
+    write_atomic(d / f"{kind}-{eid}.json", {"v": 1, "kind": kind, "id": eid, "ts": int(clock()), **fields})
+    return eid
+
+
 class HomeLine:
     """The policy and the Mac connection for one browser server. owner: uid that must own the switch and
     grants files (root; tests: themselves). clock: epoch seconds."""
@@ -240,10 +250,7 @@ class HomeLine:
 
     def spool(self, kind, **fields):
         """One event for root's ra-homeline --spool. Returns its id."""
-        eid = secrets.token_hex(6)
-        write_atomic(self.outbox() / f"{kind}-{eid}.json",
-                     {"v": 1, "kind": kind, "id": eid, "ts": int(self.clock()), **fields})
-        return eid
+        return spool_event(self.state_dir, kind, self.clock, **fields)
 
     # --- the decision ----------------------------------------------------------------------------
 

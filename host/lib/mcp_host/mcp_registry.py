@@ -43,8 +43,9 @@ server.json keys (unknown keys are an error, so typos fail `make validate`):
   downloads     {"<name>": {"arm64": {"url": "https://...zip", "sha256": "..."}, "x64": {...}}}: a
                 pinned zip (e.g. a browser build), sha256-checked, unpacked once per hash into
                 /opt/ra-mcp/downloads/ and linked as {downloads}/<name> (its single top folder dropped)
-  chromium_sandbox  "{downloads}/<name>/<path>": the server runs this Chromium with its own sandbox on (also in
-                args). Install loads an AppArmor profile that lets exactly that binary create user namespaces
+  chromium_sandbox  "{downloads}/<name>/<path>", or a list of them: the server runs this Chromium (each of them)
+                with its own sandbox on (also in args). Install loads an AppArmor profile that lets exactly
+                those binaries create user namespaces
                 (Ubuntu's kernel.apparmor_restrict_unprivileged_userns=1, like Ubuntu's own chrome profile),
                 and the drop-in allows what its namespace sandbox needs and nothing more:
                 RestrictNamespaces=user pid net, SystemCallFilter=chroot seccomp (CHROMIUM_SANDBOX_UNIT)
@@ -320,19 +321,27 @@ def download_specs(entry):
     return out
 
 
-def chromium_sandbox_target(entry):
-    """(download name, path inside it) of a server's "chromium_sandbox", or None; raises RegistryError."""
+def chromium_sandbox_targets(entry):
+    """[(download name, path inside it)] of a server's "chromium_sandbox" (a path or a list of them; [] without
+    one); raises RegistryError."""
     v = entry.get("chromium_sandbox")
     if v is None:
-        return None
-    m = CHROMIUM_SANDBOX_RE.match(v) if isinstance(v, str) else None
-    if not m or ".." in v.split("/"):
-        raise RegistryError("chromium_sandbox: \"{downloads}/<name>/<path to the Chromium executable>\"")
-    if m.group(1) not in (entry.get("downloads") or {}):
-        raise RegistryError(f"chromium_sandbox: no download named {m.group(1)!r}")
-    if v not in (entry.get("args") or []):
-        raise RegistryError("chromium_sandbox: the same path must be in args (the Chromium the server runs)")
-    return m.group(1), m.group(2)
+        return []
+    values = v if isinstance(v, list) and v else [v]
+    out = []
+    for item in values:
+        m = CHROMIUM_SANDBOX_RE.match(item) if isinstance(item, str) else None
+        if not m or ".." in item.split("/"):
+            raise RegistryError("chromium_sandbox: \"{downloads}/<name>/<path to the Chromium executable>\" "
+                                "or a list of them")
+        if m.group(1) not in (entry.get("downloads") or {}):
+            raise RegistryError(f"chromium_sandbox: no download named {m.group(1)!r}")
+        if item not in (entry.get("args") or []):
+            raise RegistryError("chromium_sandbox: the same path must be in args (the Chromium the server runs)")
+        if (m.group(1), m.group(2)) in out:
+            raise RegistryError(f"chromium_sandbox: {item} is listed twice")
+        out.append((m.group(1), m.group(2)))
+    return out
 
 
 def extra_errors(entry, directory, root=RA_ROOT):
@@ -363,7 +372,7 @@ def extra_errors(entry, directory, root=RA_ROOT):
         except RegistryError as e:
             errs.append(str(e))
     try:
-        chromium_sandbox_target(entry)
+        chromium_sandbox_targets(entry)
     except RegistryError as e:
         errs.append(str(e))
     apt = entry.get("apt", [])

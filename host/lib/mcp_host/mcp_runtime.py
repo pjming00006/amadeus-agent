@@ -448,22 +448,19 @@ def ensure_server(server, rt, root=RA_ROOT, home=MCP_HOME):
 
 # --- Chromium's sandbox: an AppArmor userns profile for the pinned binary -------------------------
 
-def chromium_binary(server, home=MCP_HOME):
-    """The real path of a "chromium_sandbox" server's Chromium (under its download's dir), or None."""
-    target = reg.chromium_sandbox_target(server)
-    if target is None:
-        return None
-    name, rel = target
-    return download_dir(downloads_for(server)[name][1], home) / rel
+def chromium_binaries(server, home=MCP_HOME):
+    """The real paths of a "chromium_sandbox" server's Chromiums (under their downloads' dirs); [] without."""
+    dl = downloads_for(server) if server.get("downloads") else {}
+    return [download_dir(dl[name][1], home) / rel for name, rel in reg.chromium_sandbox_targets(server)]
 
 
 def ensure_chromium_profile(server, home=MCP_HOME):
-    """mcp_apparmor.ensure() for a "chromium_sandbox" server's binary (removes the profile without one);
+    """mcp_apparmor.ensure() for a "chromium_sandbox" server's binaries (removes the profile without one);
     True if it changed (the unit then restarts)."""
-    binary = chromium_binary(server, home)
-    if binary is None:
+    binaries = chromium_binaries(server, home)
+    if not binaries:
         return mcp_apparmor.remove(server["name"], log)
-    return mcp_apparmor.ensure(server["name"], binary, write_if_changed, log)
+    return mcp_apparmor.ensure(server["name"], binaries, write_if_changed, log)
 
 
 def unit_text(root=RA_ROOT):

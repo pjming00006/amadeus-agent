@@ -605,7 +605,9 @@ no login, no Google account.
 Our own MCP server (`host/mcp/servers/browser/`: `server.py` declares the tools, `browser_core.py` has the
 logic and the safety rules) gives every agent a **headless Chromium** for public pages that plain fetch
 can't read: prices and stock on JavaScript-heavy shops, pages that render client-side. Read and navigate
-only: no logins, no purchases.
+only: no logins, no purchases. A page the headless browser gets blocked on is retried once in a
+[full browser](#full-browser) (full Chrome on a private virtual display, `full_browser.py`), then, if the owner
+switched it on, via the [home line](#home-line-optional).
 
 - **Packages**: Playwright **1.65.3** (PyPI wheel; its Node driver is inside the wheel) and the MCP SDK
   `mcp` **1.30.0** (`"with"`), hash-locked in `requirements.txt` (31 packages, wheels for arm64 Python
@@ -613,8 +615,11 @@ only: no logins, no purchases.
   arm64 zip from Google's Chrome for Testing bucket, sha256-pinned in `"downloads"` (Playwright's CDN
   serves the same bytes; checked 2026-12-01). `agentctl install` downloads, checks and unpacks it into
   `/opt/ra-mcp/downloads/` and installs its shared libraries and fonts (`"apt"`, including
-  `fonts-wqy-zenhei` for Chinese pages): nothing is fetched at the first tool call. Only arm64 is pinned;
-  an x64 host would need an `x64` entry.
+  `fonts-wqy-zenhei` for Chinese pages): nothing is fetched at the first tool call. The full browser is
+  **full Chrome for Testing**, the same version (`downloads.chrome`, `chrome-linux-arm64.zip`, sha256-pinned,
+  same bytes on both CDNs, checked 2026-12-04; 208 MB download, 412 MB unpacked), with `xvfb`, `xauth`,
+  `fonts-noto-core`, `libgtk-3-0t64` and `libvulkan1` from Ubuntu (about 110 MB with their dependencies).
+  Only arm64 is pinned; an x64 host would need `x64` entries.
 - **Transport**: streamable HTTP by the server itself (`"transport": "http"`, FastMCP), no bridge.
 - **Tools** (all allowed): `browser_open(url, max_chars)` → title + visible text (8,000 characters by
   default, at most 20,000, with a `browser_read` cursor for more; a page keeps at most 300,000),
@@ -631,12 +636,12 @@ only: no logins, no purchases.
 - **At most 3 tabs** (`MAX_CONTEXTS` in `browser_core.py`; memory, see Unit limits). A 4th conversation
   takes the slot of the tab idle longest if it has had no call for **60 s** (that tab's page is closed;
   its next call starts a fresh one); otherwise it gets "The browser is busy: … Try again in a minute or
-  two, or use another source." A tab in the middle of a call is never taken. A short-lived home-line
-  load (below) doesn't count.
+  two, or use another source." A tab in the middle of a call is never taken. A short-lived full-browser or
+  home-line load (below) doesn't count.
 - **Lifecycle**: Chromium starts on the first call. A tab closes after **5 minutes** without calls in its
   conversation (or at `browser_close`); Chromium (with Playwright's driver) stops when the last tab is
   gone. The MCP server itself is ~60 MB while idle. Navigation times out after **30 s**, clicks
-  and typing after 15 s, a whole call after 75 s. A browser crash (e.g. out of memory on a heavy page) is
+  and typing after 15 s, a whole call after 120 s (room for the full-browser and home-line retries). A browser crash (e.g. out of memory on a heavy page) is
   reported and the next call starts a fresh one (a crashed page takes only its own tab; Chromium itself
   going away takes all of them).
 - **Journal**: one line per call, metadata only: `call browser_open session=<tag> outcome=ok|refused|busy|
@@ -685,15 +690,22 @@ only: no logins, no purchases.
 - **Bot checks**: Cloudflare, PerimeterX, DataDome, Imperva, Akamai and Amazon challenge pages, CAPTCHA
   walls, network-policy 403s (Reddit's "blocked by network security"), bare 403 pages (HTTP 403 with under
   300 characters that say 403, Forbidden, Unauthorized or Access denied, or nothing at all) and HTTP 429 are
-  detected and returned as `Blocked by site: <host> …`, not retried on this address. No stealth or
-  anti-detection plugins, no CAPTCHA solving; the user agent is Chrome Headless Shell's own. Expect many big
-  shops to block this host's AWS address; agents then use another source, unless the
-  [home line](#home-line-optional) is on. Why the big bot checks block it anyway, and the options:
+  detected and returned as `Blocked by site: <host> …`. Such a page is retried once in the
+  [full browser](#full-browser), then once via the [home line](#home-line-optional) when that is on; never
+  more. No stealth or anti-detection plugins, nothing spoofed, no CAPTCHA solving; each browser's user agent
+  is its own. Some big sites still block both browsers on this host's AWS address (DataDome, reddit.com);
+  agents then use another source or the laptop browser. Why, and the options:
   [BROWSER-BOT-CHECKS.md](BROWSER-BOT-CHECKS.md).
-- **Unit limits**: `MemoryMax=1536M` (`MemoryHigh=1300M` throttles first; sized for 3 tabs on the 4 GB
-  t4g.medium), `CPUQuota=80%` (of 2 vCPUs), `TasksMax=1024` (Chromium is many threads, and each proxied
+- **Unit limits**: `MemoryMax=2048M` (`MemoryHigh=1800M` throttles first), `CPUQuota=80%` (of 2 vCPUs), `TasksMax=1024` (Chromium is many threads, and each proxied
   connection takes two); Chromium gets `--renderer-process-limit=2` and a 256 MB V8 heap per renderer
   (tabs never share a renderer, so 3 tabs run at least 3). `SystemCallErrorNumber=EPERM` makes a filtered syscall fail instead of killing Chromium.
+  The memory cap, from the 2026-12-04 measurements (PSS, [results](../scripts/browser-experiment/results/REPORT.md)):
+  headless Chromium ~120 MB idle and 225-600 MB with a page; full Chrome ~300 MB idle + Xvfb 15 MB, up to
+  ~1.0 GB on a heavy page (zillow.com); the server's Python and Playwright's drivers ~150 MB. One full-browser
+  page plus one busy headless tab is about 1.8 GB: under the cap, with `MemoryHigh` slowing things down
+  before it. 3 busy headless tabs plus a heavy full-browser page could exceed it; the kernel then kills a
+  Chromium process and the browser reports it as a crash (the next call starts afresh). The host has ~2.5 GB
+  free, and the cap is not a reservation: an idle browser uses ~60 MB.
 - **Two sandboxes**: Chromium's own (below) around each web page, and the systemd unit (its own
   `ra-mcp-browser` user, read-only disk, no `/srv/agent`, private `/tmp`, syscall filter) around the whole server.
 
@@ -711,9 +723,10 @@ namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter
   unit's `NoNewPrivileges=yes` (dropping that would let every process in the unit gain privileges through
   any setuid binary on the host). So: the AppArmor profile, keeping `NoNewPrivileges`.
 - **What install does** (server.json `"chromium_sandbox"`, `lib/mcp_host/mcp_apparmor.py` from `lib/mcp_host/mcp_runtime.py`): when the kernel restricts
-  user namespaces, it writes `/etc/apparmor.d/ra-mcp-browser-chromium` for the binary's real path
-  (`/opt/ra-mcp/downloads/<sha256>/chrome-headless-shell`, root-owned and sha256-pinned) and loads it with
-  `apparmor_parser`. The profile is `flags=(unconfined)` plus `userns`, nothing else, like Ubuntu's
+  user namespaces, it writes `/etc/apparmor.d/ra-mcp-browser-chromium` with one profile per binary's real
+  path (`ra-mcp-browser-chromium` for `/opt/ra-mcp/downloads/<sha256>/chrome-headless-shell`,
+  `ra-mcp-browser-chromium-2` for the full browser's `…/chrome`; root-owned and sha256-pinned) and loads it
+  with `apparmor_parser`. Each profile is `flags=(unconfined)` plus `userns`, nothing else, like Ubuntu's
   `chrome` profile. A new pin rewrites it for the new path (and restarts the unit); a failed load fails that
   server's install.
 - **What the unit loosens**, in the server's drop-in only: `RestrictNamespaces=user pid net` (the template
@@ -721,7 +734,7 @@ namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter
   Chromium 159's sandbox uses (checked with strace): new user, PID and network namespaces for its zygote and
   renderers, `chroot` into an empty directory, and its own seccomp filters. Mount, IPC, UTS and cgroup
   namespaces stay refused, and everything else in the template stays as it is.
-- **Self-check, fails closed**: before every new tab's first page the server reads `/proc` for its own process
+- **Self-check, fails closed**: before every new tab's first page (and every full-browser page) the server reads `/proc` for its own process
   tree (`sandbox_problem()`): every renderer must have a seccomp filter (`Seccomp: 2`) and sit in a PID
   namespace of its own, and no process may carry a sandbox-off flag (`--no-sandbox`, `--no-zygote`,
   `--single-process` …; the server never passes one). Otherwise it closes Chromium (every tab), logs `SANDBOX OFF: …` to
@@ -745,17 +758,62 @@ namespace, chrooted into an empty directory, under Chromium's seccomp-bpf filter
 - **Keep it current**: a renderer bug plus a sandbox escape is the usual Chrome exploit chain, and Chrome
   security releases fix both. Bump the pin soon after one ([Upgrade Playwright and Chromium](#upgrade-playwright-and-chromium)).
 
+### Full browser
+
+Some bot checks react to Chrome Headless Shell itself, not only to the AWS address. So `browser_open` retries a
+page that came back `Blocked by site` **once** in full Chrome for Testing (the same version), headed on a
+private virtual display (`full_browser.py`). Built in, no switch: it is part of the browser's install.
+
+- **Why**: the 2026-12-04 experiment ([scripts/browser-experiment](../scripts/browser-experiment/README.md),
+  [results](../scripts/browser-experiment/results/REPORT.md)) on this host, same pages, same proxy: the headless
+  shell was blocked by zillow.com (PerimeterX 403) and timed out on bestbuy.com (Akamai); headed full Chrome
+  opened both (HTTP 200; bestbuy in 5.9 s). zocdoc.com (DataDome 403) and reddit.com (403) blocked it too:
+  those need the laptop browser. Self-checks: sannysoft 10 failed tests → 2, CreepJS "100% headless" → 33%.
+  Full Chrome in `--headless=new` mode was blocked like the headless shell, so only the headed mode is used.
+- **Order**: headless shell → full browser → home line (when on). Only a `browser_open` navigation that
+  `detect_block()` flags is retried, and only that URL. A headless navigation that times out (30 s) gets the
+  full-browser retry too, since some bot checks stall a headless browser instead of showing a page (bestbuy.com
+  in the experiment); it doesn't go on to the home line. A page blocked again in the full browser (or a busy or
+  failed full browser) goes on to the home line as before; with the home line off, the answer is
+  `Blocked by site: <host> showed … in the headless browser and again in the full browser on this host`.
+- **Same isolation as the headless browser**: inside the same `ra-mcp@browser` unit, as its user; Chromium's
+  own sandbox on (its own AppArmor profile, the same `sandbox_problem()` check before the page, fails closed);
+  every request through a `sandbox_net` filtering proxy of its own (public addresses, ports 80/443), the same
+  request filter, a fresh context (no cookies kept, downloads refused, service workers blocked). The display is
+  a private Xvfb (`:90` or the next free one, in the unit's private `/tmp`), with a random
+  `MIT-MAGIC-COOKIE` in an Xauthority file only the server can read, no TCP and no abstract socket
+  (`-nolisten tcp -nolisten local`). Launch flags are the headless browser's minus `--disable-gpu` (no GPU:
+  Chrome falls back to software WebGL by itself); Chrome's own window size, no emulated viewport.
+- **Honest browser only**: no stealth flags or plugins, nothing spoofed (user agent, WebGL, `navigator`, TLS
+  stay Chrome's own), no CAPTCHA solving, no clicks or waiting games on a challenge.
+- **The copy is read-only, like the home line's** (the same rules or stricter): its text and links are kept
+  (`browser_read`, `browser_links`, `browser_click <number>`, which opens that link with `browser_open`, so
+  headless first again), the page itself is closed right after: no clicks on it, no typing, no screenshots.
+  The load stays on the site asked for (navigations to another host aborted, a page whose redirects went
+  elsewhere dropped). The result starts with the page and ends with `Full browser used: …`. Why read-only:
+  it frees the one full-browser slot at once, and typing or clicking on a page that only opened because the
+  site took it for a real browser is exactly where caution matters most.
+- **Resources**: at most **one** full-browser page at a time. A second blocked page waits up to 20 s for it,
+  then gets `Full browser busy …` (and goes on to the home line). Xvfb and Chrome start with the first blocked
+  page and stop after **5 minutes** without one. Memory: see Unit limits above.
+- **Recorded**: every retry is one metadata-only event (`level: fullbrowser`, the host name, `result` opened /
+  blocked / failed / busy, the block kind as a fixed code, load ms, peak MB of Chrome + Xvfb; never the URL or
+  page text) in the browser's outbox; `remote-agent-home-line.path` runs root's `ra-homeline --spool`, which
+  writes it as the trace action `browser.full_browser`. The journal has one line per retry too
+  (`full browser: result=… kind=… ms=… peak_mb=…`).
+- **Not installed** (a zip or Xvfb missing): the browser logs it once and behaves exactly as without this level.
+
 ### Home line (optional)
 
 Many sites block AWS addresses. With the home line set up and switched on, `browser_open` retries a page
-that came back `Blocked by site` **once** through a small proxy on the owner's Mac, reached over Tailscale,
-so the site sees the owner's home IP. Setup: README, [Browser home line](setup/home-line.md#browser-home-line).
+that came back `Blocked by site` (and was blocked again in the [full browser](#full-browser)) **once** through
+a small proxy on the owner's Mac, reached over Tailscale, so the site sees the owner's home IP. Setup: README, [Browser home line](setup/home-line.md#browser-home-line).
 
 - **What it helps with**: blocks on the AWS address only. Live test 2026-12-02: Cloudflare, DataDome,
   PerimeterX and Reddit's CAPTCHA blocked the page again via the home line, since they react to the
   headless browser itself, not only the IP ([BROWSER-BOT-CHECKS.md](BROWSER-BOT-CHECKS.md)).
 - **Direct first**: only a `browser_open` navigation that `detect_block()` flags is retried, and only that
-  URL. The copy is read-only: its text and links are kept (`browser_read`, `browser_links`,
+  URL, after the full browser. The copy is read-only: its text and links are kept (`browser_read`, `browser_links`,
   `browser_click <number>`, which opens that link directly first), the page itself is closed: no clicks on
   it, no typing, no screenshots. Logins, forms and buying stay refused as everywhere.
 - **Path**: a second `sandbox_net.Proxy` for that one load, with `upstream=` (the only change to
@@ -809,8 +867,9 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](setup/h
 ### Cost and checks
 
 - **Cost**: ~60 MB RAM idle; with a page open about 300-500 MB, plus roughly 150-300 MB per further
-  conversation's tab, for up to 5 minutes (capped at 1.5 GB);
-  disk ~300 MB for the browser + ~150 MB for the Python env + ~40 MB of libraries and fonts; no AWS cost.
+  conversation's tab, for up to 5 minutes; the full browser ~300 MB idle and up to ~1 GB for one page, for up
+  to 5 minutes after a blocked page (capped at 2 GB together); disk ~300 MB for the headless browser + ~412 MB
+  for full Chrome + ~150 MB for the Python env + ~150 MB of libraries, fonts and Xvfb; no AWS cost.
 - **Home line**: no AWS cost (Tailscale's free Personal plan; tailscaled ≈ 30 MB RAM on the host once set up).
 - **Not live-tested yet**: written and tested offline (fake Playwright; the proxy, URL, field, click,
   bot-check and truncation rules), and the MCP tool list was checked over HTTP with the pinned `mcp`. The
@@ -822,6 +881,10 @@ so the site sees the owner's home IP. Setup: README, [Browser home line](setup/h
   (`SANDBOX OFF` or "The browser is off" means it refused: check `sudo aa-status | grep ra-mcp-browser-chromium`
   and the install log). If Chromium dies right away, look for a missing library (add it to
   `"apt"`) or a syscall the filter blocks.
+- **Full browser**: open a page the headless browser is blocked on (e.g. a zillow.com city page) and look for
+  `Full browser used` in the answer; `journalctl -u ra-mcp@browser` shows `full browser started …` and
+  `full browser: result=opened …`, then `full browser stopped` 5 minutes later; `sudo aa-status | grep
+  ra-mcp-browser-chromium-2` lists its profile.
 
 ### Upgrade Playwright and Chromium
 
@@ -833,13 +896,14 @@ steps below.
 **After a Chrome security release** (Chrome for Testing publishes every stable build;
 `https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json` lists the newest):
 
-1. `scripts/chromium-pin.sh <version>` (laptop or host clone): downloads the arm64 Chrome Headless Shell zip from
-   Google's bucket and Playwright's CDN, checks both have the same sha256, and writes the URL and sha256 into
-   `host/mcp/servers/browser/server.json` (`downloads.chromium.arm64`, the only place the version is pinned).
+1. `scripts/chromium-pin.sh <version>` (laptop or host clone): downloads the arm64 Chrome Headless Shell zip and
+   the full Chrome zip from Google's bucket and Playwright's CDN, checks each pair has the same sha256, and writes
+   the URLs and sha256s into `host/mcp/servers/browser/server.json` (`downloads.chromium.arm64` and
+   `downloads.chrome.arm64`, the only places the version is pinned; always the same version).
 2. Put the new version and date in its `source.verified` note and in "Packages" above (a test checks they
    name the same version as the URL).
-3. `make validate`, merge, `/deploy <sha>`: install unpacks the new zip, rewrites the AppArmor profile for its
-   path and restarts `ra-mcp@browser`. Then the checks above, including `its sandbox is on` in the journal.
+3. `make validate`, merge, `/deploy <sha>`: install unpacks the new zips, rewrites the AppArmor profiles for
+   their paths and restarts `ra-mcp@browser`. Then the checks above, including `its sandbox is on` in the journal.
 
 Stay within the major version Playwright pins (its `browsers.json`, below) for a quick fix; a newer major can
 break Playwright's protocol, so move to a newer major together with Playwright:

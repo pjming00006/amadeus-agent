@@ -19,18 +19,16 @@ for _p in (ROOT / "host/lib", ROOT / "host/mcp/servers/browser"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 import browser_core  # noqa: E402
+import web_rules  # noqa: E402  (host/lib: the block regexes; browser_core imports only what it uses)
 
 HIDDEN = {"script", "style", "noscript", "template", "head", "svg"}
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 SIMPLE_RE = re.compile(r"^(?P<tag>[a-z][a-z0-9]*)?(?P<id>#[\w-]+)?(?P<cls>(\.[\w-]+)*)"
                        r"(?:\[(?P<attr>[\w-]+)\*=['\"](?P<val>[^'\"]+)['\"]\])?$", re.I)
 
-# Fixed codes for the results (the MCP's reason text can quote a page title; these never do).
-KINDS = {
-    "Cloudflare bot check": "cloudflare", "PerimeterX bot check": "perimeterx", "DataDome bot check": "datadome",
-    "Imperva bot check": "imperva", "Akamai bot check": "akamai", "Amazon CAPTCHA": "amazon-captcha",
-    "CAPTCHA": "captcha", "rate limit (HTTP 429)": "rate-limit", "block page (HTTP 403)": "bare-403",
-}
+# Fixed codes for the results (the MCP's reason text can quote a page title; these never do): the browser MCP's
+# own, which its full-browser trace events use too.
+KINDS = browser_core.BLOCK_KINDS
 
 
 def parse_selector(sel):
@@ -103,7 +101,7 @@ def html_markers(tags):
 
 
 def matched_phrase(title, text):
-    for rx, s in ((browser_core.BLOCK_TITLE_RE, title), (browser_core.BLOCK_TEXT_RE, (text or "")[:3000])):
+    for rx, s in ((web_rules.BLOCK_TITLE_RE, title), (web_rules.BLOCK_TEXT_RE, (text or "")[:3000])):
         m = rx.search(s or "")
         if m:
             return m.group(0).lower()

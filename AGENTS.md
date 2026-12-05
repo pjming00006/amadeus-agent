@@ -93,7 +93,7 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
 host/lib/web_rules.py       the page safety rules every browser shares (URLs, fields, clicks, bot checks, untrusted
                             page text): the browser server and laptop-browser ("host_lib"), the Mac's agent-browser
                             daemon (copied by its install)
-host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> home -> laptop -> owner; host names,
+host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> fullbrowser -> home -> laptop -> owner; host names,
                             levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)
 host/lib/chat/telegram_reply.py  replied-to/quoted message ("reply_to" from the Lambda's reply_of) -> prompt prefix
@@ -148,19 +148,17 @@ host/lib/task_schedule.py   the host's one schedule expander (at/rate/cron firin
                             Lambda's tasks.py can't be imported here (separate zip), a test keeps them in step
 host/lib/tracing/task_report.py     weekly scheduled-task health email (systemd/remote-agent-task-report.timer, no LLM):
                             expected runs vs the trace files -> ok / failed / missing per task
-host/lib/browser_experiment.py  agent_settings.browser_experiment = "on" (agentctl install): Xvfb, fonts, GTK and a
-                            sha256-pinned full Chrome for Testing + its AppArmor userns profile for
-                            scripts/browser-experiment/ (run.py: headless shell vs full Chrome, headless vs headed);
-                            off removes Chrome and the profile
 host/lib/host_status.py     Telegram /host report (answered by the bridge's fast path)
 host/lib/usage_limits.py    Telegram /usage report (fast path; loads providers/<name>/usage.py lazily)
 host/mcp/servers/<name>/    shared MCP servers, one dir each: server.json (+ package-lock.json / requirements.txt
                             from scripts/mcp-lock.sh; a node server's own Python env: "python" +
                             python-requirements.txt -> {python}); runtimes.json pins Node + the stdio bridge. docs/MCP.md
                             browser/: our own server (server.py + browser_core.py; Playwright + a sha256-pinned
-                            Chrome Headless Shell via "downloads" (scripts/chromium-pin.sh bumps it), its own sandbox
-                            on via "chromium_sandbox" (AppArmor userns profile, checked every start), egress
-                            through lib/sandbox_net.py via "host_lib";
+                            Chrome Headless Shell and full Chrome via "downloads" (scripts/chromium-pin.sh bumps
+                            both), their own sandbox on via "chromium_sandbox" (AppArmor userns profiles, checked
+                            every start), egress through lib/sandbox_net.py via "host_lib";
+                            full_browser.py: the full-browser level, full Chrome headed on a private Xvfb, one
+                            retry of a blocked page (scripts/browser-experiment/: the measurements behind it);
                             home_line.py: budgets + the Mac hop for a blocked page, see host/bin/ra-homeline)
                             google-hotels/server.py: stdlib stand-in for stays' sdist-only `ratelimit`
                             ("omit"), then stays' own stdio server
