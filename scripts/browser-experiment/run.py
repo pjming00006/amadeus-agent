@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Browser experiment: does a genuine full Chromium get through pages that block the browser MCP's Chrome Headless
-Shell? README.md next to this file has the how and the why.
+Shell? README.md next to this file has the how and the why. The answer (2026-12-04, results/REPORT.md) made config
+C the browser MCP's full-browser level (host/mcp/servers/browser/full_browser.py); this stays as a measurement tool.
 
   run.py run [--configs A,B,C] [--pages id,id] [--out results/]   visit every page once per config, write JSON
   run.py report results/*.json [--out results/REPORT.md]         Markdown summary of one or more result files
@@ -13,7 +14,7 @@ Configs:
   B  full Chrome for Testing, same version, headless (Chrome's new headless mode: the only one full Chrome has)
   C  full Chrome headed on a private Xvfb display (1920x1080x24), Chrome's own window size, the host's fonts
   (D = C through the home line is not here: the home line's credential is the browser unit's alone, by design.)
-B and C need agent_settings.browser_experiment = "on" and a deploy (host/lib/browser_experiment.py).
+B and C use the browser MCP's own full Chrome download (server.json downloads.chrome) and its Xvfb.
 
 Honest browser only: no stealth flags or plugins, nothing spoofed (user agent, WebGL, navigator, TLS), no CAPTCHA
 solving, no clicks, no typing, no logins, one visit per page per config, a few seconds between pages, no retries.
@@ -39,7 +40,6 @@ import os
 import pathlib
 import random
 import re
-import secrets
 import shutil
 import subprocess
 import tempfile
@@ -50,7 +50,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import classify  # noqa: E402  (puts host/lib and the browser server's dir on sys.path)
 import browser_core  # noqa: E402
-import browser_experiment  # noqa: E402
+import full_browser  # noqa: E402  (the browser MCP's full-browser level: its Xvfb and memory helpers)
 from mcp_host import mcp_runtime  # noqa: E402
 
 ROOT = classify.ROOT
@@ -60,7 +60,7 @@ PACE_SEC = (4.0, 7.0)  # human pacing between pages
 SELF_CHECK_WAIT_SEC = 6  # self-check pages compute their verdicts in JS after load
 BLOCKED_WAIT_SEC = 10  # one more look at a blocked page after plain waiting (no interaction, no reload)
 SAMPLE_SEC = 0.5
-SCREEN = "1920x1080x24"
+SCREEN = full_browser.SCREEN
 
 PAGES = [
     {"id": "sannysoft", "kind": "self-check", "url": "https://bot.sannysoft.com/"},
@@ -153,103 +153,34 @@ def log(msg):
 
 # --- binaries and the display ----------------------------------------------------------------------
 
-def headless_shell():
-    sha = json.loads(SERVER_JSON.read_text())["downloads"]["chromium"][mcp_runtime.arch()]["sha256"]
-    return mcp_runtime.download_dir(sha) / "chrome-headless-shell"
+def download(name, rel):
+    """A file in one of the browser MCP's pinned downloads (/opt/ra-mcp/downloads/<sha256>/)."""
+    sha = json.loads(SERVER_JSON.read_text())["downloads"][name][mcp_runtime.arch()]["sha256"]
+    return mcp_runtime.download_dir(sha) / rel
 
 
 def binary_for(cfg):
     if cfg["binary"] == "headless-shell":
-        return headless_shell()
-    return browser_experiment.chrome_binary()
+        return download("chromium", "chrome-headless-shell")
+    return download("chrome", "chrome")
 
 
 def unavailable(cfg):
     """Why a config can't run here, or None."""
     exe = binary_for(cfg)
     if not exe.is_file():
-        if cfg["binary"] == "chrome":
-            return ("full Chrome isn't installed: set agent_settings.browser_experiment = \"on\" and deploy "
-                    "(scripts/browser-experiment/README.md)")
         return f"{exe} is missing (is the browser MCP installed?)"
     if cfg["display"] and not (shutil.which("Xvfb") and shutil.which("xauth")):
-        return "Xvfb isn't installed (browser_experiment = \"on\" installs it)"
+        return "Xvfb isn't installed (the browser MCP's install brings it)"
     return None
 
 
-class Xvfb:
-    """A private virtual display: the first free :N from 90, a random MIT cookie (only this run's Chrome gets
-    the Xauthority file), no TCP."""
-
-    def __init__(self, tmp):
-        self.tmp, self.proc, self.display = pathlib.Path(tmp), None, None
-        self.auth = self.tmp / "Xauthority"
-
-    def start(self):
-        self.auth.touch(mode=0o600)
-        for n in range(90, 140):
-            if pathlib.Path(f"/tmp/.X{n}-lock").exists() or pathlib.Path(f"/tmp/.X11-unix/X{n}").exists():
-                continue
-            subprocess.run(["xauth", "-q", "-f", str(self.auth), "add", f":{n}", ".", secrets.token_hex(16)],
-                           check=True)
-            proc = subprocess.Popen(["Xvfb", f":{n}", "-screen", "0", SCREEN, "-nolisten", "tcp",
-                                     "-auth", str(self.auth)],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and proc.poll() is None:
-                if pathlib.Path(f"/tmp/.X11-unix/X{n}").exists():
-                    self.proc, self.display = proc, f":{n}"
-                    return self
-                time.sleep(0.1)
-            proc.kill()
-            proc.wait()
-        raise RuntimeError("Xvfb didn't start on any display from :90 to :139")
-
-    def env(self):
-        return {"DISPLAY": self.display, "XAUTHORITY": str(self.auth)}
-
-    def stop(self):
-        if self.proc is not None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
+Xvfb = full_browser.Xvfb  # a private display: random MIT cookie, no TCP, no abstract socket
 
 
 # --- memory --------------------------------------------------------------------------------------
 
-def descendants(root):
-    children = collections.defaultdict(list)
-    for d in pathlib.Path("/proc").iterdir():
-        if d.name.isdigit():
-            try:
-                ppid = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
-            except (OSError, IndexError, ValueError):
-                continue
-            children[ppid].append(int(d.name))
-    out, todo = [], list(children.get(root, []))
-    while todo:
-        pid = todo.pop()
-        out.append(pid)
-        todo += children.get(pid, [])
-    return out
-
-
-def pss_kb(pid):
-    """A process's proportional memory (kB): shared pages split between the processes that share them, so the
-    sum over Chromium's processes is what it really takes. VmRSS when smaps_rollup can't be read."""
-    try:
-        m = re.search(r"^Pss:\s*(\d+)", pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text(), re.M)
-        if m:
-            return int(m.group(1))
-    except OSError:
-        pass
-    try:
-        m = re.search(r"^VmRSS:\s*(\d+)", pathlib.Path(f"/proc/{pid}/status").read_text(), re.M)
-    except OSError:
-        return 0
-    return int(m.group(1)) if m else 0
+descendants, pss_kb = full_browser.descendants, full_browser.pss_kb
 
 
 def mem_by_group(root):

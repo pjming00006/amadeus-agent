@@ -82,9 +82,10 @@ The rule agents follow is the `web-ladder` skill (`host/skills/web-ladder/SKILL.
 
 1. `fetch`: an API, an MCP server or plain web fetch
 2. `browser`: the host's headless browser
-3. `home`: the same browser via the home line (the browser does this itself, once, within its budget)
-4. `laptop`: the laptop agent Chrome
-5. `owner`: CAPTCHA, login, or blocked everywhere: the owner does it
+3. `fullbrowser`: full Chrome headed on a virtual display, on the host (the browser does this itself, once)
+4. `home`: the browser via the home line (the browser does this itself, once, within its budget)
+5. `laptop`: the laptop agent Chrome
+6. `owner`: CAPTCHA, login, or blocked everywhere: the owner does it
 
 - **One attempt per level**, at a human pace; never a retry of the same level, never a loop.
 - **Per-site memory:** `site-ladder record <domain> <level> ok|blocked|offline|failed` after each attempt;

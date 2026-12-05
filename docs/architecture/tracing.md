@@ -124,7 +124,9 @@ runner, PR sync/validate, the pre-push guard):
   `homeline.off`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
   `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event
   `laptop_browser.call` (meta `tool`, `domain`, `level: laptop`, `result`) and `laptop_browser.session` (meta
-  `phase`, `sites`, counts; [laptop-browser](laptop-browser.md#tracing-and-the-activity-log)) (ra-homeline); `gpu.status`, `gpu.start` (meta `from_state`, `started`,
+  `phase`, `sites`, counts; [laptop-browser](laptop-browser.md#tracing-and-the-activity-log)), and per reported
+  full-browser retry `browser.full_browser` (meta `level: fullbrowser`, `domain`, `result` opened / blocked /
+  failed / busy, `block_kind`, `load_ms`, `peak_mb`; [MCP.md](../MCP.md#full-browser)) (ra-homeline); `gpu.status`, `gpu.start` (meta `from_state`, `started`,
   `result` healthy / starting / timeout / stopped, `waited_s`), `gpu.stop`, `gpu.refresh` (ra-gpu; the bridge's
   own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.

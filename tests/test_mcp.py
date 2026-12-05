@@ -763,7 +763,21 @@ class ChromiumSandboxValidationTest(ValidationTest):
 
     def test_valid(self):
         self.assertEqual(self.server(), [])
-        self.assertEqual(reg.chromium_sandbox_target(self.load()[0]), ("chromium", "chrome-headless-shell"))
+        self.assertEqual(reg.chromium_sandbox_targets(self.load()[0]), [("chromium", "chrome-headless-shell")])
+
+    def test_a_list_of_binaries(self):
+        """The browser runs two Chromiums (headless shell + full Chrome): each in its own download and in args."""
+        both = ["{downloads}/chromium/chrome-headless-shell", "{downloads}/chrome/chrome"]
+        downloads = {"chromium": {"arm64": {"url": "https://dl.example.com/c.zip", "sha256": "a" * 64}},
+                     "chrome": {"arm64": {"url": "https://dl.example.com/f.zip", "sha256": "d" * 64}}}
+        args = ["{files}/server.py", "--chromium", both[0], "--chrome", both[1]]
+        self.assertEqual(self.server(chromium_sandbox=both, downloads=downloads, args=args), [])
+        self.assertEqual(reg.chromium_sandbox_targets(self.load()[0]),
+                         [("chromium", "chrome-headless-shell"), ("chrome", "chrome")])
+        for bad in ([], [both[0], both[0]], [both[0], "{downloads}/chrome/other"], [both[0], 3]):
+            with self.subTest(value=bad):
+                errs = self.server(chromium_sandbox=bad, downloads=downloads, args=args)
+                self.assertTrue(any(e.startswith("chromium_sandbox") for e in errs), errs)
 
     def test_refused(self):
         for value in ("/opt/chrome", "{downloads}/chromium/../../usr/bin/x", "{downloads}/other/chrome",
@@ -943,8 +957,9 @@ class RuntimeTest(TempRoot):
         def run(argv, **kw):
             calls.append(argv)
             if argv[:2] == ["apparmor_parser", "-r"]:
-                name = pathlib.Path(argv[2]).name
-                (base / "profiles").write_text(f"{name} (unconfined)\n")
+                names = [ln.split()[1] for ln in pathlib.Path(argv[2]).read_text().splitlines()
+                         if ln.startswith("profile ")]
+                (base / "profiles").write_text("".join(f"{n} (unconfined)\n" for n in names))
             return subprocess.CompletedProcess(argv, 0, "", "")
         patches = [mock.patch.object(mcp_apparmor, "APPARMOR_DIR", base / "aa"),
                    mock.patch.object(mcp_apparmor, "USERNS_RESTRICTED", base / "restrict"),
@@ -976,6 +991,33 @@ class RuntimeTest(TempRoot):
         self.assertTrue(rt.ensure_chromium_profile(self.own_code_server(), self.mcp_home))
         self.assertFalse((aa / "ra-mcp-web-chromium").exists())
         self.assertEqual(calls[-1], ["apparmor_parser", "-R", str(aa / "ra-mcp-web-chromium")])
+
+    def test_one_profile_file_for_two_binaries(self):
+        s = self.sandboxed_server()
+        d = self.root / "mcp/servers/web"
+        data = json.loads((d / "server.json").read_text())
+        data["downloads"]["chrome"] = {"arm64": {"url": "https://dl.example.com/f.zip", "sha256": "e" * 64}}
+        data["args"] += ["--chrome", "{downloads}/chrome/chrome"]
+        data["chromium_sandbox"] = ["{downloads}/chromium/shell", "{downloads}/chrome/chrome"]
+        (d / "server.json").write_text(json.dumps(data))
+        s = next(x for x in self.load() if x["name"] == "web")
+        aa, calls = self.apparmor()
+        shell = rt.download_dir("b" * 64, self.mcp_home) / "shell"
+        chrome = rt.download_dir("e" * 64, self.mcp_home) / "chrome"
+        for b in (shell, chrome):
+            b.parent.mkdir(parents=True)
+            b.write_bytes(b"ELF")
+        with mock.patch.object(rt, "arch", lambda: "arm64"):
+            self.assertTrue(rt.ensure_chromium_profile(s, self.mcp_home))
+            text = (aa / "ra-mcp-web-chromium").read_text()
+            self.assertIn(f"profile ra-mcp-web-chromium {shell} flags=(unconfined) {{\n  userns,\n}}", text)
+            self.assertIn(f"profile ra-mcp-web-chromium-2 {chrome} flags=(unconfined) {{\n  userns,\n}}", text)
+            self.assertEqual(text.count("profile "), 2)
+            self.assertFalse(rt.ensure_chromium_profile(s, self.mcp_home))  # both loaded: nothing to do
+            self.assertEqual(len(calls), 1)
+        chrome.unlink()
+        with mock.patch.object(rt, "arch", lambda: "arm64"), self.assertRaisesRegex(RuntimeError, "not in the download"):
+            rt.ensure_chromium_profile(s, self.mcp_home)
 
     def test_chromium_profile_not_needed_without_the_restriction(self):
         s = self.sandboxed_server()
