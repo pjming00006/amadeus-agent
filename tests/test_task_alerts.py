@@ -43,7 +43,7 @@ class AlertTest(unittest.TestCase):
             (task_alerts, "ALERTS", d / "task-alerts.json"), (task_alerts, "REGISTRY", d / "tasks-seen.json"),
             (task_alerts, "send_email", lambda s, b: self.emails.append((s, b))),
             (task_alerts, "list_tasks", lambda: self.listed),
-            (chat_delivery, "report", lambda what, chat, reason: self.reports.append((what, chat, reason))),
+            (chat_delivery, "report", lambda what, chat, reason, sent_to=None: self.reports.append((what, chat, reason))),
         ]
         self.reports = []
         for mod, k, v in patches:

@@ -297,7 +297,7 @@ class TasksTest(unittest.TestCase):
         tasks.set_state(tid, "ENABLED")
         self.bot_api({-1009: self.MIGRATED, -1001234: self.SUPER})
         out, events = self.gone(tid, reason="Bad Request: group chat was upgraded to a supergroup chat")
-        self.assertEqual(out, {"ok": True, "id": tid, "moved_to": "-1001234"})
+        self.assertEqual(out, {"ok": True, "id": tid, "moved_to": "-1001234", "moved": [tid]})
         s = self.sched.schedules[tid]
         task = json.loads(s["Target"]["Input"])["scheduled_task"]
         self.assertEqual((task["chat_id"], task["chat_title"], task["prompt"]),
@@ -307,6 +307,66 @@ class TasksTest(unittest.TestCase):
         self.assertEqual((ev["source"], ev["action"], ev["outcome"], ev["actor"], ev["request_id"], ev["subject"]),
                          ("task", "move_chat", "done", "system", tid, "Group digest"))
         self.assertEqual((ev["details"]["chat"], ev["details"]["to"]), ("-1009", "-1001234"))
+
+    def chat_of(self, tid):
+        return json.loads(self.sched.schedules[tid]["Target"]["Input"])["scheduled_task"]["chat_id"]
+
+    def test_a_migration_reported_on_delivery_moves_every_task_of_the_old_chat(self):
+        # 2026-12-04: only the reporting task moved; the group's other tasks each lost a result first.
+        self.bot_api({-1009: self.TRIP, -1005: {"ok": True, "result": {"id": -1005, "type": "group", "title": "x"}}})
+        reporter = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Digest")["id"]
+        sibling = self.create(chat_id="-1009", schedule="cron(0 18 * * ? *)", summary="Evening")["id"]
+        later = self.create(chat_id="-1009", at="2026-11-30 09:00", summary="One time")["id"]
+        with unittest.mock.patch.object(tasks, "owner_in", lambda chat_id: True):
+            elsewhere = self.create(chat_id="-1005", schedule="cron(0 8 * * ? *)", summary="Other group")["id"]
+        mine = self.create(schedule="cron(0 7 * * ? *)", summary="Private")["id"]
+        self.bot_api({-1009: self.MIGRATED, -1001234: self.SUPER})
+        out, events = self.gone(reporter, reason="Bad Request: group chat was upgraded to a supergroup chat")
+        self.assertEqual((out["moved_to"], sorted(out["moved"])), ("-1001234", sorted([reporter, sibling, later])))
+        self.assertEqual([self.chat_of(t) for t in (reporter, sibling, later, elsewhere, mine)],
+                         [-1001234, -1001234, -1001234, -1005, 7])
+        got = {e["request_id"]: (e["action"], e["outcome"], e["actor"], e["details"]["chat"], e["details"]["to"],
+                                 e["details"].get("reported_by")) for e in events}
+        self.assertEqual(got, {reporter: ("move_chat", "done", "system", "-1009", "-1001234", None),
+                               sibling: ("move_chat", "done", "system", "-1009", "-1001234", reporter),
+                               later: ("move_chat", "done", "system", "-1009", "-1001234", reporter)},
+                         "one move_chat event per task")
+
+    def test_a_deleted_one_time_task_still_moves_its_chats_tasks(self):
+        self.bot_api({-1009: self.TRIP})
+        left = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Digest")["id"]
+        self.bot_api({-1009: self.MIGRATED, -1001234: self.SUPER})
+        tasks.activity.RECORDED.clear()
+        out = tasks.handle_request({"action": "chat_gone", "kind": "task", "id": "tf234", "chat_id": "-1009",
+                                    "reason": "Bad Request: group chat was upgraded to a supergroup chat",
+                                    "sent_to": "-1001234"})  # fired and deleted by the Scheduler
+        events = list(tasks.activity.RECORDED)
+        self.assertEqual(out, {"ok": True, "id": "tf234", "confirmed": True, "moved_to": "-1001234", "moved": [left]})
+        self.assertEqual(self.chat_of(left), -1001234)
+        self.assertEqual([(e["request_id"], e["action"], e["outcome"]) for e in events],
+                         [(left, "move_chat", "done"), ("tf234", "deliver", "failed")])
+        self.assertEqual((events[1]["details"]["to"], events[1]["details"]["sent_to"]), ("-1001234", "-1001234"))
+        # a dev-chat or failed-job report on that chat moves them the same way
+        self.bot_api({-1009: self.TRIP})
+        again = self.create(chat_id="-1009", schedule="cron(0 10 * * ? *)", summary="Again")["id"]
+        self.bot_api({-1009: self.MIGRATED, -1001234: self.SUPER})
+        out, _ = self.gone("migrated", kind="devchat")
+        self.assertEqual((out["moved"], self.chat_of(again)), ([again], -1001234))
+
+    def test_an_unconfirmed_migration_moves_nothing(self):
+        self.bot_api({-1009: self.TRIP})
+        a = self.create(chat_id="-1009", schedule="cron(0 9 ? * MON-FRI *)", summary="Digest")["id"]
+        b = self.create(chat_id="-1009", schedule="cron(0 18 * * ? *)", summary="Evening")["id"]
+        before = {t: dict(self.sched.schedules[t]) for t in (a, b)}
+        # the host says "migrated", but Telegram's getChat still answers for the group (and getChatMember too)
+        out, events = self.gone(a, reason="Bad Request: group chat was upgraded to a supergroup chat")
+        self.assertEqual((out["confirmed"], "moved" in out), (False, False))
+        # Telegram refuses, but names no new id
+        self.bot_api({-1009: {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"}})
+        out2, events2 = self.gone(a, reason="Bad Request: group chat was upgraded to a supergroup chat")
+        self.assertEqual((out2["confirmed"], "moved" in out2), (True, False))
+        self.assertEqual({t: self.sched.schedules[t] for t in (a, b)}, before)
+        self.assertEqual([e["action"] for e in events + events2], ["deliver", "deliver"])
 
     def test_a_gone_chat_is_recorded_and_nothing_changes(self):
         self.bot_api({-1009: self.TRIP})

@@ -368,7 +368,7 @@ class ActiveTest(Base):
                     env=dict(ORIGIN, RA_CHAT_ID=GROUP, RA_CONV_ID="0a0b0c0d"))
         self.record("repo", "discard", "discarded", "aa11bb22cc33")
         reports = []
-        with mock.patch("chat.chat_delivery.report", lambda what, chat, reason: reports.append((what, chat, reason))):
+        with mock.patch("chat.chat_delivery.report", lambda what, chat, reason, sent_to=None: reports.append((what, chat, reason))):
             self.tick()
             self.work_once()
         self.assertEqual([s["chat_id"] for s in self.tg.sent], [GROUP, OWNER])
