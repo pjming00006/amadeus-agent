@@ -41,7 +41,8 @@ class LadderTest(Base):
     def test_climb_and_come_back_down(self):
         self.assertEqual(sl.start("zocdoc.com"), ("fetch", None))
         self.assertEqual(sl.record("zocdoc.com", "fetch", "blocked", now=1000), "browser")
-        self.assertEqual(sl.record("zocdoc.com", "browser", "blocked", now=1001), "home")
+        self.assertEqual(sl.record("zocdoc.com", "browser", "blocked", now=1001), "fullbrowser")
+        self.assertEqual(sl.record("zocdoc.com", "fullbrowser", "blocked", now=1001), "home")
         self.assertEqual(sl.record("zocdoc.com", "home", "offline", now=1002), "home")  # offline changes nothing
         self.assertEqual(sl.record("zocdoc.com", "home", "blocked", now=1003), "laptop")
         self.assertEqual(sl.record("zocdoc.com", "laptop", "ok", now=1004), "laptop")
@@ -54,7 +55,7 @@ class LadderTest(Base):
 
     def test_stale_records_start_over(self):
         sl.record("reddit.com", "browser", "blocked", now=0)
-        self.assertEqual(sl.start("reddit.com", now=sl.STALE_DAYS * DAY - 1)[0], "home")
+        self.assertEqual(sl.start("reddit.com", now=sl.STALE_DAYS * DAY - 1)[0], "fullbrowser")
         self.assertEqual(sl.start("reddit.com", now=sl.STALE_DAYS * DAY + 1), ("fetch", None))
 
     def test_bad_levels_and_results(self):
@@ -88,9 +89,9 @@ class CliTest(Base):
     def test_cli_and_its_events(self):
         code, out, _ = self.run_cli("record", "https://www.zocdoc.com/search?q=secret", "browser", "blocked")
         self.assertEqual(code, 0)
-        self.assertIn("zocdoc.com: browser blocked recorded; next time start at home", out)
+        self.assertIn("zocdoc.com: browser blocked recorded; next time start at fullbrowser", out)
         code, out, _ = self.run_cli("get", "zocdoc.com")
-        self.assertIn("start at home", out)
+        self.assertIn("start at fullbrowser", out)
         self.assertEqual(self.run_cli("record", "zocdoc.com", "warp", "ok")[0], 2)
         self.assertEqual(self.run_cli("nope")[0], 2)
         code, out, _ = self.run_cli("forget", "zocdoc.com")
@@ -100,7 +101,7 @@ class CliTest(Base):
                          [("site_ladder.record", "ok"), ("site_ladder.get", "ok"), ("site_ladder.record", "refused"),
                           ("site_ladder.usage", "refused"), ("site_ladder.forget", "ok")])
         self.assertEqual(ev[-5]["meta"], {"domain": "zocdoc.com", "level": "browser", "result": "blocked",
-                                         "start": "home"})
+                                         "start": "fullbrowser"})
         self.assertNotIn("secret", json.dumps(ev))
 
 

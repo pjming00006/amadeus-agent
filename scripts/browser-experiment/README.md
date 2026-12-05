@@ -1,12 +1,23 @@
 # Browser experiment: headless shell vs full Chrome
 
-A measured experiment, not a feature. Question: does a genuine full Chromium on the host (headless, or headed on a
-virtual display) get through sites that block the browser MCP's Chrome Headless Shell? The answer decides whether a
-"full browser on the host" level goes between "home line" and "laptop agent Chrome" in the fallback ladder.
-Background: [BROWSER-BOT-CHECKS.md](../../docs/BROWSER-BOT-CHECKS.md) (option 2) and
-[MCP.md, Browser](../../docs/MCP.md#browser).
+A historical record, plus the runner as a measurement tool. Question (2026-12-04): does a genuine full Chromium on
+the host (headless, or headed on a virtual display) get through sites that block the browser MCP's Chrome Headless
+Shell? Background: [BROWSER-BOT-CHECKS.md](../../docs/BROWSER-BOT-CHECKS.md) (option 2).
 
-Results so far: [results/REPORT.md](results/REPORT.md) (config A only; B and C need the install below).
+## Outcome
+
+Results: [results/REPORT.md](results/REPORT.md) (configs A, B and C, run 2026-12-05 00:16 UTC on the host;
+`results/2026-12-05-0016-ABC.json`; the earlier A-only run is `results/2026-12-04-2255-A.json`).
+
+- **A** (headless shell): zocdoc DataDome 403, reddit 403, zillow PerimeterX 403, bestbuy timed out, costco ok.
+- **B** (full Chrome, `--headless=new`): the same blocks as A.
+- **C** (full Chrome headed on Xvfb): zillow and bestbuy opened, costco ok; zocdoc and reddit still blocked.
+
+So C became the browser MCP's built-in [full browser](../../docs/MCP.md#full-browser) level
+(`host/mcp/servers/browser/full_browser.py`): a page the headless shell gets blocked on is retried once in C,
+before the home line. Its full Chrome and Xvfb are now part of the browser's own install; the
+`agent_settings.browser_experiment` switch and its separate install (`/opt/ra-browser-experiment`, AppArmor profile
+`ra-mcp-browser-experiment-chromium`) are gone (`agentctl install` deletes the leftovers).
 
 ## Configs
 
@@ -47,61 +58,29 @@ what the MCP would report as `Blocked by site`.
 
 The list is `PAGES` in [run.py](run.py).
 
-## Run A now (nothing to install)
+## Run it again
 
-On the host, as the agent, from a clone of this repo:
+On the host, as the agent, from a clone of this repo (the browser MCP's install brings everything: both
+Chromiums, Xvfb, fonts):
 
 ```bash
 PY="$(ls -d /opt/ra-mcp/servers/browser/*/venv | head -1)/bin/python"
-$PY -I scripts/browser-experiment/run.py run --configs A
+$PY -I scripts/browser-experiment/run.py run --configs A,B,C
+$PY -I scripts/browser-experiment/run.py report scripts/browser-experiment/results/<file>.json \
+  --out scripts/browser-experiment/results/REPORT.md
 ```
 
 It writes `results/<UTC time>-<configs that ran>.json` and one metadata-only trace action event
 (`browser_experiment.run`: counts only; not in the analytics warehouse, which takes only the listed agent families).
-About 2 minutes per config.
-
-## Turn on B and C
-
-What `agent_settings.browser_experiment = "on"` installs (`host/lib/browser_experiment.py`, from `agentctl install`):
-
-- Ubuntu packages: `xvfb`, `xauth`, `fonts-noto-core`, `libgtk-3-0t64`, `libvulkan1`, with their dependencies
-  (Mesa, GTK and icon themes): about 110 MB of disk.
-- Full Chrome for Testing 159.0.8154.6 for linux-arm64, sha256-pinned
-  (`4a9ea5f9…ce38`, the same bytes on Google's bucket and Playwright's CDN, checked 2026-12-04): a 208 MB download,
-  412 MB unpacked in `/opt/ra-browser-experiment/downloads/<sha256 prefix>/`.
-- An AppArmor profile `ra-mcp-browser-experiment-chromium` (`flags=(unconfined)` + `userns` for that one binary,
-  like the browser MCP's), so Chrome's own sandbox works under Ubuntu's user-namespace restriction.
-
-Nothing runs until you start the runner: no service, no timer. The runner starts Xvfb (with a random
-`MIT-MAGIC-COOKIE`, no TCP) and Chrome as the agent user and stops both at the end. RAM only while it runs: config A
-used about 120 MB idle and 225 to 580 MB per page (PSS); expect full Chrome to use more, plus a few MB for Xvfb.
-Close other heavy work first; the host has about 2.5 GB free.
-
-Steps:
-
-1. In `terraform/envs/prod/terraform.tfvars`, `agent_settings`: `browser_experiment = "on"`.
-2. `make deploy` from the laptop (applies the setting; the first install downloads 208 MB).
-3. On the host (`make shell`, or ask the agent), run all three configs one after another:
-   ```bash
-   cd ~/workspace/remote-agent
-   PY="$(ls -d /opt/ra-mcp/servers/browser/*/venv | head -1)/bin/python"
-   $PY -I scripts/browser-experiment/run.py run --configs A,B,C
-   $PY -I scripts/browser-experiment/run.py report scripts/browser-experiment/results/*-ABC.json \
-     --out scripts/browser-experiment/results/REPORT.md
-   ```
-   Check: `python3 -I host/lib/browser_experiment.py status` prints `"installed": true` and the Chrome path.
-
-## Remove it
-
-1. `browser_experiment = "off"` (or delete the line) and `make deploy`: the Chrome directory and the AppArmor
-   profile are deleted.
-2. The Ubuntu packages stay (other software may share them). To remove them too, on the host:
-   `sudo apt-get remove --autoremove xvfb fonts-noto-core libgtk-3-0t64 libvulkan1` (`xauth` was there before).
+About 2 minutes per config. It runs as the agent user, outside the browser's unit (so no home line: D above).
+RAM only while it runs: up to ~1 GB for C on a heavy page. Close other heavy work first; the host has about
+2.5 GB free.
 
 ## Files
 
-- `run.py`: the runner (`run`, `report`).
-- `classify.py`: page HTML -> blocked or not, with the browser MCP's own markers and `detect_block()`.
+- `run.py`: the runner (`run`, `report`). Its Xvfb and memory helpers are the browser MCP's (`full_browser.py`).
+- `classify.py`: page HTML -> blocked or not, with the browser MCP's own markers, `detect_block()` and block kind
+  codes, and the block regexes from `host/lib/web_rules.py`.
 - `results/`: the result JSON files and `REPORT.md`.
 - Tests: `tests/test_browser_experiment.py` (classifier on fixture HTML in `tests/fixtures/browser_experiment/`,
-  the report, the install switch). No network.
+  the report, the committed results). No network.

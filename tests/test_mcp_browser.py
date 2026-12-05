@@ -1052,13 +1052,17 @@ class ServerJsonTest(unittest.TestCase):
         self.assertEqual((s["runtime"], s["transport"], s["bin"]), ("python", "http", "python"))
         self.assertEqual(s["args"][0], "{files}/server.py")
         self.assertIn("{downloads}/chromium/chrome-headless-shell", s["args"])
-        self.assertEqual(s["chromium_sandbox"], "{downloads}/chromium/chrome-headless-shell")  # its own sandbox on
+        self.assertIn("{downloads}/chrome/chrome", s["args"])  # the full-browser level
+        self.assertEqual(s["chromium_sandbox"], ["{downloads}/chromium/chrome-headless-shell",
+                                                 "{downloads}/chrome/chrome"])  # both with their own sandbox
         self.assertIn("{outbox}", s["args"])
         self.assertEqual(s["host_lib"], ["sandbox_net.py", "web_rules.py"])
         self.assertIn("arm64", s["downloads"]["chromium"])
         self.assertTrue(s["outbox"])
-        self.assertEqual(s["memory_max"], "1536M")  # MAX_CONTEXTS tabs (t4g.medium)
-        self.assertEqual(s["unit"]["MemoryHigh"], "1300M")
+        # one full-browser page (~1.0 GB peak) + one busy headless tab (~0.6 GB) + drivers (t4g.medium)
+        self.assertEqual(s["memory_max"], "2048M")
+        self.assertEqual(s["unit"]["MemoryHigh"], "1800M")
+        self.assertTrue({"xvfb", "xauth", "fonts-noto-core", "libgtk-3-0t64", "libvulkan1"} <= set(s["apt"]))
         self.assertEqual(core.MAX_CONTEXTS, 3)
         self.assertIn("CPUQuota", s["unit"])
         for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fc00::/7"):
@@ -1079,6 +1083,13 @@ class ServerJsonTest(unittest.TestCase):
         version = re.search(r"/(\d+\.\d+\.\d+\.\d+)/linux-arm64/chrome-headless-shell-linux-arm64\.zip$", url).group(1)
         self.assertIn(version, data["source"]["verified"])
         self.assertIn(f"Chrome Headless Shell {version}", (ROOT / "docs/MCP.md").read_text())
+        # full Chrome (the full-browser level) is always the same version, pinned by the same script
+        full = data["downloads"]["chrome"]["arm64"]["url"]
+        self.assertTrue(full.endswith(f"/{version}/linux-arm64/chrome-linux-arm64.zip"), full)
+        self.assertRegex(data["downloads"]["chrome"]["arm64"]["sha256"], r"^[0-9a-f]{64}$")
+        pin = (ROOT / "scripts/chromium-pin.sh").read_text()
+        self.assertIn("pin chromium chrome-headless-shell-linux-arm64.zip", pin)
+        self.assertIn("pin chrome chrome-linux-arm64.zip", pin)
 
     def test_tool_descriptions_say_untrusted(self):
         text = (BROWSER_DIR / "server.py").read_text()

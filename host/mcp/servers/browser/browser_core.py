@@ -35,13 +35,19 @@ Safety, in layers:
 - field_refusal() / click_refusal(): no typing into password, card or login fields, no clicks on
   buy/checkout/sign-in controls, no submitting a form that asks for a password or card.
 - Everything a page says is returned between random boundary markers, labeled untrusted.
-- detect_block(): bot checks (Cloudflare, CAPTCHAs, network-policy and bare 403s) come back as "blocked by site". Not
-  retried on this host's address; with the home line set up and on (home_line.py), browser_open may load that
-  one page once more through the owner's Mac, within its budgets, and says so (_via_home_line). The copy is
-  read-only: its text and links are kept, the live page isn't (no clicks on it, no typing, no screenshots).
-  That load stays on the asked site (same_site()): navigations to another host are aborted, and a page whose
-  redirects went elsewhere is dropped, so a site can't steer the owner's home connection to the home's own
-  devices (the Mac's proxy refuses those addresses too, laptop/home-proxy/home_proxy.py).
+- detect_block(): bot checks (Cloudflare, CAPTCHAs, network-policy and bare 403s) come back as "blocked by site".
+  browser_open then retries that one page, in this order, each at most once (_retry_blocked; a headless
+  navigation that timed out, as some bot checks stall a headless browser, gets step 1 only):
+  1. the full browser (full_browser.py, when installed): full Chrome headed on a private Xvfb display, on this
+     host's address, one page at a time, with the same proxy, request filter and sandbox check (_via_full_browser);
+  2. if that is blocked too, busy or failed: the home line, when set up and on (home_line.py), through the
+     owner's Mac within its budgets (_via_home_line).
+  Each says so in its result. Both copies are read-only: their text and links are kept, the live page isn't (no
+  clicks on it, no typing, no screenshots). Their load stays on the asked site (same_site()): navigations to
+  another host are aborted, and a page whose redirects went elsewhere is dropped, so a site can't steer the
+  owner's home connection to the home's own devices (the Mac's proxy refuses those addresses too,
+  laptop/home-proxy/home_proxy.py). Each full-browser retry is one metadata-only event for root (spool: level,
+  result, block kind, load ms, peak MB, host name), which ra-homeline --spool turns into a trace action event.
 
 Stdlib only (Playwright is passed in: Browser(launcher=...)).
 """
@@ -71,7 +77,7 @@ from web_rules import (  # noqa: F401  (shared rules, host/lib/web_rules.py; tes
 PAGE_TIMEOUT_MS = 30_000  # navigation
 ACTION_TIMEOUT_MS = 15_000  # clicks, typing, screenshots
 SETTLE_MS = 4_000  # best-effort wait for JS rendering after a load (network idle)
-TOOL_TIMEOUT_SEC = 75  # a whole tool call, whatever hangs
+TOOL_TIMEOUT_SEC = 120  # a whole tool call, whatever hangs (headless + full browser + home line loads: ~35 s each)
 IDLE_CLOSE_SEC = 300  # a tab closes after this long without a call (Chromium stops with the last one)
 IDLE_POLL_SEC = 30
 MAX_SCREENSHOTS = 20  # per session; older ones are deleted
@@ -123,9 +129,41 @@ def log(msg):
     print(f"[browser] {sandbox_net.printable(msg, 500)}", file=sys.stderr, flush=True)
 
 
-HOME_VIEW_ONLY = ("This page was opened once via the home line; only its text and links were kept (browser_read, "
-                  "browser_links, or browser_click with a link number, which opens that link directly). Open "
-                  "another URL to do more.")
+VIA_HOME, VIA_FULL = "the home line", "the full browser"
+SLOW = object()  # browser_open's headless navigation timed out
+SLOW_MESSAGE = f"The page didn't load within {PAGE_TIMEOUT_MS // 1000} seconds."
+VIEW_ONLY = ("This page was opened once via {via}; only its text and links were kept (browser_read, "
+             "browser_links, or browser_click with a link number, which opens that link directly). Open "
+             "another URL to do more.")
+FULL_USED = ("Full browser used: the headless browser didn't get this page, so it was opened once in a full "
+             "Chrome on this host (same address and rules; no bot check was solved or worked around). Only its "
+             "text and links were kept. Tell the owner if it matters which browser got the page.")
+FULL_BUSY = "Full browser busy (another conversation's page is using it), so it wasn't tried."
+
+# detect_block()'s reasons -> fixed codes for traces and the experiment's results (a reason can quote a page
+# title; these never do). Anything else is "block-page" (a generic challenge or block page).
+BLOCK_KINDS = {
+    "Cloudflare bot check": "cloudflare", "PerimeterX bot check": "perimeterx", "DataDome bot check": "datadome",
+    "Imperva bot check": "imperva", "Akamai bot check": "akamai", "Amazon CAPTCHA": "amazon-captcha",
+    "CAPTCHA": "captcha", "rate limit (HTTP 429)": "rate-limit", "block page (HTTP 403)": "bare-403",
+}
+
+
+def block_kind(reason):
+    return (BLOCK_KINDS.get(reason) or "block-page") if reason else None
+
+
+async def stop_sampler(sampler):
+    """A full_browser.Sampler's peak (kB), or None without one."""
+    return await sampler.stop() if sampler is not None else None
+
+
+def blocked_full_message(url, reason, timed_out=False):
+    host = urllib.parse.urlsplit(url).hostname or url
+    first = (f"didn't load in the headless browser within {PAGE_TIMEOUT_MS // 1000} seconds and showed a {reason}"
+             if timed_out else f"showed a {reason} in the headless browser and again")
+    return (f"{BLOCKED_PREFIX} {host} {first} in the full browser on this host. Not worked around. Try another "
+            "source: web search, the site's own API or feed, or a different site.")
 
 
 # --- Chromium's sandbox -----------------------------------------------------------------------
@@ -253,7 +291,7 @@ class Browser:
 
     def __init__(self, chromium, outbox, launcher=default_launcher, proxy_starter=start_proxy,
                  clock=time.monotonic, resolver=resolve_refusal, home_line=None, home_proxy_starter=start_home_proxy,
-                 sandbox_check=None):
+                 sandbox_check=None, full=None, spool=None):
         self.chromium = chromium
         # sandbox_problem() for this process's tree; tests pass their own.
         self.sandbox_check = sandbox_check or (lambda: sandbox_problem(os.getpid()))
@@ -264,6 +302,8 @@ class Browser:
         self.resolver = resolver
         self.home_line = home_line  # home_line.HomeLine, or None when it isn't set up
         self.home_proxy_starter = home_proxy_starter
+        self.full = full  # full_browser.FullBrowser, or None (not wired up)
+        self.spool = spool or (lambda kind, **fields: None)  # home_line.spool_event for this unit's state dir
         self.start_lock = asyncio.Lock()  # Chromium start/stop and the tabs dict; taken after a tab's lock, never before
         self.tabs = {}  # MCP session key -> Tab
         self.pw = self.browser = self.proxy = self.home = None
@@ -491,7 +531,8 @@ class Tab:
         self.adopt_popups = False
         self.refusals = collections.deque(maxlen=20)
         self.busy_mark = 0  # the proxy's busy count when this tool call started
-        self.home_links = None  # the current page came via the home line: its kept links (no live page)
+        self.copy_links = None  # the current page is a kept copy (home line, full browser): its links, no live page
+        self.copy_via = None  # VIA_HOME | VIA_FULL
         self.typed = {}  # (page url, field) -> texts typed there, for split_card()
 
     # lifecycle
@@ -526,7 +567,7 @@ class Tab:
         if self.proxy is not None:
             self.proxy.stop()
         self.context = self.page = self.proxy = None
-        self.snap, self.links, self.home_links, self.typed = None, {}, None, {}
+        self.snap, self.links, self.copy_links, self.copy_via, self.typed = None, {}, None, None, {}
 
     async def _route(self, route):
         req = route.request
@@ -541,17 +582,17 @@ class Tab:
         else:
             await route.continue_()
 
-    async def _home_route(self, route, asked):
-        """The home-line context's route handler: _route's rules, and no navigation off the asked site
-        (links, scripts, meta refresh, frames). HTTP redirects don't come through here (Playwright routes only
-        a redirect chain's first request): _load_via_home_line checks those afterwards."""
+    async def _copy_route(self, route, asked, label):
+        """A copy's (home line, full browser) route handler: _route's rules, and no navigation off the asked
+        site (links, scripts, meta refresh, frames). HTTP redirects don't come through here (Playwright routes
+        only a redirect chain's first request): _load_copy checks those afterwards."""
         req = route.request
         try:
             leaves = req.is_navigation_request() and not same_site(asked, req.url)
         except Exception:  # noqa: BLE001 (a malformed URL: refuse it)
             leaves = True
         if leaves:
-            self.refusals.append(f"{req.method} {req.url[:200]}: another host than the page asked for (home line)")
+            self.refusals.append(f"{req.method} {req.url[:200]}: another host than the page asked for ({label})")
             await route.abort("blockedbyclient")
             return
         await self._route(route)
@@ -622,7 +663,7 @@ class Tab:
             raise Refused(f"Refused: {why}")
         page = await self.ensure()
         self.refusals.clear()
-        self.home_links, self.typed = None, {}
+        self.copy_links, self.copy_via, self.typed = None, None, {}
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
         except Exception as e:  # noqa: BLE001
@@ -633,15 +674,92 @@ class Tab:
                 raise Refused(f"The page was blocked: it (or a redirect) leads to a private, local or "
                               f"non-web address.{self._blocked_note()}") from None
             if "Timeout" in msg:
-                raise Refused(f"The page didn't load within {PAGE_TIMEOUT_MS // 1000} seconds.") from None
-            if "ERR_ABORTED" in msg or "Download" in msg:
+                resp = SLOW
+            elif "ERR_ABORTED" in msg or "Download" in msg:
                 raise Refused("The page didn't open (downloads are disabled; it may be a file, not a page).") from None
-            raise
+            else:
+                raise
+        if resp is SLOW:  # some bot checks stall a headless browser instead of showing a page: the full browser once
+            out = await self._via_full_browser(url, SLOW_MESSAGE, max_chars)
+            if out.startswith(UNTRUSTED):
+                return out
+            raise Refused(out)
         await self._settle()
         out = await self._show(resp.status if resp is not None else None, max_chars)
-        if self.owner.home_line is not None and out.startswith(BLOCKED_PREFIX):
-            return await self._via_home_line(url, out, max_chars)
+        if out.startswith(BLOCKED_PREFIX):
+            return await self._retry_blocked(url, out, max_chars)
         return out
+
+    async def _retry_blocked(self, url, blocked, max_chars):
+        """A page the headless shell got blocked on: the full browser once, then (blocked again, busy or failed)
+        the home line once. Each level adds its own line to the answer."""
+        full = await self._via_full_browser(url, blocked, max_chars)
+        if full.startswith(UNTRUSTED):  # opened
+            return full
+        if self.owner.home_line is not None:
+            return await self._via_home_line(url, full, max_chars)
+        return full
+
+    # the full browser (full_browser.py): full Chrome headed on Xvfb, on this host
+
+    async def _via_full_browser(self, url, blocked, max_chars):
+        """The page opened once in the full browser (rendered copy), or the blocked answer with what happened."""
+        fb = self.owner.full
+        if fb is None:
+            return blocked
+        why = fb.unavailable()
+        if why:
+            fb.note_unavailable(why)
+            return blocked
+        host = urllib.parse.urlsplit(url).hostname or ""
+        if not await fb.acquire():
+            self._trace_full(host, "busy")
+            return f"{blocked}\n{FULL_BUSY}"
+        log(f"full browser: open of {host} (session {self.tag})")
+        sampler = None
+        try:
+            started = self.owner.clock()
+            try:
+                browser = await fb.ensure()
+                sampler = fb.start_sampler()
+                proxy = self.owner.proxy_starter(self.refusals, PROXY_CONNECTIONS)
+                snap, links, block = await self._load_copy(browser, proxy, url, VIA_FULL, fb.CONTEXT_OPTIONS,
+                                                           check_sandbox=True, wait_until=fb.WAIT_UNTIL)
+            except Refused as e:
+                if str(e).startswith("The browser is off"):  # Chromium's sandbox: everything stopped
+                    await fb.stop()
+                    self._trace_full(host, "failed", peak=await stop_sampler(sampler))
+                    raise
+                self._trace_full(host, "failed", peak=await stop_sampler(sampler))
+                return f"{blocked}\nFull browser tried but failed: {e}. Not retried again."
+            except Exception as e:  # noqa: BLE001 (Chrome didn't start, the load failed or timed out)
+                if fb.browser is not None and not fb.connected():
+                    await fb.stop()
+                self._trace_full(host, "failed", peak=await stop_sampler(sampler))
+                return (f"{blocked}\nFull browser tried but failed: "
+                        f"{clean_line(str(e).split(chr(10), 1)[0], 200)}. Not retried again.")
+            ms = int((self.owner.clock() - started) * 1000)
+            peak = await stop_sampler(sampler)
+        finally:
+            if sampler is not None and sampler.task is not None:  # the call was cancelled (TOOL_TIMEOUT_SEC)
+                sampler.task.cancel()
+            fb.release()
+        if block:
+            self._trace_full(host, "blocked", block_kind(block), ms, peak)
+            return blocked_full_message(snap.url, block, timed_out=blocked is SLOW_MESSAGE)
+        self._trace_full(host, "opened", None, ms, peak)
+        self.copy_links, self.copy_via, self.links = links, VIA_FULL, {}
+        return render(snap, 0, max_chars, FULL_USED)
+
+    def _trace_full(self, host, result, kind=None, ms=None, peak=None):
+        """One metadata-only event for root (ra-homeline --spool -> trace action browser.full_browser)."""
+        try:
+            self.owner.spool("full", level="fullbrowser", host=host[:253], result=result, block_kind=kind,
+                             load_ms=ms, peak_mb=round(peak / 1024) if peak else None)
+        except OSError as e:
+            log(f"full browser: event not written: {e}")
+        log(f"full browser: result={result} kind={kind} ms={ms} peak_mb={round(peak / 1024) if peak else None} "
+            f"(session {self.tag})")
 
     # the home line (home_line.py): one more try of a blocked page through the owner's Mac
 
@@ -655,7 +773,8 @@ class Tab:
         log(f"home line: {decision.how} open of {urllib.parse.urlsplit(url).hostname} (session {self.tag})")
         try:
             await asyncio.to_thread(hl.open_session)
-            snap, links, block = await self._load_via_home_line(url)
+            proxy = self.owner.home_proxy_starter(self.refusals, hl.connector())
+            snap, links, block = await self._load_copy(self.owner.browser, proxy, url, VIA_HOME, CONTEXT_OPTIONS)
         except Exception as e:  # noqa: BLE001 (the Mac refused, went away, or the load failed)
             await asyncio.to_thread(hl.finish, url, decision, "failed")
             return (f"{blocked}\nHome line tried ({decision.how}) but failed: "
@@ -664,23 +783,31 @@ class Tab:
             await asyncio.to_thread(hl.finish, url, decision, "blocked")
             return blocked_twice_message(snap.url, block, decision.used_note())
         await asyncio.to_thread(hl.finish, url, decision, "opened")
-        self.home_links, self.links = links, {}
+        self.copy_links, self.copy_via, self.links = links, VIA_HOME, {}
         return render(snap, 0, max_chars, decision.used_note())
 
-    async def _load_via_home_line(self, url):
-        """(snapshot, links, block reason) of url loaded in a fresh context whose proxy goes through the Mac.
-        The context is closed again: only the text and links stay (in this tab). It isn't one of the
-        MAX_CONTEXTS: it lives only during this call."""
-        proxy, port, creds = self.owner.home_proxy_starter(self.refusals, self.owner.home_line.connector())
+    # a kept copy: one load in a fresh context, closed again (home line, full browser)
+
+    async def _load_copy(self, browser, proxy, url, label, options, check_sandbox=False,
+                         wait_until="domcontentloaded"):
+        """(snapshot, links, block reason) of url loaded in a fresh context of browser through proxy (start_proxy's
+        (proxy, port, credentials)). The context is closed again: only the text and links stay (in this tab). It
+        isn't one of the MAX_CONTEXTS: it lives only during this call. check_sandbox: Chromium's sandbox check
+        before the page loads (a browser this tab's own context didn't check). wait_until: Playwright's goto
+        event (the full browser waits for "load", as the experiment did: a challenge script may let the page
+        through before then)."""
+        proxy, port, creds = proxy
         context = None
         try:
-            context = await self.owner.browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
-                                                           **CONTEXT_OPTIONS)
+            context = await browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds}, **options)
             limits(context)
-            await context.route("**/*", lambda route: self._home_route(route, url))
+            await context.route("**/*", lambda route: self._copy_route(route, url, label))
             page = await context.new_page()
             context.on("page", lambda p: p is page or asyncio.get_running_loop().create_task(p.close()))
-            resp = await page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
+            if check_sandbox:
+                async with self.owner.start_lock:
+                    await self.owner.check_sandbox(page)
+            resp = await page.goto(url, wait_until=wait_until, timeout=PAGE_TIMEOUT_MS)
             try:
                 await page.wait_for_load_state("networkidle", timeout=SETTLE_MS)
             except Exception:  # noqa: BLE001 (busy pages never go idle)
@@ -689,7 +816,7 @@ class Tab:
             elsewhere = [u for u in [*redirect_chain(resp), snap.url] if not same_site(url, u)]
             if elsewhere:
                 host = urllib.parse.urlsplit(elsewhere[0]).hostname or elsewhere[0]
-                raise Refused(f"it redirected to another host ({clean_line(host, 100)}), which the home line "
+                raise Refused(f"it redirected to another host ({clean_line(host, 100)}), which {label} "
                               "doesn't follow; the page was dropped")
             block = detect_block(snap.status, snap.title, snap.text, markers)
             links = [] if block else await page.evaluate(LINKS_JS, MAX_LINKS)
@@ -699,7 +826,7 @@ class Tab:
                 try:
                     await context.close()
                 except Exception as e:  # noqa: BLE001
-                    log(f"closing the home-line context: {e}")
+                    log(f"closing the {label} context: {e}")
             proxy.stop()
 
     def _need_page(self):
@@ -709,8 +836,8 @@ class Tab:
 
     async def read(self, cursor="", max_chars=CHUNK):
         self._need_page()
-        if not str(cursor or "").strip() and self.home_links is not None and self.snap is not None:
-            return render(self.snap, 0, max_chars, "The copy opened via the home line (it isn't reloaded).")
+        if not str(cursor or "").strip() and self.copy_links is not None and self.snap is not None:
+            return render(self.snap, 0, max_chars, f"The copy opened via {self.copy_via} (it isn't reloaded).")
         if not str(cursor or "").strip():
             return await self._show(self.snap.status if self.snap else None, max_chars,
                                     "Fresh copy of the current page (it may have changed since it loaded).")
@@ -722,8 +849,8 @@ class Tab:
     async def list_links(self, max_links=150):
         page = self._need_page()
         n = max(1, min(MAX_LINKS, int(max_links or 150)))
-        if self.home_links is not None and self.snap is not None:
-            links = self.home_links[:n]
+        if self.copy_links is not None and self.snap is not None:
+            links = self.copy_links[:n]
             self.links = {int(i): href for i, _text, href in links}
             return render_links(self.snap.url, links, secrets.token_hex(4))
         links = await page.evaluate(LINKS_JS, n)
@@ -745,9 +872,9 @@ class Tab:
         target = str(target or "").strip()
         if not target:
             raise Refused("Give a link number from browser_links or a CSS selector.")
-        if self.home_links is not None:
+        if self.copy_links is not None:
             if not (target.isdigit() and int(target) in self.links):
-                raise Refused(HOME_VIEW_ONLY)
+                raise Refused(VIEW_ONLY.format(via=self.copy_via))
             why = click_refusal({"href": self.links[int(target)]})
             if why:
                 raise Refused(f"Not clicking link [{target}]: {why}.")
@@ -784,8 +911,8 @@ class Tab:
 
     async def type(self, selector, text, submit=False, max_chars=CHUNK):
         page = self._need_page()
-        if self.home_links is not None:
-            raise Refused(HOME_VIEW_ONLY)
+        if self.copy_links is not None:
+            raise Refused(VIEW_ONLY.format(via=self.copy_via))
         selector, text = str(selector or "").strip(), str(text or "")
         if not selector or len(selector) > 500:
             raise Refused("Give a CSS selector for the search box or filter field.")
@@ -816,8 +943,8 @@ class Tab:
 
     async def screenshot(self, full_page=False):
         page = self._need_page()
-        if self.home_links is not None:
-            raise Refused(HOME_VIEW_ONLY)
+        if self.copy_links is not None:
+            raise Refused(VIEW_ONLY.format(via=self.copy_via))
         outbox = self.owner.outbox
         outbox.mkdir(parents=True, exist_ok=True)
         path = outbox / f"browser-{self.tag}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}.png"
