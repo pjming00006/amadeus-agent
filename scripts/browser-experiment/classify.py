@@ -26,12 +26,9 @@ VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "met
 SIMPLE_RE = re.compile(r"^(?P<tag>[a-z][a-z0-9]*)?(?P<id>#[\w-]+)?(?P<cls>(\.[\w-]+)*)"
                        r"(?:\[(?P<attr>[\w-]+)\*=['\"](?P<val>[^'\"]+)['\"]\])?$", re.I)
 
-# Fixed codes for the results (the MCP's reason text can quote a page title; these never do).
-KINDS = {
-    "Cloudflare bot check": "cloudflare", "PerimeterX bot check": "perimeterx", "DataDome bot check": "datadome",
-    "Imperva bot check": "imperva", "Akamai bot check": "akamai", "Amazon CAPTCHA": "amazon-captcha",
-    "CAPTCHA": "captcha", "rate limit (HTTP 429)": "rate-limit", "block page (HTTP 403)": "bare-403",
-}
+# Fixed codes for the results (the MCP's reason text can quote a page title; these never do): the browser MCP's
+# own, which its full-browser trace events use too.
+KINDS = browser_core.BLOCK_KINDS
 
 
 def parse_selector(sel):

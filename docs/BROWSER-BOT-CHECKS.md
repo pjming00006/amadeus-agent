@@ -4,7 +4,9 @@ Why the browser MCP server (`host/mcp/servers/browser/`) gets `Blocked by site` 
 through the [home line](MCP.md#home-line-optional), and what could help, within the browser's rules:
 read-only public pages, never log in, never buy, no CAPTCHA solving, and no way around a block except the
 home line (no mirrors, caches or other proxies). This is an assessment, nothing here is built yet unless it
-says so.
+says so. Built since: option 2 (full Chrome, headed under Xvfb) is the browser's
+[full browser](MCP.md#full-browser) level (2026-12-05), and option 3 is the
+[laptop browser](MCP.md#laptop-browser-optional-off-by-default).
 
 ## What the live test showed (2026-12-02)
 
@@ -50,17 +52,26 @@ Honest consistency (timezone `America/Los_Angeles` to match the home line, `Acce
 `en-US` locale) is not disguise, but alone it won't change the outcome for these five sites. Not
 implemented in this PR: the gain is too small to justify touching the browser's fingerprint policy.
 
-### 2. Full (headed) Chromium on the host
+### 2. Full (headed) Chromium on the host (done)
 
 Run full Chrome instead of Chrome Headless Shell, headed under Xvfb or with `--headless=new`.
 
-- **Per site:** removes the most obvious headless signals; Cloudflare more often passes, the others mostly
-  still block (CDP, no GPU, datacenter or single-request behavior). Without the home line the AWS address
-  still blocks most of them.
-- **Effort:** medium: a different pinned download, Xvfb or more libraries, a new seccomp check.
-- **Concerns:** a bigger attack surface inside the same sandbox; same terms concerns as option 1.
-- **Cost:** no AWS cost, but full Chrome needs ~150-250 MB more RAM per page, which is tight on the
-  t4g.medium (4 GB) next to the agent CLIs; it may need the browser unit's 1.5 GB memory cap raised.
+**Measured 2026-12-04** on this host ([scripts/browser-experiment](../scripts/browser-experiment/README.md),
+[results](../scripts/browser-experiment/results/REPORT.md)): the same Chrome 159 three ways, same pages, same
+filtering proxy, honest browser only (no stealth flags, nothing spoofed, no CAPTCHA solving), one visit each.
+
+- **A, Chrome Headless Shell** (the browser until then): zocdoc.com DataDome 403, reddit.com 403, zillow.com
+  PerimeterX 403, bestbuy.com timed out after 30 s, costco.com opened. sannysoft: 10 failed tests; CreepJS:
+  100% headless. Idle 120 MB.
+- **B, full Chrome `--headless=new`**: the same blocks as A. sannysoft: 5 failed. Idle 218 MB.
+- **C, full Chrome headed on Xvfb (1920x1080)**: **zillow.com and bestbuy.com opened** (HTTP 200; bestbuy in
+  5.9 s), costco.com opened; zocdoc.com (DataDome 403) and reddit.com (403) still blocked. sannysoft: 2 failed;
+  CreepJS: 33% headless. Idle 300 MB + Xvfb 15 MB; peak ~1.0 GB on zillow.
+
+**Done:** C is the browser's [full browser](MCP.md#full-browser) level: a page the headless shell gets blocked
+on is retried once in C, on the host's address, before the home line. Same unit, user, sandbox, proxy and
+refusals as the headless browser; one page at a time; started on demand and stopped after 5 idle minutes; the
+unit's memory cap raised to 2 GB for it. DataDome and reddit.com need the laptop browser.
 
 ### 3. Run the browser on the owner's Mac
 
@@ -112,8 +123,9 @@ a small Playwright server on the Mac reached over Tailscale).
 1. **Use the sites' own APIs.** uscardforum through Nitan (already there; worth saying in the agent's
    browser hints). For Reddit, try `browser_open` on the `.json` URL via the home line first; if that's
    blocked too, add the official Reddit API as a small separate MCP server or skill (owner creates the app).
-2. **Keep the browser honest.** No stealth patching (option 1) and no full Chrome on the host (option 2):
-   modest gains, an endless arms race, and RAM the host doesn't have.
+2. **Keep the browser honest.** No stealth patching (option 1): an endless arms race. Full Chrome on the host
+   (option 2) turned out to be worth it once measured (zillow, bestbuy), so it is now built in, honest and
+   unpatched, as one retry per blocked page.
 3. **For yelp, zillow, 1point3acres, accept the block.** The agent reports it and uses another source; the
    owner opens those pages themselves when it matters. Yelp's paid API only if the owner needs Yelp data
    often.

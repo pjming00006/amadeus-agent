@@ -1,6 +1,7 @@
 # The browser's home line (docs/MCP.md "Home line"): when the browser MCP server (ra-mcp@browser, unprivileged)
-# drops a file in its outbox (a home-line use, or a page to ask the owner about), root's ra-homeline --spool
-# records it in the activity log or shows it in Telegram, then empties the outbox. Installed by agentctl.
+# drops a file in its outbox (a home-line use, a page to ask the owner about, or a full-browser retry), root's
+# ra-homeline --spool records it in the activity log, shows it in Telegram or writes its trace event, then empties
+# the outbox. Installed by agentctl.
 [Unit]
 Description=remote-agent home line: hand the browser's outbox to ra-homeline
 

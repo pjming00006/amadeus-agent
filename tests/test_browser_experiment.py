@@ -1,19 +1,16 @@
 """Offline tests for the browser experiment (scripts/browser-experiment/): the block classifier on saved fixture
-HTML, the report, and the setting-gated install (host/lib/browser_experiment.py). No network, no Chromium.
+HTML, the report, the committed results, and that the retired install switch stays gone (config C is now the browser
+MCP's full-browser level). No network, no Chromium.
 """
 
 import importlib.util
 import json
-import pathlib
 import sys
-import tempfile
 import unittest
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
 from support import ROOT
-
-import browser_experiment  # host/lib
 
 EXP = ROOT / "scripts/browser-experiment"
 FIXTURES = ROOT / "tests/fixtures/browser_experiment"
@@ -92,6 +89,14 @@ class ClassifierTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             classify.parse_selector("div > p")
 
+    def test_block_phrase_comes_from_web_rules(self):
+        """The regexes moved to host/lib/web_rules.py (browser_core imports only what it uses): a blocked page's
+        phrase must still be found, not end in AttributeError."""
+        v = classify.classify(403, "<html><head><title>Access Denied</title></head><body>x</body></html>")
+        self.assertTrue(v["blocked"])
+        self.assertEqual(v["phrase"], "access denied")
+        self.assertEqual(classify.kind_of("DataDome bot check", []), "datadome")
+
     def test_selector_matching(self):
         sel = classify.parse_selector("#main-iframe[src*='Incapsula']")
         self.assertTrue(classify.matches(sel, "iframe", {"id": "main-iframe", "src": "/_Incapsula_Resource?x"}))
@@ -149,72 +154,31 @@ class ReportTest(unittest.TestCase):
                 self.assertFalse([a for a in cfg["args"] if "user-agent" in a or "AutomationControlled" in a])
 
 
-class InstallTest(unittest.TestCase):
-    def setUp(self):
-        self.home = pathlib.Path(tempfile.mkdtemp())
-        self.logs = []
+class RetiredSwitchTest(unittest.TestCase):
+    """Config C is now the browser MCP's full-browser level: no agent_settings switch, no install of its own."""
 
-    def cfg(self, value):
-        return {"settings": {"browser_experiment": value}} if value is not None else {}
-
-    def test_setting(self):
-        self.assertTrue(browser_experiment.enabled(self.cfg("on")))
-        self.assertTrue(browser_experiment.enabled(self.cfg(" ON ")))
-        for v in (None, "off", "", "yes"):
-            self.assertFalse(browser_experiment.enabled(self.cfg(v)))
-
-    def test_pin(self):
-        p = browser_experiment.pin("arm64")
-        self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
-        self.assertIn(f"/{browser_experiment.VERSION}/linux-arm64/chrome-linux-arm64.zip", p["url"])
+    def test_runner_uses_the_browser_mcps_own_downloads(self):
         server = json.loads((ROOT / "host/mcp/servers/browser/server.json").read_text())
-        self.assertIn(f"/{browser_experiment.VERSION}/", server["downloads"]["chromium"]["arm64"]["url"],
-                      "keep the experiment's Chrome on the browser MCP's version")
-        with self.assertRaises(RuntimeError):
-            browser_experiment.pin("x64")
+        with mock.patch.object(run.mcp_runtime, "arch", return_value="arm64"):
+            full = run.binary_for(run.CONFIGS["C"])
+            shell = run.binary_for(run.CONFIGS["A"])
+        self.assertEqual(full, run.mcp_runtime.download_dir(server["downloads"]["chrome"]["arm64"]["sha256"]) / "chrome")
+        self.assertEqual(shell.name, "chrome-headless-shell")
+        self.assertIs(run.Xvfb, run.full_browser.Xvfb)
 
-    def test_off_installs_nothing_and_removes_leftovers(self):
-        (self.home / "downloads/abc").mkdir(parents=True)
-        rt = browser_experiment.mcp_runtime
-        with mock.patch.object(rt, "ensure_apt") as apt, mock.patch.object(rt, "ensure_download") as dl, \
-                mock.patch.object(browser_experiment.mcp_apparmor, "remove", return_value=True) as rm:
-            self.assertEqual(browser_experiment.install(self.cfg("off"), self.home, self.logs.append), "off")
-        apt.assert_not_called()
-        dl.assert_not_called()
-        rm.assert_called_once_with("browser-experiment", self.logs.append)
-        self.assertFalse(self.home.exists())
+    def test_switch_and_its_install_are_gone_but_leftovers_are_cleaned(self):
+        self.assertFalse((ROOT / "host/lib/browser_experiment.py").exists())
+        self.assertNotIn("browser_experiment", (ROOT / "terraform/envs/prod/terraform.tfvars.example").read_text())
+        agentctl = (ROOT / "host/bin/agentctl").read_text()
+        self.assertNotIn("lib/browser_experiment.py", agentctl)
+        self.assertIn("OLD_EXPERIMENT_DIR=/opt/ra-browser-experiment", agentctl)
+        self.assertIn("OLD_EXPERIMENT_PROFILE=/etc/apparmor.d/ra-mcp-browser-experiment-chromium", agentctl)
+        self.assertIn("ensure_gateway\n  remove_browser_experiment\n", agentctl)
 
-    def test_on_installs_packages_chrome_and_profile(self):
-        rt = browser_experiment.mcp_runtime
-        sha = browser_experiment.pin("arm64")["sha256"]
-        d = rt.download_dir(sha, self.home)
-        old = self.home / "downloads/0000000000000000"
-        old.mkdir(parents=True)
-        with mock.patch.object(rt, "arch", return_value="arm64"), \
-                mock.patch.object(rt, "ensure_apt") as apt, \
-                mock.patch.object(rt, "ensure_download", return_value=d) as dl, \
-                mock.patch.object(browser_experiment.mcp_apparmor, "ensure") as aa:
-            self.assertEqual(browser_experiment.install(self.cfg("on"), self.home, self.logs.append), "on")
-        apt.assert_called_once_with(browser_experiment.APT)
-        self.assertIn("xvfb", browser_experiment.APT)
-        dl.assert_called_once_with(browser_experiment.pin("arm64")["url"], sha, self.home)
-        self.assertEqual(aa.call_args.args[:2], ("browser-experiment", d / "chrome"))
-        self.assertFalse(old.exists())
-
-    def test_status(self):
-        with mock.patch.object(browser_experiment.mcp_runtime, "arch", return_value="arm64"):
-            self.assertEqual(browser_experiment.status(self.cfg(None), self.home),
-                             {"setting": "off", "installed": False})
-
-    def test_agentctl_install_runs_it(self):
-        text = (ROOT / "host/bin/agentctl").read_text()
-        self.assertIn('"$RA_ROOT/lib/browser_experiment.py" install', text)
-        install = text[text.index("ensure_gateway\n  ensure_browser_experiment"):]
-        self.assertTrue(install)
-
-    def test_documented(self):
-        example = (ROOT / "terraform/envs/prod/terraform.tfvars.example").read_text()
-        self.assertIn("browser_experiment", example)
+    def test_report_is_the_abc_run(self):
+        text = (EXP / "results/REPORT.md").read_text()
+        self.assertIn("**C** (full Chrome, headed under Xvfb)", text)
+        self.assertIn("- C: opened, HTTP 200", text)
 
 
 if __name__ == "__main__":

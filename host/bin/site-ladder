@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """site-ladder: the web ladder's per-site memory (host/lib/site_ladder.py; the rule: host/skills/web-ladder).
 
-  site-ladder get DOMAIN|URL                  where to start for this site (fetch, browser, home, laptop, owner)
-  site-ladder record DOMAIN LEVEL RESULT      after one attempt: LEVEL fetch|browser|home|laptop,
+  site-ladder get DOMAIN|URL                  where to start for this site (fetch, browser, fullbrowser, home,
+                                              laptop, owner)
+  site-ladder record DOMAIN LEVEL RESULT      after one attempt: LEVEL fetch|browser|fullbrowser|home|laptop,
                                               RESULT ok|blocked|offline|failed
   site-ladder list                            every remembered site
   site-ladder forget DOMAIN                   start that site from fetch again
