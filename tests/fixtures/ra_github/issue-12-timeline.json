@@ -1,0 +1,376 @@
+[
+ {
+  "id": 101,
+  "node_id": "LE_x",
+  "url": "https://api.github.com/repos/owner/repo/issues/events/101",
+  "actor": {
+   "login": "muse-assistant",
+   "id": 50065932,
+   "node_id": "U_x",
+   "type": "User",
+   "site_admin": false,
+   "html_url": "https://github.com/muse-assistant"
+  },
+  "event": "labeled",
+  "commit_id": null,
+  "commit_url": null,
+  "created_at": "2026-12-01T18:00:00Z",
+  "label": {
+   "name": "priority:high",
+   "color": "d73a4a"
+  }
+ },
+ {
+  "url": "https://api.github.com/repos/owner/repo/issues/comments/1",
+  "id": 1,
+  "node_id": "IC_x",
+  "actor": {
+   "login": "muse-assistant",
+   "id": 50065932,
+   "node_id": "U_x",
+   "type": "User",
+   "site_admin": false,
+   "html_url": "https://github.com/muse-assistant"
+  },
+  "event": "commented",
+  "created_at": "2026-12-02T11:00:00Z",
+  "body": "comment HOSTILE",
+  "user": {
+   "login": "muse-assistant",
+   "id": 50065932,
+   "node_id": "U_x",
+   "type": "User",
+   "site_admin": false,
+   "html_url": "https://github.com/muse-assistant"
+  }
+ },
+ {
+  "event": "cross-referenced",
+  "actor": {
+   "login": "remote-agent-bot[bot]",
+   "id": 32064640,
+   "node_id": "U_x",
+   "type": "Bot",
+   "site_admin": false,
+   "html_url": "https://github.com/remote-agent-bot[bot]"
+  },
+  "created_at": "2026-12-04T12:00:00Z",
+  "updated_at": "2026-12-04T12:00:00Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "url": "https://api.github.com/repos/owner/repo/issues/20",
+    "repository_url": "https://api.github.com/repos/owner/repo",
+    "html_url": "https://github.com/owner/repo/pull/20",
+    "id": 3000000020,
+    "node_id": "I_x",
+    "number": 20,
+    "title": "Fix it: HOSTILE",
+    "user": {
+     "login": "remote-agent-bot[bot]",
+     "id": 32064640,
+     "node_id": "U_x",
+     "type": "User",
+     "site_admin": false,
+     "html_url": "https://github.com/remote-agent-bot[bot]"
+    },
+    "labels": [],
+    "state": "closed",
+    "locked": false,
+    "assignee": null,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-01T18:00:00Z",
+    "updated_at": "2026-12-04T12:00:00Z",
+    "closed_at": null,
+    "author_association": "COLLABORATOR",
+    "active_lock_reason": null,
+    "body": "x",
+    "reactions": {
+     "total_count": 0
+    },
+    "state_reason": null,
+    "draft": false,
+    "pull_request": {
+     "url": "https://api.github.com/repos/owner/repo/pulls/20",
+     "html_url": "https://github.com/owner/repo/pull/20",
+     "merged_at": "2026-12-04T20:00:00Z"
+    },
+    "repository": {
+     "id": 1,
+     "name": "repo",
+     "full_name": "owner/repo",
+     "private": true,
+     "owner": {
+      "login": "owner",
+      "id": 44395411,
+      "node_id": "U_x",
+      "type": "User",
+      "site_admin": false,
+      "html_url": "https://github.com/owner"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": "cross-referenced",
+  "actor": {
+   "login": "remote-agent-bot[bot]",
+   "id": 32064640,
+   "node_id": "U_x",
+   "type": "Bot",
+   "site_admin": false,
+   "html_url": "https://github.com/remote-agent-bot[bot]"
+  },
+  "created_at": "2026-12-04T12:00:00Z",
+  "updated_at": "2026-12-04T12:00:00Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "url": "https://api.github.com/repos/owner/repo/issues/20",
+    "repository_url": "https://api.github.com/repos/owner/repo",
+    "html_url": "https://github.com/owner/repo/pull/20",
+    "id": 3000000020,
+    "node_id": "I_x",
+    "number": 20,
+    "title": "Fix it: HOSTILE",
+    "user": {
+     "login": "remote-agent-bot[bot]",
+     "id": 32064640,
+     "node_id": "U_x",
+     "type": "User",
+     "site_admin": false,
+     "html_url": "https://github.com/remote-agent-bot[bot]"
+    },
+    "labels": [],
+    "state": "closed",
+    "locked": false,
+    "assignee": null,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-01T18:00:00Z",
+    "updated_at": "2026-12-04T12:00:00Z",
+    "closed_at": null,
+    "author_association": "COLLABORATOR",
+    "active_lock_reason": null,
+    "body": "x",
+    "reactions": {
+     "total_count": 0
+    },
+    "state_reason": null,
+    "draft": false,
+    "pull_request": {
+     "url": "https://api.github.com/repos/owner/repo/pulls/20",
+     "html_url": "https://github.com/owner/repo/pull/20",
+     "merged_at": "2026-12-04T20:00:00Z"
+    },
+    "repository": {
+     "id": 1,
+     "name": "repo",
+     "full_name": "owner/repo",
+     "private": true,
+     "owner": {
+      "login": "owner",
+      "id": 44395411,
+      "node_id": "U_x",
+      "type": "User",
+      "site_admin": false,
+      "html_url": "https://github.com/owner"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": "cross-referenced",
+  "actor": {
+   "login": "remote-agent-bot[bot]",
+   "id": 32064640,
+   "node_id": "U_x",
+   "type": "Bot",
+   "site_admin": false,
+   "html_url": "https://github.com/remote-agent-bot[bot]"
+  },
+  "created_at": "2026-12-04T12:00:00Z",
+  "updated_at": "2026-12-04T12:00:00Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "url": "https://api.github.com/repos/owner/repo/issues/21",
+    "repository_url": "https://api.github.com/repos/owner/repo",
+    "html_url": "https://github.com/owner/repo/pull/21",
+    "id": 3000000021,
+    "node_id": "I_x",
+    "number": 21,
+    "title": "Follow-up",
+    "user": {
+     "login": "remote-agent-bot[bot]",
+     "id": 32064640,
+     "node_id": "U_x",
+     "type": "User",
+     "site_admin": false,
+     "html_url": "https://github.com/remote-agent-bot[bot]"
+    },
+    "labels": [],
+    "state": "open",
+    "locked": false,
+    "assignee": null,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-01T18:00:00Z",
+    "updated_at": "2026-12-04T12:00:00Z",
+    "closed_at": null,
+    "author_association": "COLLABORATOR",
+    "active_lock_reason": null,
+    "body": "x",
+    "reactions": {
+     "total_count": 0
+    },
+    "state_reason": null,
+    "draft": false,
+    "pull_request": {
+     "url": "https://api.github.com/repos/owner/repo/pulls/21",
+     "html_url": "https://github.com/owner/repo/pull/21",
+     "merged_at": null
+    },
+    "repository": {
+     "id": 1,
+     "name": "repo",
+     "full_name": "owner/repo",
+     "private": true,
+     "owner": {
+      "login": "owner",
+      "id": 44395411,
+      "node_id": "U_x",
+      "type": "User",
+      "site_admin": false,
+      "html_url": "https://github.com/owner"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": "cross-referenced",
+  "actor": {
+   "login": "remote-agent-bot[bot]",
+   "id": 32064640,
+   "node_id": "U_x",
+   "type": "Bot",
+   "site_admin": false,
+   "html_url": "https://github.com/remote-agent-bot[bot]"
+  },
+  "created_at": "2026-12-04T12:00:00Z",
+  "updated_at": "2026-12-04T12:00:00Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "url": "https://api.github.com/repos/owner/repo/issues/5",
+    "repository_url": "https://api.github.com/repos/owner/repo",
+    "html_url": "https://github.com/owner/repo/pull/5",
+    "id": 3000000005,
+    "node_id": "I_x",
+    "number": 5,
+    "title": "Elsewhere",
+    "user": {
+     "login": "remote-agent-bot[bot]",
+     "id": 32064640,
+     "node_id": "U_x",
+     "type": "User",
+     "site_admin": false,
+     "html_url": "https://github.com/remote-agent-bot[bot]"
+    },
+    "labels": [],
+    "state": "open",
+    "locked": false,
+    "assignee": null,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-01T18:00:00Z",
+    "updated_at": "2026-12-04T12:00:00Z",
+    "closed_at": null,
+    "author_association": "COLLABORATOR",
+    "active_lock_reason": null,
+    "body": "x",
+    "reactions": {
+     "total_count": 0
+    },
+    "state_reason": null,
+    "draft": false,
+    "pull_request": {
+     "url": "https://api.github.com/repos/owner/repo/pulls/5",
+     "html_url": "https://github.com/owner/repo/pull/5",
+     "merged_at": null
+    },
+    "repository": {
+     "id": 1,
+     "name": "other",
+     "full_name": "owner/other",
+     "private": true,
+     "owner": {
+      "login": "owner",
+      "id": 44395411,
+      "node_id": "U_x",
+      "type": "User",
+      "site_admin": false,
+      "html_url": "https://github.com/owner"
+     }
+    }
+   }
+  }
+ },
+ {
+  "event": "cross-referenced",
+  "actor": {
+   "login": "muse-assistant",
+   "id": 50065932,
+   "node_id": "U_x",
+   "type": "User",
+   "site_admin": false,
+   "html_url": "https://github.com/muse-assistant"
+  },
+  "created_at": "2026-12-04T13:00:00Z",
+  "source": {
+   "type": "issue",
+   "issue": {
+    "url": "https://api.github.com/repos/owner/repo/issues/13",
+    "repository_url": "https://api.github.com/repos/owner/repo",
+    "html_url": "https://github.com/owner/repo/issues/13",
+    "id": 3000000013,
+    "node_id": "I_x",
+    "number": 13,
+    "title": "Another issue",
+    "user": {
+     "login": "muse-assistant",
+     "id": 50065932,
+     "node_id": "U_x",
+     "type": "User",
+     "site_admin": false,
+     "html_url": "https://github.com/muse-assistant"
+    },
+    "labels": [],
+    "state": "open",
+    "locked": false,
+    "assignee": null,
+    "assignees": [],
+    "milestone": null,
+    "comments": 0,
+    "created_at": "2026-12-01T18:00:00Z",
+    "updated_at": "2026-12-04T13:00:00Z",
+    "closed_at": null,
+    "author_association": "COLLABORATOR",
+    "active_lock_reason": null,
+    "body": "x",
+    "reactions": {
+     "total_count": 0
+    },
+    "state_reason": null
+   }
+  }
+ }
+]

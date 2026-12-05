@@ -125,7 +125,8 @@ instead of you:
    bot's name), any homepage URL, **Webhook: off** (uncheck *Active*).
 2. Repository permissions: **Pull requests: Read and write**, **Contents: Read-only**,
    **Metadata: Read-only**; for `ra-github`'s checks also **Checks: Read-only**, **Commit statuses:
-   Read-only** and **Actions: Read-only** (failed jobs and their logs). Nothing else; no account permissions. *Only on this account.*
+   Read-only**, **Actions: Read-only** (failed jobs and their logs) and **Issues: Read-only** (its `issues` and
+   `issue` commands). Nothing else; no account permissions. *Only on this account.*
 3. Create it, note the **App ID**, and **Generate a private key** (downloads a `.pem`).
 4. **Install App** → your account → *Only select repositories* → only the repos the agent works on.
 5. `make github-app`: asks for the App ID and the `.pem` path and stores both as SSM SecureStrings
@@ -145,7 +146,7 @@ reviews: the bot opened the PR, and GitHub doesn't let a PR's author approve it.
 **Fallback: PR token.** Without the App secrets (or if the App isn't installed on a job's repo), jobs use
 a fine-grained token: run `make github-pr-token` and paste a token limited to the agent's repos with only
 *Pull requests: Read and write* and *Contents: Read-only* (GitHub refuses to open a PR without it:
-`422 not all refs are readable`), plus *Checks: Read-only*, *Commit statuses: Read-only* and *Actions: Read-only* for `ra-github`. It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
+`422 not all refs are readable`), plus *Checks: Read-only*, *Commit statuses: Read-only*, *Actions: Read-only* and *Issues: Read-only* for `ra-github`. It's stored in SSM `/<name>/secrets/github-pr-token`. PRs and reviews it
 posts show **you** as the author, and a hijacked agent could comment on, edit or close PRs in your name
 (but not push or merge with these permissions alone). Scope it to the agent's repos and keep the expiry
 short. With neither the App nor the token, jobs still run and send a compare link instead of a PR.
