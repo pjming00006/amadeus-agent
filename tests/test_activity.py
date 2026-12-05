@@ -598,7 +598,7 @@ class BridgeCommandTest(LambdaBase):
             msg["reply_to_message"] = {"message_id": 3, "from": {"id": 1, "is_bot": True}, "text": "earlier"}
         with mock.patch.object(h, "matches_secret", lambda *a: True), mock.patch.object(h, "check_webhook_once",
                                                                                          lambda: None):
-            return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+            return h.handle_telegram({"body": json.dumps({"update_id": 10, "message": msg})}, {})
 
     def test_mail_commands_record_only_metadata(self):
         import email_approval

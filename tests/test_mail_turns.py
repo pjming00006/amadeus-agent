@@ -184,6 +184,26 @@ class BridgeTest(Base):
             self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off"))
             self.assertEqual([c.args[1] for c in traces.call_args_list], ["mailchat.set", "mailchat.off"])
 
+    def test_mailcard_rechecks_migrated_group_and_keeps_exact_preview_in_private(self):
+        old, new = "-123", "-100123"
+        self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}},
+                           "getChatMemberCount": lambda p: {"ok": True, "result": 2 if str(p["chat_id"]) == old else 3}}
+        self.tg.refuse[old] = {"ok": False, "parameters": {"migrate_to_chat_id": int(new)}}
+        rid = "a" * 12
+        preview = "📨 Process this email?\nSubject: Private example"
+        with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \
+                mock.patch.object(mail_turns.chat_delivery, "report"):
+            mail_turns.command(self.tg, OWNER, old, "/mailchat here")
+            mail_turns.SPOOL.mkdir()
+            (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
+                {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": preview}}))
+            mail_turns.tick(self.bridge, NOW)
+        self.assertIn(("getChatMemberCount", {"chat_id": int(new)}), self.tg.calls)
+        self.assertEqual([str(s["chat_id"]) for s in self.tg.sent], [old, str(OWNER)])
+        self.assertEqual(self.tg.sent[-1]["text"], preview)
+        self.assertEqual(self.tg.sent[-1]["buttons"], self.tg.sent[0]["buttons"])
+        self.assertFalse(self.tg.sent[-1]["title"])
+
     def test_tick_queues_once_as_a_task_not_owner_activity(self):
         spool_file([fwd("m1"), fwd("m2", "Pay it")])
         mail_turns.tick(self.bridge, NOW)

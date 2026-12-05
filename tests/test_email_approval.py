@@ -168,16 +168,24 @@ class CorrespondentApprovalTest(EmailBase):
             preview = mail.render_card(meta, digest)
             self.tap(f"peer:p:{rid}:{digest}", preview, user=7)
             self.assertEqual(self.queued, [])
-            with mock.patch.object(mail, "trace") as traces, mock.patch.object(mail, "log_event") as events:
-                ea.cmd_peer("/peer off muse", 42, OWNER_TG)
+            with mock.patch.object(mail, "trace") as traces, mock.patch.object(mail, "log_event") as events, \
+                    mock.patch.object(ea.time, "time", return_value=now):
+                ea.cmd_peer("/peer on muse", 42, OWNER_TG, now, 1)
+                stale_on = self.queued.pop()["peer_approval"]
+                ea.cmd_peer("/peer off muse", 42, OWNER_TG, now, 2)
                 off = self.queued.pop()["peer_approval"]
                 key = bytes.fromhex(KEY)
                 mail.apply_switch(off, key, now)
+                self.assertEqual(stale_on["iat"], off["iat"])
+                with self.assertRaisesRegex(mail.Refused, "newer /peer change"):
+                    mail.apply_switch(stale_on, key, now)
+                with self.assertRaisesRegex(mail.Refused, "signature"):
+                    mail.apply_switch(dict(stale_on, order=f"{now}:3"), key, now)
                 self.tap(f"peer:p:{rid}:{digest}", preview)
                 tap = self.queued.pop()["peer_approval"]
                 with self.assertRaisesRegex(mail.Refused, "paused"):
                     mail.apply_card(tap, key, now)
-                ea.cmd_peer("/peer on muse", 42, OWNER_TG)
+                ea.cmd_peer("/peer on muse", 42, OWNER_TG, now, 3)
                 mail.apply_switch(self.queued.pop()["peer_approval"], key, now)
                 mail.apply_card(tap, key, now)
                 self.assertTrue(any(c.args[:1] == ("mail.card_process",) for c in traces.call_args_list))

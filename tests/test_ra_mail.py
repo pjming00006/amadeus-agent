@@ -1237,6 +1237,57 @@ class ArchiveTest(Base):
         self.assertEqual(sum(x.get("notice") == "dropped" for x in self.spooled()), 10)
         self.assertEqual(sum(x.get("notice") == "more_dropped" for x in self.spooled()), 1)
 
+    def test_peer_dkim_prefix_must_identify_one_signature_across_domains(self):
+        entry = self.registered_peer()
+        self.first_run()
+        ar = "mx.google.com; dkim=pass header.i=@muse.example header.b=abc"
+        good_sig = SIG.replace("d=example.com", "d=muse.example")
+        for msg_id, below in (("unique", ()), ("collision", (("DKIM-Signature", SIG),))):
+            self.gmail.add(msg_id, make_raw(from_=entry.address, ar=ar, sig=good_sig, below=below),
+                           date=(self.NOW + 1) * 1000)
+        self.assertTrue(self.archive(self.NOW + 2)[1])
+        self.assertEqual([r["id"] for r in self.index()], ["unique"])
+        self.assertEqual([x["email"] for x in self.spooled() if x.get("notice") == "dropped"], ["collision"])
+
+    def test_registration_cuts_off_backlog_before_first_peer_scan(self):
+        self.first_run()  # An existing owner-only host
+        args = rm.argparse.Namespace(add_correspondent="desk", role="peer", address="desk@muse.example",
+                                     signing_domain=None, action=None, inbound=None, outbound=None, subject_id=None)
+        with mock.patch.object(rm, "RULES_DIR", os.path.join(self.tmp, "rules")):
+            activation = self.NOW + 120.5
+            with mock.patch.object(rm.time, "time", return_value=activation):
+                rm.cmd_add_correspondent(args)
+            peer = rm.registry().by_name("desk")
+            self.assertEqual(peer.activated_at, int(activation * 1000))
+            for msg_id, offset in (("before", -1), ("after", 1)):
+                self.gmail.add(msg_id, make_raw(from_=peer.address, subject=msg_id,
+                                               ar="mx.google.com; dkim=pass header.d=muse.example"),
+                               date=peer.activated_at + offset)
+            self.assertTrue(self.archive(self.NOW + 240)[1])
+        self.assertEqual({r["id"] for r in self.index()}, {"before", "after"})
+        cards = [x["card"]["text"] for x in self.spooled() if "card" in x]
+        self.assertEqual(len(cards), 1)
+        self.assertIn("Subject: after", cards[0])
+
+    def test_deferred_mail_gets_freed_slot_before_a_new_arrival(self):
+        entry = self.registered_peer(inbound=1)
+        self.first_run()
+        self.add_peer_mail(entry, "slot", self.NOW + 1)
+        self.add_peer_mail(entry, "paused", self.NOW + 2)
+        self.add_peer_mail(entry, "older", self.NOW + 3, subject="[RA-#456] Older")
+        self.assertTrue(self.archive(self.NOW + 4)[1])
+        peers = rm.load_peers()
+        peers["paused"]["RA-123"] = self.NOW + 5
+        rm.save_peers(peers)
+        now = self.NOW + 86405
+        self.add_peer_mail(entry, "newarrival", now, subject="[RA-#789] New arrival")
+        self.assertTrue(self.archive(now)[1])
+        deferred = rm.load_archive_state()["peer"]["deferred"][entry.name]
+        self.assertEqual([item["id"] for item in deferred], ["paused", "newarrival"])
+        cards = [x["card"]["text"] for x in self.spooled() if "card" in x]
+        self.assertEqual(len(cards), 2)
+        self.assertIn("Older", cards[-1])
+
     def test_deferred_carry_over_is_per_peer_and_durable(self):
         a = self.registered_peer(name="a", inbound=1)
         b = self.registered_peer(name="b", address="second@muse.example", inbound=1)

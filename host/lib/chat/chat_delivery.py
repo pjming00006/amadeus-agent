@@ -75,16 +75,17 @@ def report(what, chat_id, reason, sent_to=None):
         log(f"{kind} {ident}: couldn't report chat {chat_id} as gone: {e!r}")
 
 
-def send(tg, chat_id, text, owner, what, *, exact=False, **kw):
+def send(tg, chat_id, text, owner, what, *, exact=False, check_migration=None, **kw):
     """tg.send(chat_id, text, **kw), falling back as the module docstring says. owner: the owner's private
-    chat (an allowlisted user id; None: no fallback). what: (kind, id) with kind a NOUNS key. -> Delivery."""
+    chat (an allowlisted user id; None: no fallback). what: (kind, id) with kind a NOUNS key.
+    check_migration, when supplied, must verify a migrated destination before any send. -> Delivery."""
     errors = []
     ids = tg.send(chat_id, text, errors=errors, **kw) or []
     gone = chat_gone(errors[-1]) if errors and not ids else None
     if not gone:
         return Delivery(ids, str(chat_id), asked=str(chat_id))
     reason, new = gone
-    if new:
+    if new and (check_migration is None or check_migration(tg, new, owner)):
         chat_titles.record_migration(chat_id, new)  # `agent-tasks chats` / --chat fold the old id into it
         errors = []
         ids = tg.send(new, text, errors=errors, **kw) or []

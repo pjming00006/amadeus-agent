@@ -137,6 +137,7 @@ host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task or f
 host/lib/chat/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
                             turn: reads ra-mail's spool (/srv/agent/mail-turns, root:agent), done-state, prompt from
                             lib/prompts/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
+host/lib/peer_keyboard.py   correspondent card labels and callback letters, included in the wake-bot zip
 host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
