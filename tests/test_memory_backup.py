@@ -5,6 +5,7 @@ README template.
 Run: make test   (or: python -m unittest discover -s tests)
 """
 
+import json
 import os
 import pathlib
 import re
@@ -58,10 +59,15 @@ class MemoryBackup(unittest.TestCase):
 
     def run_backup(self, code=0):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("RA_MEMORY", "GIT_"))}
-        env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+        env.update(HOME=str(self.home), GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                   RA_TRACES=str(self.home / "traces"), RA_TRACE_ID="t_12345678")
         p = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, code, p.stderr)
         return p.stderr
+
+    def actions(self):
+        return [json.loads(line) for p in sorted((self.home / "traces/turns").glob("*.jsonl"))
+                for line in p.read_text().splitlines()]
 
     def origin_log(self):
         return git("--git-dir", str(self.origin), "log", "--format=%s", "main").splitlines()
@@ -92,6 +98,12 @@ class MemoryBackup(unittest.TestCase):
         self.assertIn("pushed", self.status.read_text())
         # The live folder is not a git tree.
         self.assertFalse((self.mem / ".git").exists())
+        commit, push = self.actions()
+        self.assertEqual([(e["action"], e["outcome"]) for e in (commit, push)],
+                         [("memory_backup.commit", "ok"), ("memory_backup.push", "ok")])
+        self.assertEqual(commit["trace_id"], push["trace_id"])
+        self.assertNotIn(commit["trace_id"], (None, "t_12345678"))
+        self.assertTrue(all(e["meta"] == {} for e in (commit, push)))
 
     def test_no_change_no_commit_then_counts_changes(self):
         self.setup_remote()
@@ -121,6 +133,8 @@ class MemoryBackup(unittest.TestCase):
         (self.mem / "ok.md").write_text("fine\n")
         err = self.run_backup(1)
         self.assertIn("refused to commit secret-looking file(s)", err)
+        refused, = [e for e in self.actions() if e["outcome"] == "refused"]
+        self.assertEqual((refused["reason"], refused["meta"]), ("files_held", {}))
         self.assertIn("leak.md", err)
         self.assertNotIn("secretkeybody", err)  # names only, never content (not hex: a commit sha can contain "abc")
         files = self.origin_files()
@@ -175,6 +189,20 @@ class MemoryBackup(unittest.TestCase):
         self.run_backup()
         self.assertIn("b.md", self.origin_files())
         self.assertIn("ok: no changes, pushed", self.status.read_text())
+        commit, failed, retry = self.actions()[-3:]
+        self.assertEqual((failed["outcome"], failed["reason"], retry["outcome"]), ("error", "push_failed", "ok"))
+        self.assertEqual(commit["trace_id"], failed["trace_id"])
+        self.assertNotEqual(failed["trace_id"], retry["trace_id"])
+
+    def test_failed_commit_is_traced(self):
+        self.setup_remote()
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.run_backup(1)
+        event, = self.actions()
+        self.assertEqual((event["action"], event["outcome"], event["reason"]),
+                         ("memory_backup.commit", "error", "commit_failed"))
 
     def test_never_force_pushes(self):
         pushes = [ln for ln in SCRIPT.read_text().splitlines() if " push " in ln and not ln.lstrip().startswith("#")]

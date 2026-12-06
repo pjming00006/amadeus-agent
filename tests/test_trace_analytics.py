@@ -417,7 +417,7 @@ if __name__ == "__main__":
 
 MACROS = ROOT / "host/analytics/macros/action_families.sql"
 # The root tools' families: they reach the warehouse only from the root-owned actions/.
-ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github"}
+ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github", "gpu", "power"}
 
 
 def macro_list(name):
@@ -431,8 +431,9 @@ class ActionFamiliesTest(unittest.TestCase):
     def written_families(self):
         found = {}
         call = re.compile(r"write_action\(\s*\"[^\"]+\",\s*f?\"([a-z_]+)\.")
-        shell = re.compile(r"tracing\.py\"? action \S+ ([a-z_]+)\.")
-        for p in [*ROOT.glob("host/lib/**/*.py"), *ROOT.glob("host/bin/*"), *ROOT.glob("host/lib/git-hooks/*")]:
+        shell = re.compile(r"(?:tracing\.py\"? action \S+|backup_action) ([a-z_]+)\.")
+        for p in [*ROOT.glob("host/lib/**/*.py"), *ROOT.glob("host/bin/*"), *ROOT.glob("host/lib/git-hooks/*"),
+                  ROOT / "host/lib/memory-backup.sh"]:
             if p.is_file() and "rootlib" not in p.parts:
                 text = p.read_text(errors="replace")
                 for fam in call.findall(text) + shell.findall(text):

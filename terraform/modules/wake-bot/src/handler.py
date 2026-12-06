@@ -46,7 +46,7 @@ Direct invocations (no URL):
   {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel/chats/move), and the bridge's
                             chat_gone report (a task's chat is gone or migrated: tasks.chat_gone_request)
   {"follow_up_chat_id": n}  async: report when the host is up
-  {"ensure_running": true}  async: start the host once it has finished stopping
+  {"ensure_running": true, "wake_trace_id": ...}  async: start the host once it has finished stopping
   {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES (and
                             tasks.migrate_one_time: older one-time tasks kept until they fire)
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
@@ -85,6 +85,7 @@ from datetime import datetime, timezone
 import boto3
 
 import activity
+from activity_event import valid_trace_id
 from commands import HELP
 from tgfmt import BUTTON, kept_bold, notice, split_messages, title_entities
 
@@ -881,20 +882,49 @@ def notify_approval(source, request_id, trace_id, reason, send, **links):
                     details=dict(links, trace_id=trace_id, reason=reason))
 
 
+def queued_wake_event(trace_id, via, outcome, reason=None, action="wake"):
+    activity.record("power", action, outcome, trace_id, "system",
+                    details={"trace_id": trace_id, "via": via, "reason": reason})
+
+
+def queued_host_state(trace_id, via):
+    try:
+        return instance()["State"]["Name"]
+    except Exception:
+        queued_wake_event(trace_id, via, "failed", "describe_failed")
+        raise
+
+
+def start_queued_host(trace_id, via):
+    try:
+        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+    except Exception:
+        queued_wake_event(trace_id, via, "failed", "start_failed")
+        raise
+    queued_wake_event(trace_id, via, "started")
+
+
 def wake_for_bridge():
     """Make sure the host runs after queueing. Return a note if it isn't running yet."""
-    state = instance()["State"]["Name"]
+    trace_id, via = activity.new_trace_id(), "queue"
+    state = queued_host_state(trace_id, via)
     if state == "running":
         return None
     if state == "stopped":
-        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+        start_queued_host(trace_id, via)
         return notice("⏳ Waking the host", ("Host", HOST_LABEL), "I'll answer in a minute or two.")
     if state == "pending":
         return notice("⏳ Host starting", ("Host", HOST_LABEL), "I'll answer shortly.")
     if state == "stopping":
-        invoke_self({"ensure_running": True})
+        try:
+            invoke_self({"ensure_running": True, "wake_trace_id": trace_id})
+        except Exception:
+            queued_wake_event(trace_id, via, "failed", "invoke_failed", action="wake_wait")
+            raise
+        queued_wake_event(trace_id, via, "started", action="wake_wait")
         return notice("⏳ Host shutting down", ("Host", HOST_LABEL),
                       "I'll start it again right after and answer in a few minutes.")
+    queued_wake_event(trace_id, via, "refused", "state_unstartable")
     return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
 
 
@@ -1102,16 +1132,25 @@ def invoke_self(payload):
                Payload=json.dumps(payload).encode())
 
 
-def ensure_running():
+def ensure_running(trace_id=None, via="schedule"):
     """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min)."""
-    state = instance()["State"]["Name"]
+    waiting = valid_trace_id(trace_id)
+    trace_id = waiting or activity.new_trace_id()
+    state = queued_host_state(trace_id, via)
     if state == "stopping":
-        ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
-                                                WaiterConfig={"Delay": 5, "MaxAttempts": 48})
-        state = "stopped"
+        try:
+            ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
+                                                    WaiterConfig={"Delay": 5, "MaxAttempts": 48})
+        except Exception:
+            queued_wake_event(trace_id, via, "failed", "wait_failed")
+            raise
+        state = queued_host_state(trace_id, via)
     if state == "stopped":
-        ec2.start_instances(InstanceIds=[INSTANCE_ID])
-        print("started host")
+        start_queued_host(trace_id, via)
+    elif state not in ("running", "pending"):
+        queued_wake_event(trace_id, via, "refused", "state_unstartable")
+    elif waiting:
+        queued_wake_event(trace_id, via, "noop", "already_starting_or_running")
 
 
 def handle_scheduled(event_task):
@@ -1202,7 +1241,7 @@ def handler(event, context):
         follow_up(event["follow_up_chat_id"])
         return None
     if "ensure_running" in event:
-        ensure_running()
+        ensure_running(event.get("wake_trace_id"), via="queue")
         return None
     if "webhook_check" in event:
         ensure_webhook()

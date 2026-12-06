@@ -158,14 +158,15 @@ class WritersTest(unittest.TestCase):
 
     def test_shell_callers_use_valid_names(self):
         """ra-sleep's and agentctl's helper calls name a known source/action/outcome/actor."""
-        calls = []
-        for tool, prefix in (("ra-sleep", "power"), ("agentctl", None)):
-            for m in re.finditer(r'^\s*activity_record (?:--request-id "\$\w+" )?"?(\w+)"? "?(\w+)"?(?: "?(\w+)"?)?'
-                                 r'(?: "?(\w+)"?)?(?= |$)', (ROOT / "host/bin" / tool).read_text(), re.M):
-                args = (prefix, m[1], m[2], m[3]) if prefix else (m[1], m[2], m[3], m[4])
-                calls.append(args)
-                activity_event.make(args[0], args[1], args[2], None, args[3])
+        sleep_src = (ROOT / "host/bin/ra-sleep").read_text()
+        calls = [("power", action, outcome, "agent") for action, outcome in
+                 re.findall(r'^\s*power_event (\w+) "?(\w+)"? ', sleep_src, re.M)]
+        agentctl_src = (ROOT / "host/bin/agentctl").read_text()
+        calls += re.findall(r'^\s*activity_record (?:--request-id "\$\w+" )?'
+                            r'"?(\w+)"? "?(\w+)"? "?(\w+)"? "?(\w+)"? ', agentctl_src, re.M)
         self.assertGreaterEqual(len(calls), 6)
+        for source, action, outcome, actor in calls:
+            activity_event.make(source, action, outcome, None, actor)
 
     def deploy_sh_event(self, *args):
         """Run deploy.sh's record() Python (as the build does, with the schema from ACTIVITY_LIB)."""
@@ -364,6 +365,54 @@ class LambdaBase(unittest.TestCase):
 
     def events(self, source=None):
         return [e for e in support.LAMBDA_ACTIVITY if source is None or e["source"] == source]
+
+
+class QueuedWakeTest(unittest.TestCase):
+    def setUp(self):
+        import handler
+        self.h = handler
+        self.events = []
+        self.ec2 = mock.Mock()
+        for target, name, value in ((lambda_activity, "write", self.events.append),
+                                    (handler, "ec2", self.ec2),
+                                    (handler, "send_to_bridge", mock.Mock())):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_queued_start_and_failure(self):
+        state = {"State": {"Name": "stopped"}}
+        with mock.patch.object(self.h, "instance", return_value=state):
+            self.h.queue_for_bridge({"chat_id": 42, "trace_id": "t_12345678"})
+            self.ec2.start_instances.side_effect = OSError("private details")
+            with self.assertRaises(OSError):
+                self.h.ensure_running()
+        started, failed = self.events
+        self.assertEqual((started["source"], started["action"], started["actor"], started["outcome"]),
+                         ("power", "wake", "system", "started"))
+        self.assertEqual(started["details"], {"via": "queue", "trace_id": started["request_id"]})
+        self.assertNotEqual(started["request_id"], "t_12345678")
+        self.assertEqual((failed["outcome"], failed["details"]["via"], failed["details"]["reason"]),
+                         ("failed", "schedule", "start_failed"))
+
+    def test_async_handoff_carries_the_same_id_through_the_wait(self):
+        states = [{"State": {"Name": state}} for state in ("stopping", "stopping", "stopped")]
+        with mock.patch.object(self.h, "instance", side_effect=states), \
+                mock.patch.object(self.h, "invoke_self") as invoke:
+            self.h.wake_for_bridge()
+            self.ec2.start_instances.assert_not_called()
+            self.h.handler(invoke.call_args.args[0], None)
+        self.ec2.get_waiter.return_value.wait.assert_called_once()
+        self.ec2.start_instances.assert_called_once()
+        self.assertEqual([e["action"] for e in self.events], ["wake_wait", "wake"])
+        self.assertEqual(len({e["request_id"] for e in self.events}), 1)
+
+    def test_unstartable_state_is_refused(self):
+        with mock.patch.object(self.h, "instance", return_value={"State": {"Name": "terminated"}}):
+            self.h.wake_for_bridge()
+        self.ec2.start_instances.assert_not_called()
+        event, = self.events
+        self.assertEqual((event["outcome"], event["details"]["reason"]), ("refused", "state_unstartable"))
 
 
 class PushTest(LambdaBase):
