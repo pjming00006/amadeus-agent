@@ -5,6 +5,10 @@ Powers the box off (the instance's shutdown behaviour is stop, so this is a stop
 STARTUP_GRACE_MINUTES since boot:
 - no model request for IDLE_STOP_MINUTES (since boot or the last request), or
 - the box has run DAILY_CAP_HOURS today (CAP_TIMEZONE), requests or not.
+Until vLLM first answers after boot (model load, a slow first start), the box counts as busy, for at most
+LOAD_MAX_MINUTES after boot: a slow boot or a benchmark isn't powered off as idle. A vLLM that never answers
+is powered off LOAD_MAX_MINUTES + IDLE_STOP_MINUTES after boot (reason "not_healthy"). The daily cap applies
+throughout.
 It needs nothing but the box itself, so it works when the main host is down.
 
 "A request" comes from vLLM's own Prometheus metrics (http://127.0.0.1:MODEL_PORT/metrics, no key):
@@ -78,6 +82,7 @@ def decide(state, now, boot_id, boot_time, metrics, held, settings):
     idle_min = gpu_settings.number(settings, "IDLE_STOP_MINUTES", 10)
     cap_h = gpu_settings.number(settings, "DAILY_CAP_HOURS", 4)
     grace_min = gpu_settings.number(settings, "STARTUP_GRACE_MINUTES", 10)
+    load_min = gpu_settings.number(settings, "LOAD_MAX_MINUTES", 30)
     try:
         tz = zoneinfo.ZoneInfo(settings.get("CAP_TIMEZONE") or "UTC")
     except (zoneinfo.ZoneInfoNotFoundError, ValueError):
@@ -85,7 +90,7 @@ def decide(state, now, boot_id, boot_time, metrics, held, settings):
 
     st = dict(state)
     if st.get("boot_id") != boot_id:
-        st.update(boot_id=boot_id, last_active=boot_time, last_tick=None, counters=None)
+        st.update(boot_id=boot_id, last_active=boot_time, last_tick=None, counters=None, healthy=False)
     day, midnight = day_start(now, tz)
     if st.get("day") != day:
         st.update(day=day, run_seconds=0.0)
@@ -93,7 +98,10 @@ def decide(state, now, boot_id, boot_time, metrics, held, settings):
     st["run_seconds"] = st.get("run_seconds", 0.0) + max(0.0, min(now - since, MAX_GAP))
     st["last_tick"] = now
 
-    active = held
+    if metrics is not None:
+        st["healthy"] = True  # vLLM answered at least once since boot
+    loading = not st.get("healthy") and now - boot_time < load_min * 60
+    active = held or loading
     if metrics is not None:
         if sum(metrics.get(k, 0.0) for k in GAUGES) > 0 or requests_seen(st.get("counters"), metrics):
             active = True
@@ -106,7 +114,7 @@ def decide(state, now, boot_id, boot_time, metrics, held, settings):
     if cap_h > 0 and st["run_seconds"] >= cap_h * 3600:
         return st, "daily_cap"
     if idle_min > 0 and now - st["last_active"] >= idle_min * 60:
-        return st, "idle"
+        return st, "idle" if st.get("healthy") else "not_healthy"
     return st, None
 
 

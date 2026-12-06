@@ -9,6 +9,8 @@ Type=simple
 User=vllm
 Group=vllm
 ExecStart=/opt/gpu-model/bin/vllm-serve.sh
+# A start that failed before it was healthy with fp8 KV: the next one uses auto (kv_plan.py).
+ExecStopPost=-/usr/bin/python3 /opt/gpu-model/bin/kv_plan.py stopped
 LoadCredential=api-key:/etc/gpu-model/api-key
 Environment=HOME=/var/lib/gpu-model/vllm
 Environment=HF_HUB_OFFLINE=1

@@ -25,6 +25,7 @@ import benchmark  # noqa: E402
 import fetch_model  # noqa: E402
 import gpu_settings  # noqa: E402
 import gpu_idle  # noqa: E402
+import kv_plan  # noqa: E402
 import pins  # noqa: E402
 
 VENV = ROOT / ".venv/bin"
@@ -51,7 +52,8 @@ class LintTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
 
     def test_box_scripts_are_executable(self):
-        for name in ("setup.sh", "push.sh", "vllm-serve.sh", "gpu_idle.py", "fetch_model.py", "benchmark.py", "pins.py"):
+        for name in ("setup.sh", "push.sh", "vllm-serve.sh", "gpu_idle.py", "fetch_model.py", "benchmark.py", "pins.py",
+                     "kv_plan.py"):
             with self.subTest(name=name):
                 self.assertTrue((GM / name).stat().st_mode & 0o111, f"chmod +x scripts/gpu-model/{name}")
 
@@ -61,6 +63,8 @@ class LintTest(unittest.TestCase):
         self.assertIn("ExecStart=/opt/gpu-model/bin/vllm-serve.sh", units["gpu-model-vllm.service"])
         self.assertIn("LoadCredential=api-key:/etc/gpu-model/api-key", units["gpu-model-vllm.service"])
         self.assertIn("WantedBy=multi-user.target", units["gpu-model-vllm.service"])
+        self.assertIn("ExecStopPost=-/usr/bin/python3 /opt/gpu-model/bin/kv_plan.py stopped", units["gpu-model-vllm.service"])
+        self.assertIn('"$SRC/kv_plan.py"', (GM / "setup.sh").read_text())
         self.assertIn("ExecStart=/opt/gpu-model/bin/gpu_idle.py", units["gpu-model-idle.service"])
         self.assertIn("OnUnitActiveSec=1min", units["gpu-model-idle.timer"])
         setup = (GM / "setup.sh").read_text()
@@ -75,6 +79,21 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(DEFAULTS["MODEL_PORT"], "8000")
         self.assertEqual(DEFAULTS["EXTRA_VLLM_ARGS"], "")
         self.assertFalse([k for k in DEFAULTS if k.startswith("VLLM_")], "vLLM warns about unknown VLLM_* variables")
+
+    def test_served_name_is_what_the_gateway_asks_for(self):
+        models = json.loads((ROOT / "host/gateway/models.json").read_text())["aliases"]
+        self.assertEqual(DEFAULTS["SERVED_MODEL_NAME"], models["local-qwen"]["model"])
+        self.assertEqual(benchmark.Server({}, "k").model, DEFAULTS["SERVED_MODEL_NAME"])
+
+    def test_defaults_fit_an_l4(self):
+        # First live test (L4, 24 GB): 2.13 GiB left for the KV cache, vLLM's own estimate 29,952 tokens with a 16-bit
+        # cache. fp8 halves the bytes per token; the defaults keep >= 5% headroom on both.
+        auto_fits = 29952
+        self.assertEqual(DEFAULTS["KV_CACHE_DTYPE"], "fp8")
+        self.assertLessEqual(int(DEFAULTS["MAX_MODEL_LEN"]), 2 * auto_fits * 0.95)
+        self.assertGreaterEqual(int(DEFAULTS["MAX_MODEL_LEN"]), 48 * 1024)
+        self.assertLessEqual(int(DEFAULTS["FALLBACK_MAX_MODEL_LEN"]), auto_fits * 0.96)
+        self.assertEqual(int(DEFAULTS["LOAD_MAX_MINUTES"]), 30)
 
     def test_bash_reads_the_same_values(self):
         keys = sorted(DEFAULTS)
@@ -121,6 +140,13 @@ class PinsTest(unittest.TestCase):
     def test_lock_pins_vllm_with_hashes(self):
         text = (GM / "vllm-requirements.txt").read_text()
         self.assertRegex(text, r"(?m)^vllm==\d+\.\d+\.\d+ \\$")
+        text, kernels = text.split("\n" + pins.KERNELS_MARK + "\n")
+        version = re.search(r"(?m)^flashinfer-python==(\S+) ", text).group(1)
+        for name in ("flashinfer-cubin", "flashinfer-jit-cache"):
+            with self.subTest(kernels=name):
+                self.assertRegex(kernels, rf"(?m)^{name} @ https://github\.com/flashinfer-ai/flashinfer/releases/download/"
+                                          rf"v{re.escape(version)}/\S+-{re.escape(version)}\S*\.whl \\\n    --hash=sha256:[0-9a-f]{{64}}$")
+        self.assertIn(f"+{pins.CUDA_TAG}-", kernels)
         blocks = re.split(r"\n(?=[A-Za-z0-9])", text.split("\n", 3)[3].strip())
         self.assertGreater(len(blocks), 50)
         for block in blocks:
@@ -139,6 +165,33 @@ class PinsTest(unittest.TestCase):
         self.assertFalse(fits("x-1.0-cp313-abi3-manylinux_2_28_x86_64.whl"))
         self.assertFalse(fits("torch-2.14.0-cp312-cp312-win_amd64.whl"))
         self.assertFalse(fits("x-1.0.tar.gz"))
+
+    def test_kernel_pins_from_flashinfer_index(self):
+        h1, h2, h3 = "1" * 64, "2" * 64, "3" * 64
+        rel = "https://github.com/flashinfer-ai/flashinfer/releases/download"
+        pages = {
+            "flashinfer-cubin": f'<a href="{rel}/v0.7.3/flashinfer_cubin-0.7.3-py3-none-any.whl#sha256={h1}">x</a>'
+                                f'<a href="{rel}/v0.7.4/flashinfer_cubin-0.7.4-py3-none-any.whl#sha256={h3}">x</a>',
+            "flashinfer-jit-cache":
+                f'<a href="{rel}/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl#sha256={h2}">'
+                f'<a href="{rel}/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_aarch64.whl#sha256={h3}">',
+        }
+        fetch = lambda url: pages[url.rstrip("/").rsplit("/", 1)[1]]  # noqa: E731
+        block = pins.kernel_pins("vllm==0.34.0 \\\nflashinfer-python==0.7.3 \\\n", fetch)
+        self.assertIn(f"flashinfer-cubin @ {rel}/v0.7.3/flashinfer_cubin-0.7.3-py3-none-any.whl \\\n    --hash=sha256:{h1}", block)
+        self.assertIn(f"flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl \\\n    --hash=sha256:{h2}", block)
+        self.assertNotIn(h3, block)
+        with tempfile.TemporaryDirectory() as tmp:  # rewrites only its own block
+            lock = pathlib.Path(tmp, "lock.txt")
+            lock.write_text("# header\nflashinfer-python==0.7.3 \\\n    --hash=sha256:" + "a" * 64 + "\n")
+            with mock.patch("builtins.print"):
+                pins.write_kernels(fetch, lock)
+                once = lock.read_text()
+                pins.write_kernels(fetch, lock)
+            self.assertEqual(lock.read_text(), once)
+            self.assertEqual(once.count(pins.KERNELS_MARK), 1)
+        with self.assertRaises(SystemExit):
+            pins.kernel_pins("flashinfer-python==0.9.9 \\\n", fetch)
 
     def test_trim_lock_keeps_only_installable_hashes(self):
         a, b, c = "a" * 64, "b" * 64, "c" * 64
@@ -173,6 +226,11 @@ def metrics(running=0, ok=2, prompt=100, length=1):
     return gpu_idle.parse_metrics(METRICS % {"running": running, "ok": ok, "prompt": prompt, "length": length, "gen": prompt / 10})
 
 
+def quiet():
+    """A healthy vLLM that has served nothing yet."""
+    return metrics(ok=0, prompt=0, length=0)
+
+
 class IdleStopTest(unittest.TestCase):
     settings = dict(DEFAULTS, CAP_TIMEZONE="UTC")
 
@@ -195,11 +253,31 @@ class IdleStopTest(unittest.TestCase):
         self.assertNotIn("http_requests_total", m)
 
     def test_no_requests_powers_off_after_idle_minutes_but_never_in_the_grace(self):
-        _, reason, minute = self.run_minutes({}, 1, 60, None)
+        _, reason, minute = self.run_minutes({}, 1, 60, quiet())
         self.assertEqual((reason, minute), ("idle", 10))
         s = dict(self.settings, STARTUP_GRACE_MINUTES="15")
-        _, reason, minute = self.run_minutes({}, 1, 60, None, settings=s)
+        _, reason, minute = self.run_minutes({}, 1, 60, quiet(), settings=s)
         self.assertEqual((reason, minute), ("idle", 15))
+
+    def test_time_before_vllm_first_answers_is_not_idle(self):
+        # A slow first boot: vLLM answers only after 25 minutes; the idle clock starts then.
+        state, reason, minute = self.run_minutes({}, 1, 24, None)
+        self.assertIsNone(minute)
+        state, reason, minute = self.run_minutes(state, 25, 120, quiet())
+        self.assertEqual((reason, minute), ("idle", 34))
+        # Healthy once: a later vLLM restart (benchmark, setting change) is not "loading" again.
+        state, reason, minute = self.run_minutes({}, 1, 2, quiet())
+        state, reason, minute = self.run_minutes(state, 3, 60, None)
+        self.assertEqual((reason, minute), ("idle", 10))
+
+    def test_a_vllm_that_never_answers_stops_after_its_own_cap(self):
+        _, reason, minute = self.run_minutes({}, 1, 120, None)
+        self.assertEqual((reason, minute), ("not_healthy", 39))  # last "loading" tick at 29 min, then 10 idle
+        s = dict(self.settings, LOAD_MAX_MINUTES="0")
+        _, reason, minute = self.run_minutes({}, 1, 120, None, settings=s)
+        self.assertEqual((reason, minute), ("not_healthy", 10))
+        state, reason, minute = self.run_minutes({}, 1, 300, None, settings=dict(self.settings, DAILY_CAP_HOURS="0.25"))
+        self.assertEqual((reason, minute), ("daily_cap", 15))  # the cap still applies while loading
 
     def test_a_request_restarts_the_idle_clock(self):
         state, reason, _ = self.run_minutes({}, 1, 7, metrics(ok=2))
@@ -257,8 +335,88 @@ class IdleStopTest(unittest.TestCase):
         _, _, minute = self.run_minutes({}, 1, 600, None, settings=off)
         self.assertIsNone(minute)
         bad = dict(self.settings, IDLE_STOP_MINUTES="ten", DAILY_CAP_HOURS="-3", CAP_TIMEZONE="Mars/Base")
-        _, reason, minute = self.run_minutes({}, 1, 60, None, settings=bad)
+        _, reason, minute = self.run_minutes({}, 1, 60, quiet(), settings=bad)
         self.assertEqual((reason, minute), ("idle", 10))
+
+
+
+class KvPlanTest(unittest.TestCase):
+    """KV_CACHE_DTYPE=fp8 by default, auto + FALLBACK_MAX_MODEL_LEN when it can't run: never a crash loop."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = pathlib.Path(tmp.name, "vllm/kv-state.json")
+
+    def plan(self, kernels=True, settings=None):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            self.assertEqual(kv_plan.main(["plan"], self.path, settings or DEFAULTS, kernels), 0)
+        return out.getvalue().split(), err.getvalue()
+
+    def stopped(self, result, status=""):
+        with mock.patch.dict("os.environ", {"SERVICE_RESULT": result, "EXIT_STATUS": status}), \
+                mock.patch("sys.stderr", io.StringIO()) as err:
+            kv_plan.main(["stopped"], self.path)
+        return err.getvalue()
+
+    def test_fp8_with_its_kernels(self):
+        self.assertEqual(self.plan(), (["fp8", DEFAULTS["MAX_MODEL_LEN"]], ""))
+        self.assertEqual(kv_plan.load(self.path)["phase"], "starting")
+        kv_plan.main(["healthy"], self.path)
+        self.assertEqual(kv_plan.load(self.path)["phase"], "healthy")
+
+    def test_no_kernels_falls_back_at_once_and_says_so(self):
+        plan, err = self.plan(kernels=False)
+        self.assertEqual(plan, ["auto", DEFAULTS["FALLBACK_MAX_MODEL_LEN"]])
+        self.assertIn("KV_CACHE_DTYPE=fp8 unavailable: FlashInfer's prebuilt kernels", err)
+        self.assertIn("Starting with KV_CACHE_DTYPE=auto MAX_MODEL_LEN=28672 instead", err)
+        self.assertIn("prebuilt kernels", kv_plan.load(self.path)["fallback"])
+
+    def test_one_failed_fp8_start_then_auto(self):
+        self.plan()
+        self.assertIn("the next start uses KV_CACHE_DTYPE=auto", self.stopped("exit-code", "1"))
+        plan, err = self.plan()
+        self.assertEqual(plan, ["auto", "28672"])
+        self.assertIn("the last start with it failed before vLLM was healthy (exit-code 1", err)
+        self.stopped("exit-code", "1")  # auto fails too (another problem): fp8 stays remembered as failed
+        self.assertEqual(self.plan()[0], ["auto", "28672"])
+        kv_plan.main(["reset"], self.path)  # setup.sh
+        self.assertEqual(self.plan(), (["fp8", DEFAULTS["MAX_MODEL_LEN"]], ""))
+
+    def test_a_stop_or_restart_while_loading_is_not_a_failure(self):
+        self.plan()
+        self.assertEqual(self.stopped("success"), "")
+        self.assertEqual(self.plan()[0][0], "fp8")
+        kv_plan.main(["healthy"], self.path)
+        self.stopped("exit-code", "1")  # crashed after it was healthy: not a start failure
+        self.assertEqual(self.plan()[0][0], "fp8")
+
+    def test_auto_and_bad_values(self):
+        self.assertEqual(kv_plan.choose({"KV_CACHE_DTYPE": "auto", "MAX_MODEL_LEN": "20000"}, False, {}),
+                         ("auto", 20000, None))
+        dtype, n, why = kv_plan.choose({"KV_CACHE_DTYPE": "fp8", "MAX_MODEL_LEN": "16384"}, False, {})
+        self.assertEqual((dtype, n), ("auto", 16384))  # the fallback never raises MAX_MODEL_LEN
+        self.assertEqual(kv_plan.choose({"KV_CACHE_DTYPE": "fp8", "MAX_MODEL_LEN": "x", "FALLBACK_MAX_MODEL_LEN": "-1"},
+                                        False, {})[:2], ("auto", 28672))
+
+    def test_kernels_ready_finds_the_jit_cache_in_the_venv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            self.assertFalse(kv_plan.kernels_ready(root, which=lambda *_, **__: None))
+            self.assertTrue(kv_plan.kernels_ready(root, which=lambda *_, **kw: "/usr/local/cuda/bin/nvcc" if kw else None))
+            pkg = root / "venv/lib/python3.12/site-packages/flashinfer_jit_cache"
+            pkg.mkdir(parents=True)
+            (pkg / "__init__.py").write_text("")
+            self.assertTrue(kv_plan.kernels_ready(root, which=lambda *_, **__: None))
+
+    def test_vllm_serve_uses_the_plan(self):
+        text = (GM / "vllm-serve.sh").read_text()
+        self.assertIn('kv_plan.py" plan)', text)
+        self.assertIn('--kv-cache-dtype "$kv_dtype"', text)
+        self.assertIn('--max-model-len "$max_len"', text)
+        self.assertIn('kv_plan.py" healthy', text)
+        self.assertIn('kv_plan.py" reset', (GM / "setup.sh").read_text())
 
 
 class FetchModelTest(unittest.TestCase):
@@ -384,6 +542,58 @@ class BenchmarkTest(unittest.TestCase):
         self.assertAlmostEqual(s["prefill_tps"], 5000.0)
         self.assertAlmostEqual(s["gen_tps"], 20.0)
 
+    def test_wait_healthy_stops_at_the_first_exit_or_restart(self):
+        server = benchmark.Server({}, "k")
+        clock = iter(range(0, 10_000, 5))
+        states = iter([{"active": "activating", "restarts": 0}, {"active": "activating", "restarts": 0},
+                       {"active": "activating", "restarts": 1}])
+        with mock.patch.object(server, "healthy", return_value=False):
+            ok, why = server.wait_healthy(unit=lambda: next(states), clock=lambda: next(clock), sleep=lambda _: None)
+        self.assertFalse(ok)
+        self.assertIn("vLLM exited while starting", why)
+        with mock.patch.object(server, "healthy", return_value=False):
+            ok, why = server.wait_healthy(timeout=60, unit=lambda: {"active": "activating", "restarts": 0},
+                                          clock=lambda: next(clock), sleep=lambda _: None)
+        self.assertEqual((ok, why), (False, "vLLM wasn't healthy after 1 min"))
+
+    def test_error_lines(self):
+        lines = ["1800000030.0 box vllm-serve.sh[900]: INFO Loading weights",
+                 '1800000031.0 box vllm-serve.sh[900]:   File "/opt/x.py", line 3, in f',
+                 "1800000032.0 box vllm-serve.sh[900]: ValueError: To serve at least one request with the models's "
+                 "max seq len (32768), (2.34 GiB KV cache is needed, which is larger than the available KV cache "
+                 "memory (2.13 GiB)."]
+        self.assertEqual(len(benchmark.error_lines(lines)), 1)
+        self.assertTrue(benchmark.error_lines(lines)[0].startswith("ValueError: To serve"))
+
+    def test_kv_runs_skip_fp8_when_unsupported(self):
+        healthy_fp8 = {"phase": "healthy", "dtype": "fp8"}
+        self.assertEqual(benchmark.kv_runs("fp8", healthy_fp8, True, True), [("fp8", None), ("auto", None)])
+        fell_back = {"phase": "healthy", "dtype": "auto", "fp8_failed": {"dtype": "fp8", "result": "exit-code 1"}}
+        runs = benchmark.kv_runs("fp8", fell_back, True, True)
+        self.assertEqual(runs[0], ("auto", None))
+        self.assertIn("the last fp8 start failed (exit-code 1", runs[1][1])
+        self.assertIn("prebuilt kernels", benchmark.kv_runs("auto", {}, False, True)[1][1])
+        self.assertEqual(benchmark.kv_runs("auto", {}, False, False), [("auto", None)])
+
+    def test_report_is_written_when_vllm_never_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp, "benchmark.txt")
+            key = pathlib.Path(tmp, "api-key")
+            key.write_text("k\n")
+            with mock.patch.object(benchmark, "OUT", out), mock.patch.object(gpu_settings, "API_KEY_FILE", key), \
+                    mock.patch.object(benchmark.os, "geteuid", return_value=0), \
+                    mock.patch.object(benchmark.gpu_settings, "load", return_value=dict(DEFAULTS)), \
+                    mock.patch.object(benchmark.subprocess, "run", side_effect=OSError), \
+                    mock.patch.object(benchmark.Server, "wait_healthy",
+                                      return_value=(False, "vLLM exited while starting (unit activating, 3 restarts)")), \
+                    mock.patch.object(benchmark, "vllm_errors", return_value=["ValueError: 2.34 GiB KV cache is needed"]), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(benchmark.main([]), 1)
+            text = out.read_text()
+            self.assertIn("Not finished: vLLM exited while starting", text)
+            self.assertIn("  vLLM: ValueError: 2.34 GiB KV cache is needed", text)
+            self.assertTrue(out.with_suffix(".json").exists())
+
     def test_render_plain_words(self):
         report = {"model": "Intel/Qwen3.6-27B-int4-AutoRound", "when": "Fri 2026-12-04 12:00 PST", "vllm": "0.34.0",
                   "cold_start_s": 185, "weights_load_s": 92.4, "engine_init_s": 41.2, "weights_gib": 16.55,
@@ -393,13 +603,13 @@ class BenchmarkTest(unittest.TestCase):
                   "kv": [{"dtype": "auto", "kv_tokens": 99840, "kv_gib": 3.05,
                           "run": {"prompt_tokens": 25000, "gen_tokens": 256, "ttft_s": 12.5, "prefill_tps": 2000,
                                   "gen_tps": 19.5, "cached_ttft_s": 0.4}},
-                         {"dtype": "fp8", "error": "vLLM did not start with it (journalctl -u gpu-model-vllm)"}]}
+                         {"dtype": "fp8", "skipped": "FlashInfer's prebuilt kernels aren't installed (run setup.sh)"}]}
         text = benchmark.render(report)
         self.assertIn("Cold start: 3 min 5 s from boot to healthy (weights load 1 min 32 s, engine warm-up 41 s)", text)
         self.assertIn("Context that fits with auto KV cache: 99,840 tokens", text)
         self.assertIn("Prompt processing: 2,000 tokens/s (25,000-token prompt, first token after 12.5 s)", text)
         self.assertIn("Generation: 19.5 tokens/s", text)
-        self.assertIn("Context with fp8 KV cache: vLLM did not start", text)
+        self.assertIn("Context with fp8 KV cache: skipped, FlashInfer's prebuilt kernels aren't installed", text)
         self.assertIn("Attention: hybrid, 48 linear-attention + 16 full-attention layers", text)
         self.assertIn("GPU memory: 20.6 of 22.5 GiB in use", text)
         self.assertNotRegex(text, r"[一-鿿]")
