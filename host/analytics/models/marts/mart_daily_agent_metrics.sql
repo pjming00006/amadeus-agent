@@ -25,6 +25,7 @@ days as (
   select event_date as metric_date from turns
   union select event_date from actions
   union select event_date from tools
+  union select event_date from {{ ref('stg_model_calls') }}
 ),
 
 turn_day as (
@@ -36,10 +37,6 @@ turn_day as (
     count_if(entry = 'dev_job') as dev_job_turns,
     sum(cost_usd) as cost_usd,
     count_if(cost_usd is null) as turns_without_cost,
-    sum(input_tokens) as input_tokens,
-    sum(output_tokens) as output_tokens,
-    sum(cache_read_tokens) as cache_read_tokens,
-    sum(cache_creation_tokens) as cache_creation_tokens,
     quantile_cont(wall_ms, 0.5) as latency_p50_ms,
     quantile_cont(wall_ms, 0.95) as latency_p95_ms,
     quantile_cont(wall_ms, 0.5) filter (where entry = 'telegram') as telegram_latency_p50_ms,
@@ -50,6 +47,22 @@ turn_day as (
     count_if(outcome = 'aborted') as aborted_turns,
     count_if(is_fallback) as fallback_turns
   from turns
+  group by event_date
+),
+
+usage_day as (
+  select event_date as metric_date,
+    sum(processed_input_tokens) as processed_input_tokens,
+    sum(uncached_input_tokens) as input_tokens,
+    sum(output_tokens) as output_tokens,
+    sum(cache_read_tokens) as cache_read_tokens,
+    sum(cache_creation_tokens) as cache_creation_tokens,
+    count_if(usage_expected) as usage_records_expected,
+    count(processed_input_tokens) as input_records_measured,
+    count(output_tokens) as output_records_measured,
+    count(cache_read_tokens) as cache_read_records_measured,
+    count(cache_creation_tokens) as cache_write_records_measured
+  from {{ ref('fct_usage') }}
   group by event_date
 ),
 
@@ -81,7 +94,7 @@ action_day as (
     count(*) as actions,
     histogram(action) as action_counts,
     count_if(outcome = 'refused') as actions_refused,
-    count_if(outcome = 'error') as actions_failed,
+    count_if(outcome in ('error', 'failed')) as actions_failed,
     count_if(action = 'email.send' and outcome = 'ok') as emails_sent,
     count_if(action = 'email.send' and outcome = 'ok' and coalesce(via, 'cli') <> 'telegram_approval') as emails_sent_direct,
     count_if(action = 'email.propose' and outcome = 'pending_approval') as emails_needing_approval,
@@ -102,10 +115,13 @@ select
   coalesce(turn_day.dev_job_turns, 0)::bigint as dev_job_turns,
   coalesce(turn_day.cost_usd, 0) as cost_usd,
   coalesce(turn_day.turns_without_cost, 0)::bigint as turns_without_cost,
-  coalesce(turn_day.input_tokens, 0)::bigint as input_tokens,
-  coalesce(turn_day.output_tokens, 0)::bigint as output_tokens,
-  coalesce(turn_day.cache_read_tokens, 0)::bigint as cache_read_tokens,
-  coalesce(turn_day.cache_creation_tokens, 0)::bigint as cache_creation_tokens,
+  usage_day.* exclude (metric_date, usage_records_expected, input_records_measured, output_records_measured,
+                       cache_read_records_measured, cache_write_records_measured),
+  coalesce(usage_day.usage_records_expected, 0) as usage_records_expected,
+  coalesce(usage_day.input_records_measured, 0) as input_records_measured,
+  coalesce(usage_day.output_records_measured, 0) as output_records_measured,
+  coalesce(usage_day.cache_read_records_measured, 0) as cache_read_records_measured,
+  coalesce(usage_day.cache_write_records_measured, 0) as cache_write_records_measured,
   turn_day.latency_p50_ms,
   turn_day.latency_p95_ms,
   turn_day.telegram_latency_p50_ms,
@@ -135,6 +151,7 @@ select
   coalesce(action_day.files_sent, 0)::bigint as files_sent
 from days
 left join turn_day using (metric_date)
+left join usage_day using (metric_date)
 left join trace_day using (metric_date)
 left join tool_day using (metric_date)
 left join action_day using (metric_date)

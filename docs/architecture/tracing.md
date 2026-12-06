@@ -81,15 +81,15 @@ root-only, as before.
 | Field | Meaning |
 |---|---|
 | `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
-| `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `jobfail` (failed dev job's investigation) \| `decision` (a turn the owner's decision on a `--notify-agent` request or a failed deploy wakes, `lib/chat/chat_decisions.py`) \| `dev_job` |
-| `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
+| `entry` | `telegram` \| `scheduled` \| `mail` (owner mail and older peer turns) \| `peer_mail` (new or resumed correspondent turn) \| `jobfail` (failed dev job's investigation) \| `decision` (an owner decision or failed deploy) \| `dev_job` \| `eval` (LLM eval harness) |
+| `role`, `round` | Dev jobs use `dev`, `review` or `sync` and the review round (0 = the first dev turn). Older sync turns can be `dev`. |
 | `task_id`, `job_id` | task, mail batch or dev job ID, when present |
 | `origin_trace_id` | optional proposal trace on a later scheduled or decision turn |
 | `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
-| `session_id` | the CLI's conversation id |
+| `session_id`, `resumed` | CLI conversation id and whether the caller supplied an existing session. Older events lack `resumed`. |
 | `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
 | `wall_ms` | wall time of the call measured by the caller (every provider) |
-| `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation. Not yet checked live: on a resumed Codex thread this may be the thread's running total rather than the turn's, so check before summing Codex turns |
+| `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | CLI usage. Claude reports cache reads and writes separately from its input counter. Codex includes cache reads in input and returns thread totals in `turn.completed.usage`. The host parser leaves Codex's cache writes null. [Token sources and coverage](../setup/traces.md#token-sources-and-coverage) |
 | `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel; reason `new`, or `stopping` when the bridge stopped mid-turn); reason e.g. `timeout`, `provider_error`, `start_failed` |
 | `fallback` | true for a fallback after a usage limit or an unavailable model |
 | `message_chars`, `attachments` | length of the prompt the caller sent, files attached (Telegram: 0 or 1) |
@@ -131,7 +131,8 @@ runner, PR sync/validate, the pre-push guard):
   repo check after a sync turn, the job's trace id: `ok`, `error` with reason `failed` / `timeout` /
   `start_failed` / `uncommitted` / `cancelled` / `job_timeout`, `refused`/`no_check`), `dev_job.git_merge` (the merge the
   runner starts before a sync turn: `ok` with reason `resolved` (no agent turn needed) or `conflicts`, `error`/
-  `not_started`; meta `conflicts`, `rerere`, `left` counts), `dev_job.lease` (parallel jobs' file-scope leases, reason
+  `not_started`; meta `conflicts`, `rerere`, `left` counts), `dev_job.timing` (terminal status, job id and
+  measured queue and execution milliseconds), `dev_job.lease` (parallel jobs' file-scope leases, reason
   `grant` / `widen` / `pause` / `resume` / `overlap` / `early_conflict`; meta counts and job ids only, never globs or
   file names: [dev-jobs](dev-jobs.md)) and `dev_job.verdict` (how a review's verdict was read: `ok`, or
   `error`/`no_verdict`) (tool `dev_job`).
@@ -141,7 +142,8 @@ runner, PR sync/validate, the pre-push guard):
   carried out), `calendar.discard` (ra-calendar); `app.status`, `app.run`, `app.update_request`, `app.put_file`,
   `app.<owner option>` (ra-app); `repo.request`, `repo.list_pending`, `repo.discard`, `repo.clone`,
   `repo.history`, `repo.status` (ra-repo); `github.prs`, `github.pr`, `github.checks`, `github.logs`, `github.compare`,
-  `github.issues`, `github.issue` (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job` (ra-turn); `homeline.on`,
+  `github.issues`, `github.issue` (ra-github); `turn.begin`, `turn.sign_task`, `turn.sign_job`, `turn.check_job`,
+  `turn.verify_job` (ra-turn); `gateway.secret` (sealed gateway key setup, with the key name only); `homeline.on`,
   `homeline.off`, `laptop_browser.on`, `laptop_browser.off` (meta `via`: telegram / cli),
   `laptop_browser.status`, `homeline.approve`, `homeline.discard`, `homeline.spool`, `homeline.status`,
   `homeline.setup`, `homeline.install`, `homeline.spool_laptop`, and per reported laptop-browser event
@@ -167,8 +169,9 @@ runner, PR sync/validate, the pre-push guard):
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
-- `outcome`: `ok` \| `pending_approval` (a draft or share request now waits for your tap) \| `refused` (exit 3) \|
-  `error` (exit 1). `reason`: a coarse code (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
+- `outcome`: `ok`, `pending_approval` (waits for a tap), `refused` (exit 3), `error` or `failed`
+  (exit 1), `noop` (no change) or `skipped` (an inapplicable step). `reason` holds a coarse code
+  (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,
   `too_large`, `network`, `api`, …) matched on the error with paths, quoted values and addresses blanked
   first (so a file name or address can't pick the code); the text itself is never stored. Recipient domains are
   kept only when they look like hostnames, `--export` only when it looks like a format. The writer sets 0644 on the
@@ -247,12 +250,19 @@ flowchart LR
   turns --> sa["stg_actions<br/>(the agent's own families, writer agent)"]
   actions["actions/*.jsonl"] --> sa
   tools["tools/*.jsonl"] --> sc["stg_tool_calls"]
+  models["models/*.jsonl"] --> sm["stg_model_calls"]
+  st --> u["fct_usage"]
+  sm --> u
+  sm --> f
+  u --> f
   st --> f["fct_traces<br/>one row per trace_id"]
   sa --> f
   sc --> f
   st --> m["mart_daily_agent_metrics<br/>one row per local day"]
   sa --> m
   sc --> m
+  u --> m
+  u --> j["mart_dev_job_usage"]
   f --> m
   m --> r["agentctl traces report<br/>(Telegram text)"]
 ```
@@ -260,32 +270,34 @@ flowchart LR
 - **Staging** (`staging.*`): `read_json(…, union_by_name = true)` with an explicit column list per directory
   (`macros/read_traces.sql`), so a key no event has yet is NULL and a new one is ignored; malformed lines
   are skipped; a directory without any `*.jsonl` (no `tools/` yet) is an empty table of the same shape.
-  `event_date` is the local (America/Los_Angeles) date from `ts`, the same as the file name. Codex's
-  `input_tokens` lose the cache reads they include, so `input_tokens` means the same for both CLIs (the
-  "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
+  `event_date` is the local (America/Los_Angeles) date from `ts`. `stg_turns` keeps the reported input
+  alongside the CLI's input after removing known cache reads. `stg_model_calls` keeps one row per
+  gateway call from `models/`, including refusals and calls whose trace ID is missing or unmatched.
+  Gateway egress actions remain in the raw files. `stg_actions` is `actions/` plus the
   agent's action events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
   contributes only actions whose family is on an explicit list of agent families (`agent_action_families()`
-  in `macros/action_families.sql`: `tg`, `tasks`, `chats`, `devchat`, `mailchat`, `peer`, `overview`, `chat`, `bridge`, `elsewhere`,
-  `decision`, `dev_job`, `pr_validate`, `pr_sync`, `git`, `site_ladder`; a test checks it against the code's `write_action`
-  calls), so a line the agent writes there in a root tool's family (an `email.send`, a `turn.begin`, whatever
-  its `writer` claims) counts nowhere: root action numbers come only from the root-owned `actions/`.
-  `counts_as_request` is true for root actions and the agent's own side effects (`tg`, `tasks`), false for
-  the bridge's and runners' housekeeping. Rows
-  without a parsable `ts` or their key fields (provider/outcome, action/outcome) are dropped in staging, so one
-  bad line in an agent-writable file can't stop the marts from building.
-- **`marts.fct_traces`**: one row per non-null trace id (Remote Control and SSM events have none) that has a
-  turn, a tool call or a `counts_as_request` action (a trace with only housekeeping actions, e.g. an overview
-  refresh or a PR scan with its own new id, isn't a request; on a request's trace they count): entry,
-  first provider, turns, summed cost and tokens, `duration_ms` (summed turn wall time), tool calls and
-  failures, action counts (`action_counts` map, emails sent / waiting for approval, refused, failed),
-  `outcome` = the last turn's (`no_turn` if only actions or tools were seen, e.g. a job still running),
-  `hit_usage_limit`, `used_fallback`.
-- **`marts.mart_daily_agent_metrics`**: per day: requests by entry, turns, cost, tokens, p50/p95 latency
-  (turn `wall_ms`, all and Telegram only), error / usage-limit / fallback rates (per turn), tool calls and
+  in `macros/action_families.sql`), which includes `group_card`. A test checks the list against the code's
+  `write_action` calls. Root action counts come only from the root-owned `actions/` directory.
+  `counts_as_request` is true for root actions, the agent's own side effects (`tg`, `tasks`) and
+  terminal job timing events and `bridge.scheduled` refusals. Staging drops rows without a parsable `ts`
+  or their key fields (provider/outcome, action/outcome).
+- **`marts.fct_traces`** has one row per trace ID with a turn, a tool call or a `counts_as_request` action.
+  It joins per-trace aggregates for usage, model calls, actions and tools. Housekeeping actions and
+  model calls can enrich a trace. A model call alone creates no run. `outcome` is the last turn's
+  outcome, `refused` for a schedule blocked before its first turn, or `no_turn` for other requests
+  without a turn. Terminal dev job status, if observed, has its own field.
+- **`marts.fct_usage`** stores one record per non-local CLI invocation or model call matched to a local
+  turn's trace. Local CLI counters are excluded. Fresh Codex and Claude usage can contribute tokens.
+  Each trace reports coverage separately for input, output and cache. See the
+  [usage guide](../setup/traces.md#token-sources-and-coverage).
+- **`marts.mart_dev_job_usage`** totals usage and coverage by job ID and phase.
+  **`marts.fct_trace_stages`** exposes individual turn, queue, runner, tool and gateway timing events.
+- **`marts.mart_daily_agent_metrics`** groups requests, turns, CLI cost, observed token sums, p50/p95
+  turn latency (all and Telegram), error, usage-limit and fallback rates (per turn), tool calls and
   failure rate (Remote Control's included), action counts by type (map), refused/failed actions, and the share
   of emails needing approval (drafts proposed for a tap / those + direct sends; an approved draft's own
   `email.send` isn't counted twice). Rates are NULL on a day with nothing to divide by; the report re-divides
-  the sums for its window and takes percentiles from `stg_turns` (they don't add up across days).
+  the sums for its window and takes percentiles from the underlying turns and runs.
 - **Tests** (`dbt build` runs them): not_null/unique on `fct_traces.trace_id` and `metric_date`, not_null on
   the keys and outcomes, accepted_values on every outcome/entry/kind. Accepted_values only *warn* (the report
   shows "Data checks: N warnings"): a newer event schema must not stop the marts from building.
