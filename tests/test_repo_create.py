@@ -116,7 +116,7 @@ class Base(unittest.TestCase):
         self.gh = FakeGitHub()
         patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
                    (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
-                   (h, "wake_for_bridge", lambda: None), (h, "CHAT_QUEUE_URL", "q"),
+                   (h, "wake_for_bridge", lambda origin=None: None), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG}), (rc, "http_open", self.gh)]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
