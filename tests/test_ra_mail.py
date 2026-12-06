@@ -94,6 +94,12 @@ def make_raw(from_=OWNER, ar=GOOD_AR, body=GMAIL_FWD, html=None, files=(), below
     return f"Delivered-To: {BOT}\r\n".encode() + head + msg.as_bytes(policy=email.policy.SMTP)
 
 
+def peer_raw(entry, **overrides):
+    headers = {"from_": entry.address, "ar": f"mx.google.com; dkim=pass header.d={entry.signing_domain} header.b=abc",
+               "sig": SIG.replace("d=example.com", f"d={entry.signing_domain}"), "body": "private body"}
+    return make_raw(**(headers | overrides))
+
+
 class FakeGmail:
     """Stands in for http_request: the token endpoint, users.messages list/get/modify, users.labels list/create."""
 
@@ -347,7 +353,7 @@ class ScopeTest(unittest.TestCase):
         raw = raw.replace(f"Date: {DATE_SLOT}".encode(), f"Date: {email.utils.formatdate(self.SENT)}".encode())
         headers = rm.raw_headers(rm.parse_message(raw))
         self.assertTrue(rm.verify(headers, OWNER)[0])
-        s = rm.check_scope(headers, received, OWNER, bot)
+        s = rm.check_scope(headers, received, "example.com", bot)
         return s.code, s.bcc
 
     def test_addressed_in_to_or_cc(self):
@@ -407,7 +413,7 @@ class ScopeTest(unittest.TestCase):
     def test_replay_scope(self):
         raw = make_raw(msgid="<a1@example.com>")
         raw = raw.replace(f"Date: {DATE_SLOT}".encode(), f"Date: {email.utils.formatdate(self.SENT)}".encode())
-        s = rm.check_scope(rm.raw_headers(rm.parse_message(raw)), self.SENT, OWNER, BOT)
+        s = rm.check_scope(rm.raw_headers(rm.parse_message(raw)), self.SENT, "example.com", BOT)
         self.assertRegex(s.key, r"^[0-9a-f]{64}$")
         store = {}
         self.assertIs(rm.replay_scope(s, "m1", store, self.SENT, remember=True), s)
@@ -1178,8 +1184,8 @@ class ArchiveTest(Base):
         return entry
 
     def add_peer_mail(self, entry, msg_id, now=None, ar=None, subject="[RA-#123] private subject"):
-        ar = ar or f"mx.google.com; dkim=pass header.d={entry.signing_domain}"
-        self.gmail.add(msg_id, make_raw(from_=entry.address, ar=ar, subject=subject, body="private body"),
+        overrides = {"ar": ar} if ar is not None else {}
+        self.gmail.add(msg_id, peer_raw(entry, subject=subject, **overrides),
                        date=(now or self.NOW + 1) * 1000)
 
     def test_peer_requires_dkim_and_sender_match_and_logs_metadata(self):
@@ -1208,6 +1214,47 @@ class ArchiveTest(Base):
         events = rm.activity.read_local(rm.activity.parse_since("2d"), owner_uid=os.getuid())
         self.assertTrue(any(e["request_id"] == "spoof" and e["action"] == "inbound" for e in events))
         self.assertNotIn("private", json.dumps(by_id) + json.dumps(events))
+
+    def test_peer_scope_checks_the_passing_signature_date_and_recipients(self):
+        entry = self.registered_peer(address="desk@example.org", signing_domain="muse.ai")
+        self.first_run()
+        at = self.NOW + 1
+        sig = "v=1; a=rsa-sha256; d=muse.ai; s=s1; h=from:to:date:message-id; bh=Zm9vYmFy; b=abcDEF"
+        for msg_id, overrides in (
+            ("fresh", {"sig": sig}),
+            ("wrongrecipient", {"sig": sig, "to": "other@example.org"}),
+            ("stale", {"sig": sig, "date": email.utils.formatdate(at - rm.FRESH_WINDOW - 1)}),
+            ("unsignedfrom", {"sig": sig.replace("from:", "")}),
+            ("unsignedto", {"sig": sig.replace(":to:", ":"), "to": "other@example.org", "cc": BOT}),
+            ("unsignedid", {"sig": sig.replace(":message-id", "")}),
+            ("otherpass", {"ar": "mx.google.com; dkim=pass header.d=muse.ai header.b=zzz", "sig": sig}),
+        ):
+            self.gmail.add(msg_id, peer_raw(entry, **overrides), date=at * 1000)
+        self.gmail.add("signedcc", peer_raw(entry, sig=sig.replace(":to:", ":to:cc:"),
+                                           to="other@example.org", cc=BOT), date=at * 1000)
+        text, ok = self.archive(at + 10)
+        self.assertTrue(ok, text)
+        self.assertEqual(set(self.cards()), {"fresh", "signedcc"})
+        self.assertEqual({x["id"] for x in self.index()}, {"fresh", "signedcc"})
+        drops = {x["email"]: x for x in self.spooled() if x.get("notice") == "dropped"}
+        self.assertEqual(set(drops), {"wrongrecipient", "stale", "unsignedfrom", "unsignedto", "unsignedid", "otherpass"})
+        self.assertTrue(all(d["code"] == "scope" and d["reason"] == rm.drop_reason("scope") for d in drops.values()))
+        self.assertTrue(all(rm.REFUSED_LABEL in self.gmail.label_names(msg_id) for msg_id in drops))
+        events = rm.activity.read_local(rm.activity.parse_since("2d"), owner_uid=os.getuid())
+        self.assertEqual({e["request_id"] for e in events if e["action"] == "inbound"
+                          and e["details"].get("reason") == "scope"}, set(drops))
+        self.assertNotIn("private body", json.dumps(events))
+
+    def test_peer_card_waits_for_replay_store_and_retries_the_same_gmail_id(self):
+        entry = self.registered_peer()
+        self.first_run()
+        self.add_peer_mail(entry, "retry")
+        with mock.patch.object(rm, "save_msgids", side_effect=OSError("disk full")):
+            self.assertFalse(self.archive(self.NOW + 10)[1])
+        self.assertEqual(self.cards(), {})
+        self.assertNotIn(rm.ARCHIVED_LABEL, self.gmail.label_names("retry"))
+        self.assertTrue(self.archive(self.NOW + 20)[1])
+        self.assertEqual(set(self.cards()), {"retry"})
 
     def test_peer_pagination_keeps_owner_forward_and_peer_behind_full_page(self):
         peer = self.registered_peer()
@@ -1297,8 +1344,7 @@ class ArchiveTest(Base):
             peer = rm.registry().by_name("desk")
             self.assertEqual(peer.activated_at, int(activation * 1000))
             for msg_id, offset in (("before", -1), ("after", 1)):
-                self.gmail.add(msg_id, make_raw(from_=peer.address, subject=msg_id,
-                                               ar="mx.google.com; dkim=pass header.d=muse.example"),
+                self.gmail.add(msg_id, peer_raw(peer, subject=msg_id),
                                date=peer.activated_at + offset)
             self.assertTrue(self.archive(self.NOW + 240)[1])
         self.assertEqual({r["id"] for r in self.index()}, {"before", "after"})
@@ -1416,9 +1462,8 @@ class ArchiveTest(Base):
         self.gmail.hidden.add(gmail_id)
 
     def add_reply(self, entry, msg_id, below=(), msgid="", subject="Re: [RA-#123] private subject", at=None):
-        ar = f"mx.google.com; dkim=pass header.d={entry.signing_domain}"
-        self.gmail.add(msg_id, make_raw(from_=entry.address, ar=ar, subject=subject, body="private body",
-                                        below=below, msgid=msgid), date=(at or self.NOW + 1) * 1000)
+        self.gmail.add(msg_id, peer_raw(entry, subject=subject, below=below, msgid=msgid),
+                       date=(at or self.NOW + 1) * 1000)
 
     def cards(self):
         """{email id: card} from the spool (the card names the archived path, which ends in the email id)."""
@@ -1483,7 +1528,7 @@ class ArchiveTest(Base):
         self.assertEqual((rec["rfc_id"], rec["checks"]), (None, 1))
         self.assertNotIn("resume", self.cards()["reply"])
 
-    def test_wrong_peer_and_duplicate_inbound_get_no_resume(self):
+    def test_wrong_peer_gets_no_resume_and_replayed_reply_gets_no_card(self):
         a = self.registered_peer(name="a", inbound=50)
         b = self.registered_peer(name="b", address="other@muse.example", inbound=50)
         self.first_run()
@@ -1492,14 +1537,20 @@ class ArchiveTest(Base):
         self.add_reply(b, "fromb", below=[("In-Reply-To", kept)])
         self.add_reply(a, "first", below=[("In-Reply-To", kept)], msgid="<r1@muse.example>")
         self.assertTrue(self.archive(self.NOW + 10)[1])
-        self.add_reply(a, "copy", below=[("In-Reply-To", kept)], msgid="<r1@muse.example>", at=self.NOW + 11)
+        self.gmail.add("copy", self.gmail.msgs["first"]["raw"], date=(self.NOW + 11) * 1000)
+        self.assertEqual(self.gmail.msgs["copy"]["raw"], self.gmail.msgs["first"]["raw"])
         self.assertTrue(self.archive(self.NOW + 20)[1])
         cards = self.cards()
+        self.assertEqual(set(cards), {"first", "fromb"})
         self.assertIn("resume", cards["first"])
         self.assertNotIn("resume", cards["fromb"])
-        self.assertNotIn("resume", cards["copy"])
+        self.assertEqual(rm.load_archive_state()["peer"]["in"][a.name], [self.NOW + 10])
+        [drop] = [x for x in self.spooled() if x.get("notice") == "dropped"]
+        self.assertEqual((drop["email"], drop["code"], drop["reason"]), ("copy", "replay", rm.drop_reason("replay")))
+        self.assertTrue(any(action == "inbound" and outcome == "refused" and details.get("reason") == "replay"
+                            for action, outcome, details in self.peer_activity()))
         results = {d.get("result") for a_, _o, d in self.peer_activity() if a_ == "match"}
-        self.assertEqual(results, {"matched", "no_match", "duplicate"})
+        self.assertEqual(results, {"matched", "no_match"})
 
     def test_delegations_list_and_close(self):
         entry = self.registered_peer(inbound=50)
@@ -1664,7 +1715,8 @@ class ArchiveTest(Base):
         with mock.patch.object(rm, "save_msgids", mock.Mock(side_effect=OSError("disk full"))):
             text, ok = self.archive()
         self.assertFalse(ok)
-        self.assertIn("so no agent turn this run", text)
+        self.assertIn("couldn't write", text)
+        self.assertIn("no agent turn or new peer card this run", text)
         self.assertEqual(self.spooled(), [])
 
     def test_direct_email_from_the_owner_queues_a_turn(self):

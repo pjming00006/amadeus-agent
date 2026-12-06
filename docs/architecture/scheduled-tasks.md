@@ -238,7 +238,7 @@ flowchart LR
 The owner may use several groups (each only the owner and the bot) besides the private chat, one per topic.
 
 - **Which chat.** Every agent turn the bridge runs (chat, task, follow-up, mail, failed-job check, decision) gets a
-  `[Chat: private]` or `[Chat: group "<title>"]` line under its `[Now: …]` line (`host/lib/chat/chat_titles.py`:
+  `[Chat: private]` or `[Chat: group (untrusted title) "<title>"]` line under its `[Now: …]` line (`host/lib/chat/chat_titles.py`:
   `getChat` once per group per 6 h, cached in `~/.local/state/remote-agent/chat-titles.json`; no title: the id).
   `lib/prompts/agent-tasks.md` tells the agent to check it before `agent-tasks create` and, when another group fits
   better, to create the task there with `--chat` (below) instead of asking the owner to repeat the request; never
