@@ -3,8 +3,8 @@
 -- Telegram approval taps) aren't requests and are left out, and so are traces with only the bridge's or
 -- runners' housekeeping actions (stg_actions.counts_as_request false: an overview refresh, a PR scan);
 -- on a trace that is a request, those count in its actions.
---   outcome: the last turn's outcome; no_turn when only actions or tool calls were recorded (a turn
---            still running, or its event lost).
+--   outcome: the last turn's outcome, or refused for a scheduled run blocked before its first turn.
+--            Other requests without a recorded turn have outcome no_turn.
 --   duration_ms: summed wall time of the trace's turns (what the caller waited).
 
 with turns as (
@@ -38,7 +38,7 @@ spine as (
 turn_agg as (
   select
     trace_id,
-    arg_min(entry, event_at) as entry,
+    arg_min(entry, event_at) as turn_entry,
     first(provider order by event_at, is_fallback, provider, model) as provider,
     first(model order by event_at, is_fallback, provider, model) as first_model,
     first(is_fallback order by event_at, is_fallback, provider, model) as starts_with_fallback,
@@ -56,7 +56,7 @@ turn_agg as (
     sum(duration_ms) as provider_duration_ms,
     sum(queue_ms) as bridge_queue_ms,
     sum(slot_wait_ms) as slot_wait_ms,
-    arg_max(outcome, event_at order by is_fallback desc) as outcome,
+    arg_max(outcome, event_at order by is_fallback desc) as turn_outcome,
     count_if(outcome = 'error') as error_turns,
     bool_or(outcome = 'limited') as hit_usage_limit,
     bool_or(is_fallback) as used_fallback
@@ -126,6 +126,8 @@ action_agg as (
     count_if(action = 'tg.send_file' and outcome = 'ok') as files_sent,
     arg_max(meta ->> 'automatic', event_at)
       filter (where action = 'bridge.fallback' and outcome = 'ok') as bridge_fallback_automatic,
+    bool_or(is_scheduled_refusal) as scheduled_refused,
+    arg_max(nullif(meta ->> 'task_id', ''), event_at) filter (where is_scheduled_refusal) as scheduled_task_id,
     arg_max(meta ->> 'job_id', event_at) filter (where action = 'dev_job.timing') as job_id,
     arg_max(meta ->> 'status', event_at) filter (where action = 'dev_job.timing') as job_status,
     arg_max_null(try_cast(meta ->> 'queue_ms' as bigint), event_at)
@@ -141,12 +143,12 @@ select
   spine.trace_date,
   spine.first_event_at,
   spine.last_event_at,
-  coalesce(turn_agg.entry, case when action_agg.job_id is not null then 'dev_job' else 'unknown' end) as entry,
-  case
-    when turn_agg.entry in ('telegram', 'scheduled', 'dev_job') then turn_agg.entry
-    when turn_agg.entry is null and action_agg.job_id is not null then 'dev_job'
-    else 'other'
-  end as workload,
+  coalesce(turn_agg.turn_entry, case
+    when action_agg.scheduled_refused then 'scheduled'
+    when action_agg.job_id is not null then 'dev_job'
+    else 'unknown'
+  end) as entry,
+  case when entry in ('telegram', 'scheduled', 'dev_job') then entry else 'other' end as workload,
   turn_agg.provider,
   case when not turn_agg.starts_with_fallback or action_agg.bridge_fallback_automatic = 'false'
     then turn_agg.provider end as starting_provider,
@@ -155,7 +157,7 @@ select
   turn_agg.providers,
   turn_agg.models,
   turn_agg.account,
-  turn_agg.task_id,
+  coalesce(turn_agg.task_id, action_agg.scheduled_task_id) as task_id,
   coalesce(turn_agg.job_id, action_agg.job_id) as job_id,
   action_agg.job_status,
   coalesce(turn_agg.turn_count, 0)::bigint as turn_count,
@@ -204,10 +206,10 @@ select
   coalesce(action_agg.mail_actions, 0)::bigint as mail_actions,
   coalesce(action_agg.drive_actions, 0)::bigint as drive_actions,
   coalesce(action_agg.files_sent, 0)::bigint as files_sent,
-  coalesce(turn_agg.outcome, 'no_turn') as outcome,
+  coalesce(turn_agg.turn_outcome, case when action_agg.scheduled_refused then 'refused' else 'no_turn' end) as outcome,
   case
     when workload = 'dev_job' and job_status in ('done', 'failed', 'cancelled') then job_status = 'done'
-    when workload <> 'dev_job' and outcome in ('ok', 'error', 'limited', 'aborted') then outcome = 'ok'
+    when workload <> 'dev_job' and outcome in ('ok', 'error', 'limited', 'aborted', 'refused') then outcome = 'ok'
   end as run_completed,
   coalesce(turn_agg.error_turns, 0)::bigint as error_turns,
   coalesce(turn_agg.hit_usage_limit, false) as hit_usage_limit,

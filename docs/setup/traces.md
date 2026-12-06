@@ -133,9 +133,11 @@ trace without a bridge action that identifies the switch appears under `unlinked
 unknown starting provider and model. This can occur in older data.
 
 A completed run means the last provider call reported `ok` or the dev runner recorded `done` (which can
-include findings or a merge that needs attention). Completion rate uses only known outcomes. Historical
-dev traces without a recorded terminal status and traces without a recognized turn outcome stay in the
-run count and contribute to `unknown_outcomes`.
+include findings or a merge that needs attention). Completion rate uses only known outcomes.
+A schedule refused before its agent starts counts as a known non-completion under its task ID.
+Its starting provider, model, tokens and timing are unknown. Historical dev traces without a recorded
+terminal status and other traces without a recognized outcome stay in the run count and contribute to
+`unknown_outcomes`.
 
 ### Dev job totals
 

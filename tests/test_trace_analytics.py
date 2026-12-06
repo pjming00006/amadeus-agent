@@ -415,6 +415,7 @@ class DbtMissingDirsTest(unittest.TestCase):
 LOOKUP = "t_0000000000000003"
 JOB_TRACE = "t_0123456789abcdef"
 LOCAL_JOB = "t_0000000000000007"
+SCHEDULE_REFUSAL = "t_0000000000000016"
 
 
 def usage(inp, out, read=0, write=0):
@@ -471,6 +472,8 @@ WORKLOAD_FIXTURE = {
         action(d2(28), "t_0000000000000014", "bridge.fallback", writer="agent", automatic=False),
         turn(d2(29), "t_0000000000000014", "telegram", "local", model="local-test", fallback=True),
         turn(d2(30), "t_0000000000000015", "dev_job", "claude", job_id="job-old", role="dev"),
+        agent_action(d2(31), SCHEDULE_REFUSAL, "bridge", "bridge.scheduled", "refused", "agent_unavailable",
+                     task_id="abc123"),
     ],
     "actions/2026-11-21.jsonl": [
         action(d2(20), None, "browser.full_browser"),
@@ -534,6 +537,13 @@ class WorkloadQueriesTest(unittest.TestCase):
                          ("local", "local-test", "automatic"))
         self.assertEqual(run["outcome"], "ok")
         self.assertEqual(run["usage_records_expected"], 3)
+        refused = runs[SCHEDULE_REFUSAL]
+        self.assertEqual((refused["workload"], refused["task_id"], refused["outcome"], refused["run_completed"]),
+                         ("scheduled", "abc123", "refused", False))
+        self.assertEqual((refused["turn_count"], refused["usage_records_expected"], refused["actions_refused"]),
+                         (0, 0, 1))
+        for field in ("starting_provider", "starting_model", "processed_input_tokens", "output_tokens"):
+            self.assertIsNone(refused[field], field)
         for suffix in ("4", "5", "9"):
             self.assertIsNone(runs["t_000000000000000" + suffix]["processed_input_tokens"])
         raw = query(self.base, "select reported_input_tokens, resumed from staging.stg_turns "
@@ -542,7 +552,14 @@ class WorkloadQueriesTest(unittest.TestCase):
                                {"reported_input_tokens": 350, "resumed": True}])
 
         groups = self.example(self.examples[1])
-        cohorts = {r["cohort"]: r for r in groups if r["cohort"] in ("scheduled_simple", "telegram_lookup")}
+        cohorts = {r["cohort"]: r for r in groups if r["starting_provider"] is not None
+                   and r["cohort"] in ("scheduled_simple", "telegram_lookup")}
+        [refusal_group] = [r for r in groups if r["cohort"] == "scheduled_simple" and r["starting_provider"] is None]
+        self.assertEqual((refusal_group["runs"], refusal_group["known_outcomes"], refusal_group["refused_runs"],
+                          refusal_group["completion_rate"]), (1, 1, 1, 0.0))
+        self.assertEqual((refusal_group["input_n"], refusal_group["output_n"], refusal_group["wall_n"],
+                          refusal_group["queue_n"]), (0, 0, 0, 0))
+        self.assertIsNone(refusal_group["turn_wall_ms_p50_p95"])
         self.assertEqual(cohorts["scheduled_simple"]["input_p50_p95"], [20.0, 29.0])
         out_p50, out_p95 = cohorts["scheduled_simple"]["output_p50_p95"]
         self.assertEqual(out_p50, 4.0)
@@ -620,7 +637,13 @@ class WorkloadQueriesTest(unittest.TestCase):
         dev = groups["dev_job"]
         self.assertEqual((dev["runs"], dev["completed"], dev["known_outcomes"], dev["unknown_outcomes"],
                           dev["completion_rate"]), (4, 1, 2, 2, 0.5))
-        self.assertEqual((groups["scheduled"]["input_p50"], groups["scheduled"]["input_p95"]), (20.0, 29.0))
+        scheduled = groups["scheduled"]
+        self.assertEqual(report["scheduled_traces"], 3)
+        self.assertEqual((scheduled["runs"], scheduled["known_outcomes"], scheduled["unknown_outcomes"],
+                          scheduled["completed"], scheduled["runs_with_refusals"]), (3, 3, 0, 2, 1))
+        self.assertAlmostEqual(scheduled["completion_rate"], 2 / 3)
+        self.assertEqual((scheduled["input_runs"], scheduled["timed_runs"]), (2, 2))
+        self.assertEqual((scheduled["input_p50"], scheduled["input_p95"]), (20.0, 29.0))
 
 
 class FixtureSanityTest(unittest.TestCase):

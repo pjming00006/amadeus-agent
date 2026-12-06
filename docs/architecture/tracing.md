@@ -276,18 +276,16 @@ flowchart LR
   Gateway egress actions remain in the raw files. `stg_actions` is `actions/` plus the
   agent's action events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
   contributes only actions whose family is on an explicit list of agent families (`agent_action_families()`
-  in `macros/action_families.sql`: `tg`, `tasks`, `chats`, `devchat`, `mailchat`, `peer`, `overview`, `chat`, `bridge`, `elsewhere`,
-  `decision`, `dev_job`, `pr_validate`, `pr_sync`, `git`, `site_ladder`; a test checks it against the code's `write_action`
-  calls), so a line the agent writes there in a root tool's family (an `email.send`, a `turn.begin`, whatever
-  its `writer` claims) counts nowhere: root action numbers come only from the root-owned `actions/`.
+  in `macros/action_families.sql`), which includes `group_card`. A test checks the list against the code's
+  `write_action` calls. Root action counts come only from the root-owned `actions/` directory.
   `counts_as_request` is true for root actions, the agent's own side effects (`tg`, `tasks`) and
-  terminal job timing events. Rows
-  without a parsable `ts` or their key fields (provider/outcome, action/outcome) are dropped in staging, so one
-  bad line in an agent-writable file can't stop the marts from building.
+  terminal job timing events and `bridge.scheduled` refusals. Staging drops rows without a parsable `ts`
+  or their key fields (provider/outcome, action/outcome).
 - **`marts.fct_traces`** has one row per trace ID with a turn, a tool call or a `counts_as_request` action.
   It joins per-trace aggregates for usage, model calls, actions and tools. Housekeeping actions and
   model calls can enrich a trace. A model call alone creates no run. `outcome` is the last turn's
-  outcome or `no_turn`. Terminal dev job status, if observed, has its own field.
+  outcome, `refused` for a schedule blocked before its first turn, or `no_turn` for other requests
+  without a turn. Terminal dev job status, if observed, has its own field.
 - **`marts.fct_usage`** stores one record per non-local CLI invocation or model call matched to a local
   turn's trace. Local CLI counters are excluded. Fresh Codex and Claude usage can contribute tokens.
   Each trace reports coverage separately for input, output and cache. See the
