@@ -768,7 +768,7 @@ class TasksTest(unittest.TestCase):
         self.addCleanup(setattr, h, "sqs", h.sqs)
         self.addCleanup(setattr, h, "ensure_running", h.ensure_running)
         h.sqs = types.SimpleNamespace(send_message=lambda **kw: sent.append(json.loads(kw["MessageBody"])))
-        h.ensure_running = lambda: None
+        h.ensure_running = lambda origin=None: None
         tasks.activity.RECORDED.clear()
         self.addCleanup(tasks._migrated.clear)
         return sent

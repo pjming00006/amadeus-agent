@@ -148,6 +148,7 @@ class ApprovalsTest(unittest.TestCase):
 
 class RefreshTest(Paths):
     def test_creates_pins_silently_then_skips_unchanged(self):
+        before = len(trace_events("overview.refresh"))
         self.assertEqual(self.ov.refresh(now=NOW), "create")
         (m1, send), (m2, pin) = self.calls()
         self.assertEqual((m1, m2), ("sendMessage", "pinChatMessage"))
@@ -165,11 +166,12 @@ class RefreshTest(Paths):
         self.assertEqual((method, edit["message_id"]), ("editMessageText", mid))
         self.assertIn("⏳ ab12cd · A new job", edit["text"])
         self.assertTrue(edit["text"].endswith("Updated 10:04"))
+        self.tg.answers = {"getChat": {"ok": True, "result": {"pinned_message": {"message_id": mid}}}}
         self.assertEqual(self.ov.refresh(safety=True, now=NOW + timedelta(minutes=14)), "edit",
                          "the safety refresh moves the Updated line")
-        self.assertEqual([e["outcome"] for e in trace_events("overview.refresh")][-4:], ["ok"] * 4)
-        self.assertEqual([e["meta"]["mode"] for e in trace_events("overview.refresh")][-4:],
-                         ["create", "unchanged", "edit", "edit"])
+        events = trace_events("overview.refresh")[before:]
+        self.assertEqual([e["outcome"] for e in events], ["ok", "ok"])
+        self.assertEqual([e["meta"]["mode"] for e in events], ["create", "edit"])
 
     def test_recreates_a_deleted_message(self):
         self.ov.refresh(now=NOW)
@@ -195,12 +197,26 @@ class RefreshTest(Paths):
 
     def test_safety_refresh_repins_when_nothing_is_pinned(self):
         self.ov.refresh(now=NOW)
+        before = len(trace_events("overview.refresh"))
         self.tg.answers = {"getChat": {"ok": True, "result": {"id": 42}}}
         self.ov.refresh(safety=True, now=NOW)
         self.assertEqual([m for m, _ in self.calls()][-2:], ["getChat", "pinChatMessage"])
         self.tg.answers = {"getChat": {"ok": True, "result": {"id": 42, "pinned_message": {"message_id": 7}}}}
         self.ov.refresh(safety=True, now=NOW)
         self.assertEqual(self.calls()[-1][0], "getChat", "another pin the owner made is left alone")
+        event, = trace_events("overview.refresh")[before:]
+        self.assertEqual((event["outcome"], event["meta"]["mode"]), ("ok", "repin"))
+
+    def test_unchanged_failures_still_trace(self):
+        self.ov.refresh(now=NOW)
+        self.tg.answers = {"getChat": {"ok": False}}
+        self.ov.refresh(safety=True, now=NOW)
+        self.assertEqual(trace_events("overview.refresh")[-1]["reason"], "pin_check_failed")
+        original, _ = self.ov.gather(NOW)
+        with mock.patch.object(self.ov, "gather", return_value=(original, ["approvals"])):
+            self.assertEqual(self.ov.refresh(now=NOW), "unchanged")
+        e = trace_events("overview.refresh")[-1]
+        self.assertEqual((e["outcome"], e["reason"], e["meta"]["mode"]), ("error", "partial", "unchanged"))
 
     def test_failures_are_caught_and_traced(self):
         def broken(*a, **kw):
@@ -208,7 +224,7 @@ class RefreshTest(Paths):
         self.ov.list_tasks = broken
         self.tg.call = broken
         self.assertEqual(self.ov.refresh(now=NOW), "error")
-        self.assertEqual(trace_events("overview.refresh")[-1]["reason"], "RuntimeError")
+        self.assertEqual(trace_events("overview.refresh")[-1]["reason"], "refresh_failed")
 
     def test_tasks_waiting_and_due(self):
         self.tasks = [{"id": "t1a2b", "state": "pending", "summary": "Weekdays 09:00",

@@ -39,6 +39,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import stat
 import subprocess
@@ -284,6 +285,8 @@ def observe(runs, ec2_state, launch, transition, now):
         last.update(end=t or last.get("seen") or last["start"])
         if not t:
             last["about"] = True
+        if ec2_state == "stopping":
+            last["stop_pending"] = True
         closed = True
     return runs, closed
 
@@ -309,17 +312,40 @@ def hours_today(runs, now, tz):
     return running_hours(runs, now, day_start(now, tz))
 
 
-def look(cfg, via, now=None, check_health=True):
-    """Ask the Lambda for EC2 state, check vLLM when it runs, and summarize the updated ledger."""
-    r = ask("status", via, now)
-    now = int(time.time()) if now is None else now
-    ec2_state, launch = r.get("state"), epoch(r.get("launch_time"))
-    ok = check_health and ec2_state == "running" and healthy(cfg)
+def observe_box(via, now=None, refresh=False):
+    """Serialize the status observation and ledger write so either caller can record the stop once."""
     files.ensure_dir(SECRETS_DIR)
     files.ensure_dir(STATE_DIR)
     with approval.Lock(LOCK_FILE):
-        runs, _ = observe(load_runs(), ec2_state, launch, transition_time(r.get("transition")), now)
+        runs = load_runs()
+        last = runs[-1] if runs else None
+        watching = last is not None and (last.get("end") is None or last.get("stop_pending"))
+        if refresh and not watching:
+            return None
+        r = ask("status", via, now)
+        now = int(time.time()) if now is None else now
+        ec2_state, launch = r.get("state"), epoch(r.get("launch_time"))
+        runs, _ = observe(runs, ec2_state, launch, transition_time(r.get("transition")), now)
+        stopped = watching and ec2_state == "stopped" and runs and runs[-1]["start"] == last["start"]
+        if watching and ec2_state in ("stopped", "shutting-down", "terminated") and runs:
+            runs[-1].pop("stop_pending", None)
         save_runs(runs)
+        if stopped:
+            # EC2 can identify a guest shutdown, but it does not report the guest's idle/cap decision.
+            reason = ("instance_shutdown" if r.get("reason_code") == "Client.InstanceInitiatedShutdown"
+                      else "unknown")
+            trace_id = f"t_{secrets.token_hex(8)}"
+            activity.record("gpu", "stop", "done", trace_id, "system", "GPU model box stopped",
+                            {"trace_id": trace_id, "reason": reason}, tool="ra-gpu")
+            trace.trace_write("ra-gpu", action="gpu.refresh", reason=reason,
+                              meta={"state": "stopped"}, trace_id=trace_id)
+    return ec2_state, launch, now, runs
+
+
+def look(cfg, via, now=None, check_health=True):
+    """Ask the Lambda for EC2 state, check vLLM when it runs, and summarize the updated ledger."""
+    ec2_state, launch, now, runs = observe_box(via, now)
+    ok = check_health and ec2_state == "running" and healthy(cfg)
     hours, about = hours_today(runs, now, owner_tz.zone())
     hours_24h, about_24h = running_hours(runs, now, now - 86400)
     return {"state": classify(ec2_state, ok, launch, now), "ec2_state": ec2_state, "launch": launch,
@@ -495,9 +521,9 @@ def cmd_stop(host_shutdown=False):
     via = caller_via()
     r = ask("stop", via)
     changed = bool(r.get("changed"))
-    trace.trace(from_state=r.get("state") if not changed else "running", stopped=changed, via=via)
+    trace.trace(from_state=r.get("state") if not changed else "running", stop_requested=changed, via=via)
     if changed:
-        activity.record("gpu", "stop", "done", None, actor_of(via), "GPU model box stopping", {"via": via},
+        activity.record("gpu", "stop", "started", None, actor_of(via), "GPU model box stopping", {"via": via},
                         tool="ra-gpu")
         files.journal("ra-gpu", f"stop requested (via {via})")
         say("GPU box: stopping. Its disk stays; start it again with: sudo ra-gpu start")
@@ -543,22 +569,17 @@ def stop_for_shutdown():
 
 
 def cmd_refresh():
-    """idle-check, every 5 min: while root's ledger has an open run, look once, so a stop the box did by itself
-    is noted close to when it happened. Silent; one trace event only when a run closed."""
+    """Idle-check polls while a run is open or its final stopped state has yet to be observed."""
     runs = load_runs()
-    if not (runs and runs[-1].get("end") is None):
+    if not runs or (runs[-1].get("end") is not None and not runs[-1].get("stop_pending")):
         return 0
-    cfg = box_config()
-    if cfg is None:
-        return 0
-    r = ask("status", "host")
-    now = int(time.time())
-    with approval.Lock(LOCK_FILE):
-        runs, closed = observe(load_runs(), r.get("state"), epoch(r.get("launch_time")),
-                               transition_time(r.get("transition")), now)
-        save_runs(runs)
-    if closed:
-        trace.trace("gpu.refresh", outcome="ok", state=r.get("state"))
+    try:
+        if box_config() is not None:
+            observe_box("host", refresh=True)
+    except (Failed, Refused, OSError):
+        trace.trace_write("ra-gpu", action="gpu.refresh", outcome="error", reason="status_failed",
+                          trace_id=f"t_{secrets.token_hex(8)}")
+        raise
     return 0
 
 
