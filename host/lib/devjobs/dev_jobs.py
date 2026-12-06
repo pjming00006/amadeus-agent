@@ -525,6 +525,7 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
                 pr, created = self.continued_pr()
             if pr:
                 self.record_pr(pr)
+                self.verify_pr("continue", pr)
                 summary = pr.get("body") or ""
                 if not job.get("sync") and not created:
                     last_comment = self.pr_last_comment(gh, self.pr_number)
@@ -698,7 +699,7 @@ def run_job(job, tg, default_chat):
         published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
                               and job.get("review_published"))
         if published_approval:
-            runner.verify_reviewed_pr()
+            runner.verify_pr("final")
         runner.update(status="done", finished=now_iso())
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
                        if not job.get("pr_number") else "The review was not published to GitHub.")
@@ -744,9 +745,9 @@ def run_job(job, tg, default_chat):
         elif getattr(e, "reason", None) in ("pr_lookup", "pr_creation", "review_publication"):
             runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url") or job.get("compare_url")),
                         ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌")
-        elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed"):
+        elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed", "pr_base_mismatch"):
             runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")),
-                        ("Retry", continue_hint(job) if e.reason == "pr_head_changed" else None), emoji="❌")
+                        ("Retry", continue_hint(job) if e.reason != "pr_closed" else None), emoji="❌")
         else:
             runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:

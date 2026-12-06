@@ -268,7 +268,7 @@ class ContinueTest(GitJobTest):
         self.sh(self.clone, "branch", "--quiet", "-D", self.BRANCH)
         old = {"id": "xyz123", "task": "Old task."}
         self.pr = {"number": 49, "state": "open", "html_url": "https://github.com/owner/repo/pull/49",
-                   "head": {"ref": self.BRANCH, "repo": {"full_name": "owner/repo"}},
+                   "head": {"ref": self.BRANCH, "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main"},
                    "body": dev_jobs.pr_body(PR_BODY.format(what="earlier work"), old)}
         FakeGitHub.prs = {49: self.pr}
         FakeGitHub.comment_text = "**Reviewer agent, round 2/3: 🔁 Changes requested**\n\n1. [major] g.txt: wrong"
@@ -316,6 +316,21 @@ class ContinueTest(GitJobTest):
         self.assertTrue(job["review_published"])
         self.assertIn("round 1/3: ✅ Approve", self.gh.comments()[-1])
 
+    def test_continue_refuses_prs_targeting_a_nondefault_branch(self):
+        self.pr["base"]["ref"] = "release"
+        FakeGitHub.by_head = {self.BRANCH: self.pr}
+        for idx, cont in enumerate(({"pr": 49}, {"branch": self.BRANCH})):
+            with self.subTest(continues=cont), mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+                job = self.run_job(id=f"test{idx}a", continues=cont)
+                self.assertEqual(job["status"], "failed")
+                self.assertEqual(job["pr_url"], self.pr["html_url"])
+                self.assertIn("PR #49 must target main.", job["error"])
+                self.assertEqual(self.calls, [])
+                self.assertFalse([c for c in self.gh.calls if c[0] in ("open_pr", "comment")])
+                trace.assert_any_call("dev_job", "dev_job.verify_pr", "error", "pr_base_mismatch",
+                                      job["trace_id"], job_id=job["id"], pr=49, stage="continue")
+        self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+
     def test_continue_a_branch_opens_a_pr_before_review_and_refreshes_its_body(self):
         def check_pr(_cwd):
             saved = dev_jobs.load_job("abcdef")
@@ -347,6 +362,8 @@ class ContinueTest(GitJobTest):
                               job_id=job["id"], reused=False)
         trace.assert_any_call("dev_job", "dev_job.publish_review", "ok", trace_id=job["trace_id"],
                               job_id=job["id"], round="2", pr=7)
+        trace.assert_any_call("dev_job", "dev_job.verify_pr", "ok", None, job["trace_id"],
+                              job_id=job["id"], pr=7, stage="final")
 
     def test_open_pr_race_reuses_the_pr_found_after_creation_error(self):
         self.steps = [REVIEW_APPROVE]
@@ -423,7 +440,8 @@ class ContinueTest(GitJobTest):
             self.sh(other, "push", "--quiet", "origin", self.BRANCH)
 
         self.steps = [[push, REVIEW_APPROVE]]
-        job = self.run_job(continues={"branch": self.BRANCH})
+        with mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+            job = self.run_job(continues={"branch": self.BRANCH})
         self.assertNotEqual(self.sh(self.origin, "rev-parse", self.BRANCH), reviewed)
         self.assertEqual((job["status"], job["review_commit"]), ("failed", reviewed))
         self.assertTrue(job["review_published"])
@@ -432,15 +450,53 @@ class ContinueTest(GitJobTest):
         self.assertIn("✅ Approve", review)
         self.assertIn("Run a review of the latest commit.", self.telegram_failure())
         self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+        trace.assert_any_call("dev_job", "dev_job.verify_pr", "error", "pr_head_changed", job["trace_id"],
+                              job_id=job["id"], pr=7, stage="final")
 
-    def test_pr_closed_during_review_does_not_get_a_merge_prompt(self):
-        def close(_cwd):
-            self.pr["state"] = "closed"
+    def test_pr_retargeted_during_review_blocks_publication(self):
+        def retarget(_cwd):
+            self.pr["base"]["ref"] = "release"
 
-        self.steps = [[close, REVIEW_APPROVE]]
-        job = self.run_job(continues={"pr": 49})
+        self.steps = [[retarget, REVIEW_APPROVE]]
+        with mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+            job = self.run_job(continues={"pr": 49})
         self.assertEqual(job["status"], "failed")
-        self.assertIn("PR #49 closed during the job.", self.telegram_failure())
+        self.assertFalse(job["review_published"])
+        self.assertEqual(len(self.gh.comments()), 1)  # just the continuation note
+        msg = self.telegram_failure()
+        self.assertIn("PR #49 must target main.", msg)
+        self.assertIn("--continue 49", msg)
+        self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+        trace.assert_any_call("dev_job", "dev_job.verify_pr", "error", "pr_base_mismatch", job["trace_id"],
+                              job_id=job["id"], pr=49, stage="publish")
+
+    def test_final_pr_check_traces_failures_after_publication(self):
+        get_pr = FakeGitHub.get_pr
+        for idx, (reason, message) in enumerate((
+            ("pr_base_mismatch", "PR #49 must target main."),
+            ("pr_closed", "PR #49 closed during the job."),
+            ("pr_lookup", "Could not verify PR #49 on GitHub."),
+        )):
+            def lookup(gh, number):
+                pr = get_pr(gh, number)
+                if not any("✅ Approve" in comment for comment in gh.comments()):
+                    return pr
+                if reason == "pr_base_mismatch":
+                    return {**pr, "base": {"ref": "release"}}
+                if reason == "pr_closed":
+                    return {**pr, "state": "closed"}
+                raise RuntimeError("GitHub GET: 502")
+
+            self.steps = [REVIEW_APPROVE]
+            self.calls.clear()
+            with self.subTest(reason=reason), mock.patch.object(FakeGitHub, "get_pr", lookup), \
+                    mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+                job = self.run_job(id=f"test{idx}a", continues={"pr": 49})
+                self.assertEqual(job["status"], "failed")
+                self.assertTrue(job["review_published"])
+                self.assertIn(message, job["error"])
+                trace.assert_any_call("dev_job", "dev_job.verify_pr", "error", reason, job["trace_id"],
+                                      job_id=job["id"], pr=49, stage="final")
         self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
 
     def test_continue_a_branch_without_a_pr_sends_a_compare_link(self):
