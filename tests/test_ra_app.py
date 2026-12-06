@@ -136,7 +136,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(m["repo"], "pjming00006/exampleApp")
         kinds = {v: d["kind"] for v, d in m["verbs"].items()}
         self.assertEqual(kinds, {"sync": "read", "accounts": "read", "dry-run": "read", "review-pending": "read",
-                                 "review-plan": "read", "apply": "approve", "review-apply": "approve"})
+                                 "review-plan": "read", "search": "read", "apply": "approve", "review-apply": "approve"})
         self.assertEqual(m["verbs"]["apply"]["argv"][1:], ["run_monthly.py", "--apply", "--confirm", "{code}"])
         self.assertEqual(m["verbs"]["review-apply"]["argv"][1:],
                          ["-m", "gsheets.review", "apply", "--confirm", "{code}"])
@@ -149,6 +149,28 @@ class ManifestTest(unittest.TestCase):
         import re
         for text in ("Re-run: python run_monthly.py --apply --confirm 7F3A9C", "Confirmation code: abcd1234"):
             self.assertTrue(re.search(m["verbs"]["apply"]["code"], text))
+
+    def test_example_app_search(self):
+        """search: read-only gsheets.search, every option checked; no value can pass as another flag."""
+        m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),
+                                 "exampleApp")
+        self.assertEqual(m["verbs"]["search"]["argv"][1:], ["-m", "gsheets.search"])
+        args = ["--merchant", "TRADER JOE'S", "--category=Food & Dining", "--card", "Amex-Gold",
+                "--min", "-12.5", "--max", "1000", "--since", "2026-01-01", "--until", "2026-12-31",
+                "--group", "merchant", "--limit", "50", "--subcategory", "Groceries/Market"]
+        self.assertEqual(ra.parse_options(m, "search", args), [
+            "--merchant", "TRADER JOE'S", "--category", "Food & Dining", "--subcategory", "Groceries/Market",
+            "--card", "Amex-Gold", "--min", "-12.5", "--max", "1000", "--since", "2026-01-01",
+            "--until", "2026-12-31", "--group", "merchant", "--limit", "50"])
+        self.assertEqual(ra.parse_options(m, "search", ["--merchant", "AMZN MKTP*2X/US. A-1"]),
+                         ["--merchant", "AMZN MKTP*2X/US. A-1"])
+        for args in (["--merchant", "--limit"], ["--merchant", "-x"], ["--merchant", " a"], ["--merchant", "a" * 41],
+                     ["--merchant", "a;b"], ["--merchant", "$HOME"], ["--category", "--card"], ["--card", "a'b"],
+                     ["--min", "--max"], ["--min", "1.234"], ["--min", "12345678"], ["--since", "2026-13-01"],
+                     ["--until", "2026-1-01"], ["--group", "card"], ["--limit", "0"], ["--limit", "1000"],
+                     ["--limit", "-1"], ["2026"], ["--merchant", "a", "--merchant", "b"]):
+            with self.subTest(args=args), self.assertRaises(ra.Refused):
+                ra.parse_options(m, "search", args)
 
     def test_example_app_egress_watch_redact(self):
         m = ra.validate_manifest(json.loads((ROOT / "host/apps/exampleApp.json").read_text()),

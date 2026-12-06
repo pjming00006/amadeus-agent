@@ -105,7 +105,10 @@ app user". Recover from an SSM shell: `sudo chown -R -h ra-app-<app>: /srv/agent
   token), `sheets.googleapis.com` (Sheets API), `www.googleapis.com` (Drive files list: gspread's `open(name)`)
 - watch: `plaid_integration/`, `gsheets/`, `requirements.txt`, `requirements.in`
 - read verbs: `sync [--month YYYY-MM]`, `accounts`, `dry-run`, `review-pending`, `review-plan` (reads
-  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json --file plan.json`)
+  `AUDIT/review_plan.json`: the agent supplies it with `sudo ra-app exampleApp put-file review_plan.json --file plan.json`),
+  `search` (`gsheets.search`, reads the sheet only: `--merchant`, `--category`, `--subcategory`, `--card` (each
+  starts with a letter or digit, up to 40 chars), `--min`/`--max` (amount, up to 2 decimals), `--since`/`--until`
+  (YYYY-MM-DD), `--group merchant`, `--limit 1-999` (the script caps it at 500))
 - approve verbs: `apply` (dry run `run_monthly.py`, then `run_monthly.py --apply --confirm CODE`) and
   `review-apply` (dry run `gsheets.review plan`, then `gsheets.review apply --confirm CODE`). CODE is taken from
   the dry run's output with the regex in the manifest (`--confirm CODE` or `Confirmation code: CODE`); adjust it
