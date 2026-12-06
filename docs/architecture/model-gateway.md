@@ -95,6 +95,25 @@ forms without `/v1`). Everything else, including the master key and every admin 
 (no client-side credentials unless the config opts in, which it doesn't). LiteLLM serves `/health/liveliness`
 and `/health/readiness` without a key (`readiness` says `healthy` and the DB state); both are 127.0.0.1 only.
 
+#### Hosted model budgets
+
+Hosted aliases default to $2 USD each per day, based on the alias's token rates. Set
+`agent_settings.model_gateway_daily_usd_<alias>` to override it. For example, use
+`model_gateway_daily_usd_luna = "0.75"` or `"0"` to pause that alias. The ledger resets at midnight Pacific
+time. The self-hosted alias uses the GPU runtime cap.
+
+The gateway meters one in-flight request per hosted alias. It charges the request to its start day and
+uses reported token usage when the request finishes. The last admitted request can take the estimate over
+the cap. If usage is missing or the request ends ambiguously, the gateway closes that day's budget.
+The private `/var/lib/ra-gateway` ledger survives gateway restarts. Requests refused at the cap return
+429 and emit a `daily_budget` trace. Client logging options cannot suppress budget settlement or
+metadata-only model call traces. The bridge sends one notice per refusal date to the owner's private
+chat and retries if Telegram has yet to confirm delivery, including after midnight. Background
+requests and client routing overrides are refused.
+
+Set a provider-side spend limit on the upstream key's project too. The gateway uses token rates to estimate
+spend, and the provider may also charge for services such as hosted tools.
+
 #### Network
 
 LiteLLM is third-party code that sees every prompt and holds the keys, so its unit runs with `IPAddressDeny=any`:
@@ -124,7 +143,8 @@ Metadata only, into the host's tracing ([tracing.md](tracing.md)): `/srv/agent/t
  "usage": {"input_tokens": 812, "output_tokens": 95}, "latency_ms": 1420, "ttft_ms": null, "cost_usd": 0.000129}
 ```
 
-- `reason` is a fixed code: refusals `bad_key`, `route`, `unknown_alias`, `not_set_up`; failures `backend_auth`,
+- `reason` is a fixed code. Refusals include `bad_key`, `route`, `unknown_alias`, `not_set_up`,
+  `daily_budget`, `budget_busy`, `budget_unavailable`, `routing_override` and `background`. Failures include `backend_auth`,
   `unreachable`, `timeout`, `rate_limit`, `context_window`, `bad_request`, `rejected` (refused by LiteLLM before
   any backend), `unavailable`, `backend_error`. Never the error message.
 - Never prompts, completions, tool arguments, keys, URLs or key hashes. LiteLLM's own logging of them is off

@@ -104,7 +104,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
-from chat import email_relay, gpu_idle_notice, gpu_wake
+from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
 import host_config  # same directory
 import idle_stop, task_alerts
 from devjobs import job_failures, pr_sync
@@ -779,8 +779,9 @@ class Bridge(Controls, Workers):
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
-                # spooled turns, decisions, pin, the GPU box's idle-stop heads-up
-                for feature in (mail_turns, job_failures, chat_decisions, overview, group_cards, gpu_idle_notice):
+                # spooled turns, decisions, pinned cards, GPU idle and gateway budget notices
+                for feature in (mail_turns, job_failures, chat_decisions, overview, group_cards,
+                                gpu_idle_notice, gateway_budget_notice):
                     feature.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001

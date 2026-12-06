@@ -34,7 +34,9 @@ TasksMax=128
 CPUWeight=50
 
 # Third-party code: no network but loopback (+ the drop-in's IPAddressAllow= for self-hosted backends),
-# none of the host's data (only its own trace dir), no privileges, no writable disk.
+# Only its own trace dir and private spend ledger are writable.
+StateDirectory=ra-gateway
+StateDirectoryMode=0700
 IPAddressDeny=any
 IPAddressAllow=localhost
 NoNewPrivileges=yes

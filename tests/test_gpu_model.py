@@ -342,16 +342,26 @@ class IdleStopTest(unittest.TestCase):
         state, reason, minute = self.run_minutes(state, 1, 200, metrics(running=1), boot_id="b2", boot=boot2)
         self.assertEqual((reason, minute), ("daily_cap", 120))
 
-    def test_new_day_in_cap_timezone_resets_the_count(self):
-        s = dict(self.settings, CAP_TIMEZONE="America/Los_Angeles")
-        # 06:30 UTC = 22:30 PST: 90 minutes later is past midnight Los Angeles time
+    def test_midnight_does_not_reset_the_cap(self):
+        # 22:30 PST. The cap should stop the box at 02:30, including time before midnight.
         boot = 1_796_106_600.0
-        state, _, _ = self.run_minutes({}, 1, 89, metrics(running=1), settings=s, boot=boot)
-        self.assertAlmostEqual(state["run_seconds"], 89 * 60)
-        day1 = state["day"]
-        state, _ = self.tick(state, 91, metrics(running=1), settings=s, boot=boot)
-        self.assertNotEqual(state["day"], day1)
-        self.assertLessEqual(state["run_seconds"], 60)
+        state, reason, minute = self.run_minutes({}, 1, 300, metrics(running=1), boot=boot)
+        self.assertEqual((reason, minute, state["run_seconds"]), ("daily_cap", 240, 4 * 3600))
+
+    def test_window_clips_old_runs_and_applies_during_startup_grace(self):
+        state, _ = self.tick({}, 240, metrics(running=1))
+        state, reason = self.tick(state, 1, metrics(running=1), boot_id="b2", boot=BOOT + 12 * 3600)
+        self.assertEqual(reason, "daily_cap")
+        state, reason = self.tick(state, 0, metrics(running=1), boot_id="b3", boot=BOOT + 25 * 3600)
+        self.assertIsNone(reason)
+        self.assertEqual(state["run_seconds"], 3 * 3600 + 60)
+
+    def test_existing_box_state_preserves_known_runtime_after_setup(self):
+        old = {"day": "2026-12-05", "boot_id": "b0", "last_tick": BOOT - 60, "run_seconds": 4 * 3600}
+        state, reason = self.tick(old, 1, metrics(running=1))
+        self.assertEqual(reason, "daily_cap")
+        self.assertEqual(state["run_seconds"], 4 * 3600 + 60)
+        self.assertNotIn("day", state)
 
     def test_zero_turns_a_rule_off_and_bad_values_fall_back(self):
         off = dict(self.settings, IDLE_STOP_MINUTES="0", DAILY_CAP_HOURS="0")
@@ -481,6 +491,17 @@ class KvPlanTest(unittest.TestCase):
         self.assertIn('--max-model-len "$max_len"', text)
         self.assertIn('kv_plan.py" healthy', text)
         self.assertIn('runuser -u vllm -- /usr/bin/python3 "$GM/bin/kv_plan.py" reset', (GM / "setup.sh").read_text())
+
+    def test_only_the_authenticated_proxy_listens_on_the_model_port(self):
+        script = (GM / "vllm-serve.sh").read_text()
+        self.assertTrue(script.rstrip().endswith("--host 127.0.0.1 --port 18000"))
+        site = (GM / "nginx.conf").read_text()
+        self.assertIn("listen 0.0.0.0:@MODEL_PORT@", site)
+        self.assertLess(site.index('if ($http_authorization != "Bearer @API_KEY@")'), site.index("location /"))
+        self.assertIn("return 401;", site)
+        self.assertIn("proxy_pass http://127.0.0.1:18000;", site)
+        self.assertIn("proxy_buffering off;", site)
+        self.assertIn("http://127.0.0.1:18000/metrics", (GM / "gpu_idle.py").read_text())
 
 
 class FetchModelTest(unittest.TestCase):
