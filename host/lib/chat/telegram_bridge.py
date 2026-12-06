@@ -100,7 +100,7 @@ import accounts  # same directory
 import agent_memory  # same directory
 import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
-from chat import chat_idle, chat_selection, chat_titles, conversations, overview
+from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
@@ -779,8 +779,9 @@ class Bridge(Controls, Workers):
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
-                # spooled turns, decisions, pin, GPU idle and gateway budget notices
-                for feature in (mail_turns, job_failures, chat_decisions, overview, gpu_idle_notice, gateway_budget_notice):
+                # spooled turns, decisions, pinned cards, GPU idle and gateway budget notices
+                for feature in (mail_turns, job_failures, chat_decisions, overview, group_cards,
+                                gpu_idle_notice, gateway_budget_notice):
                     feature.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001
@@ -802,6 +803,13 @@ class Bridge(Controls, Workers):
             log(f"dropping unreadable message {mid}")
             self.delete(receipt)
             return
+        cards = getattr(self, "group_cards", None)
+        if kind := body.get("group_card_event"):
+            if cards and kind in ("observe", "membership", "migration", "tap"):
+                cards.submit(kind, body, receipt)
+            else:
+                self.delete(receipt)
+            return
         if email_relay.wanted(body):
             self.delete(receipt)
             threading.Thread(target=email_relay.relay, args=(self.tg, body), daemon=True).start()
@@ -812,6 +820,9 @@ class Bridge(Controls, Workers):
         sent = int((m.get("Attributes") or {}).get("SentTimestamp") or 0)
         text = (body.get("text") or "").strip()
         task = body.get("task")
+        if (cards and body.get("group_interaction") and cards.owner(body) and not task
+                and not (text.startswith("/") and command_name(text) == "overview")):
+            cards.submit("observe", body)
         if task:
             activity = self.activity()  # outside the lock: runs provider.sh
         elif str(body.get("user_id")) in self.allowed:
@@ -871,6 +882,7 @@ def main():
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
     gpu_idle_notice.start(bridge)  # heads-up before the GPU box stops itself as idle
+    bridge.group_cards = group_cards.GroupCards(bridge)
     overview.start(bridge)  # the pinned overview in the owner's private chat: first refresh on the next tick
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
     threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # + webhook rescans
