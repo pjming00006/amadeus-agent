@@ -83,6 +83,14 @@ class Config(unittest.TestCase):
         self.assertIn("NAME=vllm_api_key", r["local-qwen"]["error"])
         self.assertEqual(mg.egress_hosts(r), [])
 
+    def test_gpu_address_does_not_wait_for_the_key(self):
+        # Deploy before make gpu-key: the alias isn't usable yet, but the drop-in already lets the box through,
+        # so the key alone (no second deploy) makes it work.
+        r = mg.resolve(self.models, SETTINGS_ON, {"openai_api_key"})
+        self.assertIn("vllm_api_key", r["local-qwen"]["error"])
+        self.assertIsNone(r["local-qwen"]["api_base"])
+        self.assertEqual(mg.direct_ips(r), ["10.0.1.23"])
+
     def test_ready(self):
         r = mg.resolve(self.models, dict(SETTINGS_ON, local_model_name="qwen-test"), ALL_KEYS)
         self.assertEqual({a: v["error"] for a, v in r.items()}, {"local-qwen": None, "luna": None})
@@ -169,6 +177,27 @@ class Files(unittest.TestCase):
         _, changed = mg.write_runtime(SETTINGS_ON, ROOT / "host")
         self.assertFalse(changed)
         self.assertEqual(json.loads(mg.CLIENT_FILE.read_text())["api_key"], key)
+
+    def test_new_key_rewrites_the_dropin(self):
+        from mcp_host import mcp_runtime
+        systemd, home = self.tmp / "systemd", self.tmp / "opt"
+        build = home / mg.build_hash(ROOT / "host")
+        (build).mkdir(parents=True)
+        (build / mcp_runtime.COMPLETE).write_text("")
+        systemd.mkdir()
+        (systemd / mg.UNIT).write_text("[Unit]\n")
+        dropin = systemd / f"{mg.UNIT}.d" / "50-gateway.conf"
+        mg.SECRETS.mkdir(mode=0o700)
+        settings = dict(SETTINGS_ON, local_model_base_url="http://10.42.1.165:8000/v1")
+        with mock.patch.object(mg, "SYSTEMD", systemd), mock.patch.object(mg, "systemctl") as sc:
+            mg.write_dropin(build, mg.resolve(mg.load_models(ROOT / "host"), {}, set()), ROOT / "host")
+            self.assertNotIn("10.42.1.165", dropin.read_text())  # an install before the base URL was set
+            mg.write_secret("vllm_api_key", "v" * 40)
+            mg.refresh(settings, ROOT / "host", home)
+            sc.assert_called_with("daemon-reload")
+        self.assertIn("NO_PROXY=127.0.0.1,localhost,10.42.1.165", dropin.read_text())
+        self.assertIn("IPAddressAllow=10.42.1.165/32", dropin.read_text())
+        self.assertIsNone(json.loads(mg.CLIENT_FILE.read_text())["aliases"]["local-qwen"])
 
     def test_store_secret_roundtrip(self):
         peer_private, peer_public = sealed.keypair()
