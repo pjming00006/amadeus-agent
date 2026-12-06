@@ -278,10 +278,11 @@ class WebSocketTest(unittest.TestCase):
 class FakeCDP:
     """Chrome's answers for one page load: Page.navigate, then a Document response and the load event."""
 
-    def __init__(self, status, page):
+    def __init__(self, status, page, iframe_status=None):
         self.lock = threading.Condition()
         self.events, self.seq, self.closed, self.sent = [], 0, False, []
         self.status, self.page = status, page
+        self.iframe_status = iframe_status
 
     def mark(self):
         return self.seq
@@ -292,21 +293,31 @@ class FakeCDP:
     def call(self, method, params=None, session=None, timeout=None):
         self.sent.append(method)
         if method == "Page.navigate":
-            for ev in ({"method": "Network.responseReceived", "params": {"type": "Document",
-                                                                         "response": {"status": self.status}}},
-                       {"method": "Page.loadEventFired", "params": {}}):
+            documents = [("main", "current", self.status)]
+            if self.iframe_status is not None:
+                documents.extend((("child", "child-loader", self.iframe_status),
+                                  ("main", "different-loader", self.iframe_status)))
+            for frame, loader, status in documents:
                 self.seq += 1
-                self.events.append((self.seq, dict(ev, sessionId=session)))
-            return {"frameId": "f"}
+                self.events.append((self.seq, {
+                    "sessionId": session, "method": "Network.responseReceived",
+                    "params": {"type": "Document", "frameId": frame, "loaderId": loader,
+                               "response": {"status": status}},
+                }))
+            self.seq += 1
+            self.events.append((self.seq, {"sessionId": session, "method": "Page.loadEventFired", "params": {}}))
+            return {"frameId": "main", "loaderId": "current"}
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main", "loaderId": "current"}}}
         if method == "Runtime.evaluate":
             return {"result": {"value": self.page}}
         return {}
 
 
 class ChromePageTest(unittest.TestCase):
-    def chrome(self, status, page):
+    def chrome(self, status, page, iframe_status=None):
         c = ab.Chrome(chrome=__file__, profile=tempfile.gettempdir())
-        c.cdp, c.session = FakeCDP(status, page), "S"
+        c.cdp, c.session = FakeCDP(status, page, iframe_status), "S"
         return c
 
     def test_load_status_and_block_detection(self):
@@ -323,6 +334,13 @@ class ChromePageTest(unittest.TestCase):
             self.assertEqual(c.snapshot(status)["blocked"], "DataDome bot check")
             self.assertNotIn("Input.dispatchMouseEvent", c.cdp.sent)  # reading never clicks
 
+    def test_later_document_responses_do_not_replace_top_level_status(self):
+        for main, iframe in ((200, 403), (403, 200)):
+            with self.subTest(main=main), mock.patch.object(ab, "SETTLE_SEC", 0):
+                url = "https://example.com/"
+                c = self.chrome(main, {"url": url, "text": "Example page" * 100}, iframe_status=iframe)
+                self.assertEqual(c.snapshot(c.navigate(url))["status"], main)
+
 
 class InputCheckTest(unittest.TestCase):
     def setUp(self):
@@ -333,6 +351,8 @@ class InputCheckTest(unittest.TestCase):
         self.field = {"tag": "input", "type": "search", "has_form": True, "form_search": True}
         self.focus = iter(())
         self.hits = None
+        self.hit_frame = "main"
+        self.hit_object = "hit-node"
         self.cdp.call.side_effect = self.answer
         pause = mock.patch.object(ab.time, "sleep")
         pause.start()
@@ -346,6 +366,14 @@ class InputCheckTest(unittest.TestCase):
             self.assertEqual(params["frameId"], "main")
             self.assertFalse(params.get("grantUniveralAccess", False))
             return {"executionContextId": 88}
+        if method == "DOM.getNodeForLocation":
+            self.assertEqual(params, {"x": 40, "y": 270, "includeUserAgentShadowDOM": True})
+            return {"frameId": self.hit_frame, "backendNodeId": 42}
+        if method == "DOM.resolveNode":
+            self.assertEqual(params["backendNodeId"], 42)
+            self.assertEqual(params["executionContextId"], 88)
+            self.assertEqual(params["objectGroup"], self.object_group)
+            return {"object": {"objectId": self.hit_object}}
         if method != "Runtime.callFunctionOn":
             self.assertNotEqual(method, "Runtime.evaluate")
             return {}
@@ -353,13 +381,17 @@ class InputCheckTest(unittest.TestCase):
         if "querySelector(selector)" in script:
             self.assertEqual(params["executionContextId"], 88)
             self.assertEqual(params["arguments"], [{"value": "#control"}])
+            self.object_group = params["objectGroup"]
             return {"result": {"objectId": "original-node"}}
         self.assertEqual(params["objectId"], "original-node")
         if "elementFromPoint" in script:
-            self.assertIn("this.contains(hit)", script)
+            self.assertIn("parent instanceof ShadowRoot ? parent.host : parent", script)
             self.assertIn("iframe", script)
-            self.assertEqual(params["arguments"], [{"value": 40}, {"value": 70}])
+            self.assertEqual(params["arguments"], [{"value": 40}, {"value": 70}, {"value": 40}, {"value": 270},
+                                                   {"objectId": self.hit_object}])
             value = next(self.hits) if self.hits is not None else self.hit
+        elif "window.scrollY" in script:
+            value = [40, 270]
         elif "getBoundingClientRect" in script:
             value = [40, 70]
         elif "document.activeElement === this" in script:
@@ -390,6 +422,24 @@ class InputCheckTest(unittest.TestCase):
                     self.chrome.click_at(element, mock.Mock())
                 self.assertEqual(err.exception.code, "hit_target")
                 self.assertEqual([ev["type"] for ev in self.inputs()], events)
+
+    def test_click_checks_the_control_hit_inside_a_shadow_host(self):
+        self.hit_object = "shadow-button"
+        self.hit = [{"tag": "custom-control", "text": ""}, {"tag": "button", "text": "Delete"}]
+        daemon = ab.Daemon({"token": TOKEN, "peers": []}, self.chrome)
+        with self.assertRaises(ab.Refused) as err:
+            daemon.do_click({"target": "#control"})
+        self.assertIn("sends, submits, deletes or books", str(err.exception))
+        self.assertEqual(self.inputs(), [])
+
+    def test_click_refuses_another_frame_or_unresolved_hit(self):
+        for frame, object_id in (("child", "hit-node"), ("main", None)):
+            with self.subTest(frame=frame):
+                self.hit_frame, self.hit_object = frame, object_id
+                with self.assertRaises(ab.Refused) as err, self.chrome.element("#control") as element:
+                    self.chrome.click_at(element, mock.Mock())
+                self.assertEqual(err.exception.code, "hit_target")
+                self.assertEqual(self.inputs(), [])
 
     def test_type_checks_focus_again_before_enter(self):
         for focus, expected in (([False], []), ([True, True, False], ["keyDown", "keyUp"])):
