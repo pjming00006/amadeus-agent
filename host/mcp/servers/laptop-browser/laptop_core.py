@@ -27,7 +27,7 @@ so the offline tests (tests/test_laptop_browser.py) run it against a fake daemon
   runs `ra-homeline --spool-laptop`, which writes them as trace events and the sessions as activity-log lines.
   Never URLs, page text, typed text or selectors.
 
-Stdlib only (plus web_rules / sandbox_net from host/lib).
+Stdlib and the shared host/lib page rules and site ladder.
 """
 
 import asyncio
@@ -45,6 +45,7 @@ import threading
 import time
 import urllib.parse
 
+import site_ladder
 import web_rules  # host/lib/web_rules.py, copied next to this file by the install
 
 CREDENTIAL = "laptop-browser"  # LoadCredential name (ra-homeline --install writes the drop-in)
@@ -61,7 +62,7 @@ MAX_SCREENSHOTS = 20
 MAX_ANSWER = 12 * 1024 * 1024
 MAX_FILE = 64 * 1024
 TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
-LADDER = "web-ladder skill"
+INPUT_REFUSALS = ("target_check", "hit_target", "focus_target", "form_submit")
 
 SWITCHED_OFF = ("Laptop browser is switched off by the owner (/laptop on in Telegram). Nothing was opened. "
                 "Tell the owner the page needs it and stop; they can switch it on with /laptop on.")
@@ -189,6 +190,7 @@ class Session:
         self.sid = None  # the daemon's session id
         self.event = secrets.token_hex(6)  # the id its start/end events share
         self.opens = self.calls = self.blocked = self.refused = 0
+        self.call_reason = None
         self.sites = []
         self.snap = None
         self.shots = []
@@ -210,6 +212,7 @@ class LaptopBrowser:
         self.sessions = {}
         self.lock = threading.Lock()
         self.snap_ids = 0
+        self.last_auth_refusal = float("-inf")
 
     # --- the outbox (metadata only) ------------------------------------------------------------
 
@@ -225,8 +228,18 @@ class LaptopBrowser:
         except OSError as e:
             log(f"outbox write failed: {e}")
 
-    def record(self, tool, domain, outcome):
-        self.spool("call", tool=tool, domain=domain or None, outcome=outcome)
+    def record(self, tool, domain, outcome, reason=None):
+        fields = {"reason": reason} if reason else {}
+        self.spool("call", tool=tool, domain=domain or None, outcome=outcome, **fields)
+
+    def auth_refused(self):
+        # An unauthenticated caller must not be able to flood the spool.
+        with self.lock:
+            now = self.clock()
+            if now - self.last_auth_refusal < 60:
+                return
+            self.last_auth_refusal = now
+        self.record("mcp_auth", None, "refused", "mcp_auth")
 
     def end_session(self, s, why):
         self.spool("session", id=s.event, phase="end", why=why, opens=s.opens, calls=s.calls, blocked=s.blocked,
@@ -282,6 +295,8 @@ class LaptopBrowser:
             if status == 409 and answer.get("code") == "busy":
                 return "busy", BUSY
             if status in (400, 403, 404, 409, 413, 429):
+                if answer.get("code") in INPUT_REFUSALS:
+                    s.call_reason = answer["code"]
                 return "refused", self.daemon_error(answer)
             return "error", f"The laptop browser failed: {self.daemon_error(answer)}"
         return "error", "The laptop browser kept dropping the session."
@@ -301,16 +316,17 @@ class LaptopBrowser:
         with s.lock:
             s.last = self.clock()
             s.calls += 1
+            s.call_reason = None
             try:
                 outcome, text, domain = fn(s, *args)
             except web_rules.Refused as e:
                 outcome, text, domain = "refused", str(e), None
             if outcome == "refused":
                 s.refused += 1
-            self.record(tool, domain, outcome)
+            self.record(tool, domain, outcome, s.call_reason)
             return text
 
-    def render_page(self, s, answer, max_chars, note=""):
+    def render_page(self, s, answer, max_chars):
         self.snap_ids += 1
         snap = web_rules.Snapshot(self.snap_ids, str(answer.get("url") or ""), str(answer.get("title") or ""),
                                   answer.get("status") if type(answer.get("status")) is int else None,
@@ -319,8 +335,7 @@ class LaptopBrowser:
         site = host_of(snap.url)
         if site and site not in s.sites:
             s.sites.append(site)
-        note = "\n".join(x for x in (
-            "Opened in the owner's laptop agent Chrome (the last automatic level of the web ladder).", note) if x)
+        note = "Opened in the owner's laptop agent Chrome (the last automatic level of the web ladder)."
         return web_rules.render(snap, 0, max_chars, note, read_tool="laptop_read")
 
     def blocked(self, s, url, reason):
@@ -329,16 +344,16 @@ class LaptopBrowser:
         return (f"{web_rules.BLOCKED_PREFIX} {host} showed a {reason} in the owner's laptop agent Chrome too. "
                 "This was the last automatic level: don't retry it, don't work around it, and never solve a CAPTCHA. "
                 "Tell the owner: they can open the page themselves in the agent Chrome on their Mac, or you use "
-                f"another source. Record it in the site memory ({LADDER}): site-ladder record {host} laptop blocked")
+                "another source.")
 
-    def answer_page(self, s, outcome, answer, url, max_chars, note=""):
+    def answer_page(self, s, outcome, answer, url, max_chars):
         if outcome != "ok":
             return outcome, (f"Refused: {answer}" if outcome == "refused" and not answer.startswith("Refused")
                              else answer), host_of(url)
         page_url = str(answer.get("url") or url)
         if answer.get("blocked"):
             return "blocked", self.blocked(s, page_url, web_rules.clean_line(answer["blocked"], 120)), host_of(page_url)
-        return "ok", self.render_page(s, answer, max_chars, note), host_of(page_url)
+        return "ok", self.render_page(s, answer, max_chars), host_of(page_url)
 
     def open(self, key, url, max_chars=web_rules.CHUNK):
         def go(s, url):
@@ -346,9 +361,19 @@ class LaptopBrowser:
             outcome, answer = self.daemon_call(s, "/open", {"url": url})
             if outcome == "ok":
                 s.opens += 1
-            note = (f"Record it in the site memory ({LADDER}): site-ladder record {host_of(url)} laptop ok"
-                    if outcome == "ok" and not answer.get("blocked") else "")
-            return self.answer_page(s, outcome, answer, url, max_chars, note)
+            outcome, text, domain = self.answer_page(s, outcome, answer, url, max_chars)
+            if outcome in site_ladder.LAPTOP_RESULTS and self.state_dir is not None:
+                landed = answer.get("url")
+                http_status = answer.get("status")
+                if (isinstance(landed, str) and landed.startswith(("http://", "https://"))
+                        and (outcome == "blocked" or type(http_status) is int and 200 <= http_status < 400)):
+                    try:
+                        with self.lock:
+                            site_ladder.record_laptop(url, outcome, self.state_dir, now=self.clock())
+                    except (OSError, ValueError):
+                        log("Site ladder write failed.")
+                        s.call_reason = "ladder_write_failed"
+            return outcome, text, domain
         return self.run(key, "laptop_open", go, url)
 
     def read(self, key, cursor="", max_chars=web_rules.CHUNK):

@@ -64,6 +64,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager, suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -111,7 +112,7 @@ FORM_JS = """(el) => {
     ':not([type=checkbox]):not([type=radio]):not([type=image]):not([type=reset]), textarea, select').length : 0;
   const search = !!f && (f.getAttribute("role") === "search" || !!f.querySelector("input[type=search]") ||
     /search|find|results|query/i.test(f.getAttribute("action") || ""));
-  return {form_fields: fields, form_textarea: !!(f && f.querySelector("textarea")), form_search: search,
+  return {has_form: !!f, form_fields: fields, form_textarea: !!(f && f.querySelector("textarea")), form_search: search,
           role: (el.getAttribute("role") || "").toLowerCase()};
 }"""
 
@@ -506,32 +507,109 @@ class Chrome:
             raise Refused(f"The page didn't load ({why}).", 502, "load_failed")
         return self.wait_load(since)
 
-    def element(self, selector, js):
-        expr = (f"(() => {{ const el = document.querySelector({json.dumps(selector)}); if (!el) return null;"
-                f" el.scrollIntoView({{block: 'center', inline: 'center'}});"
-                f" const info = Object.assign(({js})(el), ({FORM_JS})(el)); const r = el.getBoundingClientRect();"
-                f" info.x = r.left + r.width / 2; info.y = r.top + r.height / 2; info.w = r.width; info.h = r.height;"
-                f" return info; }})()")
+    @contextmanager
+    def element(self, selector):
+        """Hold a reference to the checked node in the main frame's isolated world for this action."""
+        group = f"ra-input-{secrets.token_hex(8)}"
         try:
-            info = self.evaluate(expr)
-        except Refused:
-            raise Refused("That selector isn't valid CSS.", 400, "selector") from None
-        if not isinstance(info, dict):
-            raise Refused("No element matches that selector on the current page.", 404, "not_found")
-        return info
+            frame = self.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+            context = self.call("Page.createIsolatedWorld", {"frameId": frame, "worldName": "ra-input"})
+            result = self.call("Runtime.callFunctionOn", {
+                "executionContextId": context["executionContextId"], "objectGroup": group,
+                "functionDeclaration": """function(selector) {
+                    let el;
+                    try { el = document.querySelector(selector); } catch { return 'selector'; }
+                    if (el) el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+                    return el;
+                }""",
+                "arguments": [{"value": selector}],
+            })
+            if result.get("exceptionDetails"):
+                raise Refused("Chrome couldn't check the element.", 409, "target_check")
+            node = result["result"]
+        except (KeyError, OSError):
+            raise Refused("Chrome couldn't check the element.", 409, "target_check") from None
+        try:
+            if node.get("value") == "selector":
+                raise Refused("That selector isn't valid CSS.", 400, "selector")
+            if node.get("subtype") == "null":
+                raise Refused("No element matches that selector on the current page.", 404, "not_found")
+            if not node.get("objectId"):
+                raise Refused("Chrome couldn't check the element.", 409, "target_check")
+            yield node["objectId"]
+        finally:
+            with suppress(OSError):
+                self.call("Runtime.releaseObjectGroup", {"objectGroup": group})
 
-    def click_at(self, x, y):
+    def on_element(self, element, function, *args):
+        try:
+            result = self.call("Runtime.callFunctionOn", {
+                "objectId": element, "functionDeclaration": function,
+                "arguments": [{"value": arg} for arg in args], "returnByValue": True,
+            })
+            if not result.get("exceptionDetails"):
+                return result["result"]["value"]
+        except (OSError, KeyError):
+            pass
+        raise Refused("Chrome couldn't check the element.", 409, "target_check")
+
+    def field_info(self, element):
+        return self.on_element(element, f"""function() {{
+            return Object.assign(({web_rules.FIELD_JS})(this), ({FORM_JS})(this));
+        }}""")
+
+    def click_at(self, element, check):
+        point = self.on_element(element, """function() {
+            const r = this.getBoundingClientRect();
+            return r.width && r.height ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+        }""")
+        if point is None:
+            raise Refused("That element isn't visible.", 409, "hidden")
+        x, y = point
         for kind, extra in (("mouseMoved", {}), ("mousePressed", {"button": "left", "clickCount": 1}),
                             ("mouseReleased", {"button": "left", "clickCount": 1})):
+            controls = self.on_element(element, f"""function(x, y) {{
+                const hit = document.elementFromPoint(x, y);
+                if (!hit || !this.contains(hit) || hit.matches('iframe, frame, object, embed')) return null;
+                const info = el => Object.assign(({web_rules.CLICK_JS})(el), ({FORM_JS})(el));
+                const controls = [info(this)];
+                for (let node = hit; node; node = node.parentElement) {{
+                    if (node !== this && (node === hit ||
+                        node.matches('a, button, input, select, textarea, label, [role=button]'))) {{
+                        controls.push(info(node));
+                    }}
+                }}
+                return controls;
+            }}""", x, y)
+            if controls is None:
+                raise Refused("The click point no longer hits that element.", 409, "hit_target")
+            for info in controls:
+                check(info)
             self.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **extra})
             time.sleep(random.uniform(0.05, 0.15))
 
-    def type_text(self, text, submit):
+    def require_focus(self, element, focus=False):
+        active = self.on_element(element, """function(focus) {
+            if (focus) {
+                this.focus({preventScroll: true});
+                if (document.activeElement === this && typeof this.select === 'function') this.select();
+            }
+            return this.isConnected && document.activeElement === this;
+        }""", focus)
+        if active is not True:
+            raise Refused("The requested field doesn't have keyboard focus.", 409, "focus_target")
+
+    def type_text(self, element, text, submit, check):
+        self.require_focus(element, focus=True)
         for ch in text:
+            check(self.field_info(element), False)
+            self.require_focus(element)
             self.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": ch, "unmodifiedText": ch})
             self.call("Input.dispatchKeyEvent", {"type": "keyUp"})
             time.sleep(random.uniform(0.04, 0.12))
         if submit:
+            check(self.field_info(element), True)
+            self.require_focus(element)
             enter = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
             self.call("Input.dispatchKeyEvent", {"type": "keyDown", "text": "\r", **enter})
             self.call("Input.dispatchKeyEvent", {"type": "keyUp", **enter})
@@ -641,7 +719,11 @@ class Daemon:
             if path != "/open" and not self.chrome.running():
                 raise Refused("No page is open in the agent browser (laptop_open first).", 409, "no_page")
             self.pace()
-            return 200, actions[path](body)
+            try:
+                return 200, actions[path](body)
+            except Refused as e:
+                self.log(f"REFUSE {path}: {e.code}")
+                raise
 
     def do_open(self, body):
         url = check_url(body.get("url"))
@@ -681,18 +763,16 @@ class Daemon:
         return target
 
     def do_click(self, body):
-        info = self.chrome.element(self._selector(body.get("target")), web_rules.CLICK_JS)
-        why = click_refusal(info)
-        if why:
-            self.log(f"REFUSE click: {why[:120]}")
-            raise Refused(f"Refused: {why}.")
-        if not (info.get("w") or 0) > 0:
-            raise Refused("That element isn't visible.", 409, "hidden")
-        href = info.get("href") or ""
-        if href.startswith(("http://", "https://")):
-            check_url(href)
+        def check(info):
+            if why := click_refusal(info):
+                raise Refused(f"Refused: {why}.")
+            href = info.get("href") or ""
+            if href.startswith(("http://", "https://")):
+                check_url(href)
+
         since = self.chrome.cdp.mark()
-        self.chrome.click_at(info["x"], info["y"])
+        with self.chrome.element(self._selector(body.get("target"))) as element:
+            self.chrome.click_at(element, check)
         status = self.chrome.wait_load(since, timeout=8)
         snap = self.chrome.snapshot(status)
         self._check_landed(snap)
@@ -704,21 +784,23 @@ class Daemon:
         if not isinstance(text, str) or not text or len(text) > MAX_TYPE or any(not c.isprintable() for c in text):
             raise Refused(f"Type 1-{MAX_TYPE} printable characters (no newlines).", 400, "text")
         submit = body.get("submit") is True
-        info = self.chrome.element(self._selector(body.get("selector")), web_rules.FIELD_JS)
-        why = field_refusal(info, text)
-        history = self.type_history[str(info.get("field") or "")]
-        if not why and web_rules.split_card(history, text):
-            why = "the text, with what was typed there before, looks like a payment card number"
-        if why:
-            self.log(f"REFUSE type: {why[:120]}")
-            raise Refused(f"Refused: {why}.")
-        history.append(text)
-        del history[:-web_rules.TYPE_HISTORY]
-        self.chrome.click_at(info["x"], info["y"])
-        self.chrome.evaluate(f"(() => {{ const el = document.querySelector({json.dumps(self._selector(body.get('selector')))});"
-                             " if (el && el.select) el.select(); return true; }})()")
-        since = self.chrome.cdp.mark()
-        self.chrome.type_text(text, submit)
+        def check(info, enter):
+            if why := field_refusal(info, text):
+                raise Refused(f"Refused: {why}.")
+            if enter and info.get("has_form") and not info.get("form_search"):
+                raise Refused("Enter can only submit a search form.", 403, "form_submit")
+
+        with self.chrome.element(self._selector(body.get("selector"))) as element:
+            info = self.chrome.field_info(element)
+            check(info, submit)
+            history = self.type_history[str(info.get("field") or "")]
+            if web_rules.split_card(history, text):
+                raise Refused("Refused: the text, with what was typed there before, looks like a payment card number.")
+            # Remember the attempt even if it loses focus after some characters were sent.
+            history.append(text)
+            del history[:-web_rules.TYPE_HISTORY]
+            since = self.chrome.cdp.mark()
+            self.chrome.type_text(element, text, submit, check)
         status = self.chrome.wait_load(since, timeout=8) if submit else None
         snap = self.chrome.snapshot(status)
         self._check_landed(snap)

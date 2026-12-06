@@ -47,6 +47,12 @@ Remove: `/laptop off`, then `make agent-browser-uninstall` (`PURGE=1` also delet
 Chrome profile); to drop the host side too, set `"enabled": false` in
 `host/mcp/servers/laptop-browser/server.json`. `make agent-browser-reset` deletes only the profile (cookies, history).
 
+### Updating the Mac daemon
+
+From your `remote-agent` checkout on the Mac, run `git pull --ff-only origin main` on `main`, then
+`make agent-browser-install` and `make agent-browser-status`. Check that launchd reports `running`.
+The install reloads the daemon and keeps the existing pairing and Chrome profile.
+
 ### Trial checklist (not verified before you run it)
 
 Nobody has tried yet whether a fresh agent profile on your IP gets past Zocdoc's DataDome.

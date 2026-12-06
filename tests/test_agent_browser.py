@@ -15,6 +15,8 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
 from support import ROOT
@@ -54,14 +56,18 @@ class FakeChrome:
     def evaluate(self, expr):
         return [[1, "Dr. A", "https://www.zocdoc.com/a"]] if "data-ra-link" in expr else True
 
-    def element(self, selector, js):
-        return dict({"tag": "input", "type": "search", "x": 10, "y": 10, "w": 100, "h": 20, "field": "f1"},
-                    **self.element_info)
+    @contextmanager
+    def element(self, selector):
+        yield selector
 
-    def click_at(self, x, y):
-        self.clicks.append((x, y))
+    def field_info(self, element):
+        return dict({"tag": "input", "type": "search", "field": "f1"}, **self.element_info)
 
-    def type_text(self, text, submit):
+    def click_at(self, element, check):
+        check(self.field_info(element))
+        self.clicks.append(element)
+
+    def type_text(self, element, text, submit, check):
         self.typed.append((text, submit))
 
     def wait_load(self, since, timeout=30):
@@ -316,6 +322,99 @@ class ChromePageTest(unittest.TestCase):
             status = c.navigate("https://www.zocdoc.com/")
             self.assertEqual(c.snapshot(status)["blocked"], "DataDome bot check")
             self.assertNotIn("Input.dispatchMouseEvent", c.cdp.sent)  # reading never clicks
+
+
+class InputCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.chrome = ab.Chrome(chrome=__file__, profile=tempfile.gettempdir())
+        self.cdp = mock.Mock()
+        self.chrome.cdp, self.chrome.session = self.cdp, "S"
+        self.hit = [{"tag": "a", "text": "Show more"}, {"tag": "span", "text": "Show more"}]
+        self.field = {"tag": "input", "type": "search", "has_form": True, "form_search": True}
+        self.focus = iter(())
+        self.hits = None
+        self.cdp.call.side_effect = self.answer
+        pause = mock.patch.object(ab.time, "sleep")
+        pause.start()
+        self.addCleanup(pause.stop)
+
+    def answer(self, method, params, *, session, timeout):
+        self.assertEqual(session, "S")
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main"}}}
+        if method == "Page.createIsolatedWorld":
+            self.assertEqual(params["frameId"], "main")
+            self.assertFalse(params.get("grantUniveralAccess", False))
+            return {"executionContextId": 88}
+        if method != "Runtime.callFunctionOn":
+            self.assertNotEqual(method, "Runtime.evaluate")
+            return {}
+        script = params["functionDeclaration"]
+        if "querySelector(selector)" in script:
+            self.assertEqual(params["executionContextId"], 88)
+            self.assertEqual(params["arguments"], [{"value": "#control"}])
+            return {"result": {"objectId": "original-node"}}
+        self.assertEqual(params["objectId"], "original-node")
+        if "elementFromPoint" in script:
+            self.assertIn("this.contains(hit)", script)
+            self.assertIn("iframe", script)
+            self.assertEqual(params["arguments"], [{"value": 40}, {"value": 70}])
+            value = next(self.hits) if self.hits is not None else self.hit
+        elif "getBoundingClientRect" in script:
+            value = [40, 70]
+        elif "document.activeElement === this" in script:
+            value = next(self.focus)
+        elif "has_form" in script:
+            value = self.field
+        else:
+            self.fail(f"Unexpected function: {script}")
+        return {"result": {"value": value}}
+
+    def inputs(self):
+        return [args[1] for args, _ in self.cdp.call.call_args_list if args[0].startswith("Input.")]
+
+    def test_click_dispatches_for_a_checked_descendant(self):
+        check = mock.Mock()
+        with self.chrome.element("#control") as element:
+            self.chrome.click_at(element, check)
+        self.assertEqual([ev["type"] for ev in self.inputs()], ["mouseMoved", "mousePressed", "mouseReleased"])
+        self.assertEqual(check.call_args_list, [mock.call(info) for info in self.hit] * 3)
+        self.assertEqual(self.cdp.call.call_args.args[0], "Runtime.releaseObjectGroup")
+
+    def test_click_refuses_another_hit_or_overlay_after_hover(self):
+        for hits, events in (([None], []), ([self.hit, None], ["mouseMoved"])):
+            with self.subTest(events=events):
+                self.cdp.call.reset_mock()
+                self.hits = iter(hits)
+                with self.assertRaises(ab.Refused) as err, self.chrome.element("#control") as element:
+                    self.chrome.click_at(element, mock.Mock())
+                self.assertEqual(err.exception.code, "hit_target")
+                self.assertEqual([ev["type"] for ev in self.inputs()], events)
+
+    def test_type_checks_focus_again_before_enter(self):
+        for focus, expected in (([False], []), ([True, True, False], ["keyDown", "keyUp"])):
+            with self.subTest(focus=focus):
+                self.cdp.call.reset_mock()
+                self.focus = iter(focus)
+                with self.assertRaises(ab.Refused) as err, self.chrome.element("#control") as element:
+                    self.chrome.type_text(element, "q", True, mock.Mock())
+                self.assertEqual(err.exception.code, "focus_target")
+                self.assertEqual([ev["type"] for ev in self.inputs()], expected)
+
+    def test_search_input_with_focus_sends_enter(self):
+        self.focus = iter([True, True, True])
+        check = mock.Mock()
+        with self.chrome.element("#control") as element:
+            self.chrome.type_text(element, "q", True, check)
+        self.assertEqual(check.call_args_list, [mock.call(self.field, False), mock.call(self.field, True)])
+        self.assertEqual([ev.get("text") for ev in self.inputs() if ev["type"] == "keyDown"], ["q", "\r"])
+
+    def test_context_loss_fails_closed(self):
+        self.cdp.call.side_effect = OSError("Execution context was destroyed")
+        with self.assertRaises(ab.Refused) as err, self.chrome.element("#control"):
+            self.fail("Context failure must not yield an element")
+        self.assertEqual(err.exception.code, "target_check")
+        self.assertEqual(self.inputs(), [])
 
 
 class HttpTest(unittest.TestCase):

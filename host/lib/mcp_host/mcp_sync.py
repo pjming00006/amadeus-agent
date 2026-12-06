@@ -22,7 +22,7 @@ providers/<name>/mcp.py contract (provider-specific file formats stay in the pro
                                        to a shared file); the state is kept for each of them
 ctx: account, account_dir, personal_dir, home (pathlib.Path), log(msg), write_text(path, text)
      (atomic, keeps the mode and follows a symlink to its target), read_text(path) -> str or None.
-servers: [{"name", "url", "allow", "deny", "startup_timeout_sec", "headers"}], the wanted ones.
+servers: [{"name", "runtime", "url", "allow", "deny", "startup_timeout_sec", "headers"}], the wanted ones.
 state: what this provider's sync returned last time for this account (JSON; {} at first), kept
 in ~/.local/state/remote-agent/mcp-sync.json, so it can tell its own entries from the owner's.
 
@@ -36,11 +36,14 @@ import json
 import os
 import pathlib
 import sys
+import tempfile
 import types
+from functools import partial
 
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle (root runs install)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import accounts  # noqa: E402  (same directory)
+import laptop_mcp_auth as laptop_auth  # noqa: E402
 from mcp_host import mcp_registry as reg  # noqa: E402
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -61,18 +64,20 @@ def read_text(path):
         return None
 
 
-def write_text(path, text):
+def write_text(path, text, *, private=False):
     """Atomic write to path's real file (a alt account's settings may be a symlink to the
     personal one: write through it, never replace the link), keeping the file's mode."""
     real = pathlib.Path(os.path.realpath(path))
     real.parent.mkdir(parents=True, exist_ok=True)
-    tmp = real.with_name(f".{real.name}.ra-mcp.tmp")
-    tmp.write_text(text)
-    try:
-        os.chmod(tmp, os.stat(real).st_mode & 0o7777)
-    except OSError:
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, real)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=real.parent, delete=False) as tmp:
+        try:
+            tmp.write(text)
+            tmp.flush()
+            if not private and real.exists():
+                os.fchmod(tmp.fileno(), real.stat().st_mode & 0o7777)
+            os.replace(tmp.name, real)
+        finally:
+            pathlib.Path(tmp.name).unlink(missing_ok=True)
 
 
 def share(ctx, name):
@@ -132,7 +137,8 @@ def groups(mod, provider, home=None, root=RA_ROOT):
 
 
 def desired(servers, provider, account):
-    return [{"name": s["name"], "url": reg.url(s), "allow": s["tools"]["allow"], "deny": s["tools"]["deny"],
+    return [{"name": s["name"], "runtime": s["runtime"], "url": reg.url(s),
+             "allow": s["tools"]["allow"], "deny": s["tools"]["deny"],
              "startup_timeout_sec": s.get("startup_timeout_sec"), "headers": s.get("headers", {})}
             for s in servers if reg.wanted(s, provider, account)]
 
@@ -155,22 +161,25 @@ def sync(providers, home=None, root=RA_ROOT):
         for group in groups(mod, p, home, root):
             keys = [f"{p}/{a}" for a, _ in group]
             ctx = group[0][1]
-            wanted = {}
-            for a, _ in group:  # accounts sharing one config file get the union of their servers
-                wanted.update({s["name"]: s for s in desired(servers, p, a)})
             prev = {}
             for k in keys:
                 for field, v in all_state.get(k, {}).items():
                     prev[field] = sorted(set(prev.get(field, [])) | set(v)) if isinstance(v, list) else v
             try:
-                new = mod.sync(ctx, list(wanted.values()), prev if len(keys) > 1 else all_state.get(keys[0], {}))
+                wanted = {}
+                for a, _ in group:  # accounts sharing one config file get the union of their servers
+                    wanted.update({s["name"]: s for s in desired(servers, p, a)})
+                clients = [dict(s, headers=laptop_auth.client_headers(s)) for s in wanted.values()]
+                if any("Authorization" in s["headers"] for s in clients):
+                    ctx.write_text = partial(write_text, private=True)
+                new = mod.sync(ctx, clients, prev if len(keys) > 1 else all_state.get(keys[0], {}))
                 for k in keys:
                     all_state[k] = new
             except Exception as e:  # noqa: BLE001 (one broken account mustn't stop the others)
                 failures += 1
                 log(f"warning: {'+'.join(keys)}: {type(e).__name__}: {e}; left as it was")
     sp.parent.mkdir(parents=True, exist_ok=True)
-    write_text(sp, json.dumps(all_state, indent=2, sort_keys=True) + "\n")
+    write_text(sp, json.dumps(all_state, indent=2, sort_keys=True) + "\n", private=True)
     return failures
 
 

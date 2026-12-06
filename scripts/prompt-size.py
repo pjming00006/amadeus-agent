@@ -29,6 +29,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LIB = ROOT / "host/lib"
 sys.path.insert(0, str(LIB))
 import agent_memory  # noqa: E402
+import laptop_mcp_auth  # noqa: E402
 import prompt_profile  # noqa: E402
 from mcp_host import mcp_registry, mcp_sync  # noqa: E402
 
@@ -72,11 +73,13 @@ def session_parts(path):
     return out
 
 
-def mcp_call(url, body, sid=None, timeout=10):
+def mcp_call(url, body, sid=None, timeout=10, *, auth=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
     if sid:
         headers.update({"Mcp-Session-Id": sid, "MCP-Protocol-Version": "2025-06-18"})
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    for key, value in (auth or {}).items():
+        req.add_unredirected_header(key, value)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw, sid = r.read().decode("utf-8", "replace"), r.headers.get("Mcp-Session-Id") or sid
     if raw.lstrip().startswith("{"):
@@ -90,14 +93,15 @@ def mcp_call(url, body, sid=None, timeout=10):
 def tool_schema_chars(server):
     """Characters of the server's allowed tools as tools/list returns them (what the CLI turns into schemas)."""
     url = server["url"]
+    auth = laptop_mcp_auth.client_headers(server)
     init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "prompt-size", "version": "1"}}}
-    _, sid = mcp_call(url, init)
+    _, sid = mcp_call(url, init, auth=auth)
     try:
-        mcp_call(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+        mcp_call(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid, auth=auth)
     except (OSError, ValueError):
         pass
-    res, _ = mcp_call(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid)
+    res, _ = mcp_call(url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid, auth=auth)
     tools = [t for t in res["result"]["tools"]
              if (not server["allow"] or t["name"] in server["allow"]) and t["name"] not in server["deny"]]
     return len(json.dumps(tools))

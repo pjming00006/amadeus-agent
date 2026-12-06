@@ -223,9 +223,9 @@ assumes both can be hostile:
   Package managers run as `ra-mcp`, never root; the result is then owned by root and read-only.
 - **One unprivileged user per server.** Each server runs as its own system user `ra-mcp-<name>` (the
   template's `User=ra-mcp-%i`; `mcp_runtime.py install` creates it), not `agent` and not a user the servers
-  share: one server can't read another's state dir, its systemd credentials (systemd grants
-  `LoadCredential=` to the unit's user) or its processes. That's why names stop at 25 characters (Linux
-  user names stop at 32). `ra-mcp` is only the build user: package managers run as it, no server does.
+  share. State writes and systemd credentials (`LoadCredential=`) stay with the unit's user. The laptop
+  browser publishes read-only site outcomes from its state dir. Server names stop at 25 characters (Linux user
+  names stop at 32). `ra-mcp` is only the build user: package managers run as it, no server does.
   Moving from the old shared `ra-mcp` user needs nothing by hand: the state dir keeps its path, and systemd
   hands it (and everything in it, such as the browser's `home-line.json`) to the new user on the next start.
   The unit (`host/systemd/ra-mcp@.service`) adds `NoNewPrivileges`, `ProtectSystem=strict` (no writable disk),
@@ -237,14 +237,14 @@ assumes both can be hostile:
 - **Loopback stays open (a known gap).** A server can still connect to other ports on 127.0.0.1: the other
   MCP servers' endpoints and other local services. systemd can't express "only my own port": `IPAddressDeny=`
   takes addresses, not ports, and filters both directions, so denying 127.0.0.1 would also drop the agent's
-  requests to the server's own port; and the server needs 127.0.0.53 for DNS. What limits the damage: no
-  MCP endpoint holds secrets, the browser's home-line relay needs a per-load password (below), and the
-  home line's budget and switch apply however `browser_open` is called. Closing it fully would take a
-  firewall rule per user (nftables `meta skuid`), not a systemd setting.
+  requests to the server's own port, and the server needs 127.0.0.53 for DNS. The laptop-browser endpoint
+  requires a [local bearer](architecture/laptop-browser.md#the-host-side-hostmcpserverslaptop-browser).
+  The browser's home-line relay uses a per-load password (below), and the home line's budget and switch apply
+  however `browser_open` is called.
 - **Localhost only.** Every server listens on 127.0.0.1 (the bridge's `--host`; Node servers also get
   `host/mcp/localhost.mjs` preloaded, which forces 127.0.0.1 on any `listen()`). The host has no inbound ports
-  anyway; `agentctl mcp status` warns if a port is open beyond localhost. Any local process can call the
-  servers: they must not hold secrets more valuable than what the agent already has.
+  anyway. `agentctl mcp status` warns if a port is open beyond localhost. Local processes can call endpoints
+  that permit anonymous requests.
 - **Least privilege per server.** Only the declared secrets reach the process. Write, login or account
   tools go in `tools.deny`; the `allow` list is what agents may call without asking.
 - **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/prompts/agent-tasks.md`), and dev

@@ -159,12 +159,14 @@ def zone(tz_name):
         return timezone.utc
 
 
-def write_json(path, obj, indent=None):
+def write_json(path, obj, indent=None, *, mode=None):
     """Write obj as JSON to path atomically (sibling .tmp file, then rename); creates the parent."""
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(obj, indent=indent))
+    if mode is not None:
+        tmp.chmod(mode)
     os.replace(tmp, path)
 
 
