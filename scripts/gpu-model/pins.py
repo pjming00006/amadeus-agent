@@ -8,7 +8,13 @@
   scripts/gpu-model/pins.py lock [VLLM_VERSION]
       Writes scripts/gpu-model/vllm-requirements.txt: vllm==VERSION and its whole dependency tree for
       Python 3.12 on x86_64 Linux (uv pip compile; uv from .venv), each package with the sha256 of only
-      the wheels that platform can install (PyPI JSON). Installed with pip --require-hashes.
+      the wheels that platform can install (PyPI JSON). Installed with pip --require-hashes. Then the kernels
+      block below.
+  scripts/gpu-model/pins.py kernels
+      Rewrites only the lock's last block: FlashInfer's prebuilt kernels for the locked flashinfer-python
+      (flashinfer-cubin and flashinfer-jit-cache for CUDA_TAG), as direct wheel URLs with the sha256 from
+      FlashInfer's own wheel index (they're not on PyPI). KV_CACHE_DTYPE=fp8 needs them: the box has no
+      nvcc to compile FlashInfer's kernels itself.
 """
 
 import argparse
@@ -28,11 +34,20 @@ HF = "https://huggingface.co"
 SKIP_FILES = {".gitattributes", "README.md"}
 PYTHON = "3.12"
 LOCK = HERE / "vllm-requirements.txt"
+CUDA_TAG = "cu130"  # vLLM's PyTorch wheels are built for CUDA 13 (settings.env NVIDIA_DRIVER_MIN_MAJOR)
+KERNEL_INDEXES = (("flashinfer-cubin", "https://flashinfer.ai/whl/flashinfer-cubin/"),
+                  ("flashinfer-jit-cache", f"https://flashinfer.ai/whl/{CUDA_TAG}/flashinfer-jit-cache/"))
+KERNELS_MARK = "# FlashInfer's prebuilt kernels (pins.py kernels; not on PyPI: FlashInfer's wheel index)"
 
 
 def get_json(url):
     with urllib.request.urlopen(url, timeout=60) as r:
         return json.load(r)
+
+
+def get_text(url):
+    with urllib.request.urlopen(url, timeout=60) as r:
+        return r.read().decode("utf-8", "replace")
 
 
 def hash_url(url):
@@ -118,6 +133,32 @@ def trim_lock(text, fetch=get_json):
     return "\n".join(out) + "\n"
 
 
+def kernel_pins(lock_text, fetch_text=get_text):
+    """The kernels block for the lock's flashinfer-python version: one `name @ url --hash` per package."""
+    m = re.search(r"^flashinfer-python==(\S+)", lock_text, re.M)
+    if not m:
+        sys.exit("pins.py: no flashinfer-python in the lock")
+    version = m.group(1)
+    lines = [KERNELS_MARK]
+    for name, index in KERNEL_INDEXES:
+        stem = re.escape(name.replace("-", "_") + "-" + version)
+        pat = rf'href="(https://[^"#\s]+/{stem}(?:\+{CUDA_TAG})?-[^"#/\s]+\.whl)#sha256=([0-9a-f]{{64}})"'
+        found = sorted({(url, h) for url, h in re.findall(pat, fetch_text(index))
+                        if wheel_fits(urllib.parse.unquote(url.rsplit("/", 1)[1]))})
+        if len(found) != 1:
+            sys.exit(f"pins.py: expected one x86_64 wheel of {name} {version} in {index}, found {len(found)}")
+        url, digest = found[0]
+        lines += [f"{name} @ {url} \\", f"    --hash=sha256:{digest}", f"    # for flashinfer-python=={version}"]
+    return "\n".join(lines) + "\n"
+
+
+def write_kernels(fetch_text=get_text, path=LOCK):
+    text = path.read_text()
+    base = text.split("\n" + KERNELS_MARK, 1)[0].rstrip("\n") + "\n"
+    path.write_text(base + kernel_pins(base, fetch_text))
+    print(f"Wrote the FlashInfer kernels block of {path.name}")
+
+
 def lock(version):
     if not version:  # re-lock the pinned version (e.g. after a dependency's security fix)
         m = re.search(r"^vllm==(\S+)", LOCK.read_text() if LOCK.exists() else "", re.M)
@@ -139,6 +180,7 @@ def lock(version):
               "# Don't edit by hand.\n")
     LOCK.write_text(header + body)
     print(f"Wrote {LOCK.relative_to(HERE.parent.parent)}: vllm=={version}, {body.count('==')} packages")
+    write_kernels()
 
 
 def main(argv=None):
@@ -150,9 +192,12 @@ def main(argv=None):
     m.add_argument("--vllm-arg", action="append", default=[], help="a vllm serve flag for this model (repeat)")
     lk = sub.add_parser("lock", help="pin vLLM and its dependencies with hashes")
     lk.add_argument("version", nargs="?")
+    sub.add_parser("kernels", help="pin FlashInfer's prebuilt kernels for the locked flashinfer-python")
     a = p.parse_args(argv)
     if a.cmd == "model":
         pin_model(a.repo, a.revision, a.vllm_arg)
+    elif a.cmd == "kernels":
+        write_kernels()
     else:
         lock(a.version)
 
