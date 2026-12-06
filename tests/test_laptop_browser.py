@@ -12,6 +12,7 @@ import pathlib
 import sys
 import tempfile
 import time
+import tomllib
 import types
 import unittest
 from unittest import mock
@@ -154,7 +155,9 @@ class SessionTest(Base):
         out = self.lb.open("k", "https://www.zocdoc.com/search?q=dermatologist", max_chars=500)
         self.assertTrue(out.startswith(lc.web_rules.UNTRUSTED))
         self.assertIn("laptop agent Chrome", out)
-        self.assertIn("site-ladder record zocdoc.com laptop ok", out)
+        state = lc.site_ladder.load(self.dir / "state" / lc.site_ladder.LAPTOP_FILE, laptop=True)
+        self.assertEqual(state["sites"], {"zocdoc.com": {"result": "ok", "updated": int(self.now[0])}})
+        self.assertNotIn("site-ladder record", out)
         self.assertIn('More: laptop_read(cursor="1:', out)
         cursor = out.split('laptop_read(cursor="')[1].split('"')[0]
         self.assertIn("characters", self.lb.read("k", cursor))
@@ -170,9 +173,24 @@ class SessionTest(Base):
         out = self.lb.open("k", "https://www.zocdoc.com/")
         self.assertTrue(out.startswith("Blocked by site: zocdoc.com showed a DataDome bot check"), out)
         self.assertIn("never solve a CAPTCHA", out)
-        self.assertIn("site-ladder record zocdoc.com laptop blocked", out)
+        state = lc.site_ladder.load(self.dir / "state" / lc.site_ladder.LAPTOP_FILE, laptop=True)
+        self.assertEqual(state["sites"]["zocdoc.com"]["result"], "blocked")
         self.assertEqual([c[0] for c in self.daemon.calls].count("/open"), 1)
         self.assertEqual(self.calls()[-1]["outcome"], "blocked")
+
+    def test_failed_opens_and_unrelated_reads_do_not_train_the_ladder(self):
+        ladder = self.dir / "state" / lc.site_ladder.LAPTOP_FILE
+        self.daemon.answers["/open"] = (200, dict(PAGE, status=500))
+        self.lb.open("k", PAGE["url"])
+        self.lb.read("k")
+        self.assertFalse(ladder.exists())
+
+    def test_mac_input_refusal_is_traced_with_a_fixed_reason(self):
+        self.lb.open("k", PAGE["url"])
+        self.daemon.answers["/click"] = (409, {"code": "hit_target", "error": "page content"})
+        self.lb.click("k", "#a")
+        self.assertEqual(self.calls()[-1]["reason"], "hit_target")
+        self.assertNotIn("page content", json.dumps(self.calls()))
 
     def test_an_expired_daemon_session_is_reopened_once(self):
         self.lb.open("k", "https://www.zocdoc.com/")
@@ -322,6 +340,67 @@ class ClientTest(unittest.TestCase):
             lc.DaemonClient(CFG, http_connection=Down).post("/session")
 
 
+class LoopbackAuthTest(unittest.IsolatedAsyncioTestCase):
+    async def test_every_http_method_requires_the_bearer(self):
+        import laptop_mcp_auth as auth
+        app = mock.AsyncMock()
+        refused = mock.Mock()
+        handle = auth.require_bearer(app, "a" * 64, refused)
+        valid = (b"authorization", b"Bearer " + b"a" * 64)
+        for method in ("POST", "GET", "DELETE"):
+            for headers in ([], [(b"authorization", b"Bearer wrong")], [valid, valid]):
+                with self.subTest(method=method, headers=headers):
+                    send = mock.AsyncMock()
+                    await handle({"type": "http", "method": method, "headers": headers}, None, send)
+                    self.assertEqual(send.call_args_list[0].args[0]["status"], 401)
+                    app.assert_not_awaited()
+        scope = {"type": "http", "method": "POST", "headers": [valid]}
+        await handle(scope, None, None)
+        app.assert_awaited_once_with(scope, None, None)
+        self.assertEqual(refused.call_count, 9)
+
+    def test_install_and_provider_headers(self):
+        import laptop_mcp_auth as auth
+        from mcp_host import mcp_registry as reg, mcp_runtime as rt, mcp_sync as sync
+
+        server = next(s for s in reg.load(ROOT / "host") if s["name"] == auth.NAME)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(auth, "TOKEN_FILE", pathlib.Path(d) / "token"), \
+                mock.patch.object(auth.grp, "getgrnam") as grp, mock.patch.object(auth.os, "fchown") as chown:
+            grp.return_value.gr_gid = 123
+            self.assertTrue(auth.install_token())
+            chown.assert_called_once_with(mock.ANY, 0, 123)
+            self.assertEqual(auth.TOKEN_FILE.stat().st_mode & 0o777, 0o640)
+            token = auth.read_token(auth.TOKEN_FILE)
+            self.assertFalse(auth.install_token())
+            self.assertIn(f"LoadCredential={auth.CREDENTIAL}:{auth.TOKEN_FILE}", rt.dropin_text(server, ROOT / "host"))
+            self.assertNotIn(token, rt.dropin_text(server, ROOT / "host"))
+            desired = sync.desired([server], "codex", "main")[0]
+            self.assertEqual(desired["headers"], {})
+            desired["headers"] = auth.client_headers(desired)
+            for provider in ("claude", "codex", "local"):
+                mod = sync.load_provider(provider, ROOT / "host")
+                if provider == "claude":
+                    headers = mod.entry(desired)["headers"]
+                else:
+                    headers = tomllib.loads(mod.table(desired))["mcp_servers"][auth.NAME]["http_headers"]
+                self.assertEqual(headers, {"Authorization": f"Bearer {token}"})
+
+            config = pathlib.Path(d) / "config"
+            config.touch(mode=0o644)
+            sync.write_text(config, "config with bearer", private=True)
+            self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+
+    def test_auth_refusal_is_rate_limited_metadata_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            browser = lc.LaptopBrowser(None, d, None, clock=lambda: 10)
+            browser.auth_refused()
+            browser.auth_refused()
+            events = [json.loads(p.read_text()) for p in (pathlib.Path(d) / lc.OUTBOX_NAME).iterdir()]
+        self.assertEqual(len(events), 1)
+        self.assertEqual((events[0]["tool"], events[0]["outcome"], events[0]["reason"]),
+                         ("mcp_auth", "refused", "mcp_auth"))
+
+
 class RegistryTest(unittest.TestCase):
     def test_server_runs_and_the_owners_switch_gates_it(self):
         """The server is enabled (its tools are announced); /laptop on|off decides whether they do anything, and
@@ -331,7 +410,8 @@ class RegistryTest(unittest.TestCase):
         self.assertIs(s["enabled"], True)
         self.assertEqual(lc.SWITCH_FILE, f"/var/lib/ra-homeline/{rh.LAPTOP_SWITCH}")
         self.assertIn('PUBLIC_DIR = "/var/lib/ra-homeline"', (ROOT / "host/bin/ra-homeline").read_text())
-        self.assertEqual(s["host_lib"], ["sandbox_net.py", "web_rules.py"])
+        self.assertEqual(set(s["host_lib"]), {"host_config.py", "laptop_mcp_auth.py", "sandbox_net.py",
+                                              "site_ladder.py", "web_rules.py"})
         self.assertEqual(set(s["tools"]["allow"]), set(rh.LAPTOP_TOOLS))
         self.assertEqual(reg.validate(s, ROOT / "host/mcp/servers/laptop-browser", ROOT / "host"), [])
         server = (ROOT / "host/mcp/servers/laptop-browser/server.py").read_text()
@@ -349,6 +429,9 @@ class RootLaptopBase(thl.RootBase):
         self.as_root()
         from ra_common import trace
         self.addCleanup(trace.TRACE.clear)  # rh.main leaves its run's event behind for the next tool
+        trace_path = mock.patch.object(trace, "TRACE_DIR", str(self.dir / "actions"))
+        trace_path.start()
+        self.addCleanup(trace_path.stop)
         self.lstate = self.dir / "laptop"
         (self.lstate / rh.LAPTOP_OUTBOX).mkdir(parents=True)
         for target, value in (("LAPTOP_STATE", str(self.lstate)), ("LAPTOP_DROPIN", str(self.dir / "ldrop/60.conf")),
@@ -429,6 +512,14 @@ class RootLaptopTest(RootLaptopBase):
                          [("homeline", "started", "agent"), ("homeline", "done", "agent")])
         self.assertIn("2 page(s) on example.com, zocdoc.com, 5 calls", ev[1]["subject"])
         self.assertEqual(ev[1]["request_id"], "aaaaaaaaaaaa")
+
+    def test_spool_keeps_only_allowlisted_reason_codes(self):
+        for event_id, reason in (("0123456789aa", "focus_target"), ("0123456789ab", "page content")):
+            self.spool(f"call-{event_id}.json", {"kind": "call", "tool": "laptop_type", "domain": "zocdoc.com",
+                                                "outcome": "refused", "reason": reason})
+        self.assertEqual(self.main("--spool-laptop")[0], 0)
+        events = [e for e in self.actions() if e["action"] == "laptop_browser.call"]
+        self.assertCountEqual([e["reason"] for e in events], ["focus_target", None])
 
     def test_spool_laptop_is_root_only_and_status_line(self):
         env = mock.patch.dict(os.environ, {"SUDO_USER": "agent"})

@@ -95,6 +95,8 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
 host/lib/web_rules.py       the page safety rules every browser shares (URLs, fields, clicks, bot checks, untrusted
                             page text): the browser server and laptop-browser ("host_lib"), the Mac's agent-browser
                             daemon (copied by its install)
+host/lib/laptop_mcp_auth.py   local bearer for the laptop-browser MCP server (install credential, agent headers,
+                            HTTP request checks); docs/architecture/laptop-browser.md
 host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> fullbrowser -> home -> laptop -> owner; host names,
                             levels, results only); CLI host/bin/site-ladder, rule host/skills/web-ladder
 host/lib/chat/telegram_format.py agent replies' Markdown -> Telegram HTML (send(markdown=True); plain-text fallback)

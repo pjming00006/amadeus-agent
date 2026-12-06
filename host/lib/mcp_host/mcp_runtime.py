@@ -51,6 +51,7 @@ import zipfile
 
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle (root runs install)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+import laptop_mcp_auth as laptop_auth  # noqa: E402
 from mcp_host import mcp_apparmor  # noqa: E402
 from mcp_host import mcp_registry as reg  # noqa: E402
 
@@ -473,6 +474,8 @@ def dropin_text(server, root=RA_ROOT):
              "[Service]",
              f"Environment=RA_MCP_HASH={reg.install_hash(server, root)}",
              f"MemoryMax={server['memory_max']}"]
+    if server["name"] == laptop_auth.NAME:
+        lines += [f"LoadCredential={laptop_auth.CREDENTIAL}:{laptop_auth.TOKEN_FILE}", "StateDirectoryMode=0755"]
     if server["state"]:
         lines.append(f"StateDirectory=ra-mcp/{server['name']}")
     if server.get("outbox"):  # readable by the agent user (e.g. screenshots for tg-send)
@@ -580,7 +583,8 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
             _, built = ensure_server(s, rt, root, home)
             profile = ensure_chromium_profile(s, home)
             changed = write_if_changed(SYSTEMD / f"{unit(s['name'])}.d" / "50-registry.conf", dropin_text(s, root))
-            ready.append((s, built or changed or profile))
+            credential = s["name"] == laptop_auth.NAME and laptop_auth.install_token()
+            ready.append((s, built or changed or profile or credential))
         except (OSError, RuntimeError, subprocess.CalledProcessError, urllib.error.URLError, ValueError,
                 zipfile.BadZipFile) as e:
             log(f"error: installing {s['name']} failed: {e}")
@@ -613,12 +617,14 @@ def cmd_install(root=RA_ROOT, home=MCP_HOME):
 
 # --- status ---------------------------------------------------------------------------------
 
-def _post(url, msg, session=None, timeout=10):
+def _post(url, msg, session=None, timeout=10, auth=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                "MCP-Protocol-Version": PROTOCOL}
     if session:
         headers["Mcp-Session-Id"] = session
     req = urllib.request.Request(url, json.dumps(msg).encode(), headers)
+    for key, value in (auth or {}).items():
+        req.add_unredirected_header(key, value)
     with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 (fixed http(s) URLs)
         body = r.read().decode("utf-8", "replace")
         sid = r.headers.get("Mcp-Session-Id") or session
@@ -628,21 +634,25 @@ def _post(url, msg, session=None, timeout=10):
     return sid, (json.loads(body) if body.strip() else None)
 
 
-def probe(url, timeout=10):
+def probe(url, timeout=10, auth=None):
     """MCP initialize + tools/list over streamable HTTP: (tool names, None) or (None, error)."""
     try:
         sid, init = _post(url, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
             "protocolVersion": PROTOCOL, "capabilities": {},
-            "clientInfo": {"name": "agentctl-mcp-status", "version": "1"}}}, timeout=timeout)
+            "clientInfo": {"name": "agentctl-mcp-status", "version": "1"}}}, timeout=timeout, auth=auth)
         if not init or "result" not in init:
             return None, f"initialize failed: {(init or {}).get('error')}"
-        _post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid, timeout)
-        _, listed = _post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, sid, timeout)
+        _post(url, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid, timeout, auth)
+        _, listed = _post(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, sid, timeout, auth)
         tools = [t["name"] for t in (listed or {}).get("result", {}).get("tools", [])]
         if sid:  # end the session (stateful servers keep one per client otherwise)
             try:
-                urllib.request.urlopen(urllib.request.Request(url, method="DELETE", headers={
-                    "Mcp-Session-Id": sid, "MCP-Protocol-Version": PROTOCOL}), timeout=timeout)
+                req = urllib.request.Request(url, method="DELETE", headers={
+                    "Mcp-Session-Id": sid, "MCP-Protocol-Version": PROTOCOL})
+                for key, value in (auth or {}).items():
+                    req.add_unredirected_header(key, value)
+                with urllib.request.urlopen(req, timeout=timeout):  # noqa: S310
+                    pass
             except (urllib.error.URLError, OSError):
                 pass
         return tools, None
@@ -682,7 +692,15 @@ def server_status(s, timeout=10):
             bad = [a for a in addrs if a not in ("127.0.0.1", "[::ffff:127.0.0.1]")]
             out.append(f"  listening on {', '.join(addrs) or 'nothing'}"
                        + (f"  WARNING: not localhost-only ({', '.join(bad)})" if bad else ""))
-    names, err = probe(reg.url(s), timeout)
+    if s["name"] == laptop_auth.NAME and s["runtime"] != "remote":
+        try:
+            auth = laptop_auth.client_headers(s)
+        except (OSError, ValueError):
+            out.append("  health: FAILED (laptop-browser MCP credential unavailable)")
+            return out
+        names, err = probe(reg.url(s), timeout, auth=auth)
+    else:
+        names, err = probe(reg.url(s), timeout)
     if err:
         out.append(f"  health: FAILED ({err})")
     else:
