@@ -80,17 +80,21 @@ flowchart LR
   checks it before any EC2 call and acts only on `GPU_INSTANCE_ID` (empty when the box is off).
 - **Runtime ledger:** EC2 only reports the latest start (`LaunchTime`) and, once stopped, when
   (`StateTransitionReason`). ra-gpu keeps the runs it saw in `/srv/agent/secrets/gpu-model/runs.json` (root
-  only); `agentctl idle-check` runs `ra-gpu refresh` every 5 minutes while a run is open (no AWS call
-  otherwise), so a stop the box did itself is noted. A run without an EC2 stop time ends when it was last seen
+  only); `agentctl idle-check` runs `ra-gpu refresh` every 5 minutes while a run is open or its stop is still
+  pending (`stop_pending`: last seen `stopping`; no AWS call otherwise), so a stop the box did itself is noted. A run without an EC2 stop time ends when it was last seen
   running and is shown as "about". A start and stop between two looks can only be counted by the box.
   The host clips observed runs to the trailing 24 h and uses the box's default 4 h cap.
 - **Where it shows:** `/host` and `agentctl status` show `GPU box: stopped · past 24 h: 0.5 h of the 4 h daily cap
   · ~$0.40 at $0.805/h` from `sudo -n ra-gpu status --brief`.
 - **Stop with the host:** [power.md](power.md) (`remote-agent-gpu-stop.service`).
 - **Tracing and activity:** one root action event per run (`gpu.status`; `gpu.start` with `from_state`,
-  `started`, `result`, `waited_s`; `gpu.stop`; `gpu.refresh` when it closed a run), metadata only, under the
-  caller's `RA_TRACE_ID`. Activity log (source `gpu`): a start or stop that changed something, a refused start,
-  and the stop asked at power-off.
+  `started`, `result`, `waited_s`; `gpu.stop` with `stop_requested`), metadata only, under the caller's
+  `RA_TRACE_ID`. When `status` or `refresh` first sees a tracked run `stopped`, ra-gpu writes one `gpu.refresh`
+  event and a system `gpu stop done` activity event under one new trace id, with `reason` `instance_shutdown`
+  (EC2's guest-shutdown code: the box stopped itself, idle or cap, which EC2 can't tell apart) or `unknown`; a
+  failed refresh writes `gpu.refresh` `error` `status_failed`. Activity log (source `gpu`): a start that changed
+  something, a refused start, a stop asked (`started`), the observed stop (`done`), and the stop asked at
+  power-off.
 
 #### The local-model turn hook (contract for the provider)
 

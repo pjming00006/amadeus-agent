@@ -356,7 +356,7 @@ class LambdaBase(unittest.TestCase):
                    (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),
-                   (h, "wake_for_bridge", lambda: None),
+                   (h, "wake_for_bridge", lambda origin=None: None),
                    (email_approval, "webhook_secret_now", lambda: "s"), (repo_create, "webhook_secret_now", lambda: "s")]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
@@ -390,22 +390,43 @@ class QueuedWakeTest(unittest.TestCase):
         started, failed = self.events
         self.assertEqual((started["source"], started["action"], started["actor"], started["outcome"]),
                          ("power", "wake", "system", "started"))
-        self.assertEqual(started["details"], {"via": "queue", "trace_id": started["request_id"]})
+        self.assertEqual(started["details"], {"via": "queue", "trace_id": started["request_id"],
+                                              "origin_trace_id": "t_12345678"})
         self.assertNotEqual(started["request_id"], "t_12345678")
         self.assertEqual((failed["outcome"], failed["details"]["via"], failed["details"]["reason"]),
                          ("failed", "schedule", "start_failed"))
+        self.assertNotIn("origin_trace_id", failed["details"])
 
     def test_async_handoff_carries_the_same_id_through_the_wait(self):
         states = [{"State": {"Name": state}} for state in ("stopping", "stopping", "stopped")]
         with mock.patch.object(self.h, "instance", side_effect=states), \
                 mock.patch.object(self.h, "invoke_self") as invoke:
-            self.h.wake_for_bridge()
+            self.h.wake_for_bridge("t_abcdef12")
             self.ec2.start_instances.assert_not_called()
             self.h.handler(invoke.call_args.args[0], None)
         self.ec2.get_waiter.return_value.wait.assert_called_once()
         self.ec2.start_instances.assert_called_once()
         self.assertEqual([e["action"] for e in self.events], ["wake_wait", "wake"])
         self.assertEqual(len({e["request_id"] for e in self.events}), 1)
+        self.assertEqual({e["details"]["origin_trace_id"] for e in self.events}, {"t_abcdef12"})
+
+    def test_invalid_origin_is_dropped(self):
+        with mock.patch.object(self.h, "instance", return_value={"State": {"Name": "stopped"}}):
+            self.h.wake_for_bridge("not a trace id")
+        event, = self.events
+        self.assertNotIn("origin_trace_id", event["details"])
+
+    def test_scheduled_task_wake_links_the_fire(self):
+        import tasks
+        task = {"id": "t1a2b", "chat_id": 42, "prompt": "p"}
+        with mock.patch.object(tasks, "fired", return_value=((object(), task), None)), \
+                mock.patch.object(tasks, "after_fire"), mock.patch.object(tasks, "migrate_one_time"), \
+                mock.patch.object(self.h, "instance", return_value={"State": {"Name": "stopped"}}):
+            self.h.handle_scheduled({"id": "t1a2b"})
+        fire, wake = self.events
+        self.assertEqual((fire["action"], wake["action"]), ("fire", "wake"))
+        self.assertEqual(wake["details"]["origin_trace_id"], fire["details"]["trace_id"])
+        self.assertNotEqual(wake["request_id"], fire["details"]["trace_id"])
 
     def test_unstartable_state_is_refused(self):
         with mock.patch.object(self.h, "instance", return_value={"State": {"Name": "terminated"}}):

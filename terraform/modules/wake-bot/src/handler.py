@@ -46,7 +46,8 @@ Direct invocations (no URL):
   {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel/chats/move), and the bridge's
                             chat_gone report (a task's chat is gone or migrated: tasks.chat_gone_request)
   {"follow_up_chat_id": n}  async: report when the host is up
-  {"ensure_running": true, "wake_trace_id": ...}  async: start the host once it has finished stopping
+  {"ensure_running": true, "wake_trace_id": ..., "origin_trace_id": ...}  async: start the host once it has
+                            finished stopping
   {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES (and
                             tasks.migrate_one_time: older one-time tasks kept until they fire)
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
@@ -850,7 +851,7 @@ def queue_for_bridge(body):
     """Sends body to the chat queue and makes sure the host will run. Returns a note for
     the user when the host isn't running yet, else None."""
     send_to_bridge(body)
-    return wake_for_bridge()
+    return wake_for_bridge(body.get("trace_id"))
 
 
 def queue_approval(body, source, request_id, **links):
@@ -864,7 +865,7 @@ def queue_approval(body, source, request_id, **links):
         raise
     activity.record(source, "dispatch", "done", request_id, "system", details=details)
     try:
-        return wake_for_bridge()
+        return wake_for_bridge(body["trace_id"])
     except Exception:
         activity.record(source, "wake", "failed", request_id, "system",
                         details=dict(details, reason="wake_failed"))
@@ -882,49 +883,56 @@ def notify_approval(source, request_id, trace_id, reason, send, **links):
                     details=dict(links, trace_id=trace_id, reason=reason))
 
 
-def queued_wake_event(trace_id, via, outcome, reason=None, action="wake"):
-    activity.record("power", action, outcome, trace_id, "system",
-                    details={"trace_id": trace_id, "via": via, "reason": reason})
+def queued_wake_event(trace_id, via, outcome, reason=None, action="wake", origin_trace_id=None):
+    """The wake keeps its own trace id; origin_trace_id ties it to the message or task that caused it."""
+    details = {"trace_id": trace_id, "via": via, "reason": reason}
+    if valid_trace_id(origin_trace_id):
+        details["origin_trace_id"] = origin_trace_id
+    activity.record("power", action, outcome, trace_id, "system", details=details)
 
 
-def queued_host_state(trace_id, via):
+def queued_host_state(trace_id, via, origin=None):
     try:
         return instance()["State"]["Name"]
     except Exception:
-        queued_wake_event(trace_id, via, "failed", "describe_failed")
+        queued_wake_event(trace_id, via, "failed", "describe_failed", origin_trace_id=origin)
         raise
 
 
-def start_queued_host(trace_id, via):
+def start_queued_host(trace_id, via, origin=None):
     try:
         ec2.start_instances(InstanceIds=[INSTANCE_ID])
     except Exception:
-        queued_wake_event(trace_id, via, "failed", "start_failed")
+        queued_wake_event(trace_id, via, "failed", "start_failed", origin_trace_id=origin)
         raise
-    queued_wake_event(trace_id, via, "started")
+    queued_wake_event(trace_id, via, "started", origin_trace_id=origin)
 
 
-def wake_for_bridge():
-    """Make sure the host runs after queueing. Return a note if it isn't running yet."""
+def wake_for_bridge(origin=None):
+    """Make sure the host runs after queueing. Return a note if it isn't running yet.
+
+    origin: the queued body's trace id, recorded as origin_trace_id on the wake's events."""
     trace_id, via = activity.new_trace_id(), "queue"
-    state = queued_host_state(trace_id, via)
+    origin = valid_trace_id(origin)
+    state = queued_host_state(trace_id, via, origin)
     if state == "running":
         return None
     if state == "stopped":
-        start_queued_host(trace_id, via)
+        start_queued_host(trace_id, via, origin)
         return notice("⏳ Waking the host", ("Host", HOST_LABEL), "I'll answer in a minute or two.")
     if state == "pending":
         return notice("⏳ Host starting", ("Host", HOST_LABEL), "I'll answer shortly.")
     if state == "stopping":
         try:
-            invoke_self({"ensure_running": True, "wake_trace_id": trace_id})
+            invoke_self({"ensure_running": True, "wake_trace_id": trace_id,
+                         **({"origin_trace_id": origin} if origin else {})})
         except Exception:
-            queued_wake_event(trace_id, via, "failed", "invoke_failed", action="wake_wait")
+            queued_wake_event(trace_id, via, "failed", "invoke_failed", action="wake_wait", origin_trace_id=origin)
             raise
-        queued_wake_event(trace_id, via, "started", action="wake_wait")
+        queued_wake_event(trace_id, via, "started", action="wake_wait", origin_trace_id=origin)
         return notice("⏳ Host shutting down", ("Host", HOST_LABEL),
                       "I'll start it again right after and answer in a few minutes.")
-    queued_wake_event(trace_id, via, "refused", "state_unstartable")
+    queued_wake_event(trace_id, via, "refused", "state_unstartable", origin_trace_id=origin)
     return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
 
 
@@ -1132,25 +1140,28 @@ def invoke_self(payload):
                Payload=json.dumps(payload).encode())
 
 
-def ensure_running(trace_id=None, via="schedule"):
-    """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min)."""
+def ensure_running(trace_id=None, via="schedule", origin=None):
+    """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min).
+
+    origin: the trace id of the task or message that needs the host (origin_trace_id on the wake's events)."""
     waiting = valid_trace_id(trace_id)
     trace_id = waiting or activity.new_trace_id()
-    state = queued_host_state(trace_id, via)
+    origin = valid_trace_id(origin)
+    state = queued_host_state(trace_id, via, origin)
     if state == "stopping":
         try:
             ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
                                                     WaiterConfig={"Delay": 5, "MaxAttempts": 48})
         except Exception:
-            queued_wake_event(trace_id, via, "failed", "wait_failed")
+            queued_wake_event(trace_id, via, "failed", "wait_failed", origin_trace_id=origin)
             raise
-        state = queued_host_state(trace_id, via)
+        state = queued_host_state(trace_id, via, origin)
     if state == "stopped":
-        start_queued_host(trace_id, via)
+        start_queued_host(trace_id, via, origin)
     elif state not in ("running", "pending"):
-        queued_wake_event(trace_id, via, "refused", "state_unstartable")
+        queued_wake_event(trace_id, via, "refused", "state_unstartable", origin_trace_id=origin)
     elif waiting:
-        queued_wake_event(trace_id, via, "noop", "already_starting_or_running")
+        queued_wake_event(trace_id, via, "noop", "already_starting_or_running", origin_trace_id=origin)
 
 
 def handle_scheduled(event_task):
@@ -1184,7 +1195,7 @@ def handle_scheduled(event_task):
     activity.record(kind, "fire", "started", task["id"], "system", details=details)
     print(f"queued task {task['id']}")
     tasks.after_fire(s, task)
-    ensure_running()
+    ensure_running(origin=trace_id)
     tasks.migrate_one_time()
 
 
@@ -1241,7 +1252,7 @@ def handler(event, context):
         follow_up(event["follow_up_chat_id"])
         return None
     if "ensure_running" in event:
-        ensure_running(event.get("wake_trace_id"), via="queue")
+        ensure_running(event.get("wake_trace_id"), via="queue", origin=event.get("origin_trace_id"))
         return None
     if "webhook_check" in event:
         ensure_webhook()
