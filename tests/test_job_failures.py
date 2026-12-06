@@ -492,7 +492,7 @@ class RetryButtonTest(BridgeBase):
 
     def test_a_tap_re_queues_on_a_thread(self):
         failed_job()
-        with mock.patch.object(job_failures, "retry", lambda job_id: f"🛠 Job new123 queued\nRetry of: {job_id}"):
+        with mock.patch.object(job_failures, "retry", lambda job_id, **kwargs: f"🛠 Job new123 queued\nRetry of: {job_id}"):
             self.tap()
             deadline = time.monotonic() + 5
             while not self.tg.sent and time.monotonic() < deadline:

@@ -110,7 +110,7 @@ class LambdaBase(unittest.TestCase):
         """The move card as Telegram shows it in the chat it was posted to (dated now)."""
         method, p = self.sent[-1]
         self.assertEqual(method, "sendMessage")
-        return {"chat": {"id": p["chat_id"]}, "message_id": 9, "date": int(self.now.timestamp()), "text": p["text"],
+        return {"chat": {"id": p["chat_id"]}, "message_id": len(self.sent), "date": int(self.now.timestamp()), "text": p["text"],
                 "entities": p.get("entities", []), "reply_markup": p["reply_markup"]}
 
     def tap(self, data, msg, user=42):
@@ -130,22 +130,36 @@ class MoveTest(LambdaBase):
         self.assertEqual(p["text"].split("\n")[:4], ["⏰ Move task here?", f"Task: {tid}", "Summary: Weekdays 09:00",
                                                      "Now delivers to: private"])
         self.assertEqual([(b["text"], b["callback_data"]) for b in p["reply_markup"]["inline_keyboard"][0]],
-                         [("Confirm", f"task:mv:{tid}"), ("Cancel", f"task:mvno:{tid}")])
+                         [("Confirm", f"task:mv2:{tid}"), ("Cancel", f"task:mvno2:{tid}")])
         ev, = self.events("move")
         self.assertEqual((ev["source"], ev["outcome"], ev["actor"], ev["request_id"], ev["subject"]),
                          ("task", "proposed", "agent", tid, "Move here: Weekdays 09:00"))
         self.assertEqual((ev["details"]["conv"], ev["details"]["chat"], ev["details"]["from"]),
                          ("a1b2c3d4", "-1001", "42"))
 
-        body = json.loads(self.tap(f"task:mv:{tid}", self.card())["body"])
+        body = json.loads(self.tap(f"task:mv2:{tid}", self.card())["body"])
         self.assertIn("✅ Moved: its results now come to this chat", body["text"])
         t = self.task(tid)
         self.assertEqual((t["chat_id"], t["chat_title"], t["prompt"], t["user_id"]),
                          (-1001, "Dev", "Summarize the day", OWNER))
         self.assertEqual(self.sched.schedules[tid]["State"], "ENABLED")
-        ev = self.events("move")[-1]
-        self.assertEqual((ev["outcome"], ev["actor"], ev["details"]["to"], ev["details"]["from"]),
+        tap = self.events("move")[-1]
+        self.assertEqual((tap["outcome"], tap["actor"], tap["details"]["to"], tap["details"]["from"]),
                          ("confirmed", "owner", "-1001", "42"))
+        self.assertEqual(tap["details"]["card_id"], ev["details"]["card_id"])
+
+    def test_old_move_card_taps_keep_the_task_id_join(self):
+        tid = self.create()
+        self.move(tid, "-1001")
+        card = self.card()
+        for button in card["reply_markup"]["inline_keyboard"][0]:
+            button["callback_data"] = button["callback_data"].replace("2:", ":")
+        for verb, outcome in (("mvno", "discarded"), ("mv", "confirmed")):
+            with self.subTest(verb=verb):
+                self.tap(f"task:{verb}:{tid}", card)
+                tap = self.events("move")[-1]
+                self.assertEqual((tap["request_id"], tap["outcome"]), (tid, outcome))
+                self.assertNotIn("card_id", tap["details"])
 
     def test_the_tap_moves_to_the_chat_the_card_is_in_and_nothing_else(self):
         """The agent holds the bot token: a copied card, a relabelled button or someone else's tap move nothing."""
@@ -153,7 +167,7 @@ class MoveTest(LambdaBase):
         self.move(tid, "-1001")
         real = self.card()
         before = dict(self.sched.schedules[tid])
-        on = f"task:mv:{tid}"
+        on = f"task:mv2:{tid}"
         confirm_only = {"inline_keyboard": [[{"text": "Confirm", "callback_data": on}]]}
         cases = {
             "edited text": dict(real, text=real["text"].replace("Weekdays", "Weekends")),
@@ -173,7 +187,7 @@ class MoveTest(LambdaBase):
         refusals = [e["outcome"] for e in self.events("move")[1:]]
         self.assertEqual(refusals, ["refused"] * 6)
         # Cancel changes nothing either, and is recorded as the owner's.
-        body = json.loads(self.tap(f"task:mvno:{tid}", real)["body"])
+        body = json.loads(self.tap(f"task:mvno2:{tid}", real)["body"])
         self.assertIn("🗑 Cancelled", body["text"])
         self.assertEqual(self.sched.schedules[tid], before)
         self.assertEqual(self.events("move")[-1]["outcome"], "discarded")
@@ -202,7 +216,7 @@ class MoveTest(LambdaBase):
         fid = out["id"]
         self.assertTrue(self.move(fid, "-1002")["ok"])
         self.assertTrue(self.card()["text"].startswith("⏰ Move follow-up here?"))
-        self.tap(f"task:mv:{fid}", self.card())
+        self.tap(f"task:mv2:{fid}", self.card())
         self.assertEqual(self.task(fid)["chat_id"], -1002)
         tasks.cancel(fid)
         self.assertIn("already ran or was cancelled", self.move(fid, "42")["error"])
@@ -537,7 +551,7 @@ class AgentTasksTest(HostBase):
         self.assertEqual(code, 0)
         stamp = {k: calls[0].pop(k) for k in ("v", "origin_kind", "exp", "nonce", "sig")}  # root's signature
         self.assertEqual(calls, [{"action": "move", "id": "t1a2b", "chat_id": "-1001", "user_id": OWNER,
-                                  "conv_id": "a1b2c3d4"}])
+                                  "conv_id": "a1b2c3d4", "trace_id": "t_0123456789abcdef"}])
         self.assertEqual((stamp["v"], stamp["origin_kind"]), (1, None))
         ev = trace_events()[before:]
         self.assertEqual([(e["tool"], e["action"], e["outcome"], e["meta"], e["trace_id"]) for e in ev],

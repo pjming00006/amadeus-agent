@@ -13,8 +13,12 @@ run.chat_gone(delivery) (task_alerts: the failure email) is told.
 The bridge's functions are reached through `tb` (the bridge module), so tests that patch them still work.
 """
 
+import accounts
+import task_alerts
 from chat import chat_delivery
 from chat.telegram_format import md_escape
+from host_config import log
+from tracing import tracing
 
 
 def send(tb, tg, chat_id, label, note, agent, reply, account, buttons=None, owner=None, what=None,
@@ -77,3 +81,28 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
                                       reply, sent.ids, tb.TIMEZONE)
             tb.save_state(state)
+
+
+def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
+    """A scheduled task fired: fresh conversation, labeled reply. Agent "auto" (or none) is
+    the default agent now, not when the task was created. It runs on the task's account
+    (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
+    hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
+    to tap them). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
+    conversation is parked in the chat state; a failed run (or a gone chat: lib/chat/chat_delivery.py) emails the owner."""
+    chat_id, prompt = msg["chat_id"], msg.get("text") or ""
+    kind = "followup" if task.get("kind") == "followup" else "task"
+    label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
+    agent = tb.default_agent() if task.get("agent") in (None, "", "auto") else task["agent"]
+    alerts = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(), "entry": "scheduled",
+             "task_id": str(task.get("id") or ""), "attachments": 0,
+             "origin_trace_id": tracing.valid_trace_id(task.get("origin_trace_id"))}
+    if agent not in agents:
+        tracing.write_action("bridge", "bridge.scheduled", "refused", "agent_unavailable", trace["trace_id"],
+                             task_id=trace["task_id"], origin_trace_id=trace["origin_trace_id"])
+        return alerts.not_run(tg, chat_id, label, f"agent {agent} isn't available here",
+                           ("Chat agents", ", ".join(agents)), trace=trace)
+    account = alerts.account = accounts.pick(agent, task.get("account"))
+    log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
+    return run(tb, tg, agents, msg, alerts, label, prompt, agent, account, trace, task, kind, state, lock)

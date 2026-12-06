@@ -37,9 +37,14 @@ VALUE_MAX = 200
 LIST_MAX = 10
 ACTION = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 REQUEST_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
 DETAIL_KEY = re.compile(r"[a-z][a-z0-9_]{0,31}")
 TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 FORBIDDEN = re.compile(r"token|secret|password|passwd|key|sig|hmac|hash|body|content|text|prompt|cookie|auth")
+
+
+def valid_trace_id(value):
+    return value if isinstance(value, str) and TRACE_ID.fullmatch(value) else None
 
 
 def clean(value, limit):
@@ -83,7 +88,11 @@ def make(source, action, outcome, request_id=None, actor="system", subject="", d
         if len(out) >= DETAILS_MAX:
             break
         if isinstance(k, str) and DETAIL_KEY.fullmatch(k) and not FORBIDDEN.search(k) and v not in ("", None, []):
-            out[k] = detail_value(v)
+            if k in ("trace_id", "origin_trace_id"):
+                if valid_trace_id(v):
+                    out[k] = v
+            else:
+                out[k] = detail_value(v)
     return {"v": VERSION, "ts": ts or now_ts(), "source": source, "action": action,
             "request_id": None if request_id is None else str(request_id), "outcome": outcome, "actor": actor,
             "subject": clean(subject, SUBJECT_MAX), "details": out}

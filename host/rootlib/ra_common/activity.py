@@ -33,7 +33,7 @@ import sys
 import zoneinfo
 
 from ra_common import activity_event
-from ra_common.trace import TRACE_TZ
+from ra_common.trace import TRACE, TRACE_TZ, current_trace_id
 
 ACTIVITY_DIR = "/srv/agent/activity"
 ACTIVITY_OWNER = 0  # who must own the host files for the reader to trust them: root (tests: themselves)
@@ -138,6 +138,11 @@ def from_audit(source, event, fields, request_id=None, subject="", details=None,
                  else "system" if event == "sent" and request_id else "agent")
     if event == "sendas":
         source, action = "sendas", str(fields.get("mode") or "switch")
+    meta = TRACE.get("meta", {})
+    origin_trace_id = fields.get("origin_trace_id")
+    if not origin_trace_id and request_id and request_id == meta.get("request_id"):
+        origin_trace_id = meta.get("origin_trace_id")
+    details = {"trace_id": current_trace_id(), "origin_trace_id": origin_trace_id, **(details or {})}
     return record(source, action, outcome, request_id, actor, subject, details, tool)
 
 

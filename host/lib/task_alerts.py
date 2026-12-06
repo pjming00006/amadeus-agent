@@ -39,6 +39,7 @@ import threading
 
 import host_config  # same directory
 import task_schedule  # same directory
+from tracing import tracing
 
 STATE_DIR = pathlib.Path.home() / ".local/state/remote-agent"
 ALERTS = STATE_DIR / "task-alerts.json"
@@ -127,15 +128,20 @@ def remember(tasks, now=None, path=None):
 
 # --- Email -------------------------------------------------------------------------------------
 
-def send_email(subject, body, runner=subprocess.run):
+def send_email(subject, body, runner=subprocess.run, *, trace_id=None):
     """One plain `sudo -n ra-email --subject S --body-file F` (to the owner). Raises when it fails."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix="task-email-", suffix=".txt", dir=STATE_DIR)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(body)
+        env = os.environ.copy()
+        if tid := tracing.valid_trace_id(trace_id):
+            env["RA_TRACE_ID"] = tid
+        else:
+            env.pop("RA_TRACE_ID", None)
         p = runner(["sudo", "-n", RA_EMAIL, "--subject", subject, "--body-file", name],
-                   capture_output=True, text=True, timeout=120)
+                   capture_output=True, text=True, timeout=120, env=env)
         if p.returncode != 0:
             raise RuntimeError(f"ra-email exit {p.returncode}: {one_line(p.stderr, 300)}")
     finally:
@@ -248,7 +254,7 @@ class Run:
                 return record(fields, "suppressed", now)
             record(fields, True, now)  # counted before sending: a hanging ra-email can't cause a burst
             subject, body = self.email(fields)
-            self.sender(subject, body)
+            self.sender(subject, body, trace_id=fields["trace_id"])
             log(f"task {self.task_id} failed; emailed the owner")
         except Exception as e:  # noqa: BLE001 (the email must never break the bridge)
             log(f"task {self.task_id} failure email failed: {e!r}")

@@ -355,6 +355,7 @@ class LambdaBase(unittest.TestCase):
                    (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),
+                   (h, "wake_for_bridge", lambda: None),
                    (email_approval, "webhook_secret_now", lambda: "s"), (repo_create, "webhook_secret_now", lambda: "s")]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
@@ -448,7 +449,9 @@ class CallbackTest(LambdaBase):
                                         support.approval_markup("chat:retry:ab12cd", "Retry")), {})
         got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
         self.assertEqual(got, [("email", "discard", "discarded", "a" * 12, "owner"),
+                               ("email", "dispatch", "done", "a" * 12, "system"),
                                ("drive", "share", "approved", "c" * 12, "owner"),
+                               ("drive", "dispatch", "done", "c" * 12, "system"),
                                ("chat", "fallback", "started", None, "owner"),
                                ("chat", "retry_job", "started", "ab12cd", "owner")])
 
@@ -631,7 +634,12 @@ class BridgeCommandTest(LambdaBase):
             for quiet in ("/where", "/jobs", "/job ab12cd", "/chats"):
                 self.send(quiet)
         self.assertEqual(len(queued), 9, "every command still goes to the bridge")
-        got = [(e["action"], e["outcome"], e["request_id"], e["actor"], e["details"]) for e in self.events()]
+        events = self.events()
+        for event, body in zip(events, queued):
+            self.assertRegex(body["trace_id"], r"^t_[0-9a-f]{16}$")
+            self.assertEqual(event["details"]["trace_id"], body["trace_id"])
+        got = [(e["action"], e["outcome"], e["request_id"], e["actor"],
+                {k: v for k, v in e["details"].items() if k != "trace_id"}) for e in events]
         self.assertEqual(got, [
             ("new", "started", None, "owner", {"account": "alt", "args": True, "reply": False}),
             ("stopjob", "started", "ab12cd", "owner", {"args": True}),
