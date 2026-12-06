@@ -17,7 +17,7 @@ Three entry points on one Lambda Function URL:
                    "pr_rescan" for the bridge (never wakes the host).
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up;
-Confirm/Cancel on a move card, task:mv / task:mvno);
+Confirm/Cancel on a move card, task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
 "chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation", a failed
 dev job's Retry: the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
