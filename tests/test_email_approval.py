@@ -214,6 +214,120 @@ class CorrespondentApprovalTest(EmailBase):
                     mail.apply_card(tap, key, now)
             self.assertEqual(len(list(pathlib.Path(mail.TURNS_DIR).glob("*.peer.json"))), 1)
 
+    def test_approved_peer_send_records_where_a_reply_goes_back(self):
+        """An ordinary chat turn's conversation (the bridge's RA_* environment, kept through sudo) is frozen in
+        the draft and recorded after the send with the Message-ID actually sent; a correspondent-mail turn's
+        environment never counts (only root's turn record would)."""
+        self.registry.entries = [ra.correspondents.new_entry("muse", "peer", HOTEL)]
+        conv = {"RA_CHAT_ID": "-100777", "RA_CONV_ID": "0a1b2c3d", "RA_ACCOUNT": "alt", "RA_AGENT": "codex"}
+        with mock.patch.dict(os.environ, conv):
+            did, dh, preview = self.propose()
+        meta = json.loads(ra.read_private(ra.draft_file(did)))
+        self.assertEqual(meta["origin"], {"chat": "-100777", "conv": "0a1b2c3d", "account": "alt", "agent": "codex"})
+        self.assertNotIn("0a1b2c3d", preview, "the origin is never shown or mailed")
+        with mock.patch.object(ra, "trace", wraps=ra.trace) as traces:
+            self.assertEqual(self.approve(self.token(did, dh, preview))[0], 0)
+        [(sent, _headers)] = self.google.sent()
+        self.assertNotIn("0a1b2c3d", sent.as_string())
+        rec = ra.delegations.get(ra.SECRETS_DIR, did)
+        self.assertEqual((rec["peer"], rec["address"], rec["set_id"], rec["gmail_thread"], rec["rfc_id"]),
+                         ("muse", HOTEL, sent["Message-ID"], "t", None))
+        self.assertTrue(rec["gmail_id"].startswith("msg"))
+        self.assertEqual(rec["origin"]["conv"], "0a1b2c3d")
+        self.assertIn(mock.call(delegation="recorded"), traces.call_args_list)
+        events = ra.activity.read_local(ra.activity.parse_since("2d"), owner_uid=os.getuid())
+        self.assertTrue(any(e["source"] == "peer" and e["action"] == "delegate" and e["request_id"] == did
+                            for e in events))
+
+        with mock.patch.dict(os.environ, conv), mock.patch.object(ra.turn, "kind_of", return_value="peer_mail"), \
+                mock.patch.object(ra.turn, "origin_of", return_value=None):
+            did2, dh2, preview2 = self.propose()
+        self.assertNotIn("origin", json.loads(ra.read_private(ra.draft_file(did2))))
+        with mock.patch.object(ra, "trace", wraps=ra.trace) as traces:
+            self.assertEqual(self.approve(self.token(did2, dh2, preview2))[0], 0)
+        self.assertIsNone(ra.delegations.get(ra.SECRETS_DIR, did2))
+        self.assertIn(mock.call(delegation="no_origin"), traces.call_args_list)
+
+    def test_resume_tap_is_signed_single_use_and_rechecked(self):
+        """Resume Conversation: the Lambda signs the "r" tap, root rechecks the switch and the reply mapping,
+        spools one resume turn (never twice), and a mapping closed since the card was shown gets the fallback
+        card, whose New Conversation tap still works."""
+        from support import load_tool
+
+        mail = load_tool("ra-mail")
+        origin = {"chat": "42", "conv": "0a1b2c3d", "account": "main", "agent": "claude"}
+        spool = pathlib.Path(self.dir, "spool")
+        with mock.patch.object(mail, "SECRETS_DIR", ra.SECRETS_DIR), \
+                mock.patch.object(mail, "registry", lambda: self.registry), \
+                mock.patch.object(mail, "TURNS_DIR", str(spool)), \
+                mock.patch.object(mail, "agent_identity", lambda: (os.getuid(), os.getgid(), [], self.dir)), \
+                mock.patch.object(mail, "trace"), mock.patch.object(mail, "trace_write"), \
+                mock.patch.object(mail, "log_event") as events:
+            entry = ra.correspondents.new_entry("muse", "peer", HOTEL)
+            self.registry.entries = [entry]
+            now = int(time.time())
+            key = bytes.fromhex(KEY)
+            for draft in ("a" * 12, "b" * 12):
+                mail.delegations.record(ra.SECRETS_DIR, draft=draft, peer="muse", address=HOTEL, gmail_id="s" + draft,
+                                        gmail_thread=None, set_id=None, origin=origin, thread=None, now=now)
+                mail.delegations.confirm(ra.SECRETS_DIR, draft, f"<{draft}@mail.gmail.com>", now)
+
+            def card(email_id, irt):
+                rid = mail.make_card({"id": email_id, "path": f"/archive/{email_id}", "irt": irt}, entry,
+                                     os.getgid(), now)
+                meta = json.loads(mail.read_private(mail.card_file(rid)))
+                digest = mail.approval.request_hash(meta)
+                return rid, digest, meta
+
+            def tap(letter, rid, digest, text):
+                self.tap(f"peer:{letter}:{rid}:{digest}", text)
+                return self.queued.pop()["peer_approval"]
+
+            rid, digest, meta = card("abc123", "<aaaaaaaaaaaa@mail.gmail.com>")
+            self.assertEqual(meta["resume"]["draft"], "a" * 12)
+            preview = mail.render_card(meta, digest)
+            self.tap(f"peer:r:{rid}:{digest}", preview,
+                     markup=support.approval_markup(f"peer:r:{rid}:{digest}", label="Later"))
+            self.assertEqual(self.queued, [], "a Resume tap on a relabelled button")
+            resume = tap("r", rid, digest, preview)
+            self.assertEqual(resume["a"], "resume")
+            peers = mail.load_peers()
+            peers["off"]["muse"] = now
+            mail.save_peers(peers)
+            with self.assertRaisesRegex(mail.Refused, "paused"):
+                mail.apply_card(resume, key, now)
+            peers["off"].clear()
+            mail.save_peers(peers)
+            out = mail.apply_card(resume, key, now)
+            self.assertEqual(out["title"], "✅ Sent back to its conversation")
+            turns = [json.loads(p.read_text()) for p in spool.glob("*.peer.json")]
+            self.assertEqual(len(turns), 1)
+            self.assertEqual(turns[0]["peer"]["resume"], dict(origin, draft="a" * 12))
+            self.assertIn("can't take this reply", turns[0]["peer"]["fallback"]["text"])
+            with self.assertRaisesRegex(mail.Refused, "already went back"):
+                mail.apply_card(resume, key, now)
+            self.assertEqual(len(list(spool.glob("*.peer.json"))), 1)
+            self.assertTrue(any(c.args[0] == "peer-resume" for c in events.call_args_list))
+
+            rid2, digest2, meta2 = card("def456", "<bbbbbbbbbbbb@mail.gmail.com>")
+            resume2 = tap("r", rid2, digest2, mail.render_card(meta2, digest2))
+            mail.delegations.close(ra.SECRETS_DIR, "b" * 12, "owner", now)
+            out = mail.apply_card(resume2, key, now)
+            self.assertEqual(out["title"], "⚠️ Original conversation unavailable")
+            self.assertIn(("Reason", "its reply mapping was closed"), out["lines"])
+            fallback = [json.loads(p.read_text())["card"] for p in spool.glob("*.card.json")
+                        if json.loads(p.read_text())["card"]["id"] == rid2 and "resume" not in
+                        json.loads(p.read_text())["card"]]
+            self.assertEqual(len(fallback), 1)
+            self.assertNotIn("0a1b2c3d", fallback[0]["text"])
+            self.assertTrue(any(c.args[0] == "peer-fallback" and c.kwargs["reason"] == "closed"
+                                for c in events.call_args_list))
+            self.assertEqual(len(list(spool.glob("*.peer.json"))), 1, "no turn from a fallback")
+            process = tap("p", rid2, digest2, fallback[0]["text"])
+            self.assertEqual(mail.apply_card(process, key, now)["title"], "✅ Sent to the agent")
+            fresh = [json.loads(p.read_text())["peer"] for p in spool.glob("*.peer.json")]
+            self.assertEqual(sorted("resume" in p for p in fresh), [False, True])
+
 
 class ProposeTest(EmailBase):
     def test_off_allowlist_makes_a_frozen_draft_and_sends_nothing(self):

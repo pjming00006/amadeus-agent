@@ -266,7 +266,7 @@ REASONS = {"not_owner_chat": "that chat isn't your private chat", "owner_not_in_
 def send_fallback(tg, owner, card, reason, what, trace_id=None, at="dispatch"):
     """The original conversation can't take a matched reply: say so in the mail chat and show ra-mail's fallback
     card (New Conversation, Later, Ignore; nothing from that conversation). -> sent?"""
-    tracing.write_action("bridge", "mail.peer_fallback", "refused", reason, trace_id=trace_id, at=at)
+    tracing.write_action("bridge", "peer.fallback", "refused", reason, trace_id=trace_id, at=at)
     chat = target(tg, owner)
     chat_delivery.send(tg, chat, notice("⚠️ Original conversation unavailable", ("Request", card["id"]),
                                         ("Reason", REASONS.get(reason, reason)),
@@ -364,7 +364,7 @@ def send_notices(bridge, now):
             why, _conv = resume_problem(bridge.tg, getattr(bridge, "state", None), getattr(bridge, "lock", None),
                                         owner, card["resume"], bridge.tb.chat_agents() if hasattr(bridge, "tb") else ())
             if why:  # shown without Resume: the owner picks New Conversation explicitly
-                tracing.write_action("bridge", "mail.peer_fallback", "refused", why, at="card")
+                tracing.write_action("bridge", "peer.fallback", "refused", why, at="card")
                 preview = card["fallback"]
             else:
                 letters = RESUME_BUTTONS
@@ -420,7 +420,8 @@ def resume_prompt(peer, tag=None, now=None):
         text = "(the archived email couldn't be read)"
     if len(text) > MAX_EMAIL:
         text = text[:MAX_EMAIL] + f"\n[... cut: read {peer['path']}/email.md for the rest]"
-    when = datetime.datetime.fromtimestamp(int(now or time.time()), datetime.timezone.utc)
+    tapped = peer.get("tapped") if type(peer.get("tapped")) is int else None  # ra-mail: the tap's time
+    when = datetime.datetime.fromtimestamp(int(now or tapped or time.time()), datetime.timezone.utc)
     values = {"NAME": peer["name"], "DRAFT": peer["resume"]["draft"], "PATH": peer["path"],
               "REQUEST": peer["request"], "TAP": f"{when:%Y-%m-%d %H:%M} UTC", "TAG": tag, "EMAIL": untrusted(text)}
     return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), RESUME_PROMPT.read_text())
@@ -525,7 +526,7 @@ def resume(tb, tg, agents, msg, state, lock):
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])
-    tracing.write_action("bridge", "mail.peer_resume", "ok", None, trace_id=trace["trace_id"],
+    tracing.write_action("bridge", "peer.resume", "ok", None, trace_id=trace["trace_id"],
                          rule=peer["name"], private=not chat_id.startswith("-"))
     if tb.no_update(reply):
         return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
