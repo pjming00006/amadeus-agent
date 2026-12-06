@@ -55,6 +55,8 @@ def table(server):
     if server.get("headers"):
         pairs = ", ".join(f"{toml_str(k)} = {toml_str(v)}" for k, v in sorted(server["headers"].items()))
         lines.append(f"http_headers = {{ {pairs} }}")
+    if header := server.get("trace_header"):
+        lines.append(f'env_http_headers = {{ {toml_str(header)} = "RA_TRACE_ID" }}')
     return "\n".join(lines)
 
 

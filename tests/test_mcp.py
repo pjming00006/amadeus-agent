@@ -514,6 +514,25 @@ class SyncBase(TempRoot):
 class SyncTest(SyncBase):
     """Registration into claude + codex, main + alt."""
 
+    def test_only_the_loopback_browsers_get_provider_trace_headers(self):
+        for provider in ("claude", "codex", "local"):
+            module = mcp_sync.load_provider(provider, HOST)
+            servers = mcp_sync.desired(reg.load(HOST), provider, "main")
+            entries = {s["name"]: s for s in servers if s.get("trace_header")}
+            self.assertEqual(set(entries), {"browser", "laptop-browser"})
+            # The laptop bearer is added before provider config generation and must remain separate.
+            entries["laptop-browser"]["headers"] = {"Authorization": "Bearer synthetic"}
+            for name, server in entries.items():
+                if provider == "claude":
+                    headers = module.entry(server)["headers"]
+                    self.assertEqual(headers["x-ra-trace-id"], "${RA_TRACE_ID:-untracked}")
+                else:
+                    config = tomllib.loads(module.table(server))["mcp_servers"][name]
+                    self.assertEqual(config["env_http_headers"], {"x-ra-trace-id": "RA_TRACE_ID"})
+                    headers = config.get("http_headers", {})
+                if name == "laptop-browser":
+                    self.assertEqual(headers["Authorization"], "Bearer synthetic")
+
     def test_registers_everywhere_and_keeps_other_keys(self):
         self.assertEqual(self.sync()[0], 0)
         want = {"type": "http", "url": "http://127.0.0.1:39150/mcp"}

@@ -423,9 +423,10 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
             state.update(outcome="aborted", reason="cancelled")
             raise
         finally:
+            role = "review" if readonly else "sync" if self.phase and self.phase[0] == "sync" else "dev"
             tracing.write_turn(job["trace_id"], "dev_job", job.get("agent"), state["outcome"],
                                tracing.metrics_from_reply(state["out"]), session_id=state["session"],
-                               account=job_account(job), role="review" if readonly else "dev",
+                               account=job_account(job), role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000))
 
@@ -699,6 +700,14 @@ def claim(job):
     leases.mark_active(JOBS_DIR, job["id"])
 
 
+def elapsed_ms(job, start, end):
+    started = dev_job_cards.parse_time(job.get(start))
+    finished = dev_job_cards.parse_time(job.get(end))
+    if started is None or finished is None or finished < started:
+        return None
+    return int((finished - started).total_seconds() * 1000)
+
+
 def run_job(job, tg, default_chat):
     claim(job)
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
@@ -761,6 +770,12 @@ def run_job(job, tg, default_chat):
         else:
             runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:
+        status = job.get("status")
+        if status in ("done", "failed", "cancelled"):
+            tracing.write_action("dev_job", "dev_job.timing", "error" if status == "failed" else "ok",
+                                 trace_id=job["trace_id"], job_id=job["id"], status=status,
+                                 queue_ms=elapsed_ms(job, "created", "started"),
+                                 duration_ms=elapsed_ms(job, "started", "finished"))
         runner.cleanup()
         leases.unmark_active(JOBS_DIR, job["id"])
         leases.drop_pauses(job["id"])

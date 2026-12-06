@@ -5,6 +5,7 @@ its registry entry, and root's part in ra-homeline (setup token, credential + dr
 Run: make test   (or: python -m unittest discover -s tests)
 """
 
+import asyncio
 import base64
 import json
 import os
@@ -19,6 +20,8 @@ from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
 from support import ROOT
+
+import browser_trace  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "host/mcp/servers/laptop-browser"))
 import laptop_core as lc  # noqa: E402
@@ -151,6 +154,26 @@ class SetupOfflineTest(Base):
 
 
 class SessionTest(Base):
+    async def call(self, method, trace_id, *args):
+        headers = {"mcp-session-id": "k", browser_trace.TRACE_HEADER: trace_id}
+        ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(
+            request=types.SimpleNamespace(headers=headers)))
+        return await browser_trace.call(ctx, self.lb, method, *args)
+
+    def test_session_start_and_calls_use_request_ids_end_has_no_turn(self):
+        async def run():
+            await self.call("open", "t_aaaaaaaa", PAGE["url"])
+            await self.call("read", "t_bbbbbbbb")
+            await self.call("close", "t_cccccccc")
+
+        asyncio.run(run())
+        calls = self.calls()
+        self.assertEqual([e["trace_id"] for e in calls], ["t_aaaaaaaa", "t_bbbbbbbb", "t_cccccccc"])
+        start, end = [e for e in self.events() if e["kind"] == "session"]
+        self.assertEqual(start["trace_id"], "t_aaaaaaaa")
+        self.assertNotIn("trace_id", end)
+        self.assertEqual({e["session_id"] for e in calls}, {start["id"], end["id"]})
+
     def test_open_read_links_and_the_untrusted_frame(self):
         out = self.lb.open("k", "https://www.zocdoc.com/search?q=dermatologist", max_chars=500)
         self.assertTrue(out.startswith(lc.web_rules.UNTRUSTED))
@@ -193,10 +216,36 @@ class SessionTest(Base):
         self.assertNotIn("page content", json.dumps(self.calls()))
 
     def test_an_expired_daemon_session_is_reopened_once(self):
-        self.lb.open("k", "https://www.zocdoc.com/")
-        self.daemon.answers["/read"] = [(401, {"error": "expired", "code": "session"}), (200, dict(PAGE))]
-        self.assertTrue(self.lb.read("k").startswith(lc.web_rules.UNTRUSTED))
-        self.assertEqual([c[0] for c in self.daemon.calls], ["/session", "/open", "/read", "/session", "/read"])
+        async def run():
+            await self.call("open", "t_aaaaaaaa", PAGE["url"])
+            self.daemon.answers["/read"] = [(401, {"error": "expired", "code": "session"}), (200, dict(PAGE))]
+            self.assertTrue((await self.call("read", "t_bbbbbbbb")).startswith(lc.web_rules.UNTRUSTED))
+            await self.call("close", "t_cccccccc")
+
+        asyncio.run(run())
+        self.assertEqual([c[0] for c in self.daemon.calls], ["/session", "/open", "/read", "/session", "/read", "/close"])
+        start, end = [e for e in self.events() if e["kind"] == "session"]
+        self.assertEqual((start["phase"], start["trace_id"], end["phase"], end["calls"]),
+                         ("start", "t_aaaaaaaa", "end", 2))
+        self.assertNotIn("trace_id", end)
+        calls = self.calls()
+        self.assertEqual([e["trace_id"] for e in calls], ["t_aaaaaaaa", "t_bbbbbbbb", "t_cccccccc"])
+        self.assertEqual({e["session_id"] for e in calls}, {start["id"], end["id"]})
+
+    def test_close_after_disconnect_still_emits_unlinked_totals(self):
+        async def run():
+            await self.call("open", "t_aaaaaaaa", PAGE["url"])
+            self.daemon.up = False
+            self.assertEqual(await self.call("read", "t_bbbbbbbb"), lc.OFFLINE)
+            await self.call("close", "t_cccccccc")
+
+        asyncio.run(run())
+        start, end = [e for e in self.events() if e["kind"] == "session"]
+        self.assertEqual((start["phase"], start["trace_id"], end["phase"], end["calls"], end["opens"]),
+                         ("start", "t_aaaaaaaa", "end", 2, 1))
+        self.assertNotIn("trace_id", end)
+        self.assertEqual({e["session_id"] for e in self.calls()}, {start["id"], end["id"]})
+        self.assertNotIn("/close", [c[0] for c in self.daemon.calls])
 
     def test_screenshot_goes_to_the_outbox_readable(self):
         self.lb.open("k", "https://www.zocdoc.com/")
@@ -381,6 +430,7 @@ class LoopbackAuthTest(unittest.IsolatedAsyncioTestCase):
                 mod = sync.load_provider(provider, ROOT / "host")
                 if provider == "claude":
                     headers = mod.entry(desired)["headers"]
+                    self.assertEqual(headers.pop("x-ra-trace-id"), "${RA_TRACE_ID:-untracked}")
                 else:
                     headers = tomllib.loads(mod.table(desired))["mcp_servers"][auth.NAME]["http_headers"]
                 self.assertEqual(headers, {"Authorization": f"Bearer {token}"})
@@ -410,8 +460,8 @@ class RegistryTest(unittest.TestCase):
         self.assertIs(s["enabled"], True)
         self.assertEqual(lc.SWITCH_FILE, f"/var/lib/ra-homeline/{rh.LAPTOP_SWITCH}")
         self.assertIn('PUBLIC_DIR = "/var/lib/ra-homeline"', (ROOT / "host/bin/ra-homeline").read_text())
-        self.assertEqual(set(s["host_lib"]), {"host_config.py", "laptop_mcp_auth.py", "sandbox_net.py",
-                                              "site_ladder.py", "web_rules.py"})
+        self.assertEqual(set(s["host_lib"]), {"browser_trace.py", "host_config.py", "laptop_mcp_auth.py", "sandbox_net.py",
+                                              "site_ladder.py", "trace_id.py", "web_rules.py"})
         self.assertEqual(set(s["tools"]["allow"]), set(rh.LAPTOP_TOOLS))
         self.assertEqual(reg.validate(s, ROOT / "host/mcp/servers/laptop-browser", ROOT / "host"), [])
         server = (ROOT / "host/mcp/servers/laptop-browser/server.py").read_text()
@@ -487,12 +537,14 @@ class RootLaptopTest(RootLaptopBase):
 
     def test_spool_writes_metadata_traces_and_session_activity(self):
         self.spool("call-0123456789ab.json", {"kind": "call", "tool": "laptop_open", "domain": "zocdoc.com",
-                                              "outcome": "blocked"})
+                                              "outcome": "blocked", "trace_id": "t_aaaaaaaa",
+                                              "session_id": "aaaaaaaaaaaa"})
         self.spool("call-0123456789ac.json", {"kind": "call", "tool": "rm -rf", "domain": "https://x/?q=secret",
-                                              "outcome": "pwned"})
-        self.spool("session-0123456789ad.json", {"kind": "session", "phase": "start", "id": "aaaaaaaaaaaa"})
+                                              "outcome": "pwned", "trace_id": "bad-id", "session_id": "bad-id"})
+        self.spool("session-0123456789ad.json", {"kind": "session", "phase": "start", "id": "aaaaaaaaaaaa",
+                                                 "trace_id": "t_aaaaaaaa"})
         self.spool("session-0123456789ae.json", {"kind": "session", "phase": "end", "id": "aaaaaaaaaaaa", "opens": 2,
-                                                 "calls": 5, "blocked": 1, "refused": 0, "seconds": 90,
+                                                 "trace_id": "t_bbbbbbbb", "calls": 5, "blocked": 1, "refused": 0, "seconds": 90,
                                                  "sites": ["zocdoc.com", "not a host", "example.com"]})
         self.spool("use-0123456789af.json", {"kind": "use"})  # the browser's kind, not this outbox's
         os.symlink("/etc/passwd", self.lstate / rh.LAPTOP_OUTBOX / "call-0123456789b0.json")
@@ -503,9 +555,13 @@ class RootLaptopTest(RootLaptopBase):
         calls = [e for e in self.actions() if e["action"] == "laptop_browser.call"]
         self.assertEqual([(e["meta"]["tool"], e["meta"]["domain"], e["meta"]["result"], e["outcome"]) for e in calls],
                          [("laptop_open", "zocdoc.com", "blocked", "error"), ("unknown", None, "error", "error")])
+        self.assertEqual([(e["trace_id"], e["meta"]["session_id"]) for e in calls],
+                         [("t_aaaaaaaa", "aaaaaaaaaaaa"), (None, None)])
         self.assertNotIn("secret", json.dumps(self.actions()))
         sess = [e for e in self.actions() if e["action"] == "laptop_browser.session"]
         self.assertEqual([e["meta"]["phase"] for e in sess], ["start", "end"])
+        self.assertEqual([(e["trace_id"], e["meta"]["session_id"]) for e in sess],
+                         [("t_aaaaaaaa", "aaaaaaaaaaaa"), (None, "aaaaaaaaaaaa")])
         self.assertEqual(sess[1]["meta"]["sites"], ["example.com", "zocdoc.com"])
         ev = [e for e in self.events() if e["action"] == "laptop-session"]
         self.assertEqual([(e["source"], e["outcome"], e["actor"]) for e in ev],

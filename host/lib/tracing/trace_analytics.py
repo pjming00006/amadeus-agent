@@ -5,8 +5,8 @@
   trace_analytics.py build                    dbt build: staging -> fct_traces -> mart_daily_agent_metrics
   trace_analytics.py report [--days 7]        build, then a short summary for Telegram (bold label -> value)
                     [--no-build] [--json] [--today YYYY-MM-DD]
-  trace_analytics.py sql "select ..."         one read-only query against the warehouse (or read_json on
-                                              the raw files), printed as a table
+  trace_analytics.py sql [--json] "select ..."   one read-only query against the warehouse (or read_json on
+                                                 the raw files), printed as a table or JSON
   trace_analytics.py status                   install state and warehouse size
 
 Runs as the agent user (agentctl traces ... switches to it). Starts on the system python3 (stdlib
@@ -200,10 +200,12 @@ def _rows(con, sql, params):
 
 
 SUMS = ("traces", "telegram_traces", "scheduled_traces", "dev_job_traces", "turns", "cost_usd",
-        "turns_without_cost", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens",
+        "turns_without_cost", "usage_records_expected", "input_records_measured", "output_records_measured",
+        "cache_read_records_measured", "cache_write_records_measured",
         "ok_turns", "error_turns", "limited_turns", "aborted_turns", "fallback_turns", "tool_calls",
         "tool_errors", "tool_denied", "tool_unfinished", "actions", "actions_refused", "actions_failed", "emails_sent", "emails_sent_direct",
         "emails_needing_approval", "files_sent")
+TOKEN_SUMS = ("processed_input_tokens", "input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
 
 
 def ratio(a, b):
@@ -218,15 +220,54 @@ def metrics(days=7, today=None, con=None):
     con = con or connect()
     p = [start, today]
     mart = "marts.mart_daily_agent_metrics where metric_date between ? and ?"
-    sums = _rows(con, "select " + ", ".join(f"coalesce(sum({c}), 0) as {c}" for c in SUMS) + f" from {mart}", p)[0]
+    totals = [f"coalesce(sum({c}), 0) as {c}" for c in SUMS] + [f"sum({c}) as {c}" for c in TOKEN_SUMS]
+    sums = _rows(con, "select " + ", ".join(totals) + f" from {mart}", p)[0]
     m = {"days": days, "start": start.isoformat(), "end": today.isoformat()}
-    m.update({k: float(v) if k == "cost_usd" else int(v) for k, v in sums.items()})
+    m.update(sums)
     lat = _rows(con, """select quantile_cont(wall_ms, 0.5) as p50, quantile_cont(wall_ms, 0.95) as p95,
         quantile_cont(wall_ms, 0.5) filter (where entry = 'telegram') as tg_p50,
         quantile_cont(wall_ms, 0.95) filter (where entry = 'telegram') as tg_p95
         from staging.stg_turns where event_date between ? and ?""", p)[0]
     m.update({"latency_p50_ms": lat["p50"], "latency_p95_ms": lat["p95"],
               "telegram_latency_p50_ms": lat["tg_p50"], "telegram_latency_p95_ms": lat["tg_p95"]})
+    m["workloads"] = _rows(con, """
+        select workload, count(*) as runs,
+            count(*) filter (where run_completed) as completed,
+            count(run_completed) as known_outcomes, count(*) - count(run_completed) as unknown_outcomes,
+            avg(run_completed::int) as completion_rate,
+            count_if(used_fallback) as fallback_runs,
+            count_if(fallback_kind = 'automatic') as automatic_fallback_runs,
+            count_if(fallback_kind = 'manual') as manual_continuations,
+            count_if(fallback_kind = 'unlinked') as unlinked_fallback_runs,
+            count_if(actions_refused > 0 or tool_denied > 0 or model_refusals > 0) as runs_with_refusals,
+            count_if(missing_gateway_trace) as runs_missing_gateway,
+            count_if(input_covered) as input_runs, count_if(output_covered) as output_runs,
+            count_if(timed_turns = turn_count and turn_count > 0) as timed_runs,
+            count(coalesce(job_queue_ms, bridge_queue_ms)) as queued_runs,
+            count(job_execution_ms) as jobs_with_execution_time,
+            quantile_cont(processed_input_tokens, 0.5) filter (where input_covered) as input_p50,
+            quantile_cont(processed_input_tokens, 0.95) filter (where input_covered) as input_p95,
+            quantile_cont(output_tokens, 0.5) filter (where output_covered) as output_p50,
+            quantile_cont(output_tokens, 0.95) filter (where output_covered) as output_p95,
+            quantile_cont(duration_ms, 0.5) filter (where timed_turns = turn_count) as turn_wall_p50_ms,
+            quantile_cont(duration_ms, 0.95) filter (where timed_turns = turn_count) as turn_wall_p95_ms,
+            quantile_cont(coalesce(job_queue_ms, bridge_queue_ms), 0.5) as queue_p50_ms,
+            quantile_cont(coalesce(job_queue_ms, bridge_queue_ms), 0.95) as queue_p95_ms,
+            quantile_cont(job_execution_ms, 0.5) as job_execution_p50_ms,
+            quantile_cont(job_execution_ms, 0.95) as job_execution_p95_ms
+        from marts.fct_traces
+        where trace_date between ? and ? and workload <> 'other'
+        group by workload order by workload
+        """, p)
+    m["gateway"] = _rows(con, """
+        select count(*) as calls, count(*) filter (where f.trace_id is null) as unmatched_calls,
+            count(*) filter (where m.outcome = 'refused') as refusals,
+            count(*) filter (where m.outcome = 'error') as errors,
+            count(m.latency_ms) as timed_calls, count(m.cost_usd) as priced_calls, sum(m.cost_usd) as priced_cost_usd
+        from staging.stg_model_calls m
+        left join marts.fct_traces f using (trace_id)
+        where m.event_date between ? and ?
+        """, p)[0]
     m["error_rate"] = ratio(m["error_turns"], m["turns"])
     m["usage_limit_rate"] = ratio(m["limited_turns"], m["turns"])
     m["fallback_rate"] = ratio(m["fallback_turns"], m["turns"])
@@ -252,7 +293,9 @@ def pct(x):
 
 
 def tokens(n):
-    n = int(n or 0)
+    if n is None:
+        return "n/a"
+    n = int(n)
     if n >= 1_000_000:
         return f"{n / 1_000_000:.1f}M"
     if n >= 1_000:
@@ -275,12 +318,13 @@ def parts(pairs):
 def format_report(m, warnings=0):
     """Markdown the Telegram bridge renders: one **label:** value line each, no tables."""
     head = f"**Agent traces, last {m['days']} days** ({m['start']} to {m['end']})"
-    if not (m["turns"] or m["tool_calls"] or m["actions"]):
+    gateway = m.get("gateway", {})
+    if not (m["turns"] or m["tool_calls"] or m["actions"] or gateway.get("calls")):
         return head + "\nNo trace events in this window."
     lines = [head]
     entries = parts([("Telegram", m["telegram_traces"]), ("scheduled", m["scheduled_traces"]),
                      ("dev jobs", m["dev_job_traces"]),
-                     ("no agent call yet", m["traces"] - m["telegram_traces"] - m["scheduled_traces"]
+                     ("other", m["traces"] - m["telegram_traces"] - m["scheduled_traces"]
                       - m["dev_job_traces"])])
     lines.append(f"**Requests:** {m['traces']}" + (f" ({entries})" if entries else ""))
     outcomes = parts([("ok", m["ok_turns"]), ("error", m["error_turns"]), ("usage limit", m["limited_turns"]),
@@ -290,8 +334,22 @@ def format_report(m, warnings=0):
     if m["turns_without_cost"]:
         cost += f" ({m['turns_without_cost']} calls report no cost, e.g. Codex)"
     lines.append(cost)
-    lines.append(f"**Tokens:** {tokens(m['input_tokens'])} in, {tokens(m['output_tokens'])} out, "
+    lines.append(f"**Measured tokens:** {tokens(m['processed_input_tokens'])} in, {tokens(m['output_tokens'])} out, "
                  f"{tokens(m['cache_read_tokens'])} cache read, {tokens(m['cache_creation_tokens'])} cache write")
+    expected = m["usage_records_expected"]
+    lines.append(f"**Token coverage:** Input {m['input_records_measured']}/{expected}, "
+                 f"output {m['output_records_measured']}/{expected} expected usage records")
+    if gateway.get("calls"):
+        lines.append(f"**Gateway calls:** {gateway['calls']}, {gateway['refusals']} refused, "
+                     f"{gateway['errors']} failed, {gateway['unmatched_calls']} without a matching request")
+    labels = {"telegram": "Telegram runs", "scheduled": "Scheduled runs", "dev_job": "Dev jobs"}
+    for w in m.get("workloads", []):
+        lines.append(f"**{labels[w['workload']]}:** {w['runs']} · "
+                     f"{w['completed']}/{w['known_outcomes']} completed ({w['unknown_outcomes']} unknown) · "
+                     f"p50/p95 wall ({w['timed_runs']}) "
+                     f"{secs(w['turn_wall_p50_ms'])} / {secs(w['turn_wall_p95_ms'])} · "
+                     f"in ({w['input_runs']}) {tokens(w['input_p50'])} / {tokens(w['input_p95'])}, "
+                     f"out ({w['output_runs']}) {tokens(w['output_p50'])} / {tokens(w['output_p95'])}")
     if m["telegram_latency_p50_ms"] is not None:
         lines.append(f"**Telegram reply time:** p50 {secs(m['telegram_latency_p50_ms'])}, "
                      f"p95 {secs(m['telegram_latency_p95_ms'])}")
@@ -369,7 +427,11 @@ def cmd_sql(args):
     with locked(warehouse_dir() / ".lock", shared=True):
         con = connect()
         rel = con.sql(args.query)
-        if rel is not None:
+        if rel is not None and args.json:
+            columns = rel.columns
+            rows = [dict(zip(columns, row)) for row in rel.fetchall()]
+            print(json.dumps(rows, indent=2, default=str))
+        elif rel is not None:
             rel.show(max_width=int(os.environ.get("COLUMNS") or 160))
     return 0
 
@@ -392,7 +454,8 @@ def main(argv=None):
     r.add_argument("--no-build", action="store_true", help="report from the last build")
     r.add_argument("--json", action="store_true", help="the numbers as JSON")
     r.add_argument("--today", help=argparse.SUPPRESS)  # tests: a fixed end date
-    s = sub.add_parser("sql", help="one read-only query, printed as a table")
+    s = sub.add_parser("sql", help="one read-only query")
+    s.add_argument("--json", action="store_true", help="return all result columns as JSON")
     s.add_argument("query")
     sub.add_parser("status", help="install state and warehouse size")
     args = ap.parse_args(argv)

@@ -228,6 +228,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace.update(Turn.queue_of(turn or current_turn()))  # queue_ms, slot_wait_ms, concurrency (Bridge.next_message)
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
+    trace["resumed"] = bool(session)
     started = time.monotonic()
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None))

@@ -31,7 +31,9 @@ TODAY = "2026-11-21"
 def sample_metrics(**over):
     m = {"days": 7, "start": "2026-11-15", "end": TODAY, "traces": 6, "telegram_traces": 3,
          "scheduled_traces": 1, "dev_job_traces": 1, "turns": 6, "cost_usd": 2.0, "turns_without_cost": 2,
-         "input_tokens": 1_250_000, "output_tokens": 340_000, "cache_read_tokens": 999, "cache_creation_tokens": 0,
+         "processed_input_tokens": 1_250_000, "output_tokens": 340_000, "cache_read_tokens": 999,
+         "cache_creation_tokens": 0, "usage_records_expected": 6, "input_records_measured": 4,
+         "output_records_measured": 3,
          "ok_turns": 4, "error_turns": 1, "limited_turns": 1, "aborted_turns": 0, "fallback_turns": 1,
          "tool_calls": 6, "tool_errors": 1, "actions": 5, "actions_refused": 1, "actions_failed": 0,
          "emails_sent": 2, "emails_sent_direct": 1, "emails_needing_approval": 1, "files_sent": 1,
@@ -52,9 +54,10 @@ class ReportTextTest(unittest.TestCase):
         for line in lines[1:]:
             self.assertRegex(line, r"^\*\*[A-Z][^*]+:\*\* \S")
         self.assertNotIn("|", text)
-        self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, no agent call yet 1)", text)
+        self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, other 1)", text)
         self.assertIn("**Cost:** $2.00 (2 calls report no cost, e.g. Codex)", text)
-        self.assertIn("**Tokens:** 1.2M in, 340k out, 999 cache read, 0 cache write", text)
+        self.assertIn("**Measured tokens:** 1.2M in, 340k out, 999 cache read, 0 cache write", text)
+        self.assertIn("**Token coverage:** Input 4/6, output 3/6 expected usage records", text)
         self.assertIn("**Telegram reply time:** p50 10 s, p95 28 s", text)
         self.assertIn("**All agent calls:** p50 40 s, p95 2.0 min", text)
         self.assertIn("**Usage limits:** 1 calls (16.7%)", text)
@@ -207,7 +210,7 @@ FIXTURE = {
              usage={"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 1000,
                     "cache_creation_input_tokens": 10}),
         turn(d1(5), "t_00000000000000a2", "telegram", "claude", outcome="limited", wall=2000),
-        turn(d1(6), "t_00000000000000a3", "telegram", "codex", wall=30000, fallback=True,
+        turn(d1(6), "t_00000000000000a3", "telegram", "codex", wall=30000, fallback=True, resumed=False,
              usage={"input_tokens": 500, "output_tokens": 40, "cache_read_input_tokens": 200}),
         agent_action(d1(7), "t_00000000000000a3", "git", "git.push_refused", "refused", "protected_branch"),
     ],
@@ -261,8 +264,8 @@ FORGED_AND_BAD = {
 }
 
 
-def write_fixture(base, skip=()):
-    for rel, events in FIXTURE.items():
+def write_fixture(base, skip=(), fixture=FIXTURE):
+    for rel, events in fixture.items():
         if rel.split("/")[0] in skip:
             continue
         p = pathlib.Path(base) / rel
@@ -340,6 +343,8 @@ class DbtModelsTest(unittest.TestCase):
         self.assertTrue(rows["t_00000000000000a2"]["hit_usage_limit"])
         codex = rows["t_00000000000000a3"]
         self.assertEqual((codex["provider"], codex["used_fallback"], codex["input_tokens"]), ("codex", True, 300))
+        self.assertEqual((codex["starting_provider"], codex["starting_model"], codex["fallback_kind"]),
+                         (None, None, "unlinked"))
         self.assertEqual(rows["t_00000000000000a4"]["emails_pending_approval"], 1)
         self.assertEqual(rows["t_00000000000000a4"]["files_sent"], 1)
         self.assertEqual((rows["t_00000000000000a6"]["outcome"], rows["t_00000000000000a6"]["entry"]),
@@ -374,7 +379,8 @@ class DbtModelsTest(unittest.TestCase):
     def test_text_report_and_sql(self):
         p = run_cli(self.base, "report", "--no-build", "--days", "7", "--today", TODAY)
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, no agent call yet 1)", p.stdout)
+        self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, other 1)", p.stdout)
+        self.assertIn("**Dev jobs:** 1 · 0/0 completed (1 unknown)", p.stdout)
         self.assertIn("**Tool calls:** 8, 1 failed (12.5%), 1 denied, 1 unfinished", p.stdout)
         p = run_cli(self.base, "sql", "select count(*) as n from staging.stg_tool_calls")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -393,12 +399,251 @@ class DbtMissingDirsTest(unittest.TestCase):
             m = json.loads(p.stdout)
             self.assertEqual((m["turns"], m["tool_calls"], m["tool_failure_rate"], m["top_tools"]), (6, 0, None, []))
             self.assertEqual(m["actions"], 4)  # the agent's own, from turns/
+            self.assertEqual(m["gateway"]["calls"], 0)
 
     def test_no_traces_at_all(self):
         with tempfile.TemporaryDirectory() as d:
             p = run_cli(d, "report", "--today", TODAY)
             self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
             self.assertIn("No trace events in this window.", p.stdout)
+            m = json.loads(run_cli(d, "report", "--no-build", "--json", "--today", TODAY).stdout)
+            self.assertEqual((m["workloads"], m["processed_input_tokens"], m["output_tokens"]), ([], None, None))
+            for relation in ("staging.stg_model_calls", "marts.mart_dev_job_usage", "marts.fct_trace_stages"):
+                self.assertEqual(query(d, f"select count(*) as n from {relation}"), [{"n": 0}])
+
+
+LOOKUP = "t_0000000000000003"
+JOB_TRACE = "t_0123456789abcdef"
+LOCAL_JOB = "t_0000000000000007"
+SCHEDULE_REFUSAL = "t_0000000000000016"
+
+
+def usage(inp, out, read=0, write=0):
+    return {"input_tokens": inp, "output_tokens": out, "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write}
+
+
+def model_call(ts, tid, inp=None, out=None, latency=None, outcome="ok", **kw):
+    return dict(v=1, ts=ts, type="model_call", writer="gateway", trace_id=tid, alias="local-test", backend="vllm",
+                call_type="chat", outcome=outcome, usage={"input_tokens": inp, "output_tokens": out},
+                latency_ms=latency, **kw)
+
+
+WORKLOAD_FIXTURE = {
+    "turns/2026-11-21.jsonl": [
+        turn(d2(1), "t_0000000000000001", "scheduled", "claude", task_id="abc123", model="claude-test",
+             wall=1000, queue_ms=200, slot_wait_ms=50, usage=usage(10, 2)),
+        turn(d2(2), "t_0000000000000002", "scheduled", "claude", task_id="abc123", model="claude-test",
+             wall=3000, usage=usage(27, 6, 2, 1)),
+        turn(d2(3), LOOKUP, "telegram", "local", model="local-test", outcome="error", wall=4000,
+             usage=usage(9000, 9000), queue_ms=300),
+        action(d2(4), LOOKUP, "bridge.fallback", writer="agent", automatic=True),
+        turn(d2(4), LOOKUP, "telegram", "codex", model="codex-test", fallback=True, resumed=False,
+             wall=2000, usage=usage(55, 6, 5, None)),
+        turn(d2(5), "t_0000000000000004", "telegram", "codex", wall=2000, usage=usage(35, 4), session_id="s-old"),
+        turn(d2(6), "t_0000000000000005", "telegram", "codex", resumed=True, usage=usage(350, 40),
+             session_id="s-old"),
+        turn(d2(10), JOB_TRACE, "dev_job", "claude", job_id="job123", role="dev", wall=20000,
+             usage=usage(100, 10, 40, 5)),
+        turn(d2(11), JOB_TRACE, "dev_job", "claude", job_id="job123", role="review", wall=10000,
+             usage=usage(200, 20, 0, 5)),
+        turn(d2(12), JOB_TRACE, "dev_job", "codex", job_id="job123", role="review", resumed=True,
+             usage=usage(400, 51)),
+        turn(d2(13), JOB_TRACE, "dev_job", "claude", job_id="job123", role="sync", wall=10000,
+             usage=usage(50, 5, 10)),
+        action(d2(14), JOB_TRACE, "dev_job.check", writer="agent", duration_ms=38000, job_id="job123"),
+        action(d2(15), JOB_TRACE, "dev_job.timing", writer="agent", status="done", job_id="job123",
+               queue_ms=30000, duration_ms=300000),
+        turn(d2(16), LOCAL_JOB, "dev_job", "local", job_id="job456", role="dev", wall=1000, usage=usage(999, 999)),
+        turn(d2(17), LOCAL_JOB, "dev_job", "local", job_id="job456", role="review", wall=2000, usage=usage(999, 999)),
+        action(d2(18), "t_0000000000000008", "dev_job.timing", writer="agent", status="cancelled",
+               job_id="job789", queue_ms=1000, duration_ms=0),
+        turn(d2(19), "t_0000000000000009", "telegram", "local", model="local-test",
+             outcome="error", usage=usage(9000, 9000)),
+        turn(d2(20), "t_0000000000000010", "eval", "local", outcome="error"),
+        turn(d2(21), "t_0000000000000011", "peer_mail", "claude"),
+        turn(d2(22), "t_0000000000000012", "mail", "claude"),
+        action(d2(23), None, "site_ladder.forget", outcome="noop"),
+        action(d2(24), None, "mailchat.set"),
+        action(d2(25), None, "peer.fallback", outcome="refused"),
+        action(d2(26), None, "bridge.gpu_idle_notice", outcome="skipped"),
+        turn(d2(27), "t_0000000000000013", "telegram", "codex", model="codex-test", outcome="limited"),
+        turn(d2(27), "t_0000000000000013", "telegram", "local", model="local-test", fallback=True),
+        action(d2(28), "t_0000000000000014", "bridge.fallback", writer="agent", automatic=False),
+        turn(d2(29), "t_0000000000000014", "telegram", "local", model="local-test", fallback=True),
+        turn(d2(30), "t_0000000000000015", "dev_job", "claude", job_id="job-old", role="dev"),
+        agent_action(d2(31), SCHEDULE_REFUSAL, "bridge", "bridge.scheduled", "refused", "agent_unavailable",
+                     task_id="abc123"),
+    ],
+    "actions/2026-11-21.jsonl": [
+        action(d2(20), None, "browser.full_browser"),
+        action(d2(20), None, "laptop_browser.call"),
+        action(d2(20), None, "gpu.stop", outcome="noop"),
+        action(d2(20), None, "gateway.secret"),
+        action(d2(20), None, "mail.card_resume", outcome="failed"),
+        action(d2(20), None, "turn.verify_job"),
+    ],
+    "tools/2026-11-21.jsonl": [
+        dict(tool(d2(11), JOB_TRACE, "Bash"), duration_ms=8100),
+        dict(tool(d2(11), JOB_TRACE, "Read", kind="file", outcome="denied", reason="permission"), duration_ms=None),
+        dict(tool(d2(3), LOOKUP, "lookup", kind="mcp"), duration_ms=200),
+    ],
+    "models/2026-11-21.jsonl": [
+        model_call(d2(3), LOOKUP, 100, 9, 1100, cost_usd=0.1, ttft_ms=500),
+        model_call(d2(3), LOOKUP, 210, 11, 1900, cost_usd=0.2),
+        model_call(d2(3), LOOKUP, outcome="refused", reason="budget"),
+        model_call(d2(16), LOCAL_JOB, 10, 3, 500),
+        model_call(d2(17), LOCAL_JOB, 10, 4, 1000),
+        model_call(d2(20), "t_0000000000000010", outcome="refused", reason="budget"),
+        model_call(d2(20), JOB_TRACE, 777, 777, 7000),  # same ID, but no local call on this job
+        model_call(d2(20), "t_0000000000000099", 555, 555),
+        model_call(d2(20), "invalid-id", 555, 555),
+        model_call(d2(20), None, outcome="error", reason="timeout"),
+        dict(model_call(d2(20), LOOKUP, 555, 555), type="action", action="gateway.egress"),
+        model_call("2026-11-21Tnot-a-time", LOOKUP, 555, 555),
+        model_call(d2(20), LOOKUP, 555, 555, outcome=None),
+    ],
+    "models/2026-11-20.jsonl": [],
+}
+
+
+@unittest.skipUnless(HAVE_DBT, "trace analytics venv not installed (agentctl traces install)")
+class WorkloadQueriesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.base = pathlib.Path(cls.tmp.name)
+        write_fixture(cls.base, fixture=WORKLOAD_FIXTURE)
+        build = run_cli(cls.base, "build")
+        if build.returncode or "WARN=0" not in build.stdout:
+            raise AssertionError(build.stdout + build.stderr)
+        doc = (ROOT / "docs/setup/traces.md").read_text().split("### Tokens and latency by workload")[1]
+        cls.examples = re.findall(r'agentctl traces sql --json "\n([^"]+)"', doc)
+
+    def example(self, sql):
+        p = run_cli(self.base, "sql", "--json", sql)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_per_run_and_cohort_queries(self):
+        runs = {r["trace_id"]: r for r in self.example(self.examples[0])}
+        run = runs[LOOKUP]
+        self.assertEqual((run["turn_count"], run["model_calls"], run["model_refusals"]), (2, 3, 1))
+        self.assertEqual((run["processed_input_tokens"], run["output_tokens"], run["cache_read_tokens"]), (365, 26, 5))
+        self.assertEqual((run["providers"], run["models"], run["gateway_aliases"]),
+                         ("codex,local", "codex-test,local-test", "local-test"))
+        self.assertEqual((run["starting_provider"], run["starting_model"], run["fallback_kind"]),
+                         ("local", "local-test", "automatic"))
+        self.assertEqual(run["outcome"], "ok")
+        self.assertEqual(run["usage_records_expected"], 3)
+        refused = runs[SCHEDULE_REFUSAL]
+        self.assertEqual((refused["workload"], refused["task_id"], refused["outcome"], refused["run_completed"]),
+                         ("scheduled", "abc123", "refused", False))
+        self.assertEqual((refused["turn_count"], refused["usage_records_expected"], refused["actions_refused"]),
+                         (0, 0, 1))
+        for field in ("starting_provider", "starting_model", "processed_input_tokens", "output_tokens"):
+            self.assertIsNone(refused[field], field)
+        for suffix in ("4", "5", "9"):
+            self.assertIsNone(runs["t_000000000000000" + suffix]["processed_input_tokens"])
+        raw = query(self.base, "select reported_input_tokens, resumed from staging.stg_turns "
+                                "where session_id = 's-old' order by event_at")
+        self.assertEqual(raw, [{"reported_input_tokens": 35, "resumed": None},
+                               {"reported_input_tokens": 350, "resumed": True}])
+
+        groups = self.example(self.examples[1])
+        cohorts = {r["cohort"]: r for r in groups if r["starting_provider"] is not None
+                   and r["cohort"] in ("scheduled_simple", "telegram_lookup")}
+        [refusal_group] = [r for r in groups if r["cohort"] == "scheduled_simple" and r["starting_provider"] is None]
+        self.assertEqual((refusal_group["runs"], refusal_group["known_outcomes"], refusal_group["refused_runs"],
+                          refusal_group["completion_rate"]), (1, 1, 1, 0.0))
+        self.assertEqual((refusal_group["input_n"], refusal_group["output_n"], refusal_group["wall_n"],
+                          refusal_group["queue_n"]), (0, 0, 0, 0))
+        self.assertIsNone(refusal_group["turn_wall_ms_p50_p95"])
+        self.assertEqual(cohorts["scheduled_simple"]["input_p50_p95"], [20.0, 29.0])
+        out_p50, out_p95 = cohorts["scheduled_simple"]["output_p50_p95"]
+        self.assertEqual(out_p50, 4.0)
+        self.assertAlmostEqual(out_p95, 5.8)
+        self.assertEqual(cohorts["scheduled_simple"]["turn_wall_ms_p50_p95"], [2000.0, 2900.0])
+        self.assertEqual(cohorts["telegram_lookup"]["automatic_fallback_runs"], 1)
+        self.assertEqual(cohorts["telegram_lookup"]["refused_runs"], 1)
+        self.assertEqual(cohorts["telegram_lookup"]["completed"], 1)
+        self.assertEqual(sum(r["input_n"] for r in groups if r["cohort"] == "telegram"), 0)
+
+    def test_provider_comparison_keeps_start_and_outcome_denominators(self):
+        # Treat the labeled lookup as part of the baseline so both local starts share a cohort.
+        rows = self.example(self.examples[1].replace(LOOKUP, "unlabeled"))
+        by_start = {(r["cohort"], r["run_kind"], r["starting_provider"], r["starting_model"]): r for r in rows}
+        local = by_start["telegram", "initial", "local", "local-test"]
+        self.assertEqual((local["runs"], local["automatic_fallback_runs"], local["automatic_fallback_rate"]),
+                         (2, 1, 0.5))
+        self.assertEqual((local["completed"], local["known_outcomes"], local["completion_rate"]), (1, 2, 0.5))
+        reverse = by_start["telegram", "initial", "codex", "codex-test"]
+        self.assertEqual((reverse["runs"], reverse["automatic_fallback_runs"], reverse["completed"]), (1, 1, 1))
+        manual = by_start["telegram", "manual_continuation", "local", "local-test"]
+        self.assertEqual((manual["runs"], manual["automatic_fallback_runs"]), (1, 0))
+        self.assertEqual(by_start["telegram", "initial", "codex", None]["runs"], 2)
+        dev = by_start["dev_job", "initial", "claude", None]
+        self.assertEqual((dev["runs"], dev["completed"], dev["known_outcomes"], dev["unknown_outcomes"],
+                          dev["completion_rate"]), (2, 1, 1, 1, 1.0))
+        unknown = by_start["dev_job", "initial", "local", None]
+        self.assertEqual((unknown["completed"], unknown["known_outcomes"], unknown["completion_rate"]), (0, 0, None))
+        cancelled = by_start["dev_job", "initial", None, None]
+        self.assertEqual((cancelled["runs"], cancelled["known_outcomes"], cancelled["completion_rate"]), (1, 1, 0.0))
+
+    def test_dev_job_phase_and_slowest_queries(self):
+        phases = {r["phase"]: r for r in self.example(self.examples[2])}
+        self.assertEqual(set(phases), {"all", "dev", "review", "sync"})
+        self.assertEqual([phases[p]["processed_input_tokens"] for p in ("all", "dev", "review", "sync")],
+                         [410, 145, 205, 60])
+        self.assertEqual((phases["all"]["turns"], phases["all"]["observed_total_tokens"]), (4, 445))
+        self.assertEqual((phases["all"]["usage_records_expected"], phases["all"]["input_records_measured"]), (4, 3))
+        local = {r["phase"]: r for r in self.example(self.examples[2].replace("job123", "job456"))}
+        self.assertEqual((local["all"]["turns"], local["all"]["gateway_calls"], local["all"]["observed_total_tokens"]),
+                         (2, 2, 27))
+        self.assertEqual(local["unattributed_gateway"]["observed_total_tokens"], 27)
+        self.assertIsNone(local["dev"]["observed_total_tokens"])
+        [cancelled] = self.example(self.examples[2].replace("job123", "job789"))
+        self.assertEqual((cancelled["turns"], cancelled["observed_total_tokens"]), (0, None))
+
+        slow = self.example(self.examples[3])
+        self.assertEqual((slow[0]["job_id"], slow[0]["queue_ms"], slow[0]["job_execution_ms"]),
+                         ("job123", 30000, 300000))
+        stages = self.example(self.examples[4])
+        self.assertEqual((stages[0]["name"], stages[1]["name"], stages[1]["duration_ms"]),
+                         ("dev_job.timing", "dev_job.check", 38000))
+        self.assertIn(("tool", "Bash", 8100), [(r["stage"], r["name"], r["duration_ms"]) for r in stages])
+        lookup = self.example(self.examples[4].replace(JOB_TRACE, LOOKUP))
+        self.assertIn(("model", "local-test", 1900), [(r["stage"], r["model"], r["duration_ms"]) for r in lookup])
+        self.assertEqual((lookup[-1]["outcome"], lookup[-1]["reason"], lookup[-1]["duration_ms"]),
+                         ("refused", "budget", None))
+
+    def test_report_and_unmatched_calls(self):
+        p = run_cli(self.base, "report", "--no-build", "--json", "--today", TODAY)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        report = json.loads(p.stdout)
+        self.assertEqual((report["turns"], report["dev_job_traces"], report["telegram_traces"]), (20, 4, 6))
+        self.assertEqual((report["processed_input_tokens"], report["output_tokens"]), (835, 76))
+        self.assertEqual((report["gateway"]["calls"], report["gateway"]["unmatched_calls"],
+                          report["gateway"]["refusals"], report["gateway"]["priced_calls"]), (10, 3, 2, 2))
+        self.assertAlmostEqual(report["gateway"]["priced_cost_usd"], 0.3)
+        unmatched = self.example(self.examples[5])
+        self.assertEqual(sum(r["calls"] for r in unmatched), 3)
+        groups = {r["workload"]: r for r in report["workloads"]}
+        self.assertEqual((groups["telegram"]["runs"], groups["telegram"]["input_runs"],
+                          groups["telegram"]["runs_missing_gateway"]), (6, 1, 3))
+        self.assertEqual((groups["telegram"]["automatic_fallback_runs"], groups["telegram"]["manual_continuations"]),
+                         (2, 1))
+        dev = groups["dev_job"]
+        self.assertEqual((dev["runs"], dev["completed"], dev["known_outcomes"], dev["unknown_outcomes"],
+                          dev["completion_rate"]), (4, 1, 2, 2, 0.5))
+        scheduled = groups["scheduled"]
+        self.assertEqual(report["scheduled_traces"], 3)
+        self.assertEqual((scheduled["runs"], scheduled["known_outcomes"], scheduled["unknown_outcomes"],
+                          scheduled["completed"], scheduled["runs_with_refusals"]), (3, 3, 0, 2, 1))
+        self.assertAlmostEqual(scheduled["completion_rate"], 2 / 3)
+        self.assertEqual((scheduled["input_runs"], scheduled["timed_runs"]), (2, 2))
+        self.assertEqual((scheduled["input_p50"], scheduled["input_p95"]), (20.0, 29.0))
 
 
 class FixtureSanityTest(unittest.TestCase):
@@ -417,7 +662,8 @@ if __name__ == "__main__":
 
 MACROS = ROOT / "host/analytics/macros/action_families.sql"
 # The root tools' families: they reach the warehouse only from the root-owned actions/.
-ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github", "gpu", "power"}
+ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github",
+                 "browser", "laptop_browser", "gpu", "gateway", "power"}
 
 
 def macro_list(name):

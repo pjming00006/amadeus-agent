@@ -10,10 +10,13 @@ import os
 import pathlib
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
 from support import ROOT
+
+import browser_trace  # noqa: E402
 
 import test_home_line as thl  # noqa: E402  (FakeLine, RootBase: ra-homeline in temp dirs)
 import test_mcp_browser as tmb  # noqa: E402  (its fake Playwright)
@@ -82,7 +85,7 @@ class FullBase(unittest.TestCase):
         """What the next full-browser page shows."""
         self.full_pages.update(title=title, text=text, status=status)
 
-    def run_open(self, url=URL):
+    def run_open(self, url=URL, *, trace_id=None):
         orig = tmb.FakeContext.new_page
 
         async def new_page(ctx):
@@ -91,7 +94,7 @@ class FullBase(unittest.TestCase):
                 p.title, p.text, p.status = self.full_pages["title"], self.full_pages["text"], self.full_pages["status"]
             return p
         with mock.patch.object(tmb.FakeContext, "new_page", new_page):
-            return self.call("open", url)
+            return self.call("open", url, trace_id=trace_id)
 
     def full_events(self):
         return [f for k, f in self.events if k == "full"]
@@ -117,7 +120,7 @@ class RetryOrderTest(FullBase):
         self.assertTrue(ctx.kw["no_viewport"])  # Chrome's own window size, as in the experiment
         (ev,) = self.full_events()
         self.assertEqual(ev, {"level": "fullbrowser", "host": "www.zillow.com", "result": "opened",
-                              "block_kind": None, "load_ms": 0, "peak_mb": 900})
+                              "block_kind": None, "load_ms": 0, "peak_mb": 900, "trace_id": None})
         self.assertNotIn("san-jose", json.dumps(self.events))  # the host name only, never the URL
         # the copy is read-only, like the home line's
         for fn, args in (("type", ("#q", "tent")), ("screenshot", ()), ("click", ("#buy",))):
@@ -146,7 +149,7 @@ class RetryOrderTest(FullBase):
         line = thl.FakeLine(hl.Decision("go", "auto", count=1))
         self.s.home_line = line
 
-        self.s.home_proxy_starter = lambda refusals, upstream: (tmb.FakeProxy(), 45678, {"username": "u", "password": "p"})
+        self.s.home_proxy_starter = lambda refusals, upstream, **kw: (tmb.FakeProxy(), 45678, {"username": "u", "password": "p"})
         out = self.run_open()
         self.assertIn("Home line used", out)  # the home line's page (the fake's default) opened
         self.assertEqual(line.finished, [(URL, "auto", "opened")])
@@ -197,11 +200,31 @@ class RetryOrderTest(FullBase):
             # the headless tab's own check passed earlier; the full browser's renderers fail it
             return "renderer 42 has no seccomp filter" if self.full_pws else None
         self.s.sandbox_check = check
-        out = self.run_open()
+        out = self.run_open(trace_id="t_aabbccdd")
         self.assertTrue(out.startswith("The browser is off: Chromium's own sandbox isn't active"), out)
         self.assertIsNone(self.fb.browser)
         self.assertTrue(FakeDisplay.instances[-1].stopped)
         self.assertEqual(self.full_events()[-1]["result"], "failed")
+        self.assertEqual([f for k, f in self.events if k == "call"],
+                         [{"tool": "browser_open", "reason": "sandbox_policy", "trace_id": "t_aabbccdd"}])
+
+    def test_no_usable_sandbox_at_full_chrome_launch_records_a_refusal(self):
+        async def launch(**kwargs):
+            raise RuntimeError("BrowserType.launch: No usable sandbox! Synthetic launch details")
+
+        async def launcher():
+            pw = tmb.FakePlaywright()
+            pw.launch = launch
+            return pw
+
+        self.fb.launcher = launcher
+        out = self.run_open(trace_id="t_aabbccdd")
+        self.assertIn("Full browser tried but failed", out)
+        self.assertIsNone(self.fb.browser)
+        self.assertTrue(FakeDisplay.instances[-1].stopped)
+        self.assertEqual(self.full_events()[-1]["result"], "failed")
+        self.assertEqual([f for k, f in self.events if k == "call"],
+                         [{"tool": "browser_open", "reason": "sandbox_policy", "trace_id": "t_aabbccdd"}])
 
 
 class TimeoutTest(FullBase):
@@ -249,7 +272,7 @@ class LimitTest(FullBase):
         self.assertIn(core.FULL_BUSY, out)
         self.assertEqual(self.full_pws, [])
         self.assertEqual(self.full_events(), [{"level": "fullbrowser", "host": "www.zillow.com", "result": "busy",
-                                               "block_kind": None, "load_ms": None, "peak_mb": None}])
+                                               "block_kind": None, "load_ms": None, "peak_mb": None, "trace_id": None}])
 
     def test_a_waiting_page_gets_the_slot_when_it_frees(self):
         async def scenario():
@@ -363,21 +386,24 @@ class RootTraceTest(thl.RootBase):
         self.as_root()
         from ra_common import trace
         self.addCleanup(trace.TRACE.clear)
+        patcher = mock.patch.object(trace, "TRACE_DIR", str(self.dir / "actions"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def actions(self):
         from ra_common import trace
         out = []
         for p in pathlib.Path(trace.TRACE_DIR).glob("*.jsonl"):
             out += [json.loads(ln) for ln in p.read_text().splitlines()]
-        return [e for e in out if e["action"] == "browser.full_browser"]
+        return [e for e in out if e["action"].startswith("browser.")]
 
     def test_spool_turns_full_browser_events_into_metadata_traces(self):
         hl.spool_event(self.state, "full", level="fullbrowser", host="www.zillow.com", result="opened",
-                       block_kind=None, load_ms=9213, peak_mb=1005)
+                       block_kind=None, load_ms=9213, peak_mb=1005, trace_id="t_11111111")
         hl.spool_event(self.state, "full", level="fullbrowser", host="www.zocdoc.com", result="blocked",
                        block_kind="datadome", load_ms=1481, peak_mb=553)
-        hl.spool_event(self.state, "full", host="https://x/?q=secret", result="pwned", block_kind="Just a moment",
-                       load_ms=-5, peak_mb="lots")
+        hl.spool_event(self.state, "full", host="https://x/?q=secret", result="pwned", block_kind="unapproved",
+                       load_ms=-5, peak_mb="lots", trace_id=["bad"])
         code, out, err = self.main("--spool")
         self.assertEqual(code, 0, err)
         self.assertIn("3 handled, 0 dropped", out)
@@ -387,14 +413,99 @@ class RootTraceTest(thl.RootBase):
             ("ok", "www.zillow.com", "opened", None, 9213, 1005, "fullbrowser"),
             ("error", "www.zocdoc.com", "blocked", "datadome", 1481, 553, "fullbrowser"),
             ("error", None, "failed", None, None, None, "fullbrowser")], key=str))
+        self.assertEqual({e["meta"]["result"]: e["trace_id"] for e in self.actions()},
+                         {"opened": "t_11111111", "blocked": None, "failed": None})
         self.assertNotIn("secret", json.dumps(self.actions()))
         self.assertEqual([e for e in self.events() if e["source"] == "homeline" and e["action"] == "open"], [])
+
+    def test_concurrent_policy_refusals_keep_only_request_metadata(self):
+        browser = core.Browser("unused", self.dir,
+                               spool=lambda kind, **fields: hl.spool_event(self.state, kind, **fields))
+
+        async def run():
+            await asyncio.gather(*(invoke(sid, tid) for sid, tid in
+                                   (("a", "t_aabbccdd"), ("b", "t_eeff0011"), ("a", None), ("b", "bad-id"))))
+            self.assertIsNone(browser_trace.current_trace_id())
+
+        async def invoke(sid, tid):
+            headers = {"mcp-session-id": sid}
+            if tid is not None:
+                headers[browser_trace.TRACE_HEADER] = tid
+            ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+            # This refuses before DNS or Chromium.
+            answer = await browser_trace.call(ctx, browser, "open", "file:///synthetic/trace-private-path")
+            self.assertIn("Only http:// and https://", answer)
+
+        asyncio.run(run())
+        hl.spool_event(self.state, "call", tool="browser_open", reason="not-allowlisted",
+                       trace_id="t_11111111")
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_22222222"}):
+            code, out, err = self.main("--spool-browser")
+        self.assertEqual(code, 0, err)
+        self.assertIn("4 handled, 1 dropped", out)
+        events = self.actions()
+        self.assertCountEqual([e["trace_id"] for e in events], ["t_aabbccdd", "t_eeff0011", None, None])
+        for event in events:
+            self.assertEqual((event["action"], event["outcome"], event["reason"]),
+                             ("browser.call", "refused", "url_policy"))
+            self.assertEqual(event["meta"], {"tool": "browser_open", "reported_by": "browser"})
 
     def test_path_unit_watches_the_outbox_the_browser_writes(self):
         self.assertEqual(hl.OUTBOX_NAME, rh.OUTBOX_NAME)
         path = (ROOT / "host/systemd/remote-agent-home-line.path").read_text()
         self.assertIn(f"DirectoryNotEmpty=/var/lib/ra-mcp/browser/{hl.OUTBOX_NAME}", path)
         self.assertIn("full-browser retry", path)
+        self.assertEqual(hl.REFUSAL_OUTBOX, rh.REFUSAL_OUTBOX)
+        self.assertNotIn(hl.REFUSAL_OUTBOX, path)
+        unit = ROOT / "host/systemd/remote-agent-browser-refusals"
+        self.assertIn("OnCalendar=minutely", unit.with_suffix(".timer").read_text())
+        service = unit.with_suffix(".service").read_text()
+        self.assertIn("ConditionPathExists=@RA_ROOT@/systemd/remote-agent-browser-refusals.service", service)
+        self.assertIn("--spool-browser", service)
+
+    def test_root_spool_keeps_only_allowed_sandbox_metadata(self):
+        hl.spool_event(self.state, "call", tool="browser_open", reason="sandbox_policy",
+                       trace_id="t_aabbccdd", detail="renderer 42 has no seccomp filter", url=URL)
+        code, out, err = self.main("--spool-browser")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        event, = self.actions()
+        self.assertEqual((event["action"], event["outcome"], event["reason"], event["trace_id"]),
+                         ("browser.call", "refused", "sandbox_policy", "t_aabbccdd"))
+        self.assertEqual(event["meta"], {"tool": "browser_open", "reported_by": "browser"})
+
+    def test_refusal_burst_does_not_consume_approval_queue(self):
+        for _ in range(rh.MAX_SPOOL + 10):
+            hl.spool_event(self.state, "call", tool="browser_open", reason="url_policy")
+        self.assertFalse(list((self.state / rh.OUTBOX_NAME).iterdir()))
+        rid = hl.spool_event(self.state, "request", url=URL)
+        code, out, err = self.main("--spool")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 handled, 0 dropped", out)
+        self.assertEqual([c["homeline_proposal"]["id"] for c in self.bot.calls], [rid])
+        self.assertEqual(len(list((self.state / rh.REFUSAL_OUTBOX).iterdir())), rh.MAX_SPOOL + 10)
+        code, out, err = self.main("--spool-browser")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{rh.MAX_SPOOL} handled, 10 dropped", out)
+        self.assertEqual(len(self.actions()), rh.MAX_SPOOL)
+
+    def test_approval_published_while_outbox_is_drained(self):
+        hl.spool_event(self.state, "use", url=URL, how="auto", outcome="opened", day_count=1)
+        replace = os.replace
+        drained = []
+
+        def drain_before_publish(src, dst):
+            if dst.parent == self.state / hl.OUTBOX_NAME:
+                drained.append(self.main("--spool"))
+            return replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=drain_before_publish):
+            rid = hl.spool_event(self.state, "request", url=URL)
+        ((code, out, err),) = drained
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 handled, 0 dropped", out)
+        self.assertEqual(self.main("--spool")[0], 0)
+        self.assertEqual([c["homeline_proposal"]["id"] for c in self.bot.calls], [rid])
 
 
 if __name__ == "__main__":

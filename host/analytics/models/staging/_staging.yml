@@ -12,7 +12,13 @@ models:
         data_tests:
           - accepted_values:
               arguments:
-                values: [telegram, scheduled, mail, jobfail, decision, dev_job]
+                values: [telegram, scheduled, mail, peer_mail, jobfail, decision, dev_job, eval]
+              config: {severity: warn}
+      - name: role
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [dev, review, sync]
               config: {severity: warn}
       - name: provider
         data_tests: [not_null]
@@ -39,8 +45,9 @@ models:
           - accepted_values:
               arguments:
                 values: [email, mail, drive, calendar, app, repo, turn, homeline, github,
-                         tg, tasks, chats, devchat, overview, chat, bridge, elsewhere, decision, dev_job,
-                         pr_validate, pr_sync, git, power, gpu, sandbox, memory_backup]
+                         tg, tasks, chats, devchat, mailchat, peer, overview, group_card, chat, bridge, elsewhere,
+                         decision, dev_job, pr_validate, pr_sync, git, site_ladder, browser, laptop_browser, gpu,
+                         gateway, power, sandbox, memory_backup]
               config: {severity: warn}
       - name: counts_as_request
         data_tests: [not_null]
@@ -55,7 +62,20 @@ models:
           - not_null
           - accepted_values:
               arguments:
-                values: [ok, pending_approval, refused, error, noop]
+                values: [ok, pending_approval, refused, error, failed, noop, skipped]
+              config: {severity: warn}
+
+  - name: stg_model_calls
+    description: One row per model gateway request, including refusals and requests without a matching trace.
+    columns:
+      - name: event_date
+        data_tests: [not_null]
+      - name: outcome
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [ok, error, refused]
               config: {severity: warn}
 
   - name: stg_tool_calls

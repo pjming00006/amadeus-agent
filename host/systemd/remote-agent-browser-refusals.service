@@ -1,0 +1,9 @@
+[Unit]
+Description=remote-agent browser: record policy refusals
+# Older bundles leave the installed units behind but lack the spool command.
+ConditionPathExists=@RA_ROOT@/systemd/remote-agent-browser-refusals.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ra-homeline --spool-browser
+TimeoutStartSec=30

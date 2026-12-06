@@ -12,7 +12,7 @@ macro-paths: ["macros"]
 clean-targets: []
 
 vars:
-  # The trace base dir (turns/, actions/, tools/). RA_TRACES is the same override lib/tracing/tracing.py uses.
+  # The trace base dir (turns/, actions/, tools/, models/). RA_TRACES is the same override tracing.py uses.
   traces_dir: "{{ env_var('RA_TRACES', '/srv/agent/traces') }}"
 
 flags:

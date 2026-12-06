@@ -7,6 +7,7 @@ Run: make test   (or: python -m unittest discover -s tests)
 
 import asyncio
 import base64
+import contextvars
 import os
 import pathlib
 import socket
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
@@ -24,6 +26,7 @@ from support import ROOT
 BROWSER_DIR = ROOT / "host/mcp/servers/browser"
 sys.path.insert(0, str(BROWSER_DIR))
 import browser_core as core  # noqa: E402
+import browser_trace  # noqa: E402
 
 PUBLIC = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
 
@@ -74,15 +77,19 @@ class UrlTest(unittest.TestCase):
 
     def test_dns_is_checked_before_opening(self):
         with mock.patch("socket.getaddrinfo", addrinfo("10.1.2.3")):
-            self.assertIn("not a public address", core.resolve_refusal("https://rebind.example.com/"))
+            why, denied = core.resolve_navigation("https://rebind.example.com/")
+            self.assertIn("not a public address", why)
+            self.assertTrue(denied)
         with mock.patch("socket.getaddrinfo", addrinfo("169.254.169.254")):
-            self.assertIn("not a public address", core.resolve_refusal("http://evil.example.com/"))
+            self.assertTrue(core.resolve_navigation("http://evil.example.com/")[1])
         with mock.patch("socket.getaddrinfo", addrinfo("::1")):
-            self.assertIsNotNone(core.resolve_refusal("https://v6.example.com/"))
+            self.assertTrue(core.resolve_navigation("https://v6.example.com/")[1])
         with mock.patch("socket.getaddrinfo", lambda *a, **k: PUBLIC):
-            self.assertIsNone(core.resolve_refusal("https://example.com/"))
+            self.assertEqual(core.resolve_navigation("https://example.com/"), (None, False))
         with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror("nope")):
-            self.assertIn("can't resolve", core.resolve_refusal("https://nx.example.com/"))
+            why, denied = core.resolve_navigation("https://nx.example.com/")
+            self.assertIn("can't resolve", why)
+            self.assertFalse(denied)
 
     def test_subrequests_and_redirect_targets(self):
         r = core.request_refusal
@@ -510,7 +517,7 @@ class SessionTest(unittest.TestCase):
             self.pws.append(pw)
             return pw
 
-        def proxy_starter(refusals, max_connections):
+        def proxy_starter(refusals, max_connections, *, on_decision=None):
             p = FakeProxy()
             p.max_connections = max_connections
             self.proxies.append(p)
@@ -525,16 +532,22 @@ class SessionTest(unittest.TestCase):
         self.client = ""  # the MCP session calls come from (core.LOCAL)
         self.s = core.Browser("/opt/chromium/chrome-headless-shell", self.outbox, launcher=launcher,
                               proxy_starter=proxy_starter, clock=lambda: self.now[0],
-                              resolver=lambda url: None, sandbox_check=sandbox_check)
+                              resolver=lambda url: (None, False), sandbox_check=sandbox_check)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def call(self, tool, *args, client=None):
-        return asyncio.run(self._call(tool, *args, client=client))
+    def call(self, tool, *args, client=None, trace_id=None):
+        return asyncio.run(self._call(tool, *args, client=client, trace_id=trace_id))
 
-    async def _call(self, tool, *args, client=None):
-        out = await self.s.call(self.client if client is None else client, tool, *args)
+    async def _call(self, tool, *args, client=None, trace_id=None):
+        client = self.client if client is None else client
+        if trace_id is None:
+            out = await self.s.call(client, tool, *args)
+        else:
+            headers = {"mcp-session-id": client or core.LOCAL, browser_trace.TRACE_HEADER: trace_id}
+            ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+            out = await browser_trace.call(ctx, self.s, tool, *args)
         if self.s.idle_task:
             self.s.idle_task.cancel()
             self.s.idle_task = None
@@ -591,6 +604,78 @@ class SessionTest(unittest.TestCase):
             asyncio.run(handler(r))
             self.assertEqual(r.result[0], want, url)
 
+    def test_route_refusals_are_deduplicated_during_a_tool_call(self):
+        self.call("open", "https://example.com/")
+        handler = self.pws[0].browsers[0].contexts[0].routes[0][1]
+        page = self.page()
+        original_goto = page.goto
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
+
+        async def goto(*args, **kwargs):
+            for url, resource in (("file:///synthetic/one", "document"),
+                                  ("file:///synthetic/two", "document"),
+                                  ("https://example.com/synthetic/video", "media")):
+                route = FakeRoute(url, resource, False, "GET")
+                # Playwright's callback can run outside the request's context.
+                await asyncio.create_task(handler(route), context=contextvars.Context())
+                self.assertEqual(route.result[0], "abort")
+            return await original_goto(*args, **kwargs)
+
+        page.goto = goto
+        headers = {"mcp-session-id": core.LOCAL, browser_trace.TRACE_HEADER: "t_aaaaaaaa"}
+        ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+        asyncio.run(browser_trace.call(ctx, self.s, "open", "https://example.com/"))
+        asyncio.run(handler(FakeRoute("file:///synthetic/idle", "document", False, "GET")))
+        self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "request_policy",
+                                           "trace_id": "t_aaaaaaaa"})])
+
+    def test_proxy_reports_denied_subrequests_and_excludes_connection_failures(self):
+        self.call("open", "https://example.com/")
+        tab, page = self.tab(), self.page()
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
+
+        # An unused local test port fails on connect. The upstream lookup represents a public site.
+        with socket.socket() as upstream:
+            upstream.bind(("127.0.0.1", 0))
+
+            def resolve(host, port):
+                if host == "denied.example":
+                    raise PermissionError("non-public upstream")
+                return [(socket.AF_INET, upstream.getsockname())]
+
+            proxy, port, creds = core.start_proxy(tab.refusals, resolver=resolve, on_decision=tab._proxy_decision)
+            self.addCleanup(proxy.stop)
+
+            def connect(host):
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                    s.sendall(f"CONNECT {host}:443 HTTP/1.1\r\n".encode() + proxy_auth(creds) + b"\r\n")
+                    return s.recv(512).split(b" ")[1]
+
+            async def unreachable(*args, **kwargs):
+                self.assertEqual(await asyncio.to_thread(connect, "public.example"), b"502")
+                raise RuntimeError("net::ERR_TUNNEL_CONNECTION_FAILED")
+
+            page.goto = unreachable
+            self.assertIn("connection failed", self.call("open", "https://public.example/"))
+            self.assertEqual(events, [])
+
+            async def with_denied_subrequests(url, **kwargs):
+                for _ in range(2):
+                    self.assertEqual(await asyncio.to_thread(connect, "denied.example"), b"403")
+                page.url = url
+                return FakeResponse(200)
+
+            page.goto = with_denied_subrequests
+            headers = {"mcp-session-id": core.LOCAL, browser_trace.TRACE_HEADER: "t_aabbccdd"}
+            ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+            answer = asyncio.run(browser_trace.call(ctx, self.s, "open", "https://public.example/"))
+            self.assertTrue(answer.startswith(core.UNTRUSTED))
+            self.assertEqual(connect("denied.example"), b"403")  # no active tool
+            self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "proxy_policy",
+                                               "trace_id": "t_aabbccdd"})])
+
     def test_a_full_proxy_is_named_not_a_generic_reset(self):
         self.call("open", "https://example.com/")
         page, proxy = self.page(), self.tab().proxy
@@ -621,8 +706,15 @@ class SessionTest(unittest.TestCase):
     def test_refused_urls_never_start_the_browser(self):
         out = self.call("open", "http://169.254.169.254/latest/meta-data/")
         self.assertIn("private or local", out)
-        self.s.resolver = lambda url: "rebind.example.com -> 10.0.0.1 is not a public address"
-        self.assertIn("not a public address", self.call("open", "https://rebind.example.com/"))
+        events = []
+        self.s.spool = lambda kind, **fields: events.append(fields["reason"])
+        self.s.resolver = core.resolve_navigation
+        with mock.patch("socket.getaddrinfo", side_effect=socket.gaierror("no answer")):
+            self.assertIn("can't resolve", self.call("open", "https://nx.example.com/"))
+        self.assertEqual(events, [])
+        with mock.patch("socket.getaddrinfo", addrinfo("10.0.0.1")):
+            self.assertIn("not a public address", self.call("open", "https://rebind.example.com/"))
+        self.assertEqual(events, ["resolve_policy"])
         self.assertEqual(self.pws, [])
 
     def test_read_with_cursor_and_stale_cursor(self):
@@ -762,9 +854,12 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(self.pws[1].stopped)
 
     def test_sandbox_off_refuses_to_browse(self):
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
         self.sandbox[0] = "renderer 41 has no seccomp filter"
-        for _ in range(2):  # every call tries again, and refuses again
-            out = self.call("open", "https://example.com/")
+        ids = ("t_aaaaaaaa", "t_bbbbbbbb")
+        for trace_id in ids:  # every call tries again, and refuses again
+            out = self.call("open", "https://example.com/", trace_id=trace_id)
             self.assertIn("Chromium's own sandbox isn't active (renderer 41 has no seccomp filter)", out)
             self.assertIn("Tell the owner", out)
             self.assertNotIn("Widget", out)
@@ -773,6 +868,8 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.s.browser)
         self.sandbox[0] = None
         self.assertIn("Widget", self.call("open", "https://example.com/"))
+        self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "sandbox_policy", "trace_id": tid})
+                                  for tid in ids])
 
     def test_sandbox_check_waits_for_the_first_renderer(self):
         answers = iter([core.NO_RENDERER, core.NO_RENDERER, None])
@@ -790,6 +887,9 @@ class SessionTest(unittest.TestCase):
         self.assertIn(f"isn't active ({core.NO_RENDERER})", out)
 
     def test_chromium_without_a_usable_sandbox_is_reported_as_such(self):
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
+
         async def launch(**kw):
             raise RuntimeError("BrowserType.launch: Target page, context or browser has been closed\n"
                                "[pid=1][err] FATAL:zygote_host_impl_linux.cc(145)] No usable sandbox! ...")
@@ -799,8 +899,10 @@ class SessionTest(unittest.TestCase):
             self.pws.append(pw)
             return pw
         self.s.launcher = launcher
-        out = self.call("open", "https://example.com/")
+        out = self.call("open", "https://example.com/", trace_id="t_aabbccdd")
         self.assertIn("Chromium's own sandbox isn't active (Chromium found no usable sandbox at launch)", out)
+        self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "sandbox_policy",
+                                           "trace_id": "t_aabbccdd"})])
 
     def test_launch_args_never_turn_the_sandbox_off(self):
         self.assertFalse(set(core.CHROMIUM_ARGS) & set(core.SANDBOX_OFF_FLAGS))
@@ -1056,7 +1158,7 @@ class ServerJsonTest(unittest.TestCase):
         self.assertEqual(s["chromium_sandbox"], ["{downloads}/chromium/chrome-headless-shell",
                                                  "{downloads}/chrome/chrome"])  # both with their own sandbox
         self.assertIn("{outbox}", s["args"])
-        self.assertEqual(s["host_lib"], ["sandbox_net.py", "web_rules.py"])
+        self.assertEqual(s["host_lib"], ["browser_trace.py", "sandbox_net.py", "trace_id.py", "web_rules.py"])
         self.assertIn("arm64", s["downloads"]["chromium"])
         self.assertTrue(s["outbox"])
         # one full-browser page (~1.0 GB peak) + one busy headless tab (~0.6 GB) + drivers (t4g.medium)

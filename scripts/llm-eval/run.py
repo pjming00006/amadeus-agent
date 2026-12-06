@@ -191,7 +191,7 @@ def run_case(a, case, data, run_dir, timeout_s, run_turn=evalbox.run_turn):
     outcome = "error" if result.get("error") else "pass" if scoring.passed(checks) else "fail"
     tracing.write_turn(trace_id, "eval", a.provider, "error" if result.get("error") else "ok", result.get("metrics"),
                        wall_ms=result["wall_ms"], reason="unavailable" if result.get("unavailable") else
-                       ("eval_error" if result.get("error") else None), session_id=result.get("session_id"))
+                       ("eval_error" if result.get("error") else None), session_id=result.get("session_id"), resumed=False)
     return {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"], "trace_id": trace_id,
             "outcome": outcome, "checks": checks, "wall_ms": result["wall_ms"], "error": result.get("error"),
             "unavailable": result.get("unavailable"), "num_turns": (result.get("metrics") or {}).get("num_turns"),
