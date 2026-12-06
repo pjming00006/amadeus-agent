@@ -20,7 +20,7 @@ VERDICT_SOURCES = {FINAL: "final", EARLIER: "earlier", REASK: "reask"}
 
 class ReviewSteps:
     """Needs from the Runner: job, gh, pr_number, review_dir, review_rules, review_session, phase, result,
-    last_texts, agent_turn(), note(), update(), load(), fail() (raises the Runner's JobError)."""
+    last_texts, agent_turn(), note(), update(), load(), _git(), fail() (raises the Runner's JobError)."""
 
     def review_turn(self, rnd, ask):
         """One reviewer turn (resuming its session) and its verdict, posted on the PR. rnd: the review round, or
@@ -28,6 +28,7 @@ class ReviewSteps:
         same turn, else one re-ask in the same session (module docstring); the job log and the
         dev_job.verdict trace event say which. fail() (JobError) when even the re-ask has none."""
         where = "the merge review" if rnd == "merge" else f"round {rnd}"
+        commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
         self.review_session, review = self.agent_turn(self.review_session, ask, self.review_dir, self.review_rules,
                                                       readonly=True)
@@ -49,14 +50,51 @@ class ReviewSteps:
         if not found:
             self.fail(f"couldn't read the reviewer's verdict in {where}")
         self.note(f"verdict {result['verdict']} ({where}), found in: {found}")
-        return self.post_review(rnd, result)
+        return self.post_review(rnd, result, commit)
 
-    def post_review(self, rnd, result):
+    def post_review(self, rnd, result, commit):
         """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
         self.result = result
+        self.update(review_published=False, review_commit=commit)
         if self.gh and self.pr_number:
-            self.gh.comment(self.pr_number, format_review(rnd, result))
+            self.verify_pr("publish")
+            trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
+                     "pr": self.pr_number}
+            try:
+                self.gh.comment(self.pr_number, format_review(rnd, result), commit_id=commit)
+            except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+                tracing.write_action("dev_job", "dev_job.publish_review", "error", "github_error", **trace)
+                where = "the merge review" if rnd == "merge" else f"review round {rnd}"
+                self.fail(f"Could not publish {where} to GitHub (PR #{self.pr_number}). {str(e)[:300]}",
+                          reason="review_publication")
+            self.update(review_published=True)
+            tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         return result
+
+    def verify_pr(self, stage, pr=None):
+        """Check the PR's target on reuse and before publication, and also its head before the merge prompt."""
+        number = self.pr_number
+        reason = None
+        try:
+            if pr is None:
+                pr = self.gh.get_pr(number)
+        except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+            reason = "pr_lookup"
+            message = f"Could not verify PR #{number} on GitHub. {str(e)[:300]}"
+        else:
+            if pr.get("state") != "open":
+                reason = "pr_closed"
+                message = f"PR #{number} closed during the job."
+            elif (pr.get("base") or {}).get("ref") != self.base:
+                reason = "pr_base_mismatch"
+                message = f"PR #{number} must target {self.base}. Check the target branch before retrying."
+            elif stage == "final" and pr.get("head", {}).get("sha") != self.job["review_commit"]:
+                reason = "pr_head_changed"
+                message = f"PR #{number} has a new head. Run a review of the latest commit."
+        tracing.write_action("dev_job", "dev_job.verify_pr", "error" if reason else "ok", reason,
+                             self.job.get("trace_id"), job_id=self.job["id"], pr=number, stage=stage)
+        if reason:
+            self.fail(message, reason=reason)
 
 
 def format_review(rnd, result):

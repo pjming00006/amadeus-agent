@@ -565,28 +565,37 @@ class FakeGitHub:
     fail_comments = False
     open_list = []  # open_prs() (lib/devjobs/pr_sync.py)
     ready_times = {}  # PR number -> ready_for_review_times() (lib/devjobs/pr_sync.py)
+    head_sha = None  # optional lookup of the current remote branch tip
     last = None
 
     def __init__(self, auth=None, repo="owner/repo", fail_body=None):
         self.repo, self.calls, self.fail_body = repo, [], fail_body
+        self.created_prs = {}
         FakeGitHub.last = self
 
     def open_pr(self, head, base, title, body):
         self.calls.append(("open_pr", head, base, title, body))
-        return {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7"}
+        pr = {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7", "body": body, "state": "open",
+              "head": {"ref": head, "repo": {"full_name": self.repo}}, "base": {"ref": base}}
+        self.created_prs[7] = pr
+        return pr
 
     def update_pr_body(self, number, body):
         if self.fail_body:
             raise self.fail_body
         self.calls.append(("update_pr_body", number, body))
 
-    def comment(self, number, body):
+    def comment(self, number, body, *, commit_id=None):
         if self.fail_comments and body.startswith("**Dev job"):  # the salvage comment, not the reviews
             raise RuntimeError("GitHub POST /pulls/7/reviews: 502")
-        self.calls.append(("comment", number, body))
+        self.calls.append(("comment", number, body, commit_id))
 
     def get_pr(self, number):
-        return self.prs[number]
+        self.calls.append(("get_pr", number))
+        pr = (self.prs | self.created_prs)[number]
+        if self.head_sha and pr.get("state") == "open":
+            return {**pr, "head": {**pr["head"], "sha": self.head_sha(pr["head"]["ref"])}}
+        return pr
 
     def open_pr_for(self, branch):
         self.calls.append(("open_pr_for", branch))

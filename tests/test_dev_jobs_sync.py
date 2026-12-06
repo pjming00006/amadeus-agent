@@ -23,6 +23,7 @@ import pathlib
 import subprocess
 import shutil
 import unittest
+from unittest import mock
 
 import support  # noqa: F401  (sys.path, env scrub)
 from support import FakeGitHub
@@ -198,6 +199,25 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertIn("Not ready to merge", msg)
         self.assertFalse([m for m in self.tg.texts() if "/deploy" in m])
 
+    def test_final_merge_approval_must_also_be_published(self):
+        self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],
+                      [self.moves_main(), REVIEW_APPROVE],
+                      [merge_main(), "merged"], REVIEW_APPROVE]
+        comment = FakeGitHub.comment
+
+        def publish(gh, number, body, *, commit_id=None):
+            if "merge resolution: ✅ Approve" in body:
+                raise RuntimeError("502 publishing merge review")
+            return comment(gh, number, body, commit_id=commit_id)
+
+        with mock.patch.object(FakeGitHub, "comment", publish):
+            job = self.run_job()
+        self.assertEqual(job["status"], "failed")
+        self.assertFalse(job["review_published"])
+        self.assertTrue(any("round 1/3: ✅ Approve" in c for c in self.gh.comments()))
+        self.assertIn("Could not publish the merge review to GitHub", self.tg.texts()[-1])
+        self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+
     def test_merge_review_findings_need_attention(self):
         self.steps = [[edit_f("branch version\n", "the change"), PR_BODY.format(what="x")],
                       [self.moves_main(), REVIEW_APPROVE],
@@ -234,7 +254,8 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.sh(self.clone, "switch", "--quiet", "main")
         self.sh(self.clone, "branch", "--quiet", "-D", self.BRANCH)
         self.pr = {"number": 49, "state": "open", "html_url": "https://github.com/owner/repo/pull/49",
-                   "head": {"ref": self.BRANCH, "repo": {"full_name": "owner/repo"}}, "body": "## Why\nx"}
+                   "head": {"ref": self.BRANCH, "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main"},
+                   "body": "## Why\nx"}
         FakeGitHub.prs = {49: self.pr}
 
     def test_continue_on_a_conflicting_branch_syncs_first(self):
@@ -300,6 +321,7 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.assertEqual(self.calls, [])
         self.assertEqual(job["status"], "done")
         self.assertTrue(self.tg.texts()[-1].startswith("✅ PR #49 merges cleanly"))
+        self.assertNotIn("Ready to merge.", self.tg.texts()[-1])
 
 
 if __name__ == "__main__":

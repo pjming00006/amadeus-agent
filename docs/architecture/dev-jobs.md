@@ -163,12 +163,17 @@ adds `Salvaged:` and the link. Salvage errors go to the job log and never replac
 **Continuing a PR.** `agent-dev start --continue PR_OR_BRANCH` queues a job with `continues` set. The
 worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
 branch that is on origin (never the default branch), checks the branch out in the job's worktree (a local
-branch left by an earlier job is kept if it's ahead, and pushed), and reuses the branch's open PR (looked
-up by head branch; with none, a compare link: it never opens a new PR). There's no first dev turn: review
-round 1 looks at the branch tip, told it's a continued PR, with the PR's last review or comment (cut at
-3,000 characters) and its current description. `git merge-tree` checks for conflicts with the default
-branch; if any, a PR comment lists the files and the sync turn (below) runs before review round 1. From
-there it's the usual fix/review loop. `--task` defaults to the task of the newest job on that PR or branch.
+branch left by an earlier job is kept if it's ahead, and pushed). With GitHub write credentials it reuses the
+open PR targeting the default branch or opens one with the task, existing commits and diff summary.
+An existing PR targeting a different branch stops the job. If creation fails, the worker
+looks again for an open PR before reporting the error with a compare link and a retry command. Without
+credentials, continue by branch name to review with a compare link.
+
+Review starts at the branch tip with the current PR description and the last review or comment, when
+available. If `git merge-tree` finds conflicts with the default branch, the sync turn below runs before
+round 1. Fixes update the PR description as usual. `--task` defaults to the newest job's task for the PR or
+branch. The worker keeps the signed `continues` request intact for Retry and records the resolved branch
+and PR separately.
 
 **Staying mergeable** (`lib/devjobs/dev_job_sync.py`, a Runner mixin). Motivation: job fjwzoj (2026-12-01) fetched
 `origin/main` once at 18:06; PR #75 merged at 18:14; dev, review and the "Merge, then /deploy" message all
@@ -215,7 +220,10 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   review of only the merge resolution (`lib/prompts/review-merge.md`: `git show --cc`, the diff against each parent,
   `make validate`). Still not clean, or findings on the merge: the job ends `done` with verdict
   `needs attention`, the conflicting files and the reason (`⚠️ Job <id> needs attention`), never
-  "Merge, then /deploy".
+  "Merge, then /deploy". Each GitHub review is attached to the commit checked out by the reviewer.
+  Before publishing, the worker checks that the PR is open and targets the default branch it reviewed
+  against. Before prompting to merge, it checks these again and verifies that the published approval
+  matches the current PR head. `dev_job.verify_pr` traces the result at each stage.
 
 **PR conflicts card** (`lib/devjobs/pr_sync.py`): for PRs that wait for the owner after their job. Motivation: a merge
 on GitHub wasn't seen until the next job ended or the bridge restarted, so PR #96 (2026-12-02) got no card.
