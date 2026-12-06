@@ -383,7 +383,7 @@ def handle_telegram(event, headers):
         return handle_bot_membership(update["my_chat_member"], update.get("update_id"))
     msg = update.get("message") or {}
     if msg.get("migrate_to_chat_id") or msg.get("migrate_from_chat_id"):
-        if not forward_group_migration(msg):
+        if not forward_group_migration(msg, update.get("update_id")):
             return http(503, "try again")
         import tasks  # a group became a supergroup: its tasks follow (getChat confirms it first)
         tasks.chat_migrated(msg)
@@ -495,7 +495,7 @@ def handle_bot_membership(change, update_id):
     return http(200, "ok") if queued else http(503, "try again")
 
 
-def forward_group_migration(msg):
+def forward_group_migration(msg, update_id):
     chat = msg.get("chat") or {}
     if not CHAT_QUEUE_URL or not group_chat(chat):
         return True
@@ -503,7 +503,8 @@ def forward_group_migration(msg):
                 (msg.get("migrate_from_chat_id"), chat["id"]))
     if not (group_id(old) and group_id(new) and old != new):
         return True
-    return queue_group_event("migration", {"old": old, "new": new}, migrated=True)
+    return queue_group_event("migration", {"old": old, "new": new, "date": msg.get("date"),
+                                           "update_id": update_id}, migrated=True)
 
 
 def handle_group_card_callback(cq):

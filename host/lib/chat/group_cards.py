@@ -20,6 +20,7 @@ STATE = pathlib.Path.home() / ".local/state/remote-agent/group-cards.json"
 DEBOUNCE = 5
 VERIFY_EVERY = 300
 RETRY = 30
+BEFORE_EVENTS = [-1, 0]
 PLACEHOLDER = notice("📌 Conversation card", "Waiting for the current conversation.")
 PAUSED = notice("📌 Conversation card paused")
 OFF = notice("📌 Conversation card off")
@@ -49,6 +50,7 @@ class GroupCards:
             self.cards = {}
         self.quota = quota or usage_limits.AccountCache()
         self.events = SimpleQueue()
+        self.worker_lock = threading.Lock()
         self.thread = None
         self.next_tick = 0
         self.bot = None
@@ -64,13 +66,29 @@ class GroupCards:
         self.events.put((kind, body, receipt))
 
     def tick(self):
-        if (self.thread and self.thread.is_alive()) or time.monotonic() < self.next_tick:
-            return
-        if self.events.empty() and not self.cards:
-            return
-        self.next_tick = time.monotonic() + DEBOUNCE
-        self.thread = threading.Thread(target=self.work, daemon=True)
-        self.thread.start()
+        with self.worker_lock:
+            if self.thread:
+                return
+            if self.events.empty() and (not self.cards or time.monotonic() < self.next_tick):
+                return
+            self.next_tick = time.monotonic() + DEBOUNCE
+            self.thread = threading.Thread(target=self.run_worker, daemon=True)
+            self.thread.start()
+
+    def run_worker(self):
+        try:
+            while True:
+                self.work()
+                # Hand off to tick atomically so an event arriving during refresh
+                # either gets drained here or starts a new worker.
+                with self.worker_lock:
+                    if self.events.empty():
+                        self.thread = None
+                        return
+        except BaseException:
+            with self.worker_lock:
+                self.thread = None
+            raise
 
     def work(self):
         # Handle queued membership/command changes before refreshing any cards.
@@ -92,8 +110,10 @@ class GroupCards:
             return
         now = time.monotonic()
         for key, st in list(self.cards.items()):
+            if not self.events.empty():
+                return
             if st.get("moved"):
-                if not st.get("inherited"):
+                if not st.get("inherited") and self.authorized(self.cards.get(st["moved"], {})):
                     try:
                         self.inherit_chat(key, st)
                     except Exception as e:  # noqa: BLE001
@@ -118,7 +138,7 @@ class GroupCards:
         if kind == "migration":
             old, new = body.get("old"), body.get("new")
             if group_id(old) and group_id(new) and old != new:
-                return "ok", "moved" if self.migrate(str(old), str(new)) else "unchanged"
+                return "ok", "moved" if self.migrate(str(old), str(new), order(body)) else "unchanged"
             return "refused", "bad_migration"
         cid = body.get("chat_id")
         if not group_id(cid):
@@ -131,14 +151,23 @@ class GroupCards:
             return "ok", None
 
         st = self.cards.get(key, {})
-        if st.get("moved"):
-            return "refused", "moved"
+        migrated = bool(st.get("moved"))
+        if migrated:
+            # Old message IDs cannot be used in the new chat. A queued owner
+            # interaction or membership update can still precede the migration.
+            if kind not in ("membership", "command", "observe") or (
+                    st.get("moved_at") and order(body) > st["moved_at"]):
+                return "refused", "moved"
+            key = st["moved"]
+            st = self.cards.get(key, {})
         owner = self.owner(body)
         if kind == "membership":
-            return self.membership(key, st, body, owner)
+            return self.membership(key, st, body, owner, migrated=migrated)
         if not owner:
             return "refused", "not_owner"
-        if order(body) <= st.get("removed", [-1, 0]):
+        if order(body) <= st.get("removed", BEFORE_EVENTS):
+            if migrated and kind == "command":
+                return self.command(key, st, body, trace, migrated=True)
             return "refused", "before_removal"
         if kind == "tap":
             return self.tap(key, st, body, trace)
@@ -148,56 +177,68 @@ class GroupCards:
             self.cards[key] = st
             self.save()
             self.checked.pop(key, None)
-        elif order(body) > st.get("owner_at", [-1, 0]):
+        elif order(body) > st.get("owner_at", BEFORE_EVENTS):
             st["owner_at"] = order(body)
             self.save()
         if kind == "observe":
             return "ok", "unchanged" if was_authorized else "authorized"
         if kind == "command":
-            return self.command(key, st, body, trace)
+            return self.command(key, st, body, trace, migrated=migrated)
         return "ok", "authorized"
 
-    def membership(self, key, st, body, owner):
+    def membership(self, key, st, body, owner, migrated=False):
         incoming = order(body)
         present = body.get("present") is True
-        if not st and not owner:
+        if not st and not owner and not (migrated and not present):
             return "refused", "unknown_group"
-        newer = incoming > st.get("membership", [-1, 0])
-        authorize = (owner and present and incoming > st.get("removed", [-1, 0])
-                     and incoming > st.get("owner_at", [-1, 0]))
-        removed = not present and incoming > st.get("removed", [-1, 0])
+        newer = incoming > st.get("membership", BEFORE_EVENTS)
+        authorize = (owner and present and incoming > st.get("removed", BEFORE_EVENTS)
+                     and incoming > st.get("owner_at", BEFORE_EVENTS))
+        removed = not present and incoming > st.get("removed", BEFORE_EVENTS)
         if not (newer or authorize or removed):
             return "ok", "unchanged"
         if newer:
             st["membership"] = incoming
         if removed:
             st["removed"] = incoming
-            if incoming >= st.get("owner_at", [-1, 0]):
+            if incoming >= st.get("owner_at", BEFORE_EVENTS):
                 st.pop("owner", None)
         if authorize:
             st.update(owner=str(self.bridge.owner), owner_at=incoming)
-        st["settled"] = removed and newer and not self.authorized(st)
+        st["settled"] = removed and newer and not migrated and not self.authorized(st)
         self.cards[key] = st
         self.save()
         self.checked.pop(key, None)
         self.due.pop(key, None)
         return "ok", "changed"
 
-    def migrate(self, old, new):
-        previous = self.cards.get(old)
-        if not previous or previous.get("moved"):
+    def migrate(self, old, new, moved_at=None):
+        previous = self.cards.get(old, {})
+        if previous.get("moved"):
+            # An API redirect can reveal the mapping before the webhook
+            # delivers its ordered migration event.
+            if previous["moved"] == new and moved_at and not previous.get("moved_at"):
+                previous["moved_at"] = moved_at
+                self.save()
             return False
         st = self.cards.setdefault(new, {})
-        # An explicit choice made in the new chat takes precedence.
-        for field in ("owner", "owner_at", "on"):
-            if field in previous and (field not in ("owner", "owner_at") or
-                                      previous.get("owner_at", [0, 0]) > st.get("removed", [-1, 0])):
-                st.setdefault(field, previous[field])
-        self.cards[old] = {"moved": new}
+        removed = previous.get("removed", BEFORE_EVENTS)
+        if removed > st.get("removed", BEFORE_EVENTS):
+            st["removed"] = removed
+            if removed >= st.get("owner_at", BEFORE_EVENTS):
+                st.pop("owner", None)
+                st["settled"] = False
+        owner_at = previous.get("owner_at", BEFORE_EVENTS)
+        if self.authorized(previous) and owner_at > max(st.get("owner_at", BEFORE_EVENTS),
+                                                       st.get("removed", BEFORE_EVENTS)):
+            st.update(owner=previous["owner"], owner_at=owner_at, settled=False)
+        command_at = previous.get("command_at", BEFORE_EVENTS)
+        if command_at > st.get("command_at", BEFORE_EVENTS):
+            st.update(on=previous["on"], command_at=command_at, settled=False)
+        self.cards[old] = {"moved": new, "moved_at": moved_at}
         self.save()
         self.checked.pop(new, None)
         self.due.pop(new, None)
-        self.inherit_chat(old, self.cards[old])
         return True
 
     def inherit_chat(self, old, migration):
@@ -344,11 +385,11 @@ class GroupCards:
                 if group_id(moved):
                     self.migrate(key, str(moved))
                 return "error", "send_failed"
-        if not st.get("pinned"):
+        if not st.get("pinned") or st.get("repin"):
             answer = pinned_card.pin(self.call, key, mid)
             if not pinned_card.ok(answer):
                 return self.api_failure(key, st, answer, "pin_failed")
-            st.update(pinned=True, settled=False)
+            st.update(pinned=True, settled=False, repin=False)
             self.save()
 
         # A missed membership change is picked up even on a quiet chat. Recheck message existence then too.
@@ -370,6 +411,8 @@ class GroupCards:
             answer = self.call("getChat", chat_id=int(key))
             if not pinned_card.ok(answer):
                 return self.api_failure(key, st, answer, "pin_check_failed")
+            # An empty list can be inferred, but a different latest pin tells
+            # us nothing about whether this message is still pinned.
             if not (answer.get("result") or {}).get("pinned_message"):
                 answer = pinned_card.pin(self.call, key, mid)
                 if not pinned_card.ok(answer):
@@ -398,6 +441,9 @@ class GroupCards:
             answer = pinned_card.unpin(self.call, key, mid)
             desc = pinned_card.description(answer)
             unpinned = pinned_card.ok(answer) or pinned_card.gone(answer) or "message is not pinned" in desc
+            if unpinned:
+                st["pinned"] = False
+                self.save()
         if st.get("paused_as") != text:
             answer = self.edit(key, mid, text)
             if not pinned_card.edit_ok(answer):
@@ -406,21 +452,29 @@ class GroupCards:
         self.save()
         return ("ok", "paused") if unpinned else ("error", "unpin_failed")
 
-    def command(self, key, st, body, trace):
+    def command(self, key, st, body, trace, migrated=False):
         args = body["text"].lower().split()[1:]
         if args not in ([], ["on"], ["off"]):
-            self.bridge.tg.send(int(key), notice("❓ Unknown /overview option",
-                                                "Use /overview, /overview on or /overview off."))
+            if not migrated:
+                self.bridge.tg.send(int(key), notice("❓ Unknown /overview option",
+                                                    "Use /overview, /overview on or /overview off."))
             return "refused", "bad_option"
         if args:
             incoming = order(body)
-            if incoming <= st.get("command_at", [-1, 0]):
+            if incoming <= st.get("command_at", BEFORE_EVENTS):
                 return "refused", "older_command"
             st.update(on=args == ["on"], settled=False, command_at=incoming)
             if args == ["off"]:
-                st["sending"] = False
+                st.update(sending=False, repin=False)
+            elif not migrated:
+                # getChat only exposes the newest pin by sending date. Reassert
+                # this message's pin even if another message is still pinned.
+                st["repin"] = True
             self.save()
             self.checked.pop(key, None)
+            self.due.pop(key, None)
+        if migrated:
+            return "ok", "applied_after_migration" if args else "moved"
         outcome, reason = self.refresh_safely(key, st, trace)
         hint = "/overview on or /overview off switches it."
         if st.get("sending"):

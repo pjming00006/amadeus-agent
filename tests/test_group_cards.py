@@ -4,6 +4,8 @@ import json
 import os
 import pathlib
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -55,7 +57,7 @@ class CardTelegram(support.FakeTelegram):
                                             "can_pin_messages": bool(self.admin.get(cid))}}
         if method == "getChat":
             pins = self.pins.get(cid, set())
-            return {"ok": True, "result": {"pinned_message": {"message_id": min(pins)} if pins else None}}
+            return {"ok": True, "result": {"pinned_message": {"message_id": max(pins)} if pins else None}}
         if method == "sendMessage":
             self.next_id += 1
             self.sent_cards[(cid, self.next_id)] = params
@@ -192,6 +194,35 @@ class GroupCardTest(unittest.TestCase):
         self.assertEqual(self.tg.sent_cards, {})
         self.assertEqual(sum(method == "sendMessage" for method, _ in self.tg.calls), 1)
 
+    def test_overview_on_restores_same_card_alongside_newer_pin(self):
+        self.promote()
+        mid = self.card()["mid"]
+        self.tg.pins[FIRST] = {mid + 10}
+        self.reload()
+        self.flush()
+        self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/overview on", "date": 20})
+        self.assertEqual(self.tg.pins[FIRST], {mid, mid + 10})
+        self.assertEqual(list(self.tg.sent_cards), [(FIRST, mid)])
+        pin_calls = [p for method, p in self.tg.calls if method == "pinChatMessage"]
+        self.assertEqual(pin_calls[-1]["message_id"], mid)
+        self.assertTrue(pin_calls[-1]["disable_notification"])
+
+    def test_unpin_is_saved_even_if_edit_fails(self):
+        self.promote()
+        mid = self.card()["mid"]
+        other = mid + 10
+        self.tg.pins[FIRST].add(other)
+        original = self.tg.call
+        with mock.patch.object(self.tg, "call", side_effect=lambda m, **p:
+                               None if m == "editMessageText" else original(m, **p)):
+            self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/overview off", "date": 20})
+        self.assertEqual(self.tg.pins[FIRST], {other})
+        self.reload()
+        self.assertFalse(self.card()["pinned"])
+        self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/overview on", "date": 21})
+        self.assertEqual(self.tg.pins[FIRST], {mid, other})
+        self.assertEqual(list(self.tg.sent_cards), [(FIRST, mid)])
+
     def test_existing_group_commands_and_normal_dispatch_leave_private_overview_alone(self):
         private = self.path.with_name("overview.json")
         self.patch(overview, "STATE", private)
@@ -253,6 +284,26 @@ class GroupCardTest(unittest.TestCase):
         self.assertIn("Current conversation", self.message()["text"])
         self.assertEqual(self.bridge.pending, {})
 
+    def test_menu_then_back_are_scheduled_during_refresh_debounce(self):
+        self.promote()
+        self.cards.next_tick = time.monotonic() + 60
+        for action, title in (("usage", "📊 Usage"), ("back", "Current conversation")):
+            completed = threading.Event()
+            original = self.cards.event
+
+            def event(*args):
+                try:
+                    return original(*args)
+                finally:
+                    completed.set()
+
+            self.cards.submit("tap", {"chat_id": FIRST, "user_id": OWNER, "message_id": self.card()["mid"],
+                                      "revision": self.card()["revision"], "action": action})
+            with mock.patch.object(self.cards, "event", side_effect=event):
+                self.cards.tick()
+                self.assertTrue(completed.wait(2))
+            self.assertIn(title, self.message()["text"])
+
     def test_stale_list_is_checked_against_current_state_and_existing_go_still_works(self):
         current, old = conv("aaaaaa", "First"), conv("bbbbbb", "Second")
         self.bridge.state[str(FIRST)] = dict(current, convs={old["conv_id"]: old})
@@ -293,11 +344,47 @@ class GroupCardTest(unittest.TestCase):
         self.event("migration", old=FIRST, new=SECOND)
         new_mid = self.card(SECOND)["mid"]
         self.event("migration", old=FIRST, new=SECOND)
-        self.assertEqual(self.card(), {"moved": str(SECOND), "inherited": True})
+        self.assertEqual(self.card()["moved"], str(SECOND))
+        self.assertTrue(self.card()["inherited"])
         self.assertEqual(self.tg.pins[SECOND], {7, new_mid})
         self.assertEqual(len(self.tg.sent_cards), 2)
         self.assertIn("Before migration", self.message(SECOND)["text"])
         self.assertNotIn("msgs", self.bridge.state[str(SECOND)])
+
+    def test_migration_before_authorization_and_toggle_preserves_event_order(self):
+        self.tg.admin[SECOND] = True
+        self.tg.pins[SECOND] = {7}
+        self.event("migration", old=FIRST, new=SECOND, date=20, update_id=200)
+        self.assertEqual(self.card()["moved"], str(SECOND))
+        self.assertFalse(self.tg.sent_cards)
+        self.reload()
+        self.invite(date=20, update_id=195)
+        mid = self.card(SECOND)["mid"]
+        self.assertEqual(self.tg.pins[SECOND], {7, mid})
+        off = {"chat_id": FIRST, "user_id": OWNER, "text": "/overview off", "date": 20, "update_id": 199}
+        for _ in range(2):
+            self.dispatch(off)
+            self.invite(date=20, update_id=195)
+            self.event("migration", old=FIRST, new=SECOND, date=20, update_id=200)
+        self.assertTrue(self.cards.authorized(self.card(SECOND)))
+        self.assertFalse(self.card(SECOND)["on"])
+        self.assertEqual(self.tg.pins[SECOND], {7})
+        self.dispatch(dict(off, chat_id=SECOND, text="/overview on", update_id=201))
+        self.dispatch(off)
+        self.assertTrue(self.card(SECOND)["on"])
+        self.assertEqual(self.card(SECOND)["command_at"], [20, 201])
+        self.assertEqual(self.tg.pins[SECOND], {7, mid})
+        self.assertEqual(list(self.tg.sent_cards), [(SECOND, mid)])
+
+    def test_late_old_group_invite_cannot_undo_a_newer_removal(self):
+        self.tg.admin[SECOND] = True
+        self.event("migration", old=FIRST, new=SECOND, date=20, update_id=200)
+        self.event("membership", FIRST, user="99", date=18, present=False)
+        self.invite(date=17)
+        self.assertFalse(self.cards.authorized(self.card(SECOND)))
+        self.assertFalse(self.tg.sent_cards)
+        self.invite(date=19)
+        self.assertTrue(self.card(SECOND)["pinned"])
 
     def test_shared_cache_and_metadata_trace(self):
         with mock.patch.object(group_cards.tracing, "write_action") as traced:
@@ -313,6 +400,18 @@ class GroupCardTest(unittest.TestCase):
 
 
 class QuotaCacheTest(unittest.TestCase):
+    def test_reset_countdown_changes_only_at_bucket_boundaries(self):
+        resets = snapshot()["windows"][0]["resets_at"]
+        tz = usage_limits.zone("America/Los_Angeles")
+        observed = resets - 7200
+        cached = snapshot(), observed, False
+        start = usage_limits.account_lines(cached, observed, tz)[1]
+        self.assertIn("PST (in about 2 h)", start)
+        self.assertEqual(start, usage_limits.account_lines(cached, observed + 60, tz)[1])
+        self.assertIn("PST (in about 1 h 45 min)", usage_limits.account_lines(cached, observed + 900, tz)[1])
+        self.assertIn("PST (in under 15 min)", usage_limits.account_lines(cached, resets - 1, tz)[1])
+        self.assertNotIn("(in ", usage_limits.account_lines(cached, resets, tz)[1])
+
     def test_account_keys_stale_fallback_cutoff_and_eviction(self):
         query = mock.Mock(side_effect=[snapshot(), snapshot(), {"error": "unreachable"}])
         cache = usage_limits.AccountCache()
@@ -377,6 +476,16 @@ class WebhookGroupCardTest(unittest.TestCase):
         self.assertEqual([event["present"] for event in self.queue], [True, True, False])
         self.assertEqual([e["details"]["can_pin"] for e in self.activity], [False, True, False])
         self.assertEqual(self.queue[1]["trace_id"], self.activity[1]["details"]["trace_id"])
+        self.h.ec2.start_instances.assert_not_called()
+
+    def test_verified_migration_queues_telegram_order_without_wake(self):
+        import tasks
+        with mock.patch.object(tasks, "chat_migrated"):
+            self.webhook({"update_id": 123, "message": {"chat": dict(group(), type="group"),
+                                                       "migrate_to_chat_id": SECOND, "date": 50}})
+        event = self.queue[-1]
+        self.assertEqual((event["old"], event["new"], event["date"], event["update_id"]),
+                         (FIRST, SECOND, 50, 123))
         self.h.ec2.start_instances.assert_not_called()
 
     def test_group_taps_and_existing_routes(self):

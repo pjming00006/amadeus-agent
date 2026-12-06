@@ -537,13 +537,16 @@ the bridge ignore redeliveries and older changes. [Telegram Bot API](https://cor
 The bridge keeps each group's setting, tracked message ID and current menu in `group-cards.json`.
 It stores the ID before pinning and retries a failed pin on the same message. If a send's outcome is
 unknown, it waits for the owner to reconcile it. On supergroup migration, it carries the setting
-and conversations forward and obtains a message ID in the new chat. It leaves other pins alone.
+and conversations forward and obtains a message ID in the new chat. It saves the old-to-new
+mapping even before a group is authorized. Delayed authorization and pin commands follow that
+mapping in Telegram event order. An explicit `/overview on` re-pins the tracked message silently
+even when another pin is visible.
 
 While the host runs, one card worker coalesces edits and checks for changed conversations and quotas.
 Quota snapshots share a bounded cache by provider and account. It checks the same provider adapter
 as `/usage` at most once per five minutes for a healthy account and retries failures after a minute.
 It labels retained data stale and drops snapshots older than a day. Reset times use the owner's
-local zone.
+local zone with a rounded countdown.
 
 Menu callbacks are acknowledged by the webhook and processed in place by the bridge. The bridge
 checks the owner, group, card message ID and menu revision. A conversation selection also checks the
