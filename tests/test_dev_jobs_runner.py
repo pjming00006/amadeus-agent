@@ -41,13 +41,15 @@ class RunnerFlowTest(JobHarness):
             job, verdict = self.run_job()
         self.assertEqual(verdict, "approve")
         self.assertEqual(len(self.calls), 2)
-        (kind, head, base, title, body), (kind2, number, review) = FakeGitHub.last.calls
+        (kind, head, base, title, body), lookup, (kind2, number, review, commit_id) = FakeGitHub.last.calls
+        self.assertEqual(lookup, ("get_pr", 7))
         self.assertEqual((kind, base, kind2, number), ("open_pr", "main", "comment", 7))
         self.assertEqual(head, job["branch"])
         self.assertTrue(head.startswith("agent/make-the-loop-count-right-") and head.endswith("-abcdef"))
         self.assertEqual(title, "Make the loop count right.")
         self.assertIn("- the change", body)
         self.assertIn("round 1/3: ✅ Approve", review)
+        self.assertEqual(commit_id, "review-head")
         self.assertEqual((job["pr_number"], job["round"], job["verdict"]), (7, 1, "approve"))
         self.assertNotIn("compare_url", job)
 
