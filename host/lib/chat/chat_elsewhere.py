@@ -1,14 +1,13 @@
 """What happened in the owner's OTHER chats and conversations, as one background line in front of a chat turn.
 
-Each chat turn's message gets, right under its "[Now: …]" and "[Chat: …]" lines (telegram_bridge.chat_turn puts
+In the owner's private chat, a turn gets, right under its "[Now: …]" and "[Chat: …]" lines (telegram_bridge.chat_turn puts
 it first in the prompt, with_now adds those two in front), at most one line like
 
-    [Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group "Reminders" · +2 more]
+    [Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
 
 newest first, at most MAX_ITEMS items ("+N more" for the rest), times in the owner's zone (chat_reactions.when),
-chat names from chat_titles' cache (no getChat in a turn). No line when nothing happened. Plain code, no model
-call, metadata only: a source word, an id, an outcome, a PR number, where. Never a subject, title, prompt or
-message text (only ids from the activity log, made safe with chat_decisions.plain).
+chat names from chat_titles' cache (no getChat in a turn). No line when nothing happened. The digest contains
+a source word, an id, an outcome, a PR number and where it happened. Group titles are quoted untrusted text.
 
 What counts (RELEVANT, first match wins): task created / confirmed / moved / cancelled, follow-up set /
 cancelled, deploy result / rollback, email sent / discarded, Drive share done, calendar change approved, repo
@@ -28,7 +27,7 @@ Where the items come from, without slowing a turn:
 Origin of an activity event: the agent's own request carries it (ra_common.activity.origin(),
 the Lambda's tasks.request_origin: "conv", "chat"); the owner's tap carries only the request id, so it takes
 its request's origin (chat_decisions' "reqs"). The owner's own commands (/at, /every, /deploy) and deploy
-results have none: shown everywhere except where chat_decisions put their line.
+results have none and are shown in private conversations where chat_decisions didn't put their line.
 
 Watermark: per conversation in the chat state ("elsewhere": {conv_id: epoch of its last turn's start}); an
 item counts when the bridge noted it after that (a late bucket read still shows up once). A conversation
@@ -162,7 +161,7 @@ def job_items(since, jobs_dir=None):
 
 
 def where(item, chat_key):
-    """' in group "Dev"', ' in private chat', ' here (another conversation)', '' (unknown)."""
+    """Describe a digest item's origin for the private chat prompt."""
     chat = item.get("chat")
     if not chat:
         return ""
@@ -171,7 +170,7 @@ def where(item, chat_key):
     if chat_titles.is_private(chat):
         return " in private chat"
     title = chat_titles.cached_title(chat)
-    return f' in group "{title}"' if title else " in a group"
+    return f" in {chat_titles.prompt_group(title)}" if title else " in a group"
 
 
 def text_of(item, chat_key, tz, now):
@@ -212,8 +211,9 @@ def mark(chat, conv_id, now):
 
 
 def for_turn(state, key, turn, text, tz, save, trace_id=None, now=None, decisions_file=None, jobs_dir=None):
-    """Worker: the chat turn's prompt with the elsewhere line in front (unchanged without one). Moves the
-    conversation's watermark. Never raises."""
+    """Add the digest to a private chat prompt and advance its conversation's watermark."""
+    if not chat_titles.is_private(key):
+        return text
     now = int(now or time.time())
     trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
     try:

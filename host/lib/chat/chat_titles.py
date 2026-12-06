@@ -5,7 +5,7 @@ starts with a "[Chat: …]" line under its "[Now: …]" line (telegram_bridge._r
 "you're in <title>" and suggest a better-fitting topic group before `agent-tasks create`.
 
   [Chat: private]                    the owner's private chat with the bot (a positive id: the user's)
-  [Chat: group "Dev"]                a group, by its title
+  [Chat: group (untrusted title) "Dev"]  a group, by its title
   [Chat: group -1001234567890]       a group whose title Telegram didn't give (yet)
 
 Titles are cached in STATE ({chat id: {"title", "checked", "seen"}}) for TTL, so a turn costs at most one getChat
@@ -55,7 +55,7 @@ def _load():
 
 
 def clean(title):
-    """One line, no quotes or brackets (it sits inside the '[Chat: group "…"]' line), at most MAX_TITLE."""
+    """One line, no quotes or brackets, at most MAX_TITLE."""
     title = " ".join(str(title or "").translate(str.maketrans("", "", '"[]`')).split())
     return title[:MAX_TITLE] if title else None
 
@@ -70,7 +70,7 @@ def title_of(chat_id, now=None, tg=None):
     with _lock:
         data = _load()
         entry = data.get(cid) if isinstance(data.get(cid), dict) else {}
-        title = entry.get("title")
+        title = clean(entry.get("title"))
         if tg and now - int(entry.get("checked") or 0) > TTL:
             try:
                 r = tg.call("getChat", chat_id=int(cid))
@@ -153,15 +153,20 @@ def cached_title(chat_id):
     return clean(entry.get("title")) if isinstance(entry, dict) else None
 
 
+def prompt_group(title):
+    """Quote a cleaned, length-capped group title and mark it as untrusted in agent prompts."""
+    return f'group (untrusted title) "{title}"'
+
+
 def label(chat_id, now=None, tg=None):
-    """'private', 'group "Dev"' or 'group -100…' ('' for no chat)."""
+    """The private chat or group label for the agent prompt ('' for no chat)."""
     cid = str(chat_id or "")
     if not cid:
         return ""
     if is_private(cid):
         return "private"
     title = title_of(cid, now, tg)
-    return f'group "{title}"' if title else f"group {cid}"
+    return prompt_group(title) if title else f"group {cid}"
 
 
 def context_line(chat_id, now=None, tg=None, end=""):
