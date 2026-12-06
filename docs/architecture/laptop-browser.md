@@ -10,7 +10,7 @@ trial: [docs/setup/laptop-browser.md](../setup/laptop-browser.md).
 
 ```mermaid
 flowchart LR
-  agent["host agent<br/>(any provider)"] -->|"laptop_* tools"| srv["ra-mcp@laptop-browser<br/>laptop_core.py: URL + text checks,<br/>1.5 s health check, outbox"]
+  agent["host agent<br/>(any provider)"] -->|"laptop_* tools + local bearer"| srv["ra-mcp@laptop-browser<br/>laptop_core.py: URL + text checks,<br/>1.5 s health check, outbox"]
   srv -->|"JSON over Tailscale (WireGuard)<br/>token + session id"| ts["tailscale0<br/>(drop-in: only the Mac's address)"]
   ts --> d["Mac: agent_browser.py (launchd)<br/>host IP + token, one session,<br/>caps, human pacing, page rules"]
   d -->|"CDP on 127.0.0.1"| chrome["Google Chrome<br/>own --user-data-dir, signed out,<br/>sync off, one background tab"]
@@ -53,8 +53,11 @@ flowchart LR
   non-public URLs, password, card, login, email and phone fields, card numbers (also split over calls), and buy,
   checkout, sign-in and sign-up controls. **Phase 1** adds: nothing that sends, submits, posts, replies, deletes,
   books, schedules, uploads or shares (by the control's words); no submit buttons except a search form's; no
-  message boxes (textarea, rich text); no forms with more than 4 fields unless it's a search form. A page that
-  redirected to a refused place is replaced by a blank tab.
+  message boxes (textarea, rich text); no forms with more than 4 fields unless it's a search form.
+  Chrome's isolated world checks the selected node and its form. A click requires a hit on the checked node
+  or a descendant before each mouse event, and embedded frames are refused. Typing focuses the checked field
+  directly and verifies focus before each character and before Enter. Enter can only submit a search form.
+  A redirect to a refused destination leaves a blank tab.
 - **Bot checks** (`web_rules.detect_block`: DataDome, Cloudflare, PerimeterX, CAPTCHAs, bare 403s) come back as
   `blocked`. Never solved, never retried; the owner decides.
 - **Screenshots** are `Page.captureScreenshot` of the agent tab: never the screen, never other windows.
@@ -63,7 +66,12 @@ flowchart LR
 #### The host side (`host/mcp/servers/laptop-browser/`)
 
 - A shared MCP server like the others ([mcp.md](mcp.md)): its own user `ra-mcp-laptop-browser`, 127.0.0.1 only,
-  enabled; the owner's switch decides whether it does anything (below). No browser runs here.
+  enabled. The owner's switch controls access to the Mac (below).
+- **Client authentication.** Host install generates a local bearer in `/etc/remote-agent/laptop-mcp-token`
+  (root-owned, readable by the agent group). Systemd gives it to this unit with `LoadCredential`.
+  MCP sync adds the Authorization header to the managed Claude, Codex and local configs and writes them with
+  mode `0600`. The local bearer protects every MCP HTTP method and is separate from the token used to reach
+  the Mac. Start a new CLI session to pick up the header after updating.
 - **Reaching the Mac.** Every `ra-mcp@` unit denies the tailnet. `ra-homeline --install` gives only this unit a
   drop-in that allows the Mac's address and a systemd credential (the Mac's address, port 8788, its token) that
   only its user can read. The token comes from the same Diffie-Hellman pairing as the home line
@@ -87,7 +95,7 @@ flowchart LR
   re-registration on every switch); the refusal works at once and tells the agent to ask the owner.
 - **Sessions:** one daemon session per MCP session, closed by `laptop_close` or after 5 idle minutes.
 - **Results:** page text and links between random markers, labeled untrusted (`web_rules.render`), and a line
-  reminding the agent to record the result in the site memory.
+  showing that the page opened in the laptop browser.
 
 #### Fallback ladder
 
@@ -102,10 +110,15 @@ The rule agents follow is the `web-ladder` skill (`host/skills/web-ladder/SKILL.
 6. `owner`: CAPTCHA, login, or blocked everywhere: the owner does it
 
 - **One attempt per level**, at a human pace; never a retry of the same level, never a loop.
-- **Per-site memory:** `site-ladder record <domain> <level> ok|blocked|offline|failed` after each attempt;
-  `site-ladder get <domain>` before the next task. "ok" starts there next time, "blocked" at the start level
-  starts one level higher, "offline" changes nothing; records expire after 60 days. Stored as the agent in
-  `~/.local/state/remote-agent/site-ladder.json`: host names, levels, results and dates only.
+- **Per-site memory.** Use `site-ladder record <domain> <level> ok|blocked|offline|failed` for host attempts
+  (`fetch` through `home`). `site-ladder get <domain>` reads both stores, and `site-ladder forget <domain>`
+  clears the host records. Host results can advance the starting level as far as `home`.
+- The laptop MCP service records successful and blocked page opens in
+  `/var/lib/ra-mcp/laptop-browser/site-ladder.json`. Its systemd state directory grants write access to the
+  service user and read access to the agent. A successful open can select `laptop` next time, and a block can
+  select `owner`. A newer host success brings the starting level down again. Old laptop entries in the
+  agent-owned file are ignored. Both stores keep only host names, levels, fixed outcomes and dates, and
+  entries expire after 60 days.
 - **Laptop asleep / daemon down:** `Laptop browser offline`, said once; the agent tells the owner instead of
   waiting or looping.
 - **Don't switch machines mid-flow:** the host browser and the laptop Chrome have different cookies; moving up a
@@ -122,7 +135,8 @@ The rule agents follow is the `web-ladder` skill (`host/skills/web-ladder/SKILL.
   `laptop-off` (approved by the Lambda, done by `ra-homeline`; refused for anyone but the owner), trace
   `laptop_browser.on|off` (`via: telegram|cli`), `laptop_browser.status`. Malformed files,
   unknown kinds, symlinks and files not owned by the server's user are dropped. Never URLs, page text, typed text
-  or selectors.
+  or selectors. Input-check refusals use fixed reason codes (`target_check`, `hit_target`, `focus_target`,
+  `form_submit`). Invalid loopback bearers record `mcp_auth` at most once per minute.
 - `site-ladder` writes agent `action` events (`site_ladder.get|record|list|forget`: domain, level, result).
 
 #### Approvals (not built in phase 1)
@@ -133,6 +147,9 @@ request, root shows it, the owner's signed tap grants that one action), as the h
 pages.
 
 #### Not verified yet
+
+- The Mac's Chrome behavior for isolated-world click and focus checks. Offline tests cover the CDP calls and
+  refusal paths with fakes.
 
 - Whether real Chrome with a fresh profile, on the owner's IP, passes DataDome on Zocdoc (the reason for this
   feature) and other sites that blocked the host. Expected mostly yes, but a brand-new profile has no history;
