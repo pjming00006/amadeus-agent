@@ -17,6 +17,7 @@ import types
 import tomllib
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 import support
 from support import ROOT, FakeTelegram
@@ -522,6 +523,8 @@ class ReplyParsingTest(unittest.TestCase):
 
 
 class BridgeUnavailableTest(unittest.TestCase):
+    real_run_agent = staticmethod(tb.run_agent)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -561,7 +564,9 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.say("what is 2+2")
         self.assertEqual([c[0] for c in self.calls], ["local", "claude"])
         self.assertTrue(self.calls[1][2].rstrip().endswith("what is 2+2"), "the message is never lost")
+        self.assertFalse(self.calls[0][3].get("fallback"))
         self.assertTrue(self.calls[1][3].get("fallback"))
+        self.assertEqual(self.calls[0][3]["trace_id"], self.calls[1][3]["trace_id"])
         line, answer = self.tg.texts()[-2:]
         self.assertEqual(line, "local isn't available (the model gateway is off), so claude answers this. "
                                "/new local switches back.")
@@ -573,6 +578,25 @@ class BridgeUnavailableTest(unittest.TestCase):
         self.assertNotIn("stalled", chat)
         self.say("thanks")
         self.assertEqual(self.calls[-1][:3], ("claude", "claude-s", "thanks"))
+
+    def test_automatic_fallback_writes_two_turn_events(self):
+        def provider(agent, session, text, *args):
+            result = self.fake_agent(agent, session, text)
+            unavailable = agent == "local"
+            return result, "error" if unavailable else "ok", "unavailable" if unavailable else None, ""
+
+        traces = pathlib.Path(self.tmp.name) / "traces"
+        with mock.patch.object(tb, "run_agent", self.real_run_agent), \
+                mock.patch.object(tb, "_run_agent", provider), \
+                mock.patch.dict(os.environ, {"RA_TRACES": str(traces)}):
+            self.say("/new local")
+            self.say("Private message")
+        turns = [event for f in (traces / "turns").glob("*.jsonl")
+                 for event in map(json.loads, f.read_text().splitlines()) if event["type"] == "turn"]
+        self.assertEqual([(e["provider"], e["outcome"], e["fallback"]) for e in turns],
+                         [("local", "error", False), ("claude", "ok", True)])
+        self.assertEqual(turns[0]["trace_id"], turns[1]["trace_id"])
+        self.assertNotIn("Private message", json.dumps(turns))
 
     def test_no_fallback_keeps_the_message_and_says_why(self):
         self.logged = False

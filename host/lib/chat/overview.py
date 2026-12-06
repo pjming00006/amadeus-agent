@@ -61,6 +61,8 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import host_config  # same directory
+from chat import pinned_card
+from chat.pinned_card import edit_ok, gone, ok
 from chat.telegram_api import TG_LIMIT
 from chat.telegram_format import notice, shorten
 from tracing import tracing
@@ -77,8 +79,6 @@ APPROVALS = {"email": ("📧", "Email"), "drive": ("📁", "Drive share"), "cale
              "app": ("🧾", "App request"), "repo": ("📦", "New repo")}
 CLOSED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed")
 REMOTE_KEY = re.compile(r"events/\d{4}/\d{2}/\d{2}/\d{6}-repo-[^/]*\.json")  # activity.object_key(), repo only
-NOT_FOUND = ("message to edit not found", "message to pin not found", "message not found")
-NOT_MODIFIED = "message is not modified"
 log = host_config.log
 _lock = threading.Lock()  # one refresh or toggle at a time: STATE and the message
 
@@ -441,11 +441,10 @@ class Overview:
 
     def create(self, owner, text):
         """Send the overview silently and pin it without a notification. -> its message id, or None."""
-        answer = self.call("sendMessage", chat_id=int(owner), text=text, parse_mode="HTML",
-                           disable_web_page_preview=True, disable_notification=True)
-        mid = ((answer or {}).get("result") or {}).get("message_id") if ok(answer) else None
+        answer = pinned_card.send(self.call, owner, text, parse_mode="HTML")
+        mid = pinned_card.message_id(answer)
         if mid:
-            pinned = self.call("pinChatMessage", chat_id=int(owner), message_id=mid, disable_notification=True)
+            pinned = pinned_card.pin(self.call, owner, mid)
             if not ok(pinned):
                 log(f"overview: couldn't pin it: {(pinned or {}).get('description')}")
         return mid
@@ -455,7 +454,7 @@ class Overview:
         chat = self.call("getChat", chat_id=int(owner))
         info = chat.get("result") if ok(chat) else None
         if isinstance(info, dict) and not info.get("pinned_message"):
-            self.call("pinChatMessage", chat_id=int(owner), message_id=mid, disable_notification=True)
+            pinned_card.pin(self.call, owner, mid)
 
     # /overview ----
 
@@ -483,7 +482,7 @@ class Overview:
                 mid, owner = st.get("message_id"), self.bridge.owner
                 unpinned = None
                 if mid and owner:
-                    unpinned = ok(self.call("unpinChatMessage", chat_id=int(owner), message_id=mid))
+                    unpinned = ok(pinned_card.unpin(self.call, owner, mid))
                 save({"on": False})
                 tracing.write_action("bridge", "overview.off", "ok", "unpin_failed" if unpinned is False else None,
                                      trace)
@@ -492,19 +491,6 @@ class Overview:
                               "/overview on brings it back.")
         tracing.write_action("bridge", "overview.set", "refused", "bad_option", trace)
         return notice("❓ Unknown /overview option", "Use /overview, /overview on or /overview off.")
-
-
-def ok(answer):
-    return isinstance(answer, dict) and bool(answer.get("ok"))
-
-
-def gone(answer):
-    desc = str((answer or {}).get("description") or "").lower() if isinstance(answer, dict) else ""
-    return any(t in desc for t in NOT_FOUND)
-
-
-def edit_ok(answer):
-    return ok(answer) or NOT_MODIFIED in str((answer or {}).get("description") or "").lower()
 
 
 # --- The bridge's hooks ------------------------------------------------------------------------------------

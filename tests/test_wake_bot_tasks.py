@@ -7,7 +7,7 @@ import json
 import os
 import types
 import unittest
-import unittest.mock
+from unittest import mock
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -778,6 +778,25 @@ class TasksTest(unittest.TestCase):
 
     def stored(self, task_id):
         return json.loads(self.sched.schedules[task_id]["Target"]["Input"])["scheduled_task"]
+
+    def test_signed_proposal_confirm_and_fire_keep_the_origin(self):
+        sent = self.fire_setup()
+        origin = "t_0123456789abcdef"
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": origin}):
+            out = self.create(at="2026-11-24 20:30", summary="Tonight 20:30")
+        tid = out["id"]
+        proposed = tasks.activity.RECORDED[-1]
+        self.assertEqual((proposed["request_id"], proposed["details"]["trace_id"]), (tid, origin))
+        self.confirm(tid, self.confirmation(out))
+        confirmed = tasks.activity.RECORDED[-1]
+        self.assertEqual((confirmed["outcome"], confirmed["details"]["origin_trace_id"]), ("confirmed", origin))
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        h.handle_scheduled({"id": tid, "origin_trace_id": "t_ffffffffffffffff"})
+        [delivery] = self.queued(sent)
+        fired = tasks.activity.RECORDED[-1]
+        self.assertEqual(delivery["task"]["origin_trace_id"], origin)
+        self.assertEqual(fired["details"], {"trace_id": delivery["trace_id"], "origin_trace_id": origin})
+        self.assertNotEqual(delivery["trace_id"], origin)
 
     def test_scheduled_fire_queues_the_stored_task(self):
         sent = self.fire_setup()

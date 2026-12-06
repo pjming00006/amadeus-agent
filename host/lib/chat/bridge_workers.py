@@ -25,6 +25,7 @@ import time
 
 import idle_stop
 from chat import chat_album, chat_decisions, mail_turns
+from chat.bridge_controls import record_queued_here
 from devjobs import job_failures
 from tracing import tracing, turn_record
 from chat.chat_turn import Turn, set_current_turn
@@ -142,12 +143,26 @@ class Workers:
             mail_turns.taken(item)  # likewise: a spooled forwarded-email turn or investigation runs at most once
             job_failures.taken(item)
             try:
-                self.tb.handle(self.tg, self.allowed, self.state, item["body"], turn)
-            except Exception as e:  # noqa: BLE001
-                log(f"error handling message: {e!r}")
+                self.handle_message(item["body"], turn)
             finally:
                 set_current_turn(None)
                 self.finished(turn, item["body"])
+
+    def handle_message(self, body, turn):
+        """Dispatch a turn and record the terminal outcome of a queued /here."""
+        try:
+            result = self.tb.handle(self.tg, self.allowed, self.state, body, turn)
+        except Exception as e:  # noqa: BLE001
+            log(f"error handling message: {e!r}")
+            result = "error", "command_failed"
+        if body.get("queued_here") is not True:
+            return
+        if result is None:  # provider and fallback outcomes are in the turn events
+            if turn.aborted:
+                result = "refused", "stopping" if turn.abort_reason == "stopping" else "superseded"
+            else:
+                result = "ok", "turn_handled"
+        record_queued_here(body, *result)
 
     def drain(self, seconds=DRAIN_SECONDS):
         """Stopping (SIGTERM): start nothing new, give running turns `seconds` to finish, then tell each chat

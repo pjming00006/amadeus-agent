@@ -1,9 +1,9 @@
--- One row per provider_chat call (turn event, turns/). Tokens use one meaning for every provider:
--- input_tokens excludes cache reads (Codex reports them inside its input count, Claude doesn't).
+-- One row per provider_chat invocation. Keep the reported input and the input after cache reads
+-- are removed. fct_usage decides which counters are safe to sum.
 {% set cols = trace_base_columns() -%}
 {%- do cols.update({
   'entry': 'VARCHAR', 'role': 'VARCHAR', 'round': 'INTEGER', 'task_id': 'VARCHAR', 'job_id': 'VARCHAR',
-  'provider': 'VARCHAR', 'account': 'VARCHAR', 'model': 'VARCHAR', 'session_id': 'VARCHAR',
+  'provider': 'VARCHAR', 'account': 'VARCHAR', 'model': 'VARCHAR', 'session_id': 'VARCHAR', 'resumed': 'BOOLEAN',
   'duration_ms': 'BIGINT', 'wall_ms': 'BIGINT', 'num_turns': 'INTEGER', 'total_cost_usd': 'DOUBLE',
   'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT, cache_read_input_tokens BIGINT, cache_creation_input_tokens BIGINT)',
   'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'fallback': 'BOOLEAN', 'message_chars': 'BIGINT', 'attachments': 'INTEGER',
@@ -28,12 +28,16 @@ select
   account,
   model,
   session_id,
+  resumed,
   duration_ms,
   wall_ms,
   num_turns,
   total_cost_usd as cost_usd,
+  usage.input_tokens as reported_input_tokens,
   case
-    when provider = 'codex' then greatest(usage.input_tokens - coalesce(usage.cache_read_input_tokens, 0), 0)
+    when provider in ('codex', 'local') then
+      case when usage.input_tokens >= usage.cache_read_input_tokens
+           then usage.input_tokens - usage.cache_read_input_tokens end
     else usage.input_tokens
   end as input_tokens,
   usage.output_tokens as output_tokens,

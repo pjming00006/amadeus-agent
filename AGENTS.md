@@ -109,6 +109,8 @@ host/lib/chat/chat_decisions.py  the owner's decisions on the agent's requests (
                             one rate-limited turn for --notify-agent requests / failed deploys (lib/prompts/decision-wake.md)
 host/lib/chat/overview.py        the pinned overview in the owner's private chat (/overview on|off): waiting approvals
                             (activity log, no sudo), PR cards, dev jobs, tasks due; edited on change (tick), debounced
+host/lib/chat/group_cards.py     owner-authorized group conversation pins: lifecycle, menus and scoped quota cache
+host/lib/chat/pinned_card.py     silent Telegram send/pin and tracked unpin operations shared with overview.py
 host/lib/chat/chat_elsewhere.py  "[Elsewhere since …]": other chats' tasks/jobs/deploys/emails since a conversation's last
                             turn, first line of a chat turn (digest fed by chat_decisions' reads + job records; ids only)
 host/lib/chat/conversations.py   each chat's conversations (current inline + parked) and message_id index: reply-to-switch
