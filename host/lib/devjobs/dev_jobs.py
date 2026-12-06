@@ -191,7 +191,7 @@ def describe(job, verbose=False, tz_name=None, now=None):
     return dev_job_cards.describe(job, verbose, tz_name, now, JOBS_DIR / f"{job.get('id')}.log")
 
 
-def telegram_command(text, tz_name=None):
+def telegram_command(text, tz_name=None, *, on_outcome=None):
     """Telegram /jobs, /job <id>, /stopjob <id> (the chat bridge's job_command). tz_name: the owner's zone."""
     parts = text.split()
     cmd = "/" + parts[0].split("@")[0].lstrip("/").lower()
@@ -199,13 +199,27 @@ def telegram_command(text, tz_name=None):
         if cmd == "/jobs":
             return jobs_summary(tz_name)
         if len(parts) < 2:
-            if cmd == "/stopjob":
+            if on_outcome:
+                on_outcome("noop", "usage")
+            elif cmd == "/stopjob":
                 job_action({}, "cancel", "refused", "missing_id")
             return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
             return "🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True, tz_name=tz_name)
-        return request_cancel(parts[1])
+        result = request_cancel(parts[1])
+        if on_outcome:
+            # The queue returns the reply from the cancellation decision made under its lock.
+            heading = result.split("\n", 1)[0]
+            if heading.endswith(" stopping"):
+                on_outcome("ok", "stop_requested")
+            elif heading == f"🚫 Job {parts[1]} cancelled":
+                on_outcome("ok", "cancelled")
+            else:
+                on_outcome("noop", "already_finished")
+        return result
     except (ValueError, FileNotFoundError):
+        if on_outcome:
+            on_outcome("refused", "not_found")
         return f"❓ Job not found\nJob: {parts[1]}\nSee /jobs."
 
 
@@ -422,9 +436,10 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
             state.update(outcome="aborted", reason="cancelled")
             raise
         finally:
+            role = "review" if readonly else "sync" if self.phase and self.phase[0] == "sync" else "dev"
             tracing.write_turn(job["trace_id"], "dev_job", job.get("agent"), state["outcome"],
                                tracing.metrics_from_reply(state["out"]), session_id=state["session"],
-                               account=job_account(job), role="review" if readonly else "dev",
+                               account=job_account(job), role=role, resumed=bool(session),
                                round=job.get("round") or 0, job_id=job.get("id"), message_chars=len(text or ""),
                                reason=state["reason"], wall_ms=int((time.monotonic() - started) * 1000))
 
@@ -703,6 +718,14 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
 
 # --- Worker ------------------------------------------------------------------
 
+def elapsed_ms(job, start, end):
+    started = dev_job_cards.parse_time(job.get(start))
+    finished = dev_job_cards.parse_time(job.get(end))
+    if started is None or finished is None or finished < started:
+        return None
+    return int((finished - started).total_seconds() * 1000)
+
+
 def run_job(job, tg, default_chat):
     if not claim(job):
         return
@@ -771,6 +794,12 @@ def run_job(job, tg, default_chat):
                         ("Link", target), None if job.get("review_published") else review_note,
                         format_findings(result)[:2500], emoji="⚠️")
     finally:
+        status = job.get("status")
+        if status in ("done", "failed", "cancelled"):
+            tracing.write_action("dev_job", "dev_job.timing", "error" if status == "failed" else "ok",
+                                 trace_id=job["trace_id"], job_id=job["id"], status=status,
+                                 queue_ms=elapsed_ms(job, "created", "started"),
+                                 duration_ms=elapsed_ms(job, "started", "finished"))
         runner.cleanup()
         leases.unmark_active(JOBS_DIR, job["id"])
         leases.drop_pauses(job["id"])

@@ -191,6 +191,7 @@ from ra_common import sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
 from ra_common.text import BIDI_CONTROLS, size_text  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_domains, trace_ext, trace_reason, trace_write  # noqa: E402
+from ra_common.trace import current_trace_id, link_request_trace
 
 SECRETS_DIR = "/srv/agent/secrets"
 SCOPE = "https://www.googleapis.com/auth/gmail.send"
@@ -1014,7 +1015,7 @@ def housekeeping(now=None):
                     meta = json.loads(read_private(p))
                     if meta.get("expires", 0) <= now:
                         log_event("expired", meta.get("to", []), meta.get("subject", ""), draft=did,
-                                  sender=meta.get("sender") or "bot")
+                                  sender=meta.get("sender") or "bot", origin_trace_id=meta.get("origin_trace_id"))
                         os.unlink(p)
                         if os.path.lexists(draft_file(did, "eml")):
                             os.unlink(draft_file(did, "eml"))
@@ -1227,6 +1228,9 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
+        origin_trace_id = current_trace_id()
+        if origin_trace_id:
+            meta["origin_trace_id"] = origin_trace_id
         h = approval.request_hash(meta)  # binds the sha256 of the exact message bytes too
         preview = render_preview(meta, h)
         write_private(draft_file(did, "eml"), raw)
@@ -1365,6 +1369,7 @@ def take_draft(token, now, registry=None):
             raise Refused(f"draft {did} expired")
         if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't draft {did}'s own preview")
+        link_request_trace(meta)
         why = sender_still_set_up(meta) if token["a"] != "discard" else None
         if why:
             raise Refused(f"draft {did} can't be sent: {why}; ask the agent to propose it again")
@@ -1496,6 +1501,7 @@ def cmd_approval(stdin):
             raise Refused("not a well-formed approval") from None
         if isinstance(token, dict) and isinstance(token.get("id"), str) and DRAFT_ID.fullmatch(token["id"]):
             did = token["id"]  # for the log only: which draft a refused tap named (--history)
+            trace(request_id=did)
             chat = approval.stored_chat(token, draft_file, read_private)
         if isinstance(token, dict) and "act" in token:  # a /sendas tap (its own shape and signing domain)
             failed = "❌ Sender not changed"
@@ -1551,6 +1557,7 @@ def cmd_discard(did):
         for kind in ("json", "eml"):
             if os.path.lexists(draft_file(did, kind)):
                 os.unlink(draft_file(did, kind))
+    link_request_trace(meta)
     log_event("discarded", meta["to"], meta["subject"], draft=did, by=used["used"]["by"])
     return f"Discarded draft {did} (its Telegram buttons no longer work)."
 
