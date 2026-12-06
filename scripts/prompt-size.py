@@ -11,9 +11,12 @@ Prints one row per part with characters and estimated tokens, for the full and t
 - memory: lib/prompts/agent-memory.md + the MEMORY.md index, or agent-memory-lean.md (lib/agent_memory.py)
 - skills list, permissions + environment context: from that newest session's messages (Codex writes them)
 - Codex built-in tools (shell, apply_patch, update_plan, ...): a fixed estimate (Codex doesn't log them)
+- global instructions file: the CLI's own CLAUDE.md / AGENTS.md in the account dir (shared INSTRUCTIONS.md)
 - MCP tools, one row per server: the tool schemas each registered server lists (tools/list over 127.0.0.1,
   only its allowed tools); --no-live or a server that's down: "not measured"
-Tokens are estimates: characters / 4 for text, / 3.2 for JSON schemas (no tokenizer on the host). Good enough to
+Claude (not Codex-based): its own system prompt, skills list and built-in tools are "not measured"; its memory
+index is MEMORY.md as the CLI loads it (native memory).
+scripts/context-budget.py builds on this (budgets, snapshots, trend). Tokens are estimates: characters / 4 for text, / 3.2 for JSON schemas (no tokenizer on the host). Good enough to
 compare parts and profiles; vLLM's own count can differ by ~10-20%. Reads files and local ports only; prints
 sizes, never content. Stdlib only.
 """
@@ -118,21 +121,55 @@ def mcp_servers(agent, profile, settings):
     return servers
 
 
-def measure(agent, profile, session, settings, live=True, tool_chars=tool_schema_chars):
-    """[(part, chars or None, tokens or None, note)] for one profile."""
+def codex_based(agent):
+    """True when the agent's CLI is Codex (its account dir is a CODEX_HOME: codex, local)."""
+    import accounts
+    return (accounts.spec(agent) or {}).get("env") == "CODEX_HOME"
+
+
+def instructions_file(agent, home=None):
+    """The CLI's own global instructions file in the main account dir (Claude: CLAUDE.md, Codex: AGENTS.md),
+    or None. On this host both link to the shared ~/agent-memory/INSTRUCTIONS.md (lib/shared-memory.sh)."""
+    import accounts
+    d = accounts.config_dir(agent, accounts.DEFAULT, home)
+    if d is None:
+        return None
+    f = d / ("AGENTS.md" if codex_based(agent) else "CLAUDE.md")
+    return f if f.is_file() else None
+
+
+def measure(agent, profile, session, settings, live=True, tool_chars=tool_schema_chars, home=None):
+    """[(part, chars or None, tokens or None, note)] for one profile. Codex-based agents (codex, local) get Codex's
+    parts from the session file; other CLIs (claude) get "not measured" rows for what only the CLI knows."""
     s = dict(settings, **{f"{agent}_prompt_profile": profile})
+    codex = codex_based(agent)
     rows = []
 
     def add(part, chars, json_like=False, note=""):
         rows.append((part, chars, None if chars is None else tokens(chars, json_like), note))
 
-    add("Codex base prompt", session.get("codex_base"), note="" if "codex_base" in session else "no session yet")
+    if codex:
+        add("Codex base prompt", session.get("codex_base"), note="" if "codex_base" in session else "no session yet")
+    else:
+        add("CLI system prompt", None, note="not measured")
     add("Host instructions", len(prompt_profile.instructions(agent, "America/Los_Angeles", "Sat 2026-12-05 14:00",
                                                              "/srv/agent/home/files", s)))
-    add("Memory rules + index", len(agent_memory.memory_section(agent, profile)))
-    add("Skills list", session.get("skills"), note="" if "skills" in session else "no session yet")
-    add("Permissions + environment", session.get("context"), note="" if "context" in session else "no session yet")
-    rows.append(("Codex built-in tools", None, CODEX_TOOLS_TOKENS, "estimate"))
+    if agent_memory.native_memory(agent):
+        index = agent_memory.memory_dir() / "MEMORY.md"
+        add("Memory index (CLI's own)", len(index.read_text(errors="replace")) if index.is_file() else 0,
+            note="loaded by the CLI")
+    else:
+        add("Memory rules + index", len(agent_memory.memory_section(agent, profile)))
+    shared = instructions_file(agent, home)
+    if shared is not None:
+        add("Global instructions file", len(shared.read_text(errors="replace")))
+    if codex:
+        add("Skills list", session.get("skills"), note="" if "skills" in session else "no session yet")
+        add("Permissions + environment", session.get("context"), note="" if "context" in session else "no session yet")
+        rows.append(("Codex built-in tools", None, CODEX_TOOLS_TOKENS, "estimate"))
+    else:
+        add("Skills list", None, note="not measured")
+        add("CLI built-in tools", None, note="not measured")
     for server in mcp_servers(agent, profile, settings):
         chars, note = None, "not measured (--no-live)"
         if live:

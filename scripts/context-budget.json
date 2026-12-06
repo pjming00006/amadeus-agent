@@ -1,0 +1,37 @@
+{
+  "_doc": "Context budgets for scripts/context-budget.py (docs/architecture/context-budget.md). Tokens are estimates. Each rule applies to the items whose id matches 'items' (fnmatch; first match wins): green up to green_max, yellow up to yellow_max, red above (no yellow_max: red right above green_max). 'window': green_max is also capped at max_share of that model gateway alias's context_window (host/gateway/models.json). growth_warn: flag an item that grew more than this share since the snapshot nearest 7 days earlier. Bump version when a budget changes.",
+  "version": 1,
+  "growth_warn": 0.10,
+  "budgets": [
+    {
+      "items": "chat.lean.*",
+      "green_max": 15000,
+      "window": {"alias": "local-qwen", "max_share": 0.3333},
+      "why": "the lean prompt must leave at least 2/3 of the local model's window for the conversation and replies"
+    },
+    {
+      "items": "chat.full.*",
+      "green_max": 40000,
+      "yellow_max": 50000,
+      "why": "every chat turn pays this before any work; above 50K the hosted models' usage limits drain fast"
+    },
+    {
+      "items": "agents_md",
+      "green_max": 10000,
+      "yellow_max": 14000,
+      "why": "every dev and review job turn reads it whole"
+    },
+    {
+      "items": "mcp.*",
+      "green_max": 5000,
+      "yellow_max": 8000,
+      "why": "one server's tool schemas go into every turn of every agent that registers it"
+    },
+    {
+      "items": "memory_index",
+      "green_max": 2500,
+      "yellow_max": 4000,
+      "why": "MEMORY.md is in every full-profile turn and grows with each new memory"
+    }
+  ]
+}
