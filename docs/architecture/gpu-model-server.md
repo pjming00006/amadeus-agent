@@ -90,7 +90,7 @@ start is forgotten, so fp8 is tried again), the model, the systemd units.
   aren't in the venv (and there's no `nvcc`), or when the last fp8 start failed before vLLM was healthy (the
   unit's `ExecStopPost` records a start that ended in failure; a stop or restart by systemd doesn't count). So
   a broken fp8 costs one failed start, never a crash loop. A background watcher in `vllm-serve.sh` records the
-  first healthy `/health`. `setup.sh` (or `kv_plan.py reset` as root) forgets a failed fp8 start.
+  first healthy `/health`. `setup.sh` (or `kv_plan.py reset` as the vllm user) forgets a failed fp8 start.
   `push.sh <id> status` shows the KV cache type and length vLLM runs with, and the fallback reason.
 - **API key:** 32 random bytes in `/etc/gpu-model/api-key` (root, 0600), made once by setup. systemd hands it
   to the service with `LoadCredential`, and it reaches vLLM as `VLLM_API_KEY`, never on a command line.
@@ -177,7 +177,8 @@ scripts/gpu-model/push.sh i-0123456789abcdef0 report      # the report, plain wo
   the wake tool will measure the whole wait.
 - **Context that fits:** vLLM's "KV cache size: N tokens" for the KV cache type vLLM runs with (and the
   `kv_plan.py` fallback reason, if it fell back), then for the other one (`auto` vs `fp8`): vLLM restarts with a
-  temporary `/run/gpu-model/override.env` and back. fp8 is skipped, with the reason, when the box can't run it
+  temporary `/run/gpu-model/override.env` and back (an `auto` run also gets at most `FALLBACK_MAX_MODEL_LEN`,
+  since a 16-bit cache holds about half the tokens). fp8 is skipped, with the reason, when the box can't run it
   (no prebuilt kernels, or a failed fp8 start). `--no-kv-compare` skips the second run.
 - **Speed:** one 25,000-token prompt (`--prompt-tokens`; synthetic words behind a random prefix, so no cache
   helps), measured with a streamed `/v1/completions`: prompt processing tokens/s (prompt tokens / time to the

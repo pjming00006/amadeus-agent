@@ -7,7 +7,8 @@ From the laptop: scripts/gpu-model/push.sh INSTANCE_ID benchmark, then ... repor
 fresh start of the box (the cold-start line reads this boot's first vLLM start). Reports:
 - cold start: boot -> vLLM healthy, with the weight load and engine warm-up from vLLM's log
 - context that fits: vLLM's "KV cache size: N tokens" for the KV cache type it runs with and, unless
-  --no-kv-compare, the other one (auto vs fp8): vLLM restarts with a temporary override and back. fp8 is
+  --no-kv-compare, the other one (auto vs fp8): vLLM restarts with a temporary override and back (auto at
+  most FALLBACK_MAX_MODEL_LEN, which fits a 16-bit cache). fp8 is
   skipped when the box can't run it (no prebuilt kernels, or a failed fp8 start: kv_plan.py)
 - prompt processing and generation tokens/s for one --prompt-tokens prompt (synthetic text, a fresh
   random prefix so no cache helps), then the same prompt again (prefix cache, if on)
@@ -298,6 +299,17 @@ def kv_runs(configured, state, kernels, compare):
     return out
 
 
+def kv_override(dtype, settings):
+    """The override.env for a comparison run with KV cache type dtype. A 16-bit cache holds about half the
+    tokens of an fp8 one, so an `auto` run also gets at most FALLBACK_MAX_MODEL_LEN (as kv_plan's fallback)."""
+    text = f"KV_CACHE_DTYPE={dtype}\n"
+    if not dtype.startswith("fp8"):
+        max_len = kv_plan.length(settings, "MAX_MODEL_LEN", kv_plan.FALLBACK_LEN)
+        fallback = kv_plan.length(settings, "FALLBACK_MAX_MODEL_LEN", kv_plan.FALLBACK_LEN)
+        text += f"MAX_MODEL_LEN={min(max_len, fallback)}\n"
+    return text
+
+
 def speed_run(server, prompt_tokens, gen_tokens, max_len):
     if prompt_tokens + gen_tokens > max_len:
         prompt_tokens = max_len - gen_tokens - 16
@@ -405,7 +417,7 @@ def run(a, settings, report):
                 continue
             if i:
                 restarted, t0 = True, time.time()
-                ok, why = restart_vllm(server, f"KV_CACHE_DTYPE={dtype}\n")
+                ok, why = restart_vllm(server, kv_override(dtype, settings))
                 served = kv_plan.load()
                 if ok and served.get("dtype") != dtype:
                     ok, why = False, f"vLLM fell back to {served.get('dtype')} ({served.get('fallback')})"
