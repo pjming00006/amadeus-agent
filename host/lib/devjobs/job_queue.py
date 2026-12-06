@@ -140,28 +140,43 @@ def queue_job(job, trace_id=None):
     if origin:
         job["origin_trace_id"] = origin
     ensure_job_trace(job)
-    stamp, problem, _ = turn_record.sign("job", job, trace_id=origin or job["trace_id"])
+    stamp, problem, refused = turn_record.sign("job", job, trace_id=origin or job["trace_id"])
     if problem:
+        if not refused:  # ra-turn records its own refusals, but sudo or the signing exchange can fail
+            job_action(job, "queue", "error", "root_unavailable", origin_trace_id=origin)
         raise ValueError(f"the job wasn't queued: root didn't sign it ({problem})")
     job["signed"] = stamp
-    _dj().save_job(job)
+    try:
+        _dj().save_job(job)
+    except OSError:
+        job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
+        raise
 
 
 def root_checked(job, tg, default_chat):
-    """True when root let the job run. False: it's marked failed (no investigation turn: no job of the owner's
-    failed) and the owner is told."""
+    """True when root let the job run. On failure, mark a still-queued job failed and tell the owner.
+    No investigation turn runs for a job that never started."""
     tid = tracing.valid_trace_id(job.get("trace_id"))
     ok, problem, refused = turn_record.check_job(job, trace_id=tid)
     if ok:
         return True
     dj = _dj()
-    jid = job.get("id") if isinstance(job.get("id"), str) and dj.ID_RE.match(job["id"]) else "other"
+    jid = job.get("id") if isinstance(job.get("id"), str) and dj.ID_RE.fullmatch(job["id"]) else "other"
     tracing.write_action("dev_job", "dev_job.root_check", "refused" if refused else "error",
                          "root_refused" if refused else "root_unavailable", tid, job_id=jid)
-    job.update(status="failed", error=f"not run: {problem}", finished=dj.now_iso())
-    dj.save_job(job)
+    if jid == "other":
+        return False
+    with job_claim_lock():
+        try:
+            saved = dj.load_job(jid)
+        except FileNotFoundError:
+            return False
+        if saved["status"] != "queued":
+            return False  # a cancellation can finish while root is checking the queued snapshot
+        saved.update(status="failed", error=f"not run: {problem}", finished=dj.now_iso())
+        dj.save_job(saved)
     host_config.log(f"job {job.get('id')} not run: {problem}")
     msg = "❌ " + notice(f"Job {job.get('id')} not run", ("Reason", problem[:500]),
                          "Only jobs queued with agent-dev (or Retry / Sync) run.")
-    tg and dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job.get("id"))
+    tg and dev_chat.send(tg, saved.get("chat_id") or default_chat, msg, default_chat, jid)
     return False

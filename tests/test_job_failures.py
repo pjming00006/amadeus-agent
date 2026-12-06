@@ -449,6 +449,24 @@ class RetryTest(Isolated):
         self.assertNotEqual(new["trace_id"], ev["trace_id"])
         self.assertEqual(support.ROOT_CALLS, [("verify_job", ev["trace_id"]), ("sign_job", ev["trace_id"])])
 
+    def test_retry_queue_write_failure_uses_the_new_job_trace_and_tap_origin(self):
+        failed_job()
+        new = dev_jobs.new_job("r", "Private task", "", "claude", "main")
+        new.update(id="retry1", trace_id="t_adc000000000000c")
+        support.ROOT_CALLS.clear()
+        with (mock.patch.object(dev_jobs, "new_job", return_value=new),
+              mock.patch.object(dev_jobs, "save_job", side_effect=OSError("private queue path")),
+              self.assertRaises(OSError)):
+            job_failures.retry(JOB, branch_on_origin=lambda *a: False)
+        self.assertEqual(self.new_jobs(), [])
+        self.assertNotIn("retried_as", dev_jobs.load_job(JOB))
+        (ev,) = [e for e in support.agent_actions("dev_job.queue") if e["trace_id"] == new["trace_id"]]
+        origin = new["origin_trace_id"]
+        self.assertNotEqual(new["trace_id"], origin)
+        self.assertEqual(support.ROOT_CALLS, [("verify_job", origin), ("sign_job", origin)])
+        self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]),
+                         ("error", "queue_write_failed", {"job_id": "retry1", "origin_trace_id": origin}))
+
     def test_only_the_jobs_own_branch_is_continued(self):
         failed_job(branch="agent/someone-elses-pr-zzz999")
         text = job_failures.retry(JOB, branch_on_origin=lambda *a: True)

@@ -181,11 +181,35 @@ class QueueTraceTest(unittest.TestCase):
         self.assertNotIn("origin_trace_id", new)
         self.assertEqual(support.ROOT_CALLS, [("sign_job", new["trace_id"])])
 
+    def test_signer_launch_failure_is_traced_on_the_job(self):
+        new = job("sig001", "queued", "", trace_id="t_adc0000000000008")
+        origin = "t_adc0000000000009"
+        sign = support.turn_record.sign
+        sudo = mock.Mock(side_effect=FileNotFoundError("private launch failure"))
+        with (mock.patch.object(support.turn_record, "sign", side_effect=lambda *args, **kw: sign(*args, run=sudo, **kw)),
+              self.assertRaisesRegex(ValueError, "root didn't sign it")):
+            dev_jobs.queue_job(new, trace_id=origin)
+        self.assertEqual(sudo.call_args.kwargs["env"]["RA_TRACE_ID"], origin)
+        self.assertEqual(dev_jobs.list_jobs(), [])
+        (ev,) = [e for e in support.agent_actions("dev_job.queue") if e["trace_id"] == new["trace_id"]]
+        self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]),
+                         ("error", "root_unavailable", {"job_id": "sig001", "origin_trace_id": origin}))
+
+    def test_root_signing_refusal_does_not_add_a_queue_event(self):
+        new = job("sig002", "queued", "", trace_id="t_adc000000000000a")
+        with (mock.patch.object(support.turn_record, "sign", return_value=(None, "read-only turn", True)),
+              self.assertRaisesRegex(ValueError, "root didn't sign it")):
+            dev_jobs.queue_job(new)
+        self.assertEqual(dev_jobs.list_jobs(), [])
+        self.assertFalse(any(e["trace_id"] == new["trace_id"] for e in support.agent_actions("dev_job.queue")))
+
     def test_a_refused_job_leaves_a_trace_event(self):
         bad = dict(dev_jobs.new_job("r", "Written straight into the queue", "", "claude", "main"),
                    trace_id="t_00000000dddddddd")
+        dev_jobs.save_job(bad)
         with mock.patch.object(dev_jobs.dev_chat, "send"):
             self.assertFalse(dev_jobs.root_checked(bad, object(), "42"))
+        self.assertEqual(dev_jobs.load_job(bad["id"])["status"], "failed")
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
                          ("t_00000000dddddddd", "refused", "root_refused", {"job_id": bad["id"]}))
@@ -196,6 +220,28 @@ class QueueTraceTest(unittest.TestCase):
             self.assertFalse(dev_jobs.root_checked(dict(bad, id="../x"), None, "42"))
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("error", "root_unavailable", {"job_id": "other"}))
+
+    def test_root_check_failure_does_not_overwrite_concurrent_cancellation(self):
+        queued = job("can004", "queued", "", trace_id="t_adc000000000000b")
+        dev_jobs.save_job(queued)
+
+        def cancel_during_check(snapshot, *, trace_id):
+            self.assertEqual(trace_id, queued["trace_id"])
+            self.assertIn("It hadn't started.", dev_jobs.telegram_command("/stopjob can004"))
+            self.assertEqual(snapshot["status"], "queued")
+            return None, "private root error", False
+
+        with (mock.patch.object(support.turn_record, "check_job", side_effect=cancel_during_check),
+              mock.patch.object(dev_jobs.dev_chat, "send") as send):
+            self.assertFalse(dev_jobs.root_checked(queued, object(), "42"))
+        send.assert_not_called()
+        saved = dev_jobs.load_job("can004")
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertNotIn("error", saved)
+        for action, outcome, reason, meta in (("state", "ok", "cancelled", {"status": "cancelled"}),
+                                              ("root_check", "error", "root_unavailable", {})):
+            (ev,) = [e for e in support.agent_actions(f"dev_job.{action}") if e["trace_id"] == queued["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), (outcome, reason, dict(meta, job_id="can004")))
 
     def test_queued_cancel_refuses_a_second_request_and_prevents_a_stale_claim(self):
         queued = job("can001", "queued", "", trace_id="t_adc0000000000001")
