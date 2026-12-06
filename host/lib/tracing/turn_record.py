@@ -82,6 +82,16 @@ def current(pid=None):
         return "unknown"
 
 
+def sandboxed():
+    """True when this process can't check root's records because it runs in a user namespace (a Codex sandbox):
+    callers still refuse, but say why (SANDBOXED)."""
+    return turn.in_user_namespace()
+
+
+SANDBOXED = ("can't verify the turn kind inside a sandbox, so this is refused. Run `{cmd}` as one plain "
+             "command (no pipes, `&&`/`;` or `$(...)`) so it runs outside the sandbox.")
+
+
 def read_only(pid=None):
     """True in a read-only turn (or when that can't be told)."""
     k = current(pid)
