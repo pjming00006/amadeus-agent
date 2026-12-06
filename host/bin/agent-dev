@@ -53,25 +53,30 @@ NO_JOBFAIL = ("error: this turn investigates a failed job: it can't start or can
               "owner instead; the message has a Retry button.")
 
 
+def refuse_start(reason, message):
+    dj.job_action({}, "start", "refused", reason)
+    sys.exit(f"error: {message}")
+
+
 def cmd_start(a):
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
-        sys.exit(f"error: no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
+        refuse_start("clone_missing", f"no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
     agent = a.agent or host_config.default_agent()
     provider = dj.RA_ROOT / "providers" / agent / "provider.sh"
     if not provider.exists() or "provider_chat()" not in provider.read_text():
-        sys.exit(f"error: agent '{agent}' can't run headless (no provider_chat)")
+        refuse_start("provider_unavailable", f"agent '{agent}' can't run headless (no provider_chat)")
     account = a.account or accounts.from_env(agent)
     try:
         accounts.require_logged_in(agent, account)
     except ValueError as e:
-        sys.exit(f"error: {e}")
+        refuse_start("not_logged_in", str(e))
     task, title, cont = (a.task or "").strip(), (a.title or "").strip(), None
     if a.continue_ref:
         try:
             cont = dj.parse_continue_ref(a.continue_ref)
         except ValueError as e:
-            sys.exit(f"error: {e}")
+            refuse_start("invalid_continue", str(e))
         earlier = dj.find_earlier_job(dj.list_jobs(), a.repo, cont)
         if earlier:
             # A PR number known from an earlier job: check its branch now rather than in the worker.
@@ -79,19 +84,24 @@ def cmd_start(a):
                 cont["branch"] = earlier["branch"]
             task, title = task or earlier.get("task") or "", title or earlier.get("title") or ""
         if not task:
-            sys.exit(f"error: no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
+            refuse_start("missing_task", f"no earlier job on {dj.continues_label(cont)} to take the task from; pass --task")
     elif not task:
-        sys.exit("error: --task is required (or --continue an existing PR or branch)")
+        refuse_start("missing_task", "--task is required (or --continue an existing PR or branch)")
     try:
         scope = sorted({leases.normalize(g) for g in a.scope}) if a.scope else None
     except ValueError as e:
-        sys.exit(f"error: {e}")
+        refuse_start("invalid_scope", str(e))
     if scope and leases.WHOLE_REPO in scope:
         scope = None  # "**" is the default
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont, scope=scope)  # scope is signed with the rest of the record
     job_id = job["id"]
-    dj.queue_job(job)  # root signs it (refused in a read-only turn); the runner runs only signed jobs
+    try:
+        dj.queue_job(job)  # root signs it and already traces the signing outcome
+    except OSError:
+        dj.job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=job.get("origin_trace_id"))
+        raise
+    dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
     jobs = dj.list_jobs()
     ahead = dj.jobs_ahead(jobs, job_id)  # the running jobs + those before it in the queue order
     start, waits = dj.startable(jobs, leases.mem_available_mb())
@@ -123,6 +133,10 @@ def main():
         sub.add_parser(name).add_argument("id")
     a = ap.parse_args()
     if a.cmd in ("start", "cancel") and (turn_record.read_only() or os.environ.get("RA_TASK_KIND") == "jobfail"):
+        if a.cmd == "cancel":
+            dj.trace_cancel_refusal(a.id)
+        else:
+            dj.job_action({}, "start", "refused", "read_only")
         if turn_record.current() == "unknown" and turn_record.sandboxed():
             sys.exit("error: " + turn_record.SANDBOXED.format(cmd="agent-dev"))
         sys.exit(NO_JOBFAIL)

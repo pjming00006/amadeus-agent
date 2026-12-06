@@ -77,7 +77,7 @@ class WorkerSpoolTest(JobHarness):
     def run_with(self, **patches):
         with mock.patch.multiple(dev_jobs.Runner, **patches):
             dev_jobs.run_job(self.job, None, None)
-        return json.loads((self.tmp / "jobs/abcdef.json").read_text())
+        return dev_jobs.load_job(self.job["id"])
 
     def test_an_error_spools_one_entry(self):
         saved = self.run_with(run=mock.Mock(side_effect=dev_jobs.JobError("the dev agent made no commits")))
@@ -95,7 +95,7 @@ class WorkerSpoolTest(JobHarness):
     def test_cancelled_and_done_jobs_are_not_spooled(self):
         self.run_with(run=mock.Mock(side_effect=dev_jobs.Cancelled()))
         self.assertEqual(spooled(), [])
-        self.job.update(status="queued", round=1)
+        self.job.update(id="abcdeg", status="queued", round=1)
         saved = self.run_with(run=mock.Mock(return_value=("approve", {"verdict": "approve", "findings": []})))
         self.assertEqual(saved["status"], "done")
         self.assertEqual(spooled(), [])

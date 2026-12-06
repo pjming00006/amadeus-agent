@@ -73,7 +73,8 @@ import host_config  # same directory
 from tracing import tracing
 from devjobs import dev_job_cards
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
-from devjobs.job_queue import queue_job, root_checked  # noqa: F401
+from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
+                               request_cancel, root_checked, trace_cancel_refusal)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.telegram_format import notice, shorten
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
@@ -174,20 +175,6 @@ def jobs_ahead(jobs, job_id):
     return [j for j in jobs if j.get("status") == "running"] + queued[:cut]
 
 
-def request_cancel(job_id):
-    job = load_job(job_id)
-    if job["status"] in ("done", "failed", "cancelled"):
-        return f"ℹ️ Job {job_id} already {job['status']}"
-    (JOBS_DIR / f"{job_id}.cancel").touch()
-    if job["status"] == "queued":
-        # The marker stays: if the worker picked the job up just now, it stops at its first step.
-        job["status"] = "cancelled"
-        job["finished"] = now_iso()
-        save_job(job)
-        return f"🚫 Job {job_id} cancelled\nIt hadn't started."
-    return f"🚫 Job {job_id} stopping\nIt stops after the current step."
-
-
 def cancelled(job_id):
     return (JOBS_DIR / f"{job_id}.cancel").exists()
 
@@ -205,6 +192,8 @@ def telegram_command(text, tz_name=None):
         if cmd == "/jobs":
             return jobs_summary(tz_name)
         if len(parts) < 2:
+            if cmd == "/stopjob":
+                job_action({}, "cancel", "refused", "missing_id")
             return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
             return "🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True, tz_name=tz_name)
@@ -294,20 +283,25 @@ def set_git_identity(repo_dir, worktree, identity):
     set_worktree_config(git, repo_dir, worktree, (("user.name", name), ("user.email", email)))
 
 
-def delete_local_branch(repo_dir, branch, note=log):
+def delete_local_branch(repo_dir, job, note=log):
     """Delete a finished job's local branch (its worktrees must be gone). Never the remote branch: the
     PR lives there. Kept when it has commits that aren't on origin (e.g. a failed push), so no work is lost."""
-    if not branch or not git(repo_dir, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
+    branch = job.get("branch")
+    if not branch:
         return
+    ref = f"refs/heads/{branch}"
     try:
-        unpushed = git(repo_dir, "rev-list", "--max-count=1", f"refs/heads/{branch}", "--not", "--remotes=origin")
-    except JobError as e:
-        note(f"kept local branch {branch}: {e}")
-        return
-    if unpushed:
-        note(f"kept local branch {branch}: it has commits that aren't on origin")
-        return
-    git(repo_dir, "branch", "-D", branch)
+        if ref not in git(repo_dir, "for-each-ref", "--format=%(refname)", ref).splitlines():
+            return
+        if git(repo_dir, "rev-list", "--max-count=1", ref, "--not", "--remotes=origin"):
+            job_action(job, "delete_local_branch", "refused", "unpushed_commits")
+            note(f"kept local branch {branch}: it has commits that aren't on origin")
+            return
+        git(repo_dir, "branch", "-D", branch)
+    except Exception:  # noqa: BLE001  (cleanup logs the error and keeps the branch)
+        job_action(job, "delete_local_branch", "error", "git_error")
+        raise
+    job_action(job, "delete_local_branch", "ok")
     note(f"deleted local branch {branch} (the remote branch stays)")
 
 
@@ -324,7 +318,7 @@ def remove_checkouts(job, note=log):
             root.rmdir()
         except OSError:
             pass
-        delete_local_branch(repo_dir, job.get("branch"), note)
+        delete_local_branch(repo_dir, job, note)
     except Exception as e:  # noqa: BLE001  (missing clone, git timeout: cleanup mustn't fail the worker)
         note(f"cleanup: {str(e)[:300]}")
 
@@ -365,6 +359,15 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
 
+    def push_branch(self, cwd, branch, stage, *, upstream=False):
+        options = ("-u",) if upstream else ()
+        try:
+            self._git(cwd, "push", "--quiet", *options, "origin", branch)
+        except Exception:  # noqa: BLE001  (Git failures include timeouts and process errors)
+            job_action(self.job, "push", "error", "git_error", stage=stage)
+            raise
+        job_action(self.job, "push", "ok", stage=stage)
+
     def _list_jobs(self):  # for LeaseSteps (lib/devjobs/dev_job_leases.py)
         return list_jobs()
 
@@ -402,8 +405,7 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         Every turn of a job shares the job's trace id (RA_TRACE_ID) and writes one turn trace event."""
         self.check_cancel()
         job = self.job
-        if not tracing.valid_trace_id(job.get("trace_id")):
-            job["trace_id"] = tracing.new_trace_id()
+        ensure_job_trace(job)
         started, state = time.monotonic(), {"outcome": "error", "reason": None, "out": "", "session": None}
         try:
             sid, reply = self._agent_turn(session, text, workdir, rules, readonly, state)
@@ -529,7 +531,8 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
                 summary = pr.get("body") or ""
                 if not job.get("sync") and not created:
                     last_comment = self.pr_last_comment(gh, self.pr_number)
-                    self.pr_comment(self.pr_number, continued_comment(job, base, merge_conflicts(dev_dir, base_ref)))
+                    self.pr_comment(self.pr_number, continued_comment(job, base, merge_conflicts(dev_dir, base_ref)),
+                                    stage="continue")
             else:
                 summary = ""
             self.summary = summary
@@ -544,13 +547,19 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
                 raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
 
             self.lease_check("push")  # the changed files inside the lease, or wait (lib/devjobs/dev_job_leases.py)
-            git(dev_dir, "push", "--quiet", "-u", "origin", branch)
+            self.push_branch(dev_dir, branch, "initial", upstream=True)
             if gh:
                 if extract_pr_body(summary) is None:
                     self.note("dev reply lacks the PR body headings; wrapping it under ## What")
-                pr = gh.open_pr(branch, base, job.get("title") or shorten(job["task"], 70), pr_body(summary, job))
+                try:
+                    pr = gh.open_pr(branch, base, job.get("title") or shorten(job["task"], 70), pr_body(summary, job))
+                except Exception:  # noqa: BLE001  (HTTP, transport or token refresh)
+                    job_action(job, "open_pr", "error", "github_error")
+                    raise
+                job_action(job, "open_pr", "ok", pr=pr["number"])
                 self.record_pr(pr)
             else:
+                job_action(job, "open_pr", "refused", "no_github_identity")
                 self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
         if job.get("sync"):
             return self.run_sync_job()
@@ -606,16 +615,19 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         self.pr_number = pr["number"]
         self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
 
-    def pr_comment(self, number, body):
-        """A comment on the job's PR that isn't a review (continue/salvage notes). Never fails the job."""
+    def pr_comment(self, number, body, *, stage):
+        """A continue, salvage or sync note. Never fails the job."""
         if not (self.gh and number):
+            job_action(self.job, "comment", "refused", "no_pr" if not number else "no_github_identity", stage=stage)
             return False
         try:
             self.gh.comment(number, body)
-            return True
         except Exception as e:  # noqa: BLE001
+            job_action(self.job, "comment", "error", "github_error", stage=stage, pr=number)
             self.note(f"couldn't comment on the PR: {str(e)[:300]}")
             return False
+        job_action(self.job, "comment", "ok", stage=stage, pr=number)
+        return True
 
     def fix_prompt(self, rnd, dev_dir, base_ref, branch, summary, result):
         """Self-contained prompt for the new dev session of fix round `rnd`: the task, where the work
@@ -650,7 +662,7 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
             self.note("dev agent made no new commits")
         else:
             self.lease_check("push")
-            git(dev_dir, "push", "--quiet", "origin", branch)
+            self.push_branch(dev_dir, branch, "fix")
         self.refresh_pr_body(gh, pr_number, reply)
 
     def refresh_pr_body(self, gh, pr_number, reply):
@@ -661,11 +673,18 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         if not body:
             self.note("dev fix reply has no updated PR body; PR description left as it was")
             return
-        try:
-            gh.update_pr_body(pr_number, pr_body(body, self.job))
+        if self.patch_pr_body(gh, pr_number, pr_body(body, self.job), stage="fix"):
             self.note("PR description updated")
+
+    def patch_pr_body(self, gh, number, body, *, stage):
+        try:
+            gh.update_pr_body(number, body)
         except Exception as e:  # noqa: BLE001
+            job_action(self.job, "update_pr_body", "error", "github_error", stage=stage, pr=number)
             self.note(f"couldn't update the PR description: {str(e)[:300]}")
+            return False
+        job_action(self.job, "update_pr_body", "ok", stage=stage, pr=number)
+        return True
 
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
@@ -677,20 +696,9 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
 
 # --- Worker ------------------------------------------------------------------
 
-def claim(job):
-    """Mark a job running with its lease (its scope) and marker; main() does it before the job's thread starts,
-    so the next scheduling pass already sees the lease. Idempotent."""
-    if job.get("status") != "running":
-        job.update(status="running", started=now_iso())
-    if not tracing.valid_trace_id(job.get("trace_id")):
-        job["trace_id"] = tracing.new_trace_id()
-    job.setdefault("lease", leases.scope_of(job))
-    save_job(job)
-    leases.mark_active(JOBS_DIR, job["id"])
-
-
 def run_job(job, tg, default_chat):
-    claim(job)
+    if not claim(job):
+        return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
     runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
     try:
@@ -700,7 +708,43 @@ def run_job(job, tg, default_chat):
                               and job.get("review_published"))
         if published_approval:
             runner.verify_pr("final")
-        runner.update(status="done", finished=now_iso())
+    except NeedsAttention as e:
+        # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
+        finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(e),
+                   conflicts=e.files)
+        runner.tell("needs attention", ("Reason", str(e)), ("Conflicts", files_line(e.files) if e.files else None),
+                    ("Link", job.get("pr_url") or job.get("compare_url")),
+                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️")
+    except Cancelled:
+        finish_job(job, "cancelled", "ok", "cancelled")
+        runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
+                    emoji="🚫")
+    except Exception as e:  # noqa: BLE001
+        try:
+            salvaged = runner.salvage(e)  # before cleanup removes the worktree (module docstring)
+        except Exception as e2:  # noqa: BLE001  (salvage never masks the job's own error)
+            runner.note(f"salvage failed: {str(e2)[:300]}")
+            salvaged = None
+        reason = e.reason if isinstance(e, JobError) and e.reason in (
+            "timeout", "limited", "pr_lookup", "pr_creation", "review_publication", "pr_closed",
+            "pr_head_changed", "pr_base_mismatch",
+        ) else "job_failed"
+        finish_job(job, "failed", "error", reason, error=str(e)[:2000])
+        job_failures.report(job, runner.note)  # the bridge's investigation turn
+        if salvaged:
+            runner.tell("failed", ("Reason", str(e)[:1500]), ("Salvaged", salvaged),
+                        ("Link", job.get("pr_url") or job.get("compare_url")),
+                        f"To finish it, ask for a dev job that continues it ({continue_hint(job)}).", emoji="❌")
+        elif getattr(e, "reason", None) in ("pr_lookup", "pr_creation", "review_publication"):
+            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url") or job.get("compare_url")),
+                        ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌")
+        elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed", "pr_base_mismatch"):
+            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")),
+                        ("Retry", continue_hint(job) if e.reason != "pr_closed" else None), emoji="❌")
+        else:
+            runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
+    else:
+        finish_job(job, "done", "ok")
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
                        if not job.get("pr_number") else "The review was not published to GitHub.")
         pr = f"PR #{job['pr_number']}" if job.get("pr_number") else "The branch"
@@ -719,37 +763,6 @@ def run_job(job, tg, default_chat):
             runner.tell("done with findings", ("Review", f"still has findings after {MAX_ROUNDS} rounds"),
                         ("Link", target), None if job.get("review_published") else review_note,
                         format_findings(result)[:2500], emoji="⚠️")
-    except NeedsAttention as e:
-        # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
-        runner.update(status="done", verdict="needs attention", attention=str(e), conflicts=e.files,
-                      finished=now_iso())
-        runner.tell("needs attention", ("Reason", str(e)), ("Conflicts", files_line(e.files) if e.files else None),
-                    ("Link", job.get("pr_url") or job.get("compare_url")),
-                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️")
-    except Cancelled:
-        runner.update(status="cancelled", finished=now_iso())
-        runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
-                    emoji="🚫")
-    except Exception as e:  # noqa: BLE001
-        try:
-            salvaged = runner.salvage(e)  # before cleanup removes the worktree (module docstring)
-        except Exception as e2:  # noqa: BLE001  (salvage never masks the job's own error)
-            runner.note(f"salvage failed: {str(e2)[:300]}")
-            salvaged = None
-        runner.update(status="failed", error=str(e)[:2000], finished=now_iso())
-        job_failures.report(job, runner.note)  # the bridge's investigation turn
-        if salvaged:
-            runner.tell("failed", ("Reason", str(e)[:1500]), ("Salvaged", salvaged),
-                        ("Link", job.get("pr_url") or job.get("compare_url")),
-                        f"To finish it, ask for a dev job that continues it ({continue_hint(job)}).", emoji="❌")
-        elif getattr(e, "reason", None) in ("pr_lookup", "pr_creation", "review_publication"):
-            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url") or job.get("compare_url")),
-                        ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌")
-        elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed", "pr_base_mismatch"):
-            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")),
-                        ("Retry", continue_hint(job) if e.reason != "pr_closed" else None), emoji="❌")
-        else:
-            runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:
         runner.cleanup()
         leases.unmark_active(JOBS_DIR, job["id"])

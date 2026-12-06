@@ -317,11 +317,17 @@ class DevJobPushTest(unittest.TestCase):
     """Dev jobs push only their agent/* branch (never the default branch): the guard never gets in their way."""
 
     def test_every_dev_job_push_is_the_job_branch(self):
-        pushes = []
+        pushes, stages = [], set()
         for f in sorted((ROOT / "host/lib/devjobs").glob("*.py")):
-            for m in re.finditer(r'git\([^\n]*"push"[^\n]*', f.read_text()):
+            source = f.read_text()
+            for m in re.finditer(r'git\([^\n]*"push"[^\n]*', source):
                 pushes.append((f.name, m.group(0)))
-        self.assertGreaterEqual(len(pushes), 4)
+            for m in re.finditer(r'\.push_branch\([^\n]*', source):
+                with self.subTest(file=f.name, call=m.group(0)):
+                    self.assertRegex(m.group(0), r', (?:self\.)?branch, "[a-z]+"')
+                    stages.add(re.search(r'"([a-z]+)"', m.group(0)).group(1))
+        self.assertEqual(stages, {"initial", "fix", "continue", "sync", "salvage"})
+        self.assertEqual([name for name, _ in pushes], ["dev_jobs.py"])
         for name, call in pushes:
             with self.subTest(file=name, call=call):
                 self.assertRegex(call, r'"origin", (self\.)?branch\)')
