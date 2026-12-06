@@ -1,0 +1,106 @@
+Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTURE.md).
+
+### Context budget
+
+How many tokens each kind of agent turn spends on fixed context before it does any work, checked against
+budgets, with a dated snapshot the nightly review can read. Deterministic: no LLM, no tokenizer. Script:
+`scripts/context-budget.py` (on the host); it reuses the per-part measuring of `scripts/prompt-size.py`.
+
+#### What is measured
+
+One item per kind of turn or shared part, each with `chars`, estimated `tokens` and the `estimator` used:
+
+- `chat.full.<agent>`: a full-profile chat turn of each installed agent (`claude`, `codex`, `local`; installed
+  = its main account dir exists), with one entry per part in `parts`:
+  - Codex-based agents (`codex`, `local`): Codex's base prompt, skills list, permissions + environment (from
+    the newest session file in the account's `CODEX_HOME`; "no session yet" before the first turn), the host
+    instructions, the memory rules + `MEMORY.md` index, the global `AGENTS.md`, Codex's built-in tools (a
+    fixed 2.5K estimate: Codex doesn't log them) and each registered MCP server's tool schemas.
+  - Claude: the host instructions (`--append-system-prompt`), `MEMORY.md` (Claude Code loads it itself), the
+    global `CLAUDE.md` and the MCP tool schemas. Claude Code's own system prompt, skills list and built-in
+    tools are **not measured**: there is no reliable local source, so they are marked, never guessed. The
+    MCP rows are an upper bound: Claude Code may defer tool schemas behind its tool search.
+- `chat.lean.<agent>`: the same for each agent whose prompt profile is lean (`local`;
+  [Lean prompt](local-provider.md#lean-prompt)).
+- `dev_job` / `review_job`: a job turn's fixed repo context, `AGENTS.md` + `host/lib/prompts/dev-job-rules.md`
+  or `review-rules.md`. The CLI's own prompt, memory and MCP schemas come on top (see the chat items).
+- `agents_md`: `AGENTS.md` alone; `memory_index`: `~/agent-memory/MEMORY.md`.
+- `mcp.<server>`: one MCP server's allowed tools as its `tools/list` returns them over 127.0.0.1 (each server
+  asked once; a server that's down is "not measured" with the error type).
+
+A chat item's `tokens` adds up its measured parts; `partial: true` says some parts weren't measured.
+Estimators: `chars/4` for text, `chars/3.2` for JSON tool schemas, `fixed estimate` for Codex's built-in
+tools, `sum of parts` for chat totals. The model's own count can differ by about 10-20%: good enough to compare
+parts, profiles and days.
+
+This is the static floor of a turn. What a real turn spends step by step (history, tool output, compaction)
+comes from the trace-derived token analytics in [Tracing](tracing.md#tracing), not from here.
+
+#### Budgets and why
+
+`scripts/context-budget.json` (versioned; bump `version` when a budget changes). Each rule matches item ids
+(first match wins): green up to `green_max`, yellow up to `yellow_max`, red above.
+
+- **Lean chat** (`chat.lean.*`): green up to 15K, red above. Also capped at a third of the `local-qwen`
+  `context_window` in `host/gateway/models.json` (45,056 today), so the lean prompt leaves at least 2/3 of the
+  local model's window for the conversation.
+- **Full chat** (`chat.full.*`): green up to 40K, yellow to 50K. Every chat turn pays it, and it drains the
+  hosted models' usage limits.
+- **AGENTS.md** (`agents_md`): green up to 10K, yellow to 14K. Every dev and review job turn reads it whole.
+- **One MCP server** (`mcp.*`): green up to 5K, yellow to 8K. Its schemas go into every turn of every agent
+  that registers it.
+- **Memory index** (`memory_index`): green up to 2.5K, yellow to 4K. It grows with each memory.
+- Dev and review job totals have no budget yet ("no budget"); `agents_md` covers their main part.
+
+Trend: each item is compared with the earlier snapshot nearest 7 days back (the only earlier one, if there's
+just one); an item that grew more than `growth_warn` (10%) gets `grew: true`.
+
+#### How to run
+
+```
+python3 scripts/context-budget.py            # measure, write today's snapshot, print the summary
+python3 scripts/context-budget.py --no-live  # don't ask the MCP servers (their items: not measured)
+python3 scripts/context-budget.py --check    # exit 1 when an item is red (CI-style)
+python3 scripts/context-budget.py --no-write # print only
+```
+
+It exits 0 even on red unless `--check` is given. The summary is bold label → value lines (no tables).
+`scripts/prompt-size.py --agent <name>` still prints one agent's parts side by side for both profiles.
+
+`make validate` (`tests/test_context_budget.py`) checks the static parts offline: the lean profile's
+repo-file parts (lean instructions + lean memory rules + Codex tools estimate) stay under the lean budget, and
+`AGENTS.md` stays under its red threshold (14K). `AGENTS.md` is in the yellow band today (about 12K), so the
+check fails only on red.
+
+#### Snapshots (for the nightly review)
+
+`/srv/agent/home/reports/context-budget/YYYY-MM-DD.json`, one per day (the owner's local date, from the chat
+config's `timezone` via `host_config.owner_tz_name()`, `America/Los_Angeles` by default); a second run the
+same day overwrites it. Metadata only: names and sizes, never file contents.
+
+Top-level keys: `version`, `date`, `timezone`, `generated_at` (UTC), `budgets_version`, `growth_warn`,
+`estimators`, `baseline` (`{date, days}` or null), `summary` (`red`, `yellow`, `grew`: item ids;
+`not_measured`: `"<id>: <part or reason>"`) and `items` (`id`, `label`, `chars`, `tokens`, `estimator`,
+`measured`, `status` (green, yellow, red, no budget, not measured), `budget`, and when known `parts`,
+`partial`, `previous_tokens`, `growth`, `grew`, `note`).
+
+The nightly review (task t688b) should run, as the agent user on the host:
+
+```
+python3 ~/workspace/remote-agent/scripts/context-budget.py
+```
+
+then use the printed summary, or read `summary` from `~/reports/context-budget/<today>.json`: report red and
+yellow items and anything in `grew`. Not wired yet: the owner adds it to the task after this ships.
+
+#### Improvement levers
+
+- **Split the host instructions** (`agent-tasks.md`, about 12.5K tokens) into on-demand sections the agent
+  reads before using a tool, as the lean profile already does.
+- **Per-agent MCP selection**: register only the servers an agent needs (`local_mcp_servers` does this for
+  `local`); trim or split the biggest schemas (`seats-aero` is red today).
+- **Per-directory AGENTS.md**: keep the root file to the rules every change needs and move area detail (the
+  long Layout) next to the code it describes.
+- **Memory index pruning**: merge or drop stale lines in `MEMORY.md`; keep hooks to one short line.
+- **Long-conversation nudges**: suggest a new conversation when history, not fixed context, dominates (the
+  idle notice already shows the context size).
