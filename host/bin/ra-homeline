@@ -195,7 +195,7 @@ REFUSAL_SPOOL_NAME = re.compile(r"(call)-([0-9a-f]{12})\.json")
 BROWSER_TOOLS = ("browser_open", "browser_read", "browser_links", "browser_click", "browser_type",
                  "browser_screenshot", "browser_close")
 BROWSER_POLICY_REASONS = ("url_policy", "resolve_policy", "proxy_policy", "request_policy", "copy_navigation",
-                          "click_policy", "field_policy", "view_only")
+                          "click_policy", "field_policy", "view_only", "sandbox_policy")
 BROWSER_SESSION_ID = re.compile(r"[0-9a-f]{12}")
 FULL_RESULTS = ("opened", "blocked", "failed", "busy")  # the browser's full-browser level (full_browser.py)
 BLOCK_KINDS = ("cloudflare", "perimeterx", "datadome", "imperva", "akamai", "amazon-captcha", "captcha",

@@ -537,11 +537,17 @@ class SessionTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def call(self, tool, *args, client=None):
-        return asyncio.run(self._call(tool, *args, client=client))
+    def call(self, tool, *args, client=None, trace_id=None):
+        return asyncio.run(self._call(tool, *args, client=client, trace_id=trace_id))
 
-    async def _call(self, tool, *args, client=None):
-        out = await self.s.call(self.client if client is None else client, tool, *args)
+    async def _call(self, tool, *args, client=None, trace_id=None):
+        client = self.client if client is None else client
+        if trace_id is None:
+            out = await self.s.call(client, tool, *args)
+        else:
+            headers = {"mcp-session-id": client or core.LOCAL, browser_trace.TRACE_HEADER: trace_id}
+            ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+            out = await browser_trace.call(ctx, self.s, tool, *args)
         if self.s.idle_task:
             self.s.idle_task.cancel()
             self.s.idle_task = None
@@ -848,9 +854,12 @@ class SessionTest(unittest.TestCase):
         self.assertTrue(self.pws[1].stopped)
 
     def test_sandbox_off_refuses_to_browse(self):
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
         self.sandbox[0] = "renderer 41 has no seccomp filter"
-        for _ in range(2):  # every call tries again, and refuses again
-            out = self.call("open", "https://example.com/")
+        ids = ("t_aaaaaaaa", "t_bbbbbbbb")
+        for trace_id in ids:  # every call tries again, and refuses again
+            out = self.call("open", "https://example.com/", trace_id=trace_id)
             self.assertIn("Chromium's own sandbox isn't active (renderer 41 has no seccomp filter)", out)
             self.assertIn("Tell the owner", out)
             self.assertNotIn("Widget", out)
@@ -859,6 +868,8 @@ class SessionTest(unittest.TestCase):
         self.assertIsNone(self.s.browser)
         self.sandbox[0] = None
         self.assertIn("Widget", self.call("open", "https://example.com/"))
+        self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "sandbox_policy", "trace_id": tid})
+                                  for tid in ids])
 
     def test_sandbox_check_waits_for_the_first_renderer(self):
         answers = iter([core.NO_RENDERER, core.NO_RENDERER, None])
@@ -876,6 +887,9 @@ class SessionTest(unittest.TestCase):
         self.assertIn(f"isn't active ({core.NO_RENDERER})", out)
 
     def test_chromium_without_a_usable_sandbox_is_reported_as_such(self):
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
+
         async def launch(**kw):
             raise RuntimeError("BrowserType.launch: Target page, context or browser has been closed\n"
                                "[pid=1][err] FATAL:zygote_host_impl_linux.cc(145)] No usable sandbox! ...")
@@ -885,8 +899,10 @@ class SessionTest(unittest.TestCase):
             self.pws.append(pw)
             return pw
         self.s.launcher = launcher
-        out = self.call("open", "https://example.com/")
+        out = self.call("open", "https://example.com/", trace_id="t_aabbccdd")
         self.assertIn("Chromium's own sandbox isn't active (Chromium found no usable sandbox at launch)", out)
+        self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "sandbox_policy",
+                                           "trace_id": "t_aabbccdd"})])
 
     def test_launch_args_never_turn_the_sandbox_off(self):
         self.assertFalse(set(core.CHROMIUM_ARGS) & set(core.SANDBOX_OFF_FLAGS))

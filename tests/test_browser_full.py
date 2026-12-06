@@ -85,7 +85,7 @@ class FullBase(unittest.TestCase):
         """What the next full-browser page shows."""
         self.full_pages.update(title=title, text=text, status=status)
 
-    def run_open(self, url=URL):
+    def run_open(self, url=URL, *, trace_id=None):
         orig = tmb.FakeContext.new_page
 
         async def new_page(ctx):
@@ -94,7 +94,7 @@ class FullBase(unittest.TestCase):
                 p.title, p.text, p.status = self.full_pages["title"], self.full_pages["text"], self.full_pages["status"]
             return p
         with mock.patch.object(tmb.FakeContext, "new_page", new_page):
-            return self.call("open", url)
+            return self.call("open", url, trace_id=trace_id)
 
     def full_events(self):
         return [f for k, f in self.events if k == "full"]
@@ -200,11 +200,31 @@ class RetryOrderTest(FullBase):
             # the headless tab's own check passed earlier; the full browser's renderers fail it
             return "renderer 42 has no seccomp filter" if self.full_pws else None
         self.s.sandbox_check = check
-        out = self.run_open()
+        out = self.run_open(trace_id="t_aabbccdd")
         self.assertTrue(out.startswith("The browser is off: Chromium's own sandbox isn't active"), out)
         self.assertIsNone(self.fb.browser)
         self.assertTrue(FakeDisplay.instances[-1].stopped)
         self.assertEqual(self.full_events()[-1]["result"], "failed")
+        self.assertEqual([f for k, f in self.events if k == "call"],
+                         [{"tool": "browser_open", "reason": "sandbox_policy", "trace_id": "t_aabbccdd"}])
+
+    def test_no_usable_sandbox_at_full_chrome_launch_records_a_refusal(self):
+        async def launch(**kwargs):
+            raise RuntimeError("BrowserType.launch: No usable sandbox! Synthetic launch details")
+
+        async def launcher():
+            pw = tmb.FakePlaywright()
+            pw.launch = launch
+            return pw
+
+        self.fb.launcher = launcher
+        out = self.run_open(trace_id="t_aabbccdd")
+        self.assertIn("Full browser tried but failed", out)
+        self.assertIsNone(self.fb.browser)
+        self.assertTrue(FakeDisplay.instances[-1].stopped)
+        self.assertEqual(self.full_events()[-1]["result"], "failed")
+        self.assertEqual([f for k, f in self.events if k == "call"],
+                         [{"tool": "browser_open", "reason": "sandbox_policy", "trace_id": "t_aabbccdd"}])
 
 
 class TimeoutTest(FullBase):
@@ -438,8 +458,21 @@ class RootTraceTest(thl.RootBase):
         self.assertEqual(hl.REFUSAL_OUTBOX, rh.REFUSAL_OUTBOX)
         self.assertNotIn(hl.REFUSAL_OUTBOX, path)
         unit = ROOT / "host/systemd/remote-agent-browser-refusals"
-        self.assertIn("OnUnitInactiveSec=1min", unit.with_suffix(".timer").read_text())
-        self.assertIn("--spool-browser", unit.with_suffix(".service").read_text())
+        self.assertIn("OnCalendar=minutely", unit.with_suffix(".timer").read_text())
+        service = unit.with_suffix(".service").read_text()
+        self.assertIn("ConditionPathExists=@RA_ROOT@/systemd/remote-agent-browser-refusals.service", service)
+        self.assertIn("--spool-browser", service)
+
+    def test_root_spool_keeps_only_allowed_sandbox_metadata(self):
+        hl.spool_event(self.state, "call", tool="browser_open", reason="sandbox_policy",
+                       trace_id="t_aabbccdd", detail="renderer 42 has no seccomp filter", url=URL)
+        code, out, err = self.main("--spool-browser")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "")
+        event, = self.actions()
+        self.assertEqual((event["action"], event["outcome"], event["reason"], event["trace_id"]),
+                         ("browser.call", "refused", "sandbox_policy", "t_aabbccdd"))
+        self.assertEqual(event["meta"], {"tool": "browser_open", "reported_by": "browser"})
 
     def test_refusal_burst_does_not_consume_approval_queue(self):
         for _ in range(rh.MAX_SPOOL + 10):
