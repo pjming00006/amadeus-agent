@@ -99,6 +99,7 @@ code (ra_common: host/rootlib) comes only from agentctl's root-owned copy in /us
 import argparse
 import datetime
 import email.message
+import email.parser
 import email.policy
 import email.utils
 import fcntl
@@ -184,7 +185,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, correspondents, files, google, history  # noqa: E402
+from ra_common import activity, approval, correspondents, delegations, files, google, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
@@ -733,14 +734,17 @@ def serialize(msg, attachments):
     return raw
 
 
-def gmail_send(cfg, raw):
-    """Media upload: the RFC 2822 bytes as-is, so attachments aren't base64'd twice (raw JSON would be)."""
+def gmail_send(cfg, raw, info=None):
+    """Media upload: the RFC 2822 bytes as-is, so attachments aren't base64'd twice (raw JSON would be).
+    info: a dict that gets Gmail's "threadId" (peer delegations)."""
     token = access_token(cfg)
     status, resp = http_post(SEND_URL, raw,
                              {"Authorization": f"Bearer {token}", "Content-Type": "message/rfc822"})
     if status != 200 or not resp.get("id"):
         hint = " (Gmail rejected the message as too large)" if status == 413 else ""
         raise Failed(f"Gmail send failed ({status}): {google_error(resp)}{hint}")
+    if info is not None and isinstance(resp.get("threadId"), str):
+        info["thread"] = resp["threadId"]
     return resp["id"]
 
 
@@ -792,8 +796,9 @@ def trace_attachments(attachments):
           attachment_exts=sorted({e for e in (trace_ext(a.name) for a in attachments) if e}))
 
 
-def deliver(raw, rcpts, subject, counts_external, *, reserved=False, **extra):
-    """Rate-limit slots, the "attempt" log line, the Gmail call and its outcome. Returns the Gmail id."""
+def deliver(raw, rcpts, subject, counts_external, *, reserved=False, info=None, **extra):
+    """Rate-limit slots, the "attempt" log line, the Gmail call and its outcome. Returns the Gmail id.
+    info: gmail_send's (Gmail's thread id)."""
     cfg = load_config()
     if not reserved:
         take_send_slots(counts_external)
@@ -802,7 +807,7 @@ def deliver(raw, rcpts, subject, counts_external, *, reserved=False, **extra):
     except OSError as e:
         raise Failed(f"can't write {path('email.log')} ({e}); not sending without an audit record") from None
     try:
-        msg_id = gmail_send(cfg, raw)
+        msg_id = gmail_send(cfg, raw, info) if info is not None else gmail_send(cfg, raw)
     except Failed as e:
         outcome("failed", rcpts, subject, error=str(e), **{k: v for k, v in extra.items() if k == "draft"})
         raise
@@ -1120,6 +1125,59 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
+def draft_origin(environ=None):
+    """The conversation a peer draft is proposed from ({"chat", "conv", "account", "agent"}), or None. An
+    ordinary chat turn: the bridge's environment (RA_CHAT_ID, RA_CONV_ID, RA_ACCOUNT, RA_AGENT). A
+    correspondent-mail turn read untrusted mail and could set any of those, so only the conversation root
+    recorded for that turn (ra-turn begin's origin) counts; a fresh one has none. Not the agent: none."""
+    env = os.environ if environ is None else environ
+    if env.get("SUDO_USER") != AGENT_USER:
+        return None
+    try:
+        kind = turn.kind_of()
+    except Failed:
+        return None
+    if kind == "peer_mail":
+        try:
+            return delegations.clean_origin(turn.origin_of())
+        except Failed:
+            return None
+    if kind is not None:
+        return None
+    return delegations.clean_origin({"chat": env.get("RA_CHAT_ID"), "conv": env.get("RA_CONV_ID"),
+                                     "account": env.get("RA_ACCOUNT"), "agent": env.get("RA_AGENT")})
+
+
+def record_delegation(meta, raw, peers, msg_id, info, thread, now):
+    """After a peer draft was sent: remember which conversation it came from (ra_common.delegations), so the
+    peer's direct reply can go back there on the owner's tap. It's sent: trouble here only shows in the
+    trace, the activity log and a warning line."""
+    if not meta.get("origin"):
+        trace(delegation="no_origin")
+        return ""
+    if len(peers) != 1:
+        trace(delegation="several_peers")
+        return ""
+    try:
+        sent_id = email.parser.BytesHeaderParser(policy=email.policy.default).parsebytes(raw).get("Message-ID")
+    except Exception:  # noqa: BLE001 (our own bytes; never stop a sent email's report)
+        sent_id = None
+    try:
+        rec = delegations.record(SECRETS_DIR, draft=meta["id"], peer=peers[0].name, address=peers[0].address,
+                                 gmail_id=msg_id, gmail_thread=info.get("thread"),
+                                 set_id=str(sent_id or "").strip(), origin=meta["origin"], thread=thread, now=now)
+    except (OSError, Failed, ValueError) as e:
+        trace(delegation="record_failed")
+        print(f"ra-email: warning: couldn't record where a reply goes back ({e})", file=sys.stderr)
+        return "\n⚠️ The email was sent. A reply can't go back to this conversation."
+    trace(delegation="recorded" if rec else "no_origin")
+    if rec:
+        activity.record("peer", "delegate", "done", meta["id"], "system",
+                        details={"peer": rec["peer"], "thread": thread, "gmail_thread": bool(rec["gmail_thread"])},
+                        tool="ra-email")
+    return ""
+
+
 def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None, *, peers=()):
     """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram. choice: the
     agent's --from (bot|me), else the /sendas default."""
@@ -1163,6 +1221,9 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
         if peers:
             meta["peer"] = True
+            origin = draft_origin()
+            if origin:
+                meta["origin"] = origin  # where a reply may go back (delegations): bound by the hash, never mailed
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
@@ -1388,7 +1449,8 @@ def send_approved(token, now):
         extra["attachments"] = meta["attachments"]
     if peers:
         trace(peer_count=len(peers))
-        msg_id = deliver(raw, rcpts, subject, meta["external"], reserved=True, **extra)
+        info = {}
+        msg_id = deliver(raw, rcpts, subject, meta["external"], reserved=True, info=info, **extra)
         thread = correspondents.thread_id(subject) if any(e.receive["subject_id"] == "ra" for e in peers) else None
         try:
             count = correspondents.record_trip(SECRETS_DIR, thread, "out", now, msg_id)
@@ -1397,6 +1459,7 @@ def send_approved(token, now):
         except (OSError, Failed):
             trace(loop_record_failed=True)
             warning = "\n⚠️ The email was sent. The round-trip record could not be saved."
+        warning += record_delegation(meta, raw, peers, msg_id, info, thread, now)
     else:
         msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
         warning = ""

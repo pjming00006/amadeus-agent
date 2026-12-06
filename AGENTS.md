@@ -234,6 +234,10 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
                             lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content).
                             Registered peers use root-owned rules in ra_common/correspondents.py, owner-signed
                             taps in wake-bot email_approval.py and /mailchat routing in lib/chat/mail_turns.py.
+                            Reply mappings (ra_common/delegations.py: ra-email records an approved peer send's
+                            conversation, ra-mail reads back the sent Message-ID, matches a reply's In-Reply-To
+                            only, `ra-mail delegations|close`): Resume Conversation card, turn prompt
+                            lib/prompts/peer-mail-resume.md; docs/architecture/mail.md
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
@@ -260,7 +264,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             google.py (OAuth setup with exact scopes: ra-email, ra-mail, ra-drive, ra-calendar;
                             HTTP without redirects: ra-calendar, ra-github, the older tools still have their own), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
-                            (the owner's zone: chat config "timezone", ra-mail); + sandbox_net.py/sandbox_relay.py,
+                            (the owner's zone: chat config "timezone", ra-mail), delegations.py (peer reply
+                            mappings: ra-email, ra-mail); + sandbox_net.py/sandbox_relay.py,
                             copied from host/lib by agentctl install (ra-app egress), signed.py (root-signed agent-tasks
                             requests and dev jobs: ra-turn sign/check), sent_ids.py
                             (Gmail ids of ra-email's sends: ra-mail skips the bot's own copy by id), turn.py (root's turn records:

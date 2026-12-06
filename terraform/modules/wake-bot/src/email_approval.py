@@ -78,7 +78,7 @@ import unicodedata
 
 import activity
 import handler as h
-from peer_keyboard import PEER_BUTTONS
+from peer_keyboard import OLD_LABELS as PEER_OLD_LABELS, RESUME_BUTTONS
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
@@ -430,10 +430,12 @@ def handle_homeline_callback(cq, headers):
 
 
 KINDS = {
-    "peer": {"re": re.compile(r"peer:([phi]):([0-9a-f]{12}):([0-9a-f]{32})"),
-             "actions": {"p": "process", "h": "hold", "i": "ignore"}, "sign": sign_peer,
-             "queue": "peer_approval", "buttons": PEER_BUTTONS,
-             "results": {"process": "Processing…", "hold": "Keeping for later…", "ignore": "Ignoring…"},
+    # Peer cards are drawn by the bridge (lib/chat/mail_turns.py); every letter's label is listed for the check.
+    "peer": {"re": re.compile(r"peer:([prhi]):([0-9a-f]{12}):([0-9a-f]{32})"),
+             "actions": {"p": "process", "r": "resume", "h": "hold", "i": "ignore"}, "sign": sign_peer,
+             "queue": "peer_approval", "buttons": RESUME_BUTTONS, "old_labels": PEER_OLD_LABELS,
+             "results": {"process": "Starting a new conversation…", "resume": "Sending it back to its conversation…",
+                         "hold": "Keeping for later…", "ignore": "Ignoring…"},
              "not_preview": "This message can't approve processing an email."},
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
               # "a" allows the To addresses only, the ones the preview lists (ra-email; never Cc).

@@ -98,6 +98,8 @@ task it moves, or `move_chat refused` (reason `not confirmed`) per task on the o
 
 
 Use `activity --source mail` for owner mail decisions and `activity --source peer` for
-correspondent decisions, cards, taps, rule edits, switches and loop pauses. Decisions record
+correspondent decisions, cards, taps, rule edits, switches and loop pauses, and reply
+mappings (`delegate` after a send, `confirm` for the Message-ID read-back, `match` per card,
+`resume`, `fallback`, `close`). Decisions record
 IDs, verification and match results, disposition and budget or loop state. The activity log
 omits mail content. Telegram records `/mailchat here|off` as `chat mailchat`.

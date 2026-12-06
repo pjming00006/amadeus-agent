@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -176,6 +177,20 @@ class BeginTest(unittest.TestCase):
         self.assertEqual(os.stat(os.path.join(self.turns, name)).st_mode & 0o777, 0o644)
         self.assertEqual(os.stat(self.turns).st_mode & 0o777, 0o755)
         self.assertEqual(turn.kind_of(self.child.pid, self.turns), "jobfail")
+
+    def test_a_peer_mail_turn_carries_its_conversation(self):
+        """origin_of(): what ra-email records as where a peer reply goes back, from root's record only."""
+        with self.assertRaisesRegex(Refused, "has no origin"):
+            turn.begin("followup", self.child.pid, os.geteuid(), *self.bridge, self.turns, origin="42/0a1b2c3d/personal/claude")
+        with self.assertRaisesRegex(Refused, "CHAT/CONV/ACCOUNT/AGENT"):
+            turn.begin("peer_mail", self.child.pid, os.geteuid(), *self.bridge, self.turns, origin="42/../personal/claude")
+        self.assertIsNone(turn.origin_of(self.child.pid, self.turns))
+        turn.begin("peer_mail", self.child.pid, os.geteuid(), *self.bridge, self.turns,
+                   origin="-100123/0a1b2c3d/work/codex")
+        self.assertEqual(turn.kind_of(self.child.pid, self.turns), "peer_mail")
+        self.assertEqual(turn.origin_of(self.child.pid, self.turns),
+                         {"chat": "-100123", "conv": "0a1b2c3d", "account": "alt", "agent": "codex"})
+        self.assertIsNone(turn.origin_of(os.getpid(), self.turns), "not under that turn")
 
     def test_prunes_turns_that_are_over(self):
         old = sleeper(self)
@@ -391,6 +406,21 @@ class BridgeRecordsTest(unittest.TestCase):
         self.assertIsNone(turn_record.record("jobfail", 123, run))
         self.assertEqual(seen, [["sudo", "-n", "/usr/local/bin/ra-turn", "begin", "jobfail", "123"]])
 
+    def test_a_peer_mail_turn_passes_its_conversation(self):
+        seen = []
+
+        def run(argv, **kw):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "recorded", "")
+        env = {"RA_CHAT_ID": "42", "RA_CONV_ID": "0a1b2c3d", "RA_ACCOUNT": "main", "RA_AGENT": "claude"}
+        p = types.SimpleNamespace(pid=123)
+        self.assertIsNone(turn_record.started(p, "peer_mail", run=run, env=env))
+        self.assertIsNone(turn_record.started(p, "peer_mail", run=run, env=dict(env, RA_CONV_ID=None)))
+        self.assertIsNone(turn_record.started(p, "followup", run=run, env=env))
+        base = ["sudo", "-n", "/usr/local/bin/ra-turn", "begin"]
+        self.assertEqual(seen, [base + ["peer_mail", "123", "42/0a1b2c3d/personal/claude"],
+                                base + ["peer_mail", "123"], base + ["followup", "123"]])
+
     def test_a_jobfail_turn_that_cannot_be_recorded_does_not_run(self):
         p = self.popen_cat()
         fail = mock.Mock(return_value=subprocess.CompletedProcess([], 1, "", "ra-turn: refused: nope\n"))
@@ -425,7 +455,7 @@ class BridgeRecordsTest(unittest.TestCase):
             p.communicate("hi")
         self.assertEqual(support.TURN_RECORDS, [("jobfail", p.pid)])
         self.assertEqual(before, [False])
-        with mock.patch.object(turn_record, "record", lambda kind, pid, run=None: "sudo: a password is required"):
+        with mock.patch.object(turn_record, "record", lambda kind, pid, run=None, origin=None: "sudo: a password is required"):
             with self.assertRaises(OSError) as cm:
                 accounts.start_chat("fake", "main", None, {"RA_TASK_KIND": "jobfail", "OUT": str(tmp)}, tmp)
         self.assertIn("couldn't record this read-only turn", str(cm.exception))

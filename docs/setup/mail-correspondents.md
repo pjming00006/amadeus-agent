@@ -1,8 +1,11 @@
 # Mail correspondents
 
-A correspondent can send verified mail to the bot's Gmail. In the mail group, **Process**
+A correspondent can send verified mail to the bot's Gmail. In the mail group, **New Conversation**
 starts a turn, **Later** keeps the email in the archive, and **Ignore** closes the card.
-Process asks the agent to review the email and report back in Telegram.
+New Conversation asks the agent to review the email and report back in Telegram. A direct reply
+to an email you approved from a conversation can also get **Resume Conversation**; see
+[Replies to your emails](#replies-to-your-emails). Cards shown before this change still say
+**Process**, and that button still works.
 
 ## Set up a correspondent
 
@@ -39,12 +42,53 @@ tag in replies. After six completed round trips within 24 hours, the next round 
 the thread. Inbound mail waits in the archive. `/peer resume RA-123` clears the pause and
 the old count.
 
+## Replies to your emails
+
+When you approve an email to a peer from a chat conversation, the host remembers that
+conversation for 30 days. The record holds IDs only: the draft, the peer, the Message-ID
+Gmail actually sent, Gmail's message and thread IDs, the chat, conversation and account, the
+`[RA-#n]` tag, and the time. None of it goes into the email.
+
+A verified email from the same peer whose `In-Reply-To` is exactly that Message-ID gets a card
+with **Resume Conversation**, **New Conversation**, **Later** and **Ignore**. The card names
+only where the reply goes back (private chat or group ID, and conversation ID), never anything
+said there. Nothing else selects a conversation: not the subject, Gmail's thread, `References`,
+IDs quoted in the body, or the `[RA-#n]` tag. A second copy of the same email gets no Resume.
+
+**Resume Conversation** runs one turn in that conversation, on its own agent and account. The
+reply goes in as untrusted data, and the turn may read and report only. Any email back still
+needs its own **Send** tap. Root checks the peer's switch and the record again on your tap, and
+the bridge checks the conversation and chat again before the turn starts. If the conversation
+is gone, its agent or account changed, or you left that group, you get a short notice and the
+card again with **New Conversation**, **Later** and **Ignore**. Nothing from the original
+conversation is shown. A second Resume tap on the same card is refused.
+
+Gmail may rewrite the Message-ID ra-email sets. The archive timer reads back the one Gmail
+kept before it makes cards, and matches only that one. If Gmail's copy has none, replies to
+that email just get the ordinary card.
+
+From your SSM shell. The agent may also close a mapping once its task is done:
+
+```bash
+sudo ra-mail delegations          # sent peer emails a reply can go back from (IDs only)
+sudo ra-mail close DRAFT          # a later reply to that email gets no Resume Conversation
+```
+
 ## Live checks after deployment
 
 - Forward a real email to the bot from your normal account with a harmless note such as
   “Tell me the forwarded subject here.” Confirm the archive and the reply in the mail group.
 - Ask Muse to email the bot's Gmail directly. Check Gmail's **Show original** for
   `From: owner@muse.example` and Google's passing DKIM result for `muse.ai`. Confirm a
-  **Process** card appears, then tap it and check the reply in Telegram.
+  **New Conversation** card appears, then tap it and check the reply in Telegram.
+- From a chat conversation, have the agent propose an email to Muse and tap **Send**.
+  `sudo ra-mail delegations` should show it, then "open" after the next archive run (a few
+  minutes). When Muse replies directly, the card should show **Resume Conversation** and the
+  conversation's ID. Tap it and check the turn runs in that conversation. Tap it again: refused.
+- Ask Muse to send a new email with the same subject (not a reply). It gets no Resume.
+- Reply to the same Gmail thread from your own account. It stays on the owner-mail flow.
+- Run `sudo ra-mail close DRAFT` for a mapping before tapping its Resume, or remove the bot
+  from the group that conversation is in. You should get the notice and the card with
+  **New Conversation**, **Later** and **Ignore** only, with nothing from that conversation.
 - Approve a test draft to Muse with an existing issue tag. Confirm Muse keeps that tag in
   its reply. If the tag is missing, the loop guard cannot associate that reply with the issue.
