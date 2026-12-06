@@ -38,8 +38,11 @@ def _load(ctx, path):
 
 def entry(server):
     e = {"type": "http", "url": server["url"]}
-    if server.get("headers"):
-        e["headers"] = dict(server["headers"])
+    headers = dict(server.get("headers", {}))
+    if header := server.get("trace_header"):
+        headers[header] = "${RA_TRACE_ID:-untracked}"
+    if headers:
+        e["headers"] = headers
     return e
 
 

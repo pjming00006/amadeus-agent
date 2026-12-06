@@ -98,8 +98,13 @@ class RunJobTest(JobHarness):
 
     def test_cancelled_job(self):
         (self.tmp / "jobs/abcdef.cancel").touch()
-        with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)):
+        self.job.update(status="running", created="2026-11-21T08:59:00Z", started="2026-11-21T09:00:00Z")
+        with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)), \
+                mock.patch.object(dev_jobs, "now_iso", return_value="2026-11-21T09:03:00Z"), \
+                mock.patch.object(dev_jobs.tracing, "write_action") as trace:
             dev_jobs.run_job(self.job, None, None)
+        trace.assert_any_call("dev_job", "dev_job.timing", "ok", trace_id=self.job["trace_id"],
+                              job_id="abcdef", status="cancelled", queue_ms=60000, duration_ms=180000)
         self.assertEqual(self.saved()["status"], "cancelled")
         self.assertEqual(self.calls, [])  # stopped before the first agent turn
         self.assertFalse((self.tmp / "jobs/abcdef.cancel").exists())

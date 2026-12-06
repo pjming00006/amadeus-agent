@@ -190,17 +190,17 @@ def check_url(url):
     return url
 
 
-def resolve_refusal(url):
-    """Resolve the URL's host the way the proxy will: why it's refused, or None (blocking: run in a thread)."""
+def resolve_navigation(url):
+    """Return (failure message, policy refusal) for the proxy's preflight lookup. Runs in a thread."""
     parts = urllib.parse.urlsplit(url)
     port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
     try:
         sandbox_net.resolve(parts.hostname, port)
     except PermissionError as e:
-        return f"{e} (only public websites can be opened)"
+        return f"{e} (only public websites can be opened)", True
     except (OSError, UnicodeError) as e:
-        return f"{parts.hostname}: can't resolve it ({e})"
-    return None
+        return f"{parts.hostname}: can't resolve it ({e})", False
+    return None, False
 
 
 def request_refusal(url, resource_type="document", is_navigation=False, method="GET"):

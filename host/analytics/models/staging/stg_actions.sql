@@ -5,8 +5,9 @@
 -- line there claiming to be an email.send (or any other root tool's family) or writer "root" counts
 -- nowhere. Rows without a parsable time, action or outcome are dropped too (turns/ is agent-writable:
 -- one bad line must not stop the marts from building).
--- counts_as_request: a root action or the agent's own side effect (tg-send, agent-tasks, ra-sandbox).
--- Housekeeping such as idle stop, GPU stop observation and memory backup doesn't count as a request.
+-- counts_as_request includes root actions, agent side effects (tg-send, agent-tasks, ra-sandbox), terminal
+-- job timing and scheduled refusals. Bridge and runner housekeeping alone does not count as a request, nor do
+-- idle stop, GPU stop observation and memory backup.
 -- meta stays JSON; the few keys the marts use get columns.
 {% set cols = trace_base_columns() -%}
 {%- do cols.update({'writer': 'VARCHAR', 'tool': 'VARCHAR', 'action': 'VARCHAR', 'outcome': 'VARCHAR',
@@ -31,7 +32,8 @@ select
   tool,
   action,
   split_part(action, '.', 1) as action_family,
-  (writer = 'root' and action not in ('power.idle_stop', 'gpu.refresh')) or split_part(action, '.', 1) in (
+  writer = 'agent' and action = 'bridge.scheduled' and outcome = 'refused' as is_scheduled_refusal,
+  (writer = 'root' and action not in ('power.idle_stop', 'gpu.refresh')) or action = 'dev_job.timing' or is_scheduled_refusal or split_part(action, '.', 1) in (
     {%- for f in agent_request_families() %}'{{ f }}'{{ ", " if not loop.last }}{% endfor -%}
   ) as counts_as_request,
   outcome,
