@@ -232,8 +232,13 @@ def metrics(days=7, today=None, con=None):
               "telegram_latency_p50_ms": lat["tg_p50"], "telegram_latency_p95_ms": lat["tg_p95"]})
     m["workloads"] = _rows(con, """
         select workload, count(*) as runs,
-            count_if(case when workload = 'dev_job' then job_status = 'done' else outcome = 'ok' end) as completed,
+            count(*) filter (where run_completed) as completed,
+            count(run_completed) as known_outcomes, count(*) - count(run_completed) as unknown_outcomes,
+            avg(run_completed::int) as completion_rate,
             count_if(used_fallback) as fallback_runs,
+            count_if(fallback_kind = 'automatic') as automatic_fallback_runs,
+            count_if(fallback_kind = 'manual') as manual_continuations,
+            count_if(fallback_kind = 'unlinked') as unlinked_fallback_runs,
             count_if(actions_refused > 0 or tool_denied > 0 or model_refusals > 0) as runs_with_refusals,
             count_if(missing_gateway_trace) as runs_missing_gateway,
             count_if(input_covered) as input_runs, count_if(output_covered) as output_runs,
@@ -339,7 +344,9 @@ def format_report(m, warnings=0):
                      f"{gateway['errors']} failed, {gateway['unmatched_calls']} without a matching request")
     labels = {"telegram": "Telegram runs", "scheduled": "Scheduled runs", "dev_job": "Dev jobs"}
     for w in m.get("workloads", []):
-        lines.append(f"**{labels[w['workload']]}:** {w['runs']} · p50/p95 wall ({w['timed_runs']}) "
+        lines.append(f"**{labels[w['workload']]}:** {w['runs']} · "
+                     f"{w['completed']}/{w['known_outcomes']} completed ({w['unknown_outcomes']} unknown) · "
+                     f"p50/p95 wall ({w['timed_runs']}) "
                      f"{secs(w['turn_wall_p50_ms'])} / {secs(w['turn_wall_p95_ms'])} · "
                      f"in ({w['input_runs']}) {tokens(w['input_p50'])} / {tokens(w['input_p95'])}, "
                      f"out ({w['output_runs']}) {tokens(w['output_p50'])} / {tokens(w['output_p95'])}")

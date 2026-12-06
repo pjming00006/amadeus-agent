@@ -701,11 +701,11 @@ def claim(job):
 
 
 def elapsed_ms(job, start, end):
-    try:
-        delta = datetime.fromisoformat(job[end]) - datetime.fromisoformat(job[start])
-    except (KeyError, TypeError, ValueError):
+    started = dev_job_cards.parse_time(job.get(start))
+    finished = dev_job_cards.parse_time(job.get(end))
+    if started is None or finished is None or finished < started:
         return None
-    return int(delta.total_seconds() * 1000) if delta.total_seconds() >= 0 else None
+    return int((finished - started).total_seconds() * 1000)
 
 
 def run_job(job, tg, default_chat):

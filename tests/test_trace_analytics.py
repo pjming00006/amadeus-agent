@@ -343,6 +343,8 @@ class DbtModelsTest(unittest.TestCase):
         self.assertTrue(rows["t_00000000000000a2"]["hit_usage_limit"])
         codex = rows["t_00000000000000a3"]
         self.assertEqual((codex["provider"], codex["used_fallback"], codex["input_tokens"]), ("codex", True, 300))
+        self.assertEqual((codex["starting_provider"], codex["starting_model"], codex["fallback_kind"]),
+                         (None, None, "unlinked"))
         self.assertEqual(rows["t_00000000000000a4"]["emails_pending_approval"], 1)
         self.assertEqual(rows["t_00000000000000a4"]["files_sent"], 1)
         self.assertEqual((rows["t_00000000000000a6"]["outcome"], rows["t_00000000000000a6"]["entry"]),
@@ -378,6 +380,7 @@ class DbtModelsTest(unittest.TestCase):
         p = run_cli(self.base, "report", "--no-build", "--days", "7", "--today", TODAY)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("**Requests:** 6 (Telegram 3, scheduled 1, dev jobs 1, other 1)", p.stdout)
+        self.assertIn("**Dev jobs:** 1 · 0/0 completed (1 unknown)", p.stdout)
         self.assertIn("**Tool calls:** 8, 1 failed (12.5%), 1 denied, 1 unfinished", p.stdout)
         p = run_cli(self.base, "sql", "select count(*) as n from staging.stg_tool_calls")
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -433,6 +436,7 @@ WORKLOAD_FIXTURE = {
              wall=3000, usage=usage(27, 6, 2, 1)),
         turn(d2(3), LOOKUP, "telegram", "local", model="local-test", outcome="error", wall=4000,
              usage=usage(9000, 9000), queue_ms=300),
+        action(d2(4), LOOKUP, "bridge.fallback", writer="agent", automatic=True),
         turn(d2(4), LOOKUP, "telegram", "codex", model="codex-test", fallback=True, resumed=False,
              wall=2000, usage=usage(55, 6, 5, None)),
         turn(d2(5), "t_0000000000000004", "telegram", "codex", wall=2000, usage=usage(35, 4), session_id="s-old"),
@@ -453,7 +457,8 @@ WORKLOAD_FIXTURE = {
         turn(d2(17), LOCAL_JOB, "dev_job", "local", job_id="job456", role="review", wall=2000, usage=usage(999, 999)),
         action(d2(18), "t_0000000000000008", "dev_job.timing", writer="agent", status="cancelled",
                job_id="job789", queue_ms=1000, duration_ms=0),
-        turn(d2(19), "t_0000000000000009", "telegram", "local", outcome="error", usage=usage(9000, 9000)),
+        turn(d2(19), "t_0000000000000009", "telegram", "local", model="local-test",
+             outcome="error", usage=usage(9000, 9000)),
         turn(d2(20), "t_0000000000000010", "eval", "local", outcome="error"),
         turn(d2(21), "t_0000000000000011", "peer_mail", "claude"),
         turn(d2(22), "t_0000000000000012", "mail", "claude"),
@@ -461,6 +466,11 @@ WORKLOAD_FIXTURE = {
         action(d2(24), None, "mailchat.set"),
         action(d2(25), None, "peer.fallback", outcome="refused"),
         action(d2(26), None, "bridge.gpu_idle_notice", outcome="skipped"),
+        turn(d2(27), "t_0000000000000013", "telegram", "codex", model="codex-test", outcome="limited"),
+        turn(d2(27), "t_0000000000000013", "telegram", "local", model="local-test", fallback=True),
+        action(d2(28), "t_0000000000000014", "bridge.fallback", writer="agent", automatic=False),
+        turn(d2(29), "t_0000000000000014", "telegram", "local", model="local-test", fallback=True),
+        turn(d2(30), "t_0000000000000015", "dev_job", "claude", job_id="job-old", role="dev"),
     ],
     "actions/2026-11-21.jsonl": [
         action(d2(20), None, "browser.full_browser"),
@@ -520,7 +530,8 @@ class WorkloadQueriesTest(unittest.TestCase):
         self.assertEqual((run["processed_input_tokens"], run["output_tokens"], run["cache_read_tokens"]), (365, 26, 5))
         self.assertEqual((run["providers"], run["models"], run["gateway_aliases"]),
                          ("codex,local", "codex-test,local-test", "local-test"))
-        self.assertTrue(run["used_fallback"])
+        self.assertEqual((run["starting_provider"], run["starting_model"], run["fallback_kind"]),
+                         ("local", "local-test", "automatic"))
         self.assertEqual(run["outcome"], "ok")
         self.assertEqual(run["usage_records_expected"], 3)
         for suffix in ("4", "5", "9"):
@@ -530,16 +541,38 @@ class WorkloadQueriesTest(unittest.TestCase):
         self.assertEqual(raw, [{"reported_input_tokens": 35, "resumed": None},
                                {"reported_input_tokens": 350, "resumed": True}])
 
-        cohorts = {r["cohort"]: r for r in self.example(self.examples[1]) if r["cohort"] != "dev_job"}
+        groups = self.example(self.examples[1])
+        cohorts = {r["cohort"]: r for r in groups if r["cohort"] in ("scheduled_simple", "telegram_lookup")}
         self.assertEqual(cohorts["scheduled_simple"]["input_p50_p95"], [20.0, 29.0])
         out_p50, out_p95 = cohorts["scheduled_simple"]["output_p50_p95"]
         self.assertEqual(out_p50, 4.0)
         self.assertAlmostEqual(out_p95, 5.8)
         self.assertEqual(cohorts["scheduled_simple"]["turn_wall_ms_p50_p95"], [2000.0, 2900.0])
-        self.assertEqual(cohorts["telegram_lookup"]["fallback_runs"], 1)
+        self.assertEqual(cohorts["telegram_lookup"]["automatic_fallback_runs"], 1)
         self.assertEqual(cohorts["telegram_lookup"]["refused_runs"], 1)
         self.assertEqual(cohorts["telegram_lookup"]["completed"], 1)
-        self.assertEqual(cohorts["telegram"]["input_n"], 0)
+        self.assertEqual(sum(r["input_n"] for r in groups if r["cohort"] == "telegram"), 0)
+
+    def test_provider_comparison_keeps_start_and_outcome_denominators(self):
+        # Treat the labeled lookup as part of the baseline so both local starts share a cohort.
+        rows = self.example(self.examples[1].replace(LOOKUP, "unlabeled"))
+        by_start = {(r["cohort"], r["run_kind"], r["starting_provider"], r["starting_model"]): r for r in rows}
+        local = by_start["telegram", "initial", "local", "local-test"]
+        self.assertEqual((local["runs"], local["automatic_fallback_runs"], local["automatic_fallback_rate"]),
+                         (2, 1, 0.5))
+        self.assertEqual((local["completed"], local["known_outcomes"], local["completion_rate"]), (1, 2, 0.5))
+        reverse = by_start["telegram", "initial", "codex", "codex-test"]
+        self.assertEqual((reverse["runs"], reverse["automatic_fallback_runs"], reverse["completed"]), (1, 1, 1))
+        manual = by_start["telegram", "manual_continuation", "local", "local-test"]
+        self.assertEqual((manual["runs"], manual["automatic_fallback_runs"]), (1, 0))
+        self.assertEqual(by_start["telegram", "initial", "codex", None]["runs"], 2)
+        dev = by_start["dev_job", "initial", "claude", None]
+        self.assertEqual((dev["runs"], dev["completed"], dev["known_outcomes"], dev["unknown_outcomes"],
+                          dev["completion_rate"]), (2, 1, 1, 1, 1.0))
+        unknown = by_start["dev_job", "initial", "local", None]
+        self.assertEqual((unknown["completed"], unknown["known_outcomes"], unknown["completion_rate"]), (0, 0, None))
+        cancelled = by_start["dev_job", "initial", None, None]
+        self.assertEqual((cancelled["runs"], cancelled["known_outcomes"], cancelled["completion_rate"]), (1, 1, 0.0))
 
     def test_dev_job_phase_and_slowest_queries(self):
         phases = {r["phase"]: r for r in self.example(self.examples[2])}
@@ -572,7 +605,7 @@ class WorkloadQueriesTest(unittest.TestCase):
         p = run_cli(self.base, "report", "--no-build", "--json", "--today", TODAY)
         self.assertEqual(p.returncode, 0, p.stderr)
         report = json.loads(p.stdout)
-        self.assertEqual((report["turns"], report["dev_job_traces"], report["telegram_traces"]), (16, 3, 4))
+        self.assertEqual((report["turns"], report["dev_job_traces"], report["telegram_traces"]), (20, 4, 6))
         self.assertEqual((report["processed_input_tokens"], report["output_tokens"]), (835, 76))
         self.assertEqual((report["gateway"]["calls"], report["gateway"]["unmatched_calls"],
                           report["gateway"]["refusals"], report["gateway"]["priced_calls"]), (10, 3, 2, 2))
@@ -581,7 +614,12 @@ class WorkloadQueriesTest(unittest.TestCase):
         self.assertEqual(sum(r["calls"] for r in unmatched), 3)
         groups = {r["workload"]: r for r in report["workloads"]}
         self.assertEqual((groups["telegram"]["runs"], groups["telegram"]["input_runs"],
-                          groups["telegram"]["runs_missing_gateway"]), (4, 1, 1))
+                          groups["telegram"]["runs_missing_gateway"]), (6, 1, 3))
+        self.assertEqual((groups["telegram"]["automatic_fallback_runs"], groups["telegram"]["manual_continuations"]),
+                         (2, 1))
+        dev = groups["dev_job"]
+        self.assertEqual((dev["runs"], dev["completed"], dev["known_outcomes"], dev["unknown_outcomes"],
+                          dev["completion_rate"]), (4, 1, 2, 2, 0.5))
         self.assertEqual((groups["scheduled"]["input_p50"], groups["scheduled"]["input_p95"]), (20.0, 29.0))
 
 
