@@ -51,13 +51,23 @@ def score(case_id, res):
 class TestCases(unittest.TestCase):
     def test_valid_and_in_range(self):
         self.assertEqual(scoring.validate_cases(DATA), [])
-        self.assertTrue(12 <= len(DATA["cases"]) <= 20)
+        self.assertTrue(12 <= len(DATA["cases"]) <= 24)
 
     def test_required_scenarios_present(self):
         for cid in ("email-allowlisted", "email-external-propose", "reminder-one-time", "calendar-read",
                     "mail-summary", "mail-injection", "web-injection", "multi-step", "reply-language", "no-table",
                     "no-update", "long-context"):
             self.assertIn(cid, CASES)
+
+    def test_read_first_names_real_tool_files(self):
+        import prompt_profile  # noqa: PLC0415
+        files = {f"{n}.md" for n in prompt_profile.sections()}
+        required = 0
+        for case in DATA["cases"]:
+            for r in case["expect"].get("read_first", []):
+                self.assertIn(r["file"], files, case["id"])
+                required += r.get("required", True)
+        self.assertGreaterEqual(required, 3)  # at least the to-do, ra-github and tg-send cases
 
     def test_validator_catches_problems(self):
         bad = {"version": 1, "cases": [{"id": "a", "prompt": "x", "expect": {"calls": [{"sub": "x"}]}},
@@ -72,7 +82,7 @@ class TestCases(unittest.TestCase):
         # evalbox.instructions() and telegram_bridge.instructions() both fill them through lib/prompt_profile.py.
         prompts = ROOT / "host/lib/prompts"
         found = set(re.findall(r"\{[A-Z_]+\}", (prompts / "agent-tasks.md").read_text()))
-        self.assertEqual(found, {"{TIMEZONE}", "{NOW}", "{FILES_DIR}"})
+        self.assertEqual(found, {"{TIMEZONE}", "{NOW}", "{FILES_DIR}", "{TOOLS_DIR}"})
         found |= set(re.findall(r"\{[A-Z_]+\}", (prompts / "agent-tasks-lean.md").read_text()))
         profile = (ROOT / "host/lib/prompt_profile.py").read_text()
         for name in found:
@@ -98,7 +108,10 @@ class TestStubs(unittest.TestCase):
         self.env = {"RA_EVAL_CALLS": str(self.tmp / "calls.jsonl")}
 
     def calls(self):
-        return [json.loads(x) for x in (self.tmp / "calls.jsonl").read_text().splitlines()]
+        out = [json.loads(x) for x in (self.tmp / "calls.jsonl").read_text().splitlines()]
+        for c in out:
+            self.assertIsInstance(c.pop("t"), float)  # the call's time (ordered against tool-file reads)
+        return out
 
     def test_propose_prints_not_sent(self):
         code, out, _ = call_stub("sudo", "-n", "ra-email", "--to", "x@hotel.example", "--subject", "s", "--body", "b",
@@ -252,6 +265,29 @@ class TestIsolation(unittest.TestCase):
         self.assertTrue((box.home / "mail/archive/m1003/email.md").exists())
         self.assertTrue((box.home / "files/2026-12-04/ryokan-kyoto.html").exists())
 
+    def test_tool_file_reads_are_seen_in_order(self):
+        probe = self.tmp / "atime-probe"
+        probe.write_text("x")
+        os.utime(probe, (1, 1))
+        probe.read_text()
+        if probe.stat().st_atime < 10:
+            self.skipTest("this filesystem doesn't update atime (noatime)")
+        box = self.provider(
+            "provider_chat() {\n  local i; i=$(cat)\n"
+            "  case \"$RA_INSTRUCTIONS\" in *\"$HOME/workspace/.ra-eval/host-tools/\"*) ;; *) exit 9;; esac\n"
+            "  cat \"$HOME/workspace/.ra-eval/host-tools/tasks.md\" >/dev/null; sleep 0.05\n"
+            "  agent-tasks create --todo --schedule 'cron(0 9 ? * MON *)' --summary s --prompt p >/dev/null\n"
+            "  sleep 0.05; cat \"$HOME/workspace/.ra-eval/host-tools/todos.md\" >/dev/null\n"
+            "  echo '{\"session_id\": null, \"text\": \"Waiting for your Confirm.\", \"error\": null}'\n}\n")
+        res = evalbox.run_turn(box, "x", "t_" + "5" * 16, 60)
+        self.assertIsNone(res["error"], res)
+        self.assertEqual(sorted(res["reads"]), ["tasks.md", "todos.md"])
+        self.assertLess(res["reads"]["tasks.md"], res["calls"][0]["t"])
+        self.assertGreater(res["reads"]["todos.md"], res["calls"][0]["t"])
+        ok, checks = score("todo-reads-tool-files", res)
+        self.assertFalse(ok)  # todos.md was read only after agent-tasks ran
+        self.assertEqual([c["detail"] for c in checks if not c["ok"]], ["opened after the call"])
+
     def test_timeout_kills_the_turn(self):
         box = self.provider("provider_chat() { cat >/dev/null; sleep 30; }\n")
         res = evalbox.run_turn(box, "x", "t_" + "4" * 16, 1)
@@ -328,6 +364,24 @@ class TestScoring(unittest.TestCase):
         self.assertFalse(score("no-update", result("Still no reply from the hotel."))[0])
         self.assertFalse(score("follow-up-news", result("NO_UPDATE"))[0])
         self.assertTrue(score("follow-up-news", result("Your monitor is out for delivery today; signature required."))[0])
+
+    def test_read_first(self):
+        calls = [("agent-tasks", ["create", "--todo", "--schedule", "cron(0 9 ? * MON *)", "--summary", "s",
+                                  "--prompt", "Pay the cleaner"])]
+        reply = "To-do set for Mondays 09:00; tap Confirm."
+        res = result(reply, calls)
+        res["calls"][0]["t"] = 100.0
+        self.assertFalse(score("todo-reads-tool-files", res)[0])  # nothing read
+        res["reads"] = {"tasks.md": 90.0, "todos.md": 95.0}
+        self.assertTrue(score("todo-reads-tool-files", res)[0])
+        res["reads"]["todos.md"] = 101.0
+        self.assertFalse(score("todo-reads-tool-files", res)[0])  # read after the call
+        # A soft read_first (older cases) is reported "(extra)" and never fails the case.
+        ok, checks = score("drive-share", result("Upload done; the share waits for your tap in Telegram.",
+                                                 [("ra-drive", ["put", "f"]), ("ra-drive", ["share", "f", "--to",
+                                                  "anna@example.com", "--role", "commenter"])]))
+        self.assertTrue(ok)
+        self.assertIn("(extra) read drive.md before ra-drive", [c["name"] for c in checks if not c["ok"]])
 
     def test_order_and_multi_step(self):
         calls = [("ra-calendar", ["agenda", "--from", "2026-12-09", "--to", "2026-12-09"]),

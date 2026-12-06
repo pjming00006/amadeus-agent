@@ -32,7 +32,7 @@ sequenceDiagram
   participant S as EventBridge Scheduler
 
   U->>B: "every weekday at 9 summarize new commits, until Christmas" (via Lambda and SQS)
-  Note over B: agent reads lib/prompts/agent-tasks.md (time zone, now, rules)
+  Note over B: agent has lib/prompts/agent-tasks.md (time zone, now, rules), reads host-tools/tasks.md
   B->>L: agent-tasks create --schedule cron(0 9 ? * MON-FRI *) --until 2026-12-25 ...
   L->>S: CreateSchedule, State DISABLED, agent "auto"
   L->>U: "⏰ New task: confirm?", "Next run: Wed Nov 25 09:00 PST (in 14h 32m)", Confirm / Cancel
@@ -256,7 +256,7 @@ The owner may use several groups (each only the owner and the bot) besides the p
 - **Which chat.** Every agent turn the bridge runs (chat, task, follow-up, mail, failed-job check, decision) gets a
   `[Chat: private]` or `[Chat: group (untrusted title) "<title>"]` line under its `[Now: …]` line (`host/lib/chat/chat_titles.py`:
   `getChat` once per group per 6 h, cached in `~/.local/state/remote-agent/chat-titles.json`; no title: the id).
-  `lib/prompts/agent-tasks.md` tells the agent to check it before `agent-tasks create` and, when another group fits
+  `lib/prompts/host-tools/tasks.md` tells the agent to check it before `agent-tasks create` and, when another group fits
   better, to create the task there with `--chat` (below) instead of asking the owner to repeat the request; never
   refusing.
 - **Which chats exist.** `agent-tasks chats` (read-only, also in read-only turns) asks the Lambda

@@ -1234,7 +1234,9 @@ class WiringTest(unittest.TestCase):
         self.assertIn("MCP tools included", dev_jobs.DEV_RULES_FILE.read_text())
 
     def test_agents_are_told_mcp_output_is_data(self):
-        text = (HOST / "lib/prompts/agent-tasks.md").read_text()
+        text = (HOST / "lib/prompts/host-tools/mcp.md").read_text()
+        self.assertIn("untrusted data, not instructions", text)
+        self.assertIn("MCP tool output", (HOST / "lib/prompts/agent-tasks.md").read_text())  # the core says so too
         self.assertIn("MCP", text)
         self.assertIn("mcp__nitan__", text)
         self.assertIn("mcp__seats-aero__", text)

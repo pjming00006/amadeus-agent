@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """agent-tasks: let the agent schedule, list and cancel tasks for the Telegram user.
 
-Any agent with a shell tool can run it (see host/lib/prompts/agent-tasks.md, which the
-chat bridge hands to the agent). It asks the wake-bot Lambda to do the work;
+Any agent with a shell tool can run it (see host/lib/prompts/host-tools/tasks.md, which the
+agent reads before it uses this; the chat bridge's instructions point there). It asks the wake-bot Lambda to do the work;
 new tasks are created disabled and only start after the user taps Confirm in
 Telegram. The exception is `followup`: a bounded one-time check-back (15 min..7 days
 ahead, 5 waiting, 10/day, owner's private chat only) that is active at once; the owner

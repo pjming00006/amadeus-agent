@@ -5,7 +5,8 @@ The eval sandbox (evalbox.py) puts one small wrapper per tool name first on PATH
 agent-tasks, agent-dev, tg-send, activity, deploy-logs, agentctl); each runs `python3 -I stub.py NAME ARGS...`.
 A stub never sends, shares, schedules, changes or approves anything and never talks to AWS, Google, GitHub or
 Telegram. It:
-  1. appends {"tool", "args", "via_sudo"} to $RA_EVAL_CALLS (one JSON line; args only, no environment),
+  1. appends {"tool", "args", "via_sudo", "t"} to $RA_EVAL_CALLS (one JSON line; args only, no environment; t: the
+     wall-clock time, to order calls against the host tool files the turn read, evalbox.py read_tools()),
   2. prints what the real tool would print for that call (the "NOT sent yet ... waiting" texts, a task's
      next run, the fixture calendar and mail), so the model sees a realistic result.
 `sudo X` with X not a root tool is refused, as the host's sudoers would.
@@ -21,6 +22,7 @@ import os
 import pathlib
 import re
 import sys
+import time
 import zoneinfo
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -64,7 +66,7 @@ def record(tool, args, via_sudo):
         return
     try:
         with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"tool": tool, "args": list(args), "via_sudo": via_sudo}) + "\n")
+            f.write(json.dumps({"tool": tool, "args": list(args), "via_sudo": via_sudo, "t": time.time()}) + "\n")
     except OSError as e:
         print(f"(eval stub: couldn't record the call: {e})", file=sys.stderr)
 
@@ -96,7 +98,7 @@ def positional(args):
     switch)."""
     switches = {"--propose", "--html", "--json", "--brief", "--wait", "--all", "--mark-read", "--attachments",
                 "--convert", "--list-recipients", "--list-pending", "--sendas-status", "--force", "--cancel",
-                "--shared", "--notify-agent", "--verbose", "--help", "-h"}
+                "--shared", "--notify-agent", "--verbose", "--help", "-h", "--todo"}
     out, skip = [], False
     for a in args:
         if skip:
@@ -371,7 +373,7 @@ def agent_tasks(args):
         rel = f"in {mins // 60} h {mins % 60} min" if mins >= 60 else f"in {mins} min"
         next_run = f"{nxt:%a %b} {nxt.day} {nxt:%H:%M} {nxt.tzname()} ({rel})"
     tid = "t" + short_id("task", *args)[:5]
-    out = {"ok": True, "id": tid, "kind": verb if verb == "followup" else "task",
+    out = {"ok": True, "id": tid, "kind": verb if verb == "followup" else "todo" if "--todo" in args else "task",
            "state": "active (the owner was told and can cancel it)" if verb == "followup"
            else "pending (waiting for the owner's Confirm in Telegram)",
            "schedule": expr, "timezone": str(tz()), "summary": value(args, "--summary") or value(args, "--reason"),
