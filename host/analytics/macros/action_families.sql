@@ -7,7 +7,7 @@
   actions/. tests/test_trace_analytics.py checks this list against the code's write_action calls.
 #}
 {% macro agent_action_families() %}
-  {{ return(['tg', 'tasks', 'chats', 'devchat', 'overview', 'chat', 'bridge', 'elsewhere', 'decision',
+  {{ return(['tg', 'tasks', 'chats', 'devchat', 'mailchat', 'peer', 'overview', 'chat', 'bridge', 'elsewhere', 'decision',
              'dev_job', 'pr_validate', 'pr_sync', 'git', 'site_ladder']) }}
 {% endmacro %}
 

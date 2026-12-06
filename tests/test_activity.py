@@ -332,6 +332,7 @@ SAMPLES = {
     "deploy": f"deploy:{'a' * 40}:{'A' * 12}",
     "email": f"email:s:{'a' * 12}:{'b' * 32}",
     "sendas": "sendas:me",
+    "peer": f"peer:p:{'a' * 12}:{'b' * 32}",
     "drive": f"drive:s:{'a' * 12}:{'b' * 32}",
     "app": f"app:a:{'a' * 12}:{'b' * 32}",
     "calendar": f"calendar:a:{'a' * 12}:{'b' * 32}",
@@ -392,6 +393,16 @@ class PushTest(LambdaBase):
 
 
 class CallbackTest(LambdaBase):
+    def test_refused_peer_tap_reaches_bridge_trace(self):
+        from chat import chat_decisions
+
+        h.handle_callback_query(tap(SAMPLES["peer"]), {"x-telegram-bot-api-secret-token": "s"})
+        (body,) = self.pushed
+        with mock.patch.object(chat_decisions.tracing, "write_action") as traced:
+            chat_decisions.receive(mock.Mock(owner=OWNER), body)
+        self.assertEqual(traced.call_args.args[:3], ("bridge", "peer.tap", "refused"))
+        self.assertEqual(traced.call_args.kwargs["button"], "process")
+
     def test_every_prefix_has_a_sample(self):
         self.assertEqual(set(SAMPLES), set(h.CALLBACKS))
 
@@ -587,7 +598,26 @@ class BridgeCommandTest(LambdaBase):
             msg["reply_to_message"] = {"message_id": 3, "from": {"id": 1, "is_bot": True}, "text": "earlier"}
         with mock.patch.object(h, "matches_secret", lambda *a: True), mock.patch.object(h, "check_webhook_once",
                                                                                          lambda: None):
-            return h.handle_telegram({"body": json.dumps({"message": msg})}, {})
+            return h.handle_telegram({"body": json.dumps({"update_id": 10, "message": msg})}, {})
+
+    def test_mail_commands_record_only_metadata(self):
+        import email_approval
+
+        with mock.patch.object(email_approval, "approval_key", lambda: support.SIGN_KEY):
+            self.send("/mailchat here")
+            self.send("/mailchat off")
+            self.send("/peer off muse")
+        self.assertEqual([(e["source"], e["action"], e["outcome"]) for e in self.events()],
+                         [("chat", "mailchat", "started"), ("chat", "mailchat", "started"),
+                          ("peer", "off", "started")])
+
+    def test_mailchat_carries_the_update_id_for_ordering(self):
+        queued = []
+        with mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)):
+            self.send("/mailchat off")
+            self.send("/new hello")
+        self.assertEqual((queued[0]["update_id"], queued[0]["date"]), (10, 0))
+        self.assertNotIn("update_id", queued[1], "only /mailchat needs it")
 
     def test_state_changing_commands(self):
         queued = []

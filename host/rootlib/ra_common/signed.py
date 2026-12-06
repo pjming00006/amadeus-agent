@@ -66,6 +66,8 @@ def refuse_for(kind, action, what):
     (a task action, or "job"; what: how the refusal names it)."""
     if kind in turn.READ_ONLY:
         raise Refused(f"{turn.WHY[kind]}: {what} is not allowed here. Suggest it to the owner instead")
+    if kind == "peer_mail" and action in (*NO_CHAIN_ACTIONS, "job"):
+        raise Refused("correspondent mail can only propose a new task for the owner to confirm")
     if kind == "followup" and action in NO_CHAIN_ACTIONS:
         raise Refused(NO_CHAIN)
 

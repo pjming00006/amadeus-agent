@@ -58,6 +58,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [Reading forwarded email (ra-mail)](docs/setup/mail.md#reading-forwarded-email-ra-mail)
     - [Archive and notes (automatic)](docs/setup/mail.md#archive-and-notes-automatic)
     - [One-time setup (after Email (Gmail) is set up and this change is deployed)](docs/setup/mail.md#one-time-setup-after-email-gmail-is-set-up-and-this-change-is-deployed)
+  - [Mail correspondents](docs/setup/mail-correspondents.md#mail-correspondents)
   - [Google Drive (ra-drive)](docs/setup/drive.md#google-drive-ra-drive)
     - [One-time setup (after Email (Gmail) is set up and this change is deployed)](docs/setup/drive.md#one-time-setup-after-email-gmail-is-set-up-and-this-change-is-deployed)
   - [Google Calendar (ra-calendar)](docs/setup/calendar.md#google-calendar-ra-calendar)

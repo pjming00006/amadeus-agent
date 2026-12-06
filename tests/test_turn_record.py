@@ -235,8 +235,10 @@ class BeginTest(unittest.TestCase):
     def test_the_ra_turn_tool(self):
         rt = support.load_tool("ra-turn")
         env = dict(os.environ, SUDO_UID=str(os.geteuid()), SUDO_GID=str(os.getegid()))
+        # PID 1 can share the test runner's service cgroup in a sandbox.
         with mock.patch.object(turn, "TURNS_DIR", self.turns), mock.patch.object(rt.files, "is_root", lambda: True), \
                 mock.patch.object(turn, "bridge_main_pid", os.getpid), \
+                mock.patch.object(turn, "proc_cgroup", return_value=None), \
                 mock.patch.object(turn, "sudo_caller", lambda pid=None, proc=None: os.getpid()), \
                 mock.patch.dict(os.environ, env), mock.patch("sys.stdout", io.StringIO()) as out, \
                 mock.patch("sys.stderr", io.StringIO()):

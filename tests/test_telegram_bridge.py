@@ -488,9 +488,8 @@ class RunAgentTest(unittest.TestCase):
         self.assertEqual(rest, "remind me at 8:30pm")
 
     def test_now_line_stays_out_of_history_and_replies(self):
-        for k, v in {"chat_agents": lambda: ["fake"], "default_agent": lambda: "fake"}.items():
-            self.addCleanup(setattr, tb, k, getattr(tb, k))
-            setattr(tb, k, v)
+        self.patch(chat_agents=lambda: ["fake"], default_agent=lambda: "fake",
+                   STATE_FILE=self.tmp / "chats.json")
         tg, state = FakeTelegram(), {}
         for text in ("one", "two"):
             tb.handle(tg, {USER}, state, {"chat_id": 1, "user_id": USER, "text": text})

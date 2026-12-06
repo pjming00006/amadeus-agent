@@ -503,6 +503,39 @@ class PushTest(Base):
         self.assertNotIn("20:40", json.dumps(pushes), "no subjects in traces")
         self.assertEqual([e["outcome"] for e in catch_ups], ["ok"])
 
+    def peer_tap(self, outcome="refused", ago=30):
+        return activity_event.make("peer", "process", outcome, "a1b2c3d4e5f6", "owner", "",
+                                   {"tap": True}, at(self.now - ago))
+
+    def test_a_refused_peer_tap_whose_push_was_lost_is_traced_from_the_log(self):
+        """The Lambda refused the tap (root never sees it) and its push never arrived (queue down, or the
+        message expired while the host was off): the bucket read writes the bridge's peer.tap event once."""
+        tap = self.peer_tap()
+        refusal = activity_event.make("chat", "mailchat", "refused", None, "owner", "", {"reason": "not_owner"},
+                                      at(self.now - 20))
+        traces = self.tmp / "traces"
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(traces)}), \
+                mock.patch.object(cd, "s3_client", lambda: FakeS3([tap, refusal])):
+            self.tick(remote=True)
+            self.tick(60, remote=True)  # the overlap re-reads both: still one event each
+            self.push(tap, 1)  # a late duplicate push
+            taps, refusals = self.traced("peer.tap"), self.traced("mailchat.command")
+        self.assertEqual([(e["outcome"], e["meta"]) for e in taps],
+                         [("refused", {"button": "process", "request_id": "a1b2c3d4e5f6"})])
+        self.assertEqual([(e["outcome"], e["reason"]) for e in refusals], [("refused", "not_owner")])
+        self.assertNotIn("reactions", self.group)
+        self.assertNotIn("reactions", self.chat)
+
+    def test_a_pushed_peer_tap_is_not_traced_again_by_the_poll(self):
+        tap = self.peer_tap("approved")
+        traces = self.tmp / "traces"
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(traces)}):
+            self.push(tap, 1)
+            with mock.patch.object(cd, "s3_client", lambda: FakeS3([tap])):
+                self.tick(remote=True)
+            taps = self.traced("peer.tap")
+        self.assertEqual([e["outcome"] for e in taps], ["ok"])
+
     def test_malformed_or_unread_sources_are_dropped(self):
         forged = dict(self.confirm, outcome="maybe")
         email = activity_event.make("email", "send", "approved", "d1", "owner", "", None, at(self.now))

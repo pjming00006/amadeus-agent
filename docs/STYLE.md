@@ -141,8 +141,9 @@ Features:
   group, a task result sent there because its chat is gone)
 - 📎 file from the owner saved
 - 📧 email approval preview, ✉️ email sender setting (`/sendas`)
-- 📨 a turn started by a forwarded email with the owner's note, or by the owner's own email to the bot
-  (`📨 Email from you`; its reply and conversation title)
+- 📨 mail routing, correspondent cards and mail-started turns (`📨 Email from you` for the owner's own
+  email, `📨 Correspondent email` for one processed by the owner)
+- 📥 a message archived by the mail timer
 - 🔔 a turn started by the owner's decision on a request the agent asked to hear about (`--notify-agent`)
 - 📁 Google Drive share request
 - 📅 Google Calendar change request (`ra-calendar`: add, move or delete an event)

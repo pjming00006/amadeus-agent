@@ -137,6 +137,7 @@ host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task or f
 host/lib/chat/mail_turns.py      forwarded email with an owner's note (or the owner's own email) -> one task-like bridge
                             turn: reads ra-mail's spool (/srv/agent/mail-turns, root:agent), done-state, prompt from
                             lib/prompts/mail-turn.md; also sends ra-mail's "❌ Email refused" heads-ups (.notice.json)
+host/lib/peer_keyboard.py   correspondent card labels and callback letters, included in the wake-bot zip
 host/lib/devjobs/job_failures.py    failed dev job -> one read-only investigation turn: worker spools the job id, the bridge
                             checks the job record, resumes the queuing conversation (job["origin"], RA_CONV_ID) or a
                             fresh one; prompt lib/prompts/job-failure.md (job data in an untrusted block, fresh tag per run);
@@ -228,7 +229,9 @@ host/bin/ra-mail            root-owned copy in /usr/local/bin: agent may sudo it
                             request function; attachments written as the caller to ~/mail/<id>/); `ra-mail archive`
                             (root only, systemd/remote-agent-mail-archive.timer: every 2 min + after boot) archives
                             them as the agent to ~/mail/archive/ and spools noted ones (and refusal heads-ups) for
-                            lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content)
+                            lib/chat/mail_turns.py; `ra-mail refused`: refused ids, dates, fixed reasons (no content).
+                            Registered peers use root-owned rules in ra_common/correspondents.py, owner-signed
+                            taps in wake-bot email_approval.py and /mailchat routing in lib/chat/mail_turns.py.
 host/bin/ra-drive           root-owned copy in /usr/local/bin: agent may sudo it (the bot account's Google Drive:
                             ls/find/info/get/put/mkdir/mv/copy/trash; own drive token; never deletes; every
                             share/link only via a Lambda-signed Telegram approval; append-only drive.log)
