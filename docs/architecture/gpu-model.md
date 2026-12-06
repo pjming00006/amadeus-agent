@@ -26,7 +26,7 @@ launch instances, create roles or open inbound ports).
   public subnet there (`10.42.1.0/24`, same route table, free) for when the type isn't offered in the host's
   zone. Auto-assigned public IPv4 for outbound traffic only. No NAT gateway, load balancer or Elastic IP.
 - **Security group:** inbound only the model port (`gpu_model_port`, default 8000) from the host's security
-  group; all outbound. No SSH: admin access is SSM Session Manager.
+  group. The box's proxy checks the key on every path. vLLM listens on loopback. Admin access uses SSM.
 - **Role:** `AmazonSSMManagedInstanceCore`, plus a Deny on reading any SSM parameter outside
   `/remote-agent/gpu-model/*` (the box runs third-party code; same cap as the host role). No KMS decrypt.
 - **Host config:** the SSM parameter `/remote-agent/gpu-model/host` holds `instance_id`, `private_ip`,
@@ -58,19 +58,19 @@ flowchart LR
   stopunit["remote-agent-gpu-stop.service<br/>(ExecStop at power-off)"] -->|"ra-gpu stop --host-shutdown"| ragpu
   ragpu["ra-gpu (root)<br/>signs with approval.key"] -->|"invoke gpu_request (signed)"| lambda["wake-bot Lambda<br/>src/gpu.py"]
   lambda -->|"Describe/Start/StopInstances<br/>(this box only)"| box["GPU box"]
-  ragpu -->|"GET /health (no auth)"| box
+  ragpu -->|"GET /health with GPU key"| box
 ```
 
 - **`sudo ra-gpu status [--json|--brief]`:** the box's state in the owner's words: `stopped`, `stopping`,
   `starting` (EC2 pending, or running without a healthy vLLM for up to 15 minutes after a start), `running`
   (running, vLLM still not answering after that), `healthy` (vLLM's `/health` answers 200). Plus uptime,
-  today's running hours against the box's 4 h daily cap and the estimated cost today at $0.805/h. No box (the
+  running hours in the past 24 h against the 4 h cap and the estimated cost at $0.805/h. No box (the
   SSM parameter `/<name>/gpu-model/host` is missing): "not set up", and `--brief` prints nothing.
 - **`sudo ra-gpu start [--wait] [--timeout MIN]`:** a stopped box is started; a pending or running one isn't
   touched. `--wait` polls `/health` every 10 s (EC2's state every minute, so a box that stops itself ends the
   wait early) for up to 8 minutes (`--timeout`, at most 30), with a progress line every 30 s. Refused: in a
   read-only turn (a failed job's investigation) or from a process detached from its turn (root signs no start
-  for them: `ra_common/signed.py` `sign_gpu`), once today's hours reach the daily cap, after 12 starts in 24
+  for them: `ra_common/signed.py` `sign_gpu`), once the past 24 h reaches the runtime cap, after 12 starts in 24
   hours, and while the box is still stopping. A timeout doesn't stop the box (it stops itself when idle).
 - **`sudo ra-gpu stop`:** stops it now. Always allowed.
 - **The signed request:** `{"v", "action", "via", "exp", "nonce", "sig"}`, HMAC-SHA256 with the shared approval
@@ -78,15 +78,14 @@ flowchart LR
   read) in its own domain `ra-gpu-request/v1`, valid 5 minutes. ra-gpu signs and invokes in one root process,
   so the agent never holds a signed request to replay. The Lambda (`{"gpu_request": ...}`, `src/gpu.py`)
   checks it before any EC2 call and acts only on `GPU_INSTANCE_ID` (empty when the box is off).
-- **Hours today:** EC2 only reports the latest start (`LaunchTime`) and, once stopped, when
+- **Runtime ledger:** EC2 only reports the latest start (`LaunchTime`) and, once stopped, when
   (`StateTransitionReason`). ra-gpu keeps the runs it saw in `/srv/agent/secrets/gpu-model/runs.json` (root
   only); `agentctl idle-check` runs `ra-gpu refresh` every 5 minutes while a run is open (no AWS call
   otherwise), so a stop the box did itself is noted. A run without an EC2 stop time ends when it was last seen
-  running and is shown as "about". A start and stop between two looks (e.g. from the laptop) isn't counted. The
-  day is the owner's time zone, like the box's `CAP_TIMEZONE`; 4 h is the box's default `DAILY_CAP_HOURS` (an
-  override in the box's `settings.local.env` isn't seen here). The box enforces the cap; this is the view of it.
-- **Where it shows:** `/host` and `agentctl status` add one line when the box exists (`GPU box: stopped · today
-  0.5 h of the 4 h daily cap · ~$0.40 at $0.805/h`), from `sudo -n ra-gpu status --brief`.
+  running and is shown as "about". A start and stop between two looks can only be counted by the box.
+  The host clips observed runs to the trailing 24 h and uses the box's default 4 h cap.
+- **Where it shows:** `/host` and `agentctl status` show `GPU box: stopped · past 24 h: 0.5 h of the 4 h daily cap
+  · ~$0.40 at $0.805/h` from `sudo -n ra-gpu status --brief`.
 - **Stop with the host:** [power.md](power.md) (`remote-agent-gpu-stop.service`).
 - **Tracing and activity:** one root action event per run (`gpu.status`; `gpu.start` with `from_state`,
   `started`, `result`, `waited_s`; `gpu.stop`; `gpu.refresh` when it closed a run), metadata only, under the

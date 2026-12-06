@@ -11,8 +11,9 @@ Nothing here starts the box or spends money by itself.
 
 ```mermaid
 flowchart LR
-  gw["host: model gateway<br/>(later PR)"] -->|"HTTP :8000, Bearer key<br/>(security group: host only)"| vllm
+  gw["host: model gateway"] -->|"HTTP :8000, Bearer key<br/>(security group: host only)"| nginx
   subgraph box["GPU box (g6.xlarge, Ubuntu 24.04)"]
+    nginx["nginx.service<br/>auth on every path"] -->|"127.0.0.1:18000"| vllm
     vllm["gpu-model-vllm.service<br/>vLLM OpenAI-compatible API"]
     idle["gpu-model-idle.timer (1 min)<br/>gpu_idle.py"] -->|"/metrics"| vllm
     idle -->|"idle or daily cap"| off["systemctl poweroff<br/>(= instance stop)"]
@@ -88,7 +89,7 @@ start is forgotten, so fp8 is tried again), the model, the systemd units.
 
 - `gpu-model-vllm.service` starts at boot as the `vllm` user (`ProtectSystem=strict`, `ProtectHome`,
   `NoNewPrivileges`; writes only `/var/lib/gpu-model/vllm` for caches). `vllm-serve.sh` runs `vllm serve`
-  on `0.0.0.0:MODEL_PORT`. The security group (Terraform) lets only the host in.
+  on `127.0.0.1:18000`. The security group lets the host reach Nginx on `MODEL_PORT`.
 - **KV cache plan** (`kv_plan.py`, state in `/var/lib/gpu-model/vllm/kv-state.json`): before each start it
   picks `KV_CACHE_DTYPE` and `MAX_MODEL_LEN`. With `fp8` it starts with `auto` and `FALLBACK_MAX_MODEL_LEN`
   instead (never above `MAX_MODEL_LEN`), with one journal line saying why, when FlashInfer's prebuilt kernels
@@ -99,10 +100,11 @@ start is forgotten, so fp8 is tried again), the model, the systemd units.
   `push.sh <id> status` shows the KV cache type and length vLLM runs with, and the fallback reason.
 - **API key:** 32 random bytes in `/etc/gpu-model/api-key` (root, 0600), made once by setup. systemd hands it
   to the service with `LoadCredential`, and it reaches vLLM as `VLLM_API_KEY`, never on a command line.
-  Every `/v1/*` call needs `Authorization: Bearer <key>`. `make gpu-key` (laptop) hands it to the host's gateway
-  sealed ([GPU model box setup](../setup/gpu-model.md#give-the-gateway-the-key)).
-- **No auth on purpose:** `/health` (200 once the model is loaded) and `/metrics` (Prometheus). They show no
-  request content.
+  Nginx checks `Authorization: Bearer <key>` on every path and method before forwarding. Its root-only
+  site config uses the same key. This covers paths such as `/invocations` and `/tokenize` that the pinned
+  vLLM version leaves unauthenticated. [vLLM 0.34.0 security](https://docs.vllm.ai/en/v0.34.0/usage/security/)
+- `make gpu-key` sends the key sealed to the host for the gateway and `ra-gpu`'s authenticated health probe.
+  The box's own health and metrics probes use the loopback listener. See the [GPU setup](../setup/gpu-model.md).
 - **Privacy:** vLLM's request logging is off by default and stays off (never add `--enable-log-requests`), so
   no prompt or reply text reaches the journal. Usage stats are off (`VLLM_NO_USAGE_STATS=1`, `DO_NOT_TRACK=1`),
   and `HF_HUB_OFFLINE=1` keeps vLLM from calling Hugging Face at start.
@@ -118,12 +120,13 @@ each setup). Overrides go in `/etc/gpu-model/settings.local.env` on the box, whi
 - `SERVED_MODEL_NAME` (`qwen3.6-27b`): the `model` name clients send. Stays the same when `MODEL` changes. It
   must equal the `model` of the gateway's `local-qwen` alias (`host/gateway/models.json`), else every request
   gets 404 "model does not exist"; `tests/test_gpu_model.py` checks the two match.
-- `MODEL_PORT` (8000), `GPU_MEMORY_UTILIZATION` (0.92), `MAX_NUM_SEQS` (4), `EXTRA_VLLM_ARGS` (empty).
+- `MODEL_PORT` (8000) is Nginx's port. Rerun setup after changing it and keep it in step with Terraform's
+  `gpu_model_port`. `GPU_MEMORY_UTILIZATION` (0.92), `MAX_NUM_SEQS` (4), `EXTRA_VLLM_ARGS` (empty) tune vLLM.
 - `KV_CACHE_DTYPE` (`fp8`: half the cache per token, so twice the context; `auto` = the model's 16 bits),
   `MAX_MODEL_LEN` (45056; change it together with `context_window` in `host/gateway/models.json`), `FALLBACK_MAX_MODEL_LEN` (28672: the length for the `auto` fallback, see "KV cache
   plan" above).
-- `IDLE_STOP_MINUTES` (10), `DAILY_CAP_HOURS` (4), `CAP_TIMEZONE` (`America/Los_Angeles`),
-  `STARTUP_GRACE_MINUTES` (10), `LOAD_MAX_MINUTES` (30): self-shutdown, below.
+- `IDLE_STOP_MINUTES` (10), `DAILY_CAP_HOURS` (4), `STARTUP_GRACE_MINUTES` (10) and
+  `LOAD_MAX_MINUTES` (30) control self-shutdown. `CAP_TIMEZONE` sets the benchmark report's time zone.
 - `NVIDIA_DRIVER_BRANCH` (`580-server-open`), `NVIDIA_DRIVER_MIN_MAJOR` (580).
 
 The defaults fit the L4 with the numbers from the first live start: 32,768 tokens with a 16-bit cache needed
@@ -135,13 +138,13 @@ The defaults fit the L4 with the numbers from the first live start: 32,768 token
 
 `gpu-model-idle.timer` runs `gpu_idle.py` every minute from boot, as root, on the box. It needs neither the
 host nor AWS permissions, so a crashed or stopped host can't leave the GPU running. It powers off
-(`systemctl poweroff`; the instance's shutdown behaviour must be **stop**) when, after the first
-`STARTUP_GRACE_MINUTES` since boot:
+(`systemctl poweroff` with EC2 shutdown behaviour **stop**) in two cases:
 
-- **Idle:** no model request for `IDLE_STOP_MINUTES` (counted from boot or the last request), or
-- **Daily cap:** the box has run `DAILY_CAP_HOURS` today, busy or not. The day starts at midnight in
-  `CAP_TIMEZONE`. Run time is summed over every start that day in `/var/lib/gpu-model/idle-state.json`, which
-  survives stop/start.
+- **Idle:** no model request for `IDLE_STOP_MINUTES` (counted from boot or the last request), after the
+  first `STARTUP_GRACE_MINUTES` since boot.
+- **Daily cap:** the box has run `DAILY_CAP_HOURS` in the past 24 hours, including during startup.
+  `/var/lib/gpu-model/idle-state.json` keeps recent runs across stop/start. Previous runs end at the last
+  timer observation. On upgrade, any saved calendar-day total is carried over as estimated runtime.
 
 **Loading isn't idle:** until vLLM first answers after boot (model load, a slow first start, a crash loop),
 the box counts as busy, for at most `LOAD_MAX_MINUTES` after boot. A slow first boot or a benchmark that waits
@@ -150,7 +153,7 @@ for vLLM isn't powered off as idle. A vLLM that never answers is powered off `ID
 
 `0` turns a rule off. A missing or bad value falls back to the default, never to "off".
 
-**How "no requests" is decided:** from vLLM's own metrics at `http://127.0.0.1:MODEL_PORT/metrics`. A
+**How "no requests" is decided:** from vLLM's own metrics at `http://127.0.0.1:18000/metrics`. A
 request counts if `vllm:num_requests_running` + `vllm:num_requests_waiting` is above 0 (in flight now), or if
 `vllm:request_success_total`, `vllm:prompt_tokens_total` or `vllm:generation_tokens_total` went up since the
 last check (a request started or ended in between, even a short one). Counters lower than last time mean vLLM
@@ -160,11 +163,11 @@ doesn't answer after it was up once (crashed), there is no request, so a broken 
 
 Also kept awake: `gpu-model-setup` or `gpu-model-benchmark` running, or an open SSM session (a forgotten
 session keeps it up until the daily cap). Each power-off is one line in `/var/log/gpu-model/power.jsonl`
-(UTC time, reason `idle`, `not_healthy` or `daily_cap`, minutes idle, hours today, uptime; no request content)
+(UTC time, reason `idle`, `not_healthy` or `daily_cap`, minutes idle, hours in the past 24 h, uptime)
 and in the journal (`push.sh <id> logs idle`). On the host, `ra-gpu` traces starts, stops and waits ([Wake and stop](gpu-model.md#wake-and-stop-ra-gpu)).
 
-To work past the cap on one day: within the startup grace, set `DAILY_CAP_HOURS` higher in
-`settings.local.env` (it is read at every check).
+To allow more runtime, set `DAILY_CAP_HOURS` in `settings.local.env` before reaching the cap.
+The timer reads it at each check.
 
 ### Benchmark
 

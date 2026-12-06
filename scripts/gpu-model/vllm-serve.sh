@@ -33,17 +33,17 @@ echo "gpu-model: starting $MODEL as $SERVED_MODEL_NAME: KV_CACHE_DTYPE=$kv_dtype
 (
   for _ in $(seq 360); do
     sleep 10
-    if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$MODEL_PORT/health"; then
+    if curl -fsS -m 5 -o /dev/null http://127.0.0.1:18000/health; then
       exec /usr/bin/python3 "$GM/bin/kv_plan.py" healthy
     fi
   done
 ) </dev/null >/dev/null 2>&1 &
 
 exec "$GM/venv/bin/vllm" serve "$model_dir" \
-  --host 0.0.0.0 --port "$MODEL_PORT" \
   --served-model-name "$SERVED_MODEL_NAME" \
   --max-model-len "$max_len" \
   --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
   --kv-cache-dtype "$kv_dtype" \
   --max-num-seqs "$MAX_NUM_SEQS" \
-  "${model_args[@]}" "${extra_args[@]}"
+  "${model_args[@]}" "${extra_args[@]}" \
+  --host 127.0.0.1 --port 18000
