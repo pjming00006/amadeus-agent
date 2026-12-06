@@ -28,6 +28,7 @@ import json
 import re
 import secrets
 
+from ra_common.trace import current_trace_id
 from ra_common import Refused, turn
 
 TASK_DOMAIN = "ra-tasks-request/v1"
@@ -44,7 +45,7 @@ HEX64 = re.compile(r"[0-9a-f]{64}").fullmatch
 NONCE = re.compile(r"[0-9a-f]{32}").fullmatch
 JOB_ID = re.compile(r"[a-z0-9]{6}").fullmatch
 # Fields root sets: whatever the client sent for them is dropped first.
-TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig")
+TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
 # What a Retry takes over from the failed job (lib/devjobs/job_failures.py retry()): these must still be what root
 # signed, and the new job is built from root's copy of them.
@@ -96,6 +97,9 @@ def sign_task(key, req, kind, now, nonce=None):
     refuse_for(kind, action, f"agent-tasks {action}")
     out = {k: v for k, v in req.items() if k not in TASK_STAMP}
     out.update(v=1, origin_kind=kind, exp=int(now) + TASK_TTL, nonce=nonce or secrets.token_hex(16))
+    trace_id = current_trace_id()
+    if trace_id:
+        out["trace_id"] = trace_id
     out["sig"] = mac(key, TASK_DOMAIN, canonical(out))
     return out
 

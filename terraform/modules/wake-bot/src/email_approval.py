@@ -304,14 +304,32 @@ def answer(cq, text):
     return h.answer_ok(cq, text)
 
 
-def queue_signed(cq, chat_id, user_id, msg, queue, token, toast):
+def queue_signed(cq, chat_id, user_id, msg, queue, token, toast, *, kind=None, trace_id=None, keep=False):
     """Queue a signed token for the host like a chat message (waking it) under body key queue
     (email_approval, drive_approval, ...), acknowledge the tap and remove the message's buttons:
-    one tap per request / menu."""
-    note = h.queue_for_bridge(h.chat_body(chat_id, user_id, msg, "", **{queue: token}))
-    h.answer_callback(cq, toast)
+    unless root may allow another tap (keep=True)."""
+    body = h.chat_body(chat_id, user_id, msg, "", **{queue: token})
+    if keep:
+        body["keep_approval"] = True
+    if trace_id:
+        body["trace_id"] = trace_id
+        note = h.queue_approval(body, kind, token["id"])
+    else:
+        note = h.queue_for_bridge(body)
+
+    def notify(reason, send):
+        if trace_id:
+            h.notify_approval(kind, token["id"], trace_id, reason, send)
+        else:
+            send()
+
+    if not keep:
+        notify("ack_failed", lambda: h.answer_callback(cq, toast))
     if note:
-        h.telegram_send(chat_id, note)
+        notify("wake_notice_failed", lambda: h.telegram_send(chat_id, note))
+    if keep:
+        notify("ack_failed", lambda: h.answer_callback(cq, toast))
+        return h.http(200, "ok")
     return h.webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
                           reply_markup={"inline_keyboard": []})
 
@@ -325,8 +343,10 @@ def handle_callback(cq, headers, kind="email"):
     m = k["re"].fullmatch(cq.get("data") or "")
     action, rid = (k["actions"][m[1]], m[2]) if m else ("approve", None)
 
+    trace_id = activity.new_trace_id() if kind in ("email", "drive", "calendar", "app") else None
+
     def record(outcome, reason=None):
-        details = {"reason": reason}
+        details = {"reason": reason, "trace_id": trace_id}
         if kind == "peer":
             details["tap"] = True
         activity.record(kind, action, outcome, rid, h.who(user_id), "", details)
@@ -362,14 +382,10 @@ def handle_callback(cq, headers, kind="email"):
              "p": preview_sha(text), "u": user_id}
     token["sig"] = k["sign"](key, token)
     print(f"{kind} request {m[2]}: {action} approved by {user_id}")
-    # The host also uses each request up once.
-    if kind == "peer" or (kind == "email" and "Correspondent: Owner approval required" in text.splitlines()):
-        # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
-        note = h.queue_for_bridge(h.chat_body(chat_id, user_id, msg, "", keep_approval=True, **{k["queue"]: token}))
-        if note:
-            h.telegram_send(chat_id, note)
-        return answer(cq, "Checking the draft…" if kind == "email" and action == "send" else k["results"][action])
-    return queue_signed(cq, chat_id, user_id, msg, k["queue"], token, k["results"][action])
+    # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
+    keep = kind == "peer" or (kind == "email" and "Correspondent: Owner approval required" in text.splitlines())
+    toast = "Checking the draft…" if keep and kind == "email" and action == "send" else k["results"][action]
+    return queue_signed(cq, chat_id, user_id, msg, k["queue"], token, toast, kind=kind, trace_id=trace_id, keep=keep)
 
 
 def handle_peer_callback(cq, headers):

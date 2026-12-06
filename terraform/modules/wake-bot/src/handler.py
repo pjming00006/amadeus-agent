@@ -17,7 +17,7 @@ Three entry points on one Lambda Function URL:
                    "pr_rescan" for the bridge (never wakes the host).
 
 Inline buttons (callback_query): "task:..." -> tasks.handle_callback (Confirm/Cancel; Cancel on a follow-up;
-Confirm/Cancel on a move card, task:mv / task:mvno);
+Confirm/Cancel on a move card, task:mv2 / task:mvno2, or task:mv / task:mvno on older cards);
 "chat:..." -> handle_chat_callback (usage-limit fallback, reply-switch "stay", idle "New conversation", a failed
 dev job's Retry: the bridge's);
 "email:..." -> email_approval.handle_callback (Send/Discard for an email off the allowlist);
@@ -77,7 +77,6 @@ import hmac
 import json
 import os
 import re
-import secrets
 import time
 import urllib.error
 import urllib.request
@@ -255,7 +254,7 @@ def telegram_answer(method, **params):
 
 def answer_callback(cq, text):
     """Acknowledge a button tap (Telegram shows `text` as a toast; it allows 200 characters)."""
-    telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
+    return telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
 
 
 def titled(text, extra):
@@ -441,7 +440,7 @@ def group_chat(chat):
 def queue_group_event(kind, body, **details):
     """Activity and queue handoff share a trace ID. Lifecycle events never wake the host."""
     from email_approval import is_owner
-    trace = "t_" + secrets.token_hex(8)
+    trace = activity.new_trace_id()
     actor = "owner" if is_owner(body.get("user_id")) else "system"
     body.update(group_card_event=kind, trace_id=trace)
     try:
@@ -826,12 +825,16 @@ def forward_command(chat_id, user_id, msg, text, update_id=None):
             return telegram_reply(chat_id, notice("⛔ Owner only"))
         if type(update_id) is int:
             extra["update_id"] = update_id
+    if command_name(text) in ("new", "here", "chats", "where", "agent", "stopjob"):
+        extra["trace_id"] = activity.new_trace_id()
     event = bridge_command_event(text, msg)
     if not event or not CHAT_QUEUE_URL:
         return forward_to_chat(chat_id, user_id, msg, text, **extra)
     action, outcome, rid, subject, details = event
     if name == "overview" and group_chat(msg.get("chat")):
-        extra["trace_id"] = details["trace_id"] = "t_" + secrets.token_hex(8)
+        extra["trace_id"] = activity.new_trace_id()
+    if extra.get("trace_id"):
+        details["trace_id"] = extra["trace_id"]
     try:
         reply = forward_to_chat(chat_id, user_id, msg, text, **extra)
     except Exception as e:
@@ -846,6 +849,40 @@ def queue_for_bridge(body):
     """Sends body to the chat queue and makes sure the host will run. Returns a note for
     the user when the host isn't running yet, else None."""
     send_to_bridge(body)
+    return wake_for_bridge()
+
+
+def queue_approval(body, source, request_id, **links):
+    """Record SQS acceptance before attempting to wake the host."""
+    details = dict(links, trace_id=body["trace_id"])
+    try:
+        send_to_bridge(body)
+    except Exception:
+        activity.record(source, "dispatch", "failed", request_id, "system",
+                        details=dict(details, reason="queue_failed"))
+        raise
+    activity.record(source, "dispatch", "done", request_id, "system", details=details)
+    try:
+        return wake_for_bridge()
+    except Exception:
+        activity.record(source, "wake", "failed", request_id, "system",
+                        details=dict(details, reason="wake_failed"))
+        raise
+
+
+def notify_approval(source, request_id, trace_id, reason, send, **links):
+    """A Telegram notification cannot change an approval's delivery or execution outcome."""
+    try:
+        if (send() or {}).get("ok"):
+            return
+    except Exception as e:  # noqa: BLE001
+        print(f"approval notification failed: {type(e).__name__}")
+    activity.record(source, "notify", "failed", request_id, "system",
+                    details=dict(links, trace_id=trace_id, reason=reason))
+
+
+def wake_for_bridge():
+    """Make sure the host runs after queueing. Return a note if it isn't running yet."""
     state = instance()["State"]["Name"]
     if state == "running":
         return None
@@ -894,10 +931,13 @@ def handle_chat_callback(cq):
         return answer_ok(cq, NOT_OWN_CARD)
     action = {"idlenew": "new_conversation", "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
 
+    trace_id = activity.new_trace_id() if m[1] or verb else None
+
     def record(outcome, **why):
         activity.record("chat", action, outcome, token if verb == "retry" else None, who(user_id),
                         f"continue with {m[2]}" if m[1] else "wait for the usage-limit reset" if m[3] else "",
-                        {"agent": m[2], "conversation": token if verb in ("stay", "go") else None, **why})
+                        {"agent": m[2], "conversation": token if verb in ("stay", "go") else None,
+                         "trace_id": trace_id, **why})
 
     if (m[1] or verb) and not CHAT_QUEUE_URL:
         record("failed", reason="chat not set up")
@@ -906,6 +946,7 @@ def handle_chat_callback(cq):
         body = (chat_body(chat_id, user_id, msg, "", token=token,
                           command={"idlenew": "idle_new", "retry": "retry_job"}.get(verb, verb)) if verb else
                 chat_body(chat_id, user_id, msg, "", command="fallback", agent=m[2]))
+        body["trace_id"] = trace_id
         try:
             note = queue_for_bridge(body)
         except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)
@@ -1087,11 +1128,21 @@ def handle_scheduled(event_task):
         tasks.migrate_one_time()
         return
     s, task = found
-    send_to_bridge({
-        "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"],
-        "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
-                 "summary": task.get("summary"), "kind": task.get("kind") or "task"},
-    })
+    trace_id = activity.new_trace_id()
+    kind = "followup" if task.get("kind") == "followup" else "task"
+    origin_trace_id = task.get("origin_trace_id")
+    details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id}
+    try:
+        send_to_bridge({
+            "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
+            "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
+                     "summary": task.get("summary"), "kind": task.get("kind") or "task",
+                     **({"origin_trace_id": origin_trace_id} if origin_trace_id else {})},
+        })
+    except Exception:
+        activity.record(kind, "fire", "failed", task["id"], "system", details=dict(details, reason="dispatch_failed"))
+        raise
+    activity.record(kind, "fire", "started", task["id"], "system", details=details)
     print(f"queued task {task['id']}")
     tasks.after_fire(s, task)
     ensure_running()

@@ -106,7 +106,7 @@ from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
 import host_config  # same directory
-import idle_stop, task_alerts
+import idle_stop
 from devjobs import job_failures, pr_sync
 from chat import mail_turns
 from chat import telegram_files, telegram_reply
@@ -293,7 +293,7 @@ def handle(tg, allowed, state, msg, turn=None):
     chat_id, text = msg["chat_id"], (msg.get("text") or "").strip()
     if str(msg.get("user_id")) not in allowed:
         log(f"ignored message from user {msg.get('user_id')}")
-        return
+        return "refused", "not_allowed"
     key = str(chat_id)
     turn = turn or Turn(key, turn_kind(msg))
     agents = chat_agents()
@@ -321,11 +321,11 @@ def handle(tg, allowed, state, msg, turn=None):
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
     file = files[0] if files else None
     if not text and not file:
-        return
+        return "noop", "empty_message"
 
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
-            return
+            return "refused", "stopping" if turn.aborted and turn.abort_reason == "stopping" else "superseded"
         sw, note = route_reply(state, key, msg, turn, agents)
         agent, session, account = current_selection(state, key)
     if note:  # the switch notice goes out before anything runs
@@ -343,7 +343,7 @@ def handle(tg, allowed, state, msg, turn=None):
         sw, (agent, session, account) = None, back
     if agent not in agents:
         tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), f"Use /new with one of: {', '.join(agents)}"))
-        return
+        return "refused", "agent_unavailable"
     chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
 
 
@@ -374,11 +374,18 @@ def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need):
     """Keep the switched turn's prompt for its stay button. -> the (agent, session, account) to run
     in when a stay tap came first (while the file downloaded): it went back now and said so."""
     with turn.lock:
-        back = None if turn.aborted else conversations.keep_prompt(state.get(key) or {}, sw, text, brief, images,
-                                                                  need)
+        chat = state.get(key) or {}
+        switch = chat.get("switch") or {}
+        stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
+        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need)
         sel = current_selection(state, key) if back else None
         save_state(state)
+    if stay_trace_id:
+        tracing.write_action("bridge", "bridge.stay_apply", "ok" if back else "refused",
+                             None if back else "superseded", stay_trace_id)
     if back:
+        if stay_trace_id:
+            msg["trace_id"] = stay_trace_id
         tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None))
     return sel
 
@@ -388,7 +395,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     reply, index the messages. sw: this turn switched conversations (reply-switch); if the session
     there can't be resumed or is at its usage limit, it goes back and runs in the previous one."""
     agent, session, account = sel
-    trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "attachments": attachments}
+    trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(),
+             "entry": "telegram", "attachments": attachments}
     turn.conv_id = (state.get(key) or {}).get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
@@ -436,7 +444,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     index_messages(state, key, turn.lock, conv, ids or [], reply, parts)
     if auto:
         switch_agent(tg, state, key, dict(msg, command="fallback", agent=fb[0]), chat_agents(), turn,
-                     why=limit_note(agent, limit))
+                     why=limit_note(agent, limit), trace_id=trace["trace_id"])
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
@@ -516,18 +524,25 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
     tg.send(msg["chat_id"], notice(head, no_fallback_reason(agent)), reply_to=msg.get("message_id"))
 
 
-def switch_agent(tg, state, key, msg, agents, turn=None, why=None):
+def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None):
     """'Continue with <agent>' was tapped: new conversation with it, history as context,
     then the message the previous agent couldn't answer. A stale button (the stalled message
     was answered since, or /new reset the chat) changes nothing. why: chat_turn's automatic
     handoff (the agent's model unavailable): one plain line with the reason instead of the notice."""
     turn = turn or Turn(key)
+    trace_id = trace_id or tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
+
+    def record(outcome, reason=None):
+        tracing.write_action("bridge", "bridge.fallback", outcome, reason, trace_id, automatic=bool(why))
+
     chat_id, agent = msg["chat_id"], msg.get("agent") or ""
     if agent not in agents:
+        record("refused", "agent_unavailable")
         tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), ("Chat agents", ", ".join(agents))))
         return
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
+            record("refused", "superseded")
             return
         old = state.get(key) or {}
         stalled, current = old.get("stalled"), old.get("agent") or default_agent()
@@ -546,11 +561,13 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None):
                                     history=list(history))
             save_state(state)
     if refused:
+        record("refused", "unsupported_attachment")
         tg.send(chat_id, notice("❌ Not switched", ("Agent", agent),
                                 f"{agent} can't read {refused}, so it can't answer that file.",
                                 f"Still chatting with {current}; the file stays in ~/files."))
         return
     if not stalled:
+        record("refused", "nothing_waiting")
         tg.send(chat_id, notice("⚠️ Button out of date", "Nothing is waiting for an answer.",
                                 f"Still chatting with {current}; /new <agent> switches."))
         return
@@ -561,7 +578,9 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None):
     back_cmd = f"/new {prev}" + (f" {old_account}" if old_account != account else "")
     moved = None if same else f"{agent} has no {old_account} account, so this runs on {account}."
     if turn.aborted:  # a /new came in since: don't announce a switch it already undid
+        record("refused", "superseded")
         return
+    record("ok")
     if why:
         tg.send(chat_id, " ".join(filter(None, (f"{why}, so {agent} answers this.", moved,
                                                 f"{back_cmd} switches back."))))
@@ -570,7 +589,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None):
                                 ("Context", f"the last {len(history)} messages"), moved,
                                 f"{back}{back_cmd} switches back."))
     images = stalled.get("images") or []
-    trace = {"trace_id": tracing.new_trace_id(), "entry": "telegram", "fallback": True,
+    trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
              "attachments": 1 if stalled.get("need") or images else 0}
     turn.conv_id = (state.get(key) or {}).get("conv_id")
     session, reply, limit = run_with_typing(tg, agent, None, handoff_prompt(prev, history, last), msg, turn, images,
@@ -671,32 +690,14 @@ def fast_reply(text, bridge_note=None, chat=None):
     return job_command(text)
 
 
-def job_command(text):
+def job_command(text, on_outcome=None):
     """/jobs, /job <id>, /stopjob <id>: background dev jobs (lib/devjobs/dev_jobs.py)."""
     from devjobs import dev_jobs  # imported lazily so a job-module bug can't stop chat
-    return dev_jobs.telegram_command(text, TIMEZONE)
+    return dev_jobs.telegram_command(text, TIMEZONE, on_outcome=on_outcome)
 
 
 def run_task(tg, agents, msg, task, state=None, lock=None, queued=None):
-    """A scheduled task fired: fresh conversation, labeled reply. Agent "auto" (or none) is
-    the default agent now, not when the task was created. It runs on the task's account
-    (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
-    hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
-    to tap them). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
-    conversation is parked in the chat state; a failed run (or a gone chat: lib/chat/chat_delivery.py) emails the owner."""
-    chat_id, prompt = msg["chat_id"], msg.get("text") or ""
-    kind = "followup" if task.get("kind") == "followup" else "task"
-    label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
-    agent = default_agent() if task.get("agent") in (None, "", "auto") else task["agent"]
-    run = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, TIMEZONE, queued, owner=msg.get("user_id"))
-    if agent not in agents:
-        return run.not_run(tg, chat_id, label, f"agent {agent} isn't available here", ("Chat agents", ", ".join(agents)))
-    account = run.account = accounts.pick(agent, task.get("account"))
-    log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
-    trace = {"trace_id": tracing.new_trace_id(), "entry": "scheduled", "task_id": str(task.get("id") or ""),
-             "attachments": 0}
-    unattended_turn.run(sys.modules[__name__], tg, agents, msg, run, label, prompt, agent, account, trace, task, kind,
-                        state, lock)
+    return unattended_turn.run_task(sys.modules[__name__], tg, agents, msg, task, state, lock, queued)
 
 
 # --- Main loop -----------------------------------------------------------------
