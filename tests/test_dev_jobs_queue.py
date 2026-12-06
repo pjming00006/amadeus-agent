@@ -279,9 +279,13 @@ class QueueTraceTest(unittest.TestCase):
     def test_queued_cancel_refuses_a_second_request_and_prevents_a_stale_claim(self):
         queued = job("can001", "queued", "", trace_id="t_adc0000000000001")
         dev_jobs.save_job(queued)
-        self.assertIn("cancelled", dev_jobs.telegram_command("/stopjob can001"))
+        outcome = mock.Mock()
+        self.assertIn("cancelled", dev_jobs.telegram_command("/stopjob can001", on_outcome=outcome))
+        outcome.assert_called_once_with("ok", "cancelled")
         self.assertFalse(dev_jobs.claim(queued))
-        self.assertIn("already cancelled", dev_jobs.request_cancel("can001"))
+        outcome.reset_mock()
+        self.assertIn("already cancelled", dev_jobs.telegram_command("/stopjob can001", on_outcome=outcome))
+        outcome.assert_called_once_with("noop", "already_finished")
         for action, expected in (("cancel", [("ok", None, {"job_id": "can001"}),
                                              ("refused", "already_finished", {"job_id": "can001"})]),
                                  ("state", [("ok", "cancelled", {"job_id": "can001", "status": "cancelled"})]),
