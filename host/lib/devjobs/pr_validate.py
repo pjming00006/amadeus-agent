@@ -27,8 +27,8 @@ What runs: per clean, ready (not draft), not busy PR, in ready-for-review order,
   - checkout: `git merge-tree --write-tree base head` (the same merge GitHub would make), then a detached
     `--no-checkout` worktree at base under WORKTREES/pr-validate/ and `git read-tree -u --reset <tree>`: the
     merged files in ~0.1 s, no merge state, no commit, no identity needed. The clone's .venv is linked in
-    (dev_jobs.share_venv), TF_PLUGIN_CACHE_DIR points at one shared cache (without it every run downloaded
-    ~2.1 GB of Terraform providers). The worktree is removed after every run, and leftovers at the next run;
+    (dev_jobs.share_venv), TF_PLUGIN_CACHE_DIR points at one shared cache (host_config.tf_plugin_cache; without it every run
+    downloaded ~2.1 GB of Terraform providers). The worktree is removed after every run, and leftovers at the next run;
   - the check: dev_job_sync.repo_check (`make validate` when the base's Makefile has that target; a repo without
     one gets no status message), at nice 10, killed after TIMEOUT (15 min);
   - memory: while a dev job runs (a jobs/active/<id> marker, dev_jobs.active_ids()) and MemAvailable is under MIN_AVAILABLE_KB (1.5 GB) it
@@ -63,7 +63,6 @@ from chat.telegram_format import notice
 
 STATE = pathlib.Path.home() / ".local/state/remote-agent/pr-validate.json"
 LOGS = pathlib.Path.home() / ".local/state/remote-agent/pr-validate"
-TF_CACHE = pathlib.Path.home() / ".cache/remote-agent/terraform-plugins"
 TIMEOUT = 15 * 60  # s for one run of the check
 MIN_AVAILABLE_KB = 1536 * 1024  # wait below this MemAvailable while a dev job runs (validate peaks ~520 MB)
 WAIT_POLL = 60  # s between memory checks while waiting
@@ -350,8 +349,7 @@ def validate(snap, p, trace_id):
 def run_check(cmd, wt, snap, p):
     """-> (passed | failed | timeout | superseded, output, exit code)."""
     env = {k: v for k, v in os.environ.items() if k != "RA_TRACE_ID"}
-    TF_CACHE.mkdir(parents=True, exist_ok=True)
-    env["TF_PLUGIN_CACHE_DIR"] = str(TF_CACHE)
+    env["TF_PLUGIN_CACHE_DIR"] = host_config.tf_plugin_cache()
     key = cache_key(p["head"], snap["base_sha"])
     proc = subprocess.Popen(["nice", "-n", str(NICE), *cmd], cwd=wt, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",

@@ -29,6 +29,7 @@ support.stub_boto3()
 from devjobs import dev_jobs  # noqa: E402
 from devjobs import pr_sync  # noqa: E402
 from devjobs import pr_validate  # noqa: E402
+import host_config  # noqa: E402
 
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
            "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -67,7 +68,7 @@ class ValidateCase(unittest.TestCase):
                                     (pr_sync, "STATE", self.tmp / "pr-sync.json"),
                                     (pr_validate, "STATE", self.tmp / "pr-validate.json"),
                                     (pr_validate, "LOGS", self.tmp / "logs"),
-                                    (pr_validate, "TF_CACHE", self.tmp / "tf-cache"),
+                                    (host_config, "TF_PLUGIN_CACHE", self.tmp / "tf-cache"),
                                     (FakeGitHub, "open_list", []), (FakeGitHub, "ready_times", {})):
             p = mock.patch.object(target, name, value)
             p.start()

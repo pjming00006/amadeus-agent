@@ -153,4 +153,6 @@ posts show **you** as the author, and a hijacked agent could comment on, edit or
 short. With neither the App nor the token, jobs still run and send a compare link instead of a PR.
 
 Job worktrees share the clone's `.venv`, so run `make dev` once in each `~/workspace` clone that has it;
-`make validate` then works for both agents.
+`make validate` then works for both agents. Terraform providers come from one shared cache,
+`~/.cache/remote-agent/terraform-plugins` (the Makefile's default `TF_PLUGIN_CACHE_DIR`, also set for job turns and
+checks): each worktree's `.terraform` holds symlinks, not a ~740 MB AWS provider per root module.
