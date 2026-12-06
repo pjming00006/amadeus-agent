@@ -8,7 +8,8 @@ CLI has its own memory feature declare it in provider.sh:
 
 and get nothing extra. Every other provider gets memory_section(): the rules and
 file format (lib/prompts/agent-memory.md) plus the current MEMORY.md index, read fresh on
-each turn, appended to RA_INSTRUCTIONS by the Telegram bridge and dev jobs.
+each turn, appended to RA_INSTRUCTIONS by the Telegram bridge and dev jobs (the lean prompt profile:
+lib/prompts/agent-memory-lean.md, no index; lib/prompt_profile.py).
 """
 
 import os
@@ -34,14 +35,19 @@ def native_memory(agent):
     return re.search(r"^provider_native_memory\(\)", text, re.M) is not None
 
 
-def memory_section(agent):
-    """Memory instructions for agents without native memory, or "" (native, or no template)."""
+def memory_section(agent, profile=None):
+    """Memory instructions for agents without native memory, or "" (native, or no template). An agent with the
+    lean prompt profile (lib/prompt_profile.py) gets the short rules without the index (it reads MEMORY.md)."""
     if native_memory(agent):
         return ""
+    import prompt_profile  # same directory; imported here: host_config isn't needed for native agents
+    lean = (profile or prompt_profile.profile(agent)) == "lean"
     try:
-        template = TEMPLATE.read_text()
+        template = (prompt_profile.MEMORY["lean"] if lean else TEMPLATE).read_text()
     except OSError:
         return ""
+    if lean:
+        return template.replace("{MEMORY_DIR}", str(memory_dir())).replace("{FULL_RULES}", str(TEMPLATE))
     d = memory_dir()
     try:
         index = (d / "MEMORY.md").read_text(encoding="utf-8", errors="replace").strip()
