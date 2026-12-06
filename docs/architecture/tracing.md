@@ -35,13 +35,17 @@ SSM shell), as `null`. Nothing fails without it.
 Approval activity joins on source and request ID. Proposal activity carries `details.trace_id`.
 Root tools keep `origin_trace_id` in their pending requests and recover it after validating a signed tap
 against the request. The Lambda records the tap and sends its trace ID to the bridge, which uses it for the
-root action and the result notice. Repo creation and the later host clone have separate traces. Task
+root action and the result notice. The Lambda records SQS acceptance as `dispatch`, host wake failures as
+`wake`, and Telegram acknowledgment failures as `notify`. Repo creation and the later host clone have
+separate traces, linked by the request ID and `decision_trace_id`. Task
 proposals carry a trace in the signed request, and each schedule firing links its own trace to the stored
 proposal. Move cards also carry a chat and message ID in `card_id` to distinguish proposals for the same task.
+The bridge holds an early move decision until its card's proposal arrives, for up to seven days.
 Decision pushes and optional decision turns keep their own trace IDs and link to the proposal when available.
 Older requests and requests made without a turn still join by request ID.
 
-The bridge's command outcomes use the trace from the Lambda's queue event. A task failure email inherits the
+The bridge's command outcomes use the trace from the Lambda's queue event. A queued `/here` records the worker's
+handling outcome or the `/new` that dropped it. The provider's result is in the turn event. A task failure email inherits the
 run trace. A mail archive action with a queued turn records `meta.turn_id`, which matches the mail turn's
 `task_id`. These links contain IDs only.
 

@@ -277,7 +277,7 @@ class BridgeControlsTest(ConversationTestBase):
     def run_pending(self):
         while self.bridge.pending:
             item, turn = self.bridge.next_message()
-            tb.handle(self.tg, {USER}, self.state, item["body"], turn)
+            self.bridge.handle_message(item["body"], turn)
             self.bridge.finished(turn, item["body"])
 
     def switched(self):
@@ -351,6 +351,30 @@ class BridgeControlsTest(ConversationTestBase):
                           ("bridge.go", "refused", "busy", tid), ("bridge.chats", "refused", "not_found", tid),
                           ("bridge.stopjob", "noop", "usage", tid)])
         self.assertNotIn("private first message", repr(trace.call_args_list))
+
+    def test_queued_here_superseded_by_new(self):
+        tid = "t_0123456789abcdef"
+        with mock.patch.object(tb.tracing, "write_action") as trace:
+            self.dispatch({"text": "/here compare", "trace_id": tid}, 900)
+            trace.assert_not_called()
+            self.dispatch({"text": "/new", "trace_id": "t_feedfeedfeedfeed"}, 901)
+        self.assertEqual([call.args[1:5] for call in trace.call_args_list if call.args[1] == "bridge.here"],
+                         [("bridge.here", "refused", "superseded", tid)])
+        self.assertFalse(self.bridge.pending)
+        self.assertFalse(self.calls)
+
+    def test_queued_here_worker_outcomes_share_the_queue_trace(self):
+        for available in (True, False):
+            tid = "t_0123456789abcdef"
+            with self.subTest(available=available), mock.patch.object(tb.tracing, "write_action") as trace:
+                self.dispatch({"text": "/here compare", "trace_id": tid}, 900)
+                trace.assert_not_called()
+                with mock.patch.object(tb, "chat_agents", return_value=["claude"] if available else ["codex"]):
+                    self.run_pending()
+            expected = ("ok", "turn_handled") if available else ("refused", "agent_unavailable")
+            self.assertEqual([call.args[1:5] for call in trace.call_args_list if call.args[1] == "bridge.here"],
+                             [("bridge.here", *expected, tid)])
+        self.assertEqual(len(self.calls), 1)
 
     def test_here_and_where_commands(self):
         a_reply = self.switched()

@@ -36,7 +36,6 @@ import hmac
 import json
 import os
 import re
-import secrets
 import time
 
 import activity
@@ -171,7 +170,7 @@ def handle(event, headers, now=None):
         activity.record("github", "webhook", "failed", delivery, "system", f"{label}: chat not set up",
                         dict(facts, reason="not_setup"))
         return h.http(503, "chat not set up")
-    trace_id = "t_" + secrets.token_hex(8)
+    trace_id = activity.new_trace_id()
     try:
         h.sqs.send_message(QueueUrl=h.CHAT_QUEUE_URL, DelaySeconds=DELAY, MessageBody=json.dumps(
             {"command": "pr_rescan", "repo": repo, "event": kind, "trace_id": trace_id}))

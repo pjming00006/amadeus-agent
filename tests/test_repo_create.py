@@ -115,7 +115,8 @@ class Base(unittest.TestCase):
                             f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
         self.gh = FakeGitHub()
         patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
-                   (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
+                   (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
+                   (h, "wake_for_bridge", lambda: None), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG}), (rc, "http_open", self.gh)]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
@@ -288,6 +289,18 @@ class TapTest(Base):
                          {"repo_created": {"id": self.r["id"], "owner": OWNER, "name": "notes"},
                           "chat_id": 42, "user_id": OWNER_TG, "text": ""})
         self.assertEqual(proposals(self.ssm), {})
+
+    def test_failed_wake_preserves_clone_queue_acceptance(self):
+        with mock.patch.object(h, "wake_for_bridge", side_effect=OSError), self.assertRaises(OSError):
+            self.tap("c")
+        body, = self.queued
+        events = rc.activity.RECORDED
+        self.assertEqual([(e["action"], e["outcome"], e["details"].get("reason")) for e in events],
+                         [("create", "approved", None), ("create", "done", None), ("dispatch", "done", None),
+                          ("wake", "failed", "wake_failed")])
+        self.assertEqual({e["request_id"] for e in events}, {self.r["id"]})
+        self.assertEqual({e["details"]["trace_id"] for e in events[2:]}, {body["trace_id"]})
+        self.assertEqual(events[-1]["details"]["decision_trace_id"], events[0]["details"]["trace_id"])
 
     def test_replay_is_refused(self):
         self.tap("c")
@@ -486,11 +499,13 @@ class HostTest(Base):
         self.assertEqual(self.gh.keys["notes"][0]["key"], pubkey(3))
         (body,) = self.queued
         self.assertTrue(email_relay.wanted(body))
-        approved, created = h.activity.RECORDED[-2:]
+        approved, created, dispatch = h.activity.RECORDED
         self.assertEqual((approved["outcome"], approved["actor"]), ("approved", "owner"))
         self.assertEqual((created["outcome"], created["actor"]), ("done", "system"))
         self.assertEqual(created["details"]["origin_trace_id"], origin)
         self.assertNotEqual(created["details"]["trace_id"], body["trace_id"])
+        self.assertEqual(dispatch["details"]["trace_id"], body["trace_id"])
+        self.assertEqual(dispatch["details"]["decision_trace_id"], created["details"]["trace_id"])
         sent = []
         tg = types.SimpleNamespace(send=lambda chat, text: sent.append((chat, text)))
 

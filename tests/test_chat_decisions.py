@@ -500,6 +500,38 @@ class PushTest(Base):
         self.assertEqual(trace.call_args.kwargs["origin_trace_id"], first)
         self.assertEqual(trace.call_args.kwargs["request_id"], "t3619")
 
+    def test_same_second_move_proposal_precedes_its_callback_in_catch_up(self):
+        moment = at(self.now - 60)
+        details = {"card_id": f"{GROUP}:10"}
+        proposal = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                       dict(details, conv="0a0b0c0d", chat=GROUP), moment)
+        tap = activity_event.make("task", "move", "confirmed", "t3619", "owner", "", details, moment)
+        s3 = FakeS3([])
+        s3.objects[activity_event.object_key(tap, "a")] = tap
+        s3.objects[activity_event.object_key(proposal, "b")] = proposal
+        with mock.patch.object(cd, "s3_client", return_value=s3):
+            self.push(tap)
+        line, = self.group_lines(self.group, "0a0b0c0d")
+        self.assertIn("owner confirmed task t3619", line)
+
+    def test_move_callback_waits_for_its_card_across_reads(self):
+        moment = at(self.now - 60)
+        card = {"card_id": f"{GROUP}:10"}
+        tap = activity_event.make("task", "move", "discarded", "t3619", "owner", "", card, moment)
+        with mock.patch.object(cd, "s3_client", return_value=FakeS3([])):
+            self.push(tap, 1)
+        for n, details in enumerate(({"card_id": f"{GROUP}:11"}, {}, card), start=2):
+            self.push(activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                          dict(details, conv="0a0b0c0d", chat=GROUP), moment), n)
+            lines = self.group_lines(self.group, "0a0b0c0d")
+            if details != card:
+                self.assertEqual(lines, [])
+        line, = lines
+        self.assertIn("owner discarded task t3619", line)
+        self.assertEqual(cd.load(self.now)["pending_moves"], {})
+        self.push(tap, 5)
+        self.assertEqual(self.group_lines(self.group, "0a0b0c0d"), [line])
+
     def traced(self, action):
         """This test's action events for action (metadata only), from RA_TRACES."""
         out = []

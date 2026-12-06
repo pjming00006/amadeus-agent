@@ -293,7 +293,7 @@ def handle(tg, allowed, state, msg, turn=None):
     chat_id, text = msg["chat_id"], (msg.get("text") or "").strip()
     if str(msg.get("user_id")) not in allowed:
         log(f"ignored message from user {msg.get('user_id')}")
-        return
+        return "refused", "not_allowed"
     key = str(chat_id)
     turn = turn or Turn(key, turn_kind(msg))
     agents = chat_agents()
@@ -321,11 +321,11 @@ def handle(tg, allowed, state, msg, turn=None):
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
     file = files[0] if files else None
     if not text and not file:
-        return
+        return "noop", "empty_message"
 
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
-            return
+            return "refused", "stopping" if turn.aborted and turn.abort_reason == "stopping" else "superseded"
         sw, note = route_reply(state, key, msg, turn, agents)
         agent, session, account = current_selection(state, key)
     if note:  # the switch notice goes out before anything runs
@@ -343,7 +343,7 @@ def handle(tg, allowed, state, msg, turn=None):
         sw, (agent, session, account) = None, back
     if agent not in agents:
         tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), f"Use /new with one of: {', '.join(agents)}"))
-        return
+        return "refused", "agent_unavailable"
     chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
 
 

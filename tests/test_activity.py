@@ -355,6 +355,7 @@ class LambdaBase(unittest.TestCase):
                    (h, "ALLOWED_USER_IDS", {OWNER}), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "send_to_bridge", self.pushed.append),
                    (h, "queue_for_bridge", lambda body: None),
+                   (h, "wake_for_bridge", lambda: None),
                    (email_approval, "webhook_secret_now", lambda: "s"), (repo_create, "webhook_secret_now", lambda: "s")]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
@@ -448,7 +449,9 @@ class CallbackTest(LambdaBase):
                                         support.approval_markup("chat:retry:ab12cd", "Retry")), {})
         got = [(e["source"], e["action"], e["outcome"], e["request_id"], e["actor"]) for e in self.events()]
         self.assertEqual(got, [("email", "discard", "discarded", "a" * 12, "owner"),
+                               ("email", "dispatch", "done", "a" * 12, "system"),
                                ("drive", "share", "approved", "c" * 12, "owner"),
+                               ("drive", "dispatch", "done", "c" * 12, "system"),
                                ("chat", "fallback", "started", None, "owner"),
                                ("chat", "retry_job", "started", "ab12cd", "owner")])
 
