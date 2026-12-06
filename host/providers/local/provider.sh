@@ -23,7 +23,12 @@
 # agent_settings.chat_fallback with one line saying why (lib/chat/telegram_bridge.py). There are no usage
 # limits: "limited" is never reported, and /usage says "not applicable" (usage.py).
 #
-# No provider_native_memory: the bridge appends the shared-memory rules + MEMORY.md (lib/agent_memory.py).
+# No provider_native_memory: the bridge appends the shared-memory rules (lib/agent_memory.py).
+#
+# Lean prompt (lib/prompt_profile.py): the self-hosted model's context window is small, so chat turns get the
+# short instructions (lib/prompts/agent-tasks-lean.md + agent-memory-lean.md, no MEMORY.md index inline) and
+# only the MCP servers in agent_settings.local_mcp_servers (default: browser; providers/local/mcp.py).
+# agent_settings.local_prompt_profile = "full" turns it off. scripts/prompt-size.py measures the prompt.
 
 # shellcheck source=SCRIPTDIR/../codex/provider.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../codex/provider.sh"
@@ -48,6 +53,8 @@ USES_MODEL_GATEWAY=1
 # Its CLI is codex (lib/cli_guard.py guards that name, not "local").
 # shellcheck disable=SC2034 # read by lib/cli_guard.py
 CLI_COMMAND=codex
+# shellcheck disable=SC2034 # read by lib/prompt_profile.py
+PROMPT_PROFILE=lean
 
 LOCAL_DIR="$(dirname "${BASH_SOURCE[0]}")"
 LOCAL_GATEWAY_CLIENT=${RA_GATEWAY_CLIENT_FILE:-/etc/remote-agent/model-gateway.json}

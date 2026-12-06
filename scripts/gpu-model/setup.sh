@@ -6,7 +6,9 @@
 #
 # 1. settings: settings.env -> /etc/gpu-model/settings.env; /etc/gpu-model/settings.local.env is kept
 # 2. NVIDIA driver (ubuntu-drivers, NVIDIA_DRIVER_BRANCH) unless one >= NVIDIA_DRIVER_MIN_MAJOR is loaded
-# 3. vLLM in /opt/gpu-model/venv from vllm-requirements.txt (pip --require-hashes; rebuilt when the lock changes)
+# 3. vLLM in /opt/gpu-model/venv from vllm-requirements.txt (pip --require-hashes; rebuilt when the lock changes),
+#    with FlashInfer's prebuilt kernels (flashinfer-cubin, flashinfer-jit-cache): KV_CACHE_DTYPE=fp8 needs them,
+#    as the box has no CUDA toolkit (nvcc) to compile them
 # 4. model files for MODEL, each sha256 checked (fetch_model.py, manifest in models/)
 # 5. API key /etc/gpu-model/api-key (root 0600, made once; vLLM gets it through LoadCredential)
 # 6. systemd: gpu-model-vllm.service (starts at boot), gpu-model-idle.timer (self-shutdown)
@@ -39,7 +41,7 @@ done
 
 log "packages"
 apt-get update -q
-apt-get install -y -q python3-venv python3-dev build-essential ubuntu-drivers-common
+apt-get install -y -q python3-venv python3-dev build-essential ubuntu-drivers-common curl
 
 reboot=0
 major=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 || true)
@@ -59,7 +61,8 @@ log "user and directories"
 id vllm >/dev/null 2>&1 || useradd --system --home-dir /var/lib/gpu-model/vllm --shell /usr/sbin/nologin vllm
 install -d -m 0755 "$GM" "$GM/bin" "$GM/models" /var/lib/gpu-model /var/log/gpu-model
 install -d -o vllm -g vllm -m 0750 /var/lib/gpu-model/vllm
-install -m 0755 "$SRC/vllm-serve.sh" "$SRC/gpu_idle.py" "$SRC/fetch_model.py" "$SRC/benchmark.py" "$GM/bin/"
+install -m 0755 "$SRC/vllm-serve.sh" "$SRC/gpu_idle.py" "$SRC/fetch_model.py" "$SRC/benchmark.py" "$SRC/kv_plan.py" \
+  "$GM/bin/"
 install -m 0644 "$SRC/gpu_settings.py" "$GM/bin/"
 
 if [ ! -s "$ETC/api-key" ]; then
@@ -82,6 +85,13 @@ if [ "$(cat "$GM/venv/.lock-sha256" 2>/dev/null || true)" != "$lock_sha" ]; then
 else
   log "vLLM up to date"
 fi
+if "$GM/venv/bin/python" -c 'import importlib.util as u, sys; sys.exit(u.find_spec("flashinfer_jit_cache") is None)'; then
+  log "FlashInfer prebuilt kernels installed: KV_CACHE_DTYPE=fp8 can run"
+else
+  log "warning: no FlashInfer prebuilt kernels: KV_CACHE_DTYPE=fp8 falls back to auto (kv_plan.py)"
+fi
+# New kernels or settings: a failed fp8 start is tried again. As the vllm user: the state is in its directory.
+runuser -u vllm -- /usr/bin/python3 "$GM/bin/kv_plan.py" reset
 
 log "model $MODEL"
 /usr/bin/python3 "$GM/bin/fetch_model.py" "$SRC/models"

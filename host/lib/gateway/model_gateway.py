@@ -164,7 +164,7 @@ def private_base_url(value):
 
 
 def resolve(models, settings, have):
-    """Each alias as LiteLLM and the hooks need it: {alias: {"backend", "model", "api_base", "key", "cost",
+    """Each alias as LiteLLM and the hooks need it: {alias: {"backend", "model", "api_base", "ip", "key", "cost",
     "error"}}. have: the secret names that are set. error: why the alias can't be used yet (None = ready);
     such an alias stays listed but gateway_hooks refuses its requests with that reason."""
     out = {}
@@ -190,8 +190,10 @@ def resolve(models, settings, have):
                     error = error or f"agent_settings.{spec['base_url_setting']} {e}"
         if spec["key"] not in have:
             error = error or f"its key isn't set (make gateway-secret NAME={spec['key']})"
+        # ip: the base URL's address alone, even while the alias waits for its key: the gateway unit's drop-in
+        # (NO_PROXY, IPAddressAllow=) must already let the box through when the key arrives later.
         out[alias] = {"backend": spec["backend"], "model": model, "api_base": None if error else api_base,
-                      "ip": None if error else ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error}
+                      "ip": ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error}
     return out
 
 
@@ -288,6 +290,13 @@ def dropin_text(build, ips, root=RA_ROOT):
              "Environment=NO_PROXY=" + ",".join(["127.0.0.1", "localhost", *ips])]
     lines += [f"IPAddressAllow={ip}/{32 if ':' not in ip else 128}" for ip in ips]
     return "\n".join(lines) + "\n"
+
+
+def write_dropin(build, resolved, root=RA_ROOT):
+    """The gateway unit's drop-in (build, code hash, the GPU box's address in NO_PROXY/IPAddressAllow=).
+    Returns True when it changed (then daemon-reload + restart)."""
+    ensure_dir(SYSTEMD / f"{UNIT}.d", 0o755)
+    return write_file(SYSTEMD / f"{UNIT}.d" / "50-gateway.conf", dropin_text(build, direct_ips(resolved), root), 0o644)
 
 
 def unit_text(name, root=RA_ROOT):
@@ -460,9 +469,7 @@ def cmd_install(root=RA_ROOT):
         build, built = ensure_build(root)
         units_changed = write_file(SYSTEMD / UNIT, unit_text(UNIT, root), 0o644)
         egress_changed = write_file(SYSTEMD / EGRESS_UNIT, unit_text(EGRESS_UNIT, root), 0o644)
-        ensure_dir(SYSTEMD / f"{UNIT}.d", 0o755)
-        units_changed |= write_file(SYSTEMD / f"{UNIT}.d" / "50-gateway.conf",
-                                    dropin_text(build, direct_ips(resolved), root), 0o644)
+        units_changed |= write_dropin(build, resolved, root)
         ensure_dir(SYSTEMD / f"{EGRESS_UNIT}.d", 0o755)
         egress_changed |= write_file(SYSTEMD / f"{EGRESS_UNIT}.d" / "50-gateway.conf",
                                      "# Written by host/lib/gateway/model_gateway.py install.\n[Service]\n"
@@ -537,6 +544,18 @@ def store_secret(name, peer, blob, root=None, base=None):
     return name
 
 
+def refresh(settings, root=None, home=None):
+    """After a new key: the runtime files and, when install already built the gateway, its drop-in (the key can
+    make an alias usable whose address the last install didn't know yet). Never builds; daemon-reload on change."""
+    from mcp_host import mcp_runtime
+    root, home = root or RA_ROOT, home or HOME
+    resolved, _ = write_runtime(settings, root)
+    build = home / build_hash(root)
+    if (SYSTEMD / UNIT).exists() and mcp_runtime.complete(build) and write_dropin(build, resolved, root):
+        systemctl("daemon-reload")
+    return resolved
+
+
 def cmd_secret(name, peer, blob):
     need_root("secret")
     rootlib()
@@ -556,7 +575,7 @@ def cmd_secret(name, peer, blob):
         print(f"stored {name} (root-only, {SECRETS}/{name})")
         if enabled(host_config.settings()):
             try:
-                write_runtime(host_config.settings())
+                refresh(host_config.settings())
             except (GatewayError, OSError, KeyError) as e:
                 print(f"warning: couldn't refresh the gateway config: {e}", file=sys.stderr)
             if active(UNIT) or (SYSTEMD / UNIT).exists():

@@ -98,6 +98,7 @@ import boto3
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
 import accounts  # same directory
 import agent_memory  # same directory
+import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
@@ -121,7 +122,6 @@ RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
 RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
-INSTRUCTIONS = RA_ROOT / "lib/prompts/agent-tasks.md"
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 
 ssm = boto3.client("ssm")
@@ -201,9 +201,9 @@ def agent_features(agent):
 
 
 def instructions(agent=None):
-    """lib/prompts/agent-tasks.md filled in, plus lib/prompts/agent-memory.md (+ MEMORY.md) for agents without native memory."""
-    text = (INSTRUCTIONS.read_text().replace("{TIMEZONE}", TIMEZONE).replace("{NOW}", now_text())
-            .replace("{FILES_DIR}", str(telegram_files.FILES_DIR)))
+    """lib/prompts/agent-tasks.md filled in, plus lib/prompts/agent-memory.md (+ MEMORY.md) for agents without native
+    memory; the shorter lean files for an agent with that profile (lib/prompt_profile.py)."""
+    text = prompt_profile.instructions(agent, TIMEZONE, now_text(), telegram_files.FILES_DIR)
     return agent_memory.with_memory(agent, text) if agent else text
 
 

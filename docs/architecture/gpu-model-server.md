@@ -28,6 +28,11 @@ flowchart LR
 - **vLLM 0.34.0** in `/opt/gpu-model/venv`, installed with `pip --require-hashes --only-binary :all:` from
   `scripts/gpu-model/vllm-requirements.txt` (199 packages, torch 2.14.0). The lock has only the hashes of
   the wheels Python 3.12 on x86_64 Linux installs.
+- **FlashInfer's prebuilt kernels** (`flashinfer-cubin`, `flashinfer-jit-cache` for CUDA 13, the same version
+  as the locked `flashinfer-python`): the lock's last block, direct wheel URLs with sha256 from FlashInfer's own
+  wheel index (they're not on PyPI; `pins.py kernels`). The fp8 KV cache needs them: FlashInfer otherwise
+  compiles its kernels at first use with `nvcc`, and the box has no CUDA toolkit (first live test: fp8 failed
+  with no `/usr/local/cuda`).
 - **Model:** `Intel/Qwen3.6-27B-int4-AutoRound` at commit `abc86de1`, 17.7 GiB: Qwen3.6-27B (Apache 2.0)
   quantized to 4-bit (int4, group size 128, symmetric) by Intel's AutoRound and stored in GPTQ layout
   (`auto_round:auto_gptq`). vLLM 0.34.0 loads it through its `inc` quantization method with Marlin kernels.
@@ -42,9 +47,10 @@ flowchart LR
   `QuantTrio/Qwen3.6-27B-AWQ` (20.4 GiB). Both leave less room for context.
 - **Hybrid attention (from the model's config.json):** 64 layers, 48 Gated DeltaNet (linear attention, a fixed
   state per request) and 16 full-attention layers with 4 KV heads of 256. Only the full-attention layers keep
-  a per-token KV cache: about 64 KiB per token at 16 bits, 32 KiB with an FP8 cache. With ~3 GiB left for
-  the cache (estimate: 22.5 GiB usable × 0.92 − 16.6 GiB weights − ~1.5 GiB activations and CUDA graphs), that
-  is roughly 45K tokens at 16 bits or 90K with FP8 (estimate; the benchmark measures it).
+  a per-token KV cache. **Measured on the first live start (2026-12-05):** weights 16.8 GiB, 2.13 GiB left for
+  the KV cache, which vLLM said holds 29,952 tokens at 16 bits (~75 KiB per token with vLLM's overhead). An
+  FP8 cache halves that per token: about 59,900 tokens (computed, not yet measured; the benchmark measures it).
+  Defaults: fp8 with `MAX_MODEL_LEN` 53,248 (52K, ~11% headroom), or 28,672 with the 16-bit fallback.
 - **Served flags from the manifest:** `--language-model-only --reasoning-parser=qwen3
   --enable-auto-tool-choice --tool-call-parser=qwen3_coder`, as on Qwen's model card.
 
@@ -60,20 +66,32 @@ scripts/gpu-model/push.sh i-0123456789abcdef0 status   # progress; repeat until 
 
 `push.sh` sends the directory as a base64 tarball in SSM Run Command chunks (`scripts/ssm-exec.sh`, region
 `AWS_REGION` or us-west-2), checks its sha256 on the box, unpacks it to `/opt/gpu-model/src` and runs
-`setup.sh` as the transient unit `gpu-model-setup` (journal: `journalctl -u gpu-model-setup`). Setup takes
+`setup.sh` as the transient unit `gpu-model-setup` (journal: `push.sh <id> logs setup`). Setup takes
 about 15 to 30 minutes, mostly the 17.7 GiB download. A fresh driver needs a reboot: setup schedules it
 (`shutdown -r +1`), and vLLM starts after the reboot. Running setup again is safe: the venv is rebuilt only
 when the lock changes, the model only when its manifest changes.
 
 What setup does, in order: settings to `/etc/gpu-model/`, apt packages (`python3-venv`, `python3-dev`,
 `build-essential` for Triton's kernel builds, `ubuntu-drivers-common`), driver, the `vllm` system user,
-scripts to `/opt/gpu-model/bin/`, the API key, the vLLM venv, the model, the systemd units.
+scripts to `/opt/gpu-model/bin/`, the API key, the vLLM venv (with FlashInfer's prebuilt kernels; a failed fp8
+start is forgotten, so fp8 is tried again), the model, the systemd units.
+
+`push.sh <id> logs [vllm|setup|benchmark|idle] [LINES]` prints a unit's journal from the box (default: vLLM,
+200 lines), e.g. when vLLM doesn't become healthy.
 
 ### Server and API key
 
 - `gpu-model-vllm.service` starts at boot as the `vllm` user (`ProtectSystem=strict`, `ProtectHome`,
   `NoNewPrivileges`; writes only `/var/lib/gpu-model/vllm` for caches). `vllm-serve.sh` runs `vllm serve`
   on `0.0.0.0:MODEL_PORT`. The security group (Terraform) lets only the host in.
+- **KV cache plan** (`kv_plan.py`, state in `/var/lib/gpu-model/vllm/kv-state.json`): before each start it
+  picks `KV_CACHE_DTYPE` and `MAX_MODEL_LEN`. With `fp8` it starts with `auto` and `FALLBACK_MAX_MODEL_LEN`
+  instead (never above `MAX_MODEL_LEN`), with one journal line saying why, when FlashInfer's prebuilt kernels
+  aren't in the venv (and there's no `nvcc`), or when the last fp8 start failed before vLLM was healthy (the
+  unit's `ExecStopPost` records a start that ended in failure; a stop or restart by systemd doesn't count). So
+  a broken fp8 costs one failed start, never a crash loop. A background watcher in `vllm-serve.sh` records the
+  first healthy `/health`. `setup.sh` (or `kv_plan.py reset` as the vllm user) forgets a failed fp8 start.
+  `push.sh <id> status` shows the KV cache type and length vLLM runs with, and the fallback reason.
 - **API key:** 32 random bytes in `/etc/gpu-model/api-key` (root, 0600), made once by setup. systemd hands it
   to the service with `LoadCredential`, and it reaches vLLM as `VLLM_API_KEY`, never on a command line.
   Every `/v1/*` call needs `Authorization: Bearer <key>`. `make gpu-key` (laptop) hands it to the host's gateway
@@ -92,15 +110,21 @@ each setup). Overrides go in `/etc/gpu-model/settings.local.env` on the box, whi
 
 - `MODEL` (`Intel/Qwen3.6-27B-int4-AutoRound`): the one setting that picks the model. It needs a manifest in
   `scripts/gpu-model/models/` and a setup run.
-- `SERVED_MODEL_NAME` (`local-qwen`): the `model` name clients send. Stays the same when `MODEL` changes.
-- `MODEL_PORT` (8000), `MAX_MODEL_LEN` (32768), `GPU_MEMORY_UTILIZATION` (0.92), `KV_CACHE_DTYPE` (`auto`;
-  `fp8` halves the cache per token), `MAX_NUM_SEQS` (4), `EXTRA_VLLM_ARGS` (empty).
+- `SERVED_MODEL_NAME` (`qwen3.6-27b`): the `model` name clients send. Stays the same when `MODEL` changes. It
+  must equal the `model` of the gateway's `local-qwen` alias (`host/gateway/models.json`), else every request
+  gets 404 "model does not exist"; `tests/test_gpu_model.py` checks the two match.
+- `MODEL_PORT` (8000), `GPU_MEMORY_UTILIZATION` (0.92), `MAX_NUM_SEQS` (4), `EXTRA_VLLM_ARGS` (empty).
+- `KV_CACHE_DTYPE` (`fp8`: half the cache per token, so twice the context; `auto` = the model's 16 bits),
+  `MAX_MODEL_LEN` (53248), `FALLBACK_MAX_MODEL_LEN` (28672: the length for the `auto` fallback, see "KV cache
+  plan" above).
 - `IDLE_STOP_MINUTES` (10), `DAILY_CAP_HOURS` (4), `CAP_TIMEZONE` (`America/Los_Angeles`),
-  `STARTUP_GRACE_MINUTES` (10): self-shutdown, below.
+  `STARTUP_GRACE_MINUTES` (10), `LOAD_MAX_MINUTES` (30): self-shutdown, below.
 - `NVIDIA_DRIVER_BRANCH` (`580-server-open`), `NVIDIA_DRIVER_MIN_MAJOR` (580).
 
-`MAX_MODEL_LEN` starts at 32K so vLLM surely starts. Raise it once the benchmark shows what fits (vLLM
-refuses to start if `MAX_MODEL_LEN` is more than the KV cache holds).
+The defaults fit the L4 with the numbers from the first live start: 32,768 tokens with a 16-bit cache needed
+2.34 GiB of KV cache with 2.13 GiB free, so vLLM refused to start and crash-looped. vLLM refuses to start if
+`MAX_MODEL_LEN` is more than the KV cache holds; the benchmark shows what fits, then raise or lower
+`MAX_MODEL_LEN` in `settings.local.env`.
 
 ### Self-shutdown
 
@@ -114,6 +138,11 @@ host nor AWS permissions, so a crashed or stopped host can't leave the GPU runni
   `CAP_TIMEZONE`. Run time is summed over every start that day in `/var/lib/gpu-model/idle-state.json`, which
   survives stop/start.
 
+**Loading isn't idle:** until vLLM first answers after boot (model load, a slow first start, a crash loop),
+the box counts as busy, for at most `LOAD_MAX_MINUTES` after boot. A slow first boot or a benchmark that waits
+for vLLM isn't powered off as idle. A vLLM that never answers is powered off `IDLE_STOP_MINUTES` after that cap
+(reason `not_healthy`). The daily cap applies all the time.
+
 `0` turns a rule off. A missing or bad value falls back to the default, never to "off".
 
 **How "no requests" is decided:** from vLLM's own metrics at `http://127.0.0.1:MODEL_PORT/metrics`. A
@@ -122,12 +151,12 @@ request counts if `vllm:num_requests_running` + `vllm:num_requests_waiting` is a
 last check (a request started or ended in between, even a short one). Counters lower than last time mean vLLM
 restarted, and are compared with zero. `/health`, `/metrics` and `/v1/models` don't move these counters, so
 health checks don't keep the box awake. The gateway must not health-check with real completions. When vLLM
-doesn't answer (loading, crashed), there is no request, so a broken server still powers off.
+doesn't answer after it was up once (crashed), there is no request, so a broken server still powers off.
 
 Also kept awake: `gpu-model-setup` or `gpu-model-benchmark` running, or an open SSM session (a forgotten
 session keeps it up until the daily cap). Each power-off is one line in `/var/log/gpu-model/power.jsonl`
-(UTC time, reason `idle` or `daily_cap`, minutes idle, hours today, uptime; no request content) and in the
-journal (`journalctl -u gpu-model-idle`). On the host, `ra-gpu` traces starts, stops and waits ([Wake and stop](gpu-model.md#wake-and-stop-ra-gpu)).
+(UTC time, reason `idle`, `not_healthy` or `daily_cap`, minutes idle, hours today, uptime; no request content)
+and in the journal (`push.sh <id> logs idle`). On the host, `ra-gpu` traces starts, stops and waits ([Wake and stop](gpu-model.md#wake-and-stop-ra-gpu)).
 
 To work past the cap on one day: within the startup grace, set `DAILY_CAP_HOURS` higher in
 `settings.local.env` (it is read at every check).
@@ -146,9 +175,11 @@ scripts/gpu-model/push.sh i-0123456789abcdef0 report      # the report, plain wo
 - **Cold start:** boot to vLLM's "Application startup complete", from this boot's journal, with weight load
   and engine warm-up times from vLLM's log. EC2's own start before the OS boots isn't visible from inside;
   the wake tool will measure the whole wait.
-- **Context that fits:** vLLM's "KV cache size: N tokens" for the configured KV cache type, then for the
-  other one (`auto` vs `fp8`): vLLM restarts with a temporary `/run/gpu-model/override.env` and back.
-  `--no-kv-compare` skips that.
+- **Context that fits:** vLLM's "KV cache size: N tokens" for the KV cache type vLLM runs with (and the
+  `kv_plan.py` fallback reason, if it fell back), then for the other one (`auto` vs `fp8`): vLLM restarts with a
+  temporary `/run/gpu-model/override.env` and back (an `auto` run also gets at most `FALLBACK_MAX_MODEL_LEN`,
+  since a 16-bit cache holds about half the tokens). fp8 is skipped, with the reason, when the box can't run it
+  (no prebuilt kernels, or a failed fp8 start). `--no-kv-compare` skips the second run.
 - **Speed:** one 25,000-token prompt (`--prompt-tokens`; synthetic words behind a random prefix, so no cache
   helps), measured with a streamed `/v1/completions`: prompt processing tokens/s (prompt tokens / time to the
   first token) and generation tokens/s (256 tokens, `--gen-tokens`). Then the same prompt again, which shows
@@ -157,11 +188,14 @@ scripts/gpu-model/push.sh i-0123456789abcdef0 report      # the report, plain wo
   box RAM.
 - **Attention:** hybrid or standard, from the model's `config.json`.
 
-Output: `/var/lib/gpu-model/benchmark.txt` and `.json`. The benchmark sends only synthetic text.
+Output: `/var/lib/gpu-model/benchmark.txt` and `.json`, written every time. When vLLM doesn't start, the wait
+ends as soon as it exits or restarts (systemd's restart counter), and the report says so with vLLM's own error
+lines from the journal (vLLM logs no request text). The benchmark sends only synthetic text.
 
 ### Updating vLLM or the model
 
-- **vLLM:** `scripts/gpu-model/pins.py lock 0.35.0` (uses `uv` from `.venv`; `make dev`), check the release
+- **vLLM:** `scripts/gpu-model/pins.py lock 0.35.0` (uses `uv` from `.venv`; `make dev`; it also re-pins
+  FlashInfer's prebuilt kernels for the new `flashinfer-python`, `pins.py kernels` alone), check the release
   notes for the model's architecture and quantization, commit, then `push.sh <id> setup`. Dependabot
   opens security updates for this lock, never version bumps: vLLM and the model are upgraded together.
 - **Model:** `scripts/gpu-model/pins.py model <org>/<name> [revision] --vllm-arg=--language-model-only ...`
@@ -175,8 +209,9 @@ Output: `/var/lib/gpu-model/benchmark.txt` and `.json`. The benchmark sends only
 ### Not verified (no GPU here)
 
 Checked from source and Hugging Face only, never run on an L4: that vLLM 0.34.0 loads this AutoRound build
-with Marlin on the L4 (Ada, sm89), the memory estimates above, that the FP8 KV cache works for this hybrid
-model, the `ubuntu-drivers` package names for the 580 branch, the vLLM log lines the benchmark parses, and the
+with Marlin on the L4 (Ada, sm89), the fp8 context estimate above, that FlashInfer uses the prebuilt
+`flashinfer-jit-cache` kernels for the FP8 KV cache of this hybrid model without `nvcc` (if not, `kv_plan.py`
+falls back after one failed start), the `ubuntu-drivers` package names for the 580 branch, the vLLM log lines the benchmark parses, and the
 SSM chunk size `push.sh` uses (16,000 characters).
 
 ### Cost

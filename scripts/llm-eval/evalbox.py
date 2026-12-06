@@ -30,22 +30,21 @@ sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deplo
 sys.path.insert(0, str(HOST / "lib"))
 import accounts  # noqa: E402
 import agent_memory  # noqa: E402
+import prompt_profile  # noqa: E402
 import stub  # noqa: E402  (same dir: the stub names)
 from chat import chat_reply  # noqa: E402
 
 FIXTURES = HERE / "fixtures"
 SETPRIV = "/usr/bin/setpriv"
-INSTRUCTIONS = HOST / "lib/prompts/agent-tasks.md"
 # The CLIs a provider needs from the real ~/.local/bin (linked into the stub dir; nothing else from there).
 REAL_CLIS = ("claude", "codex", "codex-code-mode-host")
 SAFE_PATH = "/usr/bin:/bin"
 
 
 def instructions(agent, now_text, timezone, files_dir, memory_dir):
-    """RA_INSTRUCTIONS as telegram_bridge.instructions() builds it (same template and placeholders), with the
-    eval's fixed clock, scratch files dir and synthetic memory."""
-    text = (INSTRUCTIONS.read_text().replace("{TIMEZONE}", timezone).replace("{NOW}", now_text)
-            .replace("{FILES_DIR}", str(files_dir)))
+    """RA_INSTRUCTIONS as telegram_bridge.instructions() builds it (the same lib/prompt_profile.py call: the
+    local provider's lean prompt too), with the eval's fixed clock, scratch files dir and synthetic memory."""
+    text = prompt_profile.instructions(agent, timezone, now_text, files_dir)
     old = os.environ.get("RA_MEMORY_DIR")
     os.environ["RA_MEMORY_DIR"] = str(memory_dir)  # agent_memory reads it per call
     try:
