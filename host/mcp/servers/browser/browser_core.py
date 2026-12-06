@@ -67,6 +67,7 @@ import time
 import urllib.parse
 
 import sandbox_net  # host/lib/sandbox_net.py, copied next to this file by the install
+from browser_trace import current_trace_id
 from web_rules import (  # noqa: F401  (shared rules, host/lib/web_rules.py; tests use them as core.*)
     CHUNK, MAX_CHUNK, MAX_TEXT, MAX_LINKS, MAX_TYPE, UNTRUSTED, BLOCK_MARKERS, WEAK_MARKERS, TEXT_JS, LINKS_JS,
     FIELD_JS, CLICK_JS, Refused, check_url, resolve_refusal, request_refusal, luhn_card, TYPE_HISTORY, split_card,
@@ -475,6 +476,7 @@ class Browser:
     async def _run(self, tab, tool, args):
         tab.last_used = self.clock()
         tab.busy_mark = tab.proxy_busy()
+        tab.policy_call = (TOOL_METHODS[tool], current_trace_id(), set())
         try:
             return await asyncio.wait_for(getattr(tab, tool)(*args), TOOL_TIMEOUT_SEC), "ok"
         except Refused as e:
@@ -503,6 +505,7 @@ class Browser:
                 return tab.full_message().replace("The page didn't load", f"Browser error ({msg})", 1), "error"
             return f"Browser error: {msg}", "error"
         finally:
+            tab.policy_call = None
             tab.last_used = self.clock()
 
 
@@ -530,6 +533,7 @@ class Tab:
         self.last_used = owner.clock()
         self.adopt_popups = False
         self.refusals = collections.deque(maxlen=20)
+        self.policy_call = None  # current locked tool call, also visible to Playwright route callbacks
         self.busy_mark = 0  # the proxy's busy count when this tool call started
         self.copy_links = None  # the current page is a kept copy (home line, full browser): its links, no live page
         self.copy_via = None  # VIA_HOME | VIA_FULL
@@ -569,6 +573,19 @@ class Tab:
         self.context = self.page = self.proxy = None
         self.snap, self.links, self.copy_links, self.copy_via, self.typed = None, {}, None, None, {}
 
+    def _policy_refusal(self, reason):
+        # A page may issue many blocked subrequests. Record each reason once per active call.
+        if self.policy_call is None:
+            return
+        tool, trace_id, seen = self.policy_call
+        if reason in seen:
+            return
+        seen.add(reason)
+        try:
+            self.owner.spool("call", tool=tool, reason=reason, trace_id=trace_id)
+        except OSError as e:
+            log(f"browser policy: event not written: {e}")
+
     async def _route(self, route):
         req = route.request
         try:
@@ -576,6 +593,8 @@ class Tab:
         except Exception:  # noqa: BLE001 (a malformed URL: refuse it)
             why = "malformed URL"
         if why:
+            if req.resource_type != "media" or why != "audio and video aren't loaded":
+                self._policy_refusal("request_policy")
             if req.resource_type != "media":
                 self.refusals.append(f"{req.method} {req.url[:200]}: {why}")
             await route.abort("blockedbyclient")
@@ -592,6 +611,7 @@ class Tab:
         except Exception:  # noqa: BLE001 (a malformed URL: refuse it)
             leaves = True
         if leaves:
+            self._policy_refusal("copy_navigation")
             self.refusals.append(f"{req.method} {req.url[:200]}: another host than the page asked for ({label})")
             await route.abort("blockedbyclient")
             return
@@ -657,9 +677,14 @@ class Tab:
     # tools
 
     async def open(self, url, max_chars=CHUNK):
-        url = check_url(url)
+        try:
+            url = check_url(url)
+        except (Refused, ValueError):
+            self._policy_refusal("url_policy")
+            raise
         why = await asyncio.to_thread(self.owner.resolver, url)
         if why:
+            self._policy_refusal("resolve_policy")
             raise Refused(f"Refused: {why}")
         page = await self.ensure()
         self.refusals.clear()
@@ -671,6 +696,7 @@ class Tab:
             if self.proxy_full():
                 raise Refused(self.full_message()) from None
             if re.search(r"ERR_(TUNNEL_CONNECTION_FAILED|BLOCKED_BY_CLIENT|PROXY_CONNECTION_FAILED)", msg):
+                self._policy_refusal("navigation_policy")
                 raise Refused(f"The page was blocked: it (or a redirect) leads to a private, local or "
                               f"non-web address.{self._blocked_note()}") from None
             if "Timeout" in msg:
@@ -755,7 +781,8 @@ class Tab:
         """One metadata-only event for root (ra-homeline --spool -> trace action browser.full_browser)."""
         try:
             self.owner.spool("full", level="fullbrowser", host=host[:253], result=result, block_kind=kind,
-                             load_ms=ms, peak_mb=round(peak / 1024) if peak else None)
+                             load_ms=ms, peak_mb=round(peak / 1024) if peak else None,
+                             trace_id=current_trace_id())
         except OSError as e:
             log(f"full browser: event not written: {e}")
         log(f"full browser: result={result} kind={kind} ms={ms} peak_mb={round(peak / 1024) if peak else None} "
@@ -815,6 +842,7 @@ class Tab:
             snap, markers = await self._snapshot(resp.status if resp is not None else None, page)
             elsewhere = [u for u in [*redirect_chain(resp), snap.url] if not same_site(url, u)]
             if elsewhere:
+                self._policy_refusal("copy_navigation")
                 host = urllib.parse.urlsplit(elsewhere[0]).hostname or elsewhere[0]
                 raise Refused(f"it redirected to another host ({clean_line(host, 100)}), which {label} "
                               "doesn't follow; the page was dropped")
@@ -874,9 +902,11 @@ class Tab:
             raise Refused("Give a link number from browser_links or a CSS selector.")
         if self.copy_links is not None:
             if not (target.isdigit() and int(target) in self.links):
+                self._policy_refusal("view_only")
                 raise Refused(VIEW_ONLY.format(via=self.copy_via))
             why = click_refusal({"href": self.links[int(target)]})
             if why:
+                self._policy_refusal("click_policy")
                 raise Refused(f"Not clicking link [{target}]: {why}.")
             return await self.open(self.links[int(target)], max_chars)
         if target.isdigit():
@@ -888,6 +918,7 @@ class Tab:
                 href = self.links[n]
                 why = click_refusal({"href": href})
                 if why:
+                    self._policy_refusal("click_policy")
                     raise Refused(f"Not clicking link [{n}]: {why}.")
                 return await self.open(href, max_chars)
         else:
@@ -899,6 +930,7 @@ class Tab:
         info = await loc.evaluate(CLICK_JS)
         why = click_refusal(info)
         if why:
+            self._policy_refusal("click_policy")
             raise Refused(f"Not clicking: {why}. This browser only reads and navigates.")
         before = page.url
         self.adopt_popups = True
@@ -912,6 +944,7 @@ class Tab:
     async def type(self, selector, text, submit=False, max_chars=CHUNK):
         page = self._need_page()
         if self.copy_links is not None:
+            self._policy_refusal("view_only")
             raise Refused(VIEW_ONLY.format(via=self.copy_via))
         selector, text = str(selector or "").strip(), str(text or "")
         if not selector or len(selector) > 500:
@@ -927,6 +960,7 @@ class Tab:
         if not why and split_card(self.typed.get(field, ()), text):
             why = "together with what was typed into this field before, it looks like a payment card number"
         if why:
+            self._policy_refusal("field_policy")
             raise Refused(f"Not typing there: {why}. This browser only reads and navigates (no logins, no payments).")
         self.typed[field] = [*self.typed.get(field, ()), text][-TYPE_HISTORY:]
         await loc.fill(text, timeout=ACTION_TIMEOUT_MS)
@@ -944,6 +978,7 @@ class Tab:
     async def screenshot(self, full_page=False):
         page = self._need_page()
         if self.copy_links is not None:
+            self._policy_refusal("view_only")
             raise Refused(VIEW_ONLY.format(via=self.copy_via))
         outbox = self.owner.outbox
         outbox.mkdir(parents=True, exist_ok=True)

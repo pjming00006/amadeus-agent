@@ -10,10 +10,13 @@ import os
 import pathlib
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
 from support import ROOT
+
+import browser_trace  # noqa: E402
 
 import test_home_line as thl  # noqa: E402  (FakeLine, RootBase: ra-homeline in temp dirs)
 import test_mcp_browser as tmb  # noqa: E402  (its fake Playwright)
@@ -117,7 +120,7 @@ class RetryOrderTest(FullBase):
         self.assertTrue(ctx.kw["no_viewport"])  # Chrome's own window size, as in the experiment
         (ev,) = self.full_events()
         self.assertEqual(ev, {"level": "fullbrowser", "host": "www.zillow.com", "result": "opened",
-                              "block_kind": None, "load_ms": 0, "peak_mb": 900})
+                              "block_kind": None, "load_ms": 0, "peak_mb": 900, "trace_id": None})
         self.assertNotIn("san-jose", json.dumps(self.events))  # the host name only, never the URL
         # the copy is read-only, like the home line's
         for fn, args in (("type", ("#q", "tent")), ("screenshot", ()), ("click", ("#buy",))):
@@ -249,7 +252,7 @@ class LimitTest(FullBase):
         self.assertIn(core.FULL_BUSY, out)
         self.assertEqual(self.full_pws, [])
         self.assertEqual(self.full_events(), [{"level": "fullbrowser", "host": "www.zillow.com", "result": "busy",
-                                               "block_kind": None, "load_ms": None, "peak_mb": None}])
+                                               "block_kind": None, "load_ms": None, "peak_mb": None, "trace_id": None}])
 
     def test_a_waiting_page_gets_the_slot_when_it_frees(self):
         async def scenario():
@@ -363,21 +366,24 @@ class RootTraceTest(thl.RootBase):
         self.as_root()
         from ra_common import trace
         self.addCleanup(trace.TRACE.clear)
+        patcher = mock.patch.object(trace, "TRACE_DIR", str(self.dir / "actions"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def actions(self):
         from ra_common import trace
         out = []
         for p in pathlib.Path(trace.TRACE_DIR).glob("*.jsonl"):
             out += [json.loads(ln) for ln in p.read_text().splitlines()]
-        return [e for e in out if e["action"] == "browser.full_browser"]
+        return [e for e in out if e["action"].startswith("browser.")]
 
     def test_spool_turns_full_browser_events_into_metadata_traces(self):
         hl.spool_event(self.state, "full", level="fullbrowser", host="www.zillow.com", result="opened",
-                       block_kind=None, load_ms=9213, peak_mb=1005)
+                       block_kind=None, load_ms=9213, peak_mb=1005, trace_id="t_11111111")
         hl.spool_event(self.state, "full", level="fullbrowser", host="www.zocdoc.com", result="blocked",
                        block_kind="datadome", load_ms=1481, peak_mb=553)
-        hl.spool_event(self.state, "full", host="https://x/?q=secret", result="pwned", block_kind="Just a moment",
-                       load_ms=-5, peak_mb="lots")
+        hl.spool_event(self.state, "full", host="https://x/?q=secret", result="pwned", block_kind="unapproved",
+                       load_ms=-5, peak_mb="lots", trace_id=["bad"])
         code, out, err = self.main("--spool")
         self.assertEqual(code, 0, err)
         self.assertIn("3 handled, 0 dropped", out)
@@ -387,8 +393,42 @@ class RootTraceTest(thl.RootBase):
             ("ok", "www.zillow.com", "opened", None, 9213, 1005, "fullbrowser"),
             ("error", "www.zocdoc.com", "blocked", "datadome", 1481, 553, "fullbrowser"),
             ("error", None, "failed", None, None, None, "fullbrowser")], key=str))
+        self.assertEqual({e["meta"]["result"]: e["trace_id"] for e in self.actions()},
+                         {"opened": "t_11111111", "blocked": None, "failed": None})
         self.assertNotIn("secret", json.dumps(self.actions()))
         self.assertEqual([e for e in self.events() if e["source"] == "homeline" and e["action"] == "open"], [])
+
+    def test_concurrent_policy_refusals_keep_only_request_metadata(self):
+        browser = core.Browser("unused", self.dir, resolver=lambda _: None,
+                               spool=lambda kind, **fields: hl.spool_event(self.state, kind, **fields))
+
+        async def run():
+            await asyncio.gather(*(invoke(sid, tid) for sid, tid in
+                                   (("a", "t_aabbccdd"), ("b", "t_eeff0011"), ("a", None), ("b", "bad-id"))))
+            self.assertIsNone(browser_trace.current_trace_id())
+
+        async def invoke(sid, tid):
+            headers = {"mcp-session-id": sid}
+            if tid is not None:
+                headers[browser_trace.TRACE_HEADER] = tid
+            ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+            # This refuses before DNS or Chromium.
+            answer = await browser_trace.call(ctx, browser, "open", "file:///synthetic/trace-private-path")
+            self.assertIn("Only http:// and https://", answer)
+
+        asyncio.run(run())
+        hl.spool_event(self.state, "call", tool="browser_open", reason="not-allowlisted",
+                       trace_id="t_11111111")
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_22222222"}):
+            code, out, err = self.main("--spool")
+        self.assertEqual(code, 0, err)
+        self.assertIn("4 handled, 1 dropped", out)
+        events = self.actions()
+        self.assertCountEqual([e["trace_id"] for e in events], ["t_aabbccdd", "t_eeff0011", None, None])
+        for event in events:
+            self.assertEqual((event["action"], event["outcome"], event["reason"]),
+                             ("browser.call", "refused", "url_policy"))
+            self.assertEqual(event["meta"], {"tool": "browser_open", "reported_by": "browser"})
 
     def test_path_unit_watches_the_outbox_the_browser_writes(self):
         self.assertEqual(hl.OUTBOX_NAME, rh.OUTBOX_NAME)

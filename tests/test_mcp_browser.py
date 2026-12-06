@@ -7,6 +7,7 @@ Run: make test   (or: python -m unittest discover -s tests)
 
 import asyncio
 import base64
+import contextvars
 import os
 import pathlib
 import socket
@@ -16,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, test isolation)
@@ -24,6 +26,7 @@ from support import ROOT
 BROWSER_DIR = ROOT / "host/mcp/servers/browser"
 sys.path.insert(0, str(BROWSER_DIR))
 import browser_core as core  # noqa: E402
+import browser_trace  # noqa: E402
 
 PUBLIC = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", 443))]
 
@@ -591,6 +594,32 @@ class SessionTest(unittest.TestCase):
             asyncio.run(handler(r))
             self.assertEqual(r.result[0], want, url)
 
+    def test_route_refusals_are_deduplicated_during_a_tool_call(self):
+        self.call("open", "https://example.com/")
+        handler = self.pws[0].browsers[0].contexts[0].routes[0][1]
+        page = self.page()
+        original_goto = page.goto
+        events = []
+        self.s.spool = lambda kind, **fields: events.append((kind, fields))
+
+        async def goto(*args, **kwargs):
+            for url, resource in (("file:///synthetic/one", "document"),
+                                  ("file:///synthetic/two", "document"),
+                                  ("https://example.com/synthetic/video", "media")):
+                route = FakeRoute(url, resource, False, "GET")
+                # Playwright's callback can run outside the request's context.
+                await asyncio.create_task(handler(route), context=contextvars.Context())
+                self.assertEqual(route.result[0], "abort")
+            return await original_goto(*args, **kwargs)
+
+        page.goto = goto
+        headers = {"mcp-session-id": core.LOCAL, browser_trace.TRACE_HEADER: "t_aaaaaaaa"}
+        ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(headers=headers)))
+        asyncio.run(browser_trace.call(ctx, self.s, "open", "https://example.com/"))
+        asyncio.run(handler(FakeRoute("file:///synthetic/idle", "document", False, "GET")))
+        self.assertEqual(events, [("call", {"tool": "browser_open", "reason": "request_policy",
+                                           "trace_id": "t_aaaaaaaa"})])
+
     def test_a_full_proxy_is_named_not_a_generic_reset(self):
         self.call("open", "https://example.com/")
         page, proxy = self.page(), self.tab().proxy
@@ -1056,7 +1085,7 @@ class ServerJsonTest(unittest.TestCase):
         self.assertEqual(s["chromium_sandbox"], ["{downloads}/chromium/chrome-headless-shell",
                                                  "{downloads}/chrome/chrome"])  # both with their own sandbox
         self.assertIn("{outbox}", s["args"])
-        self.assertEqual(s["host_lib"], ["sandbox_net.py", "web_rules.py"])
+        self.assertEqual(s["host_lib"], ["browser_trace.py", "sandbox_net.py", "web_rules.py"])
         self.assertIn("arm64", s["downloads"]["chromium"])
         self.assertTrue(s["outbox"])
         # one full-browser page (~1.0 GB peak) + one busy headless tab (~0.6 GB) + drivers (t4g.medium)

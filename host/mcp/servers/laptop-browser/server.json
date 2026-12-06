@@ -17,7 +17,7 @@
   "env": {},
   "secrets": [],
   "state": true,
-  "host_lib": ["host_config.py", "laptop_mcp_auth.py", "sandbox_net.py", "site_ladder.py", "web_rules.py"],
+  "host_lib": ["browser_trace.py", "host_config.py", "laptop_mcp_auth.py", "sandbox_net.py", "site_ladder.py", "web_rules.py"],
   "memory_max": "200M",
   "outbox": true,
   "tools": {
