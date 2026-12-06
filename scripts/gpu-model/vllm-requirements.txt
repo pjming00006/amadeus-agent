@@ -945,3 +945,6 @@ flashinfer-cubin @ https://github.com/flashinfer-ai/flashinfer/releases/download
 flashinfer-jit-cache @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl \
     --hash=sha256:567dc9a3fa1bc0f9856fbd7e2550ce3e4b169a69ca2accb6c6e0a45648c61c6c
     # for flashinfer-python==0.7.3
+flashinfer-jit-cache-sm89 @ https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.3/flashinfer_jit_cache_sm89-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl \
+    --hash=sha256:943d9942f0ceb02f8ca179012ad3af7b994338fde8b68a5cdcc2ff98693a6542
+    # for flashinfer-python==0.7.3

@@ -59,6 +59,11 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("only through\n  `ra-sandbox`, never directly on this host", lean)
         self.assertIn("/tmp/ra-git-<repo>.lock", lean)
         self.assertIn("other agent CLIs", lean)
+        # Live tests 2026-12-05: it ran ra-sleep for "turn yourself off" and didn't know where it ran.
+        self.assertIn("only the model is on the GPU box", lean)
+        self.assertIn("means `sudo ra-gpu stop`, never `ra-sleep`", lean)
+        self.assertIn("very last action", lean)
+        self.assertIn("max_output_tokens", lean)
 
     def test_lean_memory_has_no_index(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {"RA_MEMORY_DIR": d}):
@@ -66,6 +71,8 @@ class ProfileTest(unittest.TestCase):
             lean = agent_memory.memory_section("local", "lean")
             full = agent_memory.memory_section("local", "full")
         self.assertIn(f"{d}/MEMORY.md", lean)
+        self.assertIn("not into memory", lean)
+        self.assertIn("`modified:` timestamp", lean)
         self.assertNotIn("Secret pref", lean)
         self.assertIn("Secret pref", full)
         self.assertNotRegex(lean, r"\{[A-Z_]+\}")

@@ -113,6 +113,9 @@ host/lib/chat/conversations.py   each chat's conversations (current inline + par
 host/lib/chat/gpu_wake.py        before a turn of an agent whose provider_features says "local-model": `sudo ra-gpu
                             status`, one warming-up notice, `sudo ra-gpu start --wait` (then RA_GPU_READY=1), or
                             "unavailable" (the same fallback as provider_chat's)
+host/lib/chat/gpu_idle_notice.py the GPU box's idle-stop heads-up (bridge tick): last self-hosted model_call (traces/models)
+                            + agent_settings.gpu_idle_stop_minutes -> one notice to the owner max(1, idle/5) min
+                            before the box stops itself, once per idle period, only while ra-gpu says healthy
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick

@@ -25,6 +25,12 @@
 #
 # No provider_native_memory: the bridge appends the shared-memory rules (lib/agent_memory.py).
 #
+# Context window: Codex doesn't know the self-hosted model, so it assumes a huge window (it logged
+# model_context_window 258400 against vLLM's 45056) and never compacts. Every run gets the alias's real window
+# from the gateway's client file (context_windows, from host/gateway/models.json, which a test keeps equal to the
+# GPU box's MAX_MODEL_LEN) and an auto-compact threshold at 2/3 of it (local_context_args). Per run (-c), not in
+# config.toml: an alias change needs no rewrite.
+#
 # Lean prompt (lib/prompt_profile.py): the self-hosted model's context window is small, so chat turns get the
 # short instructions (lib/prompts/agent-tasks-lean.md + agent-memory-lean.md, no MEMORY.md index inline) and
 # only the MCP servers in agent_settings.local_mcp_servers (default: browser; providers/local/mcp.py).
@@ -90,6 +96,16 @@ local_client() {
 # local_self_hosted ALIAS: exit 0 when the gateway serves ALIAS from the GPU box (the client file's self_hosted).
 local_self_hosted() {
   jq -e --arg a "$1" '(.self_hosted // []) | index($a) != null' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1
+}
+
+# local_context_args ALIAS: the -c options that tell Codex the alias's real context window and compact at 2/3
+# of it, one per line (nothing when the client file has no window for the alias, e.g. luna: Codex's own
+# default). Option names checked in the pinned Codex 0.173.0 binary's config schema.
+local_context_args() {
+  local window
+  window=$(jq -r --arg a "$1" '(.context_windows // {})[$a] // empty | numbers | floor' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null)
+  [[ "$window" =~ ^[0-9]+$ ]] && [ "$window" -ge 1024 ] || return 0
+  printf '%s\n' -c "model_context_window=$window" -c "model_auto_compact_token_limit=$((window * 2 / 3))"
 }
 
 # local_ready ALIAS: exit 0 when a turn can go to the gateway; else prints the plain reason (exit 1).
@@ -164,6 +180,31 @@ local_finish() {
       else . end'
 }
 
+# local_box_state: the GPU box's state from `sudo -n ra-gpu status --json` (healthy, running, starting, stopping,
+# stopped, absent), or nothing when ra-gpu isn't installed or didn't answer. ra-gpu writes its gpu.status
+# action event under the turn's trace id (RA_TRACE_ID, kept through sudo).
+local_box_state() {
+  [ -x "$LOCAL_RA_GPU" ] || return 0
+  timeout -k 5 60 sudo -n ra-gpu status --json </dev/null 2>/dev/null | tail -n 1 |
+    jq -r '.state // empty | strings | select(test("^[a-z]+$"))' 2>/dev/null || true
+}
+
+# local_box_down STATE: a failed turn's JSON line (stdin) when the GPU box isn't healthy (STATE) -> a clear line
+# instead of Codex's own text for a backend that's gone (with a stopped box it said "We're currently
+# experiencing high demand"). A reply the model already gave (e.g. before its own `sudo ra-gpu stop`) is kept,
+# with one line saying the turn ended there, and doesn't fall back (no repeat of its tool calls elsewhere);
+# without one the turn falls back, like any turn whose model went away.
+local_box_down() {
+  jq -c --arg st "$1" '
+    if (.text // "") != "" then
+      del(.unavailable) | .error = null
+      | .text += "\n\n_The local model box is \($st), so this turn ended here._"
+    else
+      .error = "the local model box is \($st): the model couldn'"'"'t be reached"
+      | .unavailable = "the GPU box is \($st)"
+    end'
+}
+
 provider_install() {
   local_home || return 1
   codex_provider_install || return 1
@@ -207,8 +248,9 @@ provider_serve() {
   local_home || return 1
   local alias; alias=$(local_alias) || return 1
   local_write_config || return 1
+  local window_args; mapfile -t window_args < <(local_context_args "$alias")
   cd "$(workdir)" || return
-  RA_GATEWAY_API_KEY=$(local_client api_key) codex -c "model_provider=\"$LOCAL_PROVIDER_ID\"" -m "$alias"
+  RA_GATEWAY_API_KEY=$(local_client api_key) codex -c "model_provider=\"$LOCAL_PROVIDER_ID\"" "${window_args[@]}" -m "$alias"
 }
 
 # Images: attached with --image like codex's (whether the model reads them depends on the alias's model).
@@ -245,14 +287,23 @@ provider_chat() {
     local_unavailable "$session" "its Codex config couldn't be written"
     return 0
   fi
-  local minutes tmp
+  local minutes tmp window_args
   minutes=$(local_minutes local_turn_timeout_minutes 15)
+  mapfile -t window_args < <(local_context_args "$alias")
   tmp=$(mktemp)
   RA_GATEWAY_API_KEY=$(local_client api_key)
   export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=local
   codex_chat "$(setting local_chat_sandbox workspace-write)" "$alias" "$session" \
     -c "model_provider=\"$LOCAL_PROVIDER_ID\"" \
-    -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' <<<"$msg" >"$tmp"
-  local_finish "$CODEX_RC" "$minutes" <"$tmp"
+    -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' "${window_args[@]}" <<<"$msg" >"$tmp"
+  local out state
+  out=$(local_finish "$CODEX_RC" "$minutes" <"$tmp")
   rm -f "$tmp"
+  # A failed turn on the GPU box's model: is the box still up? (ra-gpu's own status, one call; only after a
+  # failure.) Not healthy: say so plainly instead of Codex's generic error.
+  if [ "$(jq -r '.error // empty' <<<"$out")" != "" ] && local_self_hosted "$alias" &&
+    state=$(local_box_state) && [ -n "$state" ] && [ "$state" != healthy ] && [ "$state" != absent ]; then
+    out=$(local_box_down "$state" <<<"$out")
+  fi
+  printf '%s\n' "$out"
 }
