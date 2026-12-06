@@ -282,8 +282,11 @@ class TapTest(Base):
         self.assertEqual(self.gh.keys["notes"], [{"title": "remote-agent (aws)", "key": pubkey(), "read_only": False}])
         self.assertIn(f"✅ Created private repo {OWNER}/notes", out["text"])
         self.assertNotIn("reply_markup", out)  # buttons gone
-        self.assertEqual(self.queued, [{"repo_created": {"id": self.r["id"], "owner": OWNER, "name": "notes"},
-                                        "chat_id": 42, "user_id": OWNER_TG, "text": ""}])
+        body, = self.queued
+        self.assertRegex(body["trace_id"], r"^t_[0-9a-f]{16}$")
+        self.assertEqual({k: v for k, v in body.items() if k != "trace_id"},
+                         {"repo_created": {"id": self.r["id"], "owner": OWNER, "name": "notes"},
+                          "chat_id": 42, "user_id": OWNER_TG, "text": ""})
         self.assertEqual(proposals(self.ssm), {})
 
     def test_replay_is_refused(self):
@@ -468,24 +471,33 @@ class HostTest(Base):
         return code, out.getvalue(), err.getvalue()
 
     def test_request_tap_clone(self):
-        code, out, err = self.main("request", "notes", "--description", "Reading notes")
+        origin = "t_0123456789abcdef"
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": origin}):
+            code, out, err = self.main("request", "notes", "--description", "Reading notes")
         self.assertEqual(code, 0, err)
         rid = re.search(r"NOT created yet: request ([0-9a-f]{12}) waiting for the owner's approval in Telegram",
                         out).group(1)
         self.assertEqual(self.agentctl_calls, [("repo-key", f"{OWNER}/notes")])
         (stored,) = proposals(self.ssm).values()
         self.assertEqual(stored["pubkey"], pubkey(3))  # comment dropped
+        self.assertEqual(stored["origin_trace_id"], origin)
         self.assertIn(rid, self.main("--list-pending")[1])
         self.tap("c")
         self.assertEqual(self.gh.keys["notes"][0]["key"], pubkey(3))
         (body,) = self.queued
         self.assertTrue(email_relay.wanted(body))
+        approved, created = h.activity.RECORDED[-2:]
+        self.assertEqual((approved["outcome"], approved["actor"]), ("approved", "owner"))
+        self.assertEqual((created["outcome"], created["actor"]), ("done", "system"))
+        self.assertEqual(created["details"]["origin_trace_id"], origin)
+        self.assertNotEqual(created["details"]["trace_id"], body["trace_id"])
         sent = []
         tg = types.SimpleNamespace(send=lambda chat, text: sent.append((chat, text)))
 
         def runner(argv, input, **kw):
             self.assertEqual(argv, ["sudo", "-n", "/usr/local/bin/ra-repo", "--created"])
-            code, out, err = self.main("--created", stdin=input)
+            with mock.patch.dict(os.environ, {"RA_TRACE_ID": kw["env"]["RA_TRACE_ID"]}):
+                code, out, err = self.main("--created", stdin=input)
             return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
         email_relay.run_repo_created(tg, body, runner)
         self.assertEqual(self.agentctl_calls[-1], ("clone", f"{OWNER}/notes"))

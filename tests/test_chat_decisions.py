@@ -476,11 +476,29 @@ class PushTest(Base):
         self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1, "seen: one line, whichever came first")
 
     def test_a_decision_before_its_proposal_was_read_reads_the_bucket_first(self):
+        self.create["details"]["trace_id"] = "t_0123456789abcdef"
         s3 = FakeS3([self.create, self.confirm])
-        with mock.patch.object(cd, "s3_client", lambda: s3):
+        with mock.patch.object(cd, "s3_client", lambda: s3), \
+                mock.patch.object(cd.tracing, "write_action") as trace:
             self.push(self.confirm)
         self.assertTrue(s3.got, "read the Lambda's half")
+        call = trace.call_args
+        self.assertEqual(call.kwargs["origin_trace_id"], self.create["details"]["trace_id"])
+        self.assertEqual(call.kwargs["request_id"], self.confirm["request_id"])
+        self.assertNotEqual(call.args[4], call.kwargs["origin_trace_id"])
         self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1)
+
+    def test_two_move_cards_for_one_task_use_their_own_origin(self):
+        first, second = "t_0123456789abcdef", "t_feedfeedfeedfeed"
+        for mid, tid in ((10, first), (11, second)):
+            self.push(activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                          {"chat": GROUP, "conv": "0a0b0c0d", "trace_id": tid,
+                                           "card_id": f"{GROUP}:{mid}"}, at(self.now - 60)), mid)
+        with mock.patch.object(cd.tracing, "write_action") as trace:
+            self.push(activity_event.make("task", "move", "discarded", "t3619", "owner",
+                                          details={"card_id": f"{GROUP}:10"}), 12)
+        self.assertEqual(trace.call_args.kwargs["origin_trace_id"], first)
+        self.assertEqual(trace.call_args.kwargs["request_id"], "t3619")
 
     def traced(self, action):
         """This test's action events for action (metadata only), from RA_TRACES."""
@@ -499,7 +517,8 @@ class PushTest(Base):
                 cd.catch_up(self.bridge.state, now=self.now)
             pushes, catch_ups = self.traced("decision.push"), self.traced("decision.catch_up")
         self.assertEqual([(e["outcome"], e["reason"]) for e in pushes], [("ok", None), ("refused", "bad_event")])
-        self.assertEqual(pushes[0]["meta"], {"source": "task", "lines": 0})
+        self.assertEqual(pushes[0]["meta"]["request_id"], self.create["request_id"])
+        self.assertIsNone(pushes[0]["meta"]["origin_trace_id"])
         self.assertNotIn("20:40", json.dumps(pushes), "no subjects in traces")
         self.assertEqual([e["outcome"] for e in catch_ups], ["ok"])
 

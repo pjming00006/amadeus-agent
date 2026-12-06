@@ -89,7 +89,7 @@ REMOTE_SOURCES = ("task", "followup", "repo", "deploy", "job")  # the Lambda's o
 # traced once by the bridge (tap_trace), from the push or from the log read, whichever comes first ("traced").
 TRACED_SOURCES = ("peer", "chat")
 DECIDED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed", "started")
-NOT_DECISIONS = ("deliver", "move_chat")  # a task's chat gone or moved (tasks.chat_gone_request): no line
+NOT_DECISIONS = ("deliver", "move_chat", "fire", "dispatch")  # a task's chat gone or moved (tasks.chat_gone_request): no line
 FINAL = tuple(o for o in DECIDED if o not in ("approved", "started"))
 WAKE_PER_DAY, WAKE_GAP = 6, 600
 SUBJECT_CHARS = 80
@@ -188,7 +188,32 @@ def reason_of(ev):
 
 
 def event_id(ev):
-    return "|".join(str(ev.get(k)) for k in ("ts", "source", "action", "request_id", "outcome", "actor"))
+    fields = [str(ev.get(k)) for k in ("ts", "source", "action", "request_id", "outcome", "actor")]
+    if card_id := ev["details"].get("card_id"):
+        fields.append(str(card_id))
+    return "|".join(fields)
+
+
+def request_key(ev, known=None):
+    key = f"{ev['source']}:{ev['request_id']}"
+    card_id = ev["details"].get("card_id")
+    if ev["action"] != "move" or not isinstance(card_id, str) or not re.fullmatch(r"-?[0-9]{1,20}:[0-9]{1,20}", card_id):
+        return key
+    card_key = f"{key}:{card_id}"
+    if known is not None and card_key not in known:
+        # A move card sent before card IDs were recorded had only the task ID.
+        legacy = known.get(key, {})
+        if (legacy.get("subject") or "").startswith("Move here: "):  # wake-bot tasks.MOVE_SUBJECT
+            return key
+    return card_key
+
+
+def origin_trace(st, ev):
+    details = ev["details"]
+    req = st["reqs"].get(request_key(ev, st["reqs"]), {})
+    return (tracing.valid_trace_id(details.get("origin_trace_id"))
+            or tracing.valid_trace_id(req.get("origin_trace_id"))
+            or (tracing.valid_trace_id(details.get("trace_id")) if ev["actor"] == "agent" else None))
 
 
 def origin_for(st, ev):
@@ -196,8 +221,8 @@ def origin_for(st, ev):
     origin (st["reqs"]). -> {"conv", "chat"} or None."""
     if ev["actor"] == "agent":
         return origin_of(ev["details"])
-    req = st["reqs"].get(f"{ev['source']}:{ev['request_id']}") if ev["request_id"] else None
-    return {k: req.get(k) for k in ("conv", "chat")} if isinstance(req, dict) else None
+    req = st["reqs"].get(request_key(ev, st["reqs"])) if ev["request_id"] else None
+    return origin_of(req) if isinstance(req, dict) else None
 
 
 def ingest(st, ev):
@@ -210,9 +235,10 @@ def ingest(st, ev):
     src, rid, act, d = ev["source"], ev["request_id"], ev["action"], ev["details"]
     if ev["actor"] == "agent":
         o = origin_of(d) if rid and ev["outcome"] in ("proposed", "started") else None
-        if o:
-            st["reqs"][f"{src}:{rid}"] = dict(o, notify=d.get("notify") is True, subject=ev["subject"], at=at,
-                                             source=src, rid=rid, parts=[])
+        trace_id = tracing.valid_trace_id(d.get("trace_id"))
+        if rid and ev["outcome"] in ("proposed", "started") and (o or trace_id):
+            st["reqs"][request_key(ev)] = dict(o or {}, notify=d.get("notify") is True, subject=ev["subject"], at=at,
+                                              source=src, rid=rid, parts=[], origin_trace_id=trace_id)
         return []
     if ev["outcome"] not in DECIDED or act in NOT_DECISIONS:
         return []
@@ -234,8 +260,9 @@ def ingest(st, ev):
         reqs = [(key, st["reqs"].setdefault(key, {"notify": False, "subject": ev["subject"], "at": at,
                                                   "source": src, "rid": rid, "action": act, "parts": []}))]
     else:
-        key = f"{src}:{rid}"
-        reqs = [(key, st["reqs"][key])] if rid and key in st["reqs"] else []
+        key = request_key(ev, st["reqs"])
+        req = st["reqs"].get(key)
+        reqs = [(key, req)] if rid and req and (req.get("conv") or req.get("chat")) else []
     out = []
     for key, req in reqs:
         part = [ev["actor"], ev["outcome"], reason_of(ev), act]
@@ -417,23 +444,26 @@ def receive(bridge, body, now=None):
         tracing.write_action("bridge", "decision.push", "refused", "off" if not bridge.owner else "bad_event", trace)
         return log("decisions: pushed event dropped (malformed, or not one we read)") or 0
     now = int(now or time.time())
+    meta = {"source": ev["source"], "request_id": ev["request_id"],
+            "decision_trace_id": tracing.valid_trace_id(ev["details"].get("trace_id"))}
     try:
         with _lock:
             st = load(now)
             if (ev["actor"] != "agent" and ev["source"] not in ("job", "deploy") and ev["request_id"]
                     and ev["outcome"] in DECIDED and ev["action"] not in NOT_DECISIONS
-                    and f"{ev['source']}:{ev['request_id']}" not in st["reqs"]):
+                    and request_key(ev) not in st["reqs"]):
                 events = read_events(bridge, st, now, local=True, remote=True)  # its proposal, from the log
                 bridge.__dict__.setdefault("decisions_read", {"local": 0, "remote": 0}).update(local=now, remote=now)
             else:
                 events = []
             kept = apply(bridge, st, sorted(traced_taps(st, events) + [ev], key=lambda e: e["ts"]), now)
+            meta["origin_trace_id"] = origin_trace(st, ev)
             save(st, now)
     except Exception as e:  # noqa: BLE001
-        tracing.write_action("bridge", "decision.push", "error", e.__class__.__name__, trace)
+        tracing.write_action("bridge", "decision.push", "error", "apply_failed", trace, **meta)
         log(f"decisions: pushed event: {e!r}")
         return 0
-    tracing.write_action("bridge", "decision.push", "ok", None, trace, source=ev["source"], lines=kept)
+    tracing.write_action("bridge", "decision.push", "ok", None, trace, lines=kept, **meta)
     return kept
 
 
@@ -493,7 +523,8 @@ def queue_wake(bridge, st, where, key, now):
     with bridge.cond:
         bridge.enqueue(f"{KIND}:{key}:{now}", {"handle": None, "sent": now * 1000,
                                                "body": {"chat_id": chat_key, "user_id": bridge.owner,
-                                                        KIND: {"conv_id": conv, "key": key}}})
+                                                        KIND: {"conv_id": conv, "key": key,
+                                                               "origin_trace_id": st["reqs"][key].get("origin_trace_id")}}})
         bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id(conv), seen_activity, now))
     log(f"decisions: {key}: turn queued in conversation {conv}")
     return True
@@ -525,7 +556,8 @@ def run(tb, tg, agents, msg, state, lock):
             return log(f"decisions: conversation {cid} already got its lines")
         tb.save_state(state)
     text = chat_reactions.with_lines(PROMPT.read_text().strip(), lines)
-    trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": task_id(cid), "attachments": 0}
+    trace = {"trace_id": tracing.new_trace_id(), "entry": KIND, "task_id": task_id(cid), "attachments": 0,
+             "origin_trace_id": tracing.valid_trace_id(d.get("origin_trace_id"))}
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=KIND, conv_id=cid)
     if limit is not None or trace.get("outcome") == "error" or not new_session:

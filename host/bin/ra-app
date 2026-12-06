@@ -184,6 +184,7 @@ from ra_common import sandbox_net  # noqa: E402  (host/lib/sandbox_net.py, copie
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char  # noqa: E402
 from ra_common.trace import TRACE, trace, trace_write  # noqa: E402
+from ra_common.trace import current_trace_id, link_request_trace
 
 BUNDLE = "/opt/remote-agent"
 MANIFEST_DIR = BUNDLE + "/apps"
@@ -1828,7 +1829,7 @@ def housekeeping(now=None):
             if kind == "json":
                 meta = json.loads(read_private(p))
                 if meta.get("expires", 0) <= now:
-                    outcome("expired", request=rid, **request_fields(meta))
+                    outcome("expired", request=rid, origin_trace_id=meta.get("origin_trace_id"), **request_fields(meta))
                     os.unlink(p)
             elif kind == "used.json" and os.lstat(p).st_mtime < now - USED_KEEP:
                 os.unlink(p)
@@ -2032,6 +2033,9 @@ def propose(meta, ttl):
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
+        origin_trace_id = current_trace_id()
+        if origin_trace_id:
+            meta["origin_trace_id"] = origin_trace_id
         h = approval.request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
@@ -2246,6 +2250,7 @@ def take_request(token, now):
             raise Refused(f"request {rid} expired")
         if not hmac.compare_digest(approval.preview_sha(render_preview(meta, h)), token["p"]):
             raise Refused(f"the Telegram message that was approved isn't request {rid}'s own preview")
+        link_request_trace(meta)
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
         os.unlink(request_file(rid))
@@ -2326,6 +2331,7 @@ def cmd_approval(stdin):
             raise Refused("not a well-formed approval") from None
         if isinstance(token, dict) and isinstance(token.get("id"), str) and REQUEST_ID.fullmatch(token["id"]):
             rid = token["id"]  # for the log only: which request a refused tap named (--history)
+            trace(request_id=rid)
         chat = approval.stored_chat(token, request_file, read_private)
         text, code = apply_approval(token)
     except (ValueError, KeyError, TypeError, OSError) as e:
@@ -2358,6 +2364,7 @@ def cmd_discard(rid):
                                 "at": int(time.time())})
         write_private(request_file(rid, "used.json"), json.dumps(used, ensure_ascii=False))
         os.unlink(request_file(rid))
+    link_request_trace(meta)
     outcome("discarded", request=rid)
     return 0, f"Discarded request {rid} (its Telegram buttons no longer work)."
 

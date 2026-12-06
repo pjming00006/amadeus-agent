@@ -247,10 +247,10 @@ def _isolate_task_alerts():
     task_alerts.REGISTRY = TASK_STATE / "tasks-seen.json"
     real_send, real_list = task_alerts.send_email, task_alerts.list_tasks
 
-    def send_email(subject, body, runner=None):
+    def send_email(subject, body, runner=None, *, trace_id=None):
         if runner is None:
             return TASK_EMAILS.append((subject, body))
-        return real_send(subject, body, runner=runner)
+        return real_send(subject, body, runner=runner, trace_id=trace_id)
 
     def list_tasks(runner=None):
         return [] if runner is None else real_list(runner=runner)

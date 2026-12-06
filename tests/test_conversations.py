@@ -11,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 import support
 from support import ROOT, FakeTelegram
@@ -336,6 +337,20 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.calls[-1][:2], ("codex", "codex-2"))
         self.dispatch({"command": "stay", "token": token, "text": ""}, 10 ** 6 + 1)
         self.assertIn("out of date", self.tg.texts()[-1], "a second tap")
+
+    def test_bridge_command_and_button_outcomes_share_queue_trace(self):
+        tid = "t_0123456789abcdef"
+        with mock.patch.object(tb.tracing, "write_action") as trace:
+            self.dispatch({"text": "/new private first message", "trace_id": tid}, 900)
+            self.dispatch({"text": "/here", "trace_id": tid}, 901)
+            self.dispatch({"command": "go", "token": "a1b2c3d4", "trace_id": tid}, 902)
+            self.dispatch({"text": "/chats 15", "trace_id": tid}, 903)
+            self.dispatch({"text": "/stopjob", "trace_id": tid}, 904)
+        self.assertEqual([call.args[1:5] for call in trace.call_args_list],
+                         [("bridge.new", "ok", None, tid), ("bridge.here", "noop", "usage", tid),
+                          ("bridge.go", "refused", "busy", tid), ("bridge.chats", "refused", "not_found", tid),
+                          ("bridge.stopjob", "noop", "usage", tid)])
+        self.assertNotIn("private first message", repr(trace.call_args_list))
 
     def test_here_and_where_commands(self):
         a_reply = self.switched()
@@ -878,6 +893,8 @@ class LambdaButtonsTest(unittest.TestCase):
         self.tap("chat:stay:1795954437")
         self.tap("chat:idlenew:1795954437")
         self.tap("chat:go:a1b2c3d4")
+        tap = self.h.activity.RECORDED[-1]
+        self.assertEqual(tap["details"]["trace_id"], self.queued[-1]["trace_id"])
         self.assertEqual([(q["command"], q["token"]) for q in self.queued],
                          [("stay", "1795954437"), ("idle_new", "1795954437"), ("go", "a1b2c3d4")])
         for data in ("chat:stay:", "chat:stay:../x", "chat:idlenew:1;rm"):

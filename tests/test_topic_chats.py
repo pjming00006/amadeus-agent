@@ -537,7 +537,7 @@ class AgentTasksTest(HostBase):
         self.assertEqual(code, 0)
         stamp = {k: calls[0].pop(k) for k in ("v", "origin_kind", "exp", "nonce", "sig")}  # root's signature
         self.assertEqual(calls, [{"action": "move", "id": "t1a2b", "chat_id": "-1001", "user_id": OWNER,
-                                  "conv_id": "a1b2c3d4"}])
+                                  "conv_id": "a1b2c3d4", "trace_id": "t_0123456789abcdef"}])
         self.assertEqual((stamp["v"], stamp["origin_kind"]), (1, None))
         ev = trace_events()[before:]
         self.assertEqual([(e["tool"], e["action"], e["outcome"], e["meta"], e["trace_id"]) for e in ev],

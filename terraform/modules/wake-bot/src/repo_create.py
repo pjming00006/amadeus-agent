@@ -40,6 +40,7 @@ import urllib.error
 import urllib.request
 
 import activity
+from activity_event import valid_trace_id
 import handler as h
 from email_approval import (AUTO_ENTITIES, approval_chat, is_owner, normalize, tapped_labels, tell_moved,
                             webhook_secret_now)
@@ -167,7 +168,10 @@ def pending():
             if live:
                 out.append(p)
             else:
-                take(prm["Name"].rsplit("/", 1)[-1])
+                pid = prm["Name"].rsplit("/", 1)[-1]
+                if take(pid) and p and ID_RE.fullmatch(pid):
+                    activity.record("repo", "expire", "expired", pid, "system",
+                                    details={"origin_trace_id": p.get("origin_trace_id")})
         token = r.get("NextToken")
         if not token:
             return out
@@ -205,6 +209,9 @@ def handle_proposal(req):
         return {"ok": False, "error": str(e)}
     p = {"v": 1, "id": secrets.token_hex(6), "owner": owner(), "name": name, "description": description,
          "pubkey": pubkey, "exp": int(time.time()) + PROPOSAL_TTL}
+    origin_trace_id = valid_trace_id(req.get("origin_trace_id"))
+    if origin_trace_id:
+        p["origin_trace_id"] = origin_trace_id
     hp = proposal_hash(p)
     buttons = [[{"text": LABELS[a], "callback_data": f"repo:{a}:{p['id']}:{hp}"} for a in ("c", "d")]]
     r = h.telegram_api("sendMessage", chat_id=chat, text=render(p), disable_web_page_preview=True,
@@ -236,7 +243,7 @@ def handle_discard(req):
         activity.record("repo", "discard", "noop", pid, "agent", "", {"reason": "not waiting"})
         return {"ok": False, "error": f"request {pid} isn't waiting"}
     activity.record("repo", "discard", "discarded", pid, "agent", f"{p.get('owner') or ''}/{p.get('name') or ''}"
-                    if p.get("name") else "", {"via": "ra-repo"})
+                    if p.get("name") else "", {"via": "ra-repo", "origin_trace_id": p.get("origin_trace_id")})
     if p.get("chat_id") and p.get("message_id"):
         try:
             h.telegram_api("editMessageText", chat_id=p["chat_id"], message_id=p["message_id"],
@@ -257,10 +264,13 @@ def handle_callback(cq, headers):
     data = cq.get("data") or ""
     m = CALLBACK_RE.fullmatch(data)
     p = None
+    trace_id = activity.new_trace_id()
 
-    def record(outcome, reason=None):
+    def record(outcome, reason=None, actor=None):
         activity.record("repo", "discard" if m and m[1] == "d" else "create", outcome, m[2] if m else None,
-                        h.who(user_id), f"{p['owner']}/{p['name']}" if p else "", {"reason": reason})
+                        actor or h.who(user_id), f"{p['owner']}/{p['name']}" if p else "",
+                        {"reason": reason, "trace_id": trace_id,
+                         "origin_trace_id": p.get("origin_trace_id") if p else None})
 
     if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
         print("repo callback with a stale or wrong webhook secret")
@@ -287,27 +297,35 @@ def handle_callback(cq, headers):
         record("refused", "already used")
         return answer(cq, "This request was already used.", chat_id, msg)
     if p["exp"] <= time.time():
-        record("expired")
+        record("expired", actor="system")
         return answer(cq, "This request expired; ask the agent again.", chat_id, msg)
     if action == "d":
         print(f"repo request {pid} discarded by {user_id}")
         record("discarded")
         return answer(cq, "Discarded.", chat_id, msg, "🗑 Discarded. Nothing was created.")
+    record("approved")
     h.answer_callback(cq, "Creating…")
     try:
         result = create(p)
     except Refused as e:
         print(f"repo request {pid}: refused: {e}")
-        record("failed", str(e))
+        record("failed", "github_refused", actor="system")
         return done(chat_id, msg, f"❌ Not created: {e}")
     except Exception as e:  # noqa: BLE001
         print(f"repo request {pid}: failed: {e!r}")
-        record("failed", e.__class__.__name__)
+        record("failed", "create_failed", actor="system")
         return done(chat_id, msg, f"❌ Failed: {e.__class__.__name__}. Nothing more was tried; see `make wake-logs`.")
     print(f"repo request {pid}: created {result}, approved by {user_id}")
-    record("done")
-    note = h.queue_for_bridge({"repo_created": {"id": pid, "owner": p["owner"], "name": p["name"]},
-                               "chat_id": chat_id, "user_id": user_id, "text": ""})
+    record("done", actor="system")
+    clone_trace = activity.new_trace_id()
+    try:
+        note = h.queue_for_bridge({"repo_created": {"id": pid, "owner": p["owner"], "name": p["name"]},
+                                   "chat_id": chat_id, "user_id": user_id, "text": "", "trace_id": clone_trace})
+    except Exception:
+        activity.record("repo", "dispatch", "failed", pid, "system",
+                        details={"trace_id": clone_trace, "origin_trace_id": p.get("origin_trace_id"),
+                                 "reason": "dispatch_failed"})
+        raise
     return done(chat_id, msg, f"✅ Created private repo {result} with the host's deploy key. "
                               f"The host clones it into ~/workspace/{p['name']} and reports here."
                 + (f"\n{note}" if note else ""))

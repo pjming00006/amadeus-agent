@@ -88,6 +88,7 @@ from datetime import datetime, timedelta, timezone
 import boto3
 
 import activity
+from activity_event import valid_trace_id
 import handler as h
 import email_approval
 from email_approval import AUTO_ENTITIES, is_owner, normalize, tapped_labels
@@ -328,7 +329,7 @@ def get(task_id):
 
 
 def create(chat_id, user_id, agent, prompt, summary, expression, until=None, enabled=False, account=None,
-           kind=None, nonce=None):
+           kind=None, nonce=None, origin_trace_id=None):
     """account: the login the host runs it on (the creating chat's; None = personal). The
     host checks it against the agent, so here it only has to look like a name.
     kind=FOLLOWUP: an f<hex> schedule that is kept after it ran (see the module docstring)."""
@@ -356,6 +357,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         task["kind"] = FOLLOWUP
     if nonce:
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
+    if origin_trace_id := valid_trace_id(origin_trace_id):
+        task["origin_trace_id"] = origin_trace_id
     if account and account != "main":
         task["account"] = account
     params = {
@@ -473,15 +476,17 @@ def cancel(task_id):
 def cancel_request(task_id):
     """agent-tasks cancel: a reason on failure, so "that task is gone" (nothing to do) reads
     differently from a Scheduler error (worth retrying or reporting)."""
+    task = activity_task(task_id) if is_task_id(task_id) else {}
+    origin = {"origin_trace_id": task.get("origin_trace_id")}
     try:
         ok = cancel(task_id)
     except Exception as e:  # noqa: BLE001  (botocore ClientError: throttling, access denied...)
-        return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}"}
+        return {"ok": False, "id": task_id, "error": f"Scheduler error cancelling {task_id}: {e}", **origin}
     if ok:
-        return {"ok": True, "id": task_id, "state": "cancelled"}
+        return {"ok": True, "id": task_id, "state": "cancelled", **origin}
     why = ("already ran, already cancelled, or never existed" if is_followup_id(task_id)
            else "already cancelled, discarded, or never confirmed")
-    return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})"}
+    return {"ok": False, "id": task_id, "not_found": True, "error": f"no such task {task_id} ({why})", **origin}
 
 
 # --- Follow-ups ----------------------------------------------------------------
@@ -547,6 +552,10 @@ def prune(items, now=None):
                 sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
             except sched.exceptions.ResourceNotFoundException:
                 pass
+            else:
+                if s.get("State") == "DISABLED" and not is_followup(s, t):
+                    activity.record("task", "expire", "expired", s["Name"], "system",
+                                    details={"origin_trace_id": t.get("origin_trace_id")})
             continue
         keep.append((s, t))
     return keep
@@ -728,7 +737,7 @@ def create_followup(req):
                          "Use `agent-tasks create` instead (the owner confirms it).")
     task_id = create(chat_id, user_id, req.get("agent") or AUTO_AGENT, FOLLOWUP_PREAMBLE + prompt,
                      f"Follow-up: {reason}", expr, enabled=True, account=req.get("account") or None,
-                     kind=FOLLOWUP, nonce=req.get("nonce"))
+                     kind=FOLLOWUP, nonce=req.get("nonce"), origin_trace_id=req.get("trace_id"))
     d = as_dict(*get(task_id))
     shown = f"{when:%a %b} {when.day} {when:%H:%M} {when.tzname()} ({relative(when, now)})"
     # The full prompt: the owner's only look at what runs unconfirmed (reason + prompt fit in 4096).
@@ -845,7 +854,9 @@ def handle_request(req):
         outcome = "proposed" if out.get("ok") else "noop" if out.get("not_found") else "refused"
         activity.record("followup" if is_followup_id(tid) else "task", "move", outcome, tid, "agent",
                         MOVE_SUBJECT + out["summary"] if out.get("summary") else "",
-                        dict({"from": out.get("from_chat"), "reason": None if out.get("ok") else out.get("error")},
+                        dict({"from": out.get("from_chat"), "reason": None if out.get("ok") else out.get("error"),
+                              "trace_id": req.get("trace_id") if out.get("ok") else None,
+                              "card_id": out.pop("card_id", None)},
                              **request_origin(req)))
     if action in ("create", FOLLOWUP, "cancel") and isinstance(out, dict):
         tid = out.get("id") if isinstance(out.get("id"), str) and TASK_ID.fullmatch(out["id"]) else None
@@ -854,7 +865,9 @@ def handle_request(req):
                    if out.get("ok") else "noop" if out.get("not_found") else "refused")
         summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
         activity.record(source, action, outcome, tid, "agent", summary,
-                        dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error")},
+                        dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
+                              "trace_id": req.get("trace_id") if out.get("ok") and action != "cancel" else None,
+                              "origin_trace_id": out.pop("origin_trace_id", None)},
                              **(request_origin(req) if action != "cancel" else {})))
     return out
 
@@ -1084,7 +1097,15 @@ def move_request(req):
         {"text": BUTTON["cancel"], "callback_data": f"task:mvno:{task_id}"}]]})
     if not (isinstance(r, dict) and r.get("ok")):
         return dict(out, ok=False, error="Couldn't post the Confirm card in this chat; nothing changed.")
-    return dict(out, ok=True, state="waiting: the owner must tap Confirm in this chat", now_delivers_to=chat_label(t))
+    return dict(out, ok=True, state="waiting: the owner must tap Confirm in this chat",
+                now_delivers_to=chat_label(t), card_id=move_card_id(dest, (r.get("result") or {}).get("message_id")))
+
+
+def move_card_id(chat_id, message_id):
+    """Join each move proposal to its own card. Several cards may refer to one task."""
+    if type(message_id) is int and re.fullmatch(r"-?[0-9]{1,20}", str(chat_id)):
+        return f"{chat_id}:{message_id}"
+    return None
 
 
 def is_move_message(msg, data, task_id, t):
@@ -1111,7 +1132,8 @@ def handle_move_callback(cq, verb, task_id):
 
     def record(outcome, summary="", **details):
         activity.record(source, "move", outcome, task_id, h.who(user_id), MOVE_SUBJECT + summary if summary else "",
-                        dict({"to": str(chat_id) if chat_id else None}, **details))
+                        dict({"to": str(chat_id) if chat_id else None, "card_id": move_card_id(chat_id, msg.get("message_id"))},
+                             **details))
 
     try:
         s, t = get(task_id)
@@ -1136,7 +1158,11 @@ def handle_move_callback(cq, verb, task_id):
             record("noop", summary, reason="already ran or was cancelled")
             result = "ℹ️ This follow-up already ran or was cancelled"
         else:
-            retarget(task_id, t, chat_id)
+            try:
+                retarget(task_id, t, chat_id)
+            except Exception:
+                record("failed", summary, reason="schedule_update_failed")
+                raise
             record("confirmed", summary, **{"from": str(t.get("chat_id"))})
             result = "✅ Moved: its results now come to this chat"
     h.answer_callback(cq, result)
@@ -1261,7 +1287,8 @@ def create_request(req):
     expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
     task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
                      req.get("summary"), expr, req.get("until"), enabled=False,
-                     account=req.get("account") or None, nonce=req.get("nonce"))
+                     account=req.get("account") or None, nonce=req.get("nonce"),
+                     origin_trace_id=req.get("trace_id"))
     s, t = get(task_id)
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
@@ -1324,12 +1351,12 @@ def is_confirm_message(msg, data, task_id):
     return False
 
 
-def summary_of(task_id):
-    """A task's summary for the activity log ("" when it's gone or unreadable)."""
+def activity_task(task_id):
+    """Stored schedule metadata for the activity log, when the schedule still exists."""
     try:
-        return get(task_id)[1].get("summary") or ""
+        return get(task_id)[1]
     except Exception:  # noqa: BLE001
-        return ""
+        return {}
 
 
 def handle_callback(cq):
@@ -1341,9 +1368,12 @@ def handle_callback(cq):
     task_id = m[2] if m else None
     verb = {"on": "confirm", "del": "cancel", "mv": "move", "mvno": "move"}.get(m[1]) if m else "tap"
 
+    task = {}
+
     def record(outcome, reason=None):
         activity.record("followup" if is_followup_id(task_id) else "task", verb, outcome, task_id, h.who(user_id),
-                        summary_of(task_id) if outcome in ("confirmed", "cancelled") else "", {"reason": reason})
+                        task.get("summary", "") if outcome in ("confirmed", "cancelled") else "",
+                        {"reason": reason, "origin_trace_id": task.get("origin_trace_id")})
 
     if not is_owner(user_id) or not m or (m[1] == "on" and is_followup_id(m[2])):
         record("refused", "not the owner" if m and not is_owner(user_id) else "not allowed")
@@ -1351,6 +1381,7 @@ def handle_callback(cq):
     action = m[1]
     if action in ("mv", "mvno"):
         return handle_move_callback(cq, action, task_id)
+    task = activity_task(task_id)
     try:
         if action == "on" and not is_confirm_message(msg, cq.get("data"), task_id):
             print(f"task callback for {task_id} on a message that isn't its confirmation")
@@ -1361,14 +1392,15 @@ def handle_callback(cq):
             result = f"✅ Confirmed: /cancel {task_id} stops it"
             record("confirmed")
         else:
-            summary = summary_of(task_id)
             gone = not cancel(task_id)
             result = "ℹ️ Already gone" if gone else "🗑 Cancelled"
-            activity.record("followup" if is_followup_id(task_id) else "task", verb, "noop" if gone else "cancelled",
-                            task_id, h.who(user_id), summary, {"reason": "already gone" if gone else None})
+            record("noop" if gone else "cancelled", "already_gone" if gone else None)
     except sched.exceptions.ResourceNotFoundException:
         result = "ℹ️ This task no longer exists"
-        record("noop", "no longer exists")
+        record("noop", "not_found")
+    except Exception:
+        record("failed", "schedule_update_failed")
+        raise
     h.answer_callback(cq, result)
     if not chat_id:
         return h.http(200, "ok")
@@ -1454,10 +1486,12 @@ def handle_command(cmd, text, chat_id, user_id):
             if len(parts) < 2:
                 return notice("ℹ️ /cancel", "Usage: /cancel <task id> (see /tasks)")
             tid = parts[1] if TASK_ID.fullmatch(parts[1]) else None
-            summary = summary_of(tid) if tid else ""
+            task = activity_task(tid) if tid else {}
             ok = cancel(parts[1])
             activity.record("followup" if is_followup_id(tid) else "task", "cancel", "cancelled" if ok else "noop",
-                            tid, h.who(user_id), summary, {"via": "/cancel", "reason": None if ok else "not found"})
+                            tid, h.who(user_id), task.get("summary", ""),
+                            {"via": "/cancel", "reason": None if ok else "not_found",
+                             "origin_trace_id": task.get("origin_trace_id")})
             return (notice("🗑 Task cancelled", ("Task", parts[1])) if ok else
                     notice("❓ Task not found", ("Task", parts[1])))
         m = re.match(r"^/\w+(@\w+)?\s+(.+?):\s+(.+)$", text, re.S)
