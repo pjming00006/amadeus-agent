@@ -476,11 +476,88 @@ class PushTest(Base):
         self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1, "seen: one line, whichever came first")
 
     def test_a_decision_before_its_proposal_was_read_reads_the_bucket_first(self):
+        self.create["details"]["trace_id"] = "t_0123456789abcdef"
         s3 = FakeS3([self.create, self.confirm])
-        with mock.patch.object(cd, "s3_client", lambda: s3):
+        with mock.patch.object(cd, "s3_client", lambda: s3), \
+                mock.patch.object(cd.tracing, "write_action") as trace:
             self.push(self.confirm)
         self.assertTrue(s3.got, "read the Lambda's half")
+        call = trace.call_args
+        self.assertEqual(call.kwargs["origin_trace_id"], self.create["details"]["trace_id"])
+        self.assertEqual(call.kwargs["request_id"], self.confirm["request_id"])
+        self.assertNotEqual(call.args[4], call.kwargs["origin_trace_id"])
         self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1)
+
+    def test_two_move_cards_for_one_task_use_their_own_origin(self):
+        first, second = "t_0123456789abcdef", "t_feedfeedfeedfeed"
+        for mid, tid in ((10, first), (11, second)):
+            self.push(activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                          {"chat": GROUP, "conv": "0a0b0c0d", "trace_id": tid,
+                                           "card_id": f"{GROUP}:{mid}"}, at(self.now - 60)), mid)
+        with mock.patch.object(cd.tracing, "write_action") as trace:
+            self.push(activity_event.make("task", "move", "discarded", "t3619", "owner",
+                                          details={"card_id": f"{GROUP}:10"}), 12)
+        self.assertEqual(trace.call_args.kwargs["origin_trace_id"], first)
+        self.assertEqual(trace.call_args.kwargs["request_id"], "t3619")
+
+    def test_legacy_move_tap_reaches_its_conversation_with_a_newer_card_for_the_same_task(self):
+        legacy = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                     {"conv": "0a0b0c0d", "chat": GROUP}, at(self.now - 120))
+        newer = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                    {"conv": "cur00001", "chat": OWNER, "card_id": f"{OWNER}:11",
+                                     "trace_id": "t_feedfeedfeedfeed"}, at(self.now - 90))
+        self.push(legacy, 1)
+        self.push(newer, 2)
+        tap = activity_event.make("task", "move", "confirmed", "t3619", "owner", ts=at(self.now - 60))
+        self.push(tap, 3)
+        line, = self.group_lines(self.group, "0a0b0c0d")
+        self.assertIn("owner confirmed task t3619", line)
+        self.assertEqual(self.lines("cur00001"), [])
+        self.assertEqual(cd.load(self.now)["pending_moves"], {})
+
+    def test_same_second_move_proposal_precedes_its_callback_in_catch_up(self):
+        moment = at(self.now - 60)
+        details = {"card_id": f"{GROUP}:10"}
+        proposal = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                       dict(details, conv="0a0b0c0d", chat=GROUP), moment)
+        tap = activity_event.make("task", "move", "confirmed", "t3619", "owner", "", details, moment)
+        s3 = FakeS3([])
+        s3.objects[activity_event.object_key(tap, "a")] = tap
+        s3.objects[activity_event.object_key(proposal, "b")] = proposal
+        with mock.patch.object(cd, "s3_client", return_value=s3):
+            self.push(tap)
+        line, = self.group_lines(self.group, "0a0b0c0d")
+        self.assertIn("owner confirmed task t3619", line)
+
+    def test_move_callback_waits_for_its_card_across_reads(self):
+        moment = at(self.now - 60)
+        card = {"card_id": f"{GROUP}:10"}
+        tap = activity_event.make("task", "move", "discarded", "t3619", "owner", "", card, moment)
+        origin = "t_0123456789abcdef"
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(self.tmp / "traces")}), \
+                mock.patch.object(cd, "s3_client", return_value=FakeS3([])):
+            self.push(tap, 1)
+            push, = self.traced("decision.push")
+            self.assertIsNone(push["meta"]["origin_trace_id"])
+            self.push(tap, 2)
+            for n, details in enumerate(({"card_id": f"{GROUP}:11"}, {}, card), start=3):
+                proposal = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                               dict(details, conv="0a0b0c0d", chat=GROUP, trace_id=origin), moment)
+                self.push(proposal, n)
+                lines = self.group_lines(self.group, "0a0b0c0d")
+                if details != card:
+                    self.assertEqual(lines, [])
+                    self.assertEqual(self.traced("decision.reconcile"), [])
+            self.push(tap, 6)
+            with mock.patch.object(cd, "s3_client", return_value=FakeS3([proposal, tap])):
+                self.tick(remote=True)
+            reconciled, = self.traced("decision.reconcile")
+        self.assertEqual(reconciled["trace_id"], push["trace_id"])
+        self.assertEqual(reconciled["meta"], dict(card, source="task", request_id="t3619", origin_trace_id=origin))
+        line, = lines
+        self.assertIn("owner discarded task t3619", line)
+        self.assertEqual(cd.load(self.now)["pending_moves"], {})
+        self.assertEqual(self.group_lines(self.group, "0a0b0c0d"), [line])
 
     def traced(self, action):
         """This test's action events for action (metadata only), from RA_TRACES."""
@@ -499,7 +576,8 @@ class PushTest(Base):
                 cd.catch_up(self.bridge.state, now=self.now)
             pushes, catch_ups = self.traced("decision.push"), self.traced("decision.catch_up")
         self.assertEqual([(e["outcome"], e["reason"]) for e in pushes], [("ok", None), ("refused", "bad_event")])
-        self.assertEqual(pushes[0]["meta"], {"source": "task", "lines": 0})
+        self.assertEqual(pushes[0]["meta"]["request_id"], self.create["request_id"])
+        self.assertIsNone(pushes[0]["meta"]["origin_trace_id"])
         self.assertNotIn("20:40", json.dumps(pushes), "no subjects in traces")
         self.assertEqual([e["outcome"] for e in catch_ups], ["ok"])
 

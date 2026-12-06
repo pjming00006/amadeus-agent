@@ -2640,6 +2640,7 @@ def cmd_archive(now=None):
         log_event("archive", **run)
         trace(peer_mode=peering)
         trace(archived=len(result["done"]), ignored=ignored, errors=len(errors), turn=bool(turn), noted=len(noted),
+              turn_id=f"mail-{turn.removesuffix('.json')}" if turn else None,
               no_turn=len(no_turn), own_sent=sent, backfill=backfill, rechecked=rechecked, alerts=len(alerted),
               labeled=labeled, unlabeled=unlabeled)
     n = len(result["done"])

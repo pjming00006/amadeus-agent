@@ -21,9 +21,12 @@ with "laptop": true (/laptop status) to `--laptop-status`.
 """
 
 import json
+import os
+import re
 import subprocess
 
 from chat.telegram_format import notice
+from tracing import tracing
 from host_config import log  # noqa: F401  (same directory)
 
 RA_MAIL = "/usr/local/bin/ra-mail"
@@ -33,6 +36,7 @@ RA_REPO = "/usr/local/bin/ra-repo"
 RA_APP = "/usr/local/bin/ra-app"
 RA_CALENDAR = "/usr/local/bin/ra-calendar"
 RA_HOMELINE = "/usr/local/bin/ra-homeline"
+TRACED_APPROVALS = ("email_approval", "drive_approval", "calendar_approval", "app_approval", "repo_created")
 
 
 def stderr_tail(p, chars):
@@ -45,9 +49,25 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
     """Pass a signed approval to root-run ra-email (or ra-drive, ra-app, or a created repo to ra-repo); tell the
     owner if the tool couldn't, or what it reports when it doesn't notify them itself."""
     chat_id = body.get("chat_id")
+    token = body[key]
+    trace_id = None
+    request_id = None
+    env = {}
+    if key in TRACED_APPROVALS:
+        trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+        candidate = token.get("id") if isinstance(token, dict) else None
+        if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{12}", candidate):
+            request_id = candidate
+        env["env"] = dict(os.environ, RA_TRACE_ID=trace_id)
+
+    def record(action, outcome, reason=None, **meta):
+        if trace_id:
+            tracing.write_action("bridge", action, outcome, reason, trace_id, request_id=request_id,
+                                 kind=key, **meta)
+
     try:
-        p = runner(["sudo", "-n", tool, flag], input=json.dumps(body[key]).encode(),
-                   capture_output=True, timeout=timeout)
+        p = runner(["sudo", "-n", tool, flag], input=json.dumps(token).encode(),
+                   capture_output=True, timeout=timeout, **env)
         out = p.stdout.decode("utf-8", "replace").strip().splitlines()
         try:
             result = json.loads(out[-1]) if out else {}
@@ -56,12 +76,15 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
         if not isinstance(result, dict):
             result = {}
         log(f"{key.replace('_', ' ')}: exit {p.returncode}, notified {result.get('notified')}")
+        outcome = "ok" if p.returncode == 0 else "refused" if p.returncode == 3 else "error"
+        record("bridge.approval_relay", outcome, None if outcome == "ok" else "tool_exit")
         if result.get("ok") and body.get("keep_approval") and chat_id and body.get("message_id"):
             try:
                 tg.edit_buttons(chat_id, body["message_id"])
             except Exception as e:  # noqa: BLE001
                 log(f"{key}: could not remove approval buttons ({e.__class__.__name__})")
         if result.get("notified"):
+            record("bridge.approval_notice", "ok", via="root")
             return
         structured = result.get("notice")
         if structured:
@@ -71,9 +94,18 @@ def run_email_approval(tg, body, runner=subprocess.run, tool=RA_EMAIL, key="emai
             text = result.get("text") or f"{failed}\nReason: {stderr_tail(p, 500)}"
     except Exception as e:  # noqa: BLE001
         log(f"{key.replace('_', ' ')} error: {e!r}")
+        record("bridge.approval_relay", "error",
+               "timeout" if isinstance(e, subprocess.TimeoutExpired) else "relay_failed")
         text = f"{failed}\nReason: on the host: {e}"
     if chat_id:
-        tg.send(chat_id, text)
+        try:
+            ids = tg.send(chat_id, text)
+        except Exception:
+            record("bridge.approval_notice", "error", "send_failed", via="bridge")
+            raise
+        record("bridge.approval_notice", "ok" if ids else "error", None if ids else "send_failed", via="bridge")
+    else:
+        record("bridge.approval_notice", "refused", "no_chat")
 
 
 def run_sendas_status(tg, body, runner=subprocess.run):

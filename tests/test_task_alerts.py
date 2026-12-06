@@ -41,7 +41,7 @@ class AlertTest(unittest.TestCase):
             (tb, "TIMEZONE", "America/Los_Angeles"),
             (task_alerts, "RUN_ASYNC", False), (task_alerts, "STATE_DIR", d),
             (task_alerts, "ALERTS", d / "task-alerts.json"), (task_alerts, "REGISTRY", d / "tasks-seen.json"),
-            (task_alerts, "send_email", lambda s, b: self.emails.append((s, b))),
+            (task_alerts, "send_email", lambda s, b, **kw: self.emails.append((s, b))),
             (task_alerts, "list_tasks", lambda: self.listed),
             (chat_delivery, "report", lambda what, chat, reason, sent_to=None: self.reports.append((what, chat, reason))),
         ]
@@ -91,7 +91,7 @@ class AlertTest(unittest.TestCase):
         self.task(agent="gemini")
         self.assertTrue(self.tg.texts()[-1].startswith("⏰ t1 · Daily digest\n❌ Not run\nReason: agent gemini"))
         f = self.assert_one_email("agent gemini isn't available here")
-        self.assertEqual(f["Trace ID"], "none (the agent didn't start)")
+        self.assertRegex(f["Trace ID"], r"^t_[0-9a-f]{16}$")
         self.assertEqual(f["Agent"], "gemini")
         self.assertEqual(f["Kind"], "task")
         self.assertEqual(f["Schedule"], "cron(0 9 * * ? *) (every day at 09:00, America/Los_Angeles)")
@@ -228,7 +228,7 @@ class AlertTest(unittest.TestCase):
     # --- email trouble never touches the Telegram notice ---
 
     def test_email_failure_keeps_the_telegram_notice(self):
-        def boom(subject, body):
+        def boom(subject, body, **kw):
             raise RuntimeError("ra-email exit 1")
         task_alerts.send_email = boom
         self.task(agent="gemini")
@@ -249,7 +249,7 @@ class AlertTest(unittest.TestCase):
         task_alerts.RUN_ASYNC = True
         started, release = threading.Event(), threading.Event()
 
-        def slow(subject, body):
+        def slow(subject, body, **kw):
             started.set()
             release.wait(5)
             self.emails.append((subject, body))
@@ -319,10 +319,12 @@ class SendEmailTest(unittest.TestCase):
         calls = []
 
         def runner(cmd, **kw):
-            calls.append((cmd, pathlib.Path(cmd[-1]).read_text()))
+            calls.append((cmd, pathlib.Path(cmd[-1]).read_text(), kw["env"]))
             return types.SimpleNamespace(returncode=0, stderr="")
-        task_alerts.send_email("[remote-agent] x", "Task: t1\n", runner=runner)
-        cmd, body = calls[0]
+        tid = "t_0123456789abcdef"
+        task_alerts.send_email("[remote-agent] x", "Task: t1\n", runner=runner, trace_id=tid)
+        cmd, body, env = calls[0]
+        self.assertEqual(env["RA_TRACE_ID"], tid)
         self.assertEqual(cmd[:6], ["sudo", "-n", "/usr/local/bin/ra-email", "--subject", "[remote-agent] x",
                                    "--body-file"])
         self.assertEqual(body, "Task: t1\n")

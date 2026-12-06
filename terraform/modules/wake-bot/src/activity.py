@@ -33,6 +33,10 @@ PUSHED = ("task", "followup", "repo", "deploy", "job")
 PUSH_KEY = "activity_event"
 
 
+def new_trace_id():
+    return f"t_{secrets.token_hex(8)}"
+
+
 def s3():
     if not _client:
         import boto3
@@ -76,7 +80,7 @@ def push(ev):
     handler = sys.modules.get("handler")  # the Lambda's entry module, which owns the chat queue
     mail_tap = ev["source"] == "peer" and ev["details"].get("tap") is True
     mailchat_refusal = ev["source"] == "chat" and ev["action"] == "mailchat" and ev["outcome"] == "refused"
-    if (not (ev["source"] in PUSHED or mail_tap or mailchat_refusal)
+    if (ev["action"] == "fire" or not (ev["source"] in PUSHED or mail_tap or mailchat_refusal)
             or handler is None or not getattr(handler, "CHAT_QUEUE_URL", "")):
         return False
     try:

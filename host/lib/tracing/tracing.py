@@ -127,12 +127,12 @@ def metrics_from_reply(stdout):
 
 def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None, session_id=None, account=None, fallback=False,
                message_chars=None, attachments=0, wall_ms=None, reason=None, role=None, round=None, task_id=None,
-               job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None):
+               job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None, origin_trace_id=None):
     """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null. queue_ms,
     slot_wait_ms, concurrency: the chat bridge's scheduling (Bridge.next_message); null for dev jobs."""
     m = metrics if isinstance(metrics, dict) else {}
     usage = m.get("usage") if isinstance(m.get("usage"), dict) else {}
-    return {
+    event = {
         "v": V, "ts": stamp(t), "trace_id": valid_trace_id(trace_id), "type": "turn",
         "entry": entry, "role": role, "round": _int(round), "task_id": _str(task_id, 64), "job_id": _str(job_id, 64),
         "provider": provider, "account": account, "model": _str(m.get("model")),
@@ -145,6 +145,9 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None
         "fallback": bool(fallback), "message_chars": _int(message_chars), "attachments": _int(attachments) or 0,
         "queue_ms": _int(queue_ms), "slot_wait_ms": _int(slot_wait_ms), "concurrency": _int(concurrency),
     }
+    if origin := valid_trace_id(origin_trace_id):
+        event["origin_trace_id"] = origin
+    return event
 
 
 def reply_failed(stdout):
@@ -187,7 +190,8 @@ def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
                       fallback=bool(trace.get("fallback")), message_chars=trace.get("message_chars"),
                       attachments=trace.get("attachments") or 0, reason=reason, task_id=trace.get("task_id"),
                       queue_ms=trace.get("queue_ms"), slot_wait_ms=trace.get("slot_wait_ms"),
-                      concurrency=trace.get("concurrency"), wall_ms=int((time.monotonic() - started) * 1000))
+                      concurrency=trace.get("concurrency"), wall_ms=int((time.monotonic() - started) * 1000),
+                      origin_trace_id=trace.get("origin_trace_id"))
 
 
 def write_turn(*args, **kwargs):
