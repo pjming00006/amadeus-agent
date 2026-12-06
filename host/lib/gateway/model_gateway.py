@@ -232,6 +232,8 @@ def litellm_config(resolved):
         "model_list": model_list,
         "litellm_settings": {
             "callbacks": ["gateway_hooks.logger"],
+            # Client logging options must not bypass budget settlement or model-call traces.
+            "global_disable_no_log_param": True,
             # Never keep prompt or completion text in LiteLLM's own logging paths or error messages.
             "turn_off_message_logging": True,
             "redact_messages_in_exceptions": True,

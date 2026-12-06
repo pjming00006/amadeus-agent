@@ -111,6 +111,7 @@ class Config(unittest.TestCase):
     def test_config_settings(self):
         cfg = mg.litellm_config(mg.resolve(self.models, SETTINGS_ON, ALL_KEYS))
         ls, gs = cfg["litellm_settings"], cfg["general_settings"]
+        self.assertTrue(ls["global_disable_no_log_param"])
         self.assertTrue(ls["turn_off_message_logging"])
         self.assertTrue(ls["redact_messages_in_exceptions"])
         self.assertEqual(ls["callbacks"], ["gateway_hooks.logger"])
@@ -348,7 +349,7 @@ class Budget(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(mock.patch.object(gateway_budget, "STATE_DIR", tmp))
-        self.enterContext(mock.patch.object(gateway_budget, "notice_path", return_value=tmp / "notice.json"))
+        self.enterContext(mock.patch.object(gateway_budget, "notice_dir", return_value=tmp / "notices"))
         self.enterContext(mock.patch.object(gateway_budget_notice, "STATE", tmp / "sent.json"))
         self.clock = self.enterContext(mock.patch.object(tracing, "now"))
         self.clock.return_value = datetime.datetime(2026, 12, 5, 23, 55, tzinfo=datetime.timezone.utc)
@@ -390,7 +391,7 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((event["alias"], event["reason"], event["trace_id"]),
                              ("luna", "daily_budget", "t_123456789abcdef0"))
             self.assertNotIn("PROMPT", json.dumps(event))
-        marker = gateway_budget.read(gateway_budget.notice_path())
+        marker = gateway_budget.read(gateway_budget.notice_dir() / "2026-12-05.json")
         self.assertEqual(marker["alias"], "luna")
         self.assertEqual(marker["day"], "2026-12-05")
         await self.call("local-qwen")
@@ -442,6 +443,32 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Model: luna", body)
             action.assert_called_once_with("bridge", "bridge.gateway_budget_notice", "ok", None,
                                            "t_123456789abcdef0", alias="luna")
+
+    async def test_failed_notice_retries_after_midnight_even_with_a_new_refusal(self):
+        bridge = mock.Mock(owner="owner")
+        bridge.tg.send.side_effect = [[], [42], [43]]
+        trace_id = "t_123456789abcdef0"
+        with mock.patch.object(tracing, "write_action") as action:
+            gateway_budget.flag_notice("2026-12-05", "luna", trace_id)
+            gateway_budget_notice.tick(bridge, background=False)
+            self.assertFalse(gateway_budget_notice.STATE.exists())
+            self.clock.return_value += datetime.timedelta(minutes=6)
+            gateway_budget.flag_notice("2026-12-06", "another", None)
+            for _ in range(3):
+                gateway_budget_notice.tick(bridge, background=False)
+
+        messages = [call.args[1] for call in bridge.tg.send.call_args_list]
+        self.assertEqual(len(messages), 3)
+        self.assertEqual(messages[0], messages[1])
+        self.assertTrue(messages[1].startswith("❌ Hosted requests paused\n"))
+        self.assertIn("Date: 2026-12-05", messages[1])
+        self.assertIn("Date: 2026-12-06", messages[2])
+        self.assertIn("Model: another", messages[2])
+        self.assertEqual(gateway_budget.read(gateway_budget_notice.STATE), {"days": ["2026-12-05", "2026-12-06"]})
+        self.assertEqual(action.call_args_list[:2], [
+            mock.call("bridge", "bridge.gateway_budget_notice", "error", "send_failed", trace_id, alias="luna"),
+            mock.call("bridge", "bridge.gateway_budget_notice", "ok", None, trace_id, alias="luna"),
+        ])
 
 
 class Status(unittest.TestCase):
