@@ -40,6 +40,7 @@ import time
 import types
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from datetime import datetime
 
 import accounts  # same directory
@@ -145,6 +146,14 @@ def percent(p):
     return f"{p:.1f}".rstrip("0").rstrip(".") if 0 < p < 1 else f"{p:.0f}"
 
 
+def window_line(window, reset):
+    label = window.get("label") or window_label(window.get("window_seconds") or 0)
+    line = f"{label}: {percent(float(window.get('used_percent') or 0))}% used"
+    if window.get("resets_at"):
+        line += f", resets {reset(float(window['resets_at']))}"
+    return line
+
+
 def block(name, display, result, now, tz, current, fallbacks, account=None, is_current=True):
     """is_current: this block's account is the one the chat uses (its own, or the fallback's)."""
     tags = []
@@ -168,11 +177,7 @@ def block(name, display, result, now, tz, current, fallbacks, account=None, is_c
     if result.get("limited"):
         lines.append("limit reached")
     for w in result.get("windows") or []:
-        label = w.get("label") or window_label(w.get("window_seconds") or 0)
-        line = f"{label}: {percent(float(w.get('used_percent') or 0))}% used"
-        if w.get("resets_at"):
-            line += f", resets {when(float(w['resets_at']), now, tz)}"
-        lines.append(line)
+        lines.append(window_line(w, lambda ts: when(ts, now, tz)))
     if not result.get("windows"):
         lines.append("no usage windows reported")
     if result.get("as_of"):
@@ -206,12 +211,8 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
     def used(name):  # the account this chat (or its fallback) would use on that provider
         return accounts.pick(name, current_account, root)
     tz = zone(tz_name)
-    mods, results = {}, {}
-    for name in providers:
-        try:
-            mods[name] = load_provider(name, root)
-        except Exception as e:  # noqa: BLE001
-            mods[name] = types.SimpleNamespace(usage=lambda *a, _e=e: {"error": f"usage.py failed ({describe_error(_e)})"})
+    mods = {name: load_for_report(name, root) for name in providers}
+    results = {}
     jobs = [(name, acct, d) for name in providers for acct, d in targets(name, home, root)]
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(len(jobs), 1))
     try:
@@ -241,3 +242,75 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
         out.append(f"Usage-limit fallback (chat_fallback): {', '.join(extra)}")
     out.append("Switch with /new <agent> <main|alt>.")
     return "📊 Usage\n" + "\n".join(out).strip()
+
+
+def load_for_report(name, root):
+    try:
+        return load_provider(name, root)
+    except Exception as e:  # noqa: BLE001
+        return types.SimpleNamespace(usage=lambda *a, _e=e: {"error": f"usage.py failed ({describe_error(_e)})"})
+
+
+class AccountCache:
+    """Quota snapshots for group cards, owned by the bridge's group-card worker."""
+
+    FRESH = 300
+    RETRY = 60
+    MAX_AGE = 86400
+    MAX_ACCOUNTS = 16
+
+    def __init__(self, root=RA_ROOT, home=None, fetcher=fetch):
+        self.root, self.home, self.fetcher = root, home or pathlib.Path.home(), fetcher
+        self.entries = OrderedDict()
+
+    def get(self, agent, account, now):
+        key = agent, account
+        entry = self.entries.pop(key, None)
+        if entry is None or now >= entry[0]:
+            _, previous, observed, _ = entry or (0, None, 0, False)
+            directory = accounts.config_dir(agent, account, self.home, self.root) or self.home
+            result = query(agent, load_for_report(agent, self.root), directory, now, self.fetcher)
+            failed = bool(result and result.get("error"))
+            if result and not failed:
+                source_at = min(float(result.get("as_of") or now), now)
+                if source_at >= observed:
+                    previous, observed = result, source_at
+                else:
+                    failed = True
+            elif not failed or result.get("logged_out"):
+                previous, observed = None, 0
+            entry = now + (self.RETRY if failed else self.FRESH), previous, observed, failed
+        _, result, observed, failed = entry
+        if now - observed > self.MAX_AGE:
+            result, observed = None, 0
+            entry = entry[0], result, observed, failed
+        self.entries[key] = entry
+        if len(self.entries) > self.MAX_ACCOUNTS:
+            self.entries.popitem(last=False)
+        return result, observed, failed
+
+
+def account_lines(snapshot, now, tz, detailed=False):
+    """Cached windows for one account. Use absolute local times so a countdown cannot churn card edits."""
+    result, observed, failed = snapshot
+    if not result:
+        return ["Usage: unavailable"]
+    if result.get("not_applicable"):
+        return ["Usage: not applicable"] + ([result["not_applicable"].capitalize() + "."] if detailed else [])
+    windows = result.get("windows") or []
+    stale = (failed or bool(result.get("as_of")) or now - observed >= AccountCache.FRESH
+             or any(w.get("resets_at") and float(w["resets_at"]) <= now for w in windows))
+
+    def local(ts):
+        dt = datetime.fromtimestamp(ts, tz)
+        return f"{dt:%a %b} {dt.day} {dt:%H:%M %Z}"
+
+    lines = [f"Usage: {'stale' if stale else 'cached'} · {local(observed)}"]
+    if detailed and result.get("plan"):
+        lines.append(f"Plan: {result['plan']}")
+    if detailed and result.get("limited"):
+        lines.append("Limit reached at last check" if stale else "Limit reached")
+    lines.extend(window_line(w, local) for w in windows[:12 if detailed else 4])
+    if not windows:
+        lines.append("No usage windows reported.")
+    return lines

@@ -98,6 +98,9 @@ runner, PR sync/validate, the pre-push guard):
   the pinned overview: meta `mode` `create` / `edit` / `recreate` / `unchanged` and `waiting`, `running`, `queued`,
   `due` counts; reason `partial` when a source failed, `error` with `edit_failed`, `send_failed` or the exception's
   class), `overview.on`, `overview.off` (reason `unpin_failed`), `overview.set` (refused: `bad_option`);
+  `group_card.membership`, `group_card.observe`, `group_card.migration`, `group_card.command`,
+  `group_card.tap`, `group_card.usage`, `group_card.refresh` (tool `bridge`, fixed outcome and reason
+  codes. A queued lifecycle update or tap uses the webhook's trace ID);
   `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
