@@ -465,7 +465,7 @@ def receive(bridge, body, now=None):
                 bridge.__dict__.setdefault("decisions_read", {"local": 0, "remote": 0}).update(local=now, remote=now)
             else:
                 events = []
-            kept = apply(bridge, st, traced_taps(st, events) + [ev], now)
+            kept = apply(bridge, st, traced_taps(st, events) + [dict(ev, push_trace_id=trace)], now)
             meta["origin_trace_id"] = origin_trace(st, ev)
             save(st, now)
     except Exception as e:  # noqa: BLE001
@@ -504,8 +504,18 @@ def apply(bridge, st, events, now):
         if (new and card_id and ev["request_id"] and ev["actor"] != "agent"
                 and ev["outcome"] in DECIDED and req_key not in st["reqs"]):
             # A later read or push may bring the proposal after this tap leaves the read overlap.
-            pending_moves.setdefault(req_key, {})[eid] = ev
+            pending = pending_moves.setdefault(req_key, {})
+            first = pending.setdefault(eid, ev)
+            if "push_trace_id" in ev and "push_trace_id" not in first:
+                pending[eid] = ev
             continue
+        if new and req_key in pending_moves:
+            deferred = pending_moves[req_key].pop(eid, {})
+            push_trace = tracing.valid_trace_id(deferred.get("push_trace_id"))
+            if push_trace and (origin := origin_trace(st, ev)):
+                tracing.write_action("bridge", "decision.reconcile", "ok", None, push_trace,
+                                     source=ev["source"], request_id=ev["request_id"], card_id=card_id,
+                                     origin_trace_id=origin)
         for key, req, wake in ingest(st, ev):
             with bridge.lock:
                 where = target(bridge, req)
@@ -523,7 +533,7 @@ def apply(bridge, st, events, now):
         if new:  # the other conversations' digest (lib/chat/chat_elsewhere.py): never raises
             chat_elsewhere.note(st, ev, origin_for(st, ev), shown, epoch(ev["ts"]), now)
         if card_id and ev["outcome"] == "proposed" and req_key in st["reqs"]:
-            decisions = pending_moves.pop(req_key, {})
+            decisions = pending_moves.get(req_key, {})
             waiting.extendleft(reversed(sorted(decisions.values(), key=lambda ev: ev["ts"])))
     for where, key in wakes:
         queue_wake(bridge, st, where, key, now)

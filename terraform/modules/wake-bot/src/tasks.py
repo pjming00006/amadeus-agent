@@ -1093,8 +1093,8 @@ def move_request(req):
         return dict(out, ok=False, error="The owner isn't in this chat (or Telegram didn't say), so a task can't "
                                          "move here.")
     r = h.telegram_send(int(dest), move_text(t, chat_label(t)), reply_markup={"inline_keyboard": [[
-        {"text": BUTTON["confirm"], "callback_data": f"task:mv:{task_id}"},
-        {"text": BUTTON["cancel"], "callback_data": f"task:mvno:{task_id}"}]]})
+        {"text": BUTTON["confirm"], "callback_data": f"task:mv2:{task_id}"},
+        {"text": BUTTON["cancel"], "callback_data": f"task:mvno2:{task_id}"}]]})
     if not (isinstance(r, dict) and r.get("ok")):
         return dict(out, ok=False, error="Couldn't post the Confirm card in this chat; nothing changed.")
     return dict(out, ok=True, state="waiting: the owner must tap Confirm in this chat",
@@ -1126,14 +1126,15 @@ def is_move_message(msg, data, task_id, t):
 
 
 def handle_move_callback(cq, verb, task_id):
-    """Confirm (task:mv) / Cancel (task:mvno) on a move card; the owner's only (handle_callback checked is_owner)."""
+    """Only the owner's taps reach here (handle_callback checked is_owner)."""
     user_id, msg, chat_id = h.callback_parts(cq)
     source = "followup" if is_followup_id(task_id) else "task"
+    # Old cards have only a task ID in the proposal log. Keep that join for their callbacks.
+    card_id = move_card_id(chat_id, msg.get("message_id")) if verb.endswith("2") else None
 
     def record(outcome, summary="", **details):
         activity.record(source, "move", outcome, task_id, h.who(user_id), MOVE_SUBJECT + summary if summary else "",
-                        dict({"to": str(chat_id) if chat_id else None, "card_id": move_card_id(chat_id, msg.get("message_id"))},
-                             **details))
+                        dict({"to": str(chat_id) if chat_id else None, "card_id": card_id}, **details))
 
     try:
         s, t = get(task_id)
@@ -1142,7 +1143,7 @@ def handle_move_callback(cq, verb, task_id):
         h.answer_callback(cq, "ℹ️ This task no longer exists")
         return h.append_result(chat_id, msg, "ℹ️ This task no longer exists") if chat_id else h.http(200, "ok")
     summary = t.get("summary") or ""
-    if verb == "mvno":
+    if verb in ("mvno", "mvno2"):
         record("discarded", summary)
         result = "🗑 Cancelled. It still delivers where it did."
     else:
@@ -1361,12 +1362,12 @@ def activity_task(task_id):
 
 def handle_callback(cq):
     """Confirm/Cancel buttons on a pending task, Cancel on a follow-up (f<hex>: never "on"), Confirm/Cancel on a
-    move card (task:mv / task:mvno: handle_move_callback). Only the owner's taps count (email_approval.is_owner:
+    move card (handle_move_callback). Only the owner's taps count (email_approval.is_owner:
     the first allowlisted user), as for every other approval."""
     user_id, msg, chat_id = h.callback_parts(cq)
-    m = re.fullmatch(r"task:(on|del|mv|mvno):([tf][0-9a-f]{4})", cq.get("data") or "")
+    m = re.fullmatch(r"task:(on|del|mv2?|mvno2?):([tf][0-9a-f]{4})", cq.get("data") or "")
     task_id = m[2] if m else None
-    verb = {"on": "confirm", "del": "cancel", "mv": "move", "mvno": "move"}.get(m[1]) if m else "tap"
+    verb = {"on": "confirm", "del": "cancel"}.get(m[1], "move") if m else "tap"
 
     task = {}
 
@@ -1379,7 +1380,7 @@ def handle_callback(cq):
         record("refused", "not the owner" if m and not is_owner(user_id) else "not allowed")
         return h.answer_ok(cq, "Not allowed.")
     action = m[1]
-    if action in ("mv", "mvno"):
+    if verb == "move":
         return handle_move_callback(cq, action, task_id)
     task = activity_task(task_id)
     try:

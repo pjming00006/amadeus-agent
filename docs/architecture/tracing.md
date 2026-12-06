@@ -153,7 +153,8 @@ runner, PR sync/validate, the pre-push guard):
   own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.
   More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
-  refused `off` / `bad_event`) and `decision.catch_up` (the read of the activity log before a chat turn; `error`
+  refused `off` / `bad_event`), `decision.reconcile` (a delayed move proposal links to the original push trace
+  through `origin_trace_id`, `request_id` and `card_id`), and `decision.catch_up` (the read of the activity log before a chat turn; `error`
   on a timeout) (tool `bridge`); `elsewhere.digest` (tool `bridge`: the "[Elsewhere since …]" line, meta
   `items`, `more` counts); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
   or group; meta `group`, `emoji` and `emoji_before` (how many emoji now and before), `kept`, `removed`; reason

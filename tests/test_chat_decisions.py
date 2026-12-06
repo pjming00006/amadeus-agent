@@ -500,6 +500,21 @@ class PushTest(Base):
         self.assertEqual(trace.call_args.kwargs["origin_trace_id"], first)
         self.assertEqual(trace.call_args.kwargs["request_id"], "t3619")
 
+    def test_legacy_move_tap_reaches_its_conversation_with_a_newer_card_for_the_same_task(self):
+        legacy = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                     {"conv": "0a0b0c0d", "chat": GROUP}, at(self.now - 120))
+        newer = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                    {"conv": "cur00001", "chat": OWNER, "card_id": f"{OWNER}:11",
+                                     "trace_id": "t_feedfeedfeedfeed"}, at(self.now - 90))
+        self.push(legacy, 1)
+        self.push(newer, 2)
+        tap = activity_event.make("task", "move", "confirmed", "t3619", "owner", ts=at(self.now - 60))
+        self.push(tap, 3)
+        line, = self.group_lines(self.group, "0a0b0c0d")
+        self.assertIn("owner confirmed task t3619", line)
+        self.assertEqual(self.lines("cur00001"), [])
+        self.assertEqual(cd.load(self.now)["pending_moves"], {})
+
     def test_same_second_move_proposal_precedes_its_callback_in_catch_up(self):
         moment = at(self.now - 60)
         details = {"card_id": f"{GROUP}:10"}
@@ -518,18 +533,30 @@ class PushTest(Base):
         moment = at(self.now - 60)
         card = {"card_id": f"{GROUP}:10"}
         tap = activity_event.make("task", "move", "discarded", "t3619", "owner", "", card, moment)
-        with mock.patch.object(cd, "s3_client", return_value=FakeS3([])):
+        origin = "t_0123456789abcdef"
+        with mock.patch.dict(os.environ, {"RA_TRACES": str(self.tmp / "traces")}), \
+                mock.patch.object(cd, "s3_client", return_value=FakeS3([])):
             self.push(tap, 1)
-        for n, details in enumerate(({"card_id": f"{GROUP}:11"}, {}, card), start=2):
-            self.push(activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
-                                          dict(details, conv="0a0b0c0d", chat=GROUP), moment), n)
-            lines = self.group_lines(self.group, "0a0b0c0d")
-            if details != card:
-                self.assertEqual(lines, [])
+            push, = self.traced("decision.push")
+            self.assertIsNone(push["meta"]["origin_trace_id"])
+            self.push(tap, 2)
+            for n, details in enumerate(({"card_id": f"{GROUP}:11"}, {}, card), start=3):
+                proposal = activity_event.make("task", "move", "proposed", "t3619", "agent", "Move here: Call",
+                                               dict(details, conv="0a0b0c0d", chat=GROUP, trace_id=origin), moment)
+                self.push(proposal, n)
+                lines = self.group_lines(self.group, "0a0b0c0d")
+                if details != card:
+                    self.assertEqual(lines, [])
+                    self.assertEqual(self.traced("decision.reconcile"), [])
+            self.push(tap, 6)
+            with mock.patch.object(cd, "s3_client", return_value=FakeS3([proposal, tap])):
+                self.tick(remote=True)
+            reconciled, = self.traced("decision.reconcile")
+        self.assertEqual(reconciled["trace_id"], push["trace_id"])
+        self.assertEqual(reconciled["meta"], dict(card, source="task", request_id="t3619", origin_trace_id=origin))
         line, = lines
         self.assertIn("owner discarded task t3619", line)
         self.assertEqual(cd.load(self.now)["pending_moves"], {})
-        self.push(tap, 5)
         self.assertEqual(self.group_lines(self.group, "0a0b0c0d"), [line])
 
     def traced(self, action):
