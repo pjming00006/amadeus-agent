@@ -28,11 +28,14 @@ flowchart LR
 - **vLLM 0.34.0** in `/opt/gpu-model/venv`, installed with `pip --require-hashes --only-binary :all:` from
   `scripts/gpu-model/vllm-requirements.txt` (199 packages, torch 2.14.0). The lock has only the hashes of
   the wheels Python 3.12 on x86_64 Linux installs.
-- **FlashInfer's prebuilt kernels** (`flashinfer-cubin`, `flashinfer-jit-cache` for CUDA 13, the same version
-  as the locked `flashinfer-python`): the lock's last block, direct wheel URLs with sha256 from FlashInfer's own
+- **FlashInfer's prebuilt kernels** (`flashinfer-cubin`, `flashinfer-jit-cache` and the L4's
+  `flashinfer-jit-cache-sm89` for CUDA 13, the same version as the locked `flashinfer-python`; `pins.py`
+  `GPU_ARCH`): the lock's last block, direct wheel URLs with sha256 from FlashInfer's own
   wheel index (they're not on PyPI; `pins.py kernels`). The fp8 KV cache needs them: FlashInfer otherwise
   compiles its kernels at first use with `nvcc`, and the box has no CUDA toolkit (first live test: fp8 failed
-  with no `/usr/local/cuda`).
+  with no `/usr/local/cuda`). `flashinfer-jit-cache` alone is a meta package with no kernels (second live test:
+  pip check said it "requires flashinfer-jit-cache-sm89"); setup checks the installed kernels against the GPU's
+  `compute_cap` (`kv_plan.py kernels`) and says "fp8 can't run" when they don't match.
 - **Model:** `Intel/Qwen3.6-27B-int4-AutoRound` at commit `abc86de1`, 17.7 GiB: Qwen3.6-27B (Apache 2.0)
   quantized to 4-bit (int4, group size 128, symmetric) by Intel's AutoRound and stored in GPTQ layout
   (`auto_round:auto_gptq`). vLLM 0.34.0 loads it through its `inc` quantization method with Marlin kernels.
@@ -50,7 +53,9 @@ flowchart LR
   a per-token KV cache. **Measured on the first live start (2026-12-05):** weights 16.8 GiB, 2.13 GiB left for
   the KV cache, which vLLM said holds 29,952 tokens at 16 bits (~75 KiB per token with vLLM's overhead). An
   FP8 cache halves that per token: about 59,900 tokens (computed, not yet measured; the benchmark measures it).
-  Defaults: fp8 with `MAX_MODEL_LEN` 53,248 (52K, ~11% headroom), or 28,672 with the 16-bit fallback.
+  **Measured on the second live start:** at most 46,343 tokens with fp8. Defaults: fp8 with `MAX_MODEL_LEN`
+  45,056 (44K), or 28,672 with the 16-bit fallback. The host's Codex gets the same number (the `local-qwen`
+  alias's `context_window` in `host/gateway/models.json`, a test keeps them equal) and compacts at 2/3 of it.
 - **Served flags from the manifest:** `--language-model-only --reasoning-parser=qwen3
   --enable-auto-tool-choice --tool-call-parser=qwen3_coder`, as on Qwen's model card.
 
@@ -87,7 +92,7 @@ start is forgotten, so fp8 is tried again), the model, the systemd units.
 - **KV cache plan** (`kv_plan.py`, state in `/var/lib/gpu-model/vllm/kv-state.json`): before each start it
   picks `KV_CACHE_DTYPE` and `MAX_MODEL_LEN`. With `fp8` it starts with `auto` and `FALLBACK_MAX_MODEL_LEN`
   instead (never above `MAX_MODEL_LEN`), with one journal line saying why, when FlashInfer's prebuilt kernels
-  aren't in the venv (and there's no `nvcc`), or when the last fp8 start failed before vLLM was healthy (the
+  for this GPU's architecture aren't in the venv (and there's no `nvcc`), or when the last fp8 start failed before vLLM was healthy (the
   unit's `ExecStopPost` records a start that ended in failure; a stop or restart by systemd doesn't count). So
   a broken fp8 costs one failed start, never a crash loop. A background watcher in `vllm-serve.sh` records the
   first healthy `/health`. `setup.sh` (or `kv_plan.py reset` as the vllm user) forgets a failed fp8 start.
@@ -115,7 +120,7 @@ each setup). Overrides go in `/etc/gpu-model/settings.local.env` on the box, whi
   gets 404 "model does not exist"; `tests/test_gpu_model.py` checks the two match.
 - `MODEL_PORT` (8000), `GPU_MEMORY_UTILIZATION` (0.92), `MAX_NUM_SEQS` (4), `EXTRA_VLLM_ARGS` (empty).
 - `KV_CACHE_DTYPE` (`fp8`: half the cache per token, so twice the context; `auto` = the model's 16 bits),
-  `MAX_MODEL_LEN` (53248), `FALLBACK_MAX_MODEL_LEN` (28672: the length for the `auto` fallback, see "KV cache
+  `MAX_MODEL_LEN` (45056; change it together with `context_window` in `host/gateway/models.json`), `FALLBACK_MAX_MODEL_LEN` (28672: the length for the `auto` fallback, see "KV cache
   plan" above).
 - `IDLE_STOP_MINUTES` (10), `DAILY_CAP_HOURS` (4), `CAP_TIMEZONE` (`America/Los_Angeles`),
   `STARTUP_GRACE_MINUTES` (10), `LOAD_MAX_MINUTES` (30): self-shutdown, below.

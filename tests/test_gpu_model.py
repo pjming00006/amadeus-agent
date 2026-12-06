@@ -81,6 +81,16 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(DEFAULTS["EXTRA_VLLM_ARGS"], "")
         self.assertFalse([k for k in DEFAULTS if k.startswith("VLLM_")], "vLLM warns about unknown VLLM_* variables")
 
+    def test_context_window_is_what_the_host_compacts_for(self):
+        # The host's Codex gets the local-qwen alias's context_window (providers/local, the gateway's client file).
+        models = json.loads((ROOT / "host/gateway/models.json").read_text())["aliases"]
+        self.assertEqual(int(DEFAULTS["MAX_MODEL_LEN"]), models["local-qwen"]["context_window"])
+
+    def test_idle_heads_up_knows_the_idle_stop(self):
+        sys.path.insert(0, str(ROOT / "host/lib"))
+        from chat import gpu_idle_notice
+        self.assertEqual(int(DEFAULTS["IDLE_STOP_MINUTES"]), gpu_idle_notice.IDLE_STOP_MINUTES)
+
     def test_served_name_is_what_the_gateway_asks_for(self):
         models = json.loads((ROOT / "host/gateway/models.json").read_text())["aliases"]
         self.assertEqual(DEFAULTS["SERVED_MODEL_NAME"], models["local-qwen"]["model"])
@@ -92,7 +102,9 @@ class SettingsTest(unittest.TestCase):
         auto_fits = 29952
         self.assertEqual(DEFAULTS["KV_CACHE_DTYPE"], "fp8")
         self.assertLessEqual(int(DEFAULTS["MAX_MODEL_LEN"]), 2 * auto_fits * 0.95)
-        self.assertGreaterEqual(int(DEFAULTS["MAX_MODEL_LEN"]), 48 * 1024)
+        # Second live test: vLLM measured at most 46,343 tokens with fp8 on the L4.
+        self.assertLessEqual(int(DEFAULTS["MAX_MODEL_LEN"]), 46343)
+        self.assertGreaterEqual(int(DEFAULTS["MAX_MODEL_LEN"]), 44 * 1024)
         self.assertLessEqual(int(DEFAULTS["FALLBACK_MAX_MODEL_LEN"]), auto_fits * 0.96)
         self.assertEqual(int(DEFAULTS["LOAD_MAX_MINUTES"]), 30)
 
@@ -143,11 +155,16 @@ class PinsTest(unittest.TestCase):
         self.assertRegex(text, r"(?m)^vllm==\d+\.\d+\.\d+ \\$")
         text, kernels = text.split("\n" + pins.KERNELS_MARK + "\n")
         version = re.search(r"(?m)^flashinfer-python==(\S+) ", text).group(1)
-        for name in ("flashinfer-cubin", "flashinfer-jit-cache"):
+        for name in ("flashinfer-cubin", "flashinfer-jit-cache", f"flashinfer-jit-cache-{pins.GPU_ARCH}"):
             with self.subTest(kernels=name):
                 self.assertRegex(kernels, rf"(?m)^{name} @ https://github\.com/flashinfer-ai/flashinfer/releases/download/"
                                           rf"v{re.escape(version)}/\S+-{re.escape(version)}\S*\.whl \\\n    --hash=sha256:[0-9a-f]{{64}}$")
         self.assertIn(f"+{pins.CUDA_TAG}-", kernels)
+        # The L4's kernels (second live test: the meta package alone "requires flashinfer-jit-cache-sm89"),
+        # sha256 as FlashInfer's index lists it for the x86_64 wheel.
+        self.assertEqual(pins.GPU_ARCH, "sm89")
+        self.assertIn("flashinfer_jit_cache_sm89-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl \\\n    --hash=sha256:"
+                      "943d9942f0ceb02f8ca179012ad3af7b994338fde8b68a5cdcc2ff98693a6542", kernels)
         blocks = re.split(r"\n(?=[A-Za-z0-9])", text.split("\n", 3)[3].strip())
         self.assertGreater(len(blocks), 50)
         for block in blocks:
@@ -176,11 +193,16 @@ class PinsTest(unittest.TestCase):
             "flashinfer-jit-cache":
                 f'<a href="{rel}/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl#sha256={h2}">'
                 f'<a href="{rel}/v0.7.3/flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_aarch64.whl#sha256={h3}">',
+            "flashinfer-jit-cache-sm89":
+                f'<a href="{rel}/v0.7.3/flashinfer_jit_cache_sm89-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl#sha256={h1}">'
+                f'<a href="{rel}/v0.7.4/flashinfer_jit_cache_sm89-0.7.4+cu130-cp39-abi3-manylinux_2_28_x86_64.whl#sha256={h3}">',
         }
         fetch = lambda url: pages[url.rstrip("/").rsplit("/", 1)[1]]  # noqa: E731
         block = pins.kernel_pins("vllm==0.34.0 \\\nflashinfer-python==0.7.3 \\\n", fetch)
         self.assertIn(f"flashinfer-cubin @ {rel}/v0.7.3/flashinfer_cubin-0.7.3-py3-none-any.whl \\\n    --hash=sha256:{h1}", block)
         self.assertIn(f"flashinfer_jit_cache-0.7.3+cu130-cp39-abi3-manylinux_2_28_x86_64.whl \\\n    --hash=sha256:{h2}", block)
+        self.assertIn(f"flashinfer-jit-cache-sm89 @ {rel}/v0.7.3/flashinfer_jit_cache_sm89-0.7.3+cu130-cp39-abi3-"
+                      f"manylinux_2_28_x86_64.whl \\\n    --hash=sha256:{h1}", block)
         self.assertNotIn(h3, block)
         with tempfile.TemporaryDirectory() as tmp:  # rewrites only its own block
             lock = pathlib.Path(tmp, "lock.txt")
@@ -406,10 +428,51 @@ class KvPlanTest(unittest.TestCase):
             root = pathlib.Path(tmp)
             self.assertFalse(kv_plan.kernels_ready(root, which=lambda *_, **__: None))
             self.assertTrue(kv_plan.kernels_ready(root, which=lambda *_, **kw: "/usr/local/cuda/bin/nvcc" if kw else None))
-            pkg = root / "venv/lib/python3.12/site-packages/flashinfer_jit_cache"
+            site = root / "venv/lib/python3.12/site-packages"
+            pkg = site / "flashinfer_jit_cache"
             pkg.mkdir(parents=True)
             (pkg / "__init__.py").write_text("")
-            self.assertTrue(kv_plan.kernels_ready(root, which=lambda *_, **__: None))
+            no_nvcc = lambda *_, **__: None  # noqa: E731
+            # The meta package alone has no kernels (second live test).
+            self.assertFalse(kv_plan.kernels_ready(root, which=no_nvcc))
+            self.assertIn("flashinfer-jit-cache-sm89 isn't installed", kv_plan.kernels_problem(root, no_nvcc, "sm89"))
+            (site / "flashinfer_jit_cache_sm89-0.7.3+cu130.dist-info").mkdir()
+            self.assertTrue(kv_plan.kernels_ready(root, which=no_nvcc))
+            self.assertTrue(kv_plan.kernels_ready(root, which=no_nvcc, arch="sm89"))
+            self.assertFalse(kv_plan.kernels_ready(root, which=no_nvcc, arch="sm90"), "another GPU's kernels")
+
+    def test_gpu_arch_from_nvidia_smi(self):
+        def smi(out, rc=0):
+            return lambda *a, **k: subprocess.CompletedProcess(a, rc, out, "")
+        self.assertEqual(kv_plan.gpu_arch(smi("8.9\n")), "sm89")
+        self.assertEqual(kv_plan.gpu_arch(smi("12.0\n8.9\n")), "sm120")
+        self.assertIsNone(kv_plan.gpu_arch(smi("", 9)))
+        self.assertIsNone(kv_plan.gpu_arch(smi("No devices were found\n")))
+
+        def missing(*a, **k):
+            raise FileNotFoundError("nvidia-smi")
+        self.assertIsNone(kv_plan.gpu_arch(missing))
+
+    def test_kernels_reason_reaches_the_journal_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "kv.json")
+            err = io.StringIO()
+            with mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", err):
+                kv_plan.main(["plan"], path, DEFAULTS, "FlashInfer has no kernels for this GPU (x)")
+            self.assertIn("unavailable: FlashInfer has no kernels for this GPU", err.getvalue())
+            self.assertEqual(kv_plan.load(path)["dtype"], "auto")
+
+    def test_setup_treats_a_missing_arch_package_as_no_fp8(self):
+        setup = (GM / "setup.sh").read_text()
+        self.assertIn("requires flashinfer-jit-cache-sm", setup)
+        self.assertIn("kv_plan.py\" kernels", setup)
+        self.assertIn("compute_cap", setup)
+        # The old message said "fp8 can run" whenever the meta package imported.
+        self.assertNotIn('find_spec("flashinfer_jit_cache")', setup)
+
+    def test_push_status_reads_a_finished_setups_log_by_name(self):
+        push = (GM / "push.sh").read_text()
+        self.assertIn("journalctl SYSLOG_IDENTIFIER=setup.sh", push)
 
     def test_vllm_serve_uses_the_plan(self):
         text = (GM / "vllm-serve.sh").read_text()

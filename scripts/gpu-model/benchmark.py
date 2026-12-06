@@ -408,7 +408,7 @@ def run(a, settings, report):
     state = kv_plan.load()
     report["kv_fallback"] = state.get("fallback")
     configured = settings.get("KV_CACHE_DTYPE", "auto")
-    runs = kv_runs(configured, state, kv_plan.kernels_ready(), not a.no_kv_compare)
+    runs = kv_runs(configured, state, kv_plan.kernels_ready(arch=kv_plan.gpu_arch()), not a.no_kv_compare)
     restarted = False
     try:
         for i, (dtype, skip) in enumerate(runs):

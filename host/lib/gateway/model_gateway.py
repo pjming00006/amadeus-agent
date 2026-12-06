@@ -134,6 +134,9 @@ def load_models(root=RA_ROOT):
         if (not isinstance(cost, list) or len(cost) != 2
                 or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and c >= 0 for c in cost)):
             raise GatewayError(f"{where}: cost_per_mtok must be [input, output] USD per million tokens")
+        window = spec.get("context_window")
+        if window is not None and (not isinstance(window, int) or isinstance(window, bool) or window < 1024):
+            raise GatewayError(f"{where}: context_window must be a whole number of tokens (>= 1024)")
         out[alias] = dict(spec, cost_per_mtok=[float(c) for c in cost])
     return out
 
@@ -193,7 +196,8 @@ def resolve(models, settings, have):
         # ip: the base URL's address alone, even while the alias waits for its key: the gateway unit's drop-in
         # (NO_PROXY, IPAddressAllow=) must already let the box through when the key arrives later.
         out[alias] = {"backend": spec["backend"], "model": model, "api_base": None if error else api_base,
-                      "ip": ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error}
+                      "ip": ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error,
+                      "context_window": spec.get("context_window")}
     return out
 
 
@@ -261,11 +265,15 @@ def env_file(values):
 
 def client_doc(resolved, key):
     """CLIENT_FILE: everything a harness needs (and may have). self_hosted: the aliases served by the GPU box
-    (a self-hosted backend), so a harness knows when to wake it first (providers/local/provider.sh)."""
+    (a self-hosted backend), so a harness knows when to wake it first (providers/local/provider.sh).
+    context_windows: {alias: tokens} for the aliases models.json gives a context_window (the harness's
+    compaction threshold comes from it)."""
     return {"v": 1, "base_url": BASE_URL, "api_key": key,
             "aliases": {alias: a["error"] for alias, a in resolved.items()},
             "self_hosted": sorted(alias for alias, a in resolved.items()
                                   if BACKENDS.get(a["backend"], {}).get("self_hosted")),
+            "context_windows": {alias: a["context_window"] for alias, a in resolved.items()
+                                if a.get("context_window")},
             "trace_header": "x-ra-trace-id"}
 
 

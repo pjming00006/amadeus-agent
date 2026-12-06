@@ -117,6 +117,25 @@ Outside the bridge (dev jobs, Remote Control) there is no notice: provider_chat 
 --wait` itself before it calls the gateway, unless `RA_GPU_READY=1` (one status call when already healthy). Its
 failure says the same `the GPU box didn't start: …` and falls back the same way.
 
+#### Idle-stop heads-up
+
+The box stops itself after `IDLE_STOP_MINUTES` (10) without a model request, and a cold start takes 4-5 min.
+So the chat bridge (`lib/chat/gpu_idle_notice.py`, on each poll, at most every 30 s) sends the owner's private
+chat `🧠 Local model stops soon` / `Stops in: about 2 min (idle 10 min)` shortly before that:
+
+- last request: the newest `model_call` event of a self-hosted alias in `/srv/agent/traces/models/` (the
+  gateway's own record; refusals don't count, they never reached the box);
+- lead time: `max(1, idle // 5)` minutes; idle is `agent_settings.gpu_idle_stop_minutes` (default 10, the box's
+  default, a test keeps them equal; set it when the box's `settings.local.env` changes `IDLE_STOP_MINUTES`;
+  `0` turns the heads-up off);
+- once per idle period, and only when `sudo ra-gpu status` says `healthy` (a box stopped with `ra-gpu stop`
+  gets nothing). Trace: one `bridge.gpu_idle_notice` action (`ok`, `error` send_failed, or `skipped`
+  not_healthy) with the minutes and the state.
+
+No "keep it on" button (it would need a new Lambda callback); a message to a local chat keeps it on. The daily
+cap stop has no heads-up. A single model call longer than the lead time isn't seen until it ends (the gateway
+writes the event then), so the heads-up could come during it; not seen in practice.
+
 #### Not verified (no GPU or AWS here)
 
 Run only against fakes: that `StateTransitionReason` carries a `(YYYY-MM-DD HH:MM:SS GMT)` time for an

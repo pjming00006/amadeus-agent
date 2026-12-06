@@ -228,6 +228,20 @@ class ProviderDeclarationsTest(unittest.TestCase):
         self.assertEqual(doc["self_hosted"], ["local-qwen"])
         self.assertEqual(doc["aliases"], {"local-qwen": None, "luna": "x"})
 
+    def test_client_file_has_the_real_context_window(self):
+        # models.json -> resolve() -> the client file: Codex otherwise assumed 258,400 tokens (live test) and
+        # never compacted before vLLM's limit.
+        models = model_gateway.load_models()
+        self.assertEqual(models["local-qwen"]["context_window"], 45056)
+        doc = model_gateway.client_doc(model_gateway.resolve(models, {}, set()), "k")
+        self.assertEqual(doc["context_windows"], {"local-qwen": 45056})
+        bad = {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "context_window": "big"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            (pathlib.Path(tmp) / "gateway").mkdir()
+            (pathlib.Path(tmp) / "gateway/models.json").write_text(json.dumps(bad))
+            with self.assertRaisesRegex(model_gateway.GatewayError, "context_window"):
+                model_gateway.load_models(pathlib.Path(tmp))
+
 
 EVENTS_OK = [{"type": "thread.started", "thread_id": "t-new"},
              {"type": "item.completed", "item": {"type": "agent_message", "text": "hi from qwen"}},
@@ -247,7 +261,9 @@ class LocalChatTest(unittest.TestCase):
                            'printf "%s\\n" "CODEX_HOME=$CODEX_HOME" "KEY=$RA_GATEWAY_API_KEY" >"$HOME/env"\n'
                            'cat "$HOME/events"; exit "${FAKE_CODEX_RC:-0}"\n')
         self.gateway = self.liveness_server()
-        self.fake("sudo", 'printf "%s\\n" "$@" >>"$HOME/sudo"; exit "${FAKE_SUDO_RC:-0}"\n')
+        self.fake("sudo", 'printf "%s\\n" "$@" >>"$HOME/sudo"\n'
+                          '[ "$3" = status ] && printf "%s\\n" "${FAKE_GPU_STATUS:-}"\n'
+                          'exit "${FAKE_SUDO_RC:-0}"\n')
         self.gpu = self.tmp / "ra-gpu"
         self.work = self.tmp / "alt"
         self.work.mkdir()
@@ -277,10 +293,11 @@ class LocalChatTest(unittest.TestCase):
     def events(self, events):
         (self.tmp / "events").write_text("".join(json.dumps(e) + "\n" for e in events))
 
-    def client(self, aliases, self_hosted=("local-qwen",), base=None):
+    def client(self, aliases, self_hosted=("local-qwen",), base=None, windows=None):
         (self.tmp / "client.json").write_text(json.dumps(
             {"v": 1, "base_url": base or self.gateway, "api_key": "client-key-1", "aliases": aliases,
-             "self_hosted": list(self_hosted), "trace_header": "x-ra-trace-id"}))
+             "self_hosted": list(self_hosted), "trace_header": "x-ra-trace-id",
+             "context_windows": {"local-qwen": 45056} if windows is None else windows}))
 
     def chat(self, settings=None, session="", **env):
         cfg = self.tmp / "config.json"
@@ -318,6 +335,59 @@ class LocalChatTest(unittest.TestCase):
         self.assertTrue((self.tmp / ".codex-local/rules/remote-agent.rules").is_file())
         self.assertFalse((self.tmp / ".codex").exists(), "never the codex provider's dir")
         self.assertEqual(out["metrics"]["model"], "local-qwen")
+
+    def test_codex_gets_the_real_context_window_and_compacts_at_two_thirds(self):
+        self.chat()
+        args = self.args()
+        self.assertIn("model_context_window=45056", args)
+        self.assertIn("model_auto_compact_token_limit=30037", args)
+        self.assertEqual(args[args.index("model_context_window=45056") - 1], "-c")
+        self.assertLess(args.index("model_auto_compact_token_limit=30037"), args.index("-"))
+        self.chat(settings={"local_model_alias": "luna"})
+        self.assertFalse([a for a in self.args() if "context_window" in a or "auto_compact" in a],
+                         "no window for luna: Codex's own")
+        self.client({"local-qwen": None}, windows={"local-qwen": "45056; rm -rf /"})
+        self.chat()
+        self.assertFalse([a for a in self.args() if "context_window" in a], "a bad value is left out")
+
+    def box_down_turn(self, state, text=None):
+        self.gpu.write_text("#!/bin/sh\n")
+        self.gpu.chmod(0o755)
+        events = [{"type": "thread.started", "thread_id": "t1"}]
+        if text:
+            events.append({"type": "item.completed", "item": {"type": "agent_message", "text": text}})
+        events.append({"type": "turn.failed", "error": {"message": "We're currently experiencing high demand, "
+                                                                   "which may cause temporary errors."}})
+        self.events(events)
+        return self.chat(RA_GPU_READY="1", FAKE_CODEX_RC="1",
+                         FAKE_GPU_STATUS=json.dumps({"state": state}) if state else "")
+
+    def test_box_gone_mid_turn_says_so(self):
+        out = self.box_down_turn("stopped")
+        self.assertEqual(out["error"], "the local model box is stopped: the model couldn't be reached")
+        self.assertEqual(out["unavailable"], "the GPU box is stopped")
+        self.assertEqual((self.tmp / "sudo").read_text().split(), ["-n", "ra-gpu", "status", "--json"])
+        limit = chat_reply.parse_reply("local", 0, json.dumps(out), "")[2]
+        self.assertEqual(limit["unavailable"], "the GPU box is stopped")  # the bridge's fallback line says this
+
+    def test_box_stopped_after_the_reply_keeps_the_reply(self):
+        # "Turn yourself off": the model replied, ran `sudo ra-gpu stop` last, and the next model call failed.
+        out = self.box_down_turn("stopping", text="Stopping the GPU box now.")
+        self.assertIsNone(out["error"])
+        self.assertNotIn("unavailable", out)
+        self.assertTrue(out["text"].startswith("Stopping the GPU box now."))
+        self.assertIn("The local model box is stopping, so this turn ended here.", out["text"])
+
+    def test_healthy_or_unknown_box_keeps_codex_error(self):
+        for state in ("healthy", None, "absent"):
+            (self.tmp / "sudo").unlink(missing_ok=True)
+            out = self.box_down_turn(state)
+            self.assertIn("high demand", out["error"], state)
+            self.assertNotIn("unavailable", out)
+        (self.tmp / "sudo").unlink()
+        self.events([{"type": "turn.failed", "error": {"message": "boom"}}])
+        self.chat(settings={"local_model_alias": "luna"}, FAKE_CODEX_RC="1")
+        self.assertFalse((self.tmp / "sudo").exists(), "luna isn't on the box: no status call")
 
     def test_luna_alias_and_settings(self):
         self.gpu.write_text("#!/bin/sh\n")

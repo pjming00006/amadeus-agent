@@ -7,8 +7,9 @@
 # 1. settings: settings.env -> /etc/gpu-model/settings.env; /etc/gpu-model/settings.local.env is kept
 # 2. NVIDIA driver (ubuntu-drivers, NVIDIA_DRIVER_BRANCH) unless one >= NVIDIA_DRIVER_MIN_MAJOR is loaded
 # 3. vLLM in /opt/gpu-model/venv from vllm-requirements.txt (pip --require-hashes; rebuilt when the lock changes),
-#    with FlashInfer's prebuilt kernels (flashinfer-cubin, flashinfer-jit-cache): KV_CACHE_DTYPE=fp8 needs them,
-#    as the box has no CUDA toolkit (nvcc) to compile them
+#    with FlashInfer's prebuilt kernels (flashinfer-cubin, flashinfer-jit-cache + flashinfer-jit-cache-sm89 for the
+#    L4): KV_CACHE_DTYPE=fp8 needs them, as the box has no CUDA toolkit (nvcc) to compile them; checked against
+#    the GPU's compute_cap (kv_plan.py kernels) and pip check
 # 4. model files for MODEL, each sha256 checked (fetch_model.py, manifest in models/)
 # 5. API key /etc/gpu-model/api-key (root 0600, made once; vLLM gets it through LoadCredential)
 # 6. systemd: gpu-model-vllm.service (starts at boot), gpu-model-idle.timer (self-shutdown)
@@ -80,15 +81,21 @@ if [ "$(cat "$GM/venv/.lock-sha256" 2>/dev/null || true)" != "$lock_sha" ]; then
   python3 -m venv "$GM/venv"
   "$GM/venv/bin/pip" install --quiet --no-cache-dir --require-hashes --only-binary :all: --no-deps \
     -r "$SRC/vllm-requirements.txt"
-  "$GM/venv/bin/pip" check || log "warning: pip check found problems (above)"
   echo "$lock_sha" >"$GM/venv/.lock-sha256"
 else
   log "vLLM up to date"
 fi
-if "$GM/venv/bin/python" -c 'import importlib.util as u, sys; sys.exit(u.find_spec("flashinfer_jit_cache") is None)'; then
-  log "FlashInfer prebuilt kernels installed: KV_CACHE_DTYPE=fp8 can run"
+# fp8 needs the kernels for THIS GPU (nvidia-smi's compute_cap; flashinfer-jit-cache-sm89 on the L4): pip check's
+# "requires flashinfer-jit-cache-smXX" means they're missing, whatever else is installed.
+pip_check=$("$GM/venv/bin/pip" check 2>&1) || { printf '%s\n' "$pip_check"; log "warning: pip check found problems (above)"; }
+kernels=$(/usr/bin/python3 "$GM/bin/kv_plan.py" kernels 2>&1) || true
+arch=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 || true)
+if grep -q 'requires flashinfer-jit-cache-sm' <<<"$pip_check"; then
+  log "warning: FlashInfer has no kernels for this GPU (pip check: $(grep -m1 -o 'requires flashinfer-jit-cache-sm[0-9a-z]*' <<<"$pip_check")): KV_CACHE_DTYPE=fp8 can't run, it falls back to auto (kv_plan.py)"
+elif [ "$kernels" = ok ]; then
+  log "FlashInfer prebuilt kernels for this GPU (compute_cap ${arch:-unknown}) installed: KV_CACHE_DTYPE=fp8 can run"
 else
-  log "warning: no FlashInfer prebuilt kernels: KV_CACHE_DTYPE=fp8 falls back to auto (kv_plan.py)"
+  log "warning: $kernels: KV_CACHE_DTYPE=fp8 can't run, it falls back to auto (kv_plan.py)"
 fi
 # New kernels or settings: a failed fp8 start is tried again. As the vllm user: the state is in its directory.
 runuser -u vllm -- /usr/bin/python3 "$GM/bin/kv_plan.py" reset

@@ -52,6 +52,23 @@ fails with the same words.
 - `local_mcp_servers`: the MCP servers registered for it, comma-separated; `all` or `none`. Default with the lean
   profile: `browser`; with `full`: every server meant for `local`. Takes effect at the next deploy's MCP sync.
 
+#### Context window and compaction
+
+Codex doesn't know the self-hosted model, so it assumed a huge window (a live session logged
+`model_context_window: 258400` while vLLM serves 45,056) and never compacted: a 15-min light session grew the
+prompt from 12K to 38K tokens. Every run now gets, as per-run `-c` options (not `config.toml`, which deploys
+rewrite):
+
+- `model_context_window=<window>`: the alias's `context_window` in `host/gateway/models.json`, passed through the
+  gateway's client file (`context_windows`). For `local-qwen` it's 45056, the box's `MAX_MODEL_LEN`
+  (`scripts/gpu-model/settings.env`); `tests/test_gpu_model.py` keeps the two equal, so change both together.
+- `model_auto_compact_token_limit=<2/3 of it>` (30,037): Codex compacts the conversation past that.
+
+Both option names are in the pinned Codex 0.173.0 binary's config schema (checked in the binary, not run
+against the model). An alias without a `context_window` (`luna`) gets neither: Codex's own values. If the box
+falls back to the 16-bit KV cache (`FALLBACK_MAX_MODEL_LEN` 28,672), the threshold is above the real window and a
+long conversation can still hit vLLM's limit (a plain 4xx error).
+
 #### Lean prompt
 
 Every turn's prompt starts with Codex's own instructions, the host's instructions, the memory rules and every
@@ -65,6 +82,9 @@ local provider uses the **lean profile** (`lib/prompt_profile.py`):
   may need it) instead of the full rules with the whole index inline;
 - MCP: only `local_mcp_servers` (default `browser`), in `providers/local/mcp.py`; the other servers' tables are
   removed from its `config.toml` at the next sync.
+- a few lines learned in live tests: the harness runs on the main host and only the model on the GPU box;
+  "turn yourself off" is `sudo ra-gpu stop` (never `ra-sleep`), as the very last action after the reply; project
+  notes go where the owner says, not into memory; no hand-edited `modified:` timestamps; small tool output.
 
 `scripts/prompt-size.py [--agent local]` (on the host) prints each part's size for both profiles: Codex's base
 prompt, skills list and environment from the newest session in `~/.codex-local`, MCP tool schemas from each
@@ -142,6 +162,18 @@ the model:
 
 A 4xx (a bad request, a full context window) stays a plain error: another agent wouldn't fix it.
 
+**The box went away mid-turn.** With a stopped box Codex said only "We're currently experiencing high demand".
+So after a failed turn on a self-hosted alias, provider_chat asks `sudo -n ra-gpu status --json` once. Not
+`healthy` (stopped, stopping, starting, running without vLLM):
+
+- no reply yet: the error says `the local model box is <state>: the model couldn't be reached`, and the turn falls
+  back (`unavailable: the GPU box is <state>`);
+- the model had already replied (e.g. it ran `sudo ra-gpu stop` last, as its rules say): the reply is kept with
+  one line, `The local model box is <state>, so this turn ended here.`, and nothing falls back (its tool calls
+  aren't repeated by another agent).
+
+Healthy, no box, or no answer from ra-gpu: Codex's own error stays.
+
 The bridge treats `unavailable` like a usage limit, but without asking:
 
 - **Chat:** at once, the same handoff as "Continue with" after a usage limit (new conversation with the fallback,
@@ -169,6 +201,9 @@ bridge's handoff. Not yet run against the real gateway, LiteLLM or the GPU box:
 - The exact error texts Codex prints for a 503 or a refused connection (the patterns are a best guess and are
   covered by tests).
 - `ra-gpu start --wait`'s exit codes in the provider's own wake: anything but 0 counts as "didn't start".
+- That Codex 0.173.0 honours `model_context_window` / `model_auto_compact_token_limit` for a custom provider's
+  model and compacts through LiteLLM's Responses bridge (the names are in the binary; not run live).
+- That Codex's error after the box stops mid-turn is always a failed turn (the box-state check runs only then).
 
 What to try first, after the gateway and the GPU box are up: `/new local`, a plain question; then one that needs
 a shell command (`ls ~/workspace`); then a file edit; then an MCP tool; then `local_model_alias = "luna"` and the
