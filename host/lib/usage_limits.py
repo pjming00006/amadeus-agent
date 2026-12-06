@@ -291,7 +291,7 @@ class AccountCache:
 
 
 def account_lines(snapshot, now, tz, detailed=False):
-    """Cached windows for one account. Use absolute local times so a countdown cannot churn card edits."""
+    """Cached windows for one account, with a coarse countdown for future resets."""
     result, observed, failed = snapshot
     if not result:
         return ["Usage: unavailable"]
@@ -305,12 +305,27 @@ def account_lines(snapshot, now, tz, detailed=False):
         dt = datetime.fromtimestamp(ts, tz)
         return f"{dt:%a %b} {dt.day} {dt:%H:%M %Z}"
 
+    def reset(ts):
+        absolute = local(ts)
+        delta = ts - now
+        if delta <= 0:
+            return absolute
+        if delta < 900:
+            return f"{absolute} (in under 15 min)"
+        # Round to the nearest quarter hour, or hour for resets a day or more
+        # away. The card's digest coalesces updates within each bucket.
+        step = 900 if delta < 86400 else 3600
+        days, rest = divmod(int((delta + step / 2) // step) * step, 86400)
+        hours, mins = divmod(rest // 60, 60)
+        parts = [f"{value} {unit}" for value, unit in ((days, "d"), (hours, "h"), (mins, "min")) if value]
+        return f"{absolute} (in about {' '.join(parts)})"
+
     lines = [f"Usage: {'stale' if stale else 'cached'} · {local(observed)}"]
     if detailed and result.get("plan"):
         lines.append(f"Plan: {result['plan']}")
     if detailed and result.get("limited"):
         lines.append("Limit reached at last check" if stale else "Limit reached")
-    lines.extend(window_line(w, local) for w in windows[:12 if detailed else 4])
+    lines.extend(window_line(w, reset) for w in windows[:12 if detailed else 4])
     if not windows:
         lines.append("No usage windows reported.")
     return lines

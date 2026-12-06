@@ -10,6 +10,8 @@ Everyone in the group can read the card and its open menu. Only the owner can us
 change the pin setting. `/overview off` unpins the card in this group. `/usage` in a group also shows
 only its current agent and account.
 
+If someone unpins the card, send `/overview on` to pin the same message again. Other pins stay in place.
+
 The card stays on screen while the host sleeps, with the quota snapshot's check time. Membership
 updates wait in the chat queue for up to one day. In a sleeping group, send `/wake`, or send a
 regular message that already wakes the host. Then tap again. If the queue expired, your next bot
@@ -23,6 +25,8 @@ Delete it if it appeared, then send `/overview off` and `/overview on` to retry.
 - Send `/status` in private to trigger the webhook subscription check. Wait for the host bridge to be up.
 - In a test group, add the bot as a regular member. Confirm it creates no card. Promote it with
   **Pin Messages** and confirm one silent pin appears. Keep an existing unrelated pin in the group.
+- Unpin the card, leaving the other pin in place. Send `/overview on` and check that the same
+  message is pinned again alongside the other pin.
 - Open **Conversations** and **Usage**, then use **Back** from each. Switch to a recent dialogue and
   confirm the same message shows it. Try a menu tap as a different group member and confirm it is refused.
 - Send an ordinary group message and verify the agent replies. Run `/chats` and tap one of its original
