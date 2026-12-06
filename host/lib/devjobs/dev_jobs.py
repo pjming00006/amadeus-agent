@@ -201,7 +201,7 @@ def telegram_command(text, tz_name=None, *, on_outcome=None):
         if len(parts) < 2:
             if on_outcome:
                 on_outcome("noop", "usage")
-            elif cmd == "/stopjob":
+            if cmd == "/stopjob":
                 job_action({}, "cancel", "refused", "missing_id")
             return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
