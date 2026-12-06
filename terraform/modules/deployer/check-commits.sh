@@ -73,7 +73,8 @@ else
   elif git merge-base --is-ancestor "$last" "$target"; then
     scope="every commit since ${last:0:7}"
     commits=$(git rev-list --first-parent "$last..$target")
-  elif git rev-list --first-parent "$last" | grep -qxF "$target"; then
+  elif git rev-list --first-parent "$last" | grep -xF "$target" >/dev/null; then
+    # Keep reading after a match so git can finish writing under pipefail.
     scope="the commit itself (rollback)"
     commits=$target
   else
