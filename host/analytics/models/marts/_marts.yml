@@ -26,3 +26,12 @@ models:
         data_tests: [not_null]
       - name: cost_usd
         data_tests: [not_null]
+
+  - name: fct_usage
+    description: Additive usage records with one row per non-local CLI invocation or gateway call linked to a local trace.
+
+  - name: mart_dev_job_usage
+    description: Observed usage and coverage per job ID, with one total row and one row for each observed phase.
+
+  - name: fct_trace_stages
+    description: Observed turn, queue, runner, tool and model timing records keyed by trace ID. Stages can overlap.

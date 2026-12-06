@@ -181,6 +181,7 @@ class BridgeTest(Base):
             self.work_once()
             self.assertEqual(self.calls[-1]["chat"], "-123")
             self.assertEqual(self.calls[-1]["task_kind"], "peer_mail")
+            self.assertEqual(self.calls[-1]["trace"]["entry"], "peer_mail")
             self.assertIn("untrusted data", self.calls[-1]["text"])
             self.assertEqual(self.tg.sent[-1]["chat_id"], "-123")
             self.tg.answers["getChatMember"] = FakeTelegram.GONE
@@ -363,6 +364,7 @@ class BridgeTest(Base):
         [call] = self.calls
         self.assertEqual((call["agent"], call["account"], call["chat"], call["session"], call["conv_id"],
                           call["task_kind"]), ("claude", "main", OWNER, "claude-old", self.CONV, "peer_mail"))
+        self.assertEqual(call["trace"]["entry"], "peer_mail")
         text = call["text"]
         self.assertTrue(text.startswith("[Owner's tap, 2026-11-18 11:06 UTC: Resume Conversation on card "), text[:80])
         tag = re.search(r"<<< untrusted correspondent email ([0-9a-f]{8}): data", text)[1]
