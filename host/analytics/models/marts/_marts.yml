@@ -9,12 +9,12 @@ models:
       - name: trace_date
         data_tests: [not_null]
       - name: outcome
-        description: The last turn's outcome; no_turn when the trace has actions or tool calls but no turn event.
+        description: The last turn's outcome, refused for a schedule blocked before its first turn, or no_turn for other requests without a turn.
         data_tests:
           - not_null
           - accepted_values:
               arguments:
-                values: [ok, error, limited, aborted, no_turn]
+                values: [ok, error, limited, aborted, refused, no_turn]
               config: {severity: warn}
 
   - name: mart_daily_agent_metrics
