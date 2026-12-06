@@ -17,6 +17,7 @@ import uvicorn
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.types import ToolAnnotations
 
+import browser_trace
 import laptop_core as core
 import laptop_mcp_auth as auth
 import web_rules
@@ -53,17 +54,6 @@ TOOLS = {
     "laptop_close": "End this conversation's laptop-browser session now (it also ends after 5 idle minutes).",
 }
 
-
-def client_key(ctx):
-    """The MCP session of this call (one per agent CLI process): its own laptop-browser session."""
-    try:
-        req = ctx.request_context.request
-        sid = req.headers.get("mcp-session-id") if req is not None else None
-    except Exception:  # noqa: BLE001 (no HTTP request: fall back to the session object)
-        sid = None
-    return sid or f"session-{id(ctx.session)}"
-
-
 def build(browser, port):
     mcp = FastMCP("laptop-browser", instructions=INSTRUCTIONS, host="127.0.0.1", port=port)
     reading = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
@@ -71,32 +61,32 @@ def build(browser, port):
 
     @mcp.tool(name="laptop_open", description=TOOLS["laptop_open"], annotations=reading)
     async def laptop_open(ctx: Context, url: str, max_chars: int = web_rules.CHUNK) -> str:
-        return await browser.call(client_key(ctx), "open", url, max_chars)
+        return await browser_trace.call(ctx, browser, "open", url, max_chars)
 
     @mcp.tool(name="laptop_read", description=TOOLS["laptop_read"], annotations=reading)
     async def laptop_read(ctx: Context, cursor: str = "", max_chars: int = web_rules.CHUNK) -> str:
-        return await browser.call(client_key(ctx), "read", cursor, max_chars)
+        return await browser_trace.call(ctx, browser, "read", cursor, max_chars)
 
     @mcp.tool(name="laptop_links", description=TOOLS["laptop_links"], annotations=reading)
     async def laptop_links(ctx: Context, max_links: int = 150) -> str:
-        return await browser.call(client_key(ctx), "links", max_links)
+        return await browser_trace.call(ctx, browser, "links", max_links)
 
     @mcp.tool(name="laptop_click", description=TOOLS["laptop_click"], annotations=acting)
     async def laptop_click(ctx: Context, target: str, max_chars: int = web_rules.CHUNK) -> str:
-        return await browser.call(client_key(ctx), "click", target, max_chars)
+        return await browser_trace.call(ctx, browser, "click", target, max_chars)
 
     @mcp.tool(name="laptop_type", description=TOOLS["laptop_type"], annotations=acting)
     async def laptop_type(ctx: Context, selector: str, text: str, submit: bool = False,
                           max_chars: int = web_rules.CHUNK) -> str:
-        return await browser.call(client_key(ctx), "type", selector, text, submit, max_chars)
+        return await browser_trace.call(ctx, browser, "type", selector, text, submit, max_chars)
 
     @mcp.tool(name="laptop_screenshot", description=TOOLS["laptop_screenshot"], annotations=reading)
     async def laptop_screenshot(ctx: Context) -> str:
-        return await browser.call(client_key(ctx), "screenshot")
+        return await browser_trace.call(ctx, browser, "screenshot")
 
     @mcp.tool(name="laptop_close", description=TOOLS["laptop_close"], annotations=reading)
     async def laptop_close(ctx: Context) -> str:
-        return await browser.call(client_key(ctx), "close")
+        return await browser_trace.call(ctx, browser, "close")
 
     return mcp
 

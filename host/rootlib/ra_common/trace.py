@@ -18,6 +18,7 @@ from ra_common import owner_tz
 from ra_common.activity_event import valid_trace_id
 
 TRACE_DIR = "/srv/agent/traces/actions"
+_INHERIT_TRACE_ID = object()
 TRACE_TZ = owner_tz.DEFAULT_TZ  # the fallback zone; day files use owner_tz.cached()
 TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
 # Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
@@ -81,10 +82,11 @@ def trace_reason(error):
     return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
 
 
-def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=None):
-    """Append this run's action event (if one was noted). code: the exit code. Never raises."""
+def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=None, reason=None,
+                trace_id=_INHERIT_TRACE_ID):
+    """Append one action event. An explicit trace_id (even None) replaces the caller's environment."""
     try:
-        event_data = TRACE if action is None else {"action": action, "outcome": outcome, "meta": meta}
+        event_data = TRACE if action is None else {"action": action, "outcome": outcome, "meta": meta, "reason": reason}
         if not event_data.get("action"):
             return
         outcome = event_data.get("outcome") or "ok"
@@ -97,7 +99,8 @@ def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=Non
         except Exception:  # noqa: BLE001
             now = datetime.datetime.now().astimezone()
         event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
-                 "trace_id": current_trace_id(), "type": "action", "writer": "root",
+                 "trace_id": current_trace_id() if trace_id is _INHERIT_TRACE_ID else valid_trace_id(trace_id),
+                 "type": "action", "writer": "root",
                  "tool": tool, "action": event_data["action"], "outcome": outcome, "reason": reason,
                  "meta": event_data.get("meta") or {}}
         line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()

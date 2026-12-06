@@ -95,6 +95,8 @@ host/lib/file_policy.py     which local files may leave the host (executables, s
 host/lib/web_rules.py       the page safety rules every browser shares (URLs, fields, clicks, bot checks, untrusted
                             page text): the browser server and laptop-browser ("host_lib"), the Mac's agent-browser
                             daemon (copied by its install)
+host/lib/browser_trace.py  request-local trace ID and atomic outbox writes for the two browser MCP services
+host/lib/trace_id.py       trace ID validator shared by host tracing and the browser MCP bundles
 host/lib/laptop_mcp_auth.py   local bearer for the laptop-browser MCP server (install credential, agent headers,
                             HTTP request checks); docs/architecture/laptop-browser.md
 host/lib/site_ladder.py     the web ladder's per-site memory (fetch -> browser -> fullbrowser -> home -> laptop -> owner; host names,
@@ -309,7 +311,8 @@ host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's hom
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
                             systemd/remote-agent-home-line.path) turns the browser's outbox into activity events and
-                            approval cards; --setup/--install (owner: make home-line-setup, agentctl homeline):
+                            approval cards; --spool-browser (root, remote-agent-browser-refusals.timer) drains
+                            the separate policy refusal outbox; --setup/--install (owner: make home-line-setup, agentctl homeline):
                             Tailscale join + the browser's credential/drop-in. Budgets live in the browser
                             (host/mcp/servers/browser/home_line.py); the Mac proxy is laptop/home-proxy/
 laptop/home-proxy/          the Mac end of the home line: home_proxy.py (stdlib CONNECT proxy on the Mac's Tailscale

@@ -63,13 +63,15 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
 import sandbox_net  # host/lib/sandbox_net.py, copied next to this file by the install
+from browser_trace import current_trace_id
 from web_rules import (  # noqa: F401  (shared rules, host/lib/web_rules.py; tests use them as core.*)
     CHUNK, MAX_CHUNK, MAX_TEXT, MAX_LINKS, MAX_TYPE, UNTRUSTED, BLOCK_MARKERS, WEAK_MARKERS, TEXT_JS, LINKS_JS,
-    FIELD_JS, CLICK_JS, Refused, check_url, resolve_refusal, request_refusal, luhn_card, TYPE_HISTORY, split_card,
+    FIELD_JS, CLICK_JS, Refused, check_url, resolve_navigation, request_refusal, luhn_card, TYPE_HISTORY, split_card,
     field_refusal, same_site, click_refusal, detect_block, BLOCKED_PREFIX, blocked_message, blocked_twice_message,
     clean_line, Snapshot, clamp_chars, render, parse_cursor, render_links,
 )
@@ -108,6 +110,7 @@ SANDBOX_OFF_FLAGS = ("--no-sandbox", "--disable-setuid-sandbox", "--disable-name
                      "--disable-seccomp-filter-sandbox", "--no-zygote", "--single-process", "--in-process-gpu",
                      "--disable-gpu-sandbox")
 SANDBOX_WAIT_SEC = 5  # how long sandbox_problem() may wait for the first renderer after a start
+NO_USABLE_SANDBOX = "No usable sandbox"  # Chromium launch error
 SANDBOX_OFF = ("The browser is off: Chromium's own sandbox isn't active ({why}), so it won't open pages without "
                "it. Tell the owner (docs/MCP.md, Browser, \"Chromium sandbox\"); don't work around it with "
                "another tool that renders pages.")
@@ -226,11 +229,15 @@ def sandbox_problem(root_pid, proc="/proc"):
     return None if renderers else NO_RENDERER
 
 
+class SandboxRefused(Refused):
+    """Chromium cannot be run with its required sandbox."""
+
+
 def launch_args(args=CHROMIUM_ARGS):
     """The Chromium flags to launch with; refuses one that turns its sandbox off."""
     off = [a for a in args if a.split("=", 1)[0] in SANDBOX_OFF_FLAGS]
     if off:
-        raise Refused(SANDBOX_OFF.format(why=f"{off[0]} is in the launch flags"))
+        raise SandboxRefused(SANDBOX_OFF.format(why=f"{off[0]} is in the launch flags"))
     return list(args)
 
 
@@ -243,7 +250,7 @@ async def default_launcher():
 
 
 def start_proxy(refusals, max_connections=PROXY_CONNECTIONS, upstream=None, label="proxy",
-                resolver=sandbox_net.resolve):
+                resolver=sandbox_net.resolve, *, on_decision=None):
     """A sandbox_net filtering proxy on 127.0.0.1:<free port> that takes only its own random credentials (any
     other local process, or a context without them, gets a 407). Logs refusals (each time it fills up again,
     too). upstream: home_line.HomeLine.connector() for a home-line load. Returns (proxy, port, credentials) for
@@ -258,14 +265,16 @@ def start_proxy(refusals, max_connections=PROXY_CONNECTIONS, upstream=None, labe
             refusals.append(line)
             log(f"{label} {line}")
     proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=max_connections, resolver=resolver,
-                              idle_timeout=PROXY_IDLE_SEC, log_each_busy=True, upstream=upstream, auth=auth).start()
+                              idle_timeout=PROXY_IDLE_SEC, log_each_busy=True, upstream=upstream, auth=auth,
+                              on_decision=on_decision).start()
     return proxy, listener.getsockname()[1], {"username": auth[0], "password": auth[1]}
 
 
-def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
+def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve, *, on_decision=None):
     """The proxy for one home-line page load: the same public-address check, then every connection goes through
     the Mac (upstream: home_line.HomeLine.connector()). Fewer slots: one page only."""
-    return start_proxy(refusals, HOME_PROXY_CONNECTIONS, upstream, "home-line proxy", resolver)
+    return start_proxy(refusals, HOME_PROXY_CONNECTIONS, upstream, "home-line proxy", resolver,
+                       on_decision=on_decision)
 
 
 def limits(context):
@@ -290,7 +299,7 @@ class Browser:
     Chromium stops when the last tab closes."""
 
     def __init__(self, chromium, outbox, launcher=default_launcher, proxy_starter=start_proxy,
-                 clock=time.monotonic, resolver=resolve_refusal, home_line=None, home_proxy_starter=start_home_proxy,
+                 clock=time.monotonic, resolver=resolve_navigation, home_line=None, home_proxy_starter=start_home_proxy,
                  sandbox_check=None, full=None, spool=None):
         self.chromium = chromium
         # sandbox_problem() for this process's tree; tests pass their own.
@@ -359,7 +368,7 @@ class Browser:
         if why:
             log(f"SANDBOX OFF: {why}. Chromium closed; every tool refuses until it's fixed (docs/MCP.md)")
             await self._stop_browser()
-            raise Refused(SANDBOX_OFF.format(why=why))
+            raise SandboxRefused(SANDBOX_OFF.format(why=why))
 
     async def _drop(self, tab):
         """Forget one tab and close its context. Caller holds start_lock."""
@@ -475,8 +484,13 @@ class Browser:
     async def _run(self, tab, tool, args):
         tab.last_used = self.clock()
         tab.busy_mark = tab.proxy_busy()
+        with tab.policy_lock:
+            tab.policy_reasons = set()
         try:
             return await asyncio.wait_for(getattr(tab, tool)(*args), TOOL_TIMEOUT_SEC), "ok"
+        except SandboxRefused as e:
+            tab._policy_refusal("sandbox_policy")
+            return str(e), "refused"
         except Refused as e:
             return str(e), "refused"
         except asyncio.TimeoutError:
@@ -486,7 +500,8 @@ class Browser:
             msg = clean_line(str(e).split("\n", 1)[0], 300)
             if self.browser is None:  # Chromium didn't start
                 await self.discard(tab)
-                if "No usable sandbox" in str(e):  # Chromium's own check (AppArmor profile or unit missing)
+                if NO_USABLE_SANDBOX in str(e):  # Chromium's own check (AppArmor profile or unit missing)
+                    tab._policy_refusal("sandbox_policy")
                     log("SANDBOX OFF: Chromium found no usable sandbox (is the AppArmor profile loaded?)")
                     return SANDBOX_OFF.format(why="Chromium found no usable sandbox at launch"), "refused"
                 return f"Couldn't start the browser: {msg}", "error"
@@ -503,6 +518,13 @@ class Browser:
                 return tab.full_message().replace("The page didn't load", f"Browser error ({msg})", 1), "error"
             return f"Browser error: {msg}", "error"
         finally:
+            with tab.policy_lock:
+                reasons, tab.policy_reasons = tab.policy_reasons, None
+            for reason in sorted(reasons):
+                try:
+                    self.spool("call", tool=TOOL_METHODS[tool], reason=reason, trace_id=current_trace_id())
+                except OSError as e:
+                    log(f"browser policy: event not written: {e}")
             tab.last_used = self.clock()
 
 
@@ -530,6 +552,8 @@ class Tab:
         self.last_used = owner.clock()
         self.adopt_popups = False
         self.refusals = collections.deque(maxlen=20)
+        self.policy_lock = threading.Lock()  # proxy decisions arrive on worker threads
+        self.policy_reasons = None  # set only while this tab has an active tool call
         self.busy_mark = 0  # the proxy's busy count when this tool call started
         self.copy_links = None  # the current page is a kept copy (home line, full browser): its links, no live page
         self.copy_via = None  # VIA_HOME | VIA_FULL
@@ -544,7 +568,8 @@ class Tab:
         o = self.owner
         async with o.start_lock:
             browser = await o.ensure_browser(self)
-            self.proxy, port, creds = o.proxy_starter(self.refusals, PROXY_CONNECTIONS)
+            self.proxy, port, creds = o.proxy_starter(self.refusals, PROXY_CONNECTIONS,
+                                                     on_decision=self._proxy_decision)
             self.busy_mark = 0
             self.context = await browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
                                                      **CONTEXT_OPTIONS)
@@ -569,6 +594,16 @@ class Tab:
         self.context = self.page = self.proxy = None
         self.snap, self.links, self.copy_links, self.copy_via, self.typed = None, {}, None, None, {}
 
+    def _policy_refusal(self, reason):
+        # A page may issue many blocked subrequests. Record each reason once per active call.
+        with self.policy_lock:
+            if self.policy_reasons is not None:
+                self.policy_reasons.add(reason)
+
+    def _proxy_decision(self, allowed, _host, reason):
+        if not allowed and reason in ("not_public", "not_listed"):
+            self._policy_refusal("proxy_policy")
+
     async def _route(self, route):
         req = route.request
         try:
@@ -576,6 +611,8 @@ class Tab:
         except Exception:  # noqa: BLE001 (a malformed URL: refuse it)
             why = "malformed URL"
         if why:
+            if req.resource_type != "media" or why != "audio and video aren't loaded":
+                self._policy_refusal("request_policy")
             if req.resource_type != "media":
                 self.refusals.append(f"{req.method} {req.url[:200]}: {why}")
             await route.abort("blockedbyclient")
@@ -592,6 +629,7 @@ class Tab:
         except Exception:  # noqa: BLE001 (a malformed URL: refuse it)
             leaves = True
         if leaves:
+            self._policy_refusal("copy_navigation")
             self.refusals.append(f"{req.method} {req.url[:200]}: another host than the page asked for ({label})")
             await route.abort("blockedbyclient")
             return
@@ -657,9 +695,15 @@ class Tab:
     # tools
 
     async def open(self, url, max_chars=CHUNK):
-        url = check_url(url)
-        why = await asyncio.to_thread(self.owner.resolver, url)
+        try:
+            url = check_url(url)
+        except (Refused, ValueError):
+            self._policy_refusal("url_policy")
+            raise
+        why, denied = await asyncio.to_thread(self.owner.resolver, url)
         if why:
+            if denied:
+                self._policy_refusal("resolve_policy")
             raise Refused(f"Refused: {why}")
         page = await self.ensure()
         self.refusals.clear()
@@ -671,8 +715,8 @@ class Tab:
             if self.proxy_full():
                 raise Refused(self.full_message()) from None
             if re.search(r"ERR_(TUNNEL_CONNECTION_FAILED|BLOCKED_BY_CLIENT|PROXY_CONNECTION_FAILED)", msg):
-                raise Refused(f"The page was blocked: it (or a redirect) leads to a private, local or "
-                              f"non-web address.{self._blocked_note()}") from None
+                raise Refused(f"The page didn't load (the connection failed or was refused)."
+                              f"{self._blocked_note()}") from None
             if "Timeout" in msg:
                 resp = SLOW
             elif "ERR_ABORTED" in msg or "Download" in msg:
@@ -717,22 +761,25 @@ class Tab:
             return f"{blocked}\n{FULL_BUSY}"
         log(f"full browser: open of {host} (session {self.tag})")
         sampler = None
+        browser = None
         try:
             started = self.owner.clock()
             try:
                 browser = await fb.ensure()
                 sampler = fb.start_sampler()
-                proxy = self.owner.proxy_starter(self.refusals, PROXY_CONNECTIONS)
+                proxy = self.owner.proxy_starter(self.refusals, PROXY_CONNECTIONS, on_decision=self._proxy_decision)
                 snap, links, block = await self._load_copy(browser, proxy, url, VIA_FULL, fb.CONTEXT_OPTIONS,
                                                            check_sandbox=True, wait_until=fb.WAIT_UNTIL)
+            except SandboxRefused:
+                await fb.stop()
+                self._trace_full(host, "failed", peak=await stop_sampler(sampler))
+                raise
             except Refused as e:
-                if str(e).startswith("The browser is off"):  # Chromium's sandbox: everything stopped
-                    await fb.stop()
-                    self._trace_full(host, "failed", peak=await stop_sampler(sampler))
-                    raise
                 self._trace_full(host, "failed", peak=await stop_sampler(sampler))
                 return f"{blocked}\nFull browser tried but failed: {e}. Not retried again."
             except Exception as e:  # noqa: BLE001 (Chrome didn't start, the load failed or timed out)
+                if browser is None and NO_USABLE_SANDBOX in str(e):
+                    self._policy_refusal("sandbox_policy")
                 if fb.browser is not None and not fb.connected():
                     await fb.stop()
                 self._trace_full(host, "failed", peak=await stop_sampler(sampler))
@@ -755,7 +802,8 @@ class Tab:
         """One metadata-only event for root (ra-homeline --spool -> trace action browser.full_browser)."""
         try:
             self.owner.spool("full", level="fullbrowser", host=host[:253], result=result, block_kind=kind,
-                             load_ms=ms, peak_mb=round(peak / 1024) if peak else None)
+                             load_ms=ms, peak_mb=round(peak / 1024) if peak else None,
+                             trace_id=current_trace_id())
         except OSError as e:
             log(f"full browser: event not written: {e}")
         log(f"full browser: result={result} kind={kind} ms={ms} peak_mb={round(peak / 1024) if peak else None} "
@@ -773,7 +821,7 @@ class Tab:
         log(f"home line: {decision.how} open of {urllib.parse.urlsplit(url).hostname} (session {self.tag})")
         try:
             await asyncio.to_thread(hl.open_session)
-            proxy = self.owner.home_proxy_starter(self.refusals, hl.connector())
+            proxy = self.owner.home_proxy_starter(self.refusals, hl.connector(), on_decision=self._proxy_decision)
             snap, links, block = await self._load_copy(self.owner.browser, proxy, url, VIA_HOME, CONTEXT_OPTIONS)
         except Exception as e:  # noqa: BLE001 (the Mac refused, went away, or the load failed)
             await asyncio.to_thread(hl.finish, url, decision, "failed")
@@ -815,6 +863,7 @@ class Tab:
             snap, markers = await self._snapshot(resp.status if resp is not None else None, page)
             elsewhere = [u for u in [*redirect_chain(resp), snap.url] if not same_site(url, u)]
             if elsewhere:
+                self._policy_refusal("copy_navigation")
                 host = urllib.parse.urlsplit(elsewhere[0]).hostname or elsewhere[0]
                 raise Refused(f"it redirected to another host ({clean_line(host, 100)}), which {label} "
                               "doesn't follow; the page was dropped")
@@ -874,9 +923,11 @@ class Tab:
             raise Refused("Give a link number from browser_links or a CSS selector.")
         if self.copy_links is not None:
             if not (target.isdigit() and int(target) in self.links):
+                self._policy_refusal("view_only")
                 raise Refused(VIEW_ONLY.format(via=self.copy_via))
             why = click_refusal({"href": self.links[int(target)]})
             if why:
+                self._policy_refusal("click_policy")
                 raise Refused(f"Not clicking link [{target}]: {why}.")
             return await self.open(self.links[int(target)], max_chars)
         if target.isdigit():
@@ -888,6 +939,7 @@ class Tab:
                 href = self.links[n]
                 why = click_refusal({"href": href})
                 if why:
+                    self._policy_refusal("click_policy")
                     raise Refused(f"Not clicking link [{n}]: {why}.")
                 return await self.open(href, max_chars)
         else:
@@ -899,6 +951,7 @@ class Tab:
         info = await loc.evaluate(CLICK_JS)
         why = click_refusal(info)
         if why:
+            self._policy_refusal("click_policy")
             raise Refused(f"Not clicking: {why}. This browser only reads and navigates.")
         before = page.url
         self.adopt_popups = True
@@ -912,6 +965,7 @@ class Tab:
     async def type(self, selector, text, submit=False, max_chars=CHUNK):
         page = self._need_page()
         if self.copy_links is not None:
+            self._policy_refusal("view_only")
             raise Refused(VIEW_ONLY.format(via=self.copy_via))
         selector, text = str(selector or "").strip(), str(text or "")
         if not selector or len(selector) > 500:
@@ -927,6 +981,7 @@ class Tab:
         if not why and split_card(self.typed.get(field, ()), text):
             why = "together with what was typed into this field before, it looks like a payment card number"
         if why:
+            self._policy_refusal("field_policy")
             raise Refused(f"Not typing there: {why}. This browser only reads and navigates (no logins, no payments).")
         self.typed[field] = [*self.typed.get(field, ()), text][-TYPE_HISTORY:]
         await loc.fill(text, timeout=ACTION_TIMEOUT_MS)
@@ -944,6 +999,7 @@ class Tab:
     async def screenshot(self, full_page=False):
         page = self._need_page()
         if self.copy_links is not None:
+            self._policy_refusal("view_only")
             raise Refused(VIEW_ONLY.format(via=self.copy_via))
         outbox = self.owner.outbox
         outbox.mkdir(parents=True, exist_ok=True)

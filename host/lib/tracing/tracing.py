@@ -36,11 +36,14 @@ import stat
 import sys
 import time
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # python3 -I leaves it out
+from trace_id import valid_trace_id  # noqa: E402
+
 V = 1
 BASE = pathlib.Path("/srv/agent/traces")
 TZ = "America/Los_Angeles"
 KEEP_DAYS = 90
-TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
 DAY_FILE = re.compile(r"(\d{4}-\d{2}-\d{2})\.jsonl")
 OUTCOMES = ("ok", "error", "limited", "aborted")
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
@@ -48,12 +51,6 @@ USAGE_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache
 
 def new_trace_id():
     return "t_" + secrets.token_hex(8)
-
-
-def valid_trace_id(value):
-    """The id if it looks like one of ours, else None (RA_TRACE_ID comes from the agent's environment)."""
-    value = value if isinstance(value, str) else ""
-    return value if TRACE_ID.fullmatch(value) else None
 
 
 def current_trace_id(environ=None):
@@ -743,7 +740,6 @@ def main(argv=None):
         return 0 if write_action(args.tool, args.action, args.outcome, args.reason) else 1
     if args.cmd == "flush-pending":
         os.environ["RA_TRACES"] = args.base  # the events go next to the markers
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # python3 -I leaves it out
         from tracing import tool_markers  # here, not at the top: tool_markers imports this module
         n = tool_markers.flush_stale(args.base, max(args.older_than, 60))
         if n:
