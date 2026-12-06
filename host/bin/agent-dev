@@ -96,11 +96,7 @@ def cmd_start(a):
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
                      continues=cont, scope=scope)  # scope is signed with the rest of the record
     job_id = job["id"]
-    try:
-        dj.queue_job(job)  # root signs it and already traces the signing outcome
-    except OSError:
-        dj.job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=job.get("origin_trace_id"))
-        raise
+    dj.queue_job(job)  # root signs it before it is saved
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
     jobs = dj.list_jobs()
     ahead = dj.jobs_ahead(jobs, job_id)  # the running jobs + those before it in the queue order

@@ -565,6 +565,7 @@ class ContinueTest(GitJobTest):
         self.assertIn(job["compare_url"], msg)
         self.assertIn("The review was not published.", msg)
         self.assertNotIn("Merge, then /deploy.", msg)
+        self.assert_actions(job, "open_continued_pr", ("refused", "no_github_identity", {}))
 
     def test_a_local_branch_ahead_of_origin_is_kept_and_pushed(self):
         self.sh(self.clone, "branch", self.BRANCH, f"origin/{self.BRANCH}")

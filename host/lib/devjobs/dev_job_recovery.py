@@ -250,8 +250,10 @@ class ContinueSteps:
     def continued_pr(self):
         """Find or open the PR for a checked-out branch. Return (PR or None, created here)."""
         job, gh = self.job, self.gh
+        action, trace = "dev_job.open_continued_pr", job.get("trace_id")
         compare = f"https://github.com/{self.gh_repo()}/compare/{self.base}...{self.branch}"
         if not gh:
+            tracing.write_action("dev_job", action, "refused", "no_github_identity", trace, job_id=job["id"])
             self.update(compare_url=compare)
             return None, False
         try:
@@ -267,8 +269,6 @@ class ContinueSteps:
 
         summary = self.continued_pr_body()
         title = job.get("title") or shorten(job["task"], 70)
-        action = "dev_job.open_continued_pr"
-        trace = job.get("trace_id")
         try:
             pr = gh.open_pr(self.branch, self.base, title, summary)
         except Exception as e:  # noqa: BLE001  (including a duplicate or a lost response after creation)
