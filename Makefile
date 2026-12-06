@@ -9,6 +9,12 @@ export PATH := $(VENV)/bin:$(PATH)
 TERRAFORM  := $(VENV)/bin/terraform
 SHELLCHECK := $(VENV)/bin/shellcheck
 RUFF       := $(VENV)/bin/ruff
+# One Terraform provider cache for every init (the AWS provider is ~740 MB per root module): providers are
+# symlinked into .terraform instead of copied. Same path as host_config.TF_PLUGIN_CACHE (the job runner and
+# pr_validate set it too). A TF_PLUGIN_CACHE_DIR already set (even empty) wins; the lock files are checked as usual.
+TF_PLUGIN_CACHE_DIR ?= $(HOME)/.cache/remote-agent/terraform-plugins
+export TF_PLUGIN_CACHE_DIR
+$(if $(TF_PLUGIN_CACHE_DIR),$(shell mkdir -p "$(TF_PLUGIN_CACHE_DIR)"))
 
 # Files `make validate` lints, so a new script needs no registering: *.sh / *.py by extension,
 # anything else (the host/bin tools) by its shebang. Lazy (=): only computed when validate runs.

@@ -33,7 +33,9 @@ from test_dev_jobs_salvage import LIMITED, TIMEOUT, GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
 from test_dev_jobs_sync import MainMoves, edit_f, merge_main, run  # noqa: E402
 
-MAKEFILE = "validate:\n\t@grep -qx ok check.txt || { echo 'check: check.txt is not ok'; exit 1; }\n"
+# The runner's check gets the shared Terraform provider cache (host_config.tf_plugin_cache, support's temp dir).
+MAKEFILE = ("validate:\n\t@test -d \"$$TF_PLUGIN_CACHE_DIR\" || { echo 'check: no TF_PLUGIN_CACHE_DIR'; exit 1; }\n"
+            "\t@grep -qx ok check.txt || { echo 'check: check.txt is not ok'; exit 1; }\n")
 
 
 def set_check(text):

@@ -63,6 +63,7 @@ host/lib/chat/chat_reply.py      provider_chat reply parsing (parse_reply, usage
 host/lib/chat/chat_turn.py       the bridge's running Turns (one per chat, so /new can stop it; current_turn() per worker) + collect()
 host/lib/chat/chat_album.py      Telegram albums (one update per photo, same media_group_id) -> one bridge turn
 host/lib/host_config.py     shared Python helpers: config.json (default agent, settings, chat_fallback),
+                            the shared Terraform provider cache (tf_plugin_cache; the Makefile's default),
                             /etc/remote-agent/env defaults for CLIs, boto3 clients + /<name>/chat config (bot_token,
                             chat_users), time zone,
                             log(), atomic JSON state writes. Use it, don't copy (agentctl runs its fallback_providers)
