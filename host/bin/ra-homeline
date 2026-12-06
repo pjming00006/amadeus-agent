@@ -15,6 +15,7 @@
                                      Telegram (root only: systemd/remote-agent-home-line.path runs it)
   ra-homeline --spool-laptop         the laptop browser's outbox: calls -> trace events, sessions -> trace events
                                      + the activity log (root only: systemd/remote-agent-laptop-browser.path)
+  ra-homeline --spool-browser        host browser policy refusals -> trace events (root only, periodic)
   ra-homeline --transfer-key         owner only: this host's Diffie-Hellman public value (make home-line-setup)
   ra-homeline --setup PEER MAC_IP PORT SEALED|-
                                      owner only: store the home line's config and the Tailscale auth key
@@ -142,6 +143,7 @@ SECRETS_DIR = "/srv/agent/secrets"
 PUBLIC_DIR = "/var/lib/ra-homeline"
 BROWSER_STATE = "/var/lib/ra-mcp/browser"  # ra-mcp@browser's StateDirectory (host/mcp/servers/browser)
 OUTBOX_NAME = "home-line-outbox"           # home_line.OUTBOX_NAME
+REFUSAL_OUTBOX = "browser-refusal-outbox"   # home_line.REFUSAL_OUTBOX
 BUDGET_NAME = "home-line.json"             # home_line.STATE_NAME
 BROWSER_USER = "ra-mcp-browser"            # ra-mcp@browser's own user (mcp_runtime.run_user)
 BROWSER_UNIT = "ra-mcp@browser.service"
@@ -188,10 +190,11 @@ MAX_EVENT = 8 * 1024
 MAX_URL = 2048
 HEALTH_TIMEOUT = 1.5
 PER_DAY = 5                                # home_line.PER_DAY (for --status)
-SPOOL_NAME = re.compile(r"(use|request|full|call)-([0-9a-f]{12})\.json")
+SPOOL_NAME = re.compile(r"(use|request|full)-([0-9a-f]{12})\.json")
+REFUSAL_SPOOL_NAME = re.compile(r"(call)-([0-9a-f]{12})\.json")
 BROWSER_TOOLS = ("browser_open", "browser_read", "browser_links", "browser_click", "browser_type",
                  "browser_screenshot", "browser_close")
-BROWSER_POLICY_REASONS = ("url_policy", "resolve_policy", "navigation_policy", "request_policy", "copy_navigation",
+BROWSER_POLICY_REASONS = ("url_policy", "resolve_policy", "proxy_policy", "request_policy", "copy_navigation",
                           "click_policy", "field_policy", "view_only")
 BROWSER_SESSION_ID = re.compile(r"[0-9a-f]{12}")
 FULL_RESULTS = ("opened", "blocked", "failed", "busy")  # the browser's full-browser level (full_browser.py)
@@ -681,7 +684,7 @@ def record_proposal(ev, eid):
                 reported_by="browser")
 
 
-def record_browser_call(ev):
+def record_browser_call(_kind, ev, _eid):
     tool, reason = ev.get("tool"), ev.get("reason")
     if tool not in BROWSER_TOOLS or reason not in BROWSER_POLICY_REASONS:
         raise Refused("a browser call without a known tool and policy reason")
@@ -713,8 +716,7 @@ def drain_outbox(d, uid, name_re, handle, what):
     dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     handled = dropped = 0
     try:
-        # New refusal telemetry shares the browser outbox. Keep request/use processing ahead of it.
-        names = sorted(os.listdir(dfd), key=lambda name: (name_re is SPOOL_NAME and name.startswith("call-"), name))
+        names = sorted(os.listdir(dfd))
         for i, name in enumerate(names):
             m = name_re.fullmatch(name)
             ev = read_spooled(dfd, name, uid) if m and i < MAX_SPOOL else None
@@ -745,14 +747,24 @@ def cmd_spool(base=None, uid=None):
             record_use(ev, eid)
         elif kind == "full":
             record_full(ev, eid)
-        elif kind == "call":
-            record_browser_call(ev)
         else:
             record_proposal(ev, eid)
     handled, dropped = drain_outbox(os.path.join(base or BROWSER_STATE, OUTBOX_NAME),
                                     browser_uid() if uid is None else uid, SPOOL_NAME, handle, "browser")
     trace("homeline.spool", handled=handled, dropped=dropped)
     return f"outbox: {handled} handled, {dropped} dropped", {"handled": handled, "dropped": dropped}
+
+
+def cmd_spool_browser():
+    need_owner("--spool-browser")
+    handled, dropped = drain_outbox(os.path.join(BROWSER_STATE, REFUSAL_OUTBOX), browser_uid(),
+                                    REFUSAL_SPOOL_NAME, record_browser_call, "browser")
+    # The timer can fire on an empty queue. Individual refusals already have action events.
+    if dropped:
+        trace("homeline.spool_browser", "error", reason="events_dropped", handled=handled, dropped=dropped)
+    else:
+        TRACE.clear()
+    return f"browser outbox: {handled} handled, {dropped} dropped"
 
 
 # ---- the laptop browser's outbox (metadata only: tool, site, result, counts) ---------------------
@@ -1089,7 +1101,7 @@ def cmd_install():
 # ---- main ----------------------------------------------------------------------------------------
 
 USAGE = ("usage: ra-homeline --status | --off | --laptop-status | --laptop-off | --approval < TOKEN | --spool | "
-         "--spool-laptop | --transfer-key | --setup PEER MAC_IP PORT SEALED|- | --install")
+         "--spool-laptop | --spool-browser | --transfer-key | --setup PEER MAC_IP PORT SEALED|- | --install")
 
 
 def run(argv, stdin=None):
@@ -1099,7 +1111,7 @@ def run(argv, stdin=None):
         raise Failed("needs root; run: sudo ra-homeline " + " ".join(argv))
     cmd, args = argv[0], argv[1:]
     want = {"--status": 0, "--off": 0, "--laptop-status": 0, "--laptop-off": 0, "--approval": 0, "--spool": 0,
-            "--spool-laptop": 0, "--transfer-key": 0,
+            "--spool-laptop": 0, "--spool-browser": 0, "--transfer-key": 0,
             "--setup": 4,
             "--install": 0}
     if cmd not in want or len(args) != want[cmd]:
@@ -1119,6 +1131,10 @@ def run(argv, stdin=None):
         text, _ = cmd_spool()
     elif cmd == "--spool-laptop":
         text, _ = cmd_spool_laptop()
+    elif cmd == "--spool-browser":
+        text = cmd_spool_browser()
+        if not TRACE:  # quiet periodic drains
+            return 0
     elif cmd == "--transfer-key":
         text, _ = cmd_transfer_key()
     elif cmd == "--setup":

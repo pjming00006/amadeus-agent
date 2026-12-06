@@ -47,13 +47,14 @@ import time
 import urllib.parse
 import zoneinfo
 
-from browser_trace import current_trace_id
+from browser_trace import current_trace_id, publish_event
 
 CREDENTIAL = "home-line"  # LoadCredential name (ra-homeline --install writes the drop-in)
 SWITCH_FILE = "/var/lib/ra-homeline/switch.json"
 GRANTS_FILE = "/var/lib/ra-homeline/grants.json"
 STATE_NAME = "home-line.json"
 OUTBOX_NAME = "home-line-outbox"
+REFUSAL_OUTBOX = "browser-refusal-outbox"
 TZ_NAME = "America/Los_Angeles"
 PER_SESSION = 2
 PER_DAY = 5
@@ -146,12 +147,11 @@ def read_head(sock, limit=8192):
 
 
 def spool_event(state_dir, kind, clock=time.time, **fields):
-    """One small JSON event in the browser's outbox (OUTBOX_NAME in its state dir) for root's ra-homeline --spool:
-    home-line uses and approval requests, full-browser retries and policy refusals. Returns its id."""
-    d = pathlib.Path(state_dir) / OUTBOX_NAME
-    d.mkdir(mode=0o700, exist_ok=True)
+    """Publish a browser event for root. Policy refusals have their own periodic drain."""
+    outbox = REFUSAL_OUTBOX if kind == "call" else OUTBOX_NAME
     eid = secrets.token_hex(6)
-    write_atomic(d / f"{kind}-{eid}.json", {"v": 1, "kind": kind, "id": eid, "ts": int(clock()), **fields})
+    publish_event(state_dir, outbox, f"{kind}-{eid}.json",
+                  {"v": 1, "kind": kind, "id": eid, "ts": int(clock()), **fields})
     return eid
 
 

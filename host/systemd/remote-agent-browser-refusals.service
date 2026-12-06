@@ -1,0 +1,7 @@
+[Unit]
+Description=remote-agent browser: record policy refusals
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ra-homeline --spool-browser
+TimeoutStartSec=30

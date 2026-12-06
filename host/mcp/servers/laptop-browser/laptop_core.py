@@ -46,7 +46,7 @@ import time
 import urllib.parse
 
 import site_ladder
-from browser_trace import current_trace_id
+from browser_trace import current_trace_id, publish_event
 import web_rules  # host/lib/web_rules.py, copied next to this file by the install
 
 CREDENTIAL = "laptop-browser"  # LoadCredential name (ra-homeline --install writes the drop-in)
@@ -132,15 +132,6 @@ def switch_on(p=SWITCH_FILE, owner=0):
     return isinstance(data, dict) and data.get("on") is True
 
 
-def write_atomic(p, data):
-    p = pathlib.Path(p)
-    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, ensure_ascii=False))
-    os.replace(tmp, p)
-
-
 class Offline(Exception):
     """The Mac's daemon can't be reached."""
 
@@ -190,6 +181,8 @@ class Session:
         self.key, self.started, self.last = key, now, now
         self.sid = None  # the daemon's session id
         self.event = secrets.token_hex(6)  # the id its start/end events share
+        self.connected_once = False
+        self.closed = False
         self.opens = self.calls = self.blocked = self.refused = 0
         self.call_reason = None
         self.sites = []
@@ -221,11 +214,9 @@ class LaptopBrowser:
         if self.state_dir is None:
             return
         try:
-            d = self.state_dir / OUTBOX_NAME
-            d.mkdir(mode=0o700, parents=True, exist_ok=True)
             eid = fields.pop("id", None) or secrets.token_hex(6)
-            write_atomic(d / f"{kind}-{secrets.token_hex(6)}.json",
-                         {"v": 1, "kind": kind, "id": eid, "ts": int(self.clock()), **fields})
+            publish_event(self.state_dir, OUTBOX_NAME, f"{kind}-{secrets.token_hex(6)}.json",
+                          {"v": 1, "kind": kind, "id": eid, "ts": int(self.clock()), **fields})
         except OSError as e:
             log(f"outbox write failed: {e}")
 
@@ -271,7 +262,9 @@ class LaptopBrowser:
         if status != 200 or not isinstance(answer.get("session"), str):
             return "error", f"The laptop browser refused a session: {self.daemon_error(answer)}"
         s.sid = answer["session"]
-        self.spool("session", id=s.event, phase="start", trace_id=current_trace_id())
+        if not s.connected_once:
+            s.connected_once = True
+            self.spool("session", id=s.event, phase="start", trace_id=current_trace_id())
         return None
 
     @staticmethod
@@ -310,23 +303,26 @@ class LaptopBrowser:
         if self.client is None:
             self.record(tool, None, "not_setup")
             return NOT_SET_UP
-        if not self.switch():
-            self.drop_sessions()
-            self.record(tool, None, "switched_off")
-            return SWITCHED_OFF
-        s = self.session(key)
-        with s.lock:
-            s.last = self.clock()
-            s.calls += 1
-            s.call_reason = None
-            try:
-                outcome, text, domain = fn(s, *args)
-            except web_rules.Refused as e:
-                outcome, text, domain = "refused", str(e), None
-            if outcome == "refused":
-                s.refused += 1
-            self.record(tool, domain, outcome, s.call_reason, session_id=s.event)
-            return text
+        while True:
+            if not self.switch():
+                self.drop_sessions()
+                self.record(tool, None, "switched_off")
+                return SWITCHED_OFF
+            s = self.session(key)
+            with s.lock:
+                if s.closed:  # this call was waiting while close ended the logical session
+                    continue
+                s.last = self.clock()
+                s.calls += 1
+                s.call_reason = None
+                try:
+                    outcome, text, domain = fn(s, *args)
+                except web_rules.Refused as e:
+                    outcome, text, domain = "refused", str(e), None
+                if outcome == "refused":
+                    s.refused += 1
+                self.record(tool, domain, outcome, s.call_reason, session_id=s.event)
+                return text
 
     def render_page(self, s, answer, max_chars):
         self.snap_ids += 1
@@ -485,12 +481,13 @@ class LaptopBrowser:
                 self.record("laptop_close", None, "ok")
             return NOTHING_OPEN
         with s.lock:
+            s.closed = True
             if s.sid and self.client is not None and why != "switched_off" and self.switch():
                 try:
                     self.client.post("/close", {}, session=s.sid, timeout=CONTROL_TIMEOUT)
                 except Offline:
                     pass
-            if s.sid:
+            if s.connected_once:
                 self.end_session(s, why)
             for p in s.shots:
                 try:
