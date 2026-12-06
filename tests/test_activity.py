@@ -330,6 +330,7 @@ def tap(data, user=99, text="t", markup=None):
 SAMPLES = {
     "chat": "chat:wait",
     "gcard": "gcard:0123456789ab:usage",
+    "todo": "todo:clear:0123456789ab",
     "deploy": f"deploy:{'a' * 40}:{'A' * 12}",
     "email": f"email:s:{'a' * 12}:{'b' * 32}",
     "sendas": "sendas:me",

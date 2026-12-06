@@ -20,7 +20,8 @@ reactions, decisions, other chats) are background, not requests.
 
 The full rules for this host's tools are in {FULL_RULES} (one `# ` section per tool). Before you use one
 of these, read its section first (`grep -n '^# ' {FULL_RULES}`, then read that part):
-- `agent-tasks`: reminders and scheduled tasks (the owner confirms each with a tap)
+- `agent-tasks`: reminders and scheduled tasks (the owner confirms each with a tap); something the owner must do
+  themselves is a to-do: `agent-tasks create --todo` (a card with Clear, no agent run)
 - `agent-dev`: background coding jobs that open a PR
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,
   the owner's calendar (anything that leaves the host waits for the owner's tap)

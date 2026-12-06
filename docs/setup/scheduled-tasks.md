@@ -50,6 +50,12 @@ Emoji reactions in a group reach the agent (as context for that group's next tur
 **administrator** of the group: Telegram sends reaction updates to group bots only then. Make it an admin once per
 group (group settings → Administrators → add the bot; no rights need to be ticked). Your private chat needs nothing.
 
+**To-dos.** For something you must do yourself (*"remind me at 3 to call the dentist"*, *"every Monday 9:00: pay
+the cleaner"*) the agent creates a to-do (`agent-tasks create --todo`): **⏰ New to-do: confirm?**, then at the time a
+**⏰ To-do** card with the text, its due time and **Clear**. No agent runs for it. It stays on that group's pinned card
+under **To-dos** until you tap **Clear** there or on the card; a recurring to-do's every firing is its own item.
+See [Group conversation card](group-cards.md#to-dos).
+
 **Follow-ups.** The agent can also set itself a one-time check-back (*"I'll check tomorrow whether the hotel
 replied"*) with `agent-tasks followup`. These need no Confirm: you get **⏰ Follow-up set** (Next run: Wed Nov 25
 09:00 PST (in 14h 32m), Reason: ...) with a **Cancel** button. They're bounded instead: one time only, 15 minutes to

@@ -337,6 +337,7 @@ def callback_handler(module, name, with_headers=True):
 CALLBACKS = {
     "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
     "gcard": (callback_handler(None, "handle_group_card_callback", False), "chat"),
+    "todo": (callback_handler(None, "handle_todo_callback", False), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
     "email": (callback_handler("email_approval", "handle_callback"), "email"),
     "peer": (callback_handler("email_approval", "handle_peer_callback"), "peer"),
@@ -358,7 +359,7 @@ def handle_callback_query(cq, headers):
     activity.begin()
     try:
         result = run(cq, headers)
-        if prefix != "gcard" and any(e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled",
+        if prefix not in ("gcard", "todo") and any(e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled",
                                                       "discarded", "noop", "sent") for e in activity.RECORDED):
             user_id, msg, _ = callback_parts(cq)
             observe_group(msg, user_id, date=int(time.time()))
@@ -510,7 +511,8 @@ def handle_group_card_callback(cq):
     from email_approval import is_owner
     user_id, msg, chat_id = callback_parts(cq)
     data = cq.get("data") or ""
-    match = re.fullmatch(r"gcard:([a-f0-9]{12}):(conversations|usage|back|go(?::([a-f0-9]{1,16})))", data)
+    match = re.fullmatch(r"gcard:([a-f0-9]{12}):(conversations|usage|todos|back|(?:go|open|clear|resend|page):([a-f0-9]{1,16}))",
+                         data)
     actor = "owner" if is_owner(user_id) else "system"
     if (actor != "owner" or user_id not in ALLOWED_USER_IDS or not group_chat(msg.get("chat"))
             or type(msg.get("message_id")) is not int or not msg.get("date") or not match):
@@ -525,6 +527,32 @@ def handle_group_card_callback(cq):
     if not queue_group_event("tap", body, button=action):
         return answer_ok(cq, "Could not reach the host. Tap again.")
     return answer_ok(cq, "")
+
+
+def handle_todo_callback(cq):
+    """Clear on a to-do's own card (host lib/chat/todos.py), in a group or the owner's private chat. Only the owner's
+    tap is queued, with the card's chat and message id: the host clears the occurrence only for a card it sent for
+    it in that chat. A host that is off is started for it (the tap waits in the queue), since the owner asked."""
+    from email_approval import is_owner
+    user_id, msg, chat_id = callback_parts(cq)
+    match = re.fullmatch(r"todo:clear:([a-f0-9]{12})", cq.get("data") or "")
+    actor = "owner" if is_owner(user_id) else "system"
+    chat = msg.get("chat") or {}
+    where_ok = group_chat(chat) or (chat.get("type") == "private" and str(chat.get("id")) == user_id)
+    if (actor != "owner" or user_id not in ALLOWED_USER_IDS or not where_ok or not match
+            or type(msg.get("message_id")) is not int or not CHAT_QUEUE_URL):
+        activity.record("chat", "group_card_todo_clear", "refused", actor=actor, details={"reason": "not_allowed"})
+        return answer_ok(cq, "Not allowed.")
+    body = {"chat_id": chat_id, "user_id": user_id, "message_id": msg["message_id"],
+            "event_date": int(time.time()), "occurrence": match[1]}
+    if not queue_group_event("todo_clear", body):
+        return answer_ok(cq, "Could not reach the host. Tap again.")
+    state = instance()["State"]["Name"]
+    if state == "running":
+        return answer_ok(cq, "")
+    if state == "stopped":
+        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+    return answer_ok(cq, "Clears when the host is up.")
 
 
 def reaction_labels(reactions):
@@ -1132,6 +1160,20 @@ def handle_scheduled(event_task):
     kind = "followup" if task.get("kind") == "followup" else "task"
     origin_trace_id = task.get("origin_trace_id")
     details = {"trace_id": trace_id, "origin_trace_id": origin_trace_id}
+    if tasks.is_todo(task):
+        # A to-do runs no agent: the host's bridge sends its card and keeps the occurrence (lib/chat/todos.py).
+        details["kind"] = "todo"
+        try:
+            send_to_bridge(tasks.todo_body(s, task, trace_id))
+        except Exception:
+            activity.record(kind, "fire", "failed", task["id"], "system", details=dict(details, reason="dispatch_failed"))
+            raise
+        activity.record(kind, "fire", "started", task["id"], "system", details=details)
+        print(f"queued to-do {task['id']}")
+        tasks.after_fire(s, task)
+        ensure_running()
+        tasks.migrate_one_time()
+        return
     try:
         send_to_bridge({
             "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,

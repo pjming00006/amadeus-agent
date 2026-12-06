@@ -10,6 +10,7 @@ gets an FYI with a Cancel button.
 
   agent-tasks create --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Remind the owner to ...'
   agent-tasks create --at '2026-12-01 20:30' --summary '...' --prompt '...' --chat 'Reminders'
+  agent-tasks create --todo --at '2026-12-01 20:30' --summary 'Tue Dec 1, 20:30' --prompt 'Call the dentist'
   agent-tasks create --schedule 'cron(0 9 ? * MON-FRI *)' --summary 'Weekdays 09:00' \
                      --prompt 'Summarize new commits in ~/workspace/my-vault' [--until 2026-12-31] [--agent claude]
   agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
@@ -18,6 +19,11 @@ gets an FYI with a Cancel button.
   agent-tasks cancel t1a2b
   agent-tasks chats
   agent-tasks move t1a2b
+
+create --todo: an action item for the OWNER (no agent runs when it fires). --prompt is the to-do's text, shown as is on
+a card with a Clear button in the task's chat; it stays on that group's pinned card (To-dos) until the owner clears it.
+Confirmed like any task; --at or a cron() schedule (not rate()); max 1,000 characters. The kind is set here, once:
+`list` shows it as "kind": "todo".
 
 followup: a one-time check-back the agent sets for itself. No Confirm: it's active at once
 and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7 days
@@ -197,9 +203,9 @@ def resolve_target(value, cfg, user_id):
     return dict(chat, chat_id=str(chat["chat_id"]), label=chat.get("label") or str(chat["chat_id"])), None
 
 
-def trace(action, out, refused=None, to_chat=None):
+def trace(action, out, refused=None, to_chat=None, kind=None):
     """One action event per run: outcome ok | refused | error, metadata only (to_chat: a create --chat's
-    target chat id)."""
+    target chat id; kind: "todo" for create --todo)."""
     ok = isinstance(out, dict) and out.get("ok")
     outcome = "ok" if ok else "refused" if refused or (isinstance(out, dict) and "error" in out) else "error"
     meta = {}
@@ -212,6 +218,8 @@ def trace(action, out, refused=None, to_chat=None):
             meta["tasks"] = len(out["tasks"])
     if to_chat:
         meta["to_chat"] = str(to_chat)
+    if kind == "todo":
+        meta["kind"] = kind
     tracing.write_action("agent-tasks", f"tasks.{action}", outcome, refused or (None if ok else "lambda"), **meta)
 
 
@@ -225,7 +233,10 @@ def main():
     when.add_argument("--at", help="one time, 'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
     when.add_argument("--schedule",
                       help="cron(min hour dom month dow year) | rate(N minutes|hours|days) | at(YYYY-MM-DDThh:mm:ss)")
-    c.add_argument("--prompt", required=True, help="self-contained instructions for the run")
+    c.add_argument("--prompt", required=True,
+                   help="self-contained instructions for the run (with --todo: the to-do text the owner sees)")
+    c.add_argument("--todo", action="store_true",
+                   help="a to-do for the owner: a card with Clear when due, no agent run (--at or cron() only)")
     c.add_argument("--summary", required=True, help="the schedule in plain words, e.g. 'Weekdays 09:00 until Dec 31'")
     c.add_argument("--until", help="last day it may run, YYYY-MM-DD (recurring tasks)")
     c.add_argument("--agent", default="auto",
@@ -275,6 +286,8 @@ def main():
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent,
                    account=task_account(a.agent, a.account))
+        if a.todo:
+            req["kind"] = "todo"  # classified here, at creation; nothing changes it later
         if target and target["chat_id"] != str(chat_id):
             # Delivers there and its card goes there; this chat only hears about the owner's tap.
             req.update(chat_id=target["chat_id"], from_chat_id=str(chat_id))
@@ -312,7 +325,7 @@ def main():
         for c in out.get("chats") or []:
             if isinstance(c, dict) and str(c.get("chat_id")) == str(os.environ.get("RA_CHAT_ID") or ""):
                 c["current"] = True
-    trace(a.action, out, to_chat=req.get("chat_id") if req.get("from_chat_id") else None)
+    trace(a.action, out, to_chat=req.get("chat_id") if req.get("from_chat_id") else None, kind=req.get("kind"))
     print(json.dumps(out, indent=1))
     return 0 if isinstance(out, dict) and out.get("ok") else 1
 
