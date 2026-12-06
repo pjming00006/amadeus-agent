@@ -12,6 +12,7 @@ RAM and 850 MB of disk.
 1. In `terraform/envs/prod/terraform.tfvars`, `agent_settings`:
    ```hcl
    model_gateway = "on"
+   # model_gateway_daily_usd_luna = "2.00"              # default USD per day for this hosted alias
    # local_model_base_url = "http://10.0.1.23:8000/v1"   # the GPU box's private IP, once it exists (PR 1/2)
    # local_model_name     = "qwen3.6-27b"                # only if vLLM serves another name
    ```
@@ -25,6 +26,10 @@ RAM and 850 MB of disk.
 
 An alias without its key or address answers with a clear error (`local-qwen isn't set up yet: ...`); the other
 aliases work.
+
+Hosted aliases default to an estimated $2 per alias per day. Set `model_gateway_daily_usd_<alias>` in
+`agent_settings` to change the amount. Use `"0"` to pause an alias. Also set a provider-side spend limit
+for the project that owns the upstream API key.
 
 ### Chat with it from Telegram
 

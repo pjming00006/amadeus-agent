@@ -24,6 +24,7 @@ _LIB = pathlib.Path(__file__).resolve().parent.parent
 if str(_LIB) not in sys.path:
     sys.path.append(str(_LIB))  # appended: never shadows a package of LiteLLM's venv
 from tracing import tracing  # noqa: E402
+from gateway import gateway_budget  # noqa: E402
 
 KIND = "models"
 ALIASES_FILE = pathlib.Path(os.environ.get("RA_GATEWAY_ALIASES", "/etc/ra-gateway/aliases.json"))
@@ -31,6 +32,19 @@ TRACE_HEADER = "x-ra-trace-id"
 # What a harness may call. Exact paths; anything else (admin, keys, config, UI, spend, files...) is refused.
 ROUTES = frozenset({"/chat/completions", "/v1/chat/completions", "/responses", "/v1/responses",
                     "/models", "/v1/models", "/health/liveliness", "/health/liveness"})
+# A request must stay on the alias that was admitted, with no retries or alternate routing.
+ROUTING_OVERRIDES = frozenset({
+    "api_base", "api_key", "custom_llm_provider", "user_config", "router_settings_override",
+    "fallbacks", "context_window_fallbacks", "content_policy_fallbacks", "model_group_retry_policy",
+    "num_retries", "max_retries", "timeout", "request_timeout", "extra_body", "litellm_params",
+})
+BUDGET_MESSAGES = {
+    gateway_budget.CAP_REASON: "daily model budget reached",
+    "budget_busy": "another request is still being metered for this model",
+    "budget_unavailable": "model budget unavailable",
+}
+UNBILLED_REFUSALS = frozenset({"bad_request", "backend_auth", "not_found", "rate_limit", "rejected",
+                              "context_window", "too_large"})
 OUTCOMES = ("ok", "error", "refused")
 MARK = "ra-gateway"  # in our refusals' error body: LiteLLM's failure log of them is skipped (ours())
 # Failure reasons: fixed codes from the status code / exception class, never the message.
@@ -129,10 +143,11 @@ def cost_usd(alias_info, tokens_in, tokens_out):
     return round((tokens_in * rates[0] + tokens_out * rates[1]) / 1_000_000, 8)
 
 
-def call_event(slo, ok, aliases, trace_id=None):
+def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None):
     """The "model_call" event for LiteLLM's standard logging payload (slo). Metadata only."""
     slo = slo if isinstance(slo, dict) else {}
-    alias = slo.get("model_group") if isinstance(slo.get("model_group"), str) else None
+    alias = admitted_alias or slo.get("model_group")
+    alias = alias if isinstance(alias, str) else None
     info = aliases.get(alias) if alias else None
     tokens_in, tokens_out = _int(slo.get("prompt_tokens")), _int(slo.get("completion_tokens"))
     start, end, first = _secs(slo.get("startTime")), _secs(slo.get("endTime")), _secs(slo.get("completionStartTime"))
@@ -180,6 +195,12 @@ def _http_error(status, message):
     return HTTPException(status_code=status, detail={"error": message, "by": MARK})
 
 
+def refuse(refusal, alias, aliases, trace_id):
+    status, code, message = refusal
+    write(refusal_event(code, alias, aliases, status, trace_id))
+    raise _http_error(status, message)
+
+
 async def auth(request, api_key):
     """general_settings.custom_auth: the client key on a harness route, else 401 (and a refusal event)."""
     from litellm.proxy._types import UserAPIKeyAuth
@@ -213,25 +234,71 @@ class GatewayLogger(_base()):
         model = data.get("model")
         refusal = alias_refusal(model, self.aliases)
         if refusal:
-            status, code, message = refusal
-            write(refusal_event(code, model, self.aliases, status, tid))
-            raise _http_error(status, message)
-        meta = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-        data["metadata"] = dict(meta, ra_trace_id=tid)
+            refuse(refusal, model, self.aliases, tid)
+        if any(data.get(key) is not None for key in ROUTING_OVERRIDES):
+            refuse((400, "routing_override", "routing overrides are unavailable through the gateway"),
+                   model, self.aliases, tid)
+
+        # Responses has provider-visible metadata and a separate internal LiteLLM metadata bucket.
+        bucket = "litellm_metadata" if call_type == "aresponses" else "metadata"
+        for name in ("metadata", "litellm_metadata"):
+            metadata = data.get(name)
+            if isinstance(metadata, dict):
+                metadata.pop("ra_budget_id", None)
+                metadata.pop("ra_budget_alias", None)
+        if not isinstance(data.get(bucket), dict):
+            data[bucket] = {}
+        meta = data[bucket]
+        meta["ra_trace_id"] = tid
+        limit = self.aliases[model].get("daily_budget_usd")
+        if limit is not None:
+            if data.get("background"):
+                refuse((400, "background", "background requests are unavailable for hosted models"),
+                       model, self.aliases, tid)
+            try:
+                now = tracing.now()
+                request_id, reason = gateway_budget.admit(model, limit, now)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                print(f"gateway budget: {type(e).__name__}", file=sys.stderr)
+                reason = "budget_unavailable"
+            if reason == gateway_budget.CAP_REASON:
+                try:
+                    gateway_budget.flag_notice(now.date().isoformat(), model, tid)
+                except (OSError, ValueError, AttributeError) as e:
+                    print(f"gateway budget notice: {type(e).__name__}", file=sys.stderr)
+            if reason:
+                status = 503 if reason == "budget_unavailable" else 429
+                refuse((status, reason, BUDGET_MESSAGES[reason]), model, self.aliases, tid)
+            meta.update(ra_budget_id=request_id, ra_budget_alias=model)
         return data
 
-    def _trace_id(self, kwargs):
+    def _record(self, kwargs, ok):
         lp = kwargs.get("litellm_params") if isinstance(kwargs.get("litellm_params"), dict) else {}
-        meta = lp.get("metadata") if isinstance(lp.get("metadata"), dict) else {}
-        return meta.get("ra_trace_id")
+        meta = {}
+        for name in ("metadata", "litellm_metadata"):
+            if isinstance(lp.get(name), dict):
+                meta.update(lp[name])
+        request_id, alias = meta.get("ra_budget_id"), meta.get("ra_budget_alias")
+        admitted = isinstance(request_id, str) and isinstance(alias, str) and alias in self.aliases
+        event = call_event(kwargs.get("standard_logging_object"), ok, self.aliases, meta.get("ra_trace_id"),
+                           alias if admitted else None)
+        if admitted:
+            cost = event["cost_usd"] if any(event["usage"].values()) else None
+            if not ok and event["reason"] in UNBILLED_REFUSALS:
+                cost = 0
+            try:
+                gateway_budget.settle(alias, request_id, cost)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                print(f"gateway budget: {type(e).__name__}", file=sys.stderr)
+        write(event)
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
-        write(call_event(kwargs.get("standard_logging_object"), True, self.aliases, self._trace_id(kwargs)))
+        self._record(kwargs, True)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
         slo = kwargs.get("standard_logging_object")
         if not ours((slo or {}).get("error_information") if isinstance(slo, dict) else None):
-            write(call_event(slo, False, self.aliases, self._trace_id(kwargs)))
+            self._record(kwargs, False)
 
     async def async_log_failed_attempt(self, kwargs, start_time, end_time):
         return None  # one event per request: the final failure (retries are off anyway)

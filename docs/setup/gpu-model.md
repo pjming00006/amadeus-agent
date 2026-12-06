@@ -62,17 +62,17 @@ model port, and `make gpu-status` shows `stopped`. The budget's confirmation ema
 From the host (the agent runs these too; root signs the request the wake bot needs):
 
 ```bash
-sudo ra-gpu status          # stopped / starting / running / healthy, uptime, today's hours and cost
+sudo ra-gpu status          # state, uptime, hours and cost in the past 24 h
 sudo ra-gpu start --wait    # $0.805/h from now on; waits until vLLM answers (up to 8 min)
 sudo ra-gpu stop
 ```
 
-The box also stops itself after 10 idle minutes or 4 hours a day, and when the host powers off. `/host` in
-Telegram shows its state and today's hours. A chat on the `local` agent (with the self-hosted `local-qwen` alias)
+The box stops after 10 idle minutes, 4 hours of runtime in the past 24 hours, or when the host powers off.
+`/host` in Telegram shows its state and rolling runtime. A chat on the `local` agent (with the self-hosted `local-qwen` alias)
 gets a short "🧠 Local model warming up" notice while the box starts; if it doesn't start, the message goes to
 the fallback agent with one line saying why ([local-provider.md](../architecture/local-provider.md)).
 
-From the laptop (bypasses the host; not counted in today's hours unless the host sees it running):
+From the laptop (the host counts runs it observes, and the box tracks its own runtime):
 
 ```bash
 make gpu-status   # EC2 state, type, last start
@@ -99,6 +99,12 @@ never prints, never reaches the laptop and never crosses SSM in the clear: the h
 (Diffie-Hellman, the same sealed path as `make gateway-secret`), the box seals it, and only public values and the
 sealed blob travel through SSM. Run it again after a new key (`/etc/gpu-model/api-key` deleted and setup rerun).
 
+### Update an existing GPU box
+
+Deploy the host first so `ra-gpu` can authenticate its health probe. Start the box and run
+`scripts/gpu-model/push.sh <instance id> setup` from the updated laptop checkout. Setup installs the proxy and
+restarts vLLM. The installed key is reused. Run `make gpu-key` if the host has yet to receive that key.
+
 ### When vLLM doesn't come up
 
 From the laptop, with the box running:
@@ -116,15 +122,20 @@ fp8 can't run, vLLM starts with the 16-bit cache and 28,672 tokens instead and `
 
 ### Live checks (once, after turning it on)
 
-Nothing here could be tried against the real box before it shipped. After the first `/deploy` with the box on:
+1. For a new box, start it from the laptop, finish setup, then run `make gpu-key`. The host needs the key
+   before `ra-gpu start --wait` can report healthy. Check `make gateway-status` for `vllm_api_key`.
+2. With the box running, use its private IP and model port from the Terraform output. On the host, run the
+   following without a key. It must print `401` or `403`.
 
-1. `sudo ra-gpu status` on the host: `State: stopped` and today's hours.
-2. `sudo ra-gpu start --wait`: progress lines, then `healthy after …` (note the time: the "about 3 minutes" in
-   the notice is a guess until then).
-3. `make gpu-key`, then `make gateway-status`: `vllm_api_key` set.
-4. `/host` in Telegram: the `GPU box: healthy · up …` line.
-5. `sudo ra-gpu stop`, then a minute later `sudo ra-gpu status`: `stopped`, and today's hours no longer marked
-   "about" (EC2 gave the stop time).
+   ```bash
+   curl --noproxy '*' -sS -m 5 -o /dev/null -w '%{http_code}\n' -X POST "http://$GPU_BOX_IP:$GPU_BOX_PORT/invocations"
+   ```
+
+3. Check that `sudo ra-gpu status` and `/host` show healthy. Make one real request through `local-qwen` to
+   check the authenticated route and its trace. After the last request, check that the local health probes
+   leave the idle timer free to stop the box.
+4. From a stopped box, run `sudo ra-gpu start --wait`. It should report healthy once the model loads.
+5. Run `sudo ra-gpu stop`. After EC2 stops the box, check the state and rolling hours with `sudo ra-gpu status`.
 6. Start it again, then `/sleep` the host: within a minute or two the box is stopped too (`make gpu-status`
    from the laptop, or `sudo ra-gpu status` after the next wake). `activity --source gpu`
    shows the stop asked at power-off.

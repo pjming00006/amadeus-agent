@@ -9,6 +9,7 @@
 - brief() for agentctl status and /host; the lock file and the units
 """
 
+import datetime
 import json
 import os
 import pathlib
@@ -19,7 +20,8 @@ import unittest
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, RA_TRACES and the activity dir in temp dirs)
-from gateway import egress, gateway_hooks, model_gateway as mg
+from chat import gateway_budget_notice
+from gateway import egress, gateway_budget, gateway_hooks, model_gateway as mg
 from ra_common import Refused, activity, sealed
 from tracing import tracing
 
@@ -109,6 +111,7 @@ class Config(unittest.TestCase):
     def test_config_settings(self):
         cfg = mg.litellm_config(mg.resolve(self.models, SETTINGS_ON, ALL_KEYS))
         ls, gs = cfg["litellm_settings"], cfg["general_settings"]
+        self.assertTrue(ls["global_disable_no_log_param"])
         self.assertTrue(ls["turn_off_message_logging"])
         self.assertTrue(ls["redact_messages_in_exceptions"])
         self.assertEqual(ls["callbacks"], ["gateway_hooks.logger"])
@@ -116,6 +119,16 @@ class Config(unittest.TestCase):
         self.assertTrue(gs["disable_spend_logs"])
         self.assertEqual(gs["master_key"], "os.environ/LITELLM_MASTER_KEY")
         self.assertTrue(cfg["router_settings"]["disable_cooldowns"])
+
+    def test_hosted_budget_defaults_and_overrides(self):
+        for override, limit in (("0.75", 0.75), ("0", 0), ("nan", 2), ("-1", 2), ("inf", 2)):
+            settings = dict(SETTINGS_ON, model_gateway_daily_usd_luna=override, **{"model_gateway_daily_usd_local-qwen": "1"})
+            aliases = mg.hooks_config(mg.resolve(self.models, settings, ALL_KEYS))["aliases"]
+            self.assertEqual(aliases["luna"]["daily_budget_usd"], limit)
+            self.assertIsNone(aliases["local-qwen"]["daily_budget_usd"])
+        unpriced = {"luna": dict(self.models["luna"], cost_per_mtok=[0, 0])}
+        self.assertEqual(mg.resolve(unpriced, SETTINGS_ON, ALL_KEYS)["luna"]["error"],
+                         "hosted token rates aren't configured")
 
     def test_bad_base_urls(self):
         for url in ("http://3.3.3.3:8000/v1", "http://gpu.internal:8000/v1", "http://u:p@10.0.0.5/v1",
@@ -330,6 +343,132 @@ class Hooks(unittest.TestCase):
             old = pathlib.Path(d) / "models/2000-01-01.jsonl"
             old.write_text("{}\n")
             self.assertIn(old, tracing.prune(d, keep_days=90))
+
+
+class Budget(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.object(gateway_budget, "STATE_DIR", tmp))
+        self.enterContext(mock.patch.object(gateway_budget, "notice_dir", return_value=tmp / "notices"))
+        self.enterContext(mock.patch.object(gateway_budget_notice, "STATE", tmp / "sent.json"))
+        self.clock = self.enterContext(mock.patch.object(tracing, "now"))
+        self.clock.return_value = datetime.datetime(2026, 12, 5, 23, 55, tzinfo=datetime.timezone.utc)
+        self.write = self.enterContext(mock.patch.object(gateway_hooks, "write"))
+        self.error = self.enterContext(mock.patch.object(gateway_hooks, "_http_error", side_effect=RuntimeError))
+        self.logger = self.new_logger()
+
+    @staticmethod
+    def new_logger():
+        logger = gateway_hooks.GatewayLogger()
+        aliases = mg.resolve(mg.load_models(ROOT / "host"), dict(SETTINGS_ON, model_gateway_daily_usd_luna="0.0001"),
+                             ALL_KEYS)
+        logger.aliases = mg.hooks_config(aliases)["aliases"]
+        return logger
+
+    async def call(self, model="luna", call_type="aresponses", **kwargs):
+        return await self.logger.async_pre_call_hook(None, None, {
+            "model": model, "input": "PROMPT",
+            "proxy_server_request": {"headers": {"x-ra-trace-id": "t_123456789abcdef0"}}, **kwargs,
+        }, call_type)
+
+    async def finish(self, data, input_tokens=1000):
+        await self.logger.async_log_success_event({
+            "litellm_params": {k: data[k] for k in ("metadata", "litellm_metadata") if k in data},
+            "standard_logging_object": {"prompt_tokens": input_tokens, "completion_tokens": 0},
+        }, None, None, None)
+
+    async def test_cap_persists_across_gateway_restarts_and_resets_the_next_day(self):
+        data = await self.call(metadata={"ra_budget_id": "spoof", "custom": "value"})
+        self.assertEqual(data["metadata"], {"custom": "value"})
+        await self.finish(data)
+        self.assertEqual(self.write.call_args.args[0]["cost_usd"], 0.0001)
+        self.logger = self.new_logger()
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                await self.call()
+            self.error.assert_called_with(429, "daily model budget reached")
+            event = self.write.call_args.args[0]
+            self.assertEqual((event["alias"], event["reason"], event["trace_id"]),
+                             ("luna", "daily_budget", "t_123456789abcdef0"))
+            self.assertNotIn("PROMPT", json.dumps(event))
+        marker = gateway_budget.read(gateway_budget.notice_dir() / "2026-12-05.json")
+        self.assertEqual(marker["alias"], "luna")
+        self.assertEqual(marker["day"], "2026-12-05")
+        await self.call("local-qwen")
+        self.clock.return_value += datetime.timedelta(days=1)
+        await self.call()
+
+    async def test_pending_call_serializes_admission_and_missing_usage_closes_the_day(self):
+        data = await self.call(call_type="acompletion", stream=True)
+        with self.assertRaises(RuntimeError):
+            await self.call()
+        self.assertEqual(self.write.call_args.args[0]["reason"], "budget_busy")
+        await self.finish(data, input_tokens=0)
+        with self.assertRaises(RuntimeError):
+            await self.call()
+        self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")
+
+    async def test_old_pending_call_blocks_across_midnight_until_settled(self):
+        data = await self.call()
+        self.clock.return_value += datetime.timedelta(minutes=6)
+        with self.assertRaises(RuntimeError):
+            await self.call()
+        self.assertEqual(self.write.call_args.args[0]["reason"], "budget_busy")
+        await self.finish(data)
+        fresh = await self.call()
+        await self.finish(data)  # duplicate callback may not clear the newer admission
+        with self.assertRaises(RuntimeError):
+            await self.call()
+        await self.finish(fresh)
+
+    async def test_routing_overrides_and_background_cannot_bypass_metering(self):
+        with self.assertRaises(RuntimeError):
+            await self.call("local-qwen", fallbacks=["luna"])
+        self.assertEqual(self.write.call_args.args[0]["reason"], "routing_override")
+        with self.assertRaises(RuntimeError):
+            await self.call(background=True)
+        self.assertEqual(self.write.call_args.args[0]["reason"], "background")
+
+    async def test_owner_notice_is_once_per_day_and_traced(self):
+        bridge = mock.Mock(owner="owner")
+        bridge.tg.send.return_value = [42]
+        with mock.patch.object(tracing, "write_action") as action:
+            gateway_budget.flag_notice("2026-12-05", "luna", "t_123456789abcdef0")
+            gateway_budget_notice.tick(bridge, background=False)
+            gateway_budget.flag_notice("2026-12-05", "another", None)
+            gateway_budget_notice.tick(bridge, background=False)
+            bridge.tg.send.assert_called_once()
+            chat, body = bridge.tg.send.call_args.args
+            self.assertEqual(chat, "owner")
+            self.assertIn("Model: luna", body)
+            action.assert_called_once_with("bridge", "bridge.gateway_budget_notice", "ok", None,
+                                           "t_123456789abcdef0", alias="luna")
+
+    async def test_failed_notice_retries_after_midnight_even_with_a_new_refusal(self):
+        bridge = mock.Mock(owner="owner")
+        bridge.tg.send.side_effect = [[], [42], [43]]
+        trace_id = "t_123456789abcdef0"
+        with mock.patch.object(tracing, "write_action") as action:
+            gateway_budget.flag_notice("2026-12-05", "luna", trace_id)
+            gateway_budget_notice.tick(bridge, background=False)
+            self.assertFalse(gateway_budget_notice.STATE.exists())
+            self.clock.return_value += datetime.timedelta(minutes=6)
+            gateway_budget.flag_notice("2026-12-06", "another", None)
+            for _ in range(3):
+                gateway_budget_notice.tick(bridge, background=False)
+
+        messages = [call.args[1] for call in bridge.tg.send.call_args_list]
+        self.assertEqual(len(messages), 3)
+        self.assertEqual(messages[0], messages[1])
+        self.assertTrue(messages[1].startswith("❌ Hosted requests paused\n"))
+        self.assertIn("Date: 2026-12-05", messages[1])
+        self.assertIn("Date: 2026-12-06", messages[2])
+        self.assertIn("Model: another", messages[2])
+        self.assertEqual(gateway_budget.read(gateway_budget_notice.STATE), {"days": ["2026-12-05", "2026-12-06"]})
+        self.assertEqual(action.call_args_list[:2], [
+            mock.call("bridge", "bridge.gateway_budget_notice", "error", "send_failed", trace_id, alias="luna"),
+            mock.call("bridge", "bridge.gateway_budget_notice", "ok", None, trace_id, alias="luna"),
+        ])
 
 
 class Status(unittest.TestCase):
