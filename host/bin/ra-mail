@@ -2932,8 +2932,7 @@ def match_reply(item, entry, rid, now):
     log_event("peer-match", id=item["id"], request=rid, rule=entry.name, result=result,
               draft=rec["id"] if rec else None)
     trace_write("ra-mail", action="mail.peer_match", outcome="ok",
-                meta={"id": item["id"], "rule": entry.name, "result": result, "matched": rec is not None,
-                      "in_reply_to": bool(item.get("irt"))})
+                meta={"id": item["id"], "rule": entry.name, "result": result, "in_reply_to": bool(item.get("irt"))})
     if not rec:
         return None
     return {"draft": rec["id"], "sent": rec["sent"], **rec["origin"]}
@@ -3338,7 +3337,7 @@ def apply_card(token, key, now):
             turn = write_spool({"peer": dict(turn_fields, resume={k: resume[k] for k in
                                                                   ("draft", "chat", "conv", "account", "agent")
                                                                   if k in resume},
-                                             fallback=card_spool(meta, fallback_only=True))},
+                                             fallback=card_spool(meta, fallback_only=True), tapped=now)},
                                gid, now, ".peer", stable=rid)
             write_private(resumed_file(rid), str(now))
         else:
