@@ -2,8 +2,7 @@
 Description=remote-agent browser: drain policy refusals once a minute
 
 [Timer]
-OnActiveSec=1min
-OnUnitInactiveSec=1min
+OnCalendar=minutely
 AccuracySec=5s
 
 [Install]

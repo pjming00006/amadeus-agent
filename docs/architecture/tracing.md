@@ -258,11 +258,13 @@ correlation. Missing or malformed values become null. Remote Control and shell s
 without a turn ID stay unlinked. Privileges, tab identity and approval checks use their existing inputs.
 
 - The browser reports `browser.full_browser` and `browser.call`. A policy refusal during a host browser
-  call has outcome `refused`, the tool name, and a fixed reason code. Route and proxy policy decisions
+  call has outcome `refused`, the tool name, and a fixed reason code. Chromium sandbox refusals use
+  `sandbox_policy` at both browser levels. Route and proxy policy decisions
   are attributed to the active call on that tab at the time of the decision, at most once per reason.
   Ordinary DNS and connection errors, routine audio/video filtering, and requests between tool calls
   produce no refusal trace. A separate timer drains up to 50 refusal records once a minute. Excess
-  records from that batch are dropped. The home-line approval watcher has its own outbox and
+  records from that batch are dropped. The drain runs only while the active bundle includes its service
+  definition. The home-line approval watcher has its own outbox and
   activation limit. Producers stage completed records outside the watched directories before
   moving them into place.
 - `homeline.request` uses the proposing turn's ID. A signed owner decision links back through

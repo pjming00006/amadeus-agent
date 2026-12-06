@@ -110,6 +110,7 @@ SANDBOX_OFF_FLAGS = ("--no-sandbox", "--disable-setuid-sandbox", "--disable-name
                      "--disable-seccomp-filter-sandbox", "--no-zygote", "--single-process", "--in-process-gpu",
                      "--disable-gpu-sandbox")
 SANDBOX_WAIT_SEC = 5  # how long sandbox_problem() may wait for the first renderer after a start
+NO_USABLE_SANDBOX = "No usable sandbox"  # Chromium launch error
 SANDBOX_OFF = ("The browser is off: Chromium's own sandbox isn't active ({why}), so it won't open pages without "
                "it. Tell the owner (docs/MCP.md, Browser, \"Chromium sandbox\"); don't work around it with "
                "another tool that renders pages.")
@@ -228,11 +229,15 @@ def sandbox_problem(root_pid, proc="/proc"):
     return None if renderers else NO_RENDERER
 
 
+class SandboxRefused(Refused):
+    """Chromium cannot be run with its required sandbox."""
+
+
 def launch_args(args=CHROMIUM_ARGS):
     """The Chromium flags to launch with; refuses one that turns its sandbox off."""
     off = [a for a in args if a.split("=", 1)[0] in SANDBOX_OFF_FLAGS]
     if off:
-        raise Refused(SANDBOX_OFF.format(why=f"{off[0]} is in the launch flags"))
+        raise SandboxRefused(SANDBOX_OFF.format(why=f"{off[0]} is in the launch flags"))
     return list(args)
 
 
@@ -363,7 +368,7 @@ class Browser:
         if why:
             log(f"SANDBOX OFF: {why}. Chromium closed; every tool refuses until it's fixed (docs/MCP.md)")
             await self._stop_browser()
-            raise Refused(SANDBOX_OFF.format(why=why))
+            raise SandboxRefused(SANDBOX_OFF.format(why=why))
 
     async def _drop(self, tab):
         """Forget one tab and close its context. Caller holds start_lock."""
@@ -483,6 +488,9 @@ class Browser:
             tab.policy_reasons = set()
         try:
             return await asyncio.wait_for(getattr(tab, tool)(*args), TOOL_TIMEOUT_SEC), "ok"
+        except SandboxRefused as e:
+            tab._policy_refusal("sandbox_policy")
+            return str(e), "refused"
         except Refused as e:
             return str(e), "refused"
         except asyncio.TimeoutError:
@@ -492,7 +500,8 @@ class Browser:
             msg = clean_line(str(e).split("\n", 1)[0], 300)
             if self.browser is None:  # Chromium didn't start
                 await self.discard(tab)
-                if "No usable sandbox" in str(e):  # Chromium's own check (AppArmor profile or unit missing)
+                if NO_USABLE_SANDBOX in str(e):  # Chromium's own check (AppArmor profile or unit missing)
+                    tab._policy_refusal("sandbox_policy")
                     log("SANDBOX OFF: Chromium found no usable sandbox (is the AppArmor profile loaded?)")
                     return SANDBOX_OFF.format(why="Chromium found no usable sandbox at launch"), "refused"
                 return f"Couldn't start the browser: {msg}", "error"
@@ -752,6 +761,7 @@ class Tab:
             return f"{blocked}\n{FULL_BUSY}"
         log(f"full browser: open of {host} (session {self.tag})")
         sampler = None
+        browser = None
         try:
             started = self.owner.clock()
             try:
@@ -760,14 +770,16 @@ class Tab:
                 proxy = self.owner.proxy_starter(self.refusals, PROXY_CONNECTIONS, on_decision=self._proxy_decision)
                 snap, links, block = await self._load_copy(browser, proxy, url, VIA_FULL, fb.CONTEXT_OPTIONS,
                                                            check_sandbox=True, wait_until=fb.WAIT_UNTIL)
+            except SandboxRefused:
+                await fb.stop()
+                self._trace_full(host, "failed", peak=await stop_sampler(sampler))
+                raise
             except Refused as e:
-                if str(e).startswith("The browser is off"):  # Chromium's sandbox: everything stopped
-                    await fb.stop()
-                    self._trace_full(host, "failed", peak=await stop_sampler(sampler))
-                    raise
                 self._trace_full(host, "failed", peak=await stop_sampler(sampler))
                 return f"{blocked}\nFull browser tried but failed: {e}. Not retried again."
             except Exception as e:  # noqa: BLE001 (Chrome didn't start, the load failed or timed out)
+                if browser is None and NO_USABLE_SANDBOX in str(e):
+                    self._policy_refusal("sandbox_policy")
                 if fb.browser is not None and not fb.connected():
                     await fb.stop()
                 self._trace_full(host, "failed", peak=await stop_sampler(sampler))
