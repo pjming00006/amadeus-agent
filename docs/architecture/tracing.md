@@ -118,7 +118,12 @@ runner, PR sync/validate, the pre-push guard):
   class), `overview.on`, `overview.off` (reason `unpin_failed`), `overview.set` (refused: `bad_option`);
   `group_card.membership`, `group_card.observe`, `group_card.migration`, `group_card.command`,
   `group_card.tap`, `group_card.usage`, `group_card.refresh` (tool `bridge`, fixed outcome and reason
-  codes. A queued lifecycle update or tap uses the webhook's trace ID);
+  codes. A queued lifecycle update or tap uses the webhook's trace ID); `group_card.todo_fire`,
+  `group_card.todo_clear` (a to-do firing and a card's Clear tap: reasons `delivered`, `fell_back`, `duplicate`,
+  `cleared`, `already_cleared`, `not_owner`, `unknown_todo`, `other_chat`, `stale_card`; the menu's Clear also
+  writes `group_card.todo_clear` with meta `via` `pin`), `group_card.todo_card` (a to-do card sent: meta `task_id`,
+  `occurrence`, `fire` (the firing's own card, counted as the task's run by the weekly report), `recurring`;
+  reason `send_failed`, `fell_back`, `moved`);
   `chat.idle_notice` (tool
   `bridge`, its own new trace id: meta `mode` `edit` (appended to the last reply) or `send` (the silent
   fallback message, reason `no_message`, `too_old`, `too_long` or `edit_failed`; `error` when that send failed)); `bridge.drain` (tool `bridge`, the
