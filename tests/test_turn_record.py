@@ -425,7 +425,7 @@ class BridgeRecordsTest(unittest.TestCase):
             p.communicate("hi")
         self.assertEqual(support.TURN_RECORDS, [("jobfail", p.pid)])
         self.assertEqual(before, [False])
-        with mock.patch.object(turn_record, "record", lambda kind, pid, run=None: "sudo: a password is required"):
+        with mock.patch.object(turn_record, "record", lambda kind, pid, run=None, origin=None: "sudo: a password is required"):
             with self.assertRaises(OSError) as cm:
                 accounts.start_chat("fake", "main", None, {"RA_TASK_KIND": "jobfail", "OUT": str(tmp)}, tmp)
         self.assertIn("couldn't record this read-only turn", str(cm.exception))

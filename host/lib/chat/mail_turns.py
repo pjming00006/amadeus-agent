@@ -27,14 +27,17 @@ import datetime
 import json
 import pathlib
 import re
+import secrets
 import threading
 import time
 
+import accounts  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 from tracing import tracing
-from chat import chat_delivery, dev_chat, unattended_turn
-from peer_keyboard import PEER_BUTTONS
+from chat import chat_delivery, conversations, dev_chat, unattended_turn
+from devjobs.job_failures import untrusted
+from peer_keyboard import PEER_BUTTONS, RESUME_BUTTONS
 from chat.telegram_format import notice
 
 SPOOL = pathlib.Path("/srv/agent/mail-turns")
@@ -46,6 +49,11 @@ CARD_NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{12}\.card\.json")
 REQUEST = re.compile(r"[0-9a-f]{12}")
 RULE_NAME = re.compile(r"[a-z][a-z0-9-]{0,23}")
 PEER_PROMPT = PROMPT.with_name("peer-mail-turn.md")
+RESUME_PROMPT = PROMPT.with_name("peer-mail-resume.md")
+CONV_ID = re.compile(r"[0-9a-f]{8}")
+CHAT_ID = re.compile(r"-?[0-9]{1,20}")
+ACCOUNT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+MAX_EMAIL = 20000  # characters of a resumed reply's email.md put into the prompt (the rest: read the file)
 NOTICE_NAME = re.compile(r"([0-9]{1,12})-[0-9a-f]{8}\.notice\.json")
 MSG_ID = re.compile(r"[0-9A-Za-z]{1,64}")
 MAX_AGE = 3 * 86400       # an older file (the bridge was down that long) is skipped, not run
@@ -55,6 +63,7 @@ MAX_FILE = 64 * 1024
 DONE_KEEP = 30 * 86400
 LABEL = "📨 Forwarded email"
 PEER_LABEL = "📨 Correspondent email"
+RESUME_LABEL = "📨 Correspondent reply"
 DIRECT_LABEL = "📨 Email from you"
 log = host_config.log
 
@@ -165,6 +174,11 @@ def parse(text):
         if (REQUEST.fullmatch(str(peer.get("request"))) and MSG_ID.fullmatch(str(peer.get("id")))
                 and RULE_NAME.fullmatch(str(peer.get("name")))
                 and isinstance(peer.get("path"), str) and pathlib.Path(peer["path"]).is_absolute()):
+            if "resume" in peer:
+                resume, fallback = clean_resume(peer.get("resume")), clean_card(peer.get("fallback"))
+                if not resume or not fallback or not REQUEST.fullmatch(str(resume.get("draft"))):
+                    return None
+                peer = dict(peer, resume=resume, fallback=fallback)
             return {"id": peer["request"], "peer": peer}
         return None
     if not isinstance(v, dict) or v.get("v") != 1 or not isinstance(v.get("forwards"), list):
@@ -179,6 +193,87 @@ def parse(text):
                              "path": str(f.get("path") or "")[:300],
                              "kind": f["kind"] if f.get("kind") in ("direct", "bcc") else "forward"})
     return {"id": str(v.get("id") or "")[:40], "forwards": forwards} if forwards else None
+
+
+def clean_resume(r):
+    """A card's or turn's "resume" ({"chat", "conv", "account", "agent"} (+ "draft")), well-formed, or None."""
+    if not isinstance(r, dict) or not (CHAT_ID.fullmatch(str(r.get("chat"))) and CONV_ID.fullmatch(str(r.get("conv")))
+                                       and ACCOUNT.fullmatch(str(r.get("account")))):
+        return None
+    out = {k: str(r[k]) for k in ("chat", "conv", "account") if k in r}
+    if ACCOUNT.fullmatch(str(r.get("agent"))):
+        out["agent"] = str(r["agent"])
+    if REQUEST.fullmatch(str(r.get("draft"))):
+        out["draft"] = str(r["draft"])
+    return out
+
+
+def clean_card(card):
+    """ra-mail's card ({"id", "hash", "text"}, optional "resume" and "fallback"), or None."""
+    try:
+        valid = (REQUEST.fullmatch(card["id"]) and re.fullmatch(r"[0-9a-f]{32}", card["hash"])
+                 and isinstance(card["text"], str))
+    except (KeyError, TypeError):
+        valid = False
+    if not valid:
+        return None
+    out = {"id": card["id"], "hash": card["hash"], "text": card["text"]}
+    if card.get("resume") is not None:
+        resume = clean_resume(card["resume"])
+        if not resume or not isinstance(card.get("fallback"), str):
+            return None
+        out.update(resume=resume, fallback=card["fallback"])
+    return out
+
+
+def card_buttons(card, letters):
+    return [(label, f"peer:{verb}:{card['id']}:{card['hash']}") for row in letters for verb, label in row]
+
+
+def resume_problem(tg, state, lock, owner, resume, agents):
+    """None when the conversation a matched reply would go back to can take it now, else a fixed reason code:
+    its chat must be the owner's private chat or a group the owner is still in, and the conversation must still
+    be there with a session on the same agent and account. -> (reason, conversation)."""
+    chat = str(resume.get("chat"))
+    if not chat.startswith("-"):
+        if chat != str(owner):
+            return "not_owner_chat", None
+    elif dev_chat.owner_in(tg, chat, owner, follow_migration=False, cached=False) is not True:
+        return "owner_not_in_chat", None
+    if state is None or lock is None:
+        return "no_state", None
+    with lock:
+        conv = conversations.get(state.get(chat) or {}, resume["conv"])
+        conv = dict(conv) if conv else None
+    if not conv:
+        return "conversation_gone", None
+    if not conv.get("session"):
+        return "no_session", None
+    agent, account = conv.get("agent"), conv.get("account") or accounts.DEFAULT
+    if agent not in agents or (resume.get("agent") and agent != resume["agent"]):
+        return "agent_changed", None
+    if account != resume.get("account"):
+        return "account_changed", None
+    return None, conv
+
+
+REASONS = {"not_owner_chat": "that chat isn't your private chat", "owner_not_in_chat": "you're not in that group",
+           "no_state": "the chat state isn't available", "conversation_gone": "that conversation is gone",
+           "no_session": "that conversation has no session to resume", "agent_changed": "its agent changed",
+           "account_changed": "its account changed", "not_run": "the turn couldn't run there"}
+
+
+def send_fallback(tg, owner, card, reason, what, trace_id=None, at="dispatch"):
+    """The original conversation can't take a matched reply: say so in the mail chat and show ra-mail's fallback
+    card (New Conversation, Later, Ignore; nothing from that conversation). -> sent?"""
+    tracing.write_action("bridge", "mail.peer_fallback", "refused", reason, trace_id=trace_id, at=at)
+    chat = target(tg, owner)
+    chat_delivery.send(tg, chat, notice("⚠️ Original conversation unavailable", ("Request", card["id"]),
+                                        ("Reason", REASONS.get(reason, reason)),
+                                        "Tap New Conversation to handle it fresh."),
+                       owner, what, check_migration=private_group)
+    return bool(chat_delivery.send(tg, chat, card["text"], owner, what, exact=True, check_migration=private_group, title=False,
+                                   buttons=card_buttons(card, PEER_BUTTONS)).ids)
 
 
 def spooled(pattern, now, spool, done_path):
@@ -257,18 +352,24 @@ def send_notices(bridge, now):
             mark_done(name, now)
     for name, text in cards:
         try:
-            card = json.loads(text)["card"]
-            rid, digest, preview = card["id"], card["hash"], card["text"]
-            valid = REQUEST.fullmatch(rid) and re.fullmatch(r"[0-9a-f]{32}", digest) and isinstance(preview, str)
+            card = clean_card(json.loads(text)["card"])
         except (ValueError, KeyError, TypeError):
-            valid = False
-        if not valid:
+            card = None
+        if not card:
             mark_done(name, now)
             continue
         chat = target(bridge.tg, owner)
-        buttons = [(label, f"peer:{verb}:{rid}:{digest}") for verb, label in PEER_BUTTONS[0]]
-        sent = chat_delivery.send(bridge.tg, chat, preview, owner, ("mail", rid), exact=True,
-                                  check_migration=private_group, title=False, buttons=buttons)
+        preview, letters = card["text"], PEER_BUTTONS
+        if card.get("resume"):
+            why, _conv = resume_problem(bridge.tg, getattr(bridge, "state", None), getattr(bridge, "lock", None),
+                                        owner, card["resume"], bridge.tb.chat_agents() if hasattr(bridge, "tb") else ())
+            if why:  # shown without Resume: the owner picks New Conversation explicitly
+                tracing.write_action("bridge", "mail.peer_fallback", "refused", why, at="card")
+                preview = card["fallback"]
+            else:
+                letters = RESUME_BUTTONS
+        sent = chat_delivery.send(bridge.tg, chat, preview, owner, ("mail", card["id"]), exact=True,
+                                  check_migration=private_group, title=False, buttons=card_buttons(card, letters))
         if sent.ids:
             mark_done(name, now)
 
@@ -295,6 +396,8 @@ def prompt(batch):
     """The agent's prompt (lib/prompts/mail-turn.md filled in)."""
     if batch.get("peer"):
         peer = batch["peer"]
+        if peer.get("resume"):
+            return resume_prompt(peer)
         return PEER_PROMPT.read_text().replace("{PATH}", peer["path"]).replace("{NAME}", peer["name"])
     fw = batch["forwards"]
     kinds = {"direct": "the owner's own email to the bot", "forward": "forwarded",
@@ -307,10 +410,27 @@ def prompt(batch):
             .replace("{THEM}", "them" if n != 1 else "it").replace("{FORWARDS}", items))
 
 
+def resume_prompt(peer, tag=None, now=None):
+    """The resumed conversation's prompt (lib/prompts/peer-mail-resume.md): the owner's tap as its own line, the
+    reply's archived text in an untrusted-data block with a fresh tag."""
+    tag = tag or secrets.token_hex(4)
+    try:
+        text = (pathlib.Path(peer["path"]) / "email.md").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = "(the archived email couldn't be read)"
+    if len(text) > MAX_EMAIL:
+        text = text[:MAX_EMAIL] + f"\n[... cut: read {peer['path']}/email.md for the rest]"
+    when = datetime.datetime.fromtimestamp(int(now or time.time()), datetime.timezone.utc)
+    values = {"NAME": peer["name"], "DRAFT": peer["resume"]["draft"], "PATH": peer["path"],
+              "REQUEST": peer["request"], "TAP": f"{when:%Y-%m-%d %H:%M} UTC", "TAG": tag, "EMAIL": untrusted(text)}
+    return re.sub(r"\{([A-Z]+)\}", lambda m: values.get(m.group(1), m.group(0)), RESUME_PROMPT.read_text())
+
+
 def task(batch):
     """The task-like dict the bridge's conversation index and trace use."""
     if batch.get("peer"):
-        return {"id": f"mail-{batch['id']}", "icon": "📨", "summary": "Correspondent email"}
+        return {"id": f"mail-{batch['id']}", "icon": "📨",
+                "summary": "Correspondent reply" if batch["peer"].get("resume") else "Correspondent email"}
     n = len(batch["forwards"])
     return {"id": f"mail-{batch['id']}", "icon": "📨",
             "summary": ("Email from you" if label(batch) == DIRECT_LABEL else "Forwarded email") + (f" ×{n}" if n > 1 else "")}
@@ -319,7 +439,7 @@ def task(batch):
 def label(batch):
     """The turn's title: "📨 Email from you" when every email in it is the owner's own, else forwarded."""
     if batch.get("peer"):
-        return PEER_LABEL
+        return RESUME_LABEL if batch["peer"].get("resume") else PEER_LABEL
     return DIRECT_LABEL if all(f["kind"] in ("direct", "bcc") for f in batch["forwards"]) else LABEL
 
 
@@ -337,7 +457,9 @@ def tick(bridge, now=None):
         with bridge.cond:
             if mid in bridge.pending or mid in bridge.done:
                 continue
-        chat = target(bridge.tg, bridge.owner)
+        resume = (batch.get("peer") or {}).get("resume")
+        # A matched reply runs in its conversation's own chat, i.e. that chat's turn queue (run() checks it again).
+        chat = resume["chat"] if resume else target(bridge.tg, bridge.owner)
         activity = bridge.activity()  # outside the lock: runs provider.sh
         with bridge.cond:
             bridge.enqueue(mid, {"handle": None, "sent": now * 1000, "mail_name": name,
@@ -382,10 +504,43 @@ class Run:
         pass
 
 
+def resume(tb, tg, agents, msg, state, lock):
+    """A matched reply, on the owner's Resume Conversation tap: checked again here (resume_problem), then one
+    turn in that conversation on its own session, agent and account (a peer_mail turn: root records it with
+    that conversation, ra-email proposes only). Anything that stops it: the fallback notice and card in the
+    mail chat, nothing from the conversation in them."""
+    peer = msg["mail"]["peer"]
+    r, owner, rid = peer["resume"], msg.get("user_id"), peer["request"]
+    what = ("mail", rid)
+    trace = {"trace_id": tracing.new_trace_id(), "entry": "mail", "task_id": f"mail-{msg['mail']['id']}",
+             "attachments": 0}
+    why, conv = resume_problem(tg, state, lock, owner, r, agents)
+    if why:
+        log(f"correspondent reply {rid}: conversation {r['conv']} can't take it ({why}); fallback card")
+        return send_fallback(tg, owner, peer["fallback"], why, what, trace["trace_id"])
+    agent, account, session, chat_id = conv["agent"], conv.get("account") or accounts.DEFAULT, conv["session"], r["chat"]
+    text = prompt(msg["mail"])
+    new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, owner, account=account, trace=trace,
+                                             task_kind="peer_mail", conv_id=r["conv"])
+    if limit is not None or trace.get("outcome") == "error" or not new_session:
+        log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
+        return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])
+    tracing.write_action("bridge", "mail.peer_resume", "ok", None, trace_id=trace["trace_id"],
+                         rule=peer["name"], private=not chat_id.startswith("-"))
+    if tb.no_update(reply):
+        return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
+    sent = unattended_turn.send(tb, tg, chat_id, f"{RESUME_LABEL} · {peer['name']}", None, agent, reply, account,
+                                owner=owner, what=what)
+    unattended_turn.park_resumed(tb, state, lock, chat_id, r["conv"], sent, task(msg["mail"]), agent, account,
+                                 new_session, text, reply)
+
+
 def run(tb, tg, agents, msg, state=None, lock=None):
     """The worker runs one spooled batch (telegram_bridge.handle)."""
     batch = msg["mail"]
     owner = msg.get("user_id")
+    if (batch.get("peer") or {}).get("resume"):
+        return resume(tb, tg, agents, msg, state, lock)
     if owner and str(msg["chat_id"]) != str(owner) and not private_group(tg, msg["chat_id"], owner):
         msg = dict(msg, chat_id=owner)
     t, r, agent = task(batch), Run(batch, owner), tb.default_agent()
