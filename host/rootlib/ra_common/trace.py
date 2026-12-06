@@ -15,10 +15,10 @@ import re
 import sys
 
 from ra_common import owner_tz
+from ra_common.activity_event import valid_trace_id
 
 TRACE_DIR = "/srv/agent/traces/actions"
 TRACE_TZ = owner_tz.DEFAULT_TZ  # the fallback zone; day files use owner_tz.cached()
-TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
 TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main() writes it
 # Coarse reason codes for refusals/errors, matched on the (never logged) message after paths, quoted values
 # and addresses are blanked (so a file or address can't steer the code); first match wins.
@@ -56,6 +56,15 @@ def trace(action=None, outcome=None, reason=None, **meta):
     TRACE.setdefault("meta", {}).update(meta)
 
 
+def current_trace_id():
+    return valid_trace_id(os.environ.get("RA_TRACE_ID"))
+
+
+def link_request_trace(request):
+    """Link a root tool's execution to the persisted proposal after checking the request."""
+    trace(request_id=request["id"], origin_trace_id=valid_trace_id(request.get("origin_trace_id")))
+
+
 def trace_domains(addrs):
     """Recipient domains that look like hostnames (anything else, e.g. unvalidated input, is dropped)."""
     out = {a.rsplit("@", 1)[-1].lower() for a in addrs if isinstance(a, str) and "@" in a}
@@ -87,9 +96,8 @@ def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=Non
             now = datetime.datetime.now(zoneinfo.ZoneInfo(owner_tz.cached()))
         except Exception:  # noqa: BLE001
             now = datetime.datetime.now().astimezone()
-        tid = os.environ.get("RA_TRACE_ID") or ""
         event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
-                 "trace_id": tid if TRACE_ID.fullmatch(tid) else None, "type": "action", "writer": "root",
+                 "trace_id": current_trace_id(), "type": "action", "writer": "root",
                  "tool": tool, "action": event_data["action"], "outcome": outcome, "reason": reason,
                  "meta": event_data.get("meta") or {}}
         line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()

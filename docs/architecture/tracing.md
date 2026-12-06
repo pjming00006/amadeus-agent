@@ -19,9 +19,9 @@ flowchart LR
   root --> actions["/srv/agent/traces/actions/DATE.jsonl<br/>root:root 0755, files 0644"]
 ```
 
-**trace_id.** `t_` + 16 hex, new for every Telegram chat turn (a "Continue with" handoff gets its own, with
-`fallback: true`), every scheduled task run (its fallback run shares the id) and every dev job (all dev and
-review turns of the job share one, kept in the job file). The bridge and the dev-job runner pass it to
+**trace_id.** `t_` + 16 hex, new for each Telegram request, scheduled task run and dev job.
+An immediate fallback shares the original trace and writes a second turn with `fallback: true`.
+A later Continue tap starts its own trace. All dev and review turns of a job share the id in the job file. The bridge and the dev-job runner pass it to
 `provider_chat` as `RA_TRACE_ID`; the CLI and its shell tools inherit it (Codex's default environment policy only
 drops `*KEY*`/`*SECRET*`/`*TOKEN*` names, and its exec-policy `sudo ra-*` rule runs the command with that
 environment). sudo resets the environment, so agentctl's sudoers file has
@@ -30,7 +30,24 @@ an approval goes back to, see "Email to anyone else"; `RA_CONV_ID` / `RA_ACCOUNT
 came from, see [Owner decisions reach the agent](telegram.md#owner-decisions-reach-the-agent)), scoped to the root tools (checked with
 `visudo -c` before it replaces the old file, as before). The id only correlates: the agent can set any value, so
 the tools accept only `t_` + 8–32 hex and record anything else, or nothing (you running `sudo ra-email` in an
-SSM shell, a Telegram approval run by the bridge), as `null`. Nothing fails without it.
+SSM shell), as `null`. Nothing fails without it.
+
+Approval activity joins on source and request ID. Proposal activity carries `details.trace_id`.
+Root tools keep `origin_trace_id` in their pending requests and recover it after validating a signed tap
+against the request. The Lambda records the tap and sends its trace ID to the bridge, which uses it for the
+root action and the result notice. The Lambda records SQS acceptance as `dispatch`, host wake failures as
+`wake`, and Telegram acknowledgment failures as `notify`. Repo creation and the later host clone have
+separate traces, linked by the request ID and `decision_trace_id`. Task
+proposals carry a trace in the signed request, and each schedule firing links its own trace to the stored
+proposal. Move cards also carry a chat and message ID in `card_id` to distinguish proposals for the same task.
+The bridge holds an early move decision until its card's proposal arrives, for up to seven days.
+Decision pushes and optional decision turns keep their own trace IDs and link to the proposal when available.
+Older requests and requests made without a turn still join by request ID.
+
+The bridge's command outcomes use the trace from the Lambda's queue event. A queued `/here` records the worker's
+handling outcome or the `/new` that dropped it. The provider's result is in the turn event. A task failure email inherits the
+run trace. A mail archive action with a queued turn records `meta.turn_id`, which matches the mail turn's
+`task_id`. These links contain IDs only.
 
 **Files.** One file per day, named by the America/Los_Angeles date (a root tool that already looked up the
 owner's zone, `ra_common.owner_tz`, uses that one); `ts` is local time in that zone with its
@@ -66,14 +83,15 @@ root-only, as before.
 | `v`, `ts`, `trace_id`, `type` | schema version 1, local time with offset, the request's id (or null), `"turn"` |
 | `entry` | `telegram` \| `scheduled` \| `mail` (forwarded-email turn) \| `jobfail` (failed dev job's investigation) \| `decision` (a turn the owner's decision on a `--notify-agent` request or a failed deploy wakes, `lib/chat/chat_decisions.py`) \| `dev_job` |
 | `role`, `round` | dev jobs: `dev` \| `review`, review round (0 = the first dev turn); null otherwise |
-| `task_id`, `job_id` | the scheduled task's or dev job's id; null otherwise |
+| `task_id`, `job_id` | task, mail batch or dev job ID, when present |
+| `origin_trace_id` | optional proposal trace on a later scheduled or decision turn |
 | `provider`, `account`, `model` | agent (`claude`, `codex`), `personal` \| `work`, model if known (Claude: the `modelUsage` entry that cost most; Codex: `codex_model` if set) |
 | `session_id` | the CLI's conversation id |
 | `duration_ms`, `num_turns`, `total_cost_usd` | from Claude's result JSON; null for Codex |
 | `wall_ms` | wall time of the call measured by the caller (every provider) |
 | `usage.input_tokens`, `usage.output_tokens`, `usage.cache_read_input_tokens`, `usage.cache_creation_input_tokens` | token usage (OpenTelemetry GenAI `gen_ai.usage.input_tokens` / `output_tokens` / …). Claude: its `usage` (input excludes cache reads); Codex: `turn.completed.usage`, `cached_input_tokens` as cache reads (its input *includes* them), no cache creation. Not yet checked live: on a resumed Codex thread this may be the thread's running total rather than the turn's, so check before summing Codex turns |
 | `outcome`, `reason` | `ok` \| `error` \| `limited` \| `aborted` (/new or job cancel; reason `new`, or `stopping` when the bridge stopped mid-turn); reason e.g. `timeout`, `provider_error`, `start_failed` |
-| `fallback` | true when this call is the chat-fallback agent after a usage limit (handoff or task fallback) |
+| `fallback` | true for a fallback after a usage limit or an unavailable model |
 | `message_chars`, `attachments` | length of the prompt the caller sent, files attached (Telegram: 0 or 1) |
 | `queue_ms`, `slot_wait_ms`, `concurrency` | chat bridge turns: ms from the message reaching the bridge to its turn starting (first call of a turn only), the part of that spent waiting for a free slot (the `MAX_TURNS` cap, the task reservation or a read-only turn) rather than for the same chat's earlier turns, and how many turns ran at its start, itself included; null for dev jobs |
 
@@ -135,7 +153,8 @@ runner, PR sync/validate, the pre-push guard):
   own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.
   More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
-  refused `off` / `bad_event`) and `decision.catch_up` (the read of the activity log before a chat turn; `error`
+  refused `off` / `bad_event`), `decision.reconcile` (a delayed move proposal links to the original push trace
+  through `origin_trace_id`, `request_id` and `card_id`), and `decision.catch_up` (the read of the activity log before a chat turn; `error`
   on a timeout) (tool `bridge`); `elsewhere.digest` (tool `bridge`: the "[Elsewhere since …]" line, meta
   `items`, `more` counts); `chat.reaction` (tool `bridge`, its own new trace id: one per owner reaction, private
   or group; meta `group`, `emoji` and `emoji_before` (how many emoji now and before), `kept`, `removed`; reason

@@ -530,8 +530,11 @@ class LambdaCallbackTest(unittest.TestCase):
 
     def test_continue_queues_a_fallback_command(self):
         r = self.tap("chat:fallback:codex")
-        self.assertEqual(self.queued, [{"chat_id": 1, "user_id": USER, "text": "", "command": "fallback",
-                                        "agent": "codex", "message_id": 7, "date": None}])
+        delivery, = self.queued
+        self.assertEqual(delivery["trace_id"], self.h.activity.RECORDED[-1]["details"]["trace_id"])
+        self.assertEqual({k: v for k, v in delivery.items() if k != "trace_id"},
+                         {"chat_id": 1, "user_id": USER, "text": "", "command": "fallback",
+                          "agent": "codex", "message_id": 7, "date": None})
         body = json.loads(r["body"])
         self.assertEqual(body["method"], "editMessageText")
         self.assertIn("Continuing with codex", body["text"])
