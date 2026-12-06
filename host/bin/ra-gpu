@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 """ra-gpu: wake, check and stop the on-demand GPU model box (docs/architecture/gpu-model.md "Wake and stop").
 
-  sudo ra-gpu status [--json|--brief]   stopped / stopping / starting / running / healthy, uptime, today's running
-                                        hours against the box's 4 h daily cap, estimated cost today ($0.805/h)
+  sudo ra-gpu status [--json|--brief]   stopped / stopping / starting / running / healthy, uptime, running hours
+                                        and estimated cost in the past 24 h
   sudo ra-gpu start [--wait] [--timeout MIN] [--json]
                                         start the box (nothing to do when it already runs); --wait: poll vLLM's
                                         /health until it answers or MIN minutes pass (default 8), plain progress
@@ -16,17 +16,15 @@ Lambda starts and stops the box (wake-bot src/gpu.py) only on a request root sig
 (ra_common/signed.py sign_gpu(); /srv/agent/secrets/approval.key, which the agent can't read). This tool signs and
 invokes in one process, so the agent never holds a signed request. Root signs no start for a read-only turn
 (a failed job's investigation) or a process detached from its chat turn; status and stop are always fine.
-Starts are rate-limited (START_LIMIT a day) and refused once today's hours reach the daily cap (the box would
-power off again within minutes).
+Starts are rate-limited and refused once runtime in the past 24 hours reaches the daily cap.
 
 Where the box is: the SSM parameter /<name>/gpu-model/host (instance id, private IP, model port; Terraform writes
 it only when gpu_model_enabled). Missing: "not set up", exit 0 for status, refused for start.
 
-Hours today: EC2 tells only the latest start (LaunchTime) and, once stopped, when (StateTransitionReason). Root
+Runtime: EC2 tells only the latest start (LaunchTime) and, once stopped, when (StateTransitionReason). Root
 keeps the runs it saw in /srv/agent/secrets/gpu-model/runs.json; a run whose stop time EC2 doesn't give ends at the
 last time it was seen running (idle-check refreshes every 5 min while one is open), marked "about". A start and
-stop between two looks (e.g. from the laptop) isn't counted. The day is the owner's (chat config "timezone"),
-like the box's own CAP_TIMEZONE. The box itself enforces the cap; this is the owner's view of it.
+stop between two looks (e.g. from the laptop) isn't counted. The box also enforces the cap from its own ledger.
 
 Each run appends one metadata-only action event (tool "ra-gpu": action, states, waited seconds, outcome) to
 /srv/agent/traces/actions/; a start or stop that changed something, and a refused start, one activity-log line
@@ -36,6 +34,7 @@ mode (-I); shared code (ra_common: host/rootlib) only from agentctl's root-owned
 """
 
 import datetime
+import http.client
 import ipaddress
 import json
 import os
@@ -45,7 +44,6 @@ import stat
 import subprocess
 import sys
 import time
-import urllib.request
 
 
 # ---- shared root library (host/rootlib/ra_common) -----------------------------------------------------
@@ -205,13 +203,21 @@ def invoke_async(payload):
 
 
 def healthy(cfg):
-    """vLLM's /health answers 200 (no auth, no request content; doesn't keep the box awake)."""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    """The GPU model's /health answers 200. The probe does not count as model activity."""
+    conn = http.client.HTTPConnection(cfg["private_ip"], cfg["model_port"], timeout=HEALTH_TIMEOUT)
     try:
-        with opener.open(f"http://{cfg['private_ip']}:{cfg['model_port']}/health", timeout=HEALTH_TIMEOUT) as r:
-            return r.status == 200
-    except Exception:  # noqa: BLE001 (down, loading, refused: not healthy)
+        directory = os.path.join(SECRETS_DIR, "model-gateway")
+        try:
+            key = files.read_private(os.path.join(directory, "vllm_api_key"), directory,
+                                     private=True, text=True).strip()
+        except FileNotFoundError:
+            key = ""  # the old listener answers /health before the key is copied
+        conn.request("GET", "/health", headers={"Authorization": f"Bearer {key}"} if key else {})
+        return conn.getresponse().status == 200
+    except (OSError, http.client.HTTPException, Failed, ValueError):
         return False
+    finally:
+        conn.close()
 
 
 # ---- state and the runs ledger -------------------------------------------------------------------------------
@@ -287,9 +293,9 @@ def day_start(now, tz):
     return int(d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
 
 
-def hours_today(runs, now, tz):
-    """(running hours since local midnight, any of them estimated)."""
-    start, total, about = day_start(now, tz), 0, False
+def running_hours(runs, now, start):
+    """(running hours in the window, any of them estimated)."""
+    total, about = 0, False
     for r in runs:
         end = min(r.get("end") or now, now)
         part = max(0, end - max(r["start"], start))
@@ -299,9 +305,12 @@ def hours_today(runs, now, tz):
     return total / 3600, about
 
 
+def hours_today(runs, now, tz):
+    return running_hours(runs, now, day_start(now, tz))
+
+
 def look(cfg, via, now=None, check_health=True):
-    """Ask the Lambda for the box's EC2 state, check vLLM when it runs, update the ledger.
-    -> {"state", "ec2_state", "launch", "up_seconds", "hours_today", "about", "cost_today"}"""
+    """Ask the Lambda for EC2 state, check vLLM when it runs, and summarize the updated ledger."""
     r = ask("status", via, now)
     now = int(time.time()) if now is None else now
     ec2_state, launch = r.get("state"), epoch(r.get("launch_time"))
@@ -312,9 +321,11 @@ def look(cfg, via, now=None, check_health=True):
         runs, _ = observe(load_runs(), ec2_state, launch, transition_time(r.get("transition")), now)
         save_runs(runs)
     hours, about = hours_today(runs, now, owner_tz.zone())
+    hours_24h, about_24h = running_hours(runs, now, now - 86400)
     return {"state": classify(ec2_state, ok, launch, now), "ec2_state": ec2_state, "launch": launch,
             "up_seconds": now - launch if ec2_state in ("pending", "running") and launch else 0,
             "hours_today": round(hours, 2), "about": about, "cost_today": round(hours * PRICE_PER_HOUR, 2),
+            "hours_24h": hours_24h, "about_24h": about_24h, "cost_24h": round(hours_24h * PRICE_PER_HOUR, 2),
             "cap_hours": DAILY_CAP_HOURS}
 
 
@@ -325,10 +336,10 @@ def duration(seconds):
     return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
 
 
-def today_text(s):
-    about = "about " if s["about"] else ""
-    return (f"{about}{s['hours_today']:.1f} h of the {s['cap_hours']} h daily cap · "
-            f"~${s['cost_today']:.2f} at ${PRICE_PER_HOUR}/h")
+def runtime_text(s):
+    about = "about " if s["about_24h"] else ""
+    return (f"{about}{s['hours_24h']:.1f} h of the {s['cap_hours']} h daily cap · "
+            f"~${s['cost_24h']:.2f} at ${PRICE_PER_HOUR}/h")
 
 
 def brief(s):
@@ -336,7 +347,7 @@ def brief(s):
     if s["state"] == "absent":
         return ""
     up = f" · up {duration(s['up_seconds'])}" if s["up_seconds"] else ""
-    return f"GPU box: {s['state']}{up} · today {today_text(s)}"
+    return f"GPU box: {s['state']}{up} · past 24 h: {runtime_text(s)}"
 
 
 def lines(s):
@@ -346,7 +357,7 @@ def lines(s):
     if s["up_seconds"]:
         since = datetime.datetime.fromtimestamp(s["launch"], owner_tz.zone()).strftime("%H:%M %Z")
         out.append(f"Up: {duration(s['up_seconds'])} (since {since})")
-    out.append(f"Today: {today_text(s)}")
+    out.append(f"Past 24 h: {runtime_text(s)}")
     return out
 
 
@@ -356,7 +367,7 @@ def cmd_status(fmt):
     trace.trace("gpu.status")
     cfg = box_config()
     s = {"state": "absent"} if cfg is None else look(cfg, caller_via())
-    trace.trace(state=s["state"], hours_today=s.get("hours_today"))
+    trace.trace(state=s["state"], hours_24h=s.get("hours_24h"))
     if fmt == "--json":
         print(json.dumps(s))
     elif fmt == "--brief":
@@ -414,9 +425,9 @@ def cmd_start(wait, minutes, as_json, clock=time.monotonic, sleep=time.sleep):
     if s["state"] == "stopping":
         raise Refused("the GPU box is still stopping; try again in a minute")
     if s["state"] == "stopped":
-        if s["hours_today"] >= DAILY_CAP_HOURS:
-            raise Refused(f"the GPU box already ran its {DAILY_CAP_HOURS} h daily cap today; it would stop again "
-                          "within minutes. Try again tomorrow")
+        if s["hours_24h"] >= DAILY_CAP_HOURS:
+            raise Refused(f"the GPU box reached its {DAILY_CAP_HOURS} h daily cap in the past 24 h. "
+                          "Try again when earlier runtime drops out of the window")
         take_start_slot(now)
         r = ask("start", via)
         started = bool(r.get("changed"))

@@ -177,6 +177,7 @@ class RaGpuBase(unittest.TestCase):
         self.kind, self.detached = None, False
         self.invoked = []
         self.box = dict(BOX)
+        self.real_healthy = self.rt.healthy
 
         def invoke(payload):
             self.invoked.append(payload["gpu_request"]["action"])
@@ -248,7 +249,7 @@ class RaGpuStartTest(RaGpuBase):
         code, _, err = self.run_it("start")
         self.assertEqual((code, last_action()["reason"]), (3, "not_setup"))
         self.box = dict(BOX)
-        now = int(self.rt.datetime.datetime(2026, 12, 4, 20, 0, tzinfo=TZ).timestamp())
+        now = int(self.rt.datetime.datetime(2026, 12, 4, 1, 0, tzinfo=TZ).timestamp())
         os.makedirs(self.rt.STATE_DIR, 0o700, exist_ok=True)
         pathlib.Path(self.rt.RUNS_FILE).write_text(json.dumps(
             {"runs": [{"start": now - 5 * 3600, "end": now - 3600 + 60, "seen": now - 3600}]}))
@@ -259,6 +260,22 @@ class RaGpuStartTest(RaGpuBase):
         self.assertIn("daily cap", err)
         self.assertEqual(last_action()["reason"], "daily_cap")
         self.assertEqual(self.ec2.calls, [])
+        # Once the old run drops out of the window, the same ledger allows a fresh start.
+        with mock.patch.object(self.rt.time, "time", lambda: now + 24 * 3600):
+            self.assertEqual(self.run_it("start")[0], 0)
+
+    def test_health_probe_uses_the_root_only_gpu_key(self):
+        directory = pathlib.Path(self.rt.SECRETS_DIR) / "model-gateway"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = directory / "vllm_api_key"
+        key.write_text("test-gpu-key\n")
+        key.chmod(0o600)
+        with mock.patch.object(self.rt.http.client, "HTTPConnection") as connect:
+            conn = connect.return_value
+            conn.getresponse.return_value.status = 200
+            self.assertTrue(self.real_healthy(BOX))
+            conn.request.assert_called_once_with("GET", "/health", headers={"Authorization": "Bearer test-gpu-key"})
+            conn.close.assert_called_once()
 
     def test_wait_until_healthy(self):
         t = [0.0]
@@ -343,9 +360,9 @@ class RaGpuStatusTest(RaGpuBase):
         self.assertEqual(code, 0)
         self.assertIn("State: healthy", out)
         self.assertIn("Up: 30m", out)
-        self.assertRegex(out, r"Today: (about )?0\.5 h of the 4 h daily cap · ~\$0\.40 at \$0\.805/h")
+        self.assertRegex(out, r"Past 24 h: (about )?0\.5 h of the 4 h daily cap · ~\$0\.40 at \$0\.805/h")
         code, out, _ = self.run_it("status", "--brief")
-        self.assertRegex(out, r"^GPU box: healthy · up 30m · today ")
+        self.assertRegex(out, r"^GPU box: healthy · up 30m · past 24 h: ")
         s = json.loads(self.run_it("status", "--json")[1])
         self.assertEqual((s["state"], s["cap_hours"]), ("healthy", 4))
         self.assertEqual(last_action()["action"], "gpu.status")
