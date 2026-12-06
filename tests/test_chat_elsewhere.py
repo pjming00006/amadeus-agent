@@ -27,6 +27,7 @@ from test_chat_decisions import GROUP, OWNER, Base
 from chat import chat_decisions as cd  # noqa: E402
 from chat import chat_elsewhere as ce  # noqa: E402
 from chat import chat_titles  # noqa: E402
+from chat import telegram_bridge as tb  # noqa: E402
 from ra_common import activity_event  # noqa: E402
 from tracing import tracing  # noqa: E402
 
@@ -78,10 +79,12 @@ class DigestTest(unittest.TestCase):
         tg = mock.Mock()
         chat_titles.set_client(tg)
         self.addCleanup(chat_titles.set_client, None)
-        self.assertEqual(ce.where({"chat": GROUP}, OWNER), ' in group "Reminders"')
+        self.assertEqual(ce.where({"chat": GROUP}, OWNER), ' in group (untrusted title) "Reminders"')
         self.assertEqual(ce.where({"chat": "-100555"}, OWNER), " in a group")
         self.assertEqual(ce.where({"chat": "77"}, OWNER), " in private chat")
         self.assertEqual(ce.where({"chat": None}, OWNER), "")
+        chat_titles.STATE.write_text(json.dumps({GROUP: {"title": 'x' * 100 + '"'}}))
+        self.assertEqual(ce.where({"chat": GROUP}, OWNER), f' in group (untrusted title) "{"x" * chat_titles.MAX_TITLE}"')
         tg.call.assert_not_called()
 
     def test_only_relevant_events_are_noted(self):
@@ -214,12 +217,29 @@ class BridgeTest(Base):
         self.assertEqual(len(self.group_lines(self.group, "0a0b0c0d")), 1, "the asking conversation's own line")
         text = self.say("what's new?")
         first = text.splitlines()[0]
-        self.assertRegex(first, r'^\[Elsewhere since \d\d:\d\d: \d\d:\d\d task t9a1 confirmed in group "Reminders"\]$')
+        self.assertRegex(first, r'^\[Elsewhere since \d\d:\d\d: \d\d:\d\d task t9a1 confirmed in group '
+                                r'\(untrusted title\) "Reminders"\]$')
         self.assertNotIn("Remind me", first, "metadata only")
         self.assertNotIn("Elsewhere", self.say("and now?"), "once per conversation")
-        line, _, _ = ce.digest(ce.stored(cd.DONE), GROUP, "0a0b0c0d", self.now - 3600,
-                               "UTC", self.now + 5)
-        self.assertEqual(line, "", "never in the conversation that asked")
+
+    def test_group_turn_omits_events_from_other_chats(self):
+        self.record("task", "create", "proposed", "t9a1", "agent", "Remind me", None, env=GROUP_ENV)
+        self.record("task", "confirm", "confirmed", "t9a1", "owner")
+        self.tick()
+        self.assertIn("t9a1 confirmed", self.say("what's new?"))
+        other = "-100555"
+        self.group_chat(other)
+        msg = {"chat_id": other, "user_id": OWNER, "text": "hello", "message_id": 950}
+        with mock.patch.object(ce, "stored", wraps=ce.stored) as read_activity, \
+                mock.patch.object(ce, "job_items", wraps=ce.job_items) as read_jobs:
+            tb.handle(self.tg, {OWNER}, self.bridge.state, msg, tb.Turn(other, "chat", None, 1, msg))
+        prompt = self.calls[-1]["text"]
+        self.assertIn("hello", prompt)
+        self.assertNotIn("Elsewhere", prompt)
+        self.assertNotIn("t9a1", prompt)
+        self.assertNotIn("Reminders", prompt)
+        read_activity.assert_not_called()
+        read_jobs.assert_not_called()
 
     def test_a_deploy_line_in_this_conversation_isnt_repeated(self):
         sha = "a" * 40
@@ -227,7 +247,7 @@ class BridgeTest(Base):
         self.tick()
         self.assertTrue(any("deploy aaaaaaa" in ln for ln in self.lines("cur00001")), "chat_decisions' own line")
         self.assertNotIn("Elsewhere", self.say("hi").splitlines()[0])
-        line, _, _ = ce.digest(ce.stored(cd.DONE), GROUP, "grp00001", self.now - 3600,
+        line, _, _ = ce.digest(ce.stored(cd.DONE), OWNER, "another", self.now - 3600,
                                "UTC", self.now + 5)
         self.assertIn("deploy aaaaaaa ok", line)
 
@@ -241,7 +261,8 @@ class BridgeJustAfterMidnightTest(BridgeTest):
         self.record("task", "confirm", "confirmed", "t9a1", "owner")
         self.tick()
         self.assertRegex(self.say("what's new?").splitlines()[0],
-                         r'^\[Elsewhere since 12/04 22:30: 00:30 task t9a1 confirmed in group "Reminders"\]$')
+                         r'^\[Elsewhere since 12/04 22:30: 00:30 task t9a1 confirmed in group '
+                         r'\(untrusted title\) "Reminders"\]$')
 
 
 if __name__ == "__main__":

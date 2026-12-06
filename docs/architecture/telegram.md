@@ -310,12 +310,12 @@ flowchart LR
 
 ### What happened elsewhere
 
-A chat turn also learns, in one background line, what happened in the owner's OTHER chats and conversations
+In the owner's private chat, a turn gets one background line about other chats and conversations
 since this conversation's last turn (`host/lib/chat/chat_elsewhere.py`). It's the first line of the turn's
 prompt, so it sits right under `[Now: …]` and `[Chat: …]`:
 
 ```
-[Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group "Reminders" · +2 more]
+[Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
 ```
 
 - **What counts** (`RELEVANT`, a constant): task created / confirmed / moved / cancelled, follow-up set /
@@ -323,8 +323,8 @@ prompt, so it sits right under `[Now: …]` and `[Chat: …]`:
   repo created, ra-app request approved; plus dev jobs queued / done / failed. No pure reads, no refusals.
 - **Not repeated here:** a request made in this conversation (its decision lines say it) and anything
   `chat_decisions` put in this conversation as a line (e.g. a deploy result in the owner's current one).
-- **Metadata only:** a source word, an id, an outcome, a PR number, the chat ("private chat", a group's cached
-  title from `chat_titles`, "here (another conversation)"). Never a subject, title, prompt or message text.
+- Each item shows a source, ID, outcome, PR number when available and where it happened. Cached group titles
+  are quoted, capped at 64 characters and marked as untrusted.
 - **Where it comes from, fast:** no S3 read of its own. `chat_decisions` already reads both halves of the
   activity log (and gets the pushes, plus a turn's catch-up) and hands every new event to `chat_elsewhere.note()`,
   which keeps a small digest (300 items, 24 h) in `decisions.json`. The turn only reads that file (written

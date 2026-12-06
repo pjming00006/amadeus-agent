@@ -114,6 +114,15 @@ class SpoolTest(Base):
         for bad in (dict(good, email="../x"), dict(good, notice="other"), dict(good, v=2), "junk"):
             self.assertIsNone(mail_turns.notice_text(json.dumps(bad) if isinstance(bad, dict) else bad), bad)
 
+    def test_peer_dropped_notice_uses_fixed_scope_and_replay_reasons(self):
+        for code, reason in (("scope", "freshness or signed header check failed"),
+                             ("replay", "email already received")):
+            payload = {"v": 1, "notice": "dropped", "code": code, "received": NOW,
+                       "sender": "desk@secretary.example", "reason": "sender-controlled text"}
+            text = mail_turns.notice_text(json.dumps(payload), "America/Los_Angeles")
+            self.assertIn(f" · {reason} · desk@secretary.example (unverified)", text)
+            self.assertNotIn(payload["reason"], text)
+
 
 class BridgeTest(Base):
     def setUp(self):

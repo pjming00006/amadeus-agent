@@ -195,11 +195,13 @@ and owner Cc. Hosts without that entry use the first send allowlist address.
 
 With a peer configured, the timer scans inbox pages and saves its place. The exact From
 address picks the candidate rule. Gmail's topmost authentication results must report DKIM
-pass for the peer's configured signing domain in both metadata and raw headers. The owner's
-existing DKIM or aligned DMARC verification and the stricter signed-header checks for owner
-instructions still apply. An issue tag identifies a thread only after sender verification.
-When Gmail omits the signing domain, its reported signature prefix must identify exactly
-one signature across all domains before ra-mail checks the domain.
+pass for the peer's configured signing domain in both metadata and raw headers. The reported
+signature prefix must identify one signature covering From, Date, To and Message-ID. The bot
+must appear in signed To or Cc, and the signed Date must be within 15 minutes of Gmail's receipt
+time. The archive records a hash tied to the verified peer address, signing domain and signed
+Message-ID before creating a card. A failed scope check or a second delivery from that peer
+under a different Gmail ID is dropped with a fixed reason.
+Thread selection and reply matching run after these checks.
 
 A verified peer can produce a **New Conversation / Later / Ignore** card (shown as **Process**
 before the rename; that label is still accepted), be archived, or be dropped
@@ -207,7 +209,8 @@ according to its rule. **New Conversation** requires a Lambda-signed owner tap b
 preview and request. Root checks the current rule, off switch and thread pause again before
 spooling the turn. The agent reads the peer's email as untrusted data. The daily budget
 limits how many cards are issued. Eligible archived messages get the next slots before new
-arrivals. Paused threads stay queued while other threads can proceed. A stable Gmail message
+arrivals. Deferred mail from before scope and replay checks remains in the archive.
+Paused threads stay queued while other threads can proceed. A stable Gmail message
 ID keeps archive and card retries from creating another request.
 
 Reports for dropped messages contain the time, a fixed reason and the claimed sender marked
