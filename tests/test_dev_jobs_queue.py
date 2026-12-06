@@ -2,6 +2,7 @@
 before other queued jobs, oldest first within each group; the running job is never interrupted; /jobs, the
 agent-dev start line and the Sync tap answer show that order."""
 
+import json
 import os
 import pathlib
 import shutil
@@ -220,6 +221,38 @@ class QueueTraceTest(unittest.TestCase):
             self.assertFalse(dev_jobs.root_checked(dict(bad, id="../x"), None, "42"))
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("error", "root_unavailable", {"job_id": "other"}))
+
+    def test_worker_refuses_malformed_ids_once_and_starts_the_next_job(self):
+        invalid = job("not a job id", "queued", "2026-12-02T03:00:00Z", trace_id="t_adc000000000000d")
+        mismatch = job("absent", "queued", "2026-12-02T03:01:00Z", trace_id="t_adc000000000000e")
+        valid = job("good01", "queued", "2026-12-02T03:02:00Z", trace_id="t_adc000000000000f")
+        for filename, record in (("bad001.json", invalid), ("bad002.json", mismatch)):
+            (dev_jobs.JOBS_DIR / filename).write_text(json.dumps(record))
+        dev_jobs.queue_job(valid)
+        support.ROOT_CALLS.clear()
+        root_checked = dev_jobs.root_checked
+
+        def check(record, tg, chat):
+            self.assertEqual(record["id"], valid["id"])
+            return root_checked(record, tg, chat)
+
+        with (
+            mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),
+            mock.patch.object(dev_jobs, "code_hash", return_value="same"),
+            mock.patch.object(dev_jobs.leases, "mem_available_mb", return_value=4096),
+            mock.patch.object(dev_jobs.time, "sleep", side_effect=[None, Stop]),
+            mock.patch.object(dev_jobs, "root_checked", side_effect=check),
+            mock.patch.object(dev_jobs, "spawn") as spawn,
+            self.assertRaises(Stop),
+        ):
+            dev_jobs.main()
+        started = dev_jobs.load_job(valid["id"])
+        self.assertEqual(started["status"], "running")
+        spawn.assert_called_once_with(started, None, None)
+        self.assertEqual(support.ROOT_CALLS, [("check_job", valid["trace_id"])])
+        for record in (invalid, mismatch):
+            (ev,) = [e for e in support.agent_actions("dev_job.start") if e["trace_id"] == record["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("refused", "invalid_queue_id", {}))
 
     def test_root_check_failure_does_not_overwrite_concurrent_cancellation(self):
         queued = job("can004", "queued", "", trace_id="t_adc000000000000b")
