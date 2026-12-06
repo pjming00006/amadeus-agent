@@ -252,6 +252,8 @@ def main():
     kind = turn_record.current()
     if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
             and a.action not in ("list", "chats"):
+        if kind == "unknown" and turn_record.sandboxed():
+            return refuse(a.action, turn_record.SANDBOXED.format(cmd="agent-tasks"), "sandboxed")
         return refuse(a.action, NO_JOBFAIL, "read_only")
     if a.action == "move" and (kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup"):
         return refuse(a.action, NO_MOVE_IN_FOLLOWUP, "followup")

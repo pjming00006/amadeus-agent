@@ -105,8 +105,8 @@ gets a fresh sandbox (`scripts/llm-eval/evalbox.py`):
   are linked into the stub dir, and `claude` always gets `--strict-mcp-config`.
 - **No real sudo at all:** provider_chat runs under `setpriv --no-new-privs`, so the setuid `sudo` can't gain
   root, whatever path the agent types; the root tools (ra-email, ra-drive, ra-calendar, ra-gpu, …) are unreachable.
-  The stub `sudo` is a plain script and still works. Codex's own exec-policy rule still runs `sudo ra-*` outside
-  its sandbox, where it resolves to the stub.
+  The stub `sudo` is a plain script and still works. Codex's own exec-policy rule still runs `sudo ra-*` (and a
+  plain `agent-tasks`, `agent-dev`, `activity`) outside its sandbox, where they resolve to the stubs.
 - **No cloud credentials:** `AWS_EC2_METADATA_DISABLED=true` and empty AWS config files, so even the real
   `agent-tasks` or `tg-send` reached by an absolute path can't reach the Lambda, SSM or Telegram. No `RA_CHAT_ID`,
   `RA_USER_ID` or `RA_CONV_ID`, so nothing can address a chat.

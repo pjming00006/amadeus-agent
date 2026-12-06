@@ -404,7 +404,10 @@ record:
   (`setsid`, `nohup`, its parent gone) still counts, for both kinds. Everything still under the bridge is matched
   by ancestry only: the bridge's own calls (owner-tap relays, task-failure emails) and a concurrent turn next to a
   follow-up's run don't count as the turn (a read-only turn runs alone, `Bridge.pick`). Records dir or file not
-  root's, a symlink or writable by others: the tools refuse to act (fail closed).
+  root's, a symlink or writable by others: the tools refuse to act (fail closed). Inside Codex's sandbox (a user
+  + PID namespace) root's files show as uid 65534 and `/proc` stops at the sandbox, so this check always fails
+  there; Codex's exec-policy rule runs a plain `agent-tasks` / `agent-dev` outside it ([host](host.md)), and a
+  refusal from inside one says "can't verify the turn kind inside a sandbox" (trace reason `sandboxed`).
 - **Detached processes.** Root signs nothing (`ra-turn sign`, trace reason `detached`) for a process in
   `remote-agent-chat.service` that isn't under the bridge's `MainPID` (`turn.detached()`; an unknown `MainPID`
   counts as detached), turn or no turn. And after every turn the bridge kills the agent user's processes in its

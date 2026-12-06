@@ -82,12 +82,19 @@ What `workspace-write` allows (from Codex's sandbox rules; re-check after codex 
 - **sudo:** bwrap sets `no_new_privs`, so `sudo` fails inside the sandbox ("no new privileges" flag). The
   provider writes the exec-policy rule `rules/remote-agent.rules` in the account dir (`~/.codex` or `~/.codex-alt`; `codex_ensure_rules`, on install
   and at the start of every `provider_chat`): `prefix_rule(pattern=["sudo", ["ra-email", "ra-mail",
-  "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-sleep", "ra-turn"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
+  "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-gpu", "ra-sleep", "ra-turn"]], decision="allow")`, so exactly those commands run outside the sandbox. It grants nothing
   sudoers doesn't (agentctl `ROOT_TOOLS`, kept in sync, test-checked): chats and codex dev agents get what
   Claude chats have. Read-only runs (dev-job reviewers, `RA_READONLY=1`) pass `--ignore-rules`, so a reviewer
   reading an untrusted diff can't use sudo at all (the Claude reviewer's tool allowlist has none). Only a single
   plain command matches: pipelines and `&&`/`;` chains stay sandboxed and fail, hence `ra-email --body-file`,
   `ra-app put-file NAME --file PATH` and the "one plain command" rule in `lib/prompts/agent-tasks.md`.
+- **Also outside the sandbox** (same rule file, plain command only): `ra-sandbox` (its own bwrap, which can't
+  nest), and `agent-tasks`, `agent-dev` and `activity`. Those three check root-owned state: the turn records
+  (`ra_common/turn.py`, `/proc` ancestry and cgroups) and the activity log's host files. The sandbox's user + PID
+  namespaces show root's files as uid 65534 and hide the real pids, so inside it every `agent-tasks create` and
+  `agent-dev start` was refused as read-only and `activity` dropped this host's half; `agent-tasks` and
+  `agent-dev` also run `sudo ra-turn sign`. Outside it a failed-job investigation turn is still refused (their
+  own check and root's `ra-turn sign`). Read-only runs (`--ignore-rules`) get none of this.
 - **Telegram chats** (`-C ~/workspace`): the clones are `~/workspace/<repo>`, so their `.git` is *not*
   top-level in the writable root: `git fetch`, `commit` and `push` with the deploy keys work.
 - **Dev jobs with `--agent codex`** (`-C` = the job's git worktree): the worktree's gitdir is protected and
