@@ -38,10 +38,10 @@ replies right away; you keep chatting while the job runs in `remote-agent-jobs.s
 it: `agent-dev start --repo NAME --continue 49` (a PR number, or an `agent/*` branch). The job works on that
 branch and starts with a review. With GitHub write credentials, it reuses or opens a PR before the review.
 Without credentials, continue by branch name to get a compare link and the local review result.
-`--task` defaults to the earlier job's task. You can continue the repo's own `agent/*` branches. If the branch
-conflicts with the default branch, the sync turn merges it in before the first review. The merge prompt
-requires a published approval for the current head of an open PR. `/jobs` shows a job continued by PR
-number as `continues #49`.
+`--task` defaults to the earlier job's task. You can continue the repo's own `agent/*` branches. A PR must
+target the repository's default branch. If the branch conflicts with the default branch, the sync turn
+merges it in before the first review. The merge prompt requires a published approval for the current head
+of an open PR that still targets the default branch. `/jobs` shows a job continued by PR number as `continues #49`.
 
 **PRs that start to conflict while they wait.** When `main` moves (you merge a PR on GitHub), another open
 `agent/*` PR may stop merging cleanly. The host checks the open `agent/*` PRs of a repo when GitHub tells it

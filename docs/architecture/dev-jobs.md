@@ -164,7 +164,8 @@ adds `Salvaged:` and the link. Salvage errors go to the job log and never replac
 worker resolves a PR number on GitHub (open, same repo, not a fork), refuses anything but an `agent/*`
 branch that is on origin (never the default branch), checks the branch out in the job's worktree (a local
 branch left by an earlier job is kept if it's ahead, and pushed). With GitHub write credentials it reuses the
-open PR or opens one with the task, existing commits and diff summary. If creation fails, the worker
+open PR targeting the default branch or opens one with the task, existing commits and diff summary.
+An existing PR targeting a different branch stops the job. If creation fails, the worker
 looks again for an open PR before reporting the error with a compare link and a retry command. Without
 credentials, continue by branch name to review with a compare link.
 
@@ -220,7 +221,9 @@ used the stale base, so the reviewer approved a PR that already conflicted in 6 
   `make validate`). Still not clean, or findings on the merge: the job ends `done` with verdict
   `needs attention`, the conflicting files and the reason (`⚠️ Job <id> needs attention`), never
   "Merge, then /deploy". Each GitHub review is attached to the commit checked out by the reviewer.
-  The merge prompt requires a published approval and an open PR whose current head matches that commit.
+  Before publishing, the worker checks that the PR is open and targets the default branch it reviewed
+  against. Before prompting to merge, it checks these again and verifies that the published approval
+  matches the current PR head. `dev_job.verify_pr` traces the result at each stage.
 
 **PR conflicts card** (`lib/devjobs/pr_sync.py`): for PRs that wait for the owner after their job. Motivation: a merge
 on GitHub wasn't seen until the next job ended or the bridge restarted, so PR #96 (2026-12-02) got no card.

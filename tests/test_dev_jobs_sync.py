@@ -254,7 +254,8 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.sh(self.clone, "switch", "--quiet", "main")
         self.sh(self.clone, "branch", "--quiet", "-D", self.BRANCH)
         self.pr = {"number": 49, "state": "open", "html_url": "https://github.com/owner/repo/pull/49",
-                   "head": {"ref": self.BRANCH, "repo": {"full_name": "owner/repo"}}, "body": "## Why\nx"}
+                   "head": {"ref": self.BRANCH, "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main"},
+                   "body": "## Why\nx"}
         FakeGitHub.prs = {49: self.pr}
 
     def test_continue_on_a_conflicting_branch_syncs_first(self):

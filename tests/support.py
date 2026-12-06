@@ -576,7 +576,7 @@ class FakeGitHub:
     def open_pr(self, head, base, title, body):
         self.calls.append(("open_pr", head, base, title, body))
         pr = {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7", "body": body, "state": "open",
-              "head": {"ref": head, "repo": {"full_name": self.repo}}}
+              "head": {"ref": head, "repo": {"full_name": self.repo}}, "base": {"ref": base}}
         self.created_prs[7] = pr
         return pr
 

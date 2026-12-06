@@ -57,6 +57,7 @@ class ReviewSteps:
         self.result = result
         self.update(review_published=False, review_commit=commit)
         if self.gh and self.pr_number:
+            self.verify_pr("publish")
             trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
                      "pr": self.pr_number}
             try:
@@ -70,16 +71,30 @@ class ReviewSteps:
             tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         return result
 
-    def verify_reviewed_pr(self):
-        """Check GitHub's current PR head after the final merge check and before the merge prompt."""
+    def verify_pr(self, stage, pr=None):
+        """Check the PR's target on reuse and before publication, and also its head before the merge prompt."""
+        number = self.pr_number
+        reason = None
         try:
-            pr = self.gh.get_pr(self.pr_number)
+            if pr is None:
+                pr = self.gh.get_pr(number)
         except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
-            self.fail(f"Could not verify PR #{self.pr_number} on GitHub. {str(e)[:300]}", reason="pr_lookup")
-        if pr.get("state") != "open":
-            self.fail(f"PR #{self.pr_number} closed during the job.", reason="pr_closed")
-        if pr.get("head", {}).get("sha") != self.job["review_commit"]:
-            self.fail(f"PR #{self.pr_number} has a new head. Run a review of the latest commit.", reason="pr_head_changed")
+            reason = "pr_lookup"
+            message = f"Could not verify PR #{number} on GitHub. {str(e)[:300]}"
+        else:
+            if pr.get("state") != "open":
+                reason = "pr_closed"
+                message = f"PR #{number} closed during the job."
+            elif (pr.get("base") or {}).get("ref") != self.base:
+                reason = "pr_base_mismatch"
+                message = f"PR #{number} must target {self.base}. Check the target branch before retrying."
+            elif stage == "final" and pr.get("head", {}).get("sha") != self.job["review_commit"]:
+                reason = "pr_head_changed"
+                message = f"PR #{number} has a new head. Run a review of the latest commit."
+        tracing.write_action("dev_job", "dev_job.verify_pr", "error" if reason else "ok", reason,
+                             self.job.get("trace_id"), job_id=self.job["id"], pr=number, stage=stage)
+        if reason:
+            self.fail(message, reason=reason)
 
 
 def format_review(rnd, result):
