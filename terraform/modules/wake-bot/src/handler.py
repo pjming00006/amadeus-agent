@@ -403,7 +403,7 @@ def handle_telegram(event, headers):
             return run(text, chat_id, user_id, msg.get("date"), update.get("update_id"))
         return run(text, chat_id, user_id)
     if where == BRIDGE:
-        return forward_command(chat_id, user_id, msg, text)
+        return forward_command(chat_id, user_id, msg, text, update.get("update_id"))
     if where == BRIDGE_IF_UP:
         return host_report(chat_id, user_id, msg, text)
     return telegram_reply(chat_id, UNKNOWN)
@@ -631,11 +631,11 @@ def origin_name(origin):
             or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
 
 
-def forward_to_chat(chat_id, user_id, msg, text, file=None):
+def forward_to_chat(chat_id, user_id, msg, text, file=None, **extra):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, HELP)
-    body = chat_body(chat_id, user_id, msg, text)
+    body = chat_body(chat_id, user_id, msg, text, **extra)
     if file:
         body["file"] = file
         if msg.get("media_group_id"):  # one photo of an album: the bridge merges them into one turn
@@ -689,19 +689,23 @@ def bridge_command_event(text, msg):
     return None
 
 
-def forward_command(chat_id, user_id, msg, text):
-    """Queue a bridge command and record changes when queued."""
+def forward_command(chat_id, user_id, msg, text, update_id=None):
+    """Queue a bridge command and record changes when queued. /mailchat carries Telegram's update id: the
+    bridge orders routing changes by (date, update id), as /peer does."""
+    extra = {}
     if command_name(text) == "mailchat":
         from email_approval import is_owner
         if not is_owner(user_id):
             activity.record("chat", "mailchat", "refused", actor=who(user_id), details={"reason": "not_owner"})
             return telegram_reply(chat_id, notice("⛔ Owner only"))
+        if type(update_id) is int:
+            extra["update_id"] = update_id
     event = bridge_command_event(text, msg)
     if not event or not CHAT_QUEUE_URL:
-        return forward_to_chat(chat_id, user_id, msg, text)
+        return forward_to_chat(chat_id, user_id, msg, text, **extra)
     action, outcome, rid, subject, details = event
     try:
-        reply = forward_to_chat(chat_id, user_id, msg, text)
+        reply = forward_to_chat(chat_id, user_id, msg, text, **extra)
     except Exception as e:
         activity.record("chat", action, "failed", rid, who(user_id), subject,
                         dict(details, reason=e.__class__.__name__))

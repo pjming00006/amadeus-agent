@@ -211,7 +211,9 @@ ID keeps archive and card retries from creating another request.
 
 Reports for dropped messages contain the time, a fixed reason and the claimed sender marked
 unverified. The first ten drops in the owner's day get individual lines, then the owner gets
-at most one cumulative update per hour. Mail from before peer registration is handled
+at most one cumulative update per hour. A message whose MIME can't be parsed is dropped the
+same way (reason `unreadable`), once: the scan goes on to the messages after it. Only Gmail
+trouble stops a run, and the rest waits for the next one. Mail from before peer registration is handled
 quietly. Owner mail with a verified instruction still turns as before. An owner email
 without an instruction gets an archive line when peer mode or a mail group is active.
 
@@ -222,7 +224,10 @@ of existing cards without changing GitHub permissions. Signed switch commands us
 message time and update ID to disambiguate commands sent in the same second.
 
 `/mailchat here` routes cards, notices and mail turns to a group with only the owner and
-the bot. Replies and proposals made during those turns inherit that chat. Delivery falls
+the bot. Replies and proposals made during those turns inherit that chat. `here` and `off`
+are ordered by Telegram's message time and update ID: a `here` still checking membership
+when a later `/mailchat off` arrives doesn't commit, and an older command arriving late is
+refused. Delivery falls
 back to the owner's private chat when the group cannot be used. A migrated group must pass
 the same membership check before receiving any mail content. Proposals made from
 other chats retain their existing approval routing.

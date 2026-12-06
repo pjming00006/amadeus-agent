@@ -142,6 +142,26 @@ class CorrespondentApprovalTest(EmailBase):
         self.assertTrue(os.path.exists(ra.draft_file(second[0])))
         self.assertEqual(len(self.google.sent()), 1)
 
+    def test_peer_send_counters_and_budget_notices_never_share_a_file(self):
+        """Peers "muse" and "notice-muse" together: muse's budget notice mustn't use up notice-muse's send
+        budget, and notice-muse's sends mustn't suppress muse's notice."""
+        muse = ra.correspondents.new_entry("muse", "peer", HOTEL, outbound=1)
+        other = ra.correspondents.new_entry("notice-muse", "peer", "desk@notice.example", outbound=1)
+        self.registry.entries = [muse, other]
+        now = int(time.time())
+        files = {b.name for b in (ra.peer_send_bucket(muse), ra.peer_send_bucket(other),
+                                  ra.peer_notice_bucket("muse"), ra.peer_notice_bucket("notice-muse"))}
+        self.assertEqual(len(files), 4)
+        with ra.Lock("email-pending"):
+            ra.peer_notice_bucket("muse").take(now)  # muse hit its budget: its one notice today
+            ra.reserve_peer_send({"to": [OWNER], "cc": [other.address]}, self.registry, [other], now)
+        self.assertEqual(len(ra.peer_send_bucket(other).recent(now)), 1, "notice-muse could still send")
+        self.assertEqual(len(ra.peer_notice_bucket("muse").recent(now)), 1, "muse's notice mark untouched")
+        self.assertEqual(ra.peer_notice_bucket("notice-muse").recent(now), [])
+        self.assertEqual(ra.peer_send_bucket(muse).recent(now), [])
+        with self.assertRaises(ra.PeerBudget):
+            ra.reserve_peer_send({"to": [OWNER], "cc": [other.address]}, self.registry, [other], now)
+
     def test_registered_owner_defaults_to_registry_and_old_allow_cannot_send_to_peer(self):
         previous = self.propose()
         self.registry.entries = [ra.correspondents.new_entry("owner", "owner", "new@example.com"),
