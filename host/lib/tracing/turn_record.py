@@ -2,7 +2,8 @@
 root sign what a turn asks for (ra_common/signed.py).
 
 started(p, kind): accounts.start_chat calls it right after provider_chat started (RA_TASK_KIND), before the
-bridge writes the prompt to its stdin; for the kinds in RECORDED it runs `sudo -n /usr/local/bin/ra-turn begin KIND PID`.
+bridge writes the prompt to its stdin; for the kinds in RECORDED it runs `sudo -n /usr/local/bin/ra-turn begin KIND PID`
+(+ CHAT/CONV/ACCOUNT/AGENT for a peer_mail turn that resumes a conversation: ra-email's peer delegations).
 A failure stops the turn before it saw anything (fail closed): a jobfail turn must be read-only, and a follow-up's
 run must not be able to set more follow-ups.
 
@@ -47,11 +48,20 @@ CGROUP_FS = "/sys/fs/cgroup"
 STRAY_PASSES = 5  # a stray that keeps forking gets this many SIGKILL rounds
 
 
-def record(kind, pid, run=None):
-    """Record provider_chat process `pid` as a `kind` turn. -> None, or why it couldn't."""
+def origin_arg(env):
+    """"CHAT/CONV/ACCOUNT/AGENT" for `ra-turn begin` from a turn's environment (the bridge set it), or None when
+    the turn has no conversation yet (a fresh one) or a field isn't well-formed."""
+    parts = [str((env or {}).get(k) or "") for k in ("RA_CHAT_ID", "RA_CONV_ID", "RA_ACCOUNT", "RA_AGENT")]
+    text = "/".join(parts)
+    return text if turn.ORIGIN.fullmatch(text) else None
+
+
+def record(kind, pid, run=None, origin=None):
+    """Record provider_chat process `pid` as a `kind` turn (origin: its conversation, ORIGIN_KINDS only).
+    -> None, or why it couldn't."""
+    argv = ["sudo", "-n", RA_TURN, "begin", kind, str(pid)] + ([origin] if origin and kind in turn.ORIGIN_KINDS else [])
     try:
-        p = (run or subprocess.run)(["sudo", "-n", RA_TURN, "begin", kind, str(pid)], capture_output=True, text=True,
-                                    timeout=TIMEOUT)
+        p = (run or subprocess.run)(argv, capture_output=True, text=True, timeout=TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"ra-turn didn't run ({e.__class__.__name__})"
     if p.returncode != 0:
@@ -59,12 +69,13 @@ def record(kind, pid, run=None):
     return None
 
 
-def started(p, kind, kill_wait=10, run=None):
+def started(p, kind, kill_wait=10, run=None, env=None):
     """provider_chat process p just started a `kind` turn (nothing written to its stdin yet): record it when it's a
-    RECORDED kind. -> None, or the error reply when it couldn't be recorded (p is stopped then)."""
+    RECORDED kind (env: the turn's environment, for a peer_mail turn's conversation). -> None, or the error reply
+    when it couldn't be recorded (p is stopped then)."""
     if kind not in RECORDED:
         return None
-    problem = record(kind, p.pid, run)
+    problem = record(kind, p.pid, run, origin_arg(env) if kind in turn.ORIGIN_KINDS else None)
     if not problem:
         return None
     chat_turn.kill_group(p)

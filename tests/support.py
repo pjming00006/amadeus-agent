@@ -67,7 +67,7 @@ sys.modules.setdefault("ra_common.sandbox_net", _sandbox_net)
 ra_common.sandbox_net = _sandbox_net
 
 for _var in ("RA_ACCOUNT", "RA_ACCOUNT_DIR", "RA_PERSONAL_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "RA_TRACE_ID",
-             "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND"):
+             "RA_CHAT_ID", "RA_CONV_ID", "RA_TASK_KIND", "RA_AGENT"):
     os.environ.pop(_var, None)
 
 # Run by a dev job's agent (make validate), the tests inherit its CLI guard (lib/devjobs/dev_jobs.py
@@ -91,6 +91,14 @@ atexit.register(shutil.rmtree, ACTIVITY, True)
 ra_common.activity.ACTIVITY_DIR = os.path.join(ACTIVITY, "host")
 ra_common.activity.ACTIVITY_OWNER = os.geteuid()  # the reader trusts files the tests write
 
+# The mail correspondent registry (ra_common.correspondents): a dir that doesn't exist, never the host's own
+# /srv/agent/mail-rules (tests that need rules point it, or a tool's RULES_DIR, at their own).
+import ra_common.correspondents  # noqa: E402
+
+RULES = tempfile.mkdtemp(prefix="ra-rules-")
+atexit.register(shutil.rmtree, RULES, True)
+ra_common.correspondents.RULES_DIR = os.path.join(RULES, "none")
+
 # Root's turn records (ra_common.turn): a throwaway dir that doesn't exist yet, so no test sees a live record of
 # the host (e.g. `make validate` from inside a read-only turn). The bridge's `sudo ra-turn begin` is recorded here.
 import ra_common.turn  # noqa: E402
@@ -103,10 +111,10 @@ TURN_RECORDS = []  # (kind, pid) the code under test asked root to record
 _real_record = turn_record.record
 
 
-def _record(kind, pid, run=None):
+def _record(kind, pid, run=None, origin=None):
     if run is not None:
-        return _real_record(kind, pid, run)
-    TURN_RECORDS.append((kind, pid))
+        return _real_record(kind, pid, run, origin)
+    TURN_RECORDS.append((kind, pid) if origin is None else (kind, pid, origin))
     return None
 
 
