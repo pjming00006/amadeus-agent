@@ -205,10 +205,10 @@ class SyncInJobTest(MainMoves, GitJobTest):
                       [merge_main(), "merged"], REVIEW_APPROVE]
         comment = FakeGitHub.comment
 
-        def publish(gh, number, body):
+        def publish(gh, number, body, *, commit_id=None):
             if "merge resolution: ✅ Approve" in body:
                 raise RuntimeError("502 publishing merge review")
-            return comment(gh, number, body)
+            return comment(gh, number, body, commit_id=commit_id)
 
         with mock.patch.object(FakeGitHub, "comment", publish):
             job = self.run_job()

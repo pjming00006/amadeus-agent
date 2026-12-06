@@ -211,8 +211,9 @@ class ContinueSteps:
     def checkout_continued(self, repo_dir, gh, base, dev_dir):
         """A continued job's worktree on the existing branch (job["continues"]); returns (branch, open PR or None).
         Refuses anything but an agent/* branch of this repo that is on origin."""
-        cont = dict(self.job["continues"])
+        cont = self.job["continues"]  # Retry verifies this against the signed queue record.
         pr = None
+        branch = cont.get("branch")
         if cont.get("pr"):
             if not gh:
                 self.fail(f"can't look up PR #{cont['pr']} without a GitHub identity; "
@@ -222,13 +223,11 @@ class ContinueSteps:
                 self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
             if (pr.get("head", {}).get("repo") or {}).get("full_name") != gh.repo:
                 self.fail(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
-            cont["branch"] = pr["head"]["ref"]
-        branch = cont["branch"]
+            branch = pr["head"]["ref"]
         try:
             check_job_branch(branch, base)
         except ValueError as e:
             self.fail(str(e))
-        self.update(continues=cont)
         remote = f"refs/remotes/origin/{branch}"
         if not self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False):
             self.fail(f"branch {branch} isn't on origin")
