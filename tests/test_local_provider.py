@@ -5,6 +5,7 @@ decisions, settings, accounts and memory, /usage, and the bridge's automatic fal
 Nothing talks to a real model, gateway, GPU box, AWS or Telegram.
 """
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import types
 import tomllib
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +47,13 @@ gc = load_gateway_config()
 BASE = "http://127.0.0.1:39200/v1"
 
 
+def load_local_mcp():
+    spec = importlib.util.spec_from_file_location("local_mcp", LOCAL / "mcp.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 class GatewayConfigTest(unittest.TestCase):
     def test_new_file_has_the_responses_provider(self):
         text = gc.render("", BASE)
@@ -71,11 +80,54 @@ class GatewayConfigTest(unittest.TestCase):
                          "http://127.0.0.1:39300/v1")
         self.assertEqual(moved.count(gc.MARK), 1)
 
-    def test_our_table_in_the_middle_is_moved_to_the_end(self):
+    def test_our_table_in_the_middle_stays_there(self):
         old = gc.render("", BASE) + '\n[mcp_servers.a]\nurl = "u"\n'
-        new = gc.render(old, BASE)
+        self.assertEqual(gc.render(old, BASE), old)  # no churn with the MCP sync's order
+        new = gc.render(old, BASE.replace("39200", "39300"))
         self.assertEqual(tomllib.loads(new)["mcp_servers"]["a"], {"url": "u"})
-        self.assertTrue(new.rstrip().endswith("stream_max_retries = 1"))
+        self.assertTrue(new.startswith(gc.MARK))
+        self.assertTrue(new.rstrip().endswith('url = "u"'))
+
+    def test_own_table_without_its_marker_is_recognised(self):
+        # An older MCP sync dropped the marker: the table is still ours (by its name), replaced in place of
+        # a second copy; a file that already has two copies (TOML error) is repaired to one.
+        ours = gc.render("", BASE).split("\n", 1)[1]  # without the marker line
+        old = 'model = "x"\n\n' + ours + '\n[mcp_servers.a]\nurl = "u"\n'
+        new = gc.render(old, BASE.replace("39200", "39300"))
+        self.assertEqual(new.count("[model_providers.ra-gateway]"), 1)
+        parsed = tomllib.loads(new)
+        self.assertEqual(parsed["model_providers"]["ra-gateway"]["base_url"], "http://127.0.0.1:39300/v1")
+        self.assertEqual((parsed["model"], parsed["mcp_servers"]["a"]), ("x", {"url": "u"}))
+        broken = old + "\n" + gc.table(BASE) + "\n"
+        with self.assertRaises(tomllib.TOMLDecodeError):
+            tomllib.loads(broken)
+        fixed = gc.render(broken, BASE)
+        self.assertEqual(fixed.count("[model_providers.ra-gateway]"), 1)
+        self.assertEqual(tomllib.loads(fixed)["mcp_servers"]["a"], {"url": "u"})
+
+    def test_mcp_sync_and_gateway_config_take_turns(self):
+        # Every deploy: agentctl's MCP sync rewrites config.toml, then provider_chat writes the gateway table.
+        # Sync -> gateway -> sync (servers changed) -> gateway -> sync: valid TOML with one gateway table.
+        mod = load_local_mcp()
+        store = {"text": ""}
+        ctx = types.SimpleNamespace(account="main", account_dir=pathlib.Path("/x"), log=lambda m: None,
+                                    read_text=lambda p: store["text"], write_text=lambda p, t: store.update(text=t))
+
+        def servers(*names, allow=("a",)):
+            return [{"name": n, "url": f"http://127.0.0.1:{39100 + i}/mcp", "allow": list(allow), "deny": [],
+                     "startup_timeout_sec": None, "headers": {}} for i, n in enumerate(names)]
+
+        state = mod.sync(ctx, servers("browser", "nitan"), {})
+        for step, wanted in enumerate((servers("browser", "nitan", allow=("a", "b")), servers("browser"))):
+            store["text"] = gc.render(store["text"], BASE)
+            state = mod.sync(ctx, wanted, state)
+            with self.subTest(step=step):
+                parsed = tomllib.loads(store["text"])
+                self.assertEqual(store["text"].count("[model_providers.ra-gateway]"), 1)
+                self.assertIn(gc.MARK + "\n[model_providers.ra-gateway]", store["text"])
+                self.assertEqual(sorted(parsed["mcp_servers"]), sorted(s["name"] for s in wanted))
+                self.assertEqual(parsed["model_providers"]["ra-gateway"], gc.provider(BASE))
+                self.assertEqual(gc.render(store["text"], BASE), store["text"])  # nothing left to fix
 
     def test_refusals(self):
         with self.assertRaises(gc.ConfigError):
