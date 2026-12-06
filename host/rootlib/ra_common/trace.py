@@ -81,10 +81,10 @@ def trace_reason(error):
     return next((code for code, pat in TRACE_REASONS if re.search(pat, text)), type(error).__name__.lower())
 
 
-def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=None):
+def trace_write(tool, code=0, error=None, *, action=None, outcome=None, reason=None, meta=None, trace_id=None):
     """Append this run's action event (if one was noted). code: the exit code. Never raises."""
     try:
-        event_data = TRACE if action is None else {"action": action, "outcome": outcome, "meta": meta}
+        event_data = TRACE if action is None else {"action": action, "outcome": outcome, "reason": reason, "meta": meta}
         if not event_data.get("action"):
             return
         outcome = event_data.get("outcome") or "ok"
@@ -97,7 +97,8 @@ def trace_write(tool, code=0, error=None, *, action=None, outcome=None, meta=Non
         except Exception:  # noqa: BLE001
             now = datetime.datetime.now().astimezone()
         event = {"v": 1, "ts": now.isoformat(timespec="milliseconds"),
-                 "trace_id": current_trace_id(), "type": "action", "writer": "root",
+                 "trace_id": valid_trace_id(trace_id) if trace_id is not None else current_trace_id(),
+                 "type": "action", "writer": "root",
                  "tool": tool, "action": event_data["action"], "outcome": outcome, "reason": reason,
                  "meta": event_data.get("meta") or {}}
         line = (json.dumps(event, ensure_ascii=True, separators=(",", ":"), default=str) + "\n").encode()

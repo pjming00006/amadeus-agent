@@ -1125,6 +1125,39 @@ cmd_serve() {
 idle_minutes() { jq -r '.idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
 task_idle_minutes() { jq -r '.task_idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
 
+idle_stop_event() {
+  python3 -I - "$@" <<'PY' || true
+import sys
+sys.path.insert(0, "/usr/local/lib/remote-agent")
+from ra_common import activity, trace
+
+trace_id, reason, phase = sys.argv[1:]
+failed = phase == "failed"
+details = {"reason": reason, "phase": phase, "trace_id": trace_id}
+if failed:
+    details["reason"] = "poweroff_failed"
+    details["trigger"] = reason
+activity.record("power", "sleep", "failed" if failed else "started", trace_id, "system",
+                details=details, tool="agentctl")
+trace.trace_write("agentctl", action="power.idle_stop", outcome="error" if failed else "ok",
+                  reason=details["reason"], meta={"phase": phase, "trigger": reason}, trace_id=trace_id)
+PY
+}
+
+idle_poweroff() {
+  local trigger=$1 uuid rc
+  read -r uuid </proc/sys/kernel/random/uuid || uuid=
+  local trace_id=${uuid:+t_${uuid//-/}}
+  idle_stop_event "$trace_id" "$trigger" requested
+  if systemctl poweroff; then
+    idle_stop_event "$trace_id" "$trigger" accepted
+  else
+    rc=$?
+    idle_stop_event "$trace_id" "$trigger" failed
+    return "$rc"
+  fi
+}
+
 cmd_idle_check() {
   need_root idle-check
   # Before the auto-stop check: deferred restarts must also run when auto-stop is off.
@@ -1169,7 +1202,7 @@ cmd_idle_check() {
   local idle=$(( (now - last) / 60 ))
   if [ "$idle" -ge "$minutes" ]; then
     log "idle for ${idle} min (limit ${minutes}); stopping the instance"
-    systemctl poweroff
+    idle_poweroff idle_timeout
     return
   fi
   local task_minutes verdict
@@ -1179,7 +1212,7 @@ cmd_idle_check() {
     if verdict=$(python3 -I "$RA_ROOT/lib/idle_stop.py" check --marker "$LAST_TURN" --now "$now" \
       --boot "$boot" --activity "$provider" --busy "$busy" --idle-minutes "$minutes" --task-minutes "$task_minutes"); then
       log "idle ${idle}/${minutes} min; $verdict; stopping the instance"
-      systemctl poweroff
+      idle_poweroff task_idle_timeout
       return
     fi
     log "idle ${idle}/${minutes} min; ${verdict:-task clock: error}"
