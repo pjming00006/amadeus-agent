@@ -79,7 +79,7 @@ class JobHarness(unittest.TestCase):
         if args[:1] == ("rev-list",):
             return "c1"
         if args == ("rev-parse", "HEAD"):
-            return next(self.heads)
+            return "review-head" if cwd.name == "review" else next(self.heads)
         if args[:2] == ("log", "--oneline"):
             return "c1 Add the thing"
         if args[:2] == ("diff", "--stat"):

@@ -524,7 +524,7 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
             if pr is None:
                 pr, created = self.continued_pr()
             if pr:
-                self.record_pr(pr, continues={**job["continues"], "pr": pr["number"]})
+                self.record_pr(pr)
                 summary = pr.get("body") or ""
                 if not job.get("sync") and not created:
                     last_comment = self.pr_last_comment(gh, self.pr_number)
@@ -601,9 +601,9 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         git(self.repo_dir, "worktree", "add", "--quiet", "--detach", str(self.review_dir), self.branch)
         share_venv(self.repo_dir, self.review_dir)
 
-    def record_pr(self, pr, **fields):
+    def record_pr(self, pr):
         self.pr_number = pr["number"]
-        self.update(pr_url=pr["html_url"], pr_number=self.pr_number, **fields)
+        self.update(pr_url=pr["html_url"], pr_number=self.pr_number)
 
     def pr_comment(self, number, body):
         """A comment on the job's PR that isn't a review (continue/salvage notes). Never fails the job."""
@@ -695,9 +695,11 @@ def run_job(job, tg, default_chat):
     try:
         verdict, result = runner.run()
         target = job.get("pr_url") or job.get("compare_url")
-        runner.update(status="done", finished=now_iso())
         published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
                               and job.get("review_published"))
+        if published_approval:
+            runner.verify_reviewed_pr()
+        runner.update(status="done", finished=now_iso())
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
                        if not job.get("pr_number") else "The review was not published to GitHub.")
         pr = f"PR #{job['pr_number']}" if job.get("pr_number") else "The branch"
@@ -742,6 +744,9 @@ def run_job(job, tg, default_chat):
         elif getattr(e, "reason", None) in ("pr_lookup", "pr_creation", "review_publication"):
             runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url") or job.get("compare_url")),
                         ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌")
+        elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed"):
+            runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")),
+                        ("Retry", continue_hint(job) if e.reason == "pr_head_changed" else None), emoji="❌")
         else:
             runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
     finally:

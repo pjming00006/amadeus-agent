@@ -89,6 +89,13 @@ class GitHubPrLookupTest(unittest.TestCase):
         self.assertEqual(gh.last_comment(49), "newer note")
         self.assertIsNone(self.gh({}).last_comment(49))
 
+    def test_review_post_includes_the_reviewed_commit(self):
+        gh = self.gh({})
+        with mock.patch.object(github_auth, "github_request") as request:
+            gh.comment(49, "Verdict", commit_id="reviewed-sha")
+        request.assert_called_once_with("POST", "/repos/owner/repo/pulls/49/reviews", "t",
+                                        {"event": "COMMENT", "body": "Verdict", "commit_id": "reviewed-sha"})
+
 
 if __name__ == "__main__":
     unittest.main()

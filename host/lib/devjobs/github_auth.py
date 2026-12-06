@@ -149,10 +149,13 @@ class GitHub:
     def update_pr_body(self, number, body):
         return self.call("PATCH", f"/pulls/{number}", {"body": body})
 
-    def comment(self, number, body):
+    def comment(self, number, body, *, commit_id=None):
         # A COMMENT review: GitHub doesn't let a PR's author approve or block their own PR, and the
         # identity posting the review (the App bot, or the owner with the PAT fallback) also opened it.
-        return self.call("POST", f"/pulls/{number}/reviews", {"event": "COMMENT", "body": body})
+        payload = {"event": "COMMENT", "body": body}
+        if commit_id is not None:
+            payload["commit_id"] = commit_id
+        return self.call("POST", f"/pulls/{number}/reviews", payload)
 
     def get_pr(self, number):
         return self.call("GET", f"/pulls/{int(number)}")
