@@ -54,8 +54,19 @@ class ReviewSteps:
     def post_review(self, rnd, result):
         """Keep a parsed review for salvage() and post it on the PR. -> the parsed review."""
         self.result = result
+        self.update(review_published=False)
         if self.gh and self.pr_number:
-            self.gh.comment(self.pr_number, format_review(rnd, result))
+            trace = {"trace_id": self.job.get("trace_id"), "job_id": self.job["id"], "round": str(rnd),
+                     "pr": self.pr_number}
+            try:
+                self.gh.comment(self.pr_number, format_review(rnd, result))
+            except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+                tracing.write_action("dev_job", "dev_job.publish_review", "error", "github_error", **trace)
+                where = "the merge review" if rnd == "merge" else f"review round {rnd}"
+                self.fail(f"Could not publish {where} to GitHub (PR #{self.pr_number}). {str(e)[:300]}",
+                          reason="review_publication")
+            self.update(review_published=True)
+            tracing.write_action("dev_job", "dev_job.publish_review", "ok", **trace)
         return result
 
 
