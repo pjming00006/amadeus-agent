@@ -46,17 +46,18 @@ flowchart LR
   session id goes in `X-Session`); another session gets "busy" until the first closes or idles 3 minutes. Then
   `/open`, `/read`, `/links`, `/click`, `/type`, `/screenshot`, `/close`, JSON in and out, at most 16 KB in.
 - **Caps and pacing.** 240 calls an hour, 40 page opens an hour, 12 per site an hour; at least 1.5 s (plus
-  jitter) between actions: the daemon waits, it doesn't refuse. Keys go one at a time (40-120 ms each); clicks
-  are a mouse move, press and release at the element's centre, sent to the tab through CDP (the owner's mouse
-  doesn't move). Chrome quits after 15 idle minutes; the next `/open` starts it again.
+  jitter) between actions. Keys go one at a time (40-120 ms each). Clicks use the element's centre for hit
+  testing and dispatch one DOM `click` to the verified hit. Sites that require trusted mouse input or separate
+  pointer down/up events may ignore it. Chrome quits after 15 idle minutes, and the next `/open` starts it again.
 - **Page rules** (on the Mac, where the page is): `web_rules` (shared with the host's browser) refuses
   non-public URLs, password, card, login, email and phone fields, card numbers (also split over calls), and buy,
   checkout, sign-in and sign-up controls. **Phase 1** adds: nothing that sends, submits, posts, replies, deletes,
   books, schedules, uploads or shares (by the control's words); no submit buttons except a search form's; no
   message boxes (textarea, rich text); no forms with more than 4 fields unless it's a search form.
-  Chrome's isolated world checks the selected node and its form. Before each mouse event, Chrome hit-tests
-  the point and the isolated world checks the actual control, including inside shadow roots. The hit must
-  be on the selected node or a descendant, and embedded frames are refused. Typing focuses the checked
+  Chrome hit-tests the point and the isolated world checks the actual control and its form, including inside
+  shadow roots. The hit must be on the selected node or a descendant. Embedded frames are refused. The
+  isolated world rechecks the hit and control details in the same call that dispatches the click. This leaves
+  no button press for pointer capture to redirect or for a refusal to interrupt. Typing focuses the checked
   field directly and verifies focus before each character and before Enter. Enter can only submit a search form.
   A redirect to a refused destination leaves a blank tab.
 - **Bot checks** (`web_rules.detect_block`: DataDome, Cloudflare, PerimeterX, CAPTCHAs, bare 403s) come back as
