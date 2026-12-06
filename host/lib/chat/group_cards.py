@@ -386,6 +386,8 @@ class GroupCards:
                     self.migrate(key, str(moved))
                 return "error", "send_failed"
         if not st.get("pinned") or st.get("repin"):
+            if st.pop("unpin_confirmed", False):
+                self.save()
             answer = pinned_card.pin(self.call, key, mid)
             if not pinned_card.ok(answer):
                 return self.api_failure(key, st, answer, "pin_failed")
@@ -436,19 +438,21 @@ class GroupCards:
         if st.get("settled") or not st.get("mid"):
             return "ok", "waiting_for_permission"
         mid = st["mid"]
-        unpinned = True
-        if st.get("pinned"):
+        # A lost pin response can leave the tracked message pinned in Telegram.
+        unpinned = st.get("unpin_confirmed", False)
+        if not unpinned:
             answer = pinned_card.unpin(self.call, key, mid)
             desc = pinned_card.description(answer)
-            unpinned = pinned_card.ok(answer) or pinned_card.gone(answer) or "message is not pinned" in desc
+            unpinned = (pinned_card.ok(answer) or pinned_card.gone(answer)
+                        or "message to unpin not found" in desc or "message is not pinned" in desc)
             if unpinned:
-                st["pinned"] = False
+                st.update(pinned=False, unpin_confirmed=True)
                 self.save()
         if st.get("paused_as") != text:
             answer = self.edit(key, mid, text)
             if not pinned_card.edit_ok(answer):
                 return self.api_failure(key, st, answer, "pause_failed")
-        st.update(pinned=not unpinned, settled=unpinned, paused_as=text, view="main", revision=None, digest=None)
+        st.update(settled=unpinned, paused_as=text, view="main", revision=None, digest=None)
         self.save()
         return ("ok", "paused") if unpinned else ("error", "unpin_failed")
 

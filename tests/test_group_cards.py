@@ -219,8 +219,40 @@ class GroupCardTest(unittest.TestCase):
         self.assertEqual(self.tg.pins[FIRST], {other})
         self.reload()
         self.assertFalse(self.card()["pinned"])
+        self.flush()
+        self.assertEqual(sum(m == "unpinChatMessage" for m, _ in self.tg.calls), 1)
         self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/overview on", "date": 21})
         self.assertEqual(self.tg.pins[FIRST], {mid, other})
+        self.assertEqual(list(self.tg.sent_cards), [(FIRST, mid)])
+
+    def test_overview_off_retries_unpin_after_pin_response_is_lost(self):
+        original = self.tg.call
+
+        def lose_pin_response(method, **params):
+            answer = original(method, **params)
+            return None if method == "pinChatMessage" else answer
+
+        with mock.patch.object(self.tg, "call", side_effect=lose_pin_response):
+            self.promote()
+        mid = self.card()["mid"]
+        other = mid + 10
+        self.tg.pins[FIRST].add(other)
+        self.assertEqual(self.tg.pins[FIRST], {mid, other})
+        self.reload()
+        self.assertFalse(self.card()["pinned"])
+
+        def lose_unpin_request(method, **params):
+            return None if method == "unpinChatMessage" else original(method, **params)
+
+        with mock.patch.object(self.tg, "call", side_effect=lose_unpin_request) as api:
+            self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/overview off", "date": 20})
+            api.assert_any_call("unpinChatMessage", chat_id=FIRST, message_id=mid)
+        self.assertFalse(self.card()["settled"])
+        self.reload()
+        self.flush()
+        self.assertTrue(self.card()["settled"])
+        self.assertFalse(self.card()["pinned"])
+        self.assertEqual(self.tg.pins[FIRST], {other})
         self.assertEqual(list(self.tg.sent_cards), [(FIRST, mid)])
 
     def test_existing_group_commands_and_normal_dispatch_leave_private_overview_alone(self):
