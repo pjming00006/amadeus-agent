@@ -313,6 +313,7 @@ def notice_text(text, tz="UTC"):
         sender = v.get("sender") or "unknown sender"
         reason = {"not_in_rules": "sender not in rules", "peer_off": "correspondent off",
                   "rule_drop": "receive rule drops mail", "too_large": "size limit",
+                  "scope": "freshness or signed header check failed", "replay": "email already received",
                   "unreadable": "couldn't be read"}.get(v.get("code"), "signature failed")
         return f"❌ Dropped · {when or 'time unavailable'} · {reason} · {sender} (unverified)"
     if kind == "more_dropped" and type(v.get("count")) is int:

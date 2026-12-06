@@ -852,7 +852,7 @@ def verify(headers, owner, signing_domain=None, who="the owner", require_dkim=Fa
             # In that case bind the result to the signature's d= rather than trusting i= alone.
             d = props.get("header.d")
             if not d:
-                d = (reported_signature_domain(headers, props.get("header.b")) if require_dkim
+                d = ((reported_signature(headers, props.get("header.b")) or {}).get("d", "").lower() if require_dkim
                      else props.get("header.i", "").rpartition("@")[2])
             if d == domain:
                 return True, f"dkim=pass d={d}"
@@ -882,6 +882,8 @@ REFUSALS = {
     "other": "not verified as the owner's",
     # Peer mode only (a correspondent entry with role peer exists): every inbox message is checked.
     "signature_failed": "the sender's signature didn't verify",
+    "scope": "the email needs a fresh signed Date, signed From, To and Message-ID, and the bot in signed To/Cc",
+    "replay": "the same signed Message-ID arrived before",
     "not_in_rules": "the sender isn't in the mail rules",
     "peer_off": "that correspondent is switched off (/peer on NAME)",
     "rule_drop": "the correspondent's rule says drop",
@@ -986,8 +988,8 @@ def dkim_tags(value):
     return tags
 
 
-def reported_signature_domain(headers, prefix):
-    """Resolve Gmail's signature prefix before trusting any signing domain."""
+def reported_signature(headers, prefix):
+    """Tags of the one signature matching Gmail's prefix, or None."""
     if not prefix:
         return None
     matches = []
@@ -998,28 +1000,27 @@ def reported_signature_domain(headers, prefix):
         if any(k.strip().lower() == "b" and re.sub(r"\s+", "", v).lower().startswith(prefix)
                for k, _, v in (tag.partition("=") for tag in unfold(value).split(";"))):
             matches.append(dkim_tags(value))
-    if len(matches) == 1 and matches[0]:
-        return matches[0].get("d", "").lower()
-    return None
+    return matches[0] if len(matches) == 1 else None
 
 
-def signed_headers(headers, owner):
-    """The h= names (lower-case) of the one owner-domain DKIM-Signature that Google's topmost
+def signed_headers(headers, domain):
+    """The h= names (lower-case) of the one DKIM-Signature for domain that Google's topmost
     Authentication-Results reported as dkim=pass (matched by its header.b prefix), or None: no such pass
     (a dmarc-only pass), or no single signature matches."""
-    domain = owner.rsplit("@", 1)[1]
     ar = next((v for k, v in headers if k.lower() == "authentication-results"), None)
     try:
-        _authserv, results = parse_auth_results(ar or "")
+        authserv, results = parse_auth_results(ar or "")
     except Malformed:
         return None
-    prefixes = [props.get("header.b", "") for method, result, props in results if method == "dkim"
-                and result == "pass" and (props.get("header.d") or props.get("header.i", "").rpartition("@")[2]) == domain]
-    if not prefixes:
+    if authserv != GOOGLE_MX:
         return None
-    sigs = [dkim_tags(v) for k, v in headers if k.lower() == "dkim-signature"]
-    match = [t for t in sigs if t and t.get("d", "").lower() == domain
-             and any(t.get("b", "").lower().startswith(p) for p in prefixes)]
+    prefixes = {props.get("header.b") for method, result, props in results if method == "dkim"
+                and result == "pass" and props.get("header.d", domain) == domain}
+    match = []
+    for prefix in prefixes:
+        tags = reported_signature(headers, prefix)
+        if tags and tags.get("d", "").lower() == domain and tags not in match:
+            match.append(tags)
     if len(match) != 1:
         return None
     return {h.lower() for h in match[0].get("h", "").split(":") if h}
@@ -1062,13 +1063,15 @@ def message_key(headers, signed):
     return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest() if value else None
 
 
-def check_scope(headers, received, owner, bot):
-    """Scope of a message verify() accepted (headers: the raw message's, in order; received: Gmail's
+def check_scope(headers, received, domain, bot, required=()):
+    """Scope of a verified message (headers: the raw message's, in order; received: Gmail's
     internalDate in epoch seconds; bot: the bot account's address). A header the signature covers must
     appear once: DKIM signs only the bottom one, so a second one could have been added on top."""
-    signed = signed_headers(headers, owner)
+    signed = signed_headers(headers, domain)
     if signed is None:
         return Scope("date_unsigned")
+    if not signed.issuperset(required):
+        return Scope("scope")
     sent = signed_date(headers, signed)
     if sent is None:
         return Scope("date_unsigned")
@@ -1779,7 +1782,7 @@ def cmd_list(show_all=False, limit=20):
                     refused.append((msg_id, not_verified(msg_id, why, raw_headers(msg), owner, meta)))
                     ignored += 1
                     continue
-                scope = check_scope(raw_headers(msg), received_at(meta, None), owner, gm.address())
+                scope = check_scope(raw_headers(msg), received_at(meta, None), owner.rsplit("@", 1)[1], gm.address())
                 fwd = scoped_forward(msg, replay_scope(scope, msg_id, msgids))[0]
                 sender = None if fwd.direct else fwd.sender
                 if fwd.no_turn:
@@ -1836,7 +1839,7 @@ def fetch_verified(gm, msg_id, owner, msgids=None, now=None, mine=None, meta=Non
     ok, why = verify(raw_headers(msg), owner)
     if not ok:
         raise not_verified(msg_id, why, raw_headers(msg), owner, meta)
-    scope = check_scope(raw_headers(msg), received_at(meta, None), owner, gm.address())
+    scope = check_scope(raw_headers(msg), received_at(meta, None), owner.rsplit("@", 1)[1], gm.address())
     if msgids is None:
         return meta, msg, why, replay_scope(scope, msg_id, load_msgids(int(time.time())))
     return meta, msg, why, replay_scope(scope, msg_id, msgids, now, remember=True)
@@ -2497,7 +2500,7 @@ def cmd_archive(now=None):
                     state["done"][msg_id] = now
                     continue
                 if route[0] == "peer":
-                    msg, why = fetch_peer(gm, msg_id, route[1], route[2])
+                    msg, why = fetch_peer(gm, msg_id, route[1], route[2], msgids, now)
                     entry = peer_archive_entry(msg_id, route[1], route[2], msg, why, ident[3], now)
                     with peers_lock():
                         fresh = load_peers()
@@ -2550,19 +2553,21 @@ def cmd_archive(now=None):
     finally:
         writer.abort()
     archived = list(result["done"]) + list(result["existing"])
+    noted = [entries[i] for i in result["done"] if entries[i]["meta"]["turn"] == "queued"]
+    if msgids != known:
+        try:
+            save_msgids(msgids)
+        except (OSError, Failed) as e:
+            error = error or Failed(f"couldn't write {path(MSGIDS_FILE)}, so no agent turn or new peer card this run: {e}")
+            noted = []
+            # Leave these Gmail IDs unread and unhandled for a retry. No card can precede its replay record.
+            archived = [i for i in archived if not entries[i].get("peer")]
     unread_failed = 0
     for msg_id in archived:
         try:
             gm.mark_read(msg_id)
         except Failed:
             unread_failed += 1
-    noted = [entries[i] for i in result["done"] if entries[i]["meta"]["turn"] == "queued"]
-    if msgids != known:
-        try:
-            save_msgids(msgids)
-        except (OSError, Failed) as e:  # unremembered, a copy could start another turn: none this run
-            error = error or Failed(f"couldn't write {path(MSGIDS_FILE)}, so no agent turn this run: {e}")
-            noted = []
     turn = None
     if noted:
         try:
@@ -2691,6 +2696,8 @@ MORE_EVERY = 3600
 CARDS_PER_RUN = 10                # carried-over cards shown per run (the rest the next run)
 NONCE = re.compile(r"[0-9a-f]{32}")
 DROP_REASONS = {"not_in_rules": "sender not in rules", "not_owner": "sender not in rules",
+                "scope": "freshness or signed header check failed",
+                "replay": "email already received",
                 "peer_off": "correspondent switched off", "rule_drop": "the rule says drop", "too_large": "too large",
                 "unreadable": "couldn't be read"}
 
@@ -2798,18 +2805,26 @@ def peer_route(gm, msg_id, reg, owner, peers, mine, rechecking=False):
     return "peer", entry, meta
 
 
-def fetch_peer(gm, msg_id, entry, meta):
-    """(the parsed message, verify's why) of a peer's message whose metadata verified: the size cap, then the
-    raw headers must verify against its rule too (NotVerified, a drop, otherwise)."""
+def fetch_peer(gm, msg_id, entry, meta, msgids, now):
+    """Return the parsed message and verification result after checking size, raw headers and replay scope."""
+    received = received_at(meta, None)
     size = meta.get("sizeEstimate")
     if not isinstance(size, int) or size > MAX_MESSAGE:
         log_event("refused", id=msg_id, reason="too large", rule=entry.name, code="too_large")
-        raise NotVerified(msg_id, "too_large", False, received_at(meta, None), entry.address, verified=True)
+        raise NotVerified(msg_id, "too_large", False, received, entry.address, verified=True)
     msg = parse_message(gm.raw(msg_id))
-    ok, why = verify_entry(raw_headers(msg), entry)
+    headers = raw_headers(msg)
+    ok, why = verify_entry(headers, entry)
     if not ok:
         log_event("refused", id=msg_id, reason=why, rule=entry.name, code="signature_failed")
-        raise NotVerified(msg_id, "signature_failed", False, received_at(meta, None), entry.address)
+        raise NotVerified(msg_id, "signature_failed", False, received, entry.address)
+    scope = check_scope(headers, received, entry.signing_domain, gm.address(), required=("from", "to"))
+    code = "scope" if scope.code or scope.bcc else None
+    if not code and replay_scope(scope, msg_id, msgids, now, remember=True).code:
+        code = "replay"
+    if code:
+        log_event("refused", id=msg_id, reason=drop_reason(code), rule=entry.name, code=code)
+        raise NotVerified(msg_id, code, False, received, entry.address, verified=True)
     return msg, why
 
 
