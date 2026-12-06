@@ -4,7 +4,7 @@ A short, human-readable introduction to this project: what it is, why it's inter
 about it. The [README](../README.md) is the operator's manual and [ARCHITECTURE.md](ARCHITECTURE.md) the
 full design; this page is the overview.
 
-*Numbers as of 2026-12-05.*
+*Numbers as of 2026-12-06.*
 
 ## In one sentence
 
@@ -37,6 +37,9 @@ the same agent to be:
 - **A browser that escalates when a site blocks bots**: headless Chromium first, then a full Chrome on a
   virtual display, then my home connection, and last a separate agent Chrome on my laptop that only works
   while I switch it on. A per-site memory remembers which level worked.
+- **Talking to other agents by email**: registered peers (an external AI secretary, say) can mail the bot.
+  Only mail Google verifies as theirs gets a card, I tap Process before the agent reads it, every reply
+  waits for my Send, and a thread pauses itself after six round trips a day so two agents can't loop.
 - **Background dev jobs**: "add X to repo Y" becomes a PR written by a dev agent and reviewed by a second
   agent, without blocking the chat. Two jobs run at once when the files they touch don't overlap. I review
   and merge.
@@ -68,8 +71,8 @@ flowchart LR
   when idle and the Lambda wakes it when a message or scheduled task arrives. Typical cost is single-digit
   dollars a month of AWS plus the Claude subscription.
 - **No inbound ports, no SSH**: the host only makes outbound connections; admin is through AWS SSM.
-- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 78k lines
-  of Python/shell/Terraform and ~2,350 tests.
+- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 81k lines
+  of Python/shell/Terraform and ~2,450 tests.
 
 ## Engineering highlights
 
@@ -96,13 +99,14 @@ API, say), so even approved code or a compromised dependency can't send data any
 ### 3. Agents building the system that runs them
 
 Most of this repo was written by agents through the dev-job loop: a dev agent makes the change on a branch,
-a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 13 days:
-**~400 commits, 150 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
+a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 14 days:
+**~425 commits, ~155 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
 became product owner and reviewer: deciding what to build, reviewing PRs, approving deploys.
 
 Things I had to build to make that work: automatic sync with main when PRs conflict, one sync card at a
 time in PR order, file-scope leases so two jobs can run in parallel without colliding, a validate run on
-each clean PR before I merge, a pre-push guard so agents can't push to main, and deploys with auto-rollback.
+each clean PR before I merge, a pre-push guard against accidental pushes to main, and deploys with
+auto-rollback.
 
 ### 4. Observability for agents, not just for me
 
@@ -119,8 +123,30 @@ The same design reaches a model I host myself, in three layers: an on-demand AWS
 (started only when needed, stops itself after 10 idle minutes, capped at 4 hours a day), a LiteLLM gateway
 on the host that hides it behind model aliases and traces every call, and a "local" provider that falls back
 to Claude automatically when the box isn't available. An eval harness replays fixed real-world turns through
-each model and compares quality, latency and cost. All of it is built and off by default; the first live
-benchmark is still to run.
+each model and compares quality, latency and cost. It is off by default; the first real chat turn on the
+self-hosted model (a 27B open-weight model on a single L4 GPU) worked on 2026-12-05.
+
+## Through an analytics engineer's eyes
+
+My day job is analytics engineering. This isn't a data project, but the habits show up all over it,
+and they're a big part of why it feels good to use:
+
+- **Trace everything, as events.** Every turn, tool call, approval, refusal and deploy becomes an event
+  with a trace id that follows the request across Lambda, bridge, agent and root tools. When something odd
+  happens, I (or the agent) query what happened instead of guessing.
+- **One schema, one writer.** The activity log has one event schema and one helper per writer. The Lambda
+  keeps a byte-identical copy of the schema, and a test fails if the two drift apart. It works like a data
+  contract between two systems.
+- **A real modelling layer.** Raw JSONL traces go through dbt on DuckDB: staging models, a fact table of
+  traces, and a daily agent-metrics mart. The `report` summary (last 7 days by default) is built from the
+  models, not ad-hoc scripts.
+- **Privacy by design.** Traces store metadata only (names, counts, durations, fixed reason codes), never
+  message text. Content stays in the agent's own transcripts, joined by session id when needed.
+- **Data quality checks on the system itself.** A weekly report compares expected scheduled runs with what
+  the traces show (ok / failed / missing). The nightly review checks "observability coverage": any new
+  feature that doesn't emit its events gets flagged, like a failing data test.
+- **The payoff is UX.** Because everything is recorded, the assistant can answer "did my tap go through?",
+  "was that email sent?" or "why did last night's job fail?" from facts.
 
 ## Lessons learned
 
@@ -138,6 +164,9 @@ benchmark is still to run.
   three setups. A headed Chrome on a virtual display got through two bot checks the headless one failed;
   sites that block by IP address stayed blocked whatever the browser. That split the problem: better browser
   for fingerprint checks, a different network path (home line, laptop) for IP blocks.
+- **A small model shows how big the harness is.** The first self-hosted test failed before the model said
+  a word: the agent CLI's own instructions and tool list were bigger than the context the GPU could hold.
+  The fix was a lean prompt profile for small models plus an fp8 KV cache, not a bigger GPU.
 - **Cheap scales surprisingly far.** Going from one chat at a time to two parallel workers needed a 4 GB
   instance and per-session browser contexts, nothing more.
 
