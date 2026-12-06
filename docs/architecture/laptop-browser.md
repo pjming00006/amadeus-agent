@@ -54,9 +54,10 @@ flowchart LR
   checkout, sign-in and sign-up controls. **Phase 1** adds: nothing that sends, submits, posts, replies, deletes,
   books, schedules, uploads or shares (by the control's words); no submit buttons except a search form's; no
   message boxes (textarea, rich text); no forms with more than 4 fields unless it's a search form.
-  Chrome's isolated world checks the selected node and its form. A click requires a hit on the checked node
-  or a descendant before each mouse event, and embedded frames are refused. Typing focuses the checked field
-  directly and verifies focus before each character and before Enter. Enter can only submit a search form.
+  Chrome's isolated world checks the selected node and its form. Before each mouse event, Chrome hit-tests
+  the point and the isolated world checks the actual control, including inside shadow roots. The hit must
+  be on the selected node or a descendant, and embedded frames are refused. Typing focuses the checked
+  field directly and verifies focus before each character and before Enter. Enter can only submit a search form.
   A redirect to a refused destination leaves a blank tab.
 - **Bot checks** (`web_rules.detect_block`: DataDome, Cloudflare, PerimeterX, CAPTCHAs, bare 403s) come back as
   `blocked`. Never solved, never retried; the owner decides.
@@ -115,8 +116,9 @@ The rule agents follow is the `web-ladder` skill (`host/skills/web-ladder/SKILL.
   clears the host records. Host results can advance the starting level as far as `home`.
 - The laptop MCP service records successful and blocked page opens in
   `/var/lib/ra-mcp/laptop-browser/site-ladder.json`. Its systemd state directory grants write access to the
-  service user and read access to the agent. A successful open can select `laptop` next time, and a block can
-  select `owner`. A newer host success brings the starting level down again. Old laptop entries in the
+  service user and read access to the agent. Chrome uses the top-level document's HTTP response to
+  classify the open. A successful open can select `laptop` next time, and a block can select `owner`.
+  A newer host success brings the starting level down again. Old laptop entries in the
   agent-owned file are ignored. Both stores keep only host names, levels, fixed outcomes and dates, and
   entries expire after 60 days.
 - **Laptop asleep / daemon down:** `Laptop browser offline`, said once; the agent tells the owner instead of

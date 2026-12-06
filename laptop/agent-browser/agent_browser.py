@@ -65,6 +65,7 @@ import time
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager, suppress
+from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -343,6 +344,13 @@ class CDP:
 
 # --- Chrome ----------------------------------------------------------------------------------
 
+class CheckedElement(NamedTuple):
+    object_id: str
+    context_id: int
+    frame_id: str
+    group: str
+
+
 def free_port():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.bind(("127.0.0.1", 0))
@@ -470,23 +478,26 @@ class Chrome:
     def wait_load(self, since, timeout=PAGE_TIMEOUT):
         """Wait for the tab's load event after `since` (cdp.mark()); the main document's HTTP status or None."""
         deadline = time.monotonic() + timeout
-        status = None
         with self.cdp.lock:
             while True:
-                loaded = False
-                for ev in self.cdp.events_after(since):
-                    if ev.get("sessionId") != self.session:
-                        continue
-                    if ev.get("method") == "Network.responseReceived" and (ev.get("params") or {}).get("type") == "Document":
-                        status = ((ev["params"].get("response") or {}).get("status"))
-                    if ev.get("method") == "Page.loadEventFired":
-                        loaded = True
+                loaded = any(ev.get("sessionId") == self.session and ev.get("method") == "Page.loadEventFired"
+                             for ev in self.cdp.events_after(since))
                 left = deadline - time.monotonic()
                 if loaded or left <= 0 or self.cdp.closed:
                     break
                 self.cdp.lock.wait(min(left, 1))
         time.sleep(SETTLE_SEC)
-        return int(status) if isinstance(status, (int, float)) else None
+        frame = self.call("Page.getFrameTree")["frameTree"]["frame"]
+        with self.cdp.lock:
+            for ev in reversed(self.cdp.events_after(since)):
+                if ev.get("sessionId") != self.session or ev.get("method") != "Network.responseReceived":
+                    continue
+                params = ev["params"]
+                if (params.get("type") == "Document" and params.get("frameId") == frame["id"]
+                        and params.get("loaderId") == frame["loaderId"]):
+                    status = (params.get("response") or {}).get("status")
+                    return int(status) if isinstance(status, (int, float)) else None
+        return None
 
     def snapshot(self, status=None):
         markers = list({**web_rules.BLOCK_MARKERS, **web_rules.WEAK_MARKERS}.items())
@@ -505,7 +516,7 @@ class Chrome:
             refused = [x for x in self.refusals if " REFUSE " in x]
             why = "the address isn't public" if refused else sandbox_net.printable(r["errorText"], 80)
             raise Refused(f"The page didn't load ({why}).", 502, "load_failed")
-        return self.wait_load(since)
+        return self.wait_load(since) if r.get("loaderId") else None
 
     @contextmanager
     def element(self, selector):
@@ -536,16 +547,17 @@ class Chrome:
                 raise Refused("No element matches that selector on the current page.", 404, "not_found")
             if not node.get("objectId"):
                 raise Refused("Chrome couldn't check the element.", 409, "target_check")
-            yield node["objectId"]
+            yield CheckedElement(node["objectId"], context["executionContextId"], frame, group)
         finally:
             with suppress(OSError):
                 self.call("Runtime.releaseObjectGroup", {"objectGroup": group})
 
-    def on_element(self, element, function, *args):
+    def on_element(self, element, function, *args, objects=()):
         try:
             result = self.call("Runtime.callFunctionOn", {
-                "objectId": element, "functionDeclaration": function,
-                "arguments": [{"value": arg} for arg in args], "returnByValue": True,
+                "objectId": element.object_id, "functionDeclaration": function,
+                "arguments": [{"value": arg} for arg in args] + [{"objectId": obj} for obj in objects],
+                "returnByValue": True,
             })
             if not result.get("exceptionDetails"):
                 return result["result"]["value"]
@@ -561,32 +573,66 @@ class Chrome:
     def click_at(self, element, check):
         point = self.on_element(element, """function() {
             const r = this.getBoundingClientRect();
-            return r.width && r.height ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+            return r.width && r.height ? [Math.round(r.left + r.width / 2), Math.round(r.top + r.height / 2)] : null;
         }""")
         if point is None:
             raise Refused("That element isn't visible.", 409, "hidden")
         x, y = point
         for kind, extra in (("mouseMoved", {}), ("mousePressed", {"button": "left", "clickCount": 1}),
                             ("mouseReleased", {"button": "left", "clickCount": 1})):
-            controls = self.on_element(element, f"""function(x, y) {{
-                const hit = document.elementFromPoint(x, y);
-                if (!hit || !this.contains(hit) || hit.matches('iframe, frame, object, embed')) return null;
-                const info = el => Object.assign(({web_rules.CLICK_JS})(el), ({FORM_JS})(el));
-                const controls = [info(this)];
-                for (let node = hit; node; node = node.parentElement) {{
-                    if (node !== this && (node === hit ||
-                        node.matches('a, button, input, select, textarea, label, [role=button]'))) {{
-                        controls.push(info(node));
-                    }}
-                }}
-                return controls;
-            }}""", x, y)
-            if controls is None:
-                raise Refused("The click point no longer hits that element.", 409, "hit_target")
-            for info in controls:
+            for info in self.click_controls(element, x, y):
                 check(info)
             self.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **extra})
             time.sleep(random.uniform(0.05, 0.15))
+
+    def click_controls(self, element, x, y):
+        """Check Chrome's underlying hit, including controls inside shadow roots."""
+        refusal = Refused("Chrome couldn't verify the click target.", 409, "hit_target")
+        try:
+            # CDP hit testing takes document coordinates. Input events take viewport coordinates.
+            page_x, page_y = self.on_element(element, """function(x, y) {
+                return [Math.round(x + window.scrollX), Math.round(y + window.scrollY)];
+            }""", x, y)
+            hit = self.call("DOM.getNodeForLocation", {
+                "x": page_x, "y": page_y, "includeUserAgentShadowDOM": True,
+            })
+            if hit["frameId"] != element.frame_id:
+                raise refusal
+            resolved = self.call("DOM.resolveNode", {
+                "backendNodeId": hit["backendNodeId"], "executionContextId": element.context_id,
+                "objectGroup": element.group,
+            })
+            object_id = resolved["object"]["objectId"]
+            if not object_id:
+                raise refusal
+            controls = self.on_element(element, f"""function(x, y, pageX, pageY, hit) {{
+                if (!(hit instanceof Element) || !hit.isConnected ||
+                    Math.round(x + window.scrollX) !== pageX || Math.round(y + window.scrollY) !== pageY ||
+                    hit.matches('iframe, frame, object, embed')) return null;
+                let retargeted = hit;
+                for (let root = retargeted.getRootNode(); root instanceof ShadowRoot; root = retargeted.getRootNode()) {{
+                    if (root.elementFromPoint(x, y) !== retargeted) return null;
+                    retargeted = root.host;
+                }}
+                if (document.elementFromPoint(x, y) !== retargeted) return null;
+                const info = el => Object.assign(({web_rules.CLICK_JS})(el), ({FORM_JS})(el));
+                const controls = [info(this)];
+                let containsHit = false;
+                for (let node = hit; node instanceof Element;) {{
+                    if (node === this) containsHit = true;
+                    else if (node === hit || node.matches('a, button, input, select, textarea, label, [role=button]')) {{
+                        controls.push(info(node));
+                    }}
+                    const parent = node.assignedSlot || node.parentNode;
+                    node = parent instanceof ShadowRoot ? parent.host : parent;
+                }}
+                return containsHit ? controls : null;
+            }}""", x, y, page_x, page_y, objects=(object_id,))
+        except (KeyError, OSError, Refused):
+            raise refusal from None
+        if controls is None:
+            raise refusal
+        return controls
 
     def require_focus(self, element, focus=False):
         active = self.on_element(element, """function(focus) {

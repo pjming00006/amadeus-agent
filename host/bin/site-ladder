@@ -9,7 +9,8 @@
   site-ladder forget DOMAIN                   clear that site's host results
 
 Runs as the calling agent user, no sudo. Stores host names, levels, results and dates only. Every call writes an
-action event (tracing.write_action: the site's host, level, result; never URLs). Exit 0 ok, 2 bad arguments.
+action event (tracing.write_action: the site's host, level, result; never URLs).
+Exit 0 on success, 2 for bad arguments, or 3 for a policy refusal.
 """
 
 import pathlib
@@ -21,7 +22,8 @@ import site_ladder  # noqa: E402
 from tracing import tracing  # noqa: E402
 
 USAGE = ("usage: site-ladder get DOMAIN | record DOMAIN LEVEL RESULT | list | forget DOMAIN\n"
-         f"  LEVEL: {', '.join(site_ladder.HOST_LEVELS)}; RESULT: {', '.join(site_ladder.RESULTS)}")
+         f"  LEVEL: {', '.join(site_ladder.HOST_LEVELS)}; RESULT: {', '.join(site_ladder.RESULTS)}\n"
+         "  The laptop browser records laptop results. Attempts to record them here exit 3.")
 
 
 def run(argv):
@@ -43,8 +45,8 @@ def run(argv):
             if args[1] == "laptop":
                 tracing.write_action("site-ladder", "site_ladder.record", "refused", domain=domain,
                                      level="laptop", reason="laptop_server_only")
-                print("Only the laptop browser records laptop results.", file=sys.stderr)
-                return 2
+                print("site-ladder: refused: Only the laptop browser records laptop results.", file=sys.stderr)
+                return 3
             site_ladder.record(domain, args[1], args[2])
             new, _ = site_ladder.start(domain)
             tracing.write_action("site-ladder", "site_ladder.record", "ok", domain=domain, level=args[1],

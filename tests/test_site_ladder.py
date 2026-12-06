@@ -111,8 +111,8 @@ class CliTest(Base):
 
     def test_cli_refuses_a_laptop_record_with_fixed_reason(self):
         code, _, err = self.run_cli("record", "x.com", "laptop", "arbitrary content")
-        self.assertEqual(code, 2)
-        self.assertIn("Only the laptop browser records laptop results.", err)
+        self.assertEqual(code, 3)
+        self.assertEqual(err, "site-ladder: refused: Only the laptop browser records laptop results.\n")
         ev = self.actions()[-1]
         self.assertEqual(ev["reason"], "laptop_server_only")
         self.assertEqual(ev["meta"], {"domain": "x.com", "level": "laptop"})
@@ -124,7 +124,9 @@ class CliTest(Base):
         code, out, _ = self.run_cli("get", "zocdoc.com")
         self.assertIn("start at fullbrowser", out)
         self.assertEqual(self.run_cli("record", "zocdoc.com", "warp", "ok")[0], 2)
-        self.assertEqual(self.run_cli("nope")[0], 2)
+        code, _, err = self.run_cli("nope")
+        self.assertEqual(code, 2)
+        self.assertIn("Attempts to record them here exit 3.", err)
         code, out, _ = self.run_cli("forget", "zocdoc.com")
         self.assertIn("host results cleared", out)
         ev = self.actions()
