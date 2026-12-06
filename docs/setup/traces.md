@@ -60,7 +60,8 @@ The agent can run all of these too ("how much did the agent cost this week?"). F
 ### Tokens and latency by workload
 
 The report shows per-run p50/p95 for scheduled tasks, Telegram and dev jobs. Its JSON includes the sample
-size for each metric, completed runs, fallback runs and runs with recorded refusals.
+size for each metric, completion and outcome coverage, automatic fallback, manual continuations and runs
+with recorded refusals.
 
 ```bash
 agentctl traces report --days 7 --json | jq '{workloads, gateway}'
@@ -76,26 +77,31 @@ Prompt length, tool use and low token counts alone do not identify simple work o
 ```bash
 # One row per observed run. Add a trace_date filter for the comparison window.
 agentctl traces sql --json "
-select trace_id, workload, task_id, job_id, providers, models, gateway_aliases, usage_sources,
+select trace_id, workload, task_id, job_id, starting_provider, starting_model, providers, models,
+       gateway_aliases, usage_sources,
        turn_count, model_calls, usage_records_expected, input_records_measured, output_records_measured,
        cache_read_records_measured, cache_write_records_measured, missing_gateway_trace,
        processed_input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-       outcome, job_status, used_fallback, model_refusals, tool_denied, actions_refused
+       outcome, job_status, run_completed, fallback_kind, model_refusals, tool_denied, actions_refused
 from marts.fct_traces
 where workload in ('scheduled', 'telegram', 'dev_job')
 order by trace_date desc, trace_id limit 20"
 
-# One row per cohort and observed provider/model combination.
+# Compare each cohort by the provider and model at the start of the run.
 agentctl traces sql --json "
 with runs as (
   select *, case
     when workload = 'scheduled' and task_id in ('abc123') then 'scheduled_simple'
     when workload = 'telegram' and trace_id in ('t_0000000000000003') then 'telegram_lookup'
-    else workload end as cohort
+    else workload end as cohort,
+    case fallback_kind
+      when 'manual' then 'manual_continuation'
+      when 'unlinked' then 'unlinked_fallback'
+      else 'initial' end as run_kind
   from marts.fct_traces
   where workload in ('scheduled', 'telegram', 'dev_job')
 )
-select cohort, providers, models, gateway_aliases,
+select cohort, run_kind, starting_provider, starting_model,
        count(*) as runs, count_if(input_covered) as input_n, count_if(output_covered) as output_n,
        count_if(timed_turns = turn_count and turn_count > 0) as wall_n,
        count(coalesce(job_queue_ms, bridge_queue_ms)) as queue_n, count(job_execution_ms) as job_execution_n,
@@ -104,23 +110,32 @@ select cohort, providers, models, gateway_aliases,
        quantile_cont(duration_ms, [0.5, 0.95]) filter (where timed_turns = turn_count) as turn_wall_ms_p50_p95,
        quantile_cont(coalesce(job_queue_ms, bridge_queue_ms), [0.5, 0.95]) as queue_ms_p50_p95,
        quantile_cont(job_execution_ms, [0.5, 0.95]) as job_execution_ms_p50_p95,
-       count_if(case when workload = 'dev_job' then job_status = 'done' else outcome = 'ok' end) as completed,
-       count_if(used_fallback) as fallback_runs, count_if(hit_usage_limit) as limited_runs,
+       count(*) filter (where run_completed) as completed,
+       count(run_completed) as known_outcomes, count(*) - count(run_completed) as unknown_outcomes,
+       avg(run_completed::int) as completion_rate,
+       count_if(fallback_kind = 'automatic') as automatic_fallback_runs,
+       count_if(fallback_kind = 'automatic')::double / count(*) as automatic_fallback_rate,
+       count_if(hit_usage_limit) as limited_runs,
        count_if(model_refusals > 0 or tool_denied > 0 or actions_refused > 0) as refused_runs,
        count_if(missing_gateway_trace) as runs_missing_gateway
 from runs
-group by cohort, providers, models, gateway_aliases
-order by cohort, providers, models, gateway_aliases"
+group by cohort, run_kind, starting_provider, starting_model
+order by cohort, run_kind, starting_provider, starting_model"
 ```
 
-`providers` and `models` list distinct values seen on the run's turns. Claude reports the model with the
-largest cost for the invocation and Codex supplies a configured model when known. `gateway_aliases` names
-the gateway routes that were observed, and `gateway_backends` lists their backends. A multi-provider or
-multi-model row describes the whole route, including fallback. For single-provider comparisons, keep these
-rows separate. A completed run means the last provider call reported `ok`, or the dev runner reached
-`done` (which can include findings or a merge that needs attention). A manual Telegram fallback tap
-starts a separate trace. Scheduled and automatic Telegram fallback calls share the original trace ID.
-Older Telegram fallback events may be separate.
+`starting_provider` and `starting_model` come from the first turn. A missing model stays null even if a
+later turn reports a model. Claude reports the model with the largest cost for the invocation and Codex
+supplies a configured model when known. The per-run query also lists the providers, models and gateway
+aliases observed across the full route. The cohort query groups automatic fallback with runs that started
+on the same provider and model. Its token and timing distributions cover the whole run, including any
+fallback work. Manual Telegram continuation starts a separate trace and has its own group. A fallback-only
+trace without a bridge action that identifies the switch appears under `unlinked_fallback` with an
+unknown starting provider and model. This can occur in older data.
+
+A completed run means the last provider call reported `ok` or the dev runner recorded `done` (which can
+include findings or a merge that needs attention). Completion rate uses only known outcomes. Historical
+dev traces without a recorded terminal status and traces without a recognized turn outcome stay in the
+run count and contribute to `unknown_outcomes`.
 
 ### Dev job totals
 

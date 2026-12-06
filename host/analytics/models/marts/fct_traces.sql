@@ -39,7 +39,9 @@ turn_agg as (
   select
     trace_id,
     arg_min(entry, event_at) as entry,
-    arg_min(provider, event_at) as provider,
+    first(provider order by event_at, is_fallback, provider, model) as provider,
+    first(model order by event_at, is_fallback, provider, model) as first_model,
+    first(is_fallback order by event_at, is_fallback, provider, model) as starts_with_fallback,
     string_agg(distinct provider, ',' order by provider) as providers,
     string_agg(distinct model, ',' order by model) as models,
     arg_min(account, event_at) as account,
@@ -54,7 +56,7 @@ turn_agg as (
     sum(duration_ms) as provider_duration_ms,
     sum(queue_ms) as bridge_queue_ms,
     sum(slot_wait_ms) as slot_wait_ms,
-    arg_max(outcome, event_at) as outcome,
+    arg_max(outcome, event_at order by is_fallback desc) as outcome,
     count_if(outcome = 'error') as error_turns,
     bool_or(outcome = 'limited') as hit_usage_limit,
     bool_or(is_fallback) as used_fallback
@@ -122,6 +124,8 @@ action_agg as (
     count_if(action_family = 'mail') as mail_actions,
     count_if(action_family = 'drive') as drive_actions,
     count_if(action = 'tg.send_file' and outcome = 'ok') as files_sent,
+    arg_max(meta ->> 'automatic', event_at)
+      filter (where action = 'bridge.fallback' and outcome = 'ok') as bridge_fallback_automatic,
     arg_max(meta ->> 'job_id', event_at) filter (where action = 'dev_job.timing') as job_id,
     arg_max(meta ->> 'status', event_at) filter (where action = 'dev_job.timing') as job_status,
     arg_max_null(try_cast(meta ->> 'queue_ms' as bigint), event_at)
@@ -139,12 +143,15 @@ select
   spine.last_event_at,
   coalesce(turn_agg.entry, case when action_agg.job_id is not null then 'dev_job' else 'unknown' end) as entry,
   case
-    when entry = 'telegram' then 'telegram'
-    when entry = 'scheduled' then 'scheduled'
-    when entry = 'dev_job' then 'dev_job'
+    when turn_agg.entry in ('telegram', 'scheduled', 'dev_job') then turn_agg.entry
+    when turn_agg.entry is null and action_agg.job_id is not null then 'dev_job'
     else 'other'
   end as workload,
   turn_agg.provider,
+  case when not turn_agg.starts_with_fallback or action_agg.bridge_fallback_automatic = 'false'
+    then turn_agg.provider end as starting_provider,
+  case when not turn_agg.starts_with_fallback or action_agg.bridge_fallback_automatic = 'false'
+    then turn_agg.first_model end as starting_model,
   turn_agg.providers,
   turn_agg.models,
   turn_agg.account,
@@ -198,9 +205,19 @@ select
   coalesce(action_agg.drive_actions, 0)::bigint as drive_actions,
   coalesce(action_agg.files_sent, 0)::bigint as files_sent,
   coalesce(turn_agg.outcome, 'no_turn') as outcome,
+  case
+    when workload = 'dev_job' and job_status in ('done', 'failed', 'cancelled') then job_status = 'done'
+    when workload <> 'dev_job' and outcome in ('ok', 'error', 'limited', 'aborted') then outcome = 'ok'
+  end as run_completed,
   coalesce(turn_agg.error_turns, 0)::bigint as error_turns,
   coalesce(turn_agg.hit_usage_limit, false) as hit_usage_limit,
-  coalesce(turn_agg.used_fallback, false) as used_fallback
+  coalesce(turn_agg.used_fallback, false) as used_fallback,
+  case
+    when used_fallback and action_agg.bridge_fallback_automatic = 'false' then 'manual'
+    when used_fallback and (action_agg.bridge_fallback_automatic = 'true'
+      or not turn_agg.starts_with_fallback) then 'automatic'
+    when used_fallback then 'unlinked'
+  end as fallback_kind
 from spine
 left join turn_agg using (trace_id)
 left join usage_agg using (trace_id)
