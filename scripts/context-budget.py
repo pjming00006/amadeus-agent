@@ -7,6 +7,10 @@ budgets, with a dated snapshot for the nightly review (on the host; docs/archite
 Items (ids in the snapshot):
 - chat.full.<agent>: a full-profile chat turn of each installed agent (claude, codex, local), per part
 - chat.lean.<agent>: a lean-profile chat turn of each agent whose profile is lean (local)
+- host_instructions.full / host_instructions.lean: the host instructions alone (lib/prompts/agent-tasks.md, the
+  core, or agent-tasks-lean.md, filled in); part of every chat item too
+- host_tools: the host tool files the agent reads on demand (lib/prompts/host-tools/*.md), one part each; not
+  loaded up front, so not in any chat item
 - dev_job / review_job: a job turn's fixed repo context: AGENTS.md + lib/prompts/dev-job-rules.md or review-rules.md
 - agents_md: AGENTS.md alone; memory_index: ~/agent-memory/MEMORY.md
 - mcp.<server>: one MCP server's tool schemas (tools/list over 127.0.0.1)
@@ -123,6 +127,11 @@ def measure_all(settings, live=True, home=None, tool_chars=ps.tool_schema_chars)
             items.append(chat_item(agent, profile, rows))
         for s in ps.mcp_servers(agent, "full", settings):
             servers.setdefault(s["name"], s)
+    for profile in prompt_profile.PROFILES:
+        text = instructions_text(profile)
+        items.append(item(f"host_instructions.{profile}", f"Host instructions {profile}", len(text),
+                          ps.tokens(len(text)), TEXT))
+    items.append(host_tools_item())
     items.append(file_item("dev_job", "Dev job fixed context", [AGENTS_MD, JOB_RULES["dev_job"]]))
     items.append(file_item("review_job", "Review job fixed context", [AGENTS_MD, JOB_RULES["review_job"]]))
     items.append(file_item("agents_md", "AGENTS.md", [AGENTS_MD]))
@@ -140,6 +149,22 @@ def measure_all(settings, live=True, home=None, tool_chars=ps.tool_schema_chars)
         except (OSError, ValueError, KeyError, TypeError) as e:
             items.append(item(f"mcp.{name}", label, None, None, JSON_EST, note=f"not measured ({type(e).__name__})"))
     return items
+
+
+def instructions_text(profile, agent="claude"):
+    """The host instructions of a profile, filled in as the bridge does (the agent only picks the profile here)."""
+    s = {f"{agent}_prompt_profile": profile}
+    return prompt_profile.instructions(agent, "America/Los_Angeles", "Sat 2026-12-05 14:00", "/srv/agent/home/files", s)
+
+
+def host_tools_item(tools_dir=None):
+    """The on-demand host tool files: one part each (read before a tool is used, never loaded up front)."""
+    parts = [{"part": name, "chars": chars, "tokens": toks, "estimator": TEXT, "measured": True,
+              "note": "on demand"} for name, chars, toks in ps.on_demand_rows(tools_dir)]
+    out = item("host_tools", "Host tool files (on demand, not loaded)", sum(p["chars"] for p in parts),
+               sum(p["tokens"] for p in parts), MIXED, note="read on demand; not in the chat totals", parts=parts)
+    out["largest"] = max(parts, key=lambda p: p["tokens"])["part"] if parts else None
+    return out
 
 
 def static_lean(agent="local"):

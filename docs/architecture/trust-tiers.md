@@ -29,7 +29,8 @@ the metadata endpoint (169.254.169.254). A `postinstall` script run directly on 
 
 This is tier 1 in [Repo trust tiers](#repo-trust-tiers) above.
 
-**Flow** (`host/bin/ra-sandbox`; the rules are in `lib/prompts/agent-tasks.md` for chats and in `lib/prompts/dev-job-rules.md` for dev jobs):
+**Flow** (`host/bin/ra-sandbox`; the rules are in `lib/prompts/host-tools/sandbox.md` for chats (the core rule in
+`agent-tasks.md`) and in `lib/prompts/dev-job-rules.md` for dev jobs):
 
 1. `ra-sandbox fetch https://github.com/OWNER/REPO [--ref SHA|TAG]` makes a `--depth 1` HTTPS fetch into
    `~/sandbox/OWNER__REPO`. It runs with no user/system git config (no credential helper, URL rewrites

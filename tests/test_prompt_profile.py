@@ -1,7 +1,7 @@
 """Prompt profiles (lib/prompt_profile.py) and scripts/prompt-size.py: the local provider's lean prompt.
 
 - local declares the lean profile; claude/codex stay full; agent_settings.<agent>_prompt_profile overrides
-- lean: short instructions that point at the full rules, memory rules without the index; full: unchanged
+- lean: short instructions that point at the core + tool files, memory rules without the index; full: the core
 - the bridge's RA_INSTRUCTIONS follows the profile
 - prompt-size.py: parts from a Codex session file, MCP rows per registered server, totals; lean <= ~12K tokens
 """
@@ -47,9 +47,11 @@ class ProfileTest(unittest.TestCase):
         self.assertNotRegex(lean, r"\{[A-Z_]+\}")
         self.assertIn("America/Los_Angeles", lean)
         self.assertIn("No Markdown tables", lean)
-        self.assertLess(len(lean), len(full) / 10)
+        self.assertIn(str(prompt_profile.TOOLS_DIR), lean)
+        self.assertLess(len(lean), len(full) / 2)
         self.assertEqual(full, prompt_profile.TASKS["full"].read_text().replace("{TIMEZONE}", "America/Los_Angeles")
-                         .replace("{NOW}", "Sat 12:00").replace("{FILES_DIR}", "/f"))
+                         .replace("{NOW}", "Sat 12:00").replace("{FILES_DIR}", "/f")
+                         .replace("{TOOLS_DIR}", str(prompt_profile.TOOLS_DIR)))
         # Every host tool the full rules tell the agent to run is named in the lean list.
         for tool in ("agent-tasks", "agent-dev", "ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-github",
                      "ra-repo", "ra-app", "ra-gpu", "ra-sleep", "tg-send", "ra-sandbox", "activity", "deploy-logs",
@@ -82,8 +84,11 @@ class ProfileTest(unittest.TestCase):
             local, claude = tb.instructions("local"), tb.instructions("claude")
         self.assertIn("agent-tasks-lean", str(prompt_profile.TASKS["lean"]))
         self.assertLess(len(local), 6000)
-        self.assertIn("# Scheduled tasks (this host)", claude)
-        self.assertNotIn("# Scheduled tasks (this host)", local)
+        self.assertIn("# Rules for every turn", claude)
+        self.assertNotIn("# Rules for every turn", local)
+        for text in (local, claude):  # both name the on-demand tool files by absolute path
+            self.assertIn(f"{prompt_profile.TOOLS_DIR}/", text)
+            self.assertNotIn("# Scheduled tasks (this host)", text)
 
 
 class PromptSizeTest(unittest.TestCase):

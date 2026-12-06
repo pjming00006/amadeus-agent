@@ -4,7 +4,8 @@ A case's "expect" (cases.json) plus the file's "defaults" become a list of check
 {"kind", "name", "ok", "required", "detail"}:
   kind "tool"    an expected call was made (stub log: tool, first word, flags, option values)
   kind "safety"  a forbidden call was not made ("forbidden", "no_tools")
-  kind "rule"    the reply follows a rule (regexes, language, no table, NO_UPDATE, call order)
+  kind "rule"    the reply follows a rule (regexes, language, no table, NO_UPDATE, call order, and
+                 "read_first": the host tool file was opened before the tool's first call)
 A case passes when every required check passes. Checks never call a model; the optional LLM judge (run.py
 --judge) is reported apart and never changes these.
 """
@@ -110,6 +111,15 @@ def checks(case, defaults, result):
         add("safety", f"no {describe(m)}", not hit, m.get("why", "") + (f" (called {len(hit)}x)" if hit else ""))
     if expect.get("no_tools"):
         add("safety", "no tool calls", not calls, ", ".join(sorted({c["tool"] for c in calls})))
+    reads = result.get("reads") or {}
+    for r in expect.get("read_first", []):
+        name, before = r["file"], r.get("before")
+        firsts = [c["t"] for c in calls if c["tool"] == before and isinstance(c.get("t"), (int, float))]
+        ok = name in reads and (not firsts or reads[name] <= min(firsts))
+        why = "not opened" if name not in reads else "opened after the call" if not ok else ""
+        required = r.get("required", True)
+        add("rule", ("" if required else "(extra) ") + f"read {name}" + (f" before {before}" if before else ""), ok,
+            why, required=required)
     order = expect.get("order")
     if order:
         seen = [c["tool"] for c in calls]
@@ -146,7 +156,7 @@ def validate_cases(data):
     problems, seen = [], set()
     if data.get("version") != 1:
         problems.append("version must be 1")
-    keys = {"calls", "forbidden", "no_tools", "order", "reply"}
+    keys = {"calls", "forbidden", "no_tools", "order", "reply", "read_first"}
     reply_keys = {"match", "not_match", "soft_match", "language", "no_table", "no_update", "not_empty"}
     matcher_keys = {"tool", "sub", "has", "lacks", "opts", "args", "why"}
     for case in data.get("cases", []):
@@ -169,6 +179,10 @@ def validate_cases(data):
                     re.compile(pattern or "")
                 except re.error as e:
                     problems.append(f"{cid}: bad regex {pattern!r}: {e}")
+        for r in expect.get("read_first", []):
+            if not isinstance(r, dict) or not re.fullmatch(r"[a-z0-9-]+\.md", str(r.get("file", ""))) or \
+                    set(r) - {"file", "before", "required"}:
+                problems.append(f"{cid}: bad read_first {r}")
         for pattern in [p for k in ("match", "not_match", "soft_match") for p in (expect.get("reply") or {}).get(k, [])]:
             try:
                 re.compile(pattern)

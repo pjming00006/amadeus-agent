@@ -7,7 +7,8 @@ Prints one row per part with characters and estimated tokens, for the full and t
 (lib/prompt_profile.py), and the totals. The parts a Codex-based agent (local, codex) sends:
 - Codex base prompt: Codex's own instructions, from the newest session in CODEX_HOME (session_meta
   base_instructions); "unknown" before the first turn
-- host instructions: lib/prompts/agent-tasks.md or agent-tasks-lean.md, filled in
+- host instructions: lib/prompts/agent-tasks.md (the core) or agent-tasks-lean.md, filled in. The host tool files
+  (lib/prompts/host-tools/*.md) are read on demand: listed after the total as "not loaded", not counted in it
 - memory: lib/prompts/agent-memory.md + the MEMORY.md index, or agent-memory-lean.md (lib/agent_memory.py)
 - skills list, permissions + environment context: from that newest session's messages (Codex writes them)
 - Codex built-in tools (shell, apply_patch, update_plan, ...): a fixed estimate (Codex doesn't log them)
@@ -181,6 +182,25 @@ def measure(agent, profile, session, settings, live=True, tool_chars=tool_schema
     return rows
 
 
+def on_demand_rows(tools_dir=None):
+    """[(file name, chars, tokens)] of the host tool files the agent reads on demand (not loaded up front)."""
+    found = prompt_profile.sections(tools_dir) if tools_dir else prompt_profile.sections()
+    rows = []
+    for name, path in found.items():
+        chars = len(path.read_text(errors="replace"))
+        rows.append((f"{name}.md", chars, tokens(chars)))
+    return rows
+
+
+def on_demand_table(rows):
+    """The on-demand files as text lines: not loaded up front, so not in the totals above."""
+    lines = ["Read on demand (not loaded up front, not in the total): lib/prompts/host-tools/"]
+    for name, chars, toks in rows:
+        lines.append(f"  {name:<26}{chars:>13,}{toks:>14,}  not loaded")
+    lines.append(f"  {'All files':<26}{sum(r[1] for r in rows):>13,}{sum(r[2] for r in rows):>14,}")
+    return "\n".join(lines) + "\n"
+
+
 def table(agent, results):
     """results: {profile: rows} -> the text table (laptop/terminal output)."""
     profiles = list(results)
@@ -223,6 +243,7 @@ def main(argv=None):
     session = session_parts(newest_session(home))
     results = {p: measure(args.agent, p, session, settings, not args.no_live) for p in prompt_profile.PROFILES}
     print(table(args.agent, results), end="")
+    print(on_demand_table(on_demand_rows()), end="")
     return 0
 
 

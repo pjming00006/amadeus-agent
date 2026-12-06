@@ -711,7 +711,8 @@ class AgentTasksTest(HostBase):
                             {"RA_CHAT_ID": "42"})
 
     def test_instructions_describe_chats_and_move(self):
-        text = (support.LIB / "prompts/agent-tasks.md").read_text()
+        text = "".join((support.LIB / "prompts" / f).read_text()
+                       for f in ("agent-tasks.md", "host-tools/tasks.md", "host-tools/dev-jobs.md"))
         for want in ("[Chat: private]", "agent-tasks chats", "agent-tasks move ID", "Never refuse",
                      "here is fine", "/devchat", "--chat"):
             self.assertIn(want, text)

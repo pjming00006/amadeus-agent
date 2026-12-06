@@ -37,6 +37,7 @@ unrelated changes don't edit the same file.
   - [Model gateway (LiteLLM on the host)](architecture/model-gateway.md#model-gateway-litellm-on-the-host)
   - [Local model provider (`local`: Codex on the model gateway)](architecture/local-provider.md#local-model-provider-local-codex-on-the-model-gateway)
   - [Context budget](architecture/context-budget.md#context-budget)
+  - [Host instructions (core + on-demand tool files)](architecture/host-instructions.md#host-instructions-core--on-demand-tool-files)
 - [3. Telegram message routing](architecture/telegram.md#3-telegram-message-routing)
   - [Files (photos and documents)](architecture/telegram.md#files-photos-and-documents)
   - [Replies and quotes](architecture/telegram.md#replies-and-quotes)

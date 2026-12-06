@@ -42,7 +42,7 @@ class BudgetTest(unittest.TestCase):
         self.budgets = cb.load_budgets()
 
     def test_file_shape(self):
-        self.assertEqual(self.budgets["version"], 1)
+        self.assertEqual(self.budgets["version"], 2)
         self.assertEqual(self.budgets["growth_warn"], 0.10)
         for rule in self.budgets["budgets"]:
             self.assertTrue(rule["why"])
@@ -63,8 +63,9 @@ class BudgetTest(unittest.TestCase):
 
     def test_statuses(self):
         cases = {("chat.lean.local", 15000): "green", ("chat.lean.local", 15001): "red",
-                 ("chat.full.codex", 40000): "green", ("chat.full.codex", 45000): "yellow",
-                 ("chat.full.codex", 50001): "red", ("agents_md", 12100): "yellow", ("agents_md", 14001): "red",
+                 ("chat.full.codex", 38000): "green", ("chat.full.codex", 45000): "yellow",
+                 ("chat.full.codex", 45001): "red", ("host_instructions.full", 3500): "green",
+                 ("host_instructions.full", 5001): "red", ("agents_md", 12100): "yellow", ("agents_md", 14001): "red",
                  ("mcp.seats-aero", 8600): "red", ("mcp.browser", 1700): "green", ("memory_index", 2600): "yellow",
                  ("memory_index", 4100): "red", ("dev_job", 99999): "no budget", ("mcp.nitan", None): "not measured"}
         for (id_, tokens), want in cases.items():
@@ -201,6 +202,15 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(claude_parts["Memory index (CLI's own)"]["chars"], len("- [x](x.md) — y\n"))
         self.assertEqual(by["memory_index"]["chars"], len("- [x](x.md) — y\n"))
         self.assertGreater(by["dev_job"]["tokens"], by["agents_md"]["tokens"])
+        # The host instructions alone, and the on-demand tool files listed but never in a chat total.
+        self.assertLess(by["host_instructions.lean"]["tokens"], by["host_instructions.full"]["tokens"])
+        tools = by["host_tools"]
+        self.assertIn("tasks.md", [p["part"] for p in tools["parts"]])
+        self.assertIn("not in the chat totals", tools["note"])
+        self.assertEqual(tools["status"] if "status" in tools else "no budget", "no budget")
+        full_parts = {p["part"]: p for p in by["chat.full.claude"]["parts"]}
+        self.assertEqual(full_parts["Host instructions"]["chars"], by["host_instructions.full"]["chars"])
+        self.assertFalse(any(p["part"].endswith(".md") for p in by["chat.full.claude"]["parts"]))
 
 
 class RepoBudgetTest(unittest.TestCase):
@@ -210,6 +220,14 @@ class RepoBudgetTest(unittest.TestCase):
         budgets = cb.load_budgets()
         limit = cb.rule_for("chat.lean.local", budgets)["effective_green_max"]
         self.assertLessEqual(cb.static_lean("local"), limit)
+
+    def test_host_instructions_core_under_green(self):
+        # The always-loaded core stays small: a tool's detail goes in lib/prompts/host-tools/<name>.md.
+        budgets = cb.load_budgets()
+        for profile in ("full", "lean"):
+            with self.subTest(profile):
+                rule = cb.rule_for(f"host_instructions.{profile}", budgets)
+                self.assertLessEqual(cb.ps.tokens(len(cb.instructions_text(profile))), rule["effective_green_max"])
 
     def test_agents_md_under_red(self):
         # Only red fails: AGENTS.md is in the yellow band today (~12K tokens).
