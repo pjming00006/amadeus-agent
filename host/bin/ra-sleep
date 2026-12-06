@@ -13,7 +13,7 @@
 #
 # Runs as root: keep it self-contained (no files from the bundle or the agent's home are
 # sourced) and don't read the contents of agent-writable files. The one import is root's own copy of
-# the shared library (/usr/local/lib/remote-agent, agentctl install), for the owner's activity log, through
+# the shared library (/usr/local/lib/remote-agent, agentctl install), for activity and action traces, through
 # the same checked loader as the other root tools (rootlib_python below). Other chat turns are counted from /proc
 # (ra_common.turn.other_turns: the bridge's provider_chat children), never from a file the agent can write.
 set -euo pipefail
@@ -38,10 +38,10 @@ jobs_running() {
   return 1
 }
 
-# One line in the owner's activity log (ra_common.activity: `activity --source power`); never fails ra-sleep.
+# Records a power outcome without changing the command's exit status.
 # The Python carries the root tools' loader block (tests/test_rootlib.py keeps it identical): ra_common is
 # imported only from root's own copy, after the same ownership checks.
-# rootlib_python record ARGS...: one activity line; rootlib_python turns MAINPID: prints how many chat-bridge turns
+# rootlib_python record ARGS...: activity and trace; rootlib_python turns MAINPID: prints how many chat-bridge turns
 # run besides the caller's own (nothing when it can't tell).
 rootlib_python() {
   python3 -I - "$@" <<'PY' || true
@@ -110,16 +110,22 @@ def load_rootlib():
 
 load_rootlib()
 
-from ra_common import activity, turn  # noqa: E402
+from ra_common import activity, trace, turn  # noqa: E402
 
 if sys.argv[1:2] == ["turns"]:
     print(turn.other_turns(sys.argv[2]))
     sys.exit(0)
-sys.exit(activity.main())
+action, outcome, reason, subject, *fields = sys.argv[2:]
+meta = dict(field.split("=", 1) for field in fields)
+activity.record("power", action, outcome, actor="agent", subject=subject,
+                details=dict(meta, trace_id=trace.current_trace_id(), reason=reason), tool="ra-sleep")
+trace.trace_write("ra-sleep", action=f"power.{action}",
+                  outcome={"failed": "error", "refused": "refused", "noop": "noop"}.get(outcome, "ok"),
+                  reason=reason, meta=dict(meta, phase=outcome))
 PY
 }
 
-activity_record() { rootlib_python record power "$@" >/dev/null 2>&1; }
+power_event() { rootlib_python record "$@" >/dev/null 2>&1; }
 
 # Chat turns running in other chats (the caller's own turn doesn't count); 0 when the bridge isn't running.
 other_chat_turns() {
@@ -149,31 +155,40 @@ esac
 
 if [ "${1:-}" = --cancel ]; then
   if when=$(pending); then
-    shutdown -c "ra-sleep: power-off cancelled"
-    activity_record cancel "done" agent "power-off cancelled (ra-sleep --cancel)"
+    shutdown -c "ra-sleep: power-off cancelled" || {
+      rc=$?
+      power_event cancel failed cancel_failed "Power-off cancellation failed"
+      exit "$rc"
+    }
+    power_event cancel "done" cancelled "power-off cancelled (ra-sleep --cancel)"
     echo "Cancelled the power-off planned for $when. The host stays on."
   else
+    power_event cancel noop no_pending "No power-off pending"
     echo "No power-off is pending; nothing to cancel."
   fi
   exit 0
 fi
 
 if [ "$force" -eq 0 ] && jobs_running && systemctl is-active --quiet "$JOBS_UNIT"; then
-  activity_record sleep refused agent "power-off refused: a dev job is running"
+  power_event sleep refused job_running "power-off refused: a dev job is running"
   echo "Not powering off: a background dev job is running (agent-dev list). It would be cut off and marked failed." >&2
   echo "Wait for it to finish, cancel it (agent-dev cancel ID), or run: sudo ra-sleep --force" >&2
   exit 3
 fi
 
 if [ "$force" -eq 0 ] && turns=$(other_chat_turns) && [ "$turns" -gt 0 ]; then
-  activity_record sleep refused agent "power-off refused: another chat's reply is running" "turns=$turns"
+  power_event sleep refused chat_running "power-off refused: another chat's reply is running" "turns=$turns"
   echo "Not powering off: $turns other chat turn(s) still running (another Telegram chat is waiting for a reply)." >&2
   echo "Try again once they're answered, or run: sudo ra-sleep --force" >&2
   exit 3
 fi
 
-shutdown -h "+$DELAY_MINUTES" "ra-sleep: powering off (requested through the agent)"
-activity_record sleep started agent "power off in $DELAY_MINUTES min (ra-sleep)" "force=$force"
+shutdown -h "+$DELAY_MINUTES" "ra-sleep: powering off (requested through the agent)" || {
+  rc=$?
+  power_event sleep failed schedule_failed "Power-off scheduling failed" "force=$force"
+  exit "$rc"
+}
+power_event sleep started scheduled "power off in $DELAY_MINUTES min (ra-sleep)" "force=$force"
 when=$(pending || date -d "+$DELAY_MINUTES min" '+%H:%M %Z')
 echo "Powering off at $when (in $DELAY_MINUTES min). The instance stops; disks and logins stay."
 echo "Any Telegram message or /wake starts it again. Undo before then: sudo ra-sleep --cancel"

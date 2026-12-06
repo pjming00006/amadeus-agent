@@ -614,8 +614,11 @@ class LambdaTapTest(unittest.TestCase):
         self.assertEqual(len(self.started), 1)  # a sync job needs the host
         self.assertIn("🛠 Queuing a sync job for #76…", edit["text"])
         self.assertNotIn("reply_markup", edit)
-        self.assertEqual(self.records, [("job", "sync", "started", "abcd1234", "owner", "sync #76",
-                                         {"card": "abcd1234", "pr": "76"})])
+        wake, sync = self.records
+        self.assertEqual(wake[:3], ("power", "wake", "started"))
+        self.assertEqual(wake[4], "system")
+        self.assertEqual(sync, ("job", "sync", "started", "abcd1234", "owner", "sync #76",
+                                {"card": "abcd1234", "pr": "76"}))
 
     def test_ignore_tells_the_host_without_waking_it(self):
         edit = self.tap("chat:syncignore:abcd1234")

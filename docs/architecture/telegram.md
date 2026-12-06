@@ -449,9 +449,11 @@ time) and an "Updated HH:MM" line. Bold labels (HTML), no tables (docs/STYLE.md)
   with `set`; the bridge checks the user again): `off` unpins it, forgets it and stops updating; `on` (the
   default) sends a new one at the next tick; bare `/overview` shows the setting.
 - **Failures** never touch chat turns: each source is guarded (a failed one is left out, the event's reason
-  `partial`; tasks show "unavailable"). Every refresh writes one `overview.refresh` action event (tool `bridge`;
-  meta `mode` `create` / `edit` / `recreate` / `unchanged` and counts), `/overview on|off` writes `overview.on` /
-  `overview.off` ([Tracing](tracing.md)).
+  `partial`; tasks show "unavailable"). A refresh that changed something, repaired the pin or failed writes one
+  `overview.refresh` action event (tool `bridge`; meta `mode` `create` / `edit` / `recreate` / `repin` /
+  `unchanged` and counts; `error` with a fixed reason such as `partial`, `pin_failed`, `refresh_failed`); an
+  unchanged successful refresh writes none. `/overview on|off` writes `overview.on` / `overview.off`
+  ([Tracing](tracing.md)).
 
 ### How agent replies look (Markdown → Telegram HTML)
 

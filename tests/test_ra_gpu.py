@@ -66,12 +66,14 @@ class FakeEC2:
 
     def __init__(self, state="stopped", launch=None, transition=""):
         self.state, self.launch, self.transition, self.calls = state, launch, transition, []
+        self.reason_code = ""
 
     def describe_instances(self, InstanceIds):
         import datetime
         launch = datetime.datetime.fromtimestamp(self.launch or 1_700_000_000, datetime.timezone.utc)
         return {"Reservations": [{"Instances": [{"State": {"Name": self.state}, "LaunchTime": launch,
-                                                 "StateTransitionReason": self.transition}]}]}
+                                                 "StateTransitionReason": self.transition,
+                                                 "StateReason": {"Code": self.reason_code}}]}]}
 
     def start_instances(self, InstanceIds):
         self.calls.append(("start", InstanceIds))
@@ -389,7 +391,7 @@ class RaGpuStopTest(RaGpuBase):
         code, out, _ = self.run_it("stop")
         self.assertEqual(code, 0)
         self.assertIn("stopping", out)
-        self.assertEqual([(a["action"], a["outcome"]) for a in gpu_activity()[before:]], [("stop", "done")])
+        self.assertEqual([(a["action"], a["outcome"]) for a in gpu_activity()[before:]], [("stop", "started")])
         code, out, _ = self.run_it("stop")
         self.assertIn("already stopping", out)
         self.assertEqual(last_action()["outcome"], "noop")
@@ -430,16 +432,52 @@ class RaGpuStopTest(RaGpuBase):
         self.ec2.state, self.ec2.launch = "running", int(time.time()) - 900
         self.run_it("status")
         self.ec2.state, self.ec2.transition = "stopped", "User initiated (2026-12-04 18:03:11 GMT)"
+        before = len(gpu_activity())
         with mock.patch.dict(os.environ, {"SUDO_UID": ""}):
             self.assertEqual(self.run_it("refresh")[0], 0)
         runs = self.rt.load_runs()
         self.assertIsNotNone(runs[-1]["end"])
         self.assertEqual(last_action()["action"], "gpu.refresh")
+        event, = gpu_activity()[before:]
+        self.assertEqual((event["actor"], event["action"], event["outcome"]), ("system", "stop", "done"))
+        self.assertEqual(event["details"], {"reason": "unknown", "trace_id": last_action()["trace_id"]})
         self.invoked.clear()
         with mock.patch.dict(os.environ, {"SUDO_UID": ""}):
             self.run_it("refresh")
         self.assertEqual(self.invoked, [], "no open run: no AWS call")
+        self.assertEqual(gpu_activity()[before:], [event])
         self.assertEqual(self.run_it("refresh")[0], 3, "only root's idle-check")
+
+    def test_stopping_is_accounted_for_before_the_stop_is_observed(self):
+        self.ec2.state, self.ec2.launch = "running", int(time.time()) - 900
+        self.run_it("status")
+        before = len(gpu_activity())
+        self.ec2.state = "stopping"
+        with mock.patch.dict(os.environ, {"SUDO_UID": ""}):
+            self.assertEqual(self.run_it("refresh")[0], 0)
+            end = self.rt.load_runs()[-1]["end"]
+            self.assertIsNotNone(end, "stopping ends the run for cap accounting")
+            self.assertEqual(gpu_activity()[before:], [])
+            self.ec2.state = "stopped"
+            self.ec2.reason_code = "Client.InstanceInitiatedShutdown"
+            self.assertEqual(self.run_it("status")[0], 0)
+            self.assertEqual(self.run_it("refresh")[0], 0)
+        event, = gpu_activity()[before:]
+        self.assertEqual(event["details"]["reason"], "instance_shutdown")
+        self.assertEqual(self.rt.load_runs()[-1]["end"], end)
+
+    def test_failed_refresh_leaves_the_run_available_for_retry(self):
+        self.ec2.state, self.ec2.launch = "running", int(time.time()) - 900
+        self.run_it("status")
+        before = len(gpu_activity())
+        with mock.patch.dict(os.environ, {"SUDO_UID": ""}), \
+                mock.patch.object(self.rt, "ask", side_effect=OSError("private details")):
+            self.assertEqual(self.run_it("refresh")[0], 1)
+        self.assertEqual(gpu_activity()[before:], [])
+        self.assertIsNone(self.rt.load_runs()[-1]["end"])
+        event = last_action()
+        self.assertEqual((event["action"], event["outcome"], event["reason"]),
+                         ("gpu.refresh", "error", "status_failed"))
 
 
 class GpuWakeTest(unittest.TestCase):

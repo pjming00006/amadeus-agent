@@ -48,6 +48,7 @@ LIB = pathlib.Path(__file__).resolve().parent.parent / "lib"
 sys.path.insert(0, str(LIB))
 import sandbox_net  # noqa: E402
 import sandbox_review  # noqa: E402
+from tracing import tracing  # noqa: E402
 
 ROOT = pathlib.Path(os.environ.get("RA_SANDBOX_ROOT") or pathlib.Path.home() / "sandbox")
 GITHUB_RE = re.compile(r"^(?:https://)?(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/"
@@ -76,6 +77,12 @@ ETC = ["alternatives", "ssl", "ca-certificates", "ca-certificates.conf", "ld.so.
 
 class Refused(Exception):
     pass
+
+
+class SetupFailed(Refused):
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason
 
 
 def die(msg, code=2):
@@ -143,7 +150,7 @@ def git_env(home):
 def git(args, env, cwd=None):
     r = subprocess.run(["git", *args], env=env, cwd=cwd, capture_output=True, text=True)
     if r.returncode != 0:
-        raise Refused(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[-500:]}")
+        raise SetupFailed(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[-500:]}", "git_failed")
     return r.stdout.strip()
 
 
@@ -368,7 +375,7 @@ def cmd_run(a):
     if not meta.get("reviewed_at"):
         raise Refused(f"{work.name} was never reviewed: run `ra-sandbox review {work}` and report it to the owner first")
     if not shutil.which("bwrap"):
-        raise Refused("bubblewrap (bwrap) is not installed")
+        raise SetupFailed("bubblewrap (bwrap) is not installed", "sandbox_unavailable")
     name = work.name
     scratch = ROOT / ".scratch" / name
     for sub in ("home", "tmp"):
@@ -402,9 +409,11 @@ def cmd_run(a):
         except subprocess.TimeoutExpired:
             print(f"ra-sandbox: time limit ({a.time}s) reached; killing", file=sys.stderr)
             kill_group(proc)
+            a.run_reason = "timeout"
             code = 124
         except KeyboardInterrupt:
             kill_group(proc)
+            a.run_reason = "interrupted"
             code = 130
         finally:
             if proxy:
@@ -450,10 +459,24 @@ def main(argv=None):
         argv, cmd = argv[:i], argv[i + 1:]
     a = ap.parse_args(argv)
     a.cmd = cmd
+    if a.command == "list":
+        return cmd_list(a)
+    outcome, reason = "error", "operation_failed"
     try:
-        return {"fetch": cmd_fetch, "review": cmd_review, "run": cmd_run, "list": cmd_list}[a.command](a)
-    except Refused as e:
+        code = {"fetch": cmd_fetch, "review": cmd_review, "run": cmd_run}[a.command](a)
+        outcome, reason = ("error", getattr(a, "run_reason", "command_failed")) if code else ("ok", None)
+        return code
+    except SetupFailed as e:
+        reason = e.reason
         die(str(e))
+    except Refused as e:
+        outcome, reason = "refused", "policy_refused"
+        die(str(e))
+    except KeyboardInterrupt:
+        reason = "interrupted"
+        raise
+    finally:
+        tracing.write_action("ra-sandbox", f"sandbox.{a.command}", outcome, reason)
 
 
 if __name__ == "__main__":
