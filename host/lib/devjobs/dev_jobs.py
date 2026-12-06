@@ -459,7 +459,8 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         # RA_REPLY_TEXTS: reviews get every assistant message of the turn ("texts"), for the verdict (review_turn).
         extra = dict(RA_INSTRUCTIONS=rules, RA_AGENT=agent, RA_WORKDIR=str(workdir), RA_TRACE_ID=self.job["trace_id"],
                      RA_READONLY="1" if readonly else "", RA_REPLY_TEXTS="1" if readonly else "",
-                     RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)))
+                     RA_CHAT_ID="", RA_USER_ID="", RA_CONV_ID="", RA_CLI_GUARD=str(cli_guard.ensure(CLI_GUARD_DIR)),
+                     TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # the agents' own `make validate`
         self.last_texts = []
         try:
             p = accounts.start_chat(agent, job_account(self.job), session, extra, RA_ROOT)

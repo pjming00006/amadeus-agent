@@ -315,7 +315,9 @@ no auto-merge, no auto-sync, no GitHub check or status (no new GitHub write cred
   `worktrees/pr-validate/`, then `git read-tree -u --reset <tree>`: the merged files in ~0.1 s (measured: 0.07 s,
   6 MB for this repo), no merge state or commit. The clone's `.venv` is linked in; `TF_PLUGIN_CACHE_DIR` points at
   `~/.cache/remote-agent/terraform-plugins` (without it each run downloaded ~2.1 GB of providers into the
-  worktree). Removed after every run (and any leftover from a bridge restart before the next).
+  worktree). The worktree is removed after every run (and any leftover from a bridge restart before the next).
+  The same cache (`host_config.tf_plugin_cache`) goes to every dev/review turn and the job runner's check, and is
+  the Makefile's default `TF_PLUGIN_CACHE_DIR`, so `.terraform` holds symlinks everywhere on the host.
 - **Cost.** `nice -n 10 make validate`, killed after 15 min. Measured 2026-12-04 on the 4 GB host for this repo:
   ~3 min, MemAvailable down ~520 MB at peak (largest process ~540 MB, `terraform validate`). While a dev job
   runs and MemAvailable is under 1.5 GB (`MIN_AVAILABLE_KB`) the check waits (polls every minute, up to 3 h) and

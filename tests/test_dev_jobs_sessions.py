@@ -134,6 +134,8 @@ class FixRoundSessionTest(JobHarness):
         self.run_job()
         for _, _, env in self.calls:
             self.assertEqual(env["RA_CLI_GUARD"], str(self.tmp / "guard"))
+            # the agents' own `make validate` links Terraform providers from the shared cache
+            self.assertEqual(env["TF_PLUGIN_CACHE_DIR"], str(support.TF_PLUGIN_CACHE))
         self.assertTrue(os.access(self.tmp / "guard/codex", os.X_OK))
 
     def test_long_git_context_is_cut(self):
