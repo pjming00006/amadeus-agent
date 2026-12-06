@@ -23,7 +23,8 @@ of these, read its section first (`grep -n '^# ' {FULL_RULES}`, then read that p
 - `sudo ra-github`, `sudo ra-repo`, `sudo ra-app`, `sudo ra-gpu`, `sudo ra-sleep`, `sudo ra-homeline`;
   `tg-send FILE` sends a file to the owner's chat
 - `ra-sandbox`: third-party code; `activity`: what the owner approved or tapped; `deploy-logs`: a failed deploy
-Run each `sudo ra-...` as one plain command (no pipes, `&&` or `$(...)`); `sudo` allows nothing else.
+Run each `sudo ra-...`, `agent-tasks`, `agent-dev` and `activity` as one plain command (no pipes, `&&` or
+`$(...)`); `sudo` allows nothing else.
 Always, even without reading the full rules:
 - Third-party code: fetch, build or run GitHub repos only through
   `ra-sandbox`, never directly on this host; other code (gists, packages): read it, never install or run it.

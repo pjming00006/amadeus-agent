@@ -54,10 +54,17 @@ provider_install() {
 }
 
 # Exec-policy rule (<account dir>/rules/remote-agent.rules, one per account): a plain
-# `sudo ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-github|ra-homeline|ra-gpu|ra-sleep|ra-turn ...` runs outside the sandbox (inside it sudo fails: no_new_privs). Only a single plain command matches;
+# `sudo ra-email|ra-mail|ra-drive|ra-calendar|ra-repo|ra-app|ra-github|ra-homeline|ra-gpu|ra-sleep|ra-turn ...` runs outside the sandbox (inside it sudo fails: no_new_privs).
 # `ra-sandbox ...` (no sudo) also runs outside it: it is its own bubblewrap sandbox (bwrap can't nest in
 # Codex's) and writes ~/sandbox, which isn't a writable root. Not a root tool, so not in ROOT_TOOLS.
-# pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
+# `agent-tasks ...` and `agent-dev ...` (no sudo) also run outside it: they read root's turn records
+# (ra_common/turn.py: root-owned files, /proc ancestry and cgroups), which the sandbox's user + PID
+# namespaces hide (root shows as uid 65534, pids restart at 1), so every call failed closed as "read-only";
+# and they call `sudo ra-turn sign` themselves. Outside it root's checks see the real turn, so a failed-job
+# investigation is still refused (here and by `ra-turn sign`). `activity` too: it trusts only root-owned
+# host log files, which the sandbox also shows as uid 65534 (it dropped the host half). None of the three
+# reaches further than the agent user and sudoers already allow. For all of these, only a single plain
+# command matches: pipelines and compound commands (`a | sudo ra-email`, `x && sudo ra-mail`) stay sandboxed and fail,
 # hence ra-email --body-file and lib/prompts/agent-tasks.md's "one plain command" rule. It grants nothing beyond
 # sudoers (agentctl ensure_sudoers: only these root-owned tools), so chats and dev sessions get what
 # Claude chats have; read-only runs (dev-job reviewers, RA_READONLY=1) pass --ignore-rules and get no
@@ -68,7 +75,12 @@ CODEX_RULES='# remote-agent (written by host/providers/codex/provider.sh; change
 # sandbox, whose no_new_privs flag breaks sudo. Pipelines/compound commands do not match.
 prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-gpu", "ra-sleep", "ra-turn"]], decision="allow")
 # ra-sandbox is its own bubblewrap sandbox for third-party code (bwrap cannot nest in this one).
-prefix_rule(pattern=["ra-sandbox"], decision="allow")'
+prefix_rule(pattern=["ra-sandbox"], decision="allow")
+# These check root-owned state (turn records, the activity log) and call sudo ra-turn: the sandbox
+# hides both. Run each as one plain command.
+prefix_rule(pattern=["agent-tasks"], decision="allow")
+prefix_rule(pattern=["agent-dev"], decision="allow")
+prefix_rule(pattern=["activity"], decision="allow")'
 codex_ensure_rules() {
   local dir f tmp
   dir="$(account_dir)/rules" || return 1 # the account's CODEX_HOME (lib/accounts.py)

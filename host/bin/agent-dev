@@ -123,6 +123,8 @@ def main():
         sub.add_parser(name).add_argument("id")
     a = ap.parse_args()
     if a.cmd in ("start", "cancel") and (turn_record.read_only() or os.environ.get("RA_TASK_KIND") == "jobfail"):
+        if turn_record.current() == "unknown" and turn_record.sandboxed():
+            sys.exit("error: " + turn_record.SANDBOXED.format(cmd="agent-dev"))
         sys.exit(NO_JOBFAIL)
     try:
         if a.cmd == "start":

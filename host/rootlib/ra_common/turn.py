@@ -174,6 +174,17 @@ def bridge_main_pid(run=None):
         return 0
 
 
+def in_user_namespace(proc=None):
+    """True when this process runs in a user namespace (e.g. Codex's bubblewrap sandbox), where root's files
+    show up as uid 65534 and /proc ancestry stops at the sandbox: the records can't be checked from there.
+    Only explains a Failed to the caller; it never makes a check pass."""
+    try:
+        with open(os.path.join(proc or PROC, "self", "uid_map"), encoding="ascii") as f:
+            return f.read(MAX_FILE).split() != ["0", "0", "4294967295"]
+    except OSError:
+        return False
+
+
 # ---- records ----------------------------------------------------------------------------------------------
 
 def _check(p, kind):
