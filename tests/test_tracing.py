@@ -175,6 +175,7 @@ class PropagationTest(unittest.TestCase):
         self.assertEqual((e["model"], e["num_turns"], e["usage"]["output_tokens"]), ("m1", 2, 6))
         self.assertEqual((e["message_chars"], e["attachments"], e["account"]), (len("hello there"), 1, "main"))
         self.assertIsInstance(e["wall_ms"], int)
+        self.assertIs(e["resumed"], False)
 
     def test_queue_wait_and_concurrency_from_the_workers_turn(self):
         """A worker's turn (Bridge.next_message) carries its queue wait; unattended turns don't pass the turn,
@@ -223,15 +224,19 @@ class PropagationTest(unittest.TestCase):
         runner = object.__new__(dev_jobs.Runner)
         runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "claude", "round": 2},
                                                             float("inf"), lambda: None)
+        runner.phase = ("dev", 2)
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen):
             runner.agent_turn(None, "task", self.tmp, "rules")
             runner.agent_turn("s", "review it", self.tmp, "rules", readonly=True)
+            runner.phase = ("sync", 2)
+            runner.agent_turn(None, "sync", self.tmp, "rules")
         tid = runner.job["trace_id"]
-        self.assertEqual([env["RA_TRACE_ID"] for env in seen], [tid, tid])
-        dev, review = events("turns")
+        self.assertEqual([env["RA_TRACE_ID"] for env in seen], [tid, tid, tid])
+        dev, review, sync = events("turns")
         self.assertEqual((dev["entry"], dev["role"], dev["round"], dev["job_id"], dev["total_cost_usd"]),
                          ("dev_job", "dev", 2, "abcdef", 0.5))
-        self.assertEqual((review["role"], review["trace_id"]), ("review", tid))
+        self.assertEqual((review["role"], review["trace_id"], review["resumed"]), ("review", tid, True))
+        self.assertEqual((sync["role"], sync["resumed"]), ("sync", False))
 
 
     def test_dev_job_usage_limit_is_limited(self):
@@ -246,6 +251,7 @@ class PropagationTest(unittest.TestCase):
         runner = object.__new__(dev_jobs.Runner)
         runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "claude"}, float("inf"),
                                                             lambda: None)
+        runner.phase = None
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), self.assertRaises(dev_jobs.JobError):
             runner.agent_turn(None, "task", self.tmp, "rules")
         (e,) = events("turns")

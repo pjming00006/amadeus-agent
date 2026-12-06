@@ -125,7 +125,7 @@ def metrics_from_reply(stdout):
     return {}
 
 
-def turn_event(trace_id, entry, provider, outcome, metrics=None, *, session_id=None, account=None, fallback=False,
+def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None, session_id=None, account=None, fallback=False,
                message_chars=None, attachments=0, wall_ms=None, reason=None, role=None, round=None, task_id=None,
                job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None):
     """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null. queue_ms,
@@ -137,6 +137,7 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, session_id=N
         "entry": entry, "role": role, "round": _int(round), "task_id": _str(task_id, 64), "job_id": _str(job_id, 64),
         "provider": provider, "account": account, "model": _str(m.get("model")),
         "session_id": _str(session_id or m.get("session_id")),
+        "resumed": resumed if isinstance(resumed, bool) else None,
         "duration_ms": _int(m.get("duration_ms")), "wall_ms": _int(wall_ms), "num_turns": _int(m.get("num_turns")),
         "total_cost_usd": _num(m.get("total_cost_usd")),
         "usage": {k: _int(usage.get(k)) for k in USAGE_KEYS},
@@ -178,10 +179,11 @@ def reply_outcome(stdout, limited):
 
 def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
     """The chat bridge's turn event. trace: {trace_id, entry, provider, account, fallback, attachments,
-    message_chars, task_id, queue_ms, slot_wait_ms, concurrency}; started: time.monotonic() before the call."""
+    message_chars, task_id, queue_ms, slot_wait_ms, concurrency, resumed}; started: monotonic time before the call."""
     trace = trace if isinstance(trace, dict) else {}
     return write_turn(trace.get("trace_id"), trace.get("entry") or "telegram", trace.get("provider"), outcome,
-                      metrics_from_reply(stdout), session_id=session_id, account=trace.get("account"),
+                      metrics_from_reply(stdout), resumed=trace.get("resumed"), session_id=session_id,
+                      account=trace.get("account"),
                       fallback=bool(trace.get("fallback")), message_chars=trace.get("message_chars"),
                       attachments=trace.get("attachments") or 0, reason=reason, task_id=trace.get("task_id"),
                       queue_ms=trace.get("queue_ms"), slot_wait_ms=trace.get("slot_wait_ms"),

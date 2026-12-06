@@ -31,7 +31,7 @@ select
   tool,
   action,
   split_part(action, '.', 1) as action_family,
-  writer = 'root' or split_part(action, '.', 1) in (
+  writer = 'root' or action = 'dev_job.timing' or split_part(action, '.', 1) in (
     {%- for f in agent_request_families() %}'{{ f }}'{{ ", " if not loop.last }}{% endfor -%}
   ) as counts_as_request,
   outcome,

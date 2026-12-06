@@ -1,5 +1,5 @@
 {#
-  The trace events of one directory (turns | actions | tools) as a relation with exactly `columns`
+  The trace events of one directory (turns | actions | tools | models) as a relation with exactly `columns`
   (an ordered dict: name -> DuckDB type). Explicit columns, so a key no event has yet is just NULL and
   a new key the models don't know is ignored; union_by_name across the daily files; malformed lines
   (e.g. one cut short by a full disk) are skipped. A directory with no *.jsonl yet (tools/ before

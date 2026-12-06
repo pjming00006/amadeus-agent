@@ -41,23 +41,60 @@ turn_agg as (
     arg_min(entry, event_at) as entry,
     arg_min(provider, event_at) as provider,
     string_agg(distinct provider, ',' order by provider) as providers,
+    string_agg(distinct model, ',' order by model) as models,
     arg_min(account, event_at) as account,
     any_value(task_id) as task_id,
     any_value(job_id) as job_id,
     count(*) as turn_count,
     sum(cost_usd) as total_cost_usd,
     count_if(cost_usd is null) as turns_without_cost,
-    sum(input_tokens) as input_tokens,
-    sum(output_tokens) as output_tokens,
-    sum(cache_read_tokens) as cache_read_tokens,
-    sum(cache_creation_tokens) as cache_creation_tokens,
+    count_if(provider = 'local') as local_turns,
+    count(wall_ms) as timed_turns,
     sum(wall_ms) as duration_ms,
     sum(duration_ms) as provider_duration_ms,
+    sum(queue_ms) as bridge_queue_ms,
+    sum(slot_wait_ms) as slot_wait_ms,
     arg_max(outcome, event_at) as outcome,
     count_if(outcome = 'error') as error_turns,
     bool_or(outcome = 'limited') as hit_usage_limit,
     bool_or(is_fallback) as used_fallback
   from turns
+  group by trace_id
+),
+
+usage_agg as (
+  select
+    trace_id,
+    string_agg(distinct usage_source, ',' order by usage_source) as usage_sources,
+    count_if(usage_expected) as usage_records_expected,
+    count(processed_input_tokens) as input_records_measured,
+    count(output_tokens) as output_records_measured,
+    count(cache_read_tokens) as cache_read_records_measured,
+    count(cache_creation_tokens) as cache_write_records_measured,
+    sum(processed_input_tokens) as processed_input_tokens,
+    sum(uncached_input_tokens) as input_tokens,
+    sum(output_tokens) as output_tokens,
+    sum(cache_read_tokens) as cache_read_tokens,
+    sum(cache_creation_tokens) as cache_creation_tokens
+  from {{ ref('fct_usage') }}
+  where trace_id is not null
+  group by trace_id
+),
+
+model_agg as (
+  select
+    trace_id,
+    string_agg(distinct alias, ',' order by alias) as gateway_aliases,
+    string_agg(distinct backend, ',' order by backend) as gateway_backends,
+    count(*) as model_calls,
+    count_if(outcome = 'refused') as model_refusals,
+    count_if(outcome = 'error') as model_errors,
+    count(latency_ms) as timed_model_calls,
+    sum(latency_ms) as model_duration_ms,
+    sum(cost_usd) as gateway_cost_usd,
+    count(cost_usd) as priced_model_calls
+  from {{ ref('stg_model_calls') }}
+  where trace_id is not null
   group by trace_id
 ),
 
@@ -67,6 +104,7 @@ tool_agg as (
     count(*) as tool_calls,
     count_if(outcome = 'error') as tool_errors,
     count_if(outcome = 'denied') as tool_denied,
+    count(duration_ms) as timed_tool_calls,
     sum(duration_ms) as tool_duration_ms
   from tools
   group by trace_id
@@ -78,12 +116,18 @@ action_agg as (
     count(*) as action_count,
     histogram(action) as action_counts,
     count_if(outcome = 'refused') as actions_refused,
-    count_if(outcome = 'error') as actions_failed,
+    count_if(outcome in ('error', 'failed')) as actions_failed,
     count_if(action = 'email.send' and outcome = 'ok') as emails_sent,
     count_if(action = 'email.propose' and outcome = 'pending_approval') as emails_pending_approval,
     count_if(action_family = 'mail') as mail_actions,
     count_if(action_family = 'drive') as drive_actions,
-    count_if(action = 'tg.send_file' and outcome = 'ok') as files_sent
+    count_if(action = 'tg.send_file' and outcome = 'ok') as files_sent,
+    arg_max(meta ->> 'job_id', event_at) filter (where action = 'dev_job.timing') as job_id,
+    arg_max(meta ->> 'status', event_at) filter (where action = 'dev_job.timing') as job_status,
+    arg_max_null(try_cast(meta ->> 'queue_ms' as bigint), event_at)
+      filter (where action = 'dev_job.timing') as job_queue_ms,
+    arg_max_null(try_cast(meta ->> 'duration_ms' as bigint), event_at)
+      filter (where action = 'dev_job.timing') as job_execution_ms
   from actions
   group by trace_id
 )
@@ -93,24 +137,56 @@ select
   spine.trace_date,
   spine.first_event_at,
   spine.last_event_at,
-  coalesce(turn_agg.entry, 'unknown') as entry,
+  coalesce(turn_agg.entry, case when action_agg.job_id is not null then 'dev_job' else 'unknown' end) as entry,
+  case
+    when entry = 'telegram' then 'telegram'
+    when entry = 'scheduled' then 'scheduled'
+    when entry = 'dev_job' then 'dev_job'
+    else 'other'
+  end as workload,
   turn_agg.provider,
   turn_agg.providers,
+  turn_agg.models,
   turn_agg.account,
   turn_agg.task_id,
-  turn_agg.job_id,
+  coalesce(turn_agg.job_id, action_agg.job_id) as job_id,
+  action_agg.job_status,
   coalesce(turn_agg.turn_count, 0)::bigint as turn_count,
   turn_agg.total_cost_usd,
   coalesce(turn_agg.turns_without_cost, 0)::bigint as turns_without_cost,
-  coalesce(turn_agg.input_tokens, 0)::bigint as input_tokens,
-  coalesce(turn_agg.output_tokens, 0)::bigint as output_tokens,
-  coalesce(turn_agg.cache_read_tokens, 0)::bigint as cache_read_tokens,
-  coalesce(turn_agg.cache_creation_tokens, 0)::bigint as cache_creation_tokens,
+  usage_agg.* exclude (trace_id, usage_records_expected, input_records_measured, output_records_measured,
+                       cache_read_records_measured, cache_write_records_measured),
+  coalesce(usage_agg.usage_records_expected, 0) as usage_records_expected,
+  coalesce(usage_agg.input_records_measured, 0) as input_records_measured,
+  coalesce(usage_agg.output_records_measured, 0) as output_records_measured,
+  coalesce(usage_agg.cache_read_records_measured, 0) as cache_read_records_measured,
+  coalesce(usage_agg.cache_write_records_measured, 0) as cache_write_records_measured,
+  coalesce(turn_agg.local_turns, 0) as local_turns,
+  coalesce(turn_agg.local_turns, 0) > 0 and model_agg.model_calls is null as missing_gateway_trace,
+  not missing_gateway_trace and coalesce(usage_agg.usage_records_expected > 0
+    and usage_agg.input_records_measured = usage_agg.usage_records_expected, false) as input_covered,
+  not missing_gateway_trace and coalesce(usage_agg.usage_records_expected > 0
+    and usage_agg.output_records_measured = usage_agg.usage_records_expected, false) as output_covered,
+  model_agg.gateway_aliases,
+  model_agg.gateway_backends,
+  coalesce(model_agg.model_calls, 0) as model_calls,
+  coalesce(model_agg.model_refusals, 0) as model_refusals,
+  coalesce(model_agg.model_errors, 0) as model_errors,
+  coalesce(model_agg.timed_model_calls, 0) as timed_model_calls,
+  model_agg.model_duration_ms,
+  model_agg.gateway_cost_usd,
+  coalesce(model_agg.priced_model_calls, 0) as priced_model_calls,
+  coalesce(turn_agg.timed_turns, 0) as timed_turns,
   turn_agg.duration_ms,
   turn_agg.provider_duration_ms,
+  turn_agg.bridge_queue_ms,
+  turn_agg.slot_wait_ms,
+  action_agg.job_queue_ms,
+  action_agg.job_execution_ms,
   coalesce(tool_agg.tool_calls, 0)::bigint as tool_calls,
   coalesce(tool_agg.tool_errors, 0)::bigint as tool_errors,
   coalesce(tool_agg.tool_denied, 0)::bigint as tool_denied,
+  coalesce(tool_agg.timed_tool_calls, 0) as timed_tool_calls,
   tool_agg.tool_duration_ms,
   coalesce(action_agg.action_count, 0)::bigint as action_count,
   coalesce(action_agg.action_counts, map()) as action_counts,
@@ -127,5 +203,7 @@ select
   coalesce(turn_agg.used_fallback, false) as used_fallback
 from spine
 left join turn_agg using (trace_id)
+left join usage_agg using (trace_id)
+left join model_agg using (trace_id)
 left join tool_agg using (trace_id)
 left join action_agg using (trace_id)

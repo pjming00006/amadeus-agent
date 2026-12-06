@@ -10,7 +10,7 @@ SPOOL (root:agent 0750, files 0640: the agent can read them but not write one, s
 turn in the owner's chat (the first allowlisted Telegram user) through lib/chat/unattended_turn.py, like a
 scheduled task: default agent, main account, fresh conversation, labeled reply, usage-limit fallback,
 the task idle clock (lib/idle_stop.py: not owner activity). Unlike a task: no failure emails and not in
-the weekly task report (trace entry "mail").
+the weekly task report (trace entries "mail" and "peer_mail").
 
 Spool file: {"v": 1, "id": "<time>-<hex>", "created": epoch,
              "forwards": [{"id", "received", "note", "path", "kind"}]}
@@ -514,7 +514,7 @@ def resume(tb, tg, agents, msg, state, lock):
     peer = msg["mail"]["peer"]
     r, owner, rid = peer["resume"], msg.get("user_id"), peer["request"]
     what = ("mail", rid)
-    trace = {"trace_id": tracing.new_trace_id(), "entry": "mail", "task_id": f"mail-{msg['mail']['id']}",
+    trace = {"trace_id": tracing.new_trace_id(), "entry": "peer_mail", "task_id": f"mail-{msg['mail']['id']}",
              "attachments": 0}
     why, conv = resume_problem(tg, state, lock, owner, r, agents)
     if why:
@@ -550,5 +550,6 @@ def run(tb, tg, agents, msg, state=None, lock=None):
         return r.not_run(tg, msg["chat_id"], label(batch), f"agent {agent} isn't available here")
     account = tb.accounts.DEFAULT
     log(f"running forwarded-email turn {t['id']} with {tb.accounts.label(agent, account)}")
-    trace = {"trace_id": tracing.new_trace_id(), "entry": "mail", "task_id": t["id"], "attachments": 0}
-    unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t, "peer_mail" if batch.get("peer") else None, state, lock)
+    kind = "peer_mail" if batch.get("peer") else None
+    trace = {"trace_id": tracing.new_trace_id(), "entry": kind or "mail", "task_id": t["id"], "attachments": 0}
+    unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t, kind, state, lock)

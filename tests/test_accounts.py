@@ -621,6 +621,7 @@ class DevJobAccountTest(TempHome):
         runner = object.__new__(dev_jobs.Runner)
         runner.job, runner.deadline, runner.check_cancel = ({"id": "abcdef", "agent": "codex", "account": "alt"},
                                                             float("inf"), lambda: None)
+        runner.phase = None
         with mock.patch.object(dev_jobs.subprocess, "Popen", FakePopen), \
                 mock.patch.object(dev_jobs, "CLI_GUARD_DIR", self.home / "guard"), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": "/leak"}):
