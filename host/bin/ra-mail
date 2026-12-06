@@ -851,6 +851,7 @@ REFUSALS = {
     "not_in_rules": "the sender isn't in the mail rules",
     "peer_off": "that correspondent is switched off (/peer on NAME)",
     "rule_drop": "the correspondent's rule says drop",
+    "unreadable": "the message couldn't be read (malformed MIME)",
     # Verified as the owner's and archived, but no turn (check_scope, scoped_forward): `refused` says so.
     "stale": "its signed Date is more than 15 minutes from when it arrived (an old email sent again?)",
     "date_unsigned": "no DKIM signature of the owner's domain covering its Date",
@@ -888,6 +889,11 @@ class OwnSent(Refused):
     def __init__(self, msg_id):
         super().__init__(f"message {msg_id} is the bot's own sent mail (ra-email sent it), not incoming mail; "
                          "it's not shown")
+
+
+class Unreadable(Failed):
+    """This one message can't be parsed or rendered (malformed MIME): permanent, unlike Gmail trouble (a plain
+    Failed). The archive run drops it with the reason code "unreadable" and goes on with the next message."""
 
 
 class NotVerified(Refused):
@@ -1143,7 +1149,7 @@ def parse_message(raw):
     try:
         return email.parser.BytesParser(policy=email.policy.default).parsebytes(raw)
     except Exception as e:  # noqa: BLE001 (hostile input: anything the parser trips on)
-        raise Failed(f"couldn't parse the message ({type(e).__name__})") from None
+        raise Unreadable(f"couldn't parse the message ({type(e).__name__})") from None
 
 
 def header(msg, name):
@@ -2445,6 +2451,7 @@ def cmd_archive(now=None):
         again = set(state["recheck"]["ids"])
         todo = [i for i in reversed(ids) if i not in state["done"]][:ARCHIVE_PER_RUN]
         for msg_id in todo:
+            route = (None, None, None)
             try:
                 route = peer_route(gm, msg_id, reg, owner, peers, mine, rechecking=msg_id in again) \
                     if peering else ("owner", None, None)
@@ -2481,7 +2488,17 @@ def cmd_archive(now=None):
                             and (e.received or now) > now - TURN_MAX_AGE:
                         alert.append((msg_id, e))
                 continue
-            except (Failed, RecursionError) as e:  # Gmail trouble: stop here, the rest waits for the next run
+            except (Unreadable, RecursionError) as e:  # this message only: dropped, never retried, the scan goes on
+                state["done"][msg_id] = now
+                ignored += 1
+                peer = route[1] if route[0] == "peer" else None
+                log_event("refused", id=msg_id, reason=f"unreadable ({type(e).__name__})", code="unreadable",
+                          **({"rule": peer.name} if peer else {}))
+                sender = peer.address if peer else owner if route[0] == "owner" else None
+                refused.append((msg_id, NotVerified(msg_id, "unreadable", False,
+                                                    received_at(route[2], None) if route[2] else None, sender)))
+                continue
+            except Failed as e:  # Gmail trouble: stop here, the rest waits for the next run
                 error = e
                 break
             entry["meta"]["turn"] = turn_status(entry, backfill or (peering and entry["received"] < state["since"]),
@@ -2636,7 +2653,8 @@ MORE_EVERY = 3600
 CARDS_PER_RUN = 10                # carried-over cards shown per run (the rest the next run)
 NONCE = re.compile(r"[0-9a-f]{32}")
 DROP_REASONS = {"not_in_rules": "sender not in rules", "not_owner": "sender not in rules",
-                "peer_off": "correspondent switched off", "rule_drop": "the rule says drop", "too_large": "too large"}
+                "peer_off": "correspondent switched off", "rule_drop": "the rule says drop", "too_large": "too large",
+                "unreadable": "couldn't be read"}
 
 
 def drop_reason(code):

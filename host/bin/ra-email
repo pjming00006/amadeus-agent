@@ -1254,6 +1254,19 @@ class PeerBudget(Refused):
         self.name = name
 
 
+# Per-correspondent state files: send counters and budget-notice marks live under distinct prefixes, so no
+# peer name (correspondents.NAME) can make one's file another's (e.g. peers "muse" and "notice-muse").
+PEER_SEND_STATE, PEER_NOTICE_STATE = "email-peer-send-", "email-peer-notice-"
+
+
+def peer_send_bucket(entry):
+    return RateLimit(PEER_SEND_STATE + entry.name, entry.send["daily_outbound"], "correspondent emails")
+
+
+def peer_notice_bucket(name):
+    return RateLimit(PEER_NOTICE_STATE + name, 1)
+
+
 def reserve_peer_send(meta, registry, peers, now):
     """Reserve all applicable buckets before consuming a signed draft."""
     recipients = meta["to"] + meta["cc"]
@@ -1262,8 +1275,7 @@ def reserve_peer_send(meta, registry, peers, now):
     if owner not in recipients:
         raise Refused("the owner copy changed; ask the agent to propose the email again")
     ordinary = [addr for addr in recipients if addr != owner and not registry.is_peer_address(addr)]
-    buckets = [(e, RateLimit(f"email-peer-{e.name}", e.send["daily_outbound"], "correspondent emails"))
-               for e in peers if e.send["daily_outbound"] is not None]
+    buckets = [(e, peer_send_bucket(e)) for e in peers if e.send["daily_outbound"] is not None]
     for entry, bucket in buckets:
         if len(bucket.recent(now)) >= entry.send["daily_outbound"]:
             raise PeerBudget(entry.name, entry.send["daily_outbound"])
@@ -1434,7 +1446,7 @@ def cmd_approval(stdin):
         code, text = 3, f"⏳ Mail budget reached\nReason: {e}"
         now = int(time.time())
         with Lock("email-pending"):
-            notices = RateLimit(f"email-peer-notice-{e.name}", 1)
+            notices = peer_notice_bucket(e.name)
             show = not notices.recent(now)
             if show:
                 notices.take(now)

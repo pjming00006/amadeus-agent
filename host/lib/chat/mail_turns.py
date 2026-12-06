@@ -27,6 +27,7 @@ import datetime
 import json
 import pathlib
 import re
+import threading
 import time
 
 import host_config  # same directory
@@ -84,18 +85,51 @@ def target(tg, owner):
     return chat if chat and private_group(tg, chat, owner) else owner
 
 
-def command(tg, owner, chat, text):
+# /mailchat here|off run on their own threads (here waits on Telegram's membership checks), so the routing
+# change is ordered: each command takes a generation under ROUTING_LOCK, a here commits only if no later
+# command started meanwhile, and a command older (by the Lambda's (date, update id)) than the newest one
+# seen is refused as superseded.
+ROUTING_LOCK = threading.Lock()
+_routing = {"gen": 0, "order": None}
+
+
+def _start_change(order):
+    """-> this command's generation, or None when a newer /mailchat change was already seen."""
+    with ROUTING_LOCK:
+        if order is not None and _routing["order"] is not None and tuple(order) <= _routing["order"]:
+            return None
+        _routing["gen"] += 1
+        if order is not None:
+            _routing["order"] = tuple(order)
+        return _routing["gen"]
+
+
+def _superseded(trace_id, what):
+    tracing.write_action("bridge", what, "refused", "superseded", trace_id=trace_id)
+    return notice("❌ Mail chat not changed", "A newer /mailchat command came first. Send this one again.")
+
+
+def command(tg, owner, chat, text, order=None):
     words = text.lower().split()[1:] or ["status"]
     trace_id = tracing.new_trace_id()
     if words == ["here"]:
+        gen = _start_change(order)
+        if gen is None:
+            return _superseded(trace_id, "mailchat.set")
         if not str(chat).startswith("-") or not private_group(tg, chat, owner):
             tracing.write_action("bridge", "mailchat.set", "refused", "not_private_group", trace_id=trace_id)
             return notice("❌ Mail chat not set", "Use /mailchat here in a group with just you and the bot.")
-        host_config.write_json(CHAT, {"chat_id": str(chat)})
+        with ROUTING_LOCK:
+            if _routing["gen"] != gen:
+                return _superseded(trace_id, "mailchat.set")
+            host_config.write_json(CHAT, {"chat_id": str(chat)})
         tracing.write_action("bridge", "mailchat.set", "ok", None, trace_id=trace_id)
         return notice("✅ Mail chat set", "Mail cards, notices, turns and their replies come here.")
     if words == ["off"]:
-        CHAT.unlink(missing_ok=True)
+        if _start_change(order) is None:
+            return _superseded(trace_id, "mailchat.off")
+        with ROUTING_LOCK:
+            CHAT.unlink(missing_ok=True)
         tracing.write_action("bridge", "mailchat.off", "ok", None, trace_id=trace_id)
         return notice("✅ Mail chat off", "Mail goes to your private chat.")
     if words == ["status"]:
@@ -183,7 +217,8 @@ def notice_text(text, tz="UTC"):
     if kind == "dropped":
         sender = v.get("sender") or "unknown sender"
         reason = {"not_in_rules": "sender not in rules", "peer_off": "correspondent off",
-                  "rule_drop": "receive rule drops mail", "too_large": "size limit"}.get(v.get("code"), "signature failed")
+                  "rule_drop": "receive rule drops mail", "too_large": "size limit",
+                  "unreadable": "couldn't be read"}.get(v.get("code"), "signature failed")
         return f"❌ Dropped · {when or 'time unavailable'} · {reason} · {sender} (unverified)"
     if kind == "more_dropped" and type(v.get("count")) is int:
         return f"❌ +{v['count']} more dropped today"

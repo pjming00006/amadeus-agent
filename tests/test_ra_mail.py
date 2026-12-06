@@ -1237,6 +1237,42 @@ class ArchiveTest(Base):
         self.assertEqual(sum(x.get("notice") == "dropped" for x in self.spooled()), 10)
         self.assertEqual(sum(x.get("notice") == "more_dropped" for x in self.spooled()), 1)
 
+    def test_unreadable_peer_message_is_dropped_and_the_scan_goes_on(self):
+        """A permanently unparsable message isn't Gmail trouble: it's dropped once with a metadata-only inbound
+        decision ("unreadable"), labeled refused, never fetched again, and the owner's forward behind it is
+        archived in the same run."""
+        peer = self.registered_peer()
+        self.first_run()
+        self.add_peer_mail(peer, "broken", subject="[RA-#123] BROKEN-MIME")
+        self.gmail.add("fwd", make_raw(), date=(self.NOW + 5) * 1000)
+        real = rm.parse_message
+
+        def parse(raw):
+            if b"BROKEN-MIME" in raw:
+                raise rm.Unreadable("couldn't parse the message (HeaderParseError)")
+            return real(raw)
+        with mock.patch.object(rm, "parse_message", parse), \
+                mock.patch.object(rm, "trace_write", wraps=rm.trace_write) as traces:
+            text, ok = self.archive(self.NOW + 10)
+        self.assertTrue(ok, text)
+        self.assertEqual([r["id"] for r in self.index()], ["fwd"])
+        self.assertTrue(any(x.get("forwards", [{}])[0].get("id") == "fwd" for x in self.spooled()))
+        [drop] = [x for x in self.spooled() if x.get("notice") == "dropped"]
+        self.assertEqual((drop["email"], drop["code"], drop["sender"]), ("broken", "unreadable", peer.address))
+        by_id = {c.kwargs["meta"]["id"]: (c.kwargs["outcome"], c.kwargs["meta"]) for c in traces.call_args_list
+                 if c.kwargs.get("action") == "mail.inbound"}
+        self.assertEqual(by_id["broken"][0], "refused")
+        self.assertEqual((by_id["broken"][1]["action"], by_id["broken"][1]["reason"]), ("drop", "unreadable"))
+        self.assertNotIn("BROKEN", json.dumps(by_id))
+        self.assertIn(rm.REFUSED_LABEL, self.gmail.label_names("broken"))
+        self.assertIn("unreadable", {r["reason"] for r in rm.load_refused().values()})
+
+        raws = len(self.gmail.requests("raw"))
+        with mock.patch.object(rm, "parse_message", parse):
+            text, ok = self.archive(self.NOW + 130)
+        self.assertTrue(ok, text)
+        self.assertEqual(len(self.gmail.requests("raw")), raws, "the unreadable id isn't fetched again")
+
     def test_peer_dkim_prefix_must_identify_one_signature_across_domains(self):
         entry = self.registered_peer()
         self.first_run()

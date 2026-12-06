@@ -611,6 +611,14 @@ class BridgeCommandTest(LambdaBase):
                          [("chat", "mailchat", "started"), ("chat", "mailchat", "started"),
                           ("peer", "off", "started")])
 
+    def test_mailchat_carries_the_update_id_for_ordering(self):
+        queued = []
+        with mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)):
+            self.send("/mailchat off")
+            self.send("/new hello")
+        self.assertEqual((queued[0]["update_id"], queued[0]["date"]), (10, 0))
+        self.assertNotIn("update_id", queued[1], "only /mailchat needs it")
+
     def test_state_changing_commands(self):
         queued = []
         with mock.patch.object(h, "queue_for_bridge", lambda body: queued.append(body)):
