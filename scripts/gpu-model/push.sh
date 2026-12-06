@@ -44,11 +44,10 @@ case "$cmd" in
          echo 'Setup started (downloads ~18 GB of weights). Check: push.sh $id status'"
     ;;
   status)
-    run 'for u in gpu-model-setup gpu-model-benchmark gpu-model-vllm gpu-model-idle.timer; do
+    run 'for u in gpu-model-setup gpu-model-benchmark gpu-model-vllm nginx gpu-model-idle.timer; do
            printf "%s: %s\n" "$u" "$(systemctl is-active "$u" 2>/dev/null || true)"; done
-         port=$(. /etc/gpu-model/settings.env 2>/dev/null; [ -f /etc/gpu-model/settings.local.env ] && . /etc/gpu-model/settings.local.env; echo "${MODEL_PORT:-8000}")
-         if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null; then echo "Health: ok"; else echo "Health: not ready"; fi
-         python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/idle-state.json\")); print(\"Hours today: %.2f\" % (s[\"run_seconds\"]/3600))" 2>/dev/null || true
+         if curl -fsS -m 5 -o /dev/null http://127.0.0.1:18000/health 2>/dev/null; then echo "Health: ok"; else echo "Health: not ready"; fi
+         python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/idle-state.json\")); print(\"Hours in past 24 h: %.2f\" % (s[\"run_seconds\"]/3600))" 2>/dev/null || true
          python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/vllm/kv-state.json\")); print(\"KV cache: %s, MAX_MODEL_LEN %s (%s)\" % (s.get(\"dtype\"), s.get(\"max_model_len\"), s.get(\"phase\"))); s.get(\"fallback\") and print(\"KV fallback: \" + s[\"fallback\"])" 2>/dev/null || true
          echo "--- setup log (last 15 lines)"
          if systemctl is-active --quiet gpu-model-setup; then journalctl -u gpu-model-setup -n 15 --no-pager -o cat 2>/dev/null || true

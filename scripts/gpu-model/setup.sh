@@ -40,9 +40,12 @@ for f in "$ETC/settings.env" "$ETC/settings.local.env"; do
   . "$f"
 done
 
+[[ "$MODEL_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$MODEL_PORT" -le 65535 ] && [ "$MODEL_PORT" != 18000 ] ||
+  die "MODEL_PORT must be a TCP port other than the vLLM loopback port (18000)"
+
 log "packages"
 apt-get update -q
-apt-get install -y -q python3-venv python3-dev build-essential ubuntu-drivers-common curl
+apt-get install -y -q python3-venv python3-dev build-essential ubuntu-drivers-common curl nginx
 
 reboot=0
 major=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 || true)
@@ -72,6 +75,19 @@ if [ ! -s "$ETC/api-key" ]; then
 fi
 chown root:root "$ETC/api-key"
 chmod 0600 "$ETC/api-key"
+
+log "authenticated model listener"
+key=$(<"$ETC/api-key")
+[[ "$key" =~ ^[a-f0-9]{64}$ ]] || die "invalid GPU model API key"
+site=$(<"$SRC/nginx.conf")
+site=${site//@MODEL_PORT@/$MODEL_PORT}
+site=${site//@API_KEY@/$key}
+(umask 077 && printf '%s\n' "$site" >"$ETC/nginx-site.new")
+mv -f "$ETC/nginx-site.new" "$ETC/nginx-site.conf"
+unset key site
+ln -sfn "$ETC/nginx-site.conf" /etc/nginx/sites-enabled/gpu-model
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
 
 lock_sha=$(sha256sum "$SRC/vllm-requirements.txt" | cut -d' ' -f1)
 if [ "$(cat "$GM/venv/.lock-sha256" 2>/dev/null || true)" != "$lock_sha" ]; then
@@ -107,12 +123,13 @@ log "systemd units"
 install -m 0644 "$SRC"/systemd/gpu-model-vllm.service "$SRC"/systemd/gpu-model-idle.service \
   "$SRC"/systemd/gpu-model-idle.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable gpu-model-vllm.service gpu-model-idle.timer
+systemctl enable nginx.service gpu-model-vllm.service gpu-model-idle.timer
 if [ "$reboot" = 1 ]; then
   log "done; rebooting in 1 minute to load the NVIDIA driver. vLLM starts after the reboot."
   shutdown -r +1
 else
   systemctl restart gpu-model-vllm.service
+  systemctl restart nginx.service
   systemctl start gpu-model-idle.timer
   log "done; vLLM is starting (a few minutes): push.sh INSTANCE_ID status"
 fi

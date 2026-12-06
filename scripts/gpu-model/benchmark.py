@@ -162,7 +162,7 @@ def render(r):
 
 class Server:
     def __init__(self, settings, key):
-        self.base = f"http://127.0.0.1:{settings.get('MODEL_PORT', '8000')}"
+        self.base = "http://127.0.0.1:18000"
         self.model = settings.get("SERVED_MODEL_NAME", "qwen3.6-27b")
         self.key = key
 
