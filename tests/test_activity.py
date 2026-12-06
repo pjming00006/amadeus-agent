@@ -630,7 +630,12 @@ class BridgeCommandTest(LambdaBase):
             for quiet in ("/where", "/jobs", "/job ab12cd", "/chats"):
                 self.send(quiet)
         self.assertEqual(len(queued), 9, "every command still goes to the bridge")
-        got = [(e["action"], e["outcome"], e["request_id"], e["actor"], e["details"]) for e in self.events()]
+        events = self.events()
+        for event, body in zip(events, queued):
+            self.assertRegex(body["trace_id"], r"^t_[0-9a-f]{16}$")
+            self.assertEqual(event["details"]["trace_id"], body["trace_id"])
+        got = [(e["action"], e["outcome"], e["request_id"], e["actor"],
+                {k: v for k, v in e["details"].items() if k != "trace_id"}) for e in events]
         self.assertEqual(got, [
             ("new", "started", None, "owner", {"account": "alt", "args": True, "reply": False}),
             ("stopjob", "started", "ab12cd", "owner", {"args": True}),

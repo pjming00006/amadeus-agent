@@ -174,9 +174,11 @@ def jobs_ahead(jobs, job_id):
     return [j for j in jobs if j.get("status") == "running"] + queued[:cut]
 
 
-def request_cancel(job_id):
+def request_cancel(job_id, *, on_outcome=None):
     job = load_job(job_id)
     if job["status"] in ("done", "failed", "cancelled"):
+        if on_outcome:
+            on_outcome("noop", "already_finished")
         return f"ℹ️ Job {job_id} already {job['status']}"
     (JOBS_DIR / f"{job_id}.cancel").touch()
     if job["status"] == "queued":
@@ -184,7 +186,11 @@ def request_cancel(job_id):
         job["status"] = "cancelled"
         job["finished"] = now_iso()
         save_job(job)
+        if on_outcome:
+            on_outcome("ok", "cancelled")
         return f"🚫 Job {job_id} cancelled\nIt hadn't started."
+    if on_outcome:
+        on_outcome("ok", "stop_requested")
     return f"🚫 Job {job_id} stopping\nIt stops after the current step."
 
 
@@ -197,7 +203,7 @@ def describe(job, verbose=False, tz_name=None, now=None):
     return dev_job_cards.describe(job, verbose, tz_name, now, JOBS_DIR / f"{job.get('id')}.log")
 
 
-def telegram_command(text, tz_name=None):
+def telegram_command(text, tz_name=None, *, on_outcome=None):
     """Telegram /jobs, /job <id>, /stopjob <id> (the chat bridge's job_command). tz_name: the owner's zone."""
     parts = text.split()
     cmd = "/" + parts[0].split("@")[0].lstrip("/").lower()
@@ -205,11 +211,15 @@ def telegram_command(text, tz_name=None):
         if cmd == "/jobs":
             return jobs_summary(tz_name)
         if len(parts) < 2:
+            if on_outcome:
+                on_outcome("noop", "usage")
             return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
             return "🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True, tz_name=tz_name)
-        return request_cancel(parts[1])
+        return request_cancel(parts[1], on_outcome=on_outcome)
     except (ValueError, FileNotFoundError):
+        if on_outcome:
+            on_outcome("refused", "not_found")
         return f"❓ Job not found\nJob: {parts[1]}\nSee /jobs."
 
 

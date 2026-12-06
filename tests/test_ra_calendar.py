@@ -795,7 +795,7 @@ class BridgeTest(unittest.TestCase):
         calls, sent = [], []
         tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append(text))
 
-        def runner(argv, input, capture_output, timeout):
+        def runner(argv, input, capture_output, timeout, env):
             calls.append((argv, json.loads(input)))
             return types.SimpleNamespace(returncode=3, stdout=b'{"text": "not done", "notified": false}', stderr=b"")
 

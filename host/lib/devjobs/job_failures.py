@@ -373,12 +373,12 @@ def run(tb, tg, agents, msg, state=None, lock=None):
 
 # --- Retry (the owner's tap) ------------------------------------------------------------------------------
 
-def retry(job_id, branch_on_origin=None):
+def retry(job_id, branch_on_origin=None, *, trace_id=None):
     """Re-queue failed job `job_id` once (module docstring). -> the notice for the owner."""
     dj = dev_jobs()
     on_origin = branch_on_origin or dev_job_recovery.branch_on_origin
     job_id = str(job_id or "")
-    trace_id = tracing.new_trace_id()
+    trace_id = tracing.valid_trace_id(trace_id) or tracing.new_trace_id()
 
     def refused(reason, why, **meta):
         tracing.write_action("dev_job", "dev_job.retry", "refused", reason, trace_id, **meta)

@@ -1408,6 +1408,50 @@ class LambdaTest(EmailBase):
 
 
 class EndToEndTest(EmailBase):
+    def test_proposal_tap_execution_and_notice_join_by_request_and_trace(self):
+        from ra_common import trace as root_trace
+
+        self.wire_lambda()
+        origin = "t_0123456789abcdef"
+        bridge_tg = support.FakeTelegram(ids=True)
+        for real_preview in (True, False):
+            with self.subTest(real_preview=real_preview), \
+                    mock.patch.object(ra.activity, "write_local") as activity, \
+                    mock.patch.object(root_trace, "TRACE_DIR", ra.path("test-traces")), \
+                    mock.patch.object(ea.activity, "write"), \
+                    mock.patch.object(tb.tracing, "write_action") as bridge_trace:
+                with mock.patch.dict(os.environ, {"RA_TRACE_ID": origin}):
+                    did, digest, preview = self.propose(body="Private email body")
+                self.tap(f"email:s:{did}:{digest}", preview if real_preview else "Different preview")
+                body = self.queued[-1]
+                tap = ea.activity.RECORDED[-1]
+                self.assertEqual(tap["request_id"], did)
+                self.assertEqual(tap["details"]["trace_id"], body["trace_id"])
+                self.assertNotEqual(body["trace_id"], origin)
+
+                def run(argv, input, env, **kwargs):
+                    with mock.patch.dict(os.environ, {"RA_TRACE_ID": env["RA_TRACE_ID"]}):
+                        code, out, err = self.main("--approval", stdin=input)
+                    return types.SimpleNamespace(returncode=code, stdout=out.encode(), stderr=err.encode())
+
+                email_relay.run_email_approval(bridge_tg, body, run)
+                events = [call.args[0] for call in activity.call_args_list]
+                request = next(e for e in events if e["outcome"] == "proposed")
+                self.assertEqual((request["request_id"], request["details"]["trace_id"]), (did, origin))
+                expected = "sent" if real_preview else "refused"
+                result = next(e for e in events if e["outcome"] == expected)
+                self.assertEqual((result["request_id"], result["details"]["trace_id"]), (did, body["trace_id"]))
+                self.assertEqual(result["details"].get("origin_trace_id"), origin if real_preview else None)
+                root_file, = pathlib.Path(root_trace.TRACE_DIR).glob("*.jsonl")
+                event = json.loads(root_file.read_text().splitlines()[-1])
+                self.assertEqual(event["trace_id"], body["trace_id"])
+                self.assertEqual(event["meta"]["request_id"], did)
+                self.assertEqual(event["outcome"], "ok" if real_preview else "refused")
+                self.assertNotIn("Private email body", json.dumps(event))
+                self.assertEqual([call.args[1] for call in bridge_trace.call_args_list],
+                                 ["bridge.approval_relay", "bridge.approval_notice"])
+        self.assertEqual(len(self.google.sent()), 1)
+
     def test_propose_tap_approve(self):
         self.wire_lambda()
         did, dh, _ = self.propose()
@@ -1442,7 +1486,7 @@ class BridgeTest(unittest.TestCase):
         tg = types.SimpleNamespace(send=lambda chat_id, text: sent.append((chat_id, text)))
         calls = []
 
-        def runner(argv, input, capture_output, timeout, out=b'{"text": "done", "notified": true}'):
+        def runner(argv, input, capture_output, timeout, env, out=b'{"text": "done", "notified": true}'):
             calls.append((argv, json.loads(input)))
             return types.SimpleNamespace(returncode=0, stdout=out, stderr=b"")
 

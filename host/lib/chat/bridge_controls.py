@@ -66,10 +66,24 @@ class Controls:
         with self.lock:
             return dict(self.state.get(str(chat_id)) or {})
 
-    def cmd_agent(self, chat_id, text):  # login checks take seconds: own thread, like /usage
+    def control(self, body, action, fn, *args):
+        """Trace the bridge's result with the Lambda's queue trace, or a fresh id for an old message."""
+        trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+        try:
+            outcome, reason = fn(*args)
+        except Exception as e:  # noqa: BLE001
+            log(f"error handling {action}: {e!r}")
+            outcome, reason = "error", "command_failed"
+        tracing.write_action("bridge", f"bridge.{action}", outcome, reason, trace_id)
+
+    def cmd_agent(self, chat_id, body):  # login checks take seconds: own thread, like /usage
         chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
-        threading.Thread(target=self.answer, args=(chat_id, "/agent", self.tb.agent_report, chat,
-                                                   self.tb.chat_agents()), daemon=True).start()
+
+        def run():
+            sent = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()))
+            return ("ok", None) if sent else ("error", "send_failed")
+
+        threading.Thread(target=self.control, args=(body, "agent", run), daemon=True).start()
 
     def answer(self, chat_id, name, fn, *args):
         try:
@@ -79,18 +93,24 @@ class Controls:
 
     def command(self, body, text, mid, receipt, sent):
         """A slash command: answered now, never queued behind an agent turn."""
+        name = self.tb.command_name(text)
+        traced = name in ("new", "here", "chats", "where", "agent", "stopjob")
         if str(body.get("user_id")) not in self.allowed:
             self.delete(receipt)
+            if traced:
+                trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+                tracing.write_action("bridge", f"bridge.{name}", "refused", "not_allowed", trace_id)
             log(f"ignored command from user {body.get('user_id')}")
             return
-        how = self.tb.COMMANDS.get(self.tb.command_name(text))
+        how = self.tb.COMMANDS.get(name)
         if how == "mailchat" and str(body.get("user_id")) != str(self.owner):
             self.delete(receipt)
             tracing.write_action("bridge", "mailchat.command", "refused", "not_owner",
                                  trace_id=tracing.new_trace_id())
             return self.tg.send(body["chat_id"], notice("⛔ Owner only"))
         if how in ("new", "here"):  # may queue a turn: keep the SQS message until it runs
-            getattr(self, f"cmd_{how}")(body, text, mid, receipt, sent)
+            body = dict(body, trace_id=tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id())
+            self.control(body, name, getattr(self, f"cmd_{how}"), body, text, mid, receipt, sent)
             return
         self.delete(receipt)
         if how is None:
@@ -98,6 +118,12 @@ class Controls:
             return
         if how == "mailchat":
             return self.cmd_mailchat(body["chat_id"], text, mail_order(body))
+        if name == "agent":
+            return self.cmd_agent(body["chat_id"], body)
+        if name == "stopjob":
+            return self.control(body, name, self.cmd_stopjob, body["chat_id"], text)
+        if traced:
+            return self.control(body, name, getattr(self, f"cmd_{how}"), body["chat_id"], text)
         getattr(self, f"cmd_{how}")(body["chat_id"], text)
 
     def cmd_mailchat(self, chat_id, text, order=None):
@@ -122,6 +148,16 @@ class Controls:
     def cmd_report(self, chat_id, text):
         self.answer_fast(chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
 
+    def cmd_stopjob(self, chat_id, text):
+        outcome = ("error", "missing_outcome")
+
+        def record(status, reason=None):
+            nonlocal outcome
+            outcome = status, reason
+
+        self.tg.send(chat_id, self.tb.job_command(text, on_outcome=record))
+        return outcome
+
     def cmd_slow(self, chat_id, text):
         args = (chat_id, text, self.bridge_note(), self.chat_copy(chat_id))
         threading.Thread(target=self.answer_fast, args=args, daemon=True).start()
@@ -135,8 +171,9 @@ class Controls:
         self.answer(chat_id, text.split()[0], self.tb.fast_reply, text, note, chat)
 
     def cmd_where(self, chat_id, text):
-        self.tg.send(chat_id, conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE,
-                                                         self.tb.default_agent()))
+        sent = self.tg.send(chat_id, conversations.where_report(self.chat_copy(chat_id), self.tb.TIMEZONE,
+                                                                self.tb.default_agent()))
+        return ("ok", None) if sent else ("error", "send_failed")
 
     def cmd_chats(self, chat_id, text):
         """/chats: the recent list; /chats <n>: switch to number n of it."""
@@ -148,16 +185,19 @@ class Controls:
                                                            self.tb.default_agent())
                 if chat is not None:
                     self.tb.save_state(self.state)
-            self.tg.send(chat_id, text, buttons=buttons)
-            return
+            sent = self.tg.send(chat_id, text, buttons=buttons)
+            return ("ok", None) if sent else ("error", "send_failed")
         with self.lock:
             chat = self.state.get(str(chat_id)) or {}
-            cid = conversations.pick_recent(chat, int(arg)) if arg.isdigit() else None
+            try:
+                cid = conversations.pick_recent(chat, int(arg)) if arg.isdigit() else None
+            except ValueError:
+                cid = None
         if not cid:
             self.tg.send(chat_id, notice("❌ Not switched", ("Reason", f"no conversation number {arg}"),
                                          "Send /chats for the list."))
-            return
-        self.switch_to(chat_id, cid)
+            return "refused", "not_found"
+        return self.switch_to(chat_id, cid)
 
     def switch_to(self, chat_id, cid):
         """Make conversation cid current (/chats <n> or its button)."""
@@ -178,12 +218,14 @@ class Controls:
         if why:
             self.tg.send(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
                 conversations.title(target))), ("Reason", why)))
-        elif cid == prev.get("conv_id"):
+            return "refused", "busy" if busy and cid != prev.get("conv_id") else "unavailable"
+        if cid == prev.get("conv_id"):
             self.tg.send(chat_id, notice("💬 Already here", ("Conversation", conversations.quoted(
                 conversations.title(target)))))
-        else:
-            log(f"chat {key}: /chats switched to conversation {cid}")
-            self.tg.send(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
+            return "noop", "already_current"
+        log(f"chat {key}: /chats switched to conversation {cid}")
+        self.tg.send(chat_id, conversations.went_notice(target, prev, tb.TIMEZONE))
+        return "ok", None
 
     def cmd_here(self, body, text, mid, receipt, sent):
         """/here <text>: a chat message that never switches conversations (queued like one)."""
@@ -200,15 +242,16 @@ class Controls:
             log(f"chat {key}: /here kept a quote for the next message")
             self.tg.send(body["chat_id"], notice("📎 Quote kept", ("Conversation", conversations.quoted(where)),
                                                  "Your next message here gets it as context."))
-            return
+            return "ok", "quote_kept"
         if not rest:
             self.delete(receipt)
             self.tg.send(body["chat_id"], notice("ℹ️ /here", "Usage: reply to a message with /here [text]",
                                                  "Answers in the current conversation (the quote as context), "
                                                  "never switches. Without text, the quote goes with your next "
                                                  "message."))
-            return
+            return "noop", "usage"
         self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
+        return "ok", "turn_queued"
 
     def cmd_new(self, body, text, mid, receipt, sent):
         """/new [agent] [account] [message]: a new conversation, made current, so this throws away
@@ -237,13 +280,13 @@ class Controls:
                 else:
                     self.delete(receipt)
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
-                return
+                return "noop", "already_applied" if sent == new_at else "superseded"
             try:  # before anything is stopped or dropped: a refused /new changes nothing
                 picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
             except ValueError as e:
                 self.delete(receipt)
                 self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
-                return
+                return "refused", "selection_unavailable"
             with self.cond:
                 cur = self.running.get(key)  # this chat's turn only: other chats' turns run on
                 if cur and cur.kind == "chat" and not cur.committed:
@@ -281,6 +324,7 @@ class Controls:
         log(f"chat {key}: /new with {accounts.label(want, account)}{', stopped a turn' if stopped else ''}"
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
+        return "ok", None
 
     def unattended(self, body, receipt):
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
@@ -305,15 +349,26 @@ class Controls:
 
     def button(self, body, mid, receipt, sent):
         self.delete(receipt)
+        action = body.get("command")
+        trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
+        body = dict(body, trace_id=trace_id)
         if str(body.get("user_id")) not in self.allowed:
+            tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
             log(f"ignored a button from user {body.get('user_id')}")
             return
-        if body.get("command") == "stay":
-            self.tap_stay(body, mid, sent)
-        elif body.get("command") == "go":
-            self.switch_to(body["chat_id"], str(body.get("token") or ""))
-        elif body.get("command") == "retry_job":
-            threading.Thread(target=self.answer, args=(body["chat_id"], "retry", job_failures.retry,
+        if action == "stay":
+            self.control(body, action, self.tap_stay, body, mid, sent)
+        elif action == "go":
+            self.control(body, action, self.switch_to, body["chat_id"], str(body.get("token") or ""))
+        elif action == "retry_job":
+            def retry(job):
+                try:
+                    return job_failures.retry(job, trace_id=trace_id)
+                except Exception:
+                    tracing.write_action("bridge", "bridge.retry_job", "error", "retry_failed", trace_id)
+                    raise
+
+            threading.Thread(target=self.answer, args=(body["chat_id"], "retry", retry,
                                                        str(body.get("token") or "")), daemon=True).start()
         elif body.get("command") == "sync_pr":
             threading.Thread(target=self.answer, args=(body["chat_id"], "sync", pr_sync.tap,
@@ -323,7 +378,7 @@ class Controls:
             threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.tg, getattr(self, "owner", None)),
                              daemon=True).start()
         else:
-            self.tap_idle_new(body, mid, receipt, sent)
+            self.control(body, "idle_new", self.tap_idle_new, body, mid, receipt, sent)
 
     def tap_stay(self, body, mid, sent):
         """Back to the conversation a reply-switch left; the switched turn is stopped (unless it's
@@ -337,6 +392,7 @@ class Controls:
                 if sw and sw.get("prompt") is None and not sw.get("no_turn"):
                     # Its file is still downloading: handle() goes back once the prompt is ready.
                     later = conversations.request_stay(chat, sw)
+                    sw["stay_trace_id"] = body["trace_id"]
                 elif sw:
                     cur = self.running.get(key)
                     if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
@@ -346,17 +402,19 @@ class Controls:
                     if rerun:
                         self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "body": {
                             "chat_id": chat_id, "user_id": body.get("user_id"), "text": "", "command": "stay",
-                            "message_id": sw.get("message_id"), "rerun": rerun}})
+                            "message_id": sw.get("message_id"), "rerun": rerun, "trace_id": body["trace_id"]}})
             if back or later is not None:
                 self.tb.save_state(self.state)
         if back:
             log(f"chat {key}: stay tapped, back to {back[1]!r}")
             self.tg.send(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun)))
-        elif later is not None:
+            return "ok", None
+        if later is not None:
             log(f"chat {key}: stay tapped while the message was being prepared")
             self.tg.send(chat_id, conversations.stay_notice(later, later=True))
-        else:
-            self.tg.send(chat_id, OUT_OF_DATE)
+            return "ok", "deferred"
+        self.tg.send(chat_id, OUT_OF_DATE)
+        return "refused", "out_of_date"
 
     def tap_idle_new(self, body, mid, receipt, sent):
         """The idle notice's "New conversation": /new on the same agent and account, if still current."""
@@ -368,8 +426,8 @@ class Controls:
             agent, account = chat.get("agent"), chat_selection.chat_account(chat, self.tb.default_agent())
         if not ok or agent not in self.tb.chat_agents():
             self.tg.send(body["chat_id"], OUT_OF_DATE)
-            return
-        self.cmd_new(body, f"/new {agent} {account}", mid, None, sent)
+            return "refused", "out_of_date"
+        return self.cmd_new(body, f"/new {agent} {account}", mid, None, sent)
 
     def idle_tick(self, t=None):
         """Show the idle notices that are due and remove out-of-date ones' buttons (lib/chat/chat_idle.py); at
