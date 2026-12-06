@@ -6,7 +6,7 @@
   kv_plan.py healthy   vllm-serve.sh's watcher, once /health answers: records "healthy"
   kv_plan.py stopped   ExecStopPost of gpu-model-vllm.service: a start that failed before it was healthy
                        (systemd's SERVICE_RESULT isn't "success") with fp8 is remembered as "fp8 failed"
-  kv_plan.py reset     forget a failed fp8 start (setup.sh, after new kernels; root)
+  kv_plan.py reset     forget a failed fp8 start (setup.sh, after new kernels; as the vllm user)
   kv_plan.py show      the state as JSON (benchmark.py, push.sh status)
 
 KV_CACHE_DTYPE=fp8 needs FlashInfer's prebuilt kernels (flashinfer-jit-cache in vLLM's venv): the box has no

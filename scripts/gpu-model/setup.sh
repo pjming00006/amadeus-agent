@@ -90,8 +90,8 @@ if "$GM/venv/bin/python" -c 'import importlib.util as u, sys; sys.exit(u.find_sp
 else
   log "warning: no FlashInfer prebuilt kernels: KV_CACHE_DTYPE=fp8 falls back to auto (kv_plan.py)"
 fi
-# New kernels or settings: a failed fp8 start is tried again.
-/usr/bin/python3 "$GM/bin/kv_plan.py" reset
+# New kernels or settings: a failed fp8 start is tried again. As the vllm user: the state is in its directory.
+runuser -u vllm -- /usr/bin/python3 "$GM/bin/kv_plan.py" reset
 
 log "model $MODEL"
 /usr/bin/python3 "$GM/bin/fetch_model.py" "$SRC/models"

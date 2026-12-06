@@ -50,10 +50,15 @@ class ProfileTest(unittest.TestCase):
         self.assertLess(len(lean), len(full) / 10)
         self.assertEqual(full, prompt_profile.TASKS["full"].read_text().replace("{TIMEZONE}", "America/Los_Angeles")
                          .replace("{NOW}", "Sat 12:00").replace("{FILES_DIR}", "/f"))
-        # Every tool the full rules have a section for is named in the lean list.
+        # Every host tool the full rules tell the agent to run is named in the lean list.
         for tool in ("agent-tasks", "agent-dev", "ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-github",
-                     "ra-repo", "ra-app", "ra-gpu", "ra-sleep", "tg-send"):
+                     "ra-repo", "ra-app", "ra-gpu", "ra-sleep", "tg-send", "ra-sandbox", "activity", "deploy-logs",
+                     "ra-homeline"):
             self.assertIn(tool, lean)
+        # The always-on safety rules are in the lean prompt itself, not only behind a section to read.
+        self.assertIn("only through\n  `ra-sandbox`, never directly on this host", lean)
+        self.assertIn("/tmp/ra-git-<repo>.lock", lean)
+        self.assertIn("other agent CLIs", lean)
 
     def test_lean_memory_has_no_index(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict("os.environ", {"RA_MEMORY_DIR": d}):

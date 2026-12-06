@@ -3,6 +3,7 @@ subdirectory), settings, pins, the self-shutdown decision, model download checks
 parsing and report. Offline: no GPU, no network, nothing runs as root.
 """
 
+import argparse
 import hashlib
 import io
 import json
@@ -416,7 +417,7 @@ class KvPlanTest(unittest.TestCase):
         self.assertIn('--kv-cache-dtype "$kv_dtype"', text)
         self.assertIn('--max-model-len "$max_len"', text)
         self.assertIn('kv_plan.py" healthy', text)
-        self.assertIn('kv_plan.py" reset', (GM / "setup.sh").read_text())
+        self.assertIn('runuser -u vllm -- /usr/bin/python3 "$GM/bin/kv_plan.py" reset', (GM / "setup.sh").read_text())
 
 
 class FetchModelTest(unittest.TestCase):
@@ -574,6 +575,47 @@ class BenchmarkTest(unittest.TestCase):
         self.assertIn("the last fp8 start failed (exit-code 1", runs[1][1])
         self.assertIn("prebuilt kernels", benchmark.kv_runs("auto", {}, False, True)[1][1])
         self.assertEqual(benchmark.kv_runs("auto", {}, False, False), [("auto", None)])
+
+    def test_auto_comparison_fits_the_16_bit_cache(self):
+        self.assertEqual(benchmark.kv_override("auto", {"MAX_MODEL_LEN": "53248", "FALLBACK_MAX_MODEL_LEN": "28672"}),
+                         "KV_CACHE_DTYPE=auto\nMAX_MODEL_LEN=28672\n")
+        self.assertEqual(benchmark.kv_override("auto", {"MAX_MODEL_LEN": "16384"}),
+                         "KV_CACHE_DTYPE=auto\nMAX_MODEL_LEN=16384\n")
+        self.assertEqual(benchmark.kv_override("fp8", {"MAX_MODEL_LEN": "16384"}), "KV_CACHE_DTYPE=fp8\n")
+
+    def test_run_with_the_defaults_compares_auto_at_a_length_that_fits(self):
+        overrides = []
+
+        def restart(server, override=None):
+            overrides.append(override)
+            return True, ""
+
+        states = iter([{"phase": "healthy", "dtype": "fp8", "max_model_len": 53248}] * 2
+                      + [{"phase": "healthy", "dtype": "auto", "max_model_len": 28672}] * 2)
+        report = {"model": DEFAULTS["MODEL"], "kv": []}
+        speed = mock.Mock(return_value={})
+        with tempfile.TemporaryDirectory() as tmp:
+            key = pathlib.Path(tmp, "api-key")
+            key.write_text("k\n")
+            with mock.patch.object(gpu_settings, "API_KEY_FILE", key), \
+                    mock.patch.object(gpu_settings, "model_dir", return_value=pathlib.Path(tmp, "none")), \
+                    mock.patch.object(benchmark, "OVERRIDE", pathlib.Path(tmp, "override.env")), \
+                    mock.patch.object(benchmark.subprocess, "run", side_effect=OSError), \
+                    mock.patch.object(benchmark.Server, "wait_healthy", return_value=(True, "")), \
+                    mock.patch.object(benchmark, "journal", return_value=[]), \
+                    mock.patch.object(benchmark, "current_invocation_log", return_value={}), \
+                    mock.patch.object(benchmark, "gpu_info", return_value={}), \
+                    mock.patch.object(benchmark, "ram_info", return_value={}), \
+                    mock.patch.object(benchmark, "speed_run", speed), \
+                    mock.patch.object(benchmark, "restart_vllm", side_effect=restart), \
+                    mock.patch.object(benchmark.kv_plan, "kernels_ready", return_value=True), \
+                    mock.patch.object(benchmark.kv_plan, "load", side_effect=lambda: next(states)):
+                args = argparse.Namespace(prompt_tokens=25000, gen_tokens=256, no_kv_compare=False)
+                benchmark.run(args, dict(DEFAULTS), report)
+        self.assertEqual(overrides, ["KV_CACHE_DTYPE=auto\nMAX_MODEL_LEN=28672\n", None])
+        self.assertEqual([e["dtype"] for e in report["kv"]], ["fp8", "auto"])
+        self.assertEqual([e["max_model_len"] for e in report["kv"]], [53248, 28672])
+        self.assertNotIn("error", report)
 
     def test_report_is_written_when_vllm_never_starts(self):
         with tempfile.TemporaryDirectory() as tmp:
