@@ -106,8 +106,10 @@ The gateway meters one in-flight request per hosted alias. It charges the reques
 uses reported token usage when the request finishes. The last admitted request can take the estimate over
 the cap. If usage is missing or the request ends ambiguously, the gateway closes that day's budget.
 The private `/var/lib/ra-gateway` ledger survives gateway restarts. Requests refused at the cap return
-429 and emit a `daily_budget` trace. The bridge sends the first cap refusal of the day to the owner's
-private chat. Background requests and client routing overrides are refused.
+429 and emit a `daily_budget` trace. Client logging options cannot suppress budget settlement or
+metadata-only model call traces. The bridge sends one notice per refusal date to the owner's private
+chat and retries if Telegram has yet to confirm delivery, including after midnight. Background
+requests and client routing overrides are refused.
 
 Set a provider-side spend limit on the upstream key's project too. The gateway uses token rates to estimate
 spend, and the provider may also charge for services such as hosted tools.

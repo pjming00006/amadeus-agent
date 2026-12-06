@@ -65,13 +65,13 @@ def settle(alias, request_id, cost):
         host_config.write_json(path, state)
 
 
-def notice_path():
-    return tracing.base_dir() / "models" / ".budget-notice.json"
+def notice_dir():
+    return tracing.base_dir() / "models" / ".budget-notices"
 
 
 def flag_notice(day, alias, trace_id):
     """Publish the first cap refusal of the day to the bridge, with metadata only."""
     with locked():
-        path = notice_path()
-        if read(path).get("day") != day:
+        path = notice_dir() / f"{day}.json"
+        if not path.exists():
             host_config.write_json(path, {"day": day, "alias": alias, "trace_id": trace_id})
