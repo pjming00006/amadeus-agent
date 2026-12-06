@@ -21,6 +21,7 @@ from contextlib import ExitStack, contextmanager
 
 from chat import dev_chat
 from chat.telegram_format import notice
+from devjobs.dev_job_cards import parse_time
 import host_config
 from tracing import tracing, turn_record
 
@@ -60,6 +61,23 @@ def finish_job(job, status, outcome, reason=None, **updates):
     job_action(job, "state", outcome, reason, status=status)
 
 
+def _elapsed_ms(job, start, end):
+    started = parse_time(job.get(start))
+    finished = parse_time(job.get(end))
+    if started is None or finished is None or finished < started:
+        return None
+    return int((finished - started).total_seconds() * 1000)
+
+
+def trace_job_timing(job):
+    """Record queue and run durations for a job that reached a terminal state in the runner."""
+    status = job.get("status")
+    if status in ("done", "failed", "cancelled"):
+        job_action(job, "timing", "error" if status == "failed" else "ok", status=status,
+                   queue_ms=_elapsed_ms(job, "created", "started"),
+                   duration_ms=_elapsed_ms(job, "started", "finished"))
+
+
 def trace_cancel_refusal(job_id):
     """Record the read-only CLI policy decision without entering the cancellation path."""
     try:
@@ -71,7 +89,7 @@ def trace_cancel_refusal(job_id):
     job_action(job, "cancel", "refused", "read_only")
 
 
-def request_cancel(job_id):
+def request_cancel(job_id, *, on_outcome=None):
     dj = _dj()
     with ExitStack() as stack:
         try:
@@ -87,14 +105,17 @@ def request_cancel(job_id):
             else:
                 job_action({"id": job_id}, "cancel", "error", "job_read_failed")
             raise
-        return cancel_job(job)
+        reply, outcome, reason = _cancel_job(job)
+    if on_outcome:
+        on_outcome(outcome, reason)
+    return reply
 
 
-def cancel_job(job):
+def _cancel_job(job):
     job_id = job["id"]
     if job["status"] in ("done", "failed", "cancelled"):
         job_action(job, "cancel", "refused", "already_finished")
-        return f"ℹ️ Job {job_id} already {job['status']}"
+        return f"ℹ️ Job {job_id} already {job['status']}", "noop", "already_finished"
     queued = job["status"] == "queued"
     try:
         # A worker finishing an earlier deploy's jobs can still be running the old claim code.
@@ -106,8 +127,8 @@ def cancel_job(job):
         raise
     job_action(job, "cancel", "ok")
     if queued:
-        return f"🚫 Job {job_id} cancelled\nIt hadn't started."
-    return f"🚫 Job {job_id} stopping\nIt stops after the current step."
+        return f"🚫 Job {job_id} cancelled\nIt hadn't started.", "ok", "cancelled"
+    return f"🚫 Job {job_id} stopping\nIt stops after the current step.", "ok", "stop_requested"
 
 
 def claim(job):

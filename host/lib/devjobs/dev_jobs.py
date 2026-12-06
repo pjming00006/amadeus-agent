@@ -74,7 +74,7 @@ from tracing import tracing
 from devjobs import dev_job_cards
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
-                               request_cancel, root_checked, trace_cancel_refusal)
+                               request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
 from chat.telegram_format import notice, shorten
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
@@ -206,17 +206,7 @@ def telegram_command(text, tz_name=None, *, on_outcome=None):
             return f"ℹ️ {cmd}\nUsage: {cmd} <job id> (see /jobs)"
         if cmd == "/job":
             return "🛠 Dev job\n" + describe(load_job(parts[1]), verbose=True, tz_name=tz_name)
-        result = request_cancel(parts[1])
-        if on_outcome:
-            # The queue returns the reply from the cancellation decision made under its lock.
-            heading = result.split("\n", 1)[0]
-            if heading.endswith(" stopping"):
-                on_outcome("ok", "stop_requested")
-            elif heading == f"🚫 Job {parts[1]} cancelled":
-                on_outcome("ok", "cancelled")
-            else:
-                on_outcome("noop", "already_finished")
-        return result
+        return request_cancel(parts[1], on_outcome=on_outcome)
     except (ValueError, FileNotFoundError):
         if on_outcome:
             on_outcome("refused", "not_found")
@@ -718,14 +708,6 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
 
 # --- Worker ------------------------------------------------------------------
 
-def elapsed_ms(job, start, end):
-    started = dev_job_cards.parse_time(job.get(start))
-    finished = dev_job_cards.parse_time(job.get(end))
-    if started is None or finished is None or finished < started:
-        return None
-    return int((finished - started).total_seconds() * 1000)
-
-
 def run_job(job, tg, default_chat):
     if not claim(job):
         return
@@ -794,12 +776,7 @@ def run_job(job, tg, default_chat):
                         ("Link", target), None if job.get("review_published") else review_note,
                         format_findings(result)[:2500], emoji="⚠️")
     finally:
-        status = job.get("status")
-        if status in ("done", "failed", "cancelled"):
-            tracing.write_action("dev_job", "dev_job.timing", "error" if status == "failed" else "ok",
-                                 trace_id=job["trace_id"], job_id=job["id"], status=status,
-                                 queue_ms=elapsed_ms(job, "created", "started"),
-                                 duration_ms=elapsed_ms(job, "started", "finished"))
+        trace_job_timing(job)
         runner.cleanup()
         leases.unmark_active(JOBS_DIR, job["id"])
         leases.drop_pauses(job["id"])
