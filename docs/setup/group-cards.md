@@ -27,7 +27,11 @@ Delete it if it appeared, then send `/overview off` and `/overview on` to retry.
   **Pin Messages** and confirm one silent pin appears. Keep an existing unrelated pin in the group.
 - Unpin the card, leaving the other pin in place. Send `/overview on` and check that the same
   message is pinned again alongside the other pin.
-- Open **Conversations** and **Usage**, then use **Back** from each. Switch to a recent dialogue and
-  confirm the same message shows it. Try a menu tap as a different group member and confirm it is refused.
-- Send an ordinary group message and verify the agent replies. Run `/chats` and tap one of its original
-  numbered buttons. Check that the private overview still shows its original sections.
+- Send an ordinary group message and verify the agent replies. Send `/new`, start a second dialogue with
+  a different topic, and wait for its reply.
+- Open **Conversations** and **Usage**, then use **Back** from each. Open **Conversations** again and
+  select the first dialogue. Confirm the same card now shows the first dialogue as current. Try a menu
+  tap as a different group member and confirm it is refused.
+- Run `/chats` and tap the original numbered button for the second dialogue. Confirm the card now
+  shows the second dialogue as current. Check that the private overview still shows its original sections.
+- Send `/overview off` and confirm the card is unpinned and the other pin stays in place.
