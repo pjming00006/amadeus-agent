@@ -58,7 +58,8 @@ def week_window(now, tz):
 # --- Runs -------------------------------------------------------------------------------------
 
 def trace_runs(start, end, base=None):
-    """{task_id: [run]} from the turn traces in [start, end): run = {ts, outcome, reason, trace_id}.
+    """{task_id: [run]} from the turn traces in [start, end) (and to-do cards, group_card.todo_card with fire): run =
+    {ts, outcome, reason, trace_id}.
     One run per trace id (a fallback turn shares it); its outcome is the last turn's."""
     base = pathlib.Path(base or tracing.base_dir()) / "turns"
     by_trace = {}
@@ -73,7 +74,13 @@ def trace_runs(start, end, base=None):
                 e = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(e, dict) or e.get("type") != "turn" or e.get("entry") != "scheduled":
+            if not isinstance(e, dict):
+                continue
+            meta = e.get("meta") if isinstance(e.get("meta"), dict) else {}
+            if e.get("type") == "action" and e.get("action") == "group_card.todo_card" and meta.get("fire"):
+                # A to-do's firing runs no agent: its delivered card is the run (lib/chat/group_cards.py).
+                e = dict(e, task_id=meta.get("task_id"))
+            elif e.get("type") != "turn" or e.get("entry") != "scheduled":
                 continue
             ts = task_alerts.parse_ts(e.get("ts"))
             if not ts or not e.get("task_id") or not (start <= ts < end):

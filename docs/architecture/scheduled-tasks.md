@@ -81,6 +81,22 @@ it, so it's bounded instead, all in `tasks.py` (`create_followup`):
 a trailing period allowed) sends nothing to Telegram; the bridge logs it (`host/lib/chat/chat_reply.py`).
 Error and limit messages are always sent.
 
+### To-dos (owner action items, no agent run)
+
+`agent-tasks create --todo` (with `--at` or a `cron()` schedule; not `rate()`) makes a task with `"kind": "todo"` in
+its target input; `--prompt` is the to-do's text (max 1,000 characters). The kind is set only by that request
+(root signs it with the rest) and never inferred later; anything without it stays an ordinary task. The Confirm card
+says **⏰ New to-do: confirm?** and shows the text; `agent-tasks list` shows `kind: todo` and `/tasks` "to-do".
+Confirm, `--chat`, move and cancel work as for any task.
+
+When it fires, `handle_scheduled` queues `{"group_card_event": "todo_fire", "todo": {id, text, summary, due,
+recurring}}` instead of a prompt (`tasks.todo_body`), records `task fire started` with `kind: todo`, deletes a
+one-time schedule as usual and starts the host. `due` is the occurrence's scheduled time in UTC: `at()`'s own time,
+or the latest cron firing in the firing window, so a Scheduler retry keeps its time. The host's bridge delivers the
+card and keeps the occurrence until the owner clears it
+([Owner to-dos on the group card](telegram.md#owner-to-dos-on-the-group-card)). The delivered card is the run for
+the weekly report (`group_card.todo_card` with `fire`).
+
 ### Strict commands (no agent, works while the host is broken)
 
 `/at in 2h: …`, `/at tomorrow 18:00: …`, `/every weekday 09:00 until 2026-12-31: …`, `/tasks`,

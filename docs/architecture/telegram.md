@@ -552,3 +552,25 @@ Menu callbacks are acknowledged by the webhook and processed in place by the bri
 checks the owner, group, card message ID and menu revision. A conversation selection also checks the
 latest list and uses the existing switch route. Activity records and traces carry outcomes, fixed
 reason codes and trace IDs.
+
+### Owner to-dos on the group card
+
+A confirmed to-do (`agent-tasks create --todo`, [Scheduled tasks](scheduled-tasks.md#to-dos-owner-action-items-no-agent-run))
+fires as `{"group_card_event": "todo_fire"}` with its text and scheduled time; no agent runs. The card worker
+(`lib/chat/todos.py`, state in `todos.json`, written only by the worker) keeps one occurrence per
+(task, scheduled time), sends its **⏰ To-do** card with **Clear** through `chat_delivery` (a gone or migrated chat
+as for task results), and lists the group's open ones under the pinned card's **To-dos** menu (5 per page,
+**Previous** / **Next**, an item opens its detail with **Clear**, **Resend** and **Back**).
+
+- The occurrence is saved before its card goes out. A retried firing, an SQS re-delivery or a restart finds it and
+  sends nothing; a card Telegram refused leaves the queue message for another try. A cleared occurrence stays as a
+  tombstone for 14 days, so a late retry can't bring it back. Open occurrences never expire, and the deleted
+  one-time schedule doesn't matter.
+- **Clear** on a card (`todo:clear:<occurrence>`) counts only for the owner, in the occurrence's own chat, on a
+  card message it lists (delivery or Resend). The menu's **Clear** goes through the card's revision check like
+  every menu tap. Both save the occurrence as cleared first, then mark every card it lists `✅ Cleared` without
+  buttons (a gone message is skipped) and refresh the pin. A repeat or stale tap changes nothing.
+- A recurring to-do's firings are separate occurrences: clearing one leaves the others and later firings.
+- The Lambda queues a card's Clear even while the host is off and starts a stopped host for it; menu taps still
+  need a running host. Nothing wakes the host to refresh a card.
+- A group migration moves its occurrences to the new id (old message ids are dropped).

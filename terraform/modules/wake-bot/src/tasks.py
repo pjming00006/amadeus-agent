@@ -75,6 +75,14 @@ Follow-ups are named f<hex> (tasks: t<hex>) and carry "kind": "followup". They a
 after they ran or were cancelled (ActionAfterCompletion NONE; cancel disables them), so the
 daily limit can count them without any other storage; such finished ones are hidden from
 lists and deleted once they were created before today (prune).
+
+To-dos (`agent-tasks create --todo`): a t<hex> task with "kind": "todo", set only at creation (create_request; nothing
+later infers or changes it). Confirmed like any created task, but its prompt is the owner's action item and nothing
+runs an agent for it: a firing queues {"group_card_event": "todo_fire"} with the text and the occurrence's scheduled
+time (occurrence_time: at()'s time, or the cron firing the event belongs to) and the host's chat bridge sends a
+native card with a Clear button (host lib/chat/todos.py). The host keeps each fired occurrence until the owner clears
+it, so a one-time to-do outlives its deleted schedule. at() and cron() only: a rate() firing has no time this
+function can work out, and the host dedupes occurrences by (task, scheduled time).
 """
 
 import hashlib
@@ -103,6 +111,8 @@ MIN_INTERVAL_MINUTES = 15
 MAX_PROMPT = 4000  # schedule target input is capped at 8 KB
 
 FOLLOWUP = "followup"
+TODO = "todo"
+TODO_MAX_TEXT = 1000  # the card shows it in full
 FOLLOWUP_MIN_MINUTES = 15
 FOLLOWUP_MAX_DAYS = 7
 FOLLOWUP_MAX_PENDING = 5
@@ -332,10 +342,13 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
            kind=None, nonce=None, origin_trace_id=None):
     """account: the login the host runs it on (the creating chat's; None = personal). The
     host checks it against the agent, so here it only has to look like a name.
-    kind=FOLLOWUP: an f<hex> schedule that is kept after it ran (see the module docstring)."""
+    kind=FOLLOWUP: an f<hex> schedule that is kept after it ran (see the module docstring).
+    kind=TODO: the prompt is the owner's to-do text, shown as is when it fires (no agent run)."""
     prompt, summary = (prompt or "").strip(), (summary or "").strip() or expression
     if not prompt:
-        raise ValueError("The task needs a prompt.")
+        raise ValueError("The to-do needs a text." if kind == TODO else "The task needs a prompt.")
+    if kind == TODO and len(prompt) > TODO_MAX_TEXT:
+        raise ValueError(f"To-do text is too long (max {TODO_MAX_TEXT} characters).")
     if len(prompt) > MAX_PROMPT:
         raise ValueError(f"Prompt is too long (max {MAX_PROMPT} characters).")
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", agent or ""):
@@ -343,6 +356,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     if account is not None and not re.fullmatch(r"[a-z0-9_-]{1,32}", account):
         raise ValueError(f"Bad account name '{account}'.")
     validate_expression(expression)
+    if kind == TODO and (expression.startswith("rate(") or next_run(expression) is None):
+        raise ValueError("A to-do needs a clock time: --at, or a cron() schedule (not rate()).")
     # Follow-ups have their own limits (create_followup) and don't take the owner's task slots.
     if kind != FOLLOWUP and sum(not is_followup(s, t) for s, t in live(list_all())) >= MAX_TASKS:
         raise ValueError(f"Already {MAX_TASKS} tasks; /cancel some first.")
@@ -353,8 +368,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
     title = chat_title(chat_id)
     if title:
         task["chat_title"] = title
-    if kind == FOLLOWUP:
-        task["kind"] = FOLLOWUP
+    if kind in (FOLLOWUP, TODO):
+        task["kind"] = kind
     if nonce:
         task["nonce"] = nonce  # the signed request's (verify_signed): the same request never makes two tasks
     if origin_trace_id := valid_trace_id(origin_trace_id):
@@ -499,6 +514,11 @@ def is_followup(s, t):
     return t.get("kind") == FOLLOWUP or is_followup_id(t.get("id"))
 
 
+def is_todo(t):
+    """Classified at creation only: the stored task's own "kind"."""
+    return isinstance(t, dict) and t.get("kind") == TODO and not is_followup_id(t.get("id"))
+
+
 def pending_followup(s, now=None):
     """Enabled and not run yet."""
     when = next_run(s["ScheduleExpression"])
@@ -627,6 +647,34 @@ def after_fire(s, t):
         sched.delete_schedule(Name=s["Name"], GroupName=GROUP)
     except sched.exceptions.ResourceNotFoundException:
         pass
+
+
+def occurrence_time(s, now=None):
+    """The scheduled time (aware, local) of the firing happening now: at()'s own time, or the latest cron firing
+    from FIRE_LATE ago to FIRE_EARLY ahead (a retry keeps the time of the firing it retries), else now to the
+    minute. The host keys a to-do's occurrence by it, so a retried or re-queued firing is never a second one."""
+    now = now or now_local()
+    expr = s.get("ScheduleExpression", "")
+    if expr.startswith("at("):
+        when = next_run(expr, now)
+        if when is not None:
+            return when
+    last, when = None, next_run(expr, now - FIRE_LATE) if expr.startswith("cron(") else None
+    for _ in range(200):
+        if when is None or utc(when) > utc(now) + FIRE_EARLY:
+            break
+        last, when = when, next_run(expr, when)
+    return last or now.replace(second=0, microsecond=0)
+
+
+def todo_body(s, t, trace_id, now=None):
+    """The chat queue body for a to-do firing: no prompt to run, only the card's facts (host lib/chat/todos.py)."""
+    when = occurrence_time(s, now)
+    return {"group_card_event": "todo_fire", "chat_id": t["chat_id"], "user_id": t.get("user_id"),
+            "trace_id": trace_id,
+            "todo": {"id": t["id"], "text": t.get("prompt") or "", "summary": t.get("summary") or "",
+                     "due": utc(when).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "recurring": not is_one_time(s)}}
 
 
 def refused_fire(event_task, reason):
@@ -771,7 +819,7 @@ def as_dict(s, t, now=None):
     followup = is_followup(s, t)
     prompt = t.get("prompt") or ""
     return {
-        "id": t["id"], "kind": FOLLOWUP if followup else "task",
+        "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
         "state": "active" if s["State"] == "ENABLED" else "cancelled" if followup else "pending",
         "schedule": s["ScheduleExpression"], "timezone": s.get("ScheduleExpressionTimezone", "UTC"),
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
@@ -799,6 +847,9 @@ def agent_label(agent, account="main"):
 def describe(d, next_line=True):
     until = f" until {d['until']}" if d["until"] else ""
     nxt = f"\n   Next run: {d['next_run']}" if next_line and d.get("next_run") else ""
+    if d.get("kind") == TODO:  # no agent runs it: the owner's own action item
+        return (f"{d['id']} · to-do · {d['state']} · {d['summary']}{nxt}\n"
+                f"   {d['schedule']} {d['timezone']}{until}")
     return (f"{d['id']} · {d['state']} · {d['summary']}{nxt}\n"
             f"   {d['schedule']} {d['timezone']}{until} · {agent_label(d['agent'], d.get('account'))}\n"
             f"   {d['prompt'][:100]}")
@@ -821,10 +872,11 @@ def card(s, t, now=None):
     d = as_dict(s, t, now)
     since = d["active_since"] and datetime.fromisoformat(d["active_since"])
     since = since or (s.get("CreationDate") and s["CreationDate"].astimezone(tz()))
+    todo = d["kind"] == TODO
     if d["state"] == "pending":
-        emoji, state = "⏳", "pending (waiting for Confirm)"
+        emoji, state = "⏳", "to-do, pending (waiting for Confirm)" if todo else "pending (waiting for Confirm)"
     elif d["state"] == "active":
-        emoji, state = "⏰", "follow-up" if d["kind"] == FOLLOWUP else "active"
+        emoji, state = "⏰", "follow-up" if d["kind"] == FOLLOWUP else "to-do" if todo else "active"
     else:
         emoji, state = "🗑", d["state"]
     head = " · ".join(x for x in (since and f"{since:%m/%d %H:%M}", d["id"], state) if x)
@@ -834,7 +886,7 @@ def card(s, t, now=None):
         lines.append(f"  Next run: {nxt}")
     lines.append(f"  Chat: {d['chat']}")
     extra = [d["until"] and f"until {d['until']}"]
-    if d["agent"] != AUTO_AGENT or d["account"] not in (None, "main"):
+    if not todo and (d["agent"] != AUTO_AGENT or d["account"] not in (None, "main")):
         extra.append(agent_label(d["agent"], d["account"]))
     if any(extra):
         lines.append("  " + " · ".join(x for x in extra if x))
@@ -866,6 +918,7 @@ def handle_request(req):
         summary = req.get("summary") or (f"Follow-up: {req.get('reason')}" if action == FOLLOWUP else "")
         activity.record(source, action, outcome, tid, "agent", summary,
                         dict({"next_run": out.get("next_run"), "reason": None if out.get("ok") else out.get("error"),
+                              "kind": TODO if action == "create" and req.get("kind") == TODO else None,
                               "trace_id": req.get("trace_id") if out.get("ok") and action != "cancel" else None,
                               "origin_trace_id": out.pop("origin_trace_id", None)},
                              **(request_origin(req) if action != "cancel" else {})))
@@ -1268,7 +1321,13 @@ def chat_migrated(msg):
 
 
 def confirm_text(d, warning):
-    """The Confirm/Cancel message for a pending task (as_dict) and its mismatch_warning."""
+    """The Confirm/Cancel message for a pending task (as_dict) and its mismatch_warning. A to-do says so in its
+    title and shows its text instead of a prompt (no agent runs it)."""
+    if d.get("kind") == TODO:
+        head = notice("⏰ New to-do: confirm?", ("Next run", d["next_run"]), warning)
+        parts = [head, describe(d, next_line=False), f"To-do:\n{d['prompt']}",
+                 "When it's due, a card comes here with a Clear button; it stays on this chat's card until cleared."]
+        return "\n\n".join(x for x in parts if x)
     head = notice("⏰ New task: confirm?", ("Next run", d["next_run"]), warning)
     parts = [head, describe(d, next_line=False), f"Full prompt:\n{d['prompt']}"]
     return "\n\n".join(x for x in parts if x)
@@ -1286,10 +1345,13 @@ def create_request(req):
         raise ValueError(f"The owner isn't in {where} (or Telegram didn't say, e.g. the bot isn't in it), so a "
                          f"task can't be created there.")
     expr = at_expression(req["at"]) if req.get("at") else (req.get("schedule") or "").strip()
+    kind = req.get("kind")
+    if kind not in (None, "task", TODO):
+        raise ValueError(f"Unknown task kind {kind!r}: use a task or a to-do.")
     task_id = create(chat_id, req.get("user_id", ""), req.get("agent") or AUTO_AGENT, req.get("prompt"),
                      req.get("summary"), expr, req.get("until"), enabled=False,
                      account=req.get("account") or None, nonce=req.get("nonce"),
-                     origin_trace_id=req.get("trace_id"))
+                     origin_trace_id=req.get("trace_id"), kind=TODO if kind == TODO else None)
     s, t = get(task_id)
     d = as_dict(s, t)
     warning = mismatch_warning(d["summary"], d["schedule"])
@@ -1313,6 +1375,8 @@ def create_request(req):
     out = {"ok": True, "id": task_id, "state": "pending: the user must tap Confirm in Telegram",
            "schedule": d["schedule"], "timezone": TZ_NAME, "next_run": d["next_run"],
            "agent": d["agent"], "account": d["account"]}
+    if d["kind"] == TODO:
+        out["kind"] = TODO
     if elsewhere:
         out.update(chat=chat_label(t), state=f"pending: the user must tap Confirm in {chat_label(t)}")
     if warning:

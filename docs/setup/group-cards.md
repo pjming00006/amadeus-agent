@@ -6,6 +6,14 @@
 3. Tap **Conversations** to see up to five recent dialogues in this group and select one. Tap **Usage**
    for the current agent and account's quota and reset times. **Back** returns to the main card.
 
+### To-dos
+
+A fired to-do (see [Scheduled tasks](scheduled-tasks.md)) shows as **To-dos: N open** on the card. Tap **To-dos**
+for the list (5 per page), then an item for its text and due time. **Clear** removes it from the card and marks its
+**⏰ To-do** message `✅ Cleared`. **Resend** posts its card again (with **Clear**) if the message is gone. The
+card's own **Clear** works the same; a tap while the host sleeps waits and starts the host. A recurring to-do lists
+each firing separately; clearing one doesn't stop the next. Uncleared to-dos never expire.
+
 Everyone in the group can read the card and its open menu. Only the owner can use its buttons or
 change the pin setting. `/overview off` unpins the card in this group. `/usage` in a group also shows
 only its current agent and account.
@@ -34,4 +42,9 @@ Delete it if it appeared, then send `/overview off` and `/overview on` to retry.
   tap as a different group member and confirm it is refused.
 - Run `/chats` and tap the original numbered button for the second dialogue. Confirm the card now
   shows the second dialogue as current. Check that the private overview still shows its original sections.
+- To-dos: ask the agent in the group for a to-do a few minutes ahead, tap **Confirm**, and wait for the
+  **⏰ To-do** card. Check the pinned card shows **To-dos: 1 open**. Tap **Clear** on the to-do card: it gets
+  `✅ Cleared` and leaves the pinned card. Make a second one; when it fires, open **To-dos**, tap it, tap
+  **Resend** (a new card with **Clear** arrives), then **Clear** in the menu: both cards get `✅ Cleared`. Tap
+  the old **Clear** again and confirm nothing changes.
 - Send `/overview off` and confirm the card is unpinned and the other pin stays in place.

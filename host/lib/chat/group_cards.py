@@ -1,4 +1,7 @@
-"""One owner-authorized pin per Telegram group. Only the card worker talks to Telegram or writes card state."""
+"""One owner-authorized pin per Telegram group. Only the card worker talks to Telegram or writes card state.
+
+The worker also owns the owner's fired to-dos (lib/chat/todos.py): it delivers each occurrence's card, lists the
+group's open ones under the pinned card's To-dos menu and clears them (the card's own Clear or the menu's)."""
 
 import hashlib
 import json
@@ -10,8 +13,9 @@ from queue import Empty, SimpleQueue
 
 import accounts
 import host_config
+import idle_stop
 import usage_limits
-from chat import chat_selection, conversations, pinned_card
+from chat import chat_delivery, chat_selection, conversations, pinned_card, todos
 from chat.telegram_api import Telegram, chat_gone
 from chat.telegram_format import notice, title_entities
 from tracing import tracing
@@ -38,10 +42,15 @@ def menu_context(chat):
     return chat.get("conv_id"), [c["conv_id"] for c in conversations.recent(chat)]
 
 
+class TodoNotSent(Exception):
+    """A to-do's card got nowhere: the queue message stays for SQS to deliver again."""
+
+
 class GroupCards:
-    def __init__(self, bridge, path=None, quota=None):
+    def __init__(self, bridge, path=None, quota=None, todo_path=None):
         self.bridge = bridge
         self.path = path or STATE
+        self.todos = todos.Store(todo_path or (pathlib.Path(path).parent / "todos.json" if path else None))
         try:
             self.cards = json.loads(self.path.read_text())
             if not isinstance(self.cards, dict):
@@ -135,6 +144,10 @@ class GroupCards:
                 and st["owner"] in self.bridge.allowed)
 
     def event(self, kind, body, trace):
+        if kind == "todo_fire":
+            return self.todo_fire(body, trace)
+        if kind == "todo_clear":
+            return self.todo_clear(body, trace)
         if kind == "migration":
             old, new = body.get("old"), body.get("new")
             if group_id(old) and group_id(new) and old != new:
@@ -237,6 +250,8 @@ class GroupCards:
             st.update(on=previous["on"], command_at=command_at, settled=False)
         self.cards[old] = {"moved": new, "moved_at": moved_at}
         self.save()
+        if self.todos.migrate(old, new):
+            self.todos.save()
         self.checked.pop(new, None)
         self.due.pop(new, None)
         return True
@@ -303,7 +318,7 @@ class GroupCards:
         self.permissions[key] = allowed
         return allowed
 
-    def render(self, st, chat):
+    def render(self, st, chat, key=None):
         now = time.time()
         view = st.get("view", "main")
         default = self.bridge.tb.default_agent()
@@ -311,13 +326,36 @@ class GroupCards:
         account = chat_selection.chat_account(chat, default)
         zone = self.bridge.tb.TIMEZONE
         context = menu_context(chat)
-        signature = [context[0], context[1] if view == "conversations" else [], agent, account]
+        items = self.todos.open_in(key) if key is not None else []
+        if view == "todo" and st.get("todo") not in [oid for oid, _ in items]:
+            view = "todos"  # cleared elsewhere: back to the list
+        pages = max(1, -(-len(items) // todos.PAGE))
+        page = min(max(int(st.get("page") or 0), 0), pages - 1)
+        shown = items[page * todos.PAGE:(page + 1) * todos.PAGE]
+        st.update(view=view, page=page)
+        todo_context = ([view, page, [oid for oid, _ in shown]] if view == "todos" else
+                        [view, st.get("todo")] if view == "todo" else [])
+        signature = [context[0], context[1] if view == "conversations" else [], agent, account, todo_context]
         if signature != st.get("context") or not st.get("revision"):
             st.update(context=signature, revision=secrets.token_hex(6))
 
         def button(label, action):
             return label, f"gcard:{st['revision']}:{action}"
 
+        if view == "todos":
+            lines = [f"{i}. {todos.due_local(item, zone, '%m/%d %H:%M')} · {todos.short(item['text'])}"
+                     for i, (_, item) in enumerate(shown, 1 + page * todos.PAGE)]
+            text = notice("⏰ To-dos", ("Open", len(items) or None),
+                          ("Page", f"{page + 1}/{pages}" if pages > 1 else None),
+                          *(lines or ["No open to-dos."]))
+            rows = [[button(str(i), f"open:{oid}") for i, (oid, _) in enumerate(shown, 1 + page * todos.PAGE)]]
+            nav = ([button("Previous", f"page:{page - 1}")] if page else []) + (
+                [button("Next", f"page:{page + 1}")] if page + 1 < pages else [])
+            return text, [r for r in (*rows, nav, [button("Back", "back")]) if r]
+        if view == "todo":
+            oid = st["todo"]
+            return (todos.card_text(dict(items)[oid], zone),
+                    [[button("Clear", f"clear:{oid}"), button("Resend", f"resend:{oid}")], [button("Back", "back")]])
         if view == "conversations":
             text, choices = conversations.chats_report(chat, zone, default, menu=True)
             buttons = [[button(label, f"go:{data.rsplit(':', 1)[-1]}") for label, data in choices]] if choices else []
@@ -328,8 +366,9 @@ class GroupCards:
         if view == "usage":
             return notice("📊 Usage", who, *lines), [[button("Back", "back")]]
         title = conversations.quoted(conversations.title(conversations.current(chat)))
-        return (notice("💬 Current conversation", ("Conversation", title), who, *lines),
-                [[button("Conversations", "conversations"), button("Usage", "usage")]])
+        return (notice("💬 Current conversation", ("Conversation", title), who, *lines,
+                       ("To-dos", f"{len(items)} open" if items else None)),
+                [[button("Conversations", "conversations"), button("Usage", "usage"), button("To-dos", "todos")]])
 
     def chat_snapshot(self, key):
         with self.bridge.lock:
@@ -398,7 +437,7 @@ class GroupCards:
         verify = self.edited_check.get(key) != self.checked[key]
         was_pinned = st.get("digest") is not None
         draft = dict(st)
-        text, buttons = self.render(draft, self.chat_snapshot(key))
+        text, buttons = self.render(draft, self.chat_snapshot(key), key)
         digest = hashlib.sha256(json.dumps([text, buttons]).encode()).hexdigest()
         if not force and not verify and digest == st.get("digest"):
             return "ok", "unchanged"
@@ -452,7 +491,7 @@ class GroupCards:
             answer = self.edit(key, mid, text)
             if not pinned_card.edit_ok(answer):
                 return self.api_failure(key, st, answer, "pause_failed")
-        st.update(settled=unpinned, paused_as=text, view="main", revision=None, digest=None)
+        st.update(settled=unpinned, paused_as=text, view="main", page=0, revision=None, digest=None)
         self.save()
         return ("ok", "paused") if unpinned else ("error", "unpin_failed")
 
@@ -504,19 +543,132 @@ class GroupCards:
             return "refused", "stale_card"
         view, action = st.get("view", "main"), body.get("action")
         target = body.get("target")
-        if not ((view == "main" and action in ("conversations", "usage")) or
+        context = st.get("context") or []
+        todo_context = context[4] if len(context) > 4 and isinstance(context[4], list) else []
+        listed = todo_context[2] if view == "todos" and len(todo_context) > 2 else []
+        if not ((view == "main" and action in ("conversations", "usage", "todos")) or
                 (view != "main" and action == "back") or
-                (view == "conversations" and action == "go" and target in st["context"][1])):
+                (view == "conversations" and action == "go" and target in context[1]) or
+                (view == "todos" and action == "open" and target in listed) or
+                (view == "todos" and action == "page" and str(target or "").isdigit()) or
+                (view == "todo" and action in ("clear", "resend") and target and target == st.get("todo"))):
             return "refused", "stale_menu"
         self.checked.pop(key, None)
         if self.permission(key) is not True:
             self.refresh_safely(key, st, trace)
             return "refused", "pin_not_allowed"
-        if action == "go" and not self.bridge.switch_to(int(key), target, menu=st["context"][:2]):
+        if action == "go" and not self.bridge.switch_to(int(key), target, menu=context[:2]):
             return "refused", "switch_refused"
-        st.update(view=action if action in ("conversations", "usage") else "main", revision=None)
+        if action in ("clear", "resend"):
+            item = self.todos.get(target)
+            if not item or item.get("chat") != key or item.get("state") != "open":
+                return "refused", "stale_todo"
+            if action == "clear":
+                outcome, reason = self.clear_todo(target, trace)
+                tracing.write_action("bridge", "group_card.todo_clear", outcome, reason, trace, via="pin",
+                                     task_id=item["task"], occurrence=target)
+            else:
+                self.send_todo_card(target, trace)
+        if action == "page":
+            st["page"] = int(target)
+        elif action == "open":
+            st.update(view="todo", todo=target)
+        elif action == "todos" or (action == "back" and view == "todo") or action == "clear":
+            st.update(view="todos", page=0 if action == "todos" else st.get("page", 0))
+        elif action != "resend":
+            st.update(view=action if action in ("conversations", "usage") else "main")
+        st["revision"] = None
         self.save()
         return self.refresh_safely(key, st, trace, force=True)
+
+    # To-dos ------------------------------------------------------------------
+
+    def mark_task(self, task_id):
+        """A to-do firing counts like a finished scheduled task for the host's idle clock (lib/idle_stop.py)."""
+        bridge, now = self.bridge, int(time.time())
+        with bridge.cond:
+            bridge.mark(idle_stop.on_task_queued(bridge.marker, task_id, 0, now))
+            bridge.mark(idle_stop.on_turn_done(bridge.marker, "task", task_id,
+                                               not bridge.pending and not getattr(bridge, "running", None), now))
+
+    def todo_fire(self, body, trace):
+        """A confirmed to-do fired (wake-bot tasks.todo_body): one occurrence per (task, due), its card sent once.
+        A card that got nowhere raises TodoNotSent, so the queue delivers the firing again; a firing seen before
+        (retry, re-delivery, restart) is acknowledged without a second card or occurrence, cleared or not."""
+        chat, item = todos.parse(body)
+        if chat is None:
+            return "refused", item
+        oid = todos.occurrence_id(item["task"], item["due"])
+        known = self.todos.get(oid)
+        if known and not (known.get("state") == "open" and known.get("delivery") == "failed"):
+            if known.get("delivery") == "pending":  # stopped between send and save: the card may be out
+                known["delivery"] = "unknown"
+                self.todos.save()
+            return "ok", "duplicate"
+        if not known:
+            moved = self.cards.get(chat, {}).get("moved")
+            item.update(chat=moved or chat, state="open", mids=[], fired_at=int(time.time()))
+            self.todos.items[oid] = known = item
+        known["delivery"] = "pending"
+        self.todos.save()
+        self.mark_task(known["task"])
+        sent = self.send_todo_card(oid, trace, fire=True)
+        self.due.pop(known["chat"], None)
+        if not sent:
+            raise TodoNotSent()
+        return "ok", "fell_back" if known["delivery"] == "fell_back" else "delivered"
+
+    def send_todo_card(self, oid, trace, fire=False):
+        """The occurrence's own card (delivery or the menu's Resend) with its Clear button. -> sent or not."""
+        item = self.todos.items[oid]
+        sent = chat_delivery.send(self.bridge.tg, int(item["chat"]), todos.card_text(item, self.bridge.tb.TIMEZONE),
+                                  self.bridge.owner, ("task", item["task"]), buttons=todos.clear_button(oid))
+        if sent.ids:
+            if sent.chat_id != item["chat"]:
+                self.due.pop(item["chat"], None)
+                item.update(chat=sent.chat_id, mids=[])
+            for mid in sent.ids[-1:]:  # the buttons are on the last part
+                self.todos.add_card(oid, mid)
+        if fire:
+            item["delivery"] = ("failed" if not sent.ids else "fell_back" if sent.fell_back else "sent")
+        self.todos.save()
+        tracing.write_action("bridge", "group_card.todo_card", "ok" if sent.ids else "error",
+                             ("fell_back" if sent.fell_back else "moved" if sent.moved_to else None) if sent.ids
+                             else "send_failed", trace, task_id=item["task"], occurrence=oid,
+                             fire=fire, recurring=bool(item.get("recurring")))
+        return bool(sent.ids)
+
+    def todo_clear(self, body, trace):
+        """Clear on a to-do's own card: the owner's tap, on a card this occurrence lists, in its own chat."""
+        if not self.owner(body):
+            return "refused", "not_owner"
+        oid = body.get("occurrence")
+        item = self.todos.get(oid) if isinstance(oid, str) and todos.OCCURRENCE.fullmatch(oid) else None
+        if not item:
+            return "refused", "unknown_todo"
+        if str(body.get("chat_id")) != item.get("chat"):
+            return "refused", "other_chat"
+        if body.get("message_id") not in (item.get("mids") or []):
+            return "refused", "stale_card"
+        return self.clear_todo(oid, trace)
+
+    def clear_todo(self, oid, trace):
+        """Saved as cleared first (a repeat, retry or restart never brings it back), then every card it lists is
+        marked and loses its button (a gone message is fine), then the group's pin refreshes."""
+        item = self.todos.items[oid]
+        if item.get("state") == "cleared":
+            return "ok", "already_cleared"
+        item.update(state="cleared", cleared_at=int(time.time()))
+        self.todos.save()
+        text = todos.cleared_text(item, self.bridge.tb.TIMEZONE)
+        for mid in item.get("mids") or []:
+            self.edit(item["chat"], mid, text)
+        st = self.cards.get(item["chat"])
+        if st and st.get("view") == "todo" and st.get("todo") == oid:
+            st.update(view="todos", revision=None)
+            self.save()
+        self.due.pop(item["chat"], None)
+        return "ok", "cleared"
 
 
 def tick(bridge):
