@@ -167,6 +167,7 @@ LAPTOP_DROPIN = "/etc/systemd/system/ra-mcp@laptop-browser.service.d/60-laptop.c
 LAPTOP_SPOOL_NAME = re.compile(r"(call|session)-([0-9a-f]{12})\.json")
 LAPTOP_TOOLS = ("laptop_open", "laptop_read", "laptop_links", "laptop_click", "laptop_type", "laptop_screenshot",
                 "laptop_close")
+LAPTOP_REASONS = ("mcp_auth", "target_check", "hit_target", "focus_target", "form_submit", "ladder_write_failed")
 LAPTOP_RESULTS = ("ok", "blocked", "refused", "offline", "busy", "error", "not_setup", "switched_off")
 LAPTOP_SWITCH = "laptop-switch.json"       # in PUBLIC_DIR; laptop_core.SWITCH_FILE
 # Each switch: its token's "act", signing domain, public state file, nonce file, display name, Telegram command.
@@ -749,11 +750,13 @@ def record_laptop(kind, ev, eid):
     """One laptop-browser event: a call -> a trace event; a session start/end -> a trace event and an activity
     line. Only fixed values, counts and host names get through."""
     if kind == "call":
-        tool = ev.get("tool") if ev.get("tool") in LAPTOP_TOOLS else "unknown"
+        tool = ev.get("tool") if ev.get("tool") in (*LAPTOP_TOOLS, "mcp_auth") else "unknown"
+        reason = ev.get("reason") if ev.get("reason") in LAPTOP_REASONS else None
         result = ev.get("outcome") if ev.get("outcome") in LAPTOP_RESULTS else "error"
         trace_event("laptop_browser.call", "ok" if result == "ok" else "refused"
-                    if result in ("refused", "busy", "switched_off") else "error", tool=tool,
-                    domain=site_name(ev.get("domain")), level="laptop", result=result, reported_by="laptop-browser")
+                    if result in ("refused", "busy", "switched_off") else "error", reason=reason,
+                    tool=tool, domain=site_name(ev.get("domain")), level="laptop", result=result,
+                    reported_by="laptop-browser")
         if tool == "laptop_open" and result in ("ok", "blocked"):
             count_laptop_open()
         return
