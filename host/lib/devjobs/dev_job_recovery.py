@@ -7,21 +7,19 @@ committed for it, only counted as discarded), the PR gets a comment (what was pu
 findings, how to continue) and, if a fix pushed, a refreshed description with a note on top. A timeout
 in a review turn only comments. Salvage failures are logged and never replace the job's own error.
 
-Continuing (agent-dev start --continue PR_OR_BRANCH, job["continues"]): instead of steps 1-3 of
-lib/devjobs/dev_jobs.py the job checks out that existing agent/* branch (never the default branch or another prefix; a PR number
-is looked up on GitHub, same repo only, open only), reuses its open PR (looked up by head branch;
-none open: a compare link, never a new PR) and starts at review round 1 of the branch tip. The first
-review prompt says it's a continued PR and carries the PR's last comment; if the branch conflicts
-with the default branch (git merge-tree), a PR comment says so and the job's sync turn
-(lib/devjobs/dev_job_sync.py) merges the default branch in before that review.
+Continuing (agent-dev start --continue PR_OR_BRANCH, job["continues"]): check out the existing agent/* branch
+and reuse its open PR, looking it up by number or head branch within the repo. If it has no open PR, a normal
+job creates one with a snapshot of the branch. Without GitHub credentials, it uses a compare link.
+The job starts at review round 1 and includes the PR's last comment if there is one. When the branch
+conflicts with the default branch, the sync turn (lib/devjobs/dev_job_sync.py) merges the base before review.
 
 Retry (lib/devjobs/job_failures.py, the owner's Retry tap on a failed job): the same task again as a new job,
 continuing the failed job's branch when it is on origin (branch_on_origin), else from scratch.
 
 Here: the --continue ref checks, the git queries (ancestry, conflicts, uncommitted files, a branch on
 origin), the PR comments and prompts for both, new_job() (the one place a job record is made:
-agent-dev start and retry; origin_from_env() for the queuing chat conversation), and SalvageSteps, the
-Runner's salvage() and push_unpushed() (a mixin; checkout_continued stays in dev_jobs.py).
+agent-dev start and retry; origin_from_env() for the queuing chat conversation), and the Runner's
+ContinueSteps and SalvageSteps mixins.
 """
 
 import os
@@ -33,6 +31,7 @@ from datetime import datetime, timezone
 
 from devjobs.dev_job_pr import extract_pr_body, format_findings, pr_body
 from chat.telegram_format import shorten
+from tracing import tracing
 
 # Branches a job may work on (new ones are named agent/<slug>-<id>; --continue takes only these).
 JOB_BRANCH_PREFIX = "agent/"
@@ -194,8 +193,9 @@ def continued_comment(job, base, conflicts):
 def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comment, rounds):
     """The first review prompt of a continued job: no dev round ran, so it says where the work came from."""
     where = f"branch `{branch}`" + (f" (PR #{pr_number})" if pr_number else "")
+    subject = "PR" if pr_number else "branch"
     parts = [f"Task the change is for:\n{job['task']}",
-             f"Review round 1 of {rounds}. This is a continued PR: {where} already has work from an earlier "
+             f"Review round 1 of {rounds}. This is a continued {subject}: {where} already has work from an earlier "
              "job (which may have stopped mid-fix) or by hand. Review the whole change as it stands now "
              f"(git diff {base_ref}...HEAD), including whether it does the whole task."]
     if pr_number:
@@ -203,6 +203,115 @@ def continued_review_prompt(job, branch, base_ref, pr_number, summary, last_comm
     body = extract_pr_body(summary) or (summary or "").strip()
     parts.append(f"Current PR description:\n{body}" if body else "There's no PR description yet.")
     return "\n\n".join(parts)
+
+
+class ContinueSteps:
+    """Check out a continued job and find or open its PR before review."""
+
+    def checkout_continued(self, repo_dir, gh, base, dev_dir):
+        """A continued job's worktree on the existing branch (job["continues"]); returns (branch, open PR or None).
+        Refuses anything but an agent/* branch of this repo that is on origin."""
+        cont = dict(self.job["continues"])
+        pr = None
+        if cont.get("pr"):
+            if not gh:
+                self.fail(f"can't look up PR #{cont['pr']} without a GitHub identity; "
+                          "continue it by branch name instead")
+            pr = gh.get_pr(cont["pr"])
+            if pr.get("state") != "open":
+                self.fail(f"PR #{cont['pr']} is {pr.get('state')}; only open PRs can be continued")
+            if (pr.get("head", {}).get("repo") or {}).get("full_name") != gh.repo:
+                self.fail(f"PR #{cont['pr']} comes from another repo; only this repo's branches can be continued")
+            cont["branch"] = pr["head"]["ref"]
+        branch = cont["branch"]
+        try:
+            check_job_branch(branch, base)
+        except ValueError as e:
+            self.fail(str(e))
+        self.update(continues=cont)
+        remote = f"refs/remotes/origin/{branch}"
+        if not self._git(repo_dir, "rev-parse", "--verify", "--quiet", remote, check=False):
+            self.fail(f"branch {branch} isn't on origin")
+        local = f"refs/heads/{branch}"
+        if self._git(repo_dir, "rev-parse", "--verify", "--quiet", local, check=False):
+            # A local branch left by an earlier job (e.g. a failed push): keep its extra commits, never drop them.
+            if is_ancestor(repo_dir, local, remote):  # behind (or equal): move it up to origin's tip
+                self._git(repo_dir, "branch", "--force", branch, remote)
+            elif not is_ancestor(repo_dir, remote, local):
+                self.fail(f"local branch {branch} and origin/{branch} have diverged; sort it out by hand first")
+            self._git(repo_dir, "worktree", "add", "--quiet", str(dev_dir), branch)
+            if self._git(repo_dir, "rev-parse", local) != self._git(repo_dir, "rev-parse", remote):
+                self._git(dev_dir, "push", "--quiet", "origin", branch)  # ahead: the review and PR should see it
+                self.note(f"pushed the commits local branch {branch} had that origin didn't")
+        else:
+            self._git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), remote)
+        self.note(f"continuing {branch}" + (f" (PR #{pr['number']})" if pr else ""))
+        return branch, pr
+
+    def continued_pr(self):
+        """Find or open the PR for a checked-out branch. Return (PR or None, created here)."""
+        job, gh = self.job, self.gh
+        compare = f"https://github.com/{self.gh_repo()}/compare/{self.base}...{self.branch}"
+        if not gh:
+            self.update(compare_url=compare)
+            return None, False
+        try:
+            pr = gh.open_pr_for(self.branch)
+        except Exception as e:  # noqa: BLE001  (HTTP, transport or token refresh)
+            self.update(compare_url=compare)
+            self.fail(f"Could not look up the open PR on GitHub. {str(e)[:300]}", reason="pr_lookup")
+        if pr:
+            return pr, False
+        if job.get("sync"):
+            self.update(compare_url=compare)
+            return None, False
+
+        summary = self.continued_pr_body()
+        title = job.get("title") or shorten(job["task"], 70)
+        action = "dev_job.open_continued_pr"
+        trace = job.get("trace_id")
+        try:
+            pr = gh.open_pr(self.branch, self.base, title, summary)
+        except Exception as e:  # noqa: BLE001  (including a duplicate or a lost response after creation)
+            try:
+                pr = gh.open_pr_for(self.branch)
+            except Exception as lookup_error:  # noqa: BLE001  (report the original creation error)
+                self.note(f"couldn't recheck for an open PR: {str(lookup_error)[:300]}")
+                pr = None
+            if pr:
+                tracing.write_action("dev_job", action, "ok", trace_id=trace, job_id=job["id"], reused=True)
+                return pr, False
+            tracing.write_action("dev_job", action, "error", "github_error", trace, job_id=job["id"])
+            self.update(compare_url=compare)
+            self.fail(f"Could not open the PR on GitHub. {str(e)[:300]}", reason="pr_creation")
+        tracing.write_action("dev_job", action, "ok", trace_id=trace, job_id=job["id"], reused=False)
+        return pr, True
+
+    def continued_pr_body(self):
+        """Describe the current commits and diff without assuming the earlier job finished."""
+        history = self._git(self.dev_dir, "log", "--no-color", "--format=%h %s", "-21", f"{self.base_ref}..HEAD")
+        commits = history.splitlines()
+        diff = self._git(self.dev_dir, "diff", "--no-color", "--stat=80,50,25", f"{self.base_ref}...HEAD")
+        if len(commits) > 20:
+            commits = [*commits[:20], "… See the Commits tab for the rest."]
+        snapshot = "\n".join(f"    {line}" for line in [*(commits or ["No branch commits."]), "", *diff.splitlines()])
+        body = (
+            f"## Why\n\nContinue the task below using the work already on `{self.branch}`.\n\n"
+            f"## What\n\nBranch commits and diff against `{self.base}` when this PR opened.\n\n{snapshot}\n\n"
+            "## Validation\n\nEarlier validation is unverified. See the PR reviews for findings.\n\n"
+            "## Deployment\n\nCheck the repository's deployment instructions for these changes."
+        )
+        return pr_body(body, self.job)
+
+    def pr_last_comment(self, gh, number):
+        try:
+            text = gh.last_comment(number)
+        except Exception as e:  # noqa: BLE001  (a missing comment mustn't stop the review)
+            self.note(f"couldn't read the PR's comments: {str(e)[:300]}")
+            return None
+        if text and len(text) > LAST_COMMENT_CHARS:
+            text = text[:LAST_COMMENT_CHARS].rstrip() + "\n… (cut; the full comment is on the PR)"
+        return text
 
 
 class SalvageSteps:

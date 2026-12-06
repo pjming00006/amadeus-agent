@@ -573,7 +573,7 @@ class FakeGitHub:
 
     def open_pr(self, head, base, title, body):
         self.calls.append(("open_pr", head, base, title, body))
-        return {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7"}
+        return {"number": 7, "html_url": f"https://github.com/{self.repo}/pull/7", "body": body}
 
     def update_pr_body(self, number, body):
         if self.fail_body:

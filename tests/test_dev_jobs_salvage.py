@@ -6,7 +6,7 @@ host/bin/agent-dev). Real git against a local bare "origin"; fake GitHub, Telegr
   Telegram failure says what was saved; a review timeout only comments; a failing salvage never
   replaces the job's own error
 - --continue: the existing agent/* branch is checked out (no new branch, no first dev round), its open
-  PR is reused (by number or by head branch; never a new PR), review round 1 says it's a continued PR
+  PR is reused (by number or by head branch) or created, and review round 1 says it's a continued PR
   with the PR's last comment (a conflicting branch: test_dev_jobs_sync); non-agent/* branches, the
   default branch, forks and closed PRs are refused; agent-dev defaults --task to the earlier job's
 """
@@ -142,7 +142,7 @@ class GitJobTest(unittest.TestCase):
                                lambda agent, account, session, extra, root: fake([], env=extra)):
             dev_jobs.run_job(job, self.tg, None)
         self.gh = FakeGitHub.last
-        return json.loads((self.tmp / "jobs/abcdef.json").read_text())
+        return json.loads((self.tmp / f"jobs/{job['id']}.json").read_text())
 
     def telegram_failure(self):
         (msg,) = [m for m in self.tg.texts() if "failed" in m.splitlines()[0]]
@@ -307,14 +307,112 @@ class ContinueTest(GitJobTest):
         self.assertEqual(job["continues"], {"branch": self.BRANCH, "pr": 49})
         self.assertIn(("open_pr_for", self.BRANCH), self.gh.calls)
         self.assertFalse([c for c in self.gh.calls if c[0] == "open_pr"])
+        self.assertTrue(job["review_published"])
+        self.assertIn("round 1/3: ✅ Approve", self.gh.comments()[-1])
+
+    def test_continue_a_branch_opens_a_pr_before_review_and_refreshes_its_body(self):
+        def check_pr(_cwd):
+            saved = dev_jobs.load_job("abcdef")
+            self.assertEqual((saved["pr_number"], self.runner.pr_number), (7, 7))
+            self.assertEqual(saved["pr_url"], "https://github.com/owner/repo/pull/7")
+            self.assertEqual(FakeGitHub.last.calls[-1][0], "open_pr")
+
+        self.steps = [[check_pr, REVIEW_CHANGES], [self.commit("fix it"), PR_BODY.format(what="fixed")],
+                      REVIEW_APPROVE]
+        with mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+            job = self.run_job(continues={"branch": self.BRANCH})
+        self.assertEqual(job["status"], "done")
+        self.assertTrue(job["review_published"])
+        (_, head, base, title, body), = [c for c in self.gh.calls if c[0] == "open_pr"]
+        self.assertEqual((head, base, title), (self.BRANCH, "main", job["task"]))
+        for snippet in (self.BRANCH, "earlier work", "g.txt", job["task"], "Earlier validation is unverified."):
+            self.assertIn(snippet, body)
+        self.assertIn("Current PR description:", self.calls[0][0])
+        self.assertIn("earlier work", self.calls[0][0])
+        self.assertEqual(self.calls[0][1]["RA_READONLY"], "1")
+        self.assertEqual([c[1] for c in self.gh.calls if c[0] == "comment"], [7, 7])
+        self.assertIn("round 1/3: 🔁 Changes requested", self.gh.comments()[0])
+        self.assertIn("round 2/3: ✅ Approve", self.gh.comments()[1])
+        (number, updated), = self.gh.bodies()
+        self.assertEqual(number, 7)
+        self.assertIn("- fixed", updated)
+        self.assertIn("Merge, then /deploy.", self.tg.texts()[-1])
+        trace.assert_any_call("dev_job", "dev_job.open_continued_pr", "ok", trace_id=job["trace_id"],
+                              job_id=job["id"], reused=False)
+        trace.assert_any_call("dev_job", "dev_job.publish_review", "ok", trace_id=job["trace_id"],
+                              job_id=job["id"], round="2", pr=7)
+
+    def test_open_pr_race_reuses_the_pr_found_after_creation_error(self):
+        self.steps = [REVIEW_APPROVE]
+        with mock.patch.object(FakeGitHub, "open_pr_for", side_effect=[None, self.pr]) as lookup, \
+                mock.patch.object(FakeGitHub, "open_pr", side_effect=RuntimeError("422 already exists")) as create:
+            job = self.run_job(continues={"branch": self.BRANCH})
+        self.assertEqual(lookup.call_args_list, [mock.call(self.BRANCH), mock.call(self.BRANCH)])
+        create.assert_called_once()
+        self.assertEqual((job["status"], job["pr_number"], job["pr_url"]), ("done", 49, self.pr["html_url"]))
+        self.assertEqual(self.gh.calls[-1][:2], ("comment", 49))
+        self.assertIn("earlier work", self.calls[0][0])
+
+    def test_failed_pr_creation_preserves_the_branch_and_can_be_retried(self):
+        with mock.patch.object(FakeGitHub, "open_pr", side_effect=RuntimeError("403 access denied")) as create, \
+                mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+            job = self.run_job(continues={"branch": self.BRANCH})
+        create.assert_called_once()
+        self.assertEqual(job["status"], "failed")
+        self.assertNotIn("pr_url", job)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.origin_log(self.BRANCH)[0], "earlier work")
+        msg = self.telegram_failure()
+        for snippet in ("Could not open the PR on GitHub", "403 access denied", job["compare_url"],
+                        f"--continue {self.BRANCH}"):
+            self.assertIn(snippet, msg)
+        self.assertNotIn("Merge, then /deploy.", msg)
+        trace.assert_any_call("dev_job", "dev_job.open_continued_pr", "error", "github_error", job["trace_id"],
+                              job_id=job["id"])
+
+        self.steps = [REVIEW_APPROVE]
+        resumed = self.run_job(id="ghijkl", continues={"branch": self.BRANCH})
+        self.assertEqual((resumed["status"], resumed["pr_number"]), ("done", 7))
+        self.assertEqual(self.origin_log(self.BRANCH)[0], "earlier work")
+
+    def test_failed_approval_publication_links_pr_without_merge_prompt(self):
+        self.steps = [REVIEW_CHANGES, [self.commit("fix it"), PR_BODY.format(what="fixed")], REVIEW_APPROVE]
+        comment = FakeGitHub.comment
+
+        def publish(gh, number, body):
+            if "✅ Approve" in body:
+                raise RuntimeError("502 publishing review")
+            return comment(gh, number, body)
+
+        with mock.patch.object(FakeGitHub, "comment", publish), mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+            job = self.run_job(continues={"branch": self.BRANCH})
+        self.assertEqual((job["status"], job["pr_number"]), ("failed", 7))
+        self.assertFalse(job["review_published"])
+        self.assertIn("Changes requested", self.gh.comments()[0])
+        self.assertEqual(self.origin_log(self.BRANCH)[0], "fix it")
+        msg = self.telegram_failure()
+        for snippet in ("Could not publish review round 2 to GitHub", "502 publishing review",
+                        job["pr_url"], "--continue 7"):
+            self.assertIn(snippet, msg)
+        self.assertNotIn("Merge, then /deploy.", "\n".join(self.tg.texts()))
+        trace.assert_any_call("dev_job", "dev_job.publish_review", "error", "github_error",
+                              trace_id=job["trace_id"], job_id=job["id"], round="2", pr=7)
 
     def test_continue_a_branch_without_a_pr_sends_a_compare_link(self):
         self.steps = [REVIEW_APPROVE]
-        job = self.run_job(continues={"branch": self.BRANCH})
+        with mock.patch.object(dev_jobs, "GitHubAuth", return_value=mock.Mock(mode=None, git_identity=lambda: None)), \
+                mock.patch.object(dev_jobs, "GitHub") as github:
+            job = self.run_job(continues={"branch": self.BRANCH})
+        github.assert_not_called()
+        self.assertEqual(job["status"], "done")
+        self.assertFalse(job["review_published"])
         self.assertNotIn("pr_url", job)
         self.assertEqual(job["compare_url"], f"https://github.com/owner/repo/compare/main...{self.BRANCH}")
-        self.assertEqual(self.gh.calls, [("open_pr_for", self.BRANCH)])  # no PR opened, no comments
         self.assertIn("There's no PR description yet.", self.calls[0][0])
+        msg = self.tg.texts()[-1]
+        self.assertIn(job["compare_url"], msg)
+        self.assertIn("The review was not published.", msg)
+        self.assertNotIn("Merge, then /deploy.", msg)
 
     def test_a_local_branch_ahead_of_origin_is_kept_and_pushed(self):
         self.sh(self.clone, "branch", self.BRANCH, f"origin/{self.BRANCH}")
