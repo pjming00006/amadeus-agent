@@ -258,22 +258,28 @@ correlation. Missing or malformed values become null. Remote Control and shell s
 without a turn ID stay unlinked. Privileges, tab identity and approval checks use their existing inputs.
 
 - The browser reports `browser.full_browser` and `browser.call`. A policy refusal during a host browser
-  call has outcome `refused`, the tool name, and a fixed reason code. Route refusals are reported at
-  most once per reason per active call on that tab. Routine audio/video filtering and requests between
-  calls have no tool refusal event.
+  call has outcome `refused`, the tool name, and a fixed reason code. Route and proxy policy decisions
+  are attributed to the active call on that tab at the time of the decision, at most once per reason.
+  Ordinary DNS and connection errors, routine audio/video filtering, and requests between tool calls
+  produce no refusal trace. A separate timer drains up to 50 refusal records once a minute. Excess
+  records from that batch are dropped. The home-line approval watcher has its own outbox and
+  activation limit. Producers stage completed records outside the watched directories before
+  moving them into place.
 - `homeline.request` uses the proposing turn's ID. A signed owner decision links back through
   `meta.origin_trace_id` and `meta.request_id`. `homeline.use` uses the turn that opens the page and
   includes the request ID when using a grant. Browser-reported approval continues to be checked against
   the root record.
-- `laptop_browser.call` uses the ID on that call. A session start uses the call that opens the Mac
-  session. Session end totals span calls and always have a null trace ID, including after an explicit
-  close. Join the start, call and end events on `meta.session_id` where present. Loopback auth refusals
-  are unlinked.
+- `laptop_browser.call` uses the ID on that call. Each logical laptop-browser session inside an MCP
+  session emits one start, attributed to the call that first connects to the Mac. Reconnects keep
+  that session ID and cumulative counts. The end event has a null trace ID and still records totals
+  if the Mac connection dropped before close. Join the start, call and end events on `meta.session_id`
+  where present. Loopback auth refusals are unlinked.
 
 For a post-deploy smoke test, start a fresh chat on each enabled provider and use `browser_open` with
 a harmless non-web address such as `about:blank`. Confirm that the refusal event's `trace_id` matches
-the turn in `/srv/agent/traces/turns/`. Check the full-browser retry on a normal browsing turn that
-naturally reaches that level. Smoke-test home-line request, decision and use, and laptop open, read
+the turn in `/srv/agent/traces/turns/` after the timer drains the refusal outbox. Check the full-browser
+retry on a normal browsing turn that naturally reaches that level. Smoke-test home-line request,
+decision and use, and laptop open, read
 and close only with the corresponding owner switch and authorization. Compare the browser actions in
 `/srv/agent/traces/actions/` with the originating turns, request IDs and laptop session ID.
 

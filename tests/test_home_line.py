@@ -634,7 +634,7 @@ class HomeSessionTest(unittest.TestCase):
         self.line = FakeLine(decision)
         self.home_proxies = []
 
-        def starter(refusals, upstream):
+        def starter(refusals, upstream, *, on_decision=None):
             self.home_proxies.append(upstream)
             p = tmb.FakeProxy()
             return p, 45678, {"username": "ra-user", "password": "secret"}

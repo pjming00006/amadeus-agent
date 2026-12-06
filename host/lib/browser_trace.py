@@ -1,11 +1,14 @@
-"""Request-local trace metadata for the two shared browser MCP services."""
+"""Request-local trace metadata and outbox publication for the browser MCP services."""
 
 import contextvars
-import re
+import json
+import os
+import pathlib
+import tempfile
+
+from trace_id import valid_trace_id
 
 TRACE_HEADER = "x-ra-trace-id"
-# The MCP units don't load root libraries. Root rechecks against ra_common.activity_event.valid_trace_id.
-TRACE_ID = re.compile(r"t_[0-9a-f]{8,32}")
 _trace_id = contextvars.ContextVar("browser_trace_id", default=None)
 
 
@@ -18,9 +21,23 @@ async def call(ctx, browser, method, *args):
     request = ctx.request_context.request
     headers = request.headers if request is not None else {}
     sid = headers.get("mcp-session-id") or f"session-{id(ctx.session)}"
-    value = headers.get(TRACE_HEADER, "")
-    token = _trace_id.set(value if TRACE_ID.fullmatch(value) else None)
+    token = _trace_id.set(valid_trace_id(headers.get(TRACE_HEADER)))
     try:
         return await browser.call(sid, method, *args)
     finally:
         _trace_id.reset(token)
+
+
+def publish_event(state_dir, outbox, name, event):
+    """Stage in the private state directory, outside the watched outbox."""
+    state_dir = pathlib.Path(state_dir)
+    destination = state_dir / outbox
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state_dir, prefix=".event-", delete=False) as f:
+        staged = pathlib.Path(f.name)
+        try:
+            json.dump(event, f, ensure_ascii=False)
+            f.close()
+            os.replace(staged, destination / name)
+        finally:
+            staged.unlink(missing_ok=True)

@@ -63,6 +63,7 @@ import shutil
 import socket
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -70,7 +71,7 @@ import sandbox_net  # host/lib/sandbox_net.py, copied next to this file by the i
 from browser_trace import current_trace_id
 from web_rules import (  # noqa: F401  (shared rules, host/lib/web_rules.py; tests use them as core.*)
     CHUNK, MAX_CHUNK, MAX_TEXT, MAX_LINKS, MAX_TYPE, UNTRUSTED, BLOCK_MARKERS, WEAK_MARKERS, TEXT_JS, LINKS_JS,
-    FIELD_JS, CLICK_JS, Refused, check_url, resolve_refusal, request_refusal, luhn_card, TYPE_HISTORY, split_card,
+    FIELD_JS, CLICK_JS, Refused, check_url, resolve_navigation, request_refusal, luhn_card, TYPE_HISTORY, split_card,
     field_refusal, same_site, click_refusal, detect_block, BLOCKED_PREFIX, blocked_message, blocked_twice_message,
     clean_line, Snapshot, clamp_chars, render, parse_cursor, render_links,
 )
@@ -244,7 +245,7 @@ async def default_launcher():
 
 
 def start_proxy(refusals, max_connections=PROXY_CONNECTIONS, upstream=None, label="proxy",
-                resolver=sandbox_net.resolve):
+                resolver=sandbox_net.resolve, *, on_decision=None):
     """A sandbox_net filtering proxy on 127.0.0.1:<free port> that takes only its own random credentials (any
     other local process, or a context without them, gets a 407). Logs refusals (each time it fills up again,
     too). upstream: home_line.HomeLine.connector() for a home-line load. Returns (proxy, port, credentials) for
@@ -259,14 +260,16 @@ def start_proxy(refusals, max_connections=PROXY_CONNECTIONS, upstream=None, labe
             refusals.append(line)
             log(f"{label} {line}")
     proxy = sandbox_net.Proxy(listener=listener, log=note, max_connections=max_connections, resolver=resolver,
-                              idle_timeout=PROXY_IDLE_SEC, log_each_busy=True, upstream=upstream, auth=auth).start()
+                              idle_timeout=PROXY_IDLE_SEC, log_each_busy=True, upstream=upstream, auth=auth,
+                              on_decision=on_decision).start()
     return proxy, listener.getsockname()[1], {"username": auth[0], "password": auth[1]}
 
 
-def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve):
+def start_home_proxy(refusals, upstream, resolver=sandbox_net.resolve, *, on_decision=None):
     """The proxy for one home-line page load: the same public-address check, then every connection goes through
     the Mac (upstream: home_line.HomeLine.connector()). Fewer slots: one page only."""
-    return start_proxy(refusals, HOME_PROXY_CONNECTIONS, upstream, "home-line proxy", resolver)
+    return start_proxy(refusals, HOME_PROXY_CONNECTIONS, upstream, "home-line proxy", resolver,
+                       on_decision=on_decision)
 
 
 def limits(context):
@@ -291,7 +294,7 @@ class Browser:
     Chromium stops when the last tab closes."""
 
     def __init__(self, chromium, outbox, launcher=default_launcher, proxy_starter=start_proxy,
-                 clock=time.monotonic, resolver=resolve_refusal, home_line=None, home_proxy_starter=start_home_proxy,
+                 clock=time.monotonic, resolver=resolve_navigation, home_line=None, home_proxy_starter=start_home_proxy,
                  sandbox_check=None, full=None, spool=None):
         self.chromium = chromium
         # sandbox_problem() for this process's tree; tests pass their own.
@@ -476,7 +479,8 @@ class Browser:
     async def _run(self, tab, tool, args):
         tab.last_used = self.clock()
         tab.busy_mark = tab.proxy_busy()
-        tab.policy_call = (TOOL_METHODS[tool], current_trace_id(), set())
+        with tab.policy_lock:
+            tab.policy_reasons = set()
         try:
             return await asyncio.wait_for(getattr(tab, tool)(*args), TOOL_TIMEOUT_SEC), "ok"
         except Refused as e:
@@ -505,7 +509,13 @@ class Browser:
                 return tab.full_message().replace("The page didn't load", f"Browser error ({msg})", 1), "error"
             return f"Browser error: {msg}", "error"
         finally:
-            tab.policy_call = None
+            with tab.policy_lock:
+                reasons, tab.policy_reasons = tab.policy_reasons, None
+            for reason in sorted(reasons):
+                try:
+                    self.spool("call", tool=TOOL_METHODS[tool], reason=reason, trace_id=current_trace_id())
+                except OSError as e:
+                    log(f"browser policy: event not written: {e}")
             tab.last_used = self.clock()
 
 
@@ -533,7 +543,8 @@ class Tab:
         self.last_used = owner.clock()
         self.adopt_popups = False
         self.refusals = collections.deque(maxlen=20)
-        self.policy_call = None  # current locked tool call, also visible to Playwright route callbacks
+        self.policy_lock = threading.Lock()  # proxy decisions arrive on worker threads
+        self.policy_reasons = None  # set only while this tab has an active tool call
         self.busy_mark = 0  # the proxy's busy count when this tool call started
         self.copy_links = None  # the current page is a kept copy (home line, full browser): its links, no live page
         self.copy_via = None  # VIA_HOME | VIA_FULL
@@ -548,7 +559,8 @@ class Tab:
         o = self.owner
         async with o.start_lock:
             browser = await o.ensure_browser(self)
-            self.proxy, port, creds = o.proxy_starter(self.refusals, PROXY_CONNECTIONS)
+            self.proxy, port, creds = o.proxy_starter(self.refusals, PROXY_CONNECTIONS,
+                                                     on_decision=self._proxy_decision)
             self.busy_mark = 0
             self.context = await browser.new_context(proxy={"server": f"http://127.0.0.1:{port}", **creds},
                                                      **CONTEXT_OPTIONS)
@@ -575,16 +587,13 @@ class Tab:
 
     def _policy_refusal(self, reason):
         # A page may issue many blocked subrequests. Record each reason once per active call.
-        if self.policy_call is None:
-            return
-        tool, trace_id, seen = self.policy_call
-        if reason in seen:
-            return
-        seen.add(reason)
-        try:
-            self.owner.spool("call", tool=tool, reason=reason, trace_id=trace_id)
-        except OSError as e:
-            log(f"browser policy: event not written: {e}")
+        with self.policy_lock:
+            if self.policy_reasons is not None:
+                self.policy_reasons.add(reason)
+
+    def _proxy_decision(self, allowed, _host, reason):
+        if not allowed and reason in ("not_public", "not_listed"):
+            self._policy_refusal("proxy_policy")
 
     async def _route(self, route):
         req = route.request
@@ -682,9 +691,10 @@ class Tab:
         except (Refused, ValueError):
             self._policy_refusal("url_policy")
             raise
-        why = await asyncio.to_thread(self.owner.resolver, url)
+        why, denied = await asyncio.to_thread(self.owner.resolver, url)
         if why:
-            self._policy_refusal("resolve_policy")
+            if denied:
+                self._policy_refusal("resolve_policy")
             raise Refused(f"Refused: {why}")
         page = await self.ensure()
         self.refusals.clear()
@@ -696,9 +706,8 @@ class Tab:
             if self.proxy_full():
                 raise Refused(self.full_message()) from None
             if re.search(r"ERR_(TUNNEL_CONNECTION_FAILED|BLOCKED_BY_CLIENT|PROXY_CONNECTION_FAILED)", msg):
-                self._policy_refusal("navigation_policy")
-                raise Refused(f"The page was blocked: it (or a redirect) leads to a private, local or "
-                              f"non-web address.{self._blocked_note()}") from None
+                raise Refused(f"The page didn't load (the connection failed or was refused)."
+                              f"{self._blocked_note()}") from None
             if "Timeout" in msg:
                 resp = SLOW
             elif "ERR_ABORTED" in msg or "Download" in msg:
@@ -748,7 +757,7 @@ class Tab:
             try:
                 browser = await fb.ensure()
                 sampler = fb.start_sampler()
-                proxy = self.owner.proxy_starter(self.refusals, PROXY_CONNECTIONS)
+                proxy = self.owner.proxy_starter(self.refusals, PROXY_CONNECTIONS, on_decision=self._proxy_decision)
                 snap, links, block = await self._load_copy(browser, proxy, url, VIA_FULL, fb.CONTEXT_OPTIONS,
                                                            check_sandbox=True, wait_until=fb.WAIT_UNTIL)
             except Refused as e:
@@ -800,7 +809,7 @@ class Tab:
         log(f"home line: {decision.how} open of {urllib.parse.urlsplit(url).hostname} (session {self.tag})")
         try:
             await asyncio.to_thread(hl.open_session)
-            proxy = self.owner.home_proxy_starter(self.refusals, hl.connector())
+            proxy = self.owner.home_proxy_starter(self.refusals, hl.connector(), on_decision=self._proxy_decision)
             snap, links, block = await self._load_copy(self.owner.browser, proxy, url, VIA_HOME, CONTEXT_OPTIONS)
         except Exception as e:  # noqa: BLE001 (the Mac refused, went away, or the load failed)
             await asyncio.to_thread(hl.finish, url, decision, "failed")

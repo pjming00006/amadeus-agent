@@ -149,7 +149,7 @@ class RetryOrderTest(FullBase):
         line = thl.FakeLine(hl.Decision("go", "auto", count=1))
         self.s.home_line = line
 
-        self.s.home_proxy_starter = lambda refusals, upstream: (tmb.FakeProxy(), 45678, {"username": "u", "password": "p"})
+        self.s.home_proxy_starter = lambda refusals, upstream, **kw: (tmb.FakeProxy(), 45678, {"username": "u", "password": "p"})
         out = self.run_open()
         self.assertIn("Home line used", out)  # the home line's page (the fake's default) opened
         self.assertEqual(line.finished, [(URL, "auto", "opened")])
@@ -399,7 +399,7 @@ class RootTraceTest(thl.RootBase):
         self.assertEqual([e for e in self.events() if e["source"] == "homeline" and e["action"] == "open"], [])
 
     def test_concurrent_policy_refusals_keep_only_request_metadata(self):
-        browser = core.Browser("unused", self.dir, resolver=lambda _: None,
+        browser = core.Browser("unused", self.dir,
                                spool=lambda kind, **fields: hl.spool_event(self.state, kind, **fields))
 
         async def run():
@@ -420,7 +420,7 @@ class RootTraceTest(thl.RootBase):
         hl.spool_event(self.state, "call", tool="browser_open", reason="not-allowlisted",
                        trace_id="t_11111111")
         with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_22222222"}):
-            code, out, err = self.main("--spool")
+            code, out, err = self.main("--spool-browser")
         self.assertEqual(code, 0, err)
         self.assertIn("4 handled, 1 dropped", out)
         events = self.actions()
@@ -435,6 +435,44 @@ class RootTraceTest(thl.RootBase):
         path = (ROOT / "host/systemd/remote-agent-home-line.path").read_text()
         self.assertIn(f"DirectoryNotEmpty=/var/lib/ra-mcp/browser/{hl.OUTBOX_NAME}", path)
         self.assertIn("full-browser retry", path)
+        self.assertEqual(hl.REFUSAL_OUTBOX, rh.REFUSAL_OUTBOX)
+        self.assertNotIn(hl.REFUSAL_OUTBOX, path)
+        unit = ROOT / "host/systemd/remote-agent-browser-refusals"
+        self.assertIn("OnUnitInactiveSec=1min", unit.with_suffix(".timer").read_text())
+        self.assertIn("--spool-browser", unit.with_suffix(".service").read_text())
+
+    def test_refusal_burst_does_not_consume_approval_queue(self):
+        for _ in range(rh.MAX_SPOOL + 10):
+            hl.spool_event(self.state, "call", tool="browser_open", reason="url_policy")
+        self.assertFalse(list((self.state / rh.OUTBOX_NAME).iterdir()))
+        rid = hl.spool_event(self.state, "request", url=URL)
+        code, out, err = self.main("--spool")
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 handled, 0 dropped", out)
+        self.assertEqual([c["homeline_proposal"]["id"] for c in self.bot.calls], [rid])
+        self.assertEqual(len(list((self.state / rh.REFUSAL_OUTBOX).iterdir())), rh.MAX_SPOOL + 10)
+        code, out, err = self.main("--spool-browser")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{rh.MAX_SPOOL} handled, 10 dropped", out)
+        self.assertEqual(len(self.actions()), rh.MAX_SPOOL)
+
+    def test_approval_published_while_outbox_is_drained(self):
+        hl.spool_event(self.state, "use", url=URL, how="auto", outcome="opened", day_count=1)
+        replace = os.replace
+        drained = []
+
+        def drain_before_publish(src, dst):
+            if dst.parent == self.state / hl.OUTBOX_NAME:
+                drained.append(self.main("--spool"))
+            return replace(src, dst)
+
+        with mock.patch.object(os, "replace", side_effect=drain_before_publish):
+            rid = hl.spool_event(self.state, "request", url=URL)
+        ((code, out, err),) = drained
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 handled, 0 dropped", out)
+        self.assertEqual(self.main("--spool")[0], 0)
+        self.assertEqual([c["homeline_proposal"]["id"] for c in self.bot.calls], [rid])
 
 
 if __name__ == "__main__":

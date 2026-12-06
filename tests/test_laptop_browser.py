@@ -154,15 +154,17 @@ class SetupOfflineTest(Base):
 
 
 class SessionTest(Base):
+    async def call(self, method, trace_id, *args):
+        headers = {"mcp-session-id": "k", browser_trace.TRACE_HEADER: trace_id}
+        ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(
+            request=types.SimpleNamespace(headers=headers)))
+        return await browser_trace.call(ctx, self.lb, method, *args)
+
     def test_session_start_and_calls_use_request_ids_end_has_no_turn(self):
         async def run():
-            for method, args, trace_id in (("open", (PAGE["url"],), "t_aaaaaaaa"),
-                                           ("read", (), "t_bbbbbbbb"),
-                                           ("close", (), "t_cccccccc")):
-                headers = {"mcp-session-id": "same", browser_trace.TRACE_HEADER: trace_id}
-                ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(
-                    request=types.SimpleNamespace(headers=headers)))
-                await browser_trace.call(ctx, self.lb, method, *args)
+            await self.call("open", "t_aaaaaaaa", PAGE["url"])
+            await self.call("read", "t_bbbbbbbb")
+            await self.call("close", "t_cccccccc")
 
         asyncio.run(run())
         calls = self.calls()
@@ -214,10 +216,36 @@ class SessionTest(Base):
         self.assertNotIn("page content", json.dumps(self.calls()))
 
     def test_an_expired_daemon_session_is_reopened_once(self):
-        self.lb.open("k", "https://www.zocdoc.com/")
-        self.daemon.answers["/read"] = [(401, {"error": "expired", "code": "session"}), (200, dict(PAGE))]
-        self.assertTrue(self.lb.read("k").startswith(lc.web_rules.UNTRUSTED))
-        self.assertEqual([c[0] for c in self.daemon.calls], ["/session", "/open", "/read", "/session", "/read"])
+        async def run():
+            await self.call("open", "t_aaaaaaaa", PAGE["url"])
+            self.daemon.answers["/read"] = [(401, {"error": "expired", "code": "session"}), (200, dict(PAGE))]
+            self.assertTrue((await self.call("read", "t_bbbbbbbb")).startswith(lc.web_rules.UNTRUSTED))
+            await self.call("close", "t_cccccccc")
+
+        asyncio.run(run())
+        self.assertEqual([c[0] for c in self.daemon.calls], ["/session", "/open", "/read", "/session", "/read", "/close"])
+        start, end = [e for e in self.events() if e["kind"] == "session"]
+        self.assertEqual((start["phase"], start["trace_id"], end["phase"], end["calls"]),
+                         ("start", "t_aaaaaaaa", "end", 2))
+        self.assertNotIn("trace_id", end)
+        calls = self.calls()
+        self.assertEqual([e["trace_id"] for e in calls], ["t_aaaaaaaa", "t_bbbbbbbb", "t_cccccccc"])
+        self.assertEqual({e["session_id"] for e in calls}, {start["id"], end["id"]})
+
+    def test_close_after_disconnect_still_emits_unlinked_totals(self):
+        async def run():
+            await self.call("open", "t_aaaaaaaa", PAGE["url"])
+            self.daemon.up = False
+            self.assertEqual(await self.call("read", "t_bbbbbbbb"), lc.OFFLINE)
+            await self.call("close", "t_cccccccc")
+
+        asyncio.run(run())
+        start, end = [e for e in self.events() if e["kind"] == "session"]
+        self.assertEqual((start["phase"], start["trace_id"], end["phase"], end["calls"], end["opens"]),
+                         ("start", "t_aaaaaaaa", "end", 2, 1))
+        self.assertNotIn("trace_id", end)
+        self.assertEqual({e["session_id"] for e in self.calls()}, {start["id"], end["id"]})
+        self.assertNotIn("/close", [c[0] for c in self.daemon.calls])
 
     def test_screenshot_goes_to_the_outbox_readable(self):
         self.lb.open("k", "https://www.zocdoc.com/")
@@ -433,7 +461,7 @@ class RegistryTest(unittest.TestCase):
         self.assertEqual(lc.SWITCH_FILE, f"/var/lib/ra-homeline/{rh.LAPTOP_SWITCH}")
         self.assertIn('PUBLIC_DIR = "/var/lib/ra-homeline"', (ROOT / "host/bin/ra-homeline").read_text())
         self.assertEqual(set(s["host_lib"]), {"browser_trace.py", "host_config.py", "laptop_mcp_auth.py", "sandbox_net.py",
-                                              "site_ladder.py", "web_rules.py"})
+                                              "site_ladder.py", "trace_id.py", "web_rules.py"})
         self.assertEqual(set(s["tools"]["allow"]), set(rh.LAPTOP_TOOLS))
         self.assertEqual(reg.validate(s, ROOT / "host/mcp/servers/laptop-browser", ROOT / "host"), [])
         server = (ROOT / "host/mcp/servers/laptop-browser/server.py").read_text()
