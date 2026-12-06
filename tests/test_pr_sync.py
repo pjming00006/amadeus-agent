@@ -394,6 +394,9 @@ class TapTest(GitCase):
         self.assertEqual((job["task"], job["agent"], job["account"], job["chat_id"]),
                          ("The original task.", "codex", "alt", 1))
         self.assertEqual(job["title"], "Sync #76 with main")
+        (sync_event,) = trace_events("pr_sync.sync")
+        self.assertEqual(job["origin_trace_id"], sync_event["trace_id"])
+        self.assertNotEqual(job["trace_id"], job["origin_trace_id"])
         self.assertIn("Sync jobs run next, ahead of other queued jobs; /jobs lists them.", out)
         again = self.tap(f"{card}:76")  # a second tap: no second job
         self.assertEqual(again.splitlines()[:2], ["⚠️ Card out of date",

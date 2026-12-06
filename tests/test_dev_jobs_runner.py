@@ -97,13 +97,18 @@ class RunJobTest(JobHarness):
         self.assertEqual(dev_jobs.active_ids(), [])
 
     def test_cancelled_job(self):
-        (self.tmp / "jobs/abcdef.cancel").touch()
+        self.assertTrue(dev_jobs.claim(self.job))
+        self.assertIn("stopping", dev_jobs.request_cancel("abcdef"))
         with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)):
             dev_jobs.run_job(self.job, None, None)
         self.assertEqual(self.saved()["status"], "cancelled")
         self.assertEqual(self.calls, [])  # stopped before the first agent turn
         self.assertFalse((self.tmp / "jobs/abcdef.cancel").exists())
         self.assertEqual(dev_jobs.active_ids(), [])
+        for action, reason, meta in (("start", None, {"origin_trace_id": None}), ("cancel", None, {}),
+                                      ("state", "cancelled", {"status": "cancelled"})):
+            (ev,) = [e for e in support.agent_actions(f"dev_job.{action}") if e["trace_id"] == self.job["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("ok", reason, dict(meta, job_id="abcdef")))
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")

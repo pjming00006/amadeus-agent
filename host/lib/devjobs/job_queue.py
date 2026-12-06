@@ -1,5 +1,7 @@
 """Root-signed dev jobs: the queue is the agent user's own directory, so the runner runs only jobs root signed.
 
+The queue serializes worker claims with cancellation and records job lifecycle actions on the job trace.
+
 queue_job(job): every new job record (dev_job_recovery.new_job) goes into the queue through here: agent-dev start,
 the bridge's Retry tap (job_failures.py) and Sync tap (pr_sync.py). Root signs it first (`sudo ra-turn sign job`,
 refused in a read-only turn: a failed job's investigation can't queue another). The job gets its trace id here
@@ -14,6 +16,9 @@ and, for a refusal, its activity entry "job run refused" are written by ra-turn)
 docs/ARCHITECTURE.md "Read-only turns".
 """
 
+import fcntl
+from contextlib import ExitStack, contextmanager
+
 from chat import dev_chat
 from chat.telegram_format import notice
 import host_config
@@ -25,14 +30,116 @@ def _dj():
     return dev_jobs
 
 
+@contextmanager
+def job_claim_lock():
+    """Serialize queue cancellation with the worker's claim across processes."""
+    with (_dj().JOBS_DIR / ".claim.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def job_action(job, action, outcome, reason=None, **meta):
+    """Write metadata about a job using its trace. Requests without a job use the caller's trace."""
+    job_id = job.get("id")
+    if isinstance(job_id, str) and _dj().ID_RE.fullmatch(job_id):
+        meta["job_id"] = job_id
+    trace_id = tracing.valid_trace_id(job.get("trace_id")) or tracing.current_trace_id() or tracing.new_trace_id()
+    tracing.write_action("dev_job", f"dev_job.{action}", outcome, reason, trace_id, **meta)
+
+
+def ensure_job_trace(job):
+    if not tracing.valid_trace_id(job.get("trace_id")):
+        job["trace_id"] = tracing.new_trace_id()
+
+
+def finish_job(job, status, outcome, reason=None, **updates):
+    ensure_job_trace(job)
+    dj = _dj()
+    job.update(status=status, finished=dj.now_iso(), **updates)
+    dj.save_job(job)
+    job_action(job, "state", outcome, reason, status=status)
+
+
+def trace_cancel_refusal(job_id):
+    """Record the read-only CLI policy decision without entering the cancellation path."""
+    try:
+        job = _dj().load_job(job_id)
+    except (OSError, ValueError):
+        job = {}
+    if not isinstance(job, dict) or job.get("id") != job_id:
+        job = {"id": job_id}
+    job_action(job, "cancel", "refused", "read_only")
+
+
+def request_cancel(job_id):
+    dj = _dj()
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(job_claim_lock())
+            job = dj.load_job(job_id)
+            if not isinstance(job, dict) or job.get("id") != job_id:
+                raise ValueError("invalid job record")
+        except (OSError, ValueError) as e:
+            if not dj.ID_RE.fullmatch(job_id or ""):
+                job_action({}, "cancel", "refused", "invalid_id")
+            elif isinstance(e, FileNotFoundError):
+                job_action({"id": job_id}, "cancel", "refused", "not_found")
+            else:
+                job_action({"id": job_id}, "cancel", "error", "job_read_failed")
+            raise
+        return cancel_job(job)
+
+
+def cancel_job(job):
+    job_id = job["id"]
+    if job["status"] in ("done", "failed", "cancelled"):
+        job_action(job, "cancel", "refused", "already_finished")
+        return f"ℹ️ Job {job_id} already {job['status']}"
+    queued = job["status"] == "queued"
+    try:
+        # A worker finishing an earlier deploy's jobs can still be running the old claim code.
+        (_dj().JOBS_DIR / f"{job_id}.cancel").touch()
+        if queued:
+            finish_job(job, "cancelled", "ok", "cancelled")
+    except OSError:
+        job_action(job, "cancel", "error", "cancel_write_failed")
+        raise
+    job_action(job, "cancel", "ok")
+    if queued:
+        return f"🚫 Job {job_id} cancelled\nIt hadn't started."
+    return f"🚫 Job {job_id} stopping\nIt stops after the current step."
+
+
+def claim(job):
+    """Mark a job running with its lease (its scope) and marker; main() does it before the job's thread starts,
+    so the next scheduling pass already sees the lease. Idempotent."""
+    dj = _dj()
+    with job_claim_lock():
+        starting = job.get("status") != "running"
+        if starting:
+            try:
+                saved = dj.load_job(job["id"])
+            except FileNotFoundError:
+                saved = job
+            if saved["status"] == "cancelled":
+                return False  # cancellation already wrote the terminal event
+            job.update(status="running", started=dj.now_iso())
+        ensure_job_trace(job)
+        job.setdefault("lease", dj.leases.scope_of(job))
+        dj.save_job(job)
+        dj.leases.mark_active(dj.JOBS_DIR, job["id"])
+        if starting:
+            job_action(job, "start", "ok", origin_trace_id=tracing.valid_trace_id(job.get("origin_trace_id")))
+    return True
+
+
 def queue_job(job, trace_id=None):
     """Have root sign the new job record, then save it. ValueError when root didn't sign it. trace_id: the queuing
     trace (a tap's own id), else this turn's RA_TRACE_ID."""
     origin = tracing.valid_trace_id(trace_id) or tracing.current_trace_id()
     if origin:
         job["origin_trace_id"] = origin
-    if not tracing.valid_trace_id(job.get("trace_id")):
-        job["trace_id"] = tracing.new_trace_id()
+    ensure_job_trace(job)
     stamp, problem, _ = turn_record.sign("job", job, trace_id=origin or job["trace_id"])
     if problem:
         raise ValueError(f"the job wasn't queued: root didn't sign it ({problem})")
