@@ -26,6 +26,8 @@ from unittest import mock
 import support
 from support import ROOT, FakeSSM, load_tool
 
+import browser_trace  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "host/mcp/servers/browser"))
 sys.path.insert(0, str(ROOT / "laptop/home-proxy"))
 import browser_core as core  # noqa: E402
@@ -331,6 +333,25 @@ class HomeLineBase(unittest.TestCase):
 class BudgetTest(HomeLineBase):
     URL = "https://www.reddit.com/search/?q=tent"
 
+    def test_turn_id_reaches_home_line_worker_outbox(self):
+        self.switch(True)
+
+        async def call(key, _method):
+            decision = await asyncio.to_thread(self.line.decide, self.URL, key)
+            if decision.kind == "go":
+                await asyncio.to_thread(self.line.finish, self.URL, decision, "opened")
+
+        async def run():
+            for trace_id in ("t_aaaaaaaa", "t_bbbbbbbb", "t_cccccccc"):
+                headers = {"mcp-session-id": "s1", browser_trace.TRACE_HEADER: trace_id}
+                ctx = types.SimpleNamespace(request_context=types.SimpleNamespace(
+                    request=types.SimpleNamespace(headers=headers)))
+                await browser_trace.call(ctx, types.SimpleNamespace(call=call), "open")
+
+        asyncio.run(run())
+        self.assertCountEqual([(e["kind"], e["trace_id"]) for e in self.outbox()],
+                              [("use", "t_aaaaaaaa"), ("use", "t_bbbbbbbb"), ("request", "t_cccccccc")])
+
     def test_off_unless_root_switched_it_on(self):
         self.assertEqual(self.line.decide(self.URL, "s1").kind, "off")  # no file: off (the default)
         self.switch(True, mode=0o666)
@@ -613,7 +634,7 @@ class HomeSessionTest(unittest.TestCase):
         self.line = FakeLine(decision)
         self.home_proxies = []
 
-        def starter(refusals, upstream):
+        def starter(refusals, upstream, *, on_decision=None):
             self.home_proxies.append(upstream)
             p = tmb.FakeProxy()
             return p, 45678, {"username": "ra-user", "password": "secret"}
@@ -969,6 +990,31 @@ class SpoolApprovalTest(RootBase):
         actions = [(e["action"], e["outcome"]) for e in self.events() if e["source"] == "homeline"]
         self.assertIn(("request", "proposed"), actions)
         self.assertIn(("open", "approved"), actions)
+
+    def test_proposal_tap_and_approved_use_keep_separate_turns(self):
+        from ra_common import trace
+        with mock.patch.object(trace, "TRACE_DIR", str(self.dir / "actions")):
+            self.spool("request-0123456789ab.json", {"kind": "request", "url": self.URL,
+                                                    "trace_id": "t_aaaaaaaa"})
+            self.assertEqual(self.main("--spool")[0], 0)
+            (proposal,) = [c["homeline_proposal"] for c in self.bot.calls if "homeline_proposal" in c]
+            self.tap(f"homeline:a:{proposal['id']}:{proposal['hash']}", self.api.calls[-1][1]["text"])
+            payload = self.queued[-1]["homeline_approval"]
+            with mock.patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                self.assertEqual(self.main("--approval")[0], 0)
+            self.spool("use-0123456789ac.json", {"kind": "use", "url": self.URL, "how": "approved",
+                                                "request": proposal["id"], "outcome": "opened",
+                                                "trace_id": "t_bbbbbbbb"})
+            self.assertEqual(self.main("--spool")[0], 0)
+            events = {e["action"]: e for p in pathlib.Path(trace.TRACE_DIR).glob("*.jsonl")
+                      for e in map(json.loads, p.read_text().splitlines())}
+
+        request, approve, use = (events[f"homeline.{kind}"] for kind in ("request", "approve", "use"))
+        self.assertEqual([e["trace_id"] for e in (request, approve, use)], ["t_aaaaaaaa", None, "t_bbbbbbbb"])
+        self.assertEqual({e["meta"]["request_id"] for e in (request, approve, use)}, {proposal["id"]})
+        self.assertEqual(approve["meta"]["origin_trace_id"], request["trace_id"])
+        self.assertEqual(use["meta"]["how"], "approved")
+        self.assertNotIn(self.URL, json.dumps(events))
 
     def test_discard_and_foreign_preview(self):
         self.spool("request-0123456789ab.json", {"kind": "request", "url": self.URL})
