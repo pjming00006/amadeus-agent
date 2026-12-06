@@ -44,11 +44,13 @@ the PR's branch, then only the sync turn, a review of the merge resolution and f
 no dev round, no full re-review, and the PR description stays as it is.
 """
 
+import os
 import pathlib
 import re
 import subprocess
 import time
 
+import host_config
 from devjobs.dev_job_pr import format_findings
 from tracing import tracing
 from devjobs.dev_job_recovery import is_ancestor, merge_conflicts, merge_in_progress, uncommitted_paths
@@ -326,7 +328,8 @@ class SyncSteps:
                                  duration_ms=int((time.monotonic() - started) * 1000))
 
         try:
-            p = subprocess.Popen(cmd, cwd=self.dev_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            env = dict(os.environ, TF_PLUGIN_CACHE_DIR=host_config.tf_plugin_cache())  # providers linked, not copied
+            p = subprocess.Popen(cmd, cwd=self.dev_dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
         except OSError as e:
             out, reason = f"couldn't start `{shown}`: {e}", "start_failed"

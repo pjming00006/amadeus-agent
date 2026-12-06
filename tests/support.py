@@ -14,6 +14,7 @@
   `sudo ra-email` / `agent-tasks list` unless a test passes its own runner (a failed task in a
   bridge test used to email the owner from every `make validate` on the host)
 - lib/chat/mail_turns.py: spool dir and done-state -> temporary dirs (never /srv/agent/mail-turns or ~/.local)
+- host_config.TF_PLUGIN_CACHE (the shared Terraform provider cache) -> a temporary dir
 - lib/devjobs/job_failures.py: failed-job spool and done-state -> temporary dirs (a failing job in a test never
   queues an investigation on the host's bridge)
 - lib/chat/dev_chat.py (the /devchat setting), lib/chat/chat_titles.py (group titles seen) and lib/chat/overview.py
@@ -259,6 +260,14 @@ def _isolate_task_alerts():
 
 
 _isolate_task_alerts()
+
+# The shared Terraform provider cache (host_config.tf_plugin_cache, created on use by dev-job turns, the job
+# runner's check and pr_validate): a throwaway dir, never ~/.cache/remote-agent/terraform-plugins.
+import host_config as _host_config  # noqa: E402
+
+TF_PLUGIN_CACHE = pathlib.Path(tempfile.mkdtemp(prefix="ra-tf-cache-"))
+atexit.register(shutil.rmtree, TF_PLUGIN_CACHE, True)
+_host_config.TF_PLUGIN_CACHE = TF_PLUGIN_CACHE
 
 MAIL_TURNS = pathlib.Path(tempfile.mkdtemp(prefix="ra-mail-turns-"))
 atexit.register(shutil.rmtree, MAIL_TURNS, True)

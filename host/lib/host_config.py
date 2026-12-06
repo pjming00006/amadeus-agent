@@ -31,10 +31,19 @@ DEFAULT_PROVIDER = "claude"  # only when config.json is missing or has no provid
 DEFAULT_NAME = "remote-agent"  # RA_NAME when the environment has none
 DEFAULT_TZ = "America/Los_Angeles"  # only when the chat config is unreadable (= ra_common.owner_tz.DEFAULT_TZ)
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+# One Terraform provider cache for every init on the host (the Makefile defaults to the same path): providers
+# are symlinked into .terraform instead of copied (~740 MB per AWS provider per root module, per worktree).
+TF_PLUGIN_CACHE = pathlib.Path.home() / ".cache/remote-agent/terraform-plugins"
 
 
 def log(msg):
     print(msg, flush=True)
+
+
+def tf_plugin_cache():
+    """TF_PLUGIN_CACHE as a string for TF_PLUGIN_CACHE_DIR, created if missing (Terraform needs it to exist)."""
+    TF_PLUGIN_CACHE.mkdir(parents=True, exist_ok=True)
+    return str(TF_PLUGIN_CACHE)
 
 
 def load(path=None):
