@@ -1,0 +1,467 @@
+"""One owner-authorized pin per Telegram group. Only the card worker talks to Telegram or writes card state."""
+
+import hashlib
+import json
+import pathlib
+import secrets
+import threading
+import time
+from queue import Empty, SimpleQueue
+
+import accounts
+import host_config
+import usage_limits
+from chat import chat_selection, conversations, pinned_card
+from chat.telegram_api import Telegram, chat_gone
+from chat.telegram_format import notice, title_entities
+from tracing import tracing
+
+STATE = pathlib.Path.home() / ".local/state/remote-agent/group-cards.json"
+DEBOUNCE = 5
+VERIFY_EVERY = 300
+RETRY = 30
+PLACEHOLDER = notice("📌 Conversation card", "Waiting for the current conversation.")
+PAUSED = notice("📌 Conversation card paused")
+OFF = notice("📌 Conversation card off")
+
+
+def group_id(value):
+    return type(value) is int and value < 0
+
+
+def order(body):
+    return [body.get("event_date") or body.get("date") or 0, body.get("update_id") or 0]
+
+
+def menu_context(chat):
+    return chat.get("conv_id"), [c["conv_id"] for c in conversations.recent(chat)]
+
+
+class GroupCards:
+    def __init__(self, bridge, path=None, quota=None):
+        self.bridge = bridge
+        self.path = path or STATE
+        try:
+            self.cards = json.loads(self.path.read_text())
+            if not isinstance(self.cards, dict):
+                self.cards = {}
+        except (OSError, ValueError):
+            self.cards = {}
+        self.quota = quota or usage_limits.AccountCache()
+        self.events = SimpleQueue()
+        self.thread = None
+        self.next_tick = 0
+        self.bot = None
+        self.permissions = {}
+        self.checked = {}
+        self.edited_check = {}
+        self.due = {}
+
+    def save(self):
+        host_config.write_json(self.path, self.cards)
+
+    def submit(self, kind, body, receipt=None):
+        self.events.put((kind, body, receipt))
+
+    def tick(self):
+        if (self.thread and self.thread.is_alive()) or time.monotonic() < self.next_tick:
+            return
+        if self.events.empty() and not self.cards:
+            return
+        self.next_tick = time.monotonic() + DEBOUNCE
+        self.thread = threading.Thread(target=self.work, daemon=True)
+        self.thread.start()
+
+    def work(self):
+        # Handle queued membership/command changes before refreshing any cards.
+        for _ in range(100):
+            try:
+                kind, body, receipt = self.events.get_nowait()
+            except Empty:
+                break
+            trace = body.get("trace_id") or tracing.new_trace_id()
+            try:
+                outcome, reason = self.event(kind, body, trace)
+                if receipt:
+                    self.bridge.delete(receipt)
+            except Exception as e:  # noqa: BLE001
+                outcome, reason = "error", type(e).__name__
+            if kind != "observe" or reason != "unchanged":
+                tracing.write_action("bridge", f"group_card.{kind}", outcome, reason, trace)
+        if not self.events.empty():
+            return
+        now = time.monotonic()
+        for key, st in list(self.cards.items()):
+            if st.get("moved"):
+                if not st.get("inherited"):
+                    try:
+                        self.inherit_chat(key, st)
+                    except Exception as e:  # noqa: BLE001
+                        tracing.write_action("bridge", "group_card.migration", "error", type(e).__name__,
+                                             tracing.new_trace_id())
+                continue
+            if self.due.get(key, 0) > now:
+                continue
+            if ((st.get("on", True) and self.authorized(st) and not st.get("sending"))
+                    or (st.get("mid") and not st.get("settled"))):
+                self.refresh_safely(key, st)
+
+    def owner(self, body):
+        user = str(body.get("user_id"))
+        return user == str(self.bridge.owner) and user in self.bridge.allowed
+
+    def authorized(self, st):
+        return (self.bridge.owner is not None and st.get("owner") == str(self.bridge.owner)
+                and st["owner"] in self.bridge.allowed)
+
+    def event(self, kind, body, trace):
+        if kind == "migration":
+            old, new = body.get("old"), body.get("new")
+            if group_id(old) and group_id(new) and old != new:
+                return "ok", "moved" if self.migrate(str(old), str(new)) else "unchanged"
+            return "refused", "bad_migration"
+        cid = body.get("chat_id")
+        if not group_id(cid):
+            return "refused", "not_group"
+        key = str(cid)
+        if kind == "usage":
+            if str(body.get("user_id")) not in self.bridge.allowed:
+                return "refused", "not_allowed"
+            self.bridge.tg.send(cid, self.usage_report(key))
+            return "ok", None
+
+        st = self.cards.get(key, {})
+        if st.get("moved"):
+            return "refused", "moved"
+        owner = self.owner(body)
+        if kind == "membership":
+            return self.membership(key, st, body, owner)
+        if not owner:
+            return "refused", "not_owner"
+        if order(body) <= st.get("removed", [-1, 0]):
+            return "refused", "before_removal"
+        if kind == "tap":
+            return self.tap(key, st, body, trace)
+        was_authorized = self.authorized(st)
+        if not was_authorized:
+            st.update(owner=str(self.bridge.owner), settled=False, owner_at=order(body))
+            self.cards[key] = st
+            self.save()
+            self.checked.pop(key, None)
+        elif order(body) > st.get("owner_at", [-1, 0]):
+            st["owner_at"] = order(body)
+            self.save()
+        if kind == "observe":
+            return "ok", "unchanged" if was_authorized else "authorized"
+        if kind == "command":
+            return self.command(key, st, body, trace)
+        return "ok", "authorized"
+
+    def membership(self, key, st, body, owner):
+        incoming = order(body)
+        present = body.get("present") is True
+        if not st and not owner:
+            return "refused", "unknown_group"
+        newer = incoming > st.get("membership", [-1, 0])
+        authorize = (owner and present and incoming > st.get("removed", [-1, 0])
+                     and incoming > st.get("owner_at", [-1, 0]))
+        removed = not present and incoming > st.get("removed", [-1, 0])
+        if not (newer or authorize or removed):
+            return "ok", "unchanged"
+        if newer:
+            st["membership"] = incoming
+        if removed:
+            st["removed"] = incoming
+            if incoming >= st.get("owner_at", [-1, 0]):
+                st.pop("owner", None)
+        if authorize:
+            st.update(owner=str(self.bridge.owner), owner_at=incoming)
+        st["settled"] = removed and newer and not self.authorized(st)
+        self.cards[key] = st
+        self.save()
+        self.checked.pop(key, None)
+        self.due.pop(key, None)
+        return "ok", "changed"
+
+    def migrate(self, old, new):
+        previous = self.cards.get(old)
+        if not previous or previous.get("moved"):
+            return False
+        st = self.cards.setdefault(new, {})
+        # An explicit choice made in the new chat takes precedence.
+        for field in ("owner", "owner_at", "on"):
+            if field in previous and (field not in ("owner", "owner_at") or
+                                      previous.get("owner_at", [0, 0]) > st.get("removed", [-1, 0])):
+                st.setdefault(field, previous[field])
+        self.cards[old] = {"moved": new}
+        self.save()
+        self.checked.pop(new, None)
+        self.due.pop(new, None)
+        self.inherit_chat(old, self.cards[old])
+        return True
+
+    def inherit_chat(self, old, migration):
+        new = migration["moved"]
+        bridge = self.bridge
+        with bridge.lock, bridge.cond:
+            if bridge.waiting(old) or bridge.waiting(new):
+                return
+            previous = bridge.state.get(old)
+            if previous:
+                conversations.ensure(previous, bridge.tb.default_agent())
+                # Telegram message IDs belong to a chat. Keep conversations without their reply indexes.
+                carried = json.loads(json.dumps({**conversations.current(previous),
+                                                "convs": previous.get("convs", {})}))
+                current = bridge.state.get(new)
+                if not current or not current.get("conv_id"):
+                    current = bridge.state[new] = carried
+                imported = current.setdefault("migrated_convs", {})
+                for conv in [conversations.current(carried), *carried["convs"].values()]:
+                    if not conversations.nonempty(conv):
+                        continue
+                    cid = conv["conv_id"]
+                    if not conversations.get(current, cid):
+                        current.setdefault("convs", {})[cid] = conv
+                    touched = conv.get("last_active") or conv.get("created") or time.time()
+                    imported[cid] = touched + conversations.MSG_DAYS * 86400
+                bridge.tb.save_state(bridge.state)
+        migration["inherited"] = True
+        self.save()
+
+    def call(self, method, **params):
+        return self.bridge.tg.call(method, **params)
+
+    def permission(self, key):
+        checked = self.checked.get(key)
+        if checked is not None and time.monotonic() - checked < VERIFY_EVERY:
+            return self.permissions[key]
+        if self.bot is None:
+            self.bot = ((self.call("getMe") or {}).get("result") or {}).get("id")
+            if not self.bot:
+                return None
+        answer = self.call("getChatMember", chat_id=int(key), user_id=self.bot)
+        moved = (answer or {}).get("parameters", {}).get("migrate_to_chat_id")
+        if group_id(moved) and str(moved) != key:
+            self.migrate(key, str(moved))
+            return None
+        if pinned_card.ok(answer):
+            member = answer.get("result") or {}
+            status = member.get("status")
+            absent = status in ("left", "kicked") or (status == "restricted" and member.get("is_member") is False)
+            allowed = status == "administrator" and member.get("can_pin_messages") is True
+        elif chat_gone(answer):
+            absent, allowed = True, False
+        else:
+            return None
+        if absent:
+            st = self.cards[key]
+            st.pop("owner", None)
+            st.update(settled=True, removed=max(st.get("removed", [0, 0]), [int(time.time()), 0]))
+            self.save()
+        self.checked[key] = time.monotonic()
+        self.permissions[key] = allowed
+        return allowed
+
+    def render(self, st, chat):
+        now = time.time()
+        view = st.get("view", "main")
+        default = self.bridge.tb.default_agent()
+        agent = chat_selection.chat_agent(chat, default)
+        account = chat_selection.chat_account(chat, default)
+        zone = self.bridge.tb.TIMEZONE
+        context = menu_context(chat)
+        signature = [context[0], context[1] if view == "conversations" else [], agent, account]
+        if signature != st.get("context") or not st.get("revision"):
+            st.update(context=signature, revision=secrets.token_hex(6))
+
+        def button(label, action):
+            return label, f"gcard:{st['revision']}:{action}"
+
+        if view == "conversations":
+            text, choices = conversations.chats_report(chat, zone, default, menu=True)
+            buttons = [[button(label, f"go:{data.rsplit(':', 1)[-1]}") for label, data in choices]] if choices else []
+            return text, buttons + [[button("Back", "back")]]
+        lines = usage_limits.account_lines(self.quota.get(agent, account, now), now, host_config.zone(zone),
+                                           detailed=view == "usage")
+        who = ("Agent", accounts.label(agent, account))
+        if view == "usage":
+            return notice("📊 Usage", who, *lines), [[button("Back", "back")]]
+        title = conversations.quoted(conversations.title(conversations.current(chat)))
+        return (notice("💬 Current conversation", ("Conversation", title), who, *lines),
+                [[button("Conversations", "conversations"), button("Usage", "usage")]])
+
+    def chat_snapshot(self, key):
+        with self.bridge.lock:
+            chat = self.bridge.chat_copy(key)
+            chat["convs"] = {cid: dict(conv) for cid, conv in (chat.get("convs") or {}).items()}
+        return chat
+
+    def usage_report(self, key):
+        chat = self.chat_snapshot(key)
+        return self.render({"view": "usage"}, chat)[0]
+
+    def edit(self, key, mid, text, buttons=None):
+        params = Telegram._message(int(key), text, buttons=buttons)
+        params.setdefault("reply_markup", {"inline_keyboard": []})
+        return self.call("editMessageText", message_id=mid, entities=title_entities(text), **params)
+
+    def refresh_safely(self, key, st, trace=None, force=False):
+        trace = trace or tracing.new_trace_id()
+        try:
+            outcome, reason = self.refresh(key, st, force)
+        except Exception as e:  # noqa: BLE001
+            outcome, reason = "error", type(e).__name__
+        self.due[key] = time.monotonic() + (RETRY if outcome == "error" else DEBOUNCE)
+        if reason not in ("unchanged", "waiting_for_permission"):
+            tracing.write_action("bridge", "group_card.refresh", outcome, reason, trace)
+        return outcome, reason
+
+    def refresh(self, key, st, force=False):
+        enabled = self.authorized(st) and st.get("on", True)
+        if not enabled:
+            return self.pause(key, st, OFF if not st.get("on", True) else PAUSED)
+        # Never create a replacement using a cached grant. A cached denial can wait for a new check.
+        if not st.get("mid") and self.permissions.get(key):
+            self.checked.pop(key, None)
+        permitted = self.permission(key)
+        if permitted is None:
+            return "error", "permission_unavailable"
+        if not permitted:
+            return self.pause(key, st, PAUSED)
+        mid = st.get("mid")
+        if not mid:
+            if st.get("sending"):
+                return "refused", "send_unconfirmed"
+            st["sending"] = True
+            self.save()
+            answer = pinned_card.send(self.call, key, PLACEHOLDER, entities=title_entities(PLACEHOLDER))
+            mid = pinned_card.message_id(answer)
+            if mid or (answer and 400 <= (answer.get("error_code") or 0) < 500):
+                st.update(mid=mid, pinned=False, sending=False, digest=None, paused_as=None)
+                self.save()
+            if not mid:
+                moved = (answer or {}).get("parameters", {}).get("migrate_to_chat_id")
+                if group_id(moved):
+                    self.migrate(key, str(moved))
+                return "error", "send_failed"
+        if not st.get("pinned"):
+            answer = pinned_card.pin(self.call, key, mid)
+            if not pinned_card.ok(answer):
+                return self.api_failure(key, st, answer, "pin_failed")
+            st.update(pinned=True, settled=False)
+            self.save()
+
+        # A missed membership change is picked up even on a quiet chat. Recheck message existence then too.
+        verify = self.edited_check.get(key) != self.checked[key]
+        was_pinned = st.get("digest") is not None
+        draft = dict(st)
+        text, buttons = self.render(draft, self.chat_snapshot(key))
+        digest = hashlib.sha256(json.dumps([text, buttons]).encode()).hexdigest()
+        if not force and not verify and digest == st.get("digest"):
+            return "ok", "unchanged"
+        answer = self.edit(key, mid, text, buttons)
+        if not pinned_card.edit_ok(answer):
+            return self.api_failure(key, st, answer, "edit_failed")
+        changed = digest != st.get("digest")
+        if changed:
+            st.update(draft, digest=digest, paused_as=None)
+            self.save()
+        if verify and was_pinned and not force:
+            answer = self.call("getChat", chat_id=int(key))
+            if not pinned_card.ok(answer):
+                return self.api_failure(key, st, answer, "pin_check_failed")
+            if not (answer.get("result") or {}).get("pinned_message"):
+                answer = pinned_card.pin(self.call, key, mid)
+                if not pinned_card.ok(answer):
+                    return self.api_failure(key, st, answer, "repin_failed")
+                changed = True
+        self.edited_check[key] = self.checked[key]
+        return "ok", "updated" if changed else "unchanged"
+
+    def api_failure(self, key, st, answer, reason):
+        moved = (answer or {}).get("parameters", {}).get("migrate_to_chat_id")
+        if group_id(moved):
+            self.migrate(key, str(moved))
+        elif pinned_card.gone(answer):
+            st.update(mid=None, pinned=False, digest=None)
+            self.save()
+        elif answer and answer.get("error_code") in (400, 403):
+            self.checked.pop(key, None)
+        return "error", reason
+
+    def pause(self, key, st, text):
+        if st.get("settled") or not st.get("mid"):
+            return "ok", "waiting_for_permission"
+        mid = st["mid"]
+        unpinned = True
+        if st.get("pinned"):
+            answer = pinned_card.unpin(self.call, key, mid)
+            desc = pinned_card.description(answer)
+            unpinned = pinned_card.ok(answer) or pinned_card.gone(answer) or "message is not pinned" in desc
+        if st.get("paused_as") != text:
+            answer = self.edit(key, mid, text)
+            if not pinned_card.edit_ok(answer):
+                return self.api_failure(key, st, answer, "pause_failed")
+        st.update(pinned=not unpinned, settled=unpinned, paused_as=text, view="main", revision=None, digest=None)
+        self.save()
+        return ("ok", "paused") if unpinned else ("error", "unpin_failed")
+
+    def command(self, key, st, body, trace):
+        args = body["text"].lower().split()[1:]
+        if args not in ([], ["on"], ["off"]):
+            self.bridge.tg.send(int(key), notice("❓ Unknown /overview option",
+                                                "Use /overview, /overview on or /overview off."))
+            return "refused", "bad_option"
+        if args:
+            incoming = order(body)
+            if incoming <= st.get("command_at", [-1, 0]):
+                return "refused", "older_command"
+            st.update(on=args == ["on"], settled=False, command_at=incoming)
+            if args == ["off"]:
+                st["sending"] = False
+            self.save()
+            self.checked.pop(key, None)
+        outcome, reason = self.refresh_safely(key, st, trace)
+        hint = "/overview on or /overview off switches it."
+        if st.get("sending"):
+            status = "delivery unconfirmed"
+            hint = "If the card appeared, delete it. Then send /overview off and /overview on."
+        elif not st.get("on", True):
+            status = "off"
+            if outcome == "error":
+                hint = "The bridge will retry cleanup."
+        elif outcome == "error":
+            status = "waiting to retry"
+        elif st.get("pinned") and st.get("digest"):
+            status = "on"
+        else:
+            status = "waiting for permission"
+            hint = "Grant the bot permission to pin messages in this group."
+        self.bridge.tg.send(int(key), notice("📌 Conversation card", ("Status", status), hint))
+        return outcome, reason if outcome != "ok" else status.replace(" ", "_")
+
+    def tap(self, key, st, body, trace):
+        if (not self.authorized(st) or not st.get("on", True) or not st.get("pinned") or not st.get("revision")
+                or body.get("message_id") != st.get("mid") or body.get("revision") != st.get("revision")):
+            return "refused", "stale_card"
+        view, action = st.get("view", "main"), body.get("action")
+        target = body.get("target")
+        if not ((view == "main" and action in ("conversations", "usage")) or
+                (view != "main" and action == "back") or
+                (view == "conversations" and action == "go" and target in st["context"][1])):
+            return "refused", "stale_menu"
+        self.checked.pop(key, None)
+        if self.permission(key) is not True:
+            self.refresh_safely(key, st, trace)
+            return "refused", "pin_not_allowed"
+        if action == "go" and not self.bridge.switch_to(int(key), target, menu=st["context"][:2]):
+            return "refused", "switch_refused"
+        st.update(view=action if action in ("conversations", "usage") else "main", revision=None)
+        self.save()
+        return self.refresh_safely(key, st, trace, force=True)
+
+
+def tick(bridge):
+    cards = getattr(bridge, "group_cards", None)
+    if cards:
+        cards.tick()
