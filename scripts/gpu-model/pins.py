@@ -12,9 +12,11 @@
       block below.
   scripts/gpu-model/pins.py kernels
       Rewrites only the lock's last block: FlashInfer's prebuilt kernels for the locked flashinfer-python
-      (flashinfer-cubin and flashinfer-jit-cache for CUDA_TAG), as direct wheel URLs with the sha256 from
-      FlashInfer's own wheel index (they're not on PyPI). KV_CACHE_DTYPE=fp8 needs them: the box has no
-      nvcc to compile FlashInfer's kernels itself.
+      (flashinfer-cubin, flashinfer-jit-cache and flashinfer-jit-cache-GPU_ARCH for CUDA_TAG), as direct wheel
+      URLs with the sha256 from FlashInfer's own wheel index (they're not on PyPI). KV_CACHE_DTYPE=fp8 needs
+      them: the box has no nvcc to compile FlashInfer's kernels itself. flashinfer-jit-cache alone is a meta
+      package without kernels: they're in the per-architecture package (pip check: "requires
+      flashinfer-jit-cache-sm89"); setup.sh checks the installed one matches the box's GPU.
 """
 
 import argparse
@@ -35,8 +37,10 @@ SKIP_FILES = {".gitattributes", "README.md"}
 PYTHON = "3.12"
 LOCK = HERE / "vllm-requirements.txt"
 CUDA_TAG = "cu130"  # vLLM's PyTorch wheels are built for CUDA 13 (settings.env NVIDIA_DRIVER_MIN_MAJOR)
+GPU_ARCH = "sm89"  # the g6.xlarge's NVIDIA L4 (compute capability 8.9); setup.sh checks it against nvidia-smi
 KERNEL_INDEXES = (("flashinfer-cubin", "https://flashinfer.ai/whl/flashinfer-cubin/"),
-                  ("flashinfer-jit-cache", f"https://flashinfer.ai/whl/{CUDA_TAG}/flashinfer-jit-cache/"))
+                  ("flashinfer-jit-cache", f"https://flashinfer.ai/whl/{CUDA_TAG}/flashinfer-jit-cache/"),
+                  (f"flashinfer-jit-cache-{GPU_ARCH}", f"https://flashinfer.ai/whl/{CUDA_TAG}/flashinfer-jit-cache-{GPU_ARCH}/"))
 KERNELS_MARK = "# FlashInfer's prebuilt kernels (pins.py kernels; not on PyPI: FlashInfer's wheel index)"
 
 

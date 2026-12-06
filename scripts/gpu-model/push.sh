@@ -50,7 +50,9 @@ case "$cmd" in
          if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null; then echo "Health: ok"; else echo "Health: not ready"; fi
          python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/idle-state.json\")); print(\"Hours today: %.2f\" % (s[\"run_seconds\"]/3600))" 2>/dev/null || true
          python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/vllm/kv-state.json\")); print(\"KV cache: %s, MAX_MODEL_LEN %s (%s)\" % (s.get(\"dtype\"), s.get(\"max_model_len\"), s.get(\"phase\"))); s.get(\"fallback\") and print(\"KV fallback: \" + s[\"fallback\"])" 2>/dev/null || true
-         echo "--- setup log (last 15 lines)"; journalctl -u gpu-model-setup -n 15 --no-pager -o cat 2>/dev/null || true
+         echo "--- setup log (last 15 lines)"
+         if systemctl is-active --quiet gpu-model-setup; then journalctl -u gpu-model-setup -n 15 --no-pager -o cat 2>/dev/null || true
+         else journalctl SYSLOG_IDENTIFIER=setup.sh -n 15 --no-pager -o cat 2>/dev/null || true; fi
          echo "--- vLLM log (last 10 lines)"; journalctl -u gpu-model-vllm -n 10 --no-pager -o cat 2>/dev/null || true'
     ;;
   benchmark)
@@ -68,7 +70,10 @@ case "$cmd" in
     lines=${4:-200}
     [[ "$unit" =~ ^(vllm|setup|benchmark|idle)$ ]] || usage
     [[ "$lines" =~ ^[0-9]{1,5}$ ]] || usage
-    run "journalctl -u gpu-model-$unit -n $lines --no-pager -o short-iso 2>&1 || true"
+    # A finished setup's transient unit is gone ("Failed to open /run/systemd/transient/..."): its lines by name.
+    run "if [ $unit = setup ] && ! systemctl is-active --quiet gpu-model-setup; then
+           journalctl SYSLOG_IDENTIFIER=setup.sh -n $lines --no-pager -o short-iso 2>&1 || true
+         else journalctl -u gpu-model-$unit -n $lines --no-pager -o short-iso 2>&1 || true; fi"
     ;;
   *) usage ;;
 esac
