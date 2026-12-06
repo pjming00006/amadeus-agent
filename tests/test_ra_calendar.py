@@ -369,7 +369,8 @@ class RequestBase(Base):
         self.tg, self.queued = self.api.calls, []
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY, f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
         for mod, k, v in [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
-                          (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
+                          (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
+                          (h, "wake_for_bridge", lambda: None), (h, "CHAT_QUEUE_URL", "q"),
                           (h, "ALLOWED_USER_IDS", {OWNER_TG})]:
             p = mock.patch.object(mod, k, v)
             p.start()

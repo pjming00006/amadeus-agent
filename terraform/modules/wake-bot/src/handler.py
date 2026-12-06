@@ -77,7 +77,6 @@ import hmac
 import json
 import os
 import re
-import secrets
 import time
 import urllib.error
 import urllib.request
@@ -255,7 +254,7 @@ def telegram_answer(method, **params):
 
 def answer_callback(cq, text):
     """Acknowledge a button tap (Telegram shows `text` as a toast; it allows 200 characters)."""
-    telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
+    return telegram_api("answerCallbackQuery", callback_query_id=cq.get("id"), text=text[:190])
 
 
 def titled(text, extra):
@@ -441,7 +440,7 @@ def group_chat(chat):
 def queue_group_event(kind, body, **details):
     """Activity and queue handoff share a trace ID. Lifecycle events never wake the host."""
     from email_approval import is_owner
-    trace = "t_" + secrets.token_hex(8)
+    trace = activity.new_trace_id()
     actor = "owner" if is_owner(body.get("user_id")) else "system"
     body.update(group_card_event=kind, trace_id=trace)
     try:
@@ -850,6 +849,40 @@ def queue_for_bridge(body):
     """Sends body to the chat queue and makes sure the host will run. Returns a note for
     the user when the host isn't running yet, else None."""
     send_to_bridge(body)
+    return wake_for_bridge()
+
+
+def queue_approval(body, source, request_id, **links):
+    """Record SQS acceptance before attempting to wake the host."""
+    details = dict(links, trace_id=body["trace_id"])
+    try:
+        send_to_bridge(body)
+    except Exception:
+        activity.record(source, "dispatch", "failed", request_id, "system",
+                        details=dict(details, reason="queue_failed"))
+        raise
+    activity.record(source, "dispatch", "done", request_id, "system", details=details)
+    try:
+        return wake_for_bridge()
+    except Exception:
+        activity.record(source, "wake", "failed", request_id, "system",
+                        details=dict(details, reason="wake_failed"))
+        raise
+
+
+def notify_approval(source, request_id, trace_id, reason, send, **links):
+    """A Telegram notification cannot change an approval's delivery or execution outcome."""
+    try:
+        if (send() or {}).get("ok"):
+            return
+    except Exception as e:  # noqa: BLE001
+        print(f"approval notification failed: {type(e).__name__}")
+    activity.record(source, "notify", "failed", request_id, "system",
+                    details=dict(links, trace_id=trace_id, reason=reason))
+
+
+def wake_for_bridge():
+    """Make sure the host runs after queueing. Return a note if it isn't running yet."""
     state = instance()["State"]["Name"]
     if state == "running":
         return None

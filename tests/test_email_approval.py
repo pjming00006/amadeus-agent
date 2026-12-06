@@ -59,7 +59,8 @@ class EmailBase(Base):
         self.ssm = FakeSSM({f"{h.SECRETS_PREFIX}/{ea.KEY_NAME}": KEY,
                             f"{h.SECRETS_PREFIX}/telegram-webhook-secret": "s"})
         patches = [(h, "telegram_api", self.api), (h, "ssm", self.ssm),
-                   (h, "queue_for_bridge", lambda body: self.queued.append(body)), (h, "CHAT_QUEUE_URL", "q"),
+                   (h, "send_to_bridge", lambda body: self.queued.append(body) if "activity_event" not in body else None),
+                   (h, "wake_for_bridge", lambda: None), (h, "CHAT_QUEUE_URL", "q"),
                    (h, "ALLOWED_USER_IDS", {OWNER_TG})]
         for mod, k, v in patches:
             p = mock.patch.object(mod, k, v)
@@ -1126,8 +1127,8 @@ class SendAsLambdaTest(EmailBase):
         self.state = {"Name": "running"}
         self.sqs_sent = []
         for k, v in (("instance", lambda: {"State": self.state}),
-                     ("sqs", types.SimpleNamespace(send_message=lambda QueueUrl, MessageBody: self.sqs_sent.append(
-                         json.loads(MessageBody))))):
+                     ("send_to_bridge", self.sqs_sent.append),
+                     ("queue_for_bridge", self.queued.append)):
             p = mock.patch.object(h, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -1408,6 +1409,29 @@ class LambdaTest(EmailBase):
 
 
 class EndToEndTest(EmailBase):
+    def test_ack_failure_leaves_a_successful_queue_handoff(self):
+        did, digest, preview = self.propose()
+        with mock.patch.object(ea.activity, "write"), mock.patch.object(h, "answer_callback", return_value={"ok": False}):
+            self.tap(f"email:s:{did}:{digest}", preview)
+        body, = self.queued
+        events = ea.activity.RECORDED
+        self.assertEqual([(e["action"], e["outcome"], e["details"].get("reason")) for e in events],
+                         [("send", "approved", None), ("dispatch", "done", None), ("notify", "failed", "ack_failed")])
+        self.assertEqual({(e["request_id"], e["details"]["trace_id"]) for e in events}, {(did, body["trace_id"])})
+
+    def test_queue_failure_has_no_wake_or_acknowledgment(self):
+        did, digest, preview = self.propose()
+        with mock.patch.object(ea.activity, "write"), mock.patch.object(h, "wake_for_bridge") as wake, \
+                mock.patch.object(h, "answer_callback") as ack, \
+                mock.patch.object(h, "send_to_bridge", side_effect=OSError), self.assertRaises(OSError):
+            self.tap(f"email:s:{did}:{digest}", preview)
+        wake.assert_not_called()
+        ack.assert_not_called()
+        tap, dispatch = ea.activity.RECORDED
+        self.assertEqual((dispatch["action"], dispatch["outcome"], dispatch["details"]["reason"]),
+                         ("dispatch", "failed", "queue_failed"))
+        self.assertEqual(dispatch["details"]["trace_id"], tap["details"]["trace_id"])
+
     def test_proposal_tap_execution_and_notice_join_by_request_and_trace(self):
         from ra_common import trace as root_trace
 
@@ -1424,9 +1448,10 @@ class EndToEndTest(EmailBase):
                     did, digest, preview = self.propose(body="Private email body")
                 self.tap(f"email:s:{did}:{digest}", preview if real_preview else "Different preview")
                 body = self.queued[-1]
-                tap = ea.activity.RECORDED[-1]
+                tap, dispatch = ea.activity.RECORDED
                 self.assertEqual(tap["request_id"], did)
                 self.assertEqual(tap["details"]["trace_id"], body["trace_id"])
+                self.assertEqual((dispatch["outcome"], dispatch["details"]["trace_id"]), ("done", body["trace_id"]))
                 self.assertNotEqual(body["trace_id"], origin)
 
                 def run(argv, input, env, **kwargs):

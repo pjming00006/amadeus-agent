@@ -59,6 +59,11 @@ IDLE_EVERY = 30  # s between idle checks
 OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
 
 
+def record_queued_here(body, outcome, reason):
+    if body.get("queued_here") is True:
+        tracing.write_action("bridge", "bridge.here", outcome, reason, tracing.valid_trace_id(body.get("trace_id")))
+
+
 class Controls:
     tb = None  # the bridge module (set by Bridge)
     BUTTONS = ("stay", "idle_new", "go", "retry_job", "sync_pr", "sync_ignore")  # the Lambda's button messages
@@ -71,11 +76,12 @@ class Controls:
         """Trace the bridge's result with the Lambda's queue trace, or a fresh id for an old message."""
         trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         try:
-            outcome, reason = fn(*args)
+            result = fn(*args)
         except Exception as e:  # noqa: BLE001
             log(f"error handling {action}: {e!r}")
-            outcome, reason = "error", "command_failed"
-        tracing.write_action("bridge", f"bridge.{action}", outcome, reason, trace_id)
+            result = "error", "command_failed"
+        if result is not None:  # a queued /here leaves its outcome to the worker or /new
+            tracing.write_action("bridge", f"bridge.{action}", *result, trace_id)
 
     def cmd_agent(self, chat_id, body):  # login checks take seconds: own thread, like /usage
         chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
@@ -272,8 +278,7 @@ class Controls:
                                                  "never switches. Without text, the quote goes with your next "
                                                  "message."))
             return "noop", "usage"
-        self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
-        return "ok", "turn_queued"
+        self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True, queued_here=True))
 
     def cmd_new(self, body, text, mid, receipt, sent):
         """/new [agent] [account] [message]: a new conversation, made current, so this throws away
@@ -325,7 +330,7 @@ class Controls:
                     if str(b.get("chat_id")) == key and tb.turn_kind(b) == "chat" and item["sent"] <= sent:
                         del self.pending[other]
                         self.done.append(other)
-                        dropped.append(item["handle"])
+                        dropped.append(item)
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
             want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked)
             if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
@@ -333,7 +338,9 @@ class Controls:
                 tb.save_state(self.state)
             if rest:  # the message after /new is the conversation's first turn; a quote stays context only
                 self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
-        for h in dropped:
+        for item in dropped:
+            record_queued_here(item["body"], "refused", "superseded")
+            h = item["handle"]
             if h:  # None: an in-memory re-run (see above), nothing in SQS
                 self.delete(h)
         if not rest:

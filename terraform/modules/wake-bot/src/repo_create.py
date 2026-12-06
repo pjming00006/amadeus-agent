@@ -304,7 +304,8 @@ def handle_callback(cq, headers):
         record("discarded")
         return answer(cq, "Discarded.", chat_id, msg, "🗑 Discarded. Nothing was created.")
     record("approved")
-    h.answer_callback(cq, "Creating…")
+    h.notify_approval("repo", pid, trace_id, "ack_failed", lambda: h.answer_callback(cq, "Creating…"),
+                      origin_trace_id=p.get("origin_trace_id"))
     try:
         result = create(p)
     except Refused as e:
@@ -318,14 +319,9 @@ def handle_callback(cq, headers):
     print(f"repo request {pid}: created {result}, approved by {user_id}")
     record("done", actor="system")
     clone_trace = activity.new_trace_id()
-    try:
-        note = h.queue_for_bridge({"repo_created": {"id": pid, "owner": p["owner"], "name": p["name"]},
-                                   "chat_id": chat_id, "user_id": user_id, "text": "", "trace_id": clone_trace})
-    except Exception:
-        activity.record("repo", "dispatch", "failed", pid, "system",
-                        details={"trace_id": clone_trace, "origin_trace_id": p.get("origin_trace_id"),
-                                 "reason": "dispatch_failed"})
-        raise
+    note = h.queue_approval({"repo_created": {"id": pid, "owner": p["owner"], "name": p["name"]},
+                             "chat_id": chat_id, "user_id": user_id, "text": "", "trace_id": clone_trace},
+                            "repo", pid, origin_trace_id=p.get("origin_trace_id"), decision_trace_id=trace_id)
     return done(chat_id, msg, f"✅ Created private repo {result} with the host's deploy key. "
                               f"The host clones it into ~/workspace/{p['name']} and reports here."
                 + (f"\n{note}" if note else ""))
