@@ -93,10 +93,26 @@ running:
 make gpu-key
 ```
 
-It copies the key to the host's model gateway as `vllm_api_key` (root-only there; restarts the gateway). The key
+It copies the key to the host's model gateway as `vllm_api_key` (root-only there; rewrites the gateway's config
+and its drop-in with the box's address, and restarts it; no deploy needed after it). The key
 never prints, never reaches the laptop and never crosses SSM in the clear: the host and the box agree on a key
 (Diffie-Hellman, the same sealed path as `make gateway-secret`), the box seals it, and only public values and the
 sealed blob travel through SSM. Run it again after a new key (`/etc/gpu-model/api-key` deleted and setup rerun).
+
+### When vLLM doesn't come up
+
+From the laptop, with the box running:
+
+```bash
+scripts/gpu-model/push.sh <instance id> status          # health, KV cache type + length, fallback reason
+scripts/gpu-model/push.sh <instance id> logs            # vLLM's journal, last 200 lines
+scripts/gpu-model/push.sh <instance id> logs setup 50   # or: benchmark, idle
+```
+
+The defaults (fp8 KV cache, `MAX_MODEL_LEN` 53248) need FlashInfer's prebuilt kernels, which setup installs. If
+fp8 can't run, vLLM starts with the 16-bit cache and 28,672 tokens instead and `status` says why
+([GPU model server](../architecture/gpu-model-server.md#server-and-api-key)). Overrides go in
+`/etc/gpu-model/settings.local.env` on the box; keep it empty unless something needs one.
 
 ### Live checks (once, after turning it on)
 

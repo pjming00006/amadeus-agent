@@ -117,10 +117,11 @@ class GatewayConfigTest(unittest.TestCase):
             return [{"name": n, "url": f"http://127.0.0.1:{39100 + i}/mcp", "allow": list(allow), "deny": [],
                      "startup_timeout_sec": None, "headers": {}} for i, n in enumerate(names)]
 
-        state = mod.sync(ctx, servers("browser", "nitan"), {})
+        everything = {"local_mcp_servers": "all"}
+        state = mod.sync(ctx, servers("browser", "nitan"), {}, everything)
         for step, wanted in enumerate((servers("browser", "nitan", allow=("a", "b")), servers("browser"))):
             store["text"] = gc.render(store["text"], BASE)
-            state = mod.sync(ctx, wanted, state)
+            state = mod.sync(ctx, wanted, state, everything)
             with self.subTest(step=step):
                 parsed = tomllib.loads(store["text"])
                 self.assertEqual(store["text"].count("[model_providers.ra-gateway]"), 1)
@@ -128,6 +129,26 @@ class GatewayConfigTest(unittest.TestCase):
                 self.assertEqual(sorted(parsed["mcp_servers"]), sorted(s["name"] for s in wanted))
                 self.assertEqual(parsed["model_providers"]["ra-gateway"], gc.provider(BASE))
                 self.assertEqual(gc.render(store["text"], BASE), store["text"])  # nothing left to fix
+
+    def test_lean_mcp_set(self):
+        mod = load_local_mcp()
+        self.assertEqual(mod.chosen({}, "lean"), {"browser"})
+        self.assertIsNone(mod.chosen({}, "full"))
+        self.assertIsNone(mod.chosen({"local_mcp_servers": "all"}, "lean"))
+        self.assertEqual(mod.chosen({"local_mcp_servers": "none"}, "lean"), set())
+        self.assertEqual(mod.chosen({"local_mcp_servers": "browser, google-flights"}, "full"),
+                         {"browser", "google-flights"})
+        store, logs = {"text": ""}, []
+        ctx = types.SimpleNamespace(account="main", account_dir=pathlib.Path("/x"), log=logs.append,
+                                    read_text=lambda p: store["text"], write_text=lambda p, t: store.update(text=t))
+        six = [{"name": n, "url": f"http://127.0.0.1:{39100 + i}/mcp", "allow": ["t"], "deny": [],
+                "startup_timeout_sec": None, "headers": {}}
+               for i, n in enumerate(("browser", "google-flights", "google-hotels", "laptop-browser", "nitan", "seats-aero"))]
+        state = mod.sync(ctx, six, {}, {"local_prompt_profile": "full"})
+        self.assertEqual(len(tomllib.loads(store["text"])["mcp_servers"]), 6)
+        state = mod.sync(ctx, six, state, {})  # the lean default: the others are removed again
+        self.assertEqual(list(tomllib.loads(store["text"])["mcp_servers"]), ["browser"])
+        self.assertIn("lean MCP set: browser", logs[-2])
 
     def test_refusals(self):
         with self.assertRaises(gc.ConfigError):
