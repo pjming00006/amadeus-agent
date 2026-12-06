@@ -329,6 +329,7 @@ def tap(data, user=99, text="t", markup=None):
 # A new prefix in handler.CALLBACKS fails test_every_prefix_has_a_sample until it gets one here.
 SAMPLES = {
     "chat": "chat:wait",
+    "gcard": "gcard:0123456789ab:usage",
     "deploy": f"deploy:{'a' * 40}:{'A' * 12}",
     "email": f"email:s:{'a' * 12}:{'b' * 32}",
     "sendas": "sendas:me",

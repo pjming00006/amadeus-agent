@@ -29,6 +29,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
     - [Telegram bot (one-time)](docs/setup/telegram.md#telegram-bot-one-time)
     - [Chatting from Telegram](docs/setup/telegram.md#chatting-from-telegram)
       - [Conversations: reply-to-switch and the idle notice](docs/setup/telegram.md#conversations-reply-to-switch-and-the-idle-notice)
+      - [Group conversation card](docs/setup/group-cards.md#group-conversation-card)
       - [Files: photos and documents](docs/setup/telegram.md#files-photos-and-documents)
       - [When Claude hits its usage limit: continue with Codex](docs/setup/telegram.md#when-claude-hits-its-usage-limit-continue-with-codex)
     - [Scheduled tasks](docs/setup/scheduled-tasks.md#scheduled-tasks)
