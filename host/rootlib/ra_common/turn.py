@@ -55,6 +55,8 @@ BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
 KINDS = ("jobfail", "followup", "peer_mail")
+ORIGIN_KINDS = ("peer_mail",)  # kinds whose record may carry the turn's conversation (begin's origin)
+ORIGIN = re.compile(r"(-?[0-9]{1,20})/([0-9a-f]{8})/([a-z][a-z0-9_-]{0,31})/([a-z][a-z0-9_-]{0,31})")
 READ_ONLY = ("jobfail",)
 NAME = re.compile(r"([0-9]{1,10})-([0-9]{1,20})\.json")
 MAX_FILE = 4096
@@ -220,22 +222,37 @@ def records(turns_dir=None, proc=None):
     return out
 
 
+def _matching(pid, turns_dir, proc):
+    """(records pid is under by ancestry, records it shares a service with after detaching)."""
+    live = records(turns_dir, proc)
+    if not live:
+        return [], []
+    pid = os.getpid() if pid is None else pid
+    chain = set(ancestry(pid, proc))
+    cg = proc_cgroup(pid, proc)
+    return ([r for r in live if (r["pid"], r["start"]) in chain],
+            [r for r in live if service_cgroup(r.get("cgroup")) and r.get("cgroup") == cg
+             and (r.get("parent"), r.get("parent_start")) not in chain])
+
+
 def kind_of(pid=None, turns_dir=None, proc=None):
     """The recorded kind of the turn process `pid` (default: this one) belongs to, or None. A read-only kind
     wins when two match. Failed when the records can't be trusted."""
-    live = records(turns_dir, proc)
-    if not live:
-        return None
-    pid = os.getpid() if pid is None else pid
-    chain = set(ancestry(pid, proc))
-    found = [r["kind"] for r in live if (r["pid"], r["start"]) in chain]
-    cg = proc_cgroup(pid, proc)
-    found += [r["kind"] for r in live if service_cgroup(r.get("cgroup"))
-              and r.get("cgroup") == cg and (r.get("parent"), r.get("parent_start")) not in chain]
+    under, detached_ = _matching(pid, turns_dir, proc)
+    found = [r["kind"] for r in under + detached_]
     for k in READ_ONLY:
         if k in found:
             return k
     return found[0] if found else None
+
+
+def origin_of(pid=None, turns_dir=None, proc=None):
+    """The conversation root recorded for the turn process `pid` runs under ({"chat", "conv", "account",
+    "agent"}), only by ancestry and only when exactly one such record has one; else None. The bridge passes
+    it to `ra-turn begin` (ORIGIN_KINDS), so a correspondent-mail turn can't name another conversation."""
+    under, _ = _matching(pid, turns_dir, proc)
+    found = [r["origin"] for r in under if isinstance(r.get("origin"), dict)]
+    return dict(found[0]) if len(found) == 1 and len(under) == 1 else None
 
 
 def detached(pid=None, bridge_pid=None, proc=None):
@@ -265,12 +282,24 @@ def refuse_side_effect(what, pid=None, turns_dir=None, proc=None):
         raise Refused(f"{WHY[k]}: {what} is not allowed here. Suggest it to the owner instead")
 
 
-def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=None, now=None):
+def parse_origin(text):
+    """"CHAT/CONV/ACCOUNT/AGENT" (begin's optional origin) -> dict, or Refused."""
+    m = ORIGIN.fullmatch(str(text or ""))
+    if not m:
+        raise Refused("origin must be CHAT/CONV/ACCOUNT/AGENT")
+    return dict(zip(("chat", "conv", "account", "agent"), m.groups()))
+
+
+def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=None, now=None, origin=None):
     """Root: record `pid` (a child of the process that ran sudo, owned by caller_uid) as a turn of `kind`.
     Only for the chat bridge: the caller (sudo_caller(), or `caller`) must be bridge_pid (bridge_main_pid())
-    and pid its direct child. -> the record. Prunes records of turns that are over."""
+    and pid its direct child. origin: "CHAT/CONV/ACCOUNT/AGENT" of the conversation the turn runs in (only for
+    ORIGIN_KINDS; origin_of() reads it back). -> the record. Prunes records of turns that are over."""
     if kind not in KINDS:
         raise Refused(f"unknown turn kind {kind!r} (one of: {', '.join(KINDS)})")
+    if origin is not None and kind not in ORIGIN_KINDS:
+        raise Refused(f"a {kind} turn has no origin")
+    origin = parse_origin(origin) if origin is not None else None
     try:
         pid = int(pid)
     except (TypeError, ValueError):
@@ -301,6 +330,8 @@ def begin(kind, pid, caller_uid, bridge_pid, caller=None, turns_dir=None, proc=N
     parent = proc_stat(st[0], proc)
     r = {"v": 1, "kind": kind, "pid": pid, "start": st[1], "cgroup": proc_cgroup(pid, proc),
          "parent": st[0], "parent_start": parent[1] if parent else None, "at": int(now or time.time())}
+    if origin:
+        r["origin"] = origin
     p = os.path.join(d, f"{pid}-{st[1]}.json")
     tmp = f"{p}.tmp{os.getpid()}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)

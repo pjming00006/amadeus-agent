@@ -201,8 +201,9 @@ instructions still apply. An issue tag identifies a thread only after sender ver
 When Gmail omits the signing domain, its reported signature prefix must identify exactly
 one signature across all domains before ra-mail checks the domain.
 
-A verified peer can produce a **Process / Later / Ignore** card, be archived, or be dropped
-according to its rule. **Process** requires a Lambda-signed owner tap bound to the exact
+A verified peer can produce a **New Conversation / Later / Ignore** card (shown as **Process**
+before the rename; that label is still accepted), be archived, or be dropped
+according to its rule. **New Conversation** requires a Lambda-signed owner tap bound to the exact
 preview and request. Root checks the current rule, off switch and thread pause again before
 spooling the turn. The agent reads the peer's email as untrusted data. The daily budget
 limits how many cards are issued. Eligible archived messages get the next slots before new
@@ -216,6 +217,44 @@ same way (reason `unreadable`), once: the scan goes on to the messages after it.
 trouble stops a run, and the rest waits for the next one. Mail from before peer registration is handled
 quietly. Owner mail with a verified instruction still turns as before. An owner email
 without an instruction gets an archive line when peer mode or a mail group is active.
+
+### Replies that go back to their conversation
+
+`ra_common/delegations.py` keeps root-only reply mappings in the tools' secrets dir
+(`mail-delegations.json`). After an owner-approved send to exactly one peer, ra-email records
+the draft, peer name and address, Gmail's message and thread IDs, the Message-ID it set, the
+`[RA-#n]` tag and the conversation that proposed the draft. That conversation comes from the
+bridge's `RA_CHAT_ID`, `RA_CONV_ID`, `RA_ACCOUNT` (kept through sudo) in an ordinary chat turn.
+In a correspondent-mail turn it comes only from root's turn record (`ra-turn begin peer_mail PID
+CHAT/CONV/ACCOUNT/AGENT`, set by the bridge when it resumes a conversation), because that turn read
+untrusted mail. A fresh New Conversation turn has none, so its drafts get no mapping. The origin
+is frozen in the draft (covered by its hash) and never mailed.
+
+Gmail may rewrite the Message-ID. Before any card, each archive run reads the sent message's
+`Message-ID` back by Gmail ID (`format=metadata`, SENT label required) and stores it as the only
+ID that can match. No header, several, or a malformed one: the mapping stays unconfirmed (20
+tries) and never matches. Mappings expire 30 days after the send and can be closed with
+`ra-mail close DRAFT`.
+
+A verified peer email matches when its single `In-Reply-To` msg-id equals a confirmed ID of an
+open, unexpired mapping for the same peer name and address. Subjects, Gmail thread IDs,
+`References`, IDs in the body and `[RA-#n]` tags are never used. Two mappings with one ID are
+ambiguous: no match. The inbound Gmail ID and Message-ID are claimed (hashed) by the first
+matching email, so a second copy gets the ordinary card. Owner mail never reaches this path.
+
+A matched card (`v: 2`) adds **Resume Conversation** (letter `r`) and names only the chat and
+conversation IDs. The bridge checks the destination before showing it: the private chat must be
+the owner's, a group must still have the owner (`getChatMember`, uncached), and the conversation
+must still exist with a session on the same account and agent. Otherwise it shows the
+fallback card (same request and hash, New Conversation / Later / Ignore). The tap is Lambda-signed
+and bound to the action and the card text. Root rechecks the peer rule and `/peer off`, and the
+mapping, then spools one resume turn and a `.resumed` marker, so a repeated tap is refused. The
+card stays open so the fallback's New Conversation still works. The bridge queues the turn in the
+original chat's lane, checks the destination again, and runs it on the conversation's session as
+a `peer_mail` turn (no follow-up chains or dev jobs; ra-email only proposes). The prompt
+(`lib/prompts/peer-mail-resume.md`) puts the tap on its own line and the reply in an untrusted
+block with a fresh tag. A failed check or a turn that couldn't run sends a notice and the fallback
+card, never content from that conversation.
 
 The shared loop ledger counts paired inbound and outbound legs for `[RA-#123]` in a
 rolling 24 hours. The seventh complete pair pauses the thread until `/peer resume RA-123`.

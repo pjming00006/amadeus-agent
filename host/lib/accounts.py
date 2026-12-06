@@ -182,7 +182,7 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
                           "_", session or ""], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, text=True, env=e, start_new_session=True, **popen_kw)
     from tracing import turn_record  # lazily (it imports ra_common from host/rootlib)
-    problem = turn_record.started(p, e.get("RA_TASK_KIND"))
+    problem = turn_record.started(p, e.get("RA_TASK_KIND"), env=e)
     if problem:
         raise OSError(problem)
     return p

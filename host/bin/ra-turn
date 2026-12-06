@@ -2,9 +2,12 @@
 """ra-turn: record which bridge turn a process is, where the agent can't change it (ra_common/turn.py), and sign
 only what that turn may ask for (ra_common/signed.py).
 
-  sudo ra-turn begin KIND PID    the chat bridge's main process, right after it starts provider_chat (PID, its own
+  sudo ra-turn begin KIND PID [ORIGIN]
+                                 the chat bridge's main process, right after it starts provider_chat (PID, its own
                                  child) and before it sends the prompt: KIND is jobfail (a failed dev job's
-                                 read-only investigation) or followup (a follow-up's run)
+                                 read-only investigation), followup (a follow-up's run) or peer_mail (a
+                                 correspondent's email); ORIGIN (peer_mail only): CHAT/CONV/ACCOUNT/AGENT of the
+                                 conversation it runs in, what ra-email records for a peer draft proposed there
   sudo ra-turn status [PID]      the recorded kind PID (default: the caller) runs in, or "none"
   sudo ra-turn sign task         agent-tasks: the create/followup/move request (JSON on stdin) signed for the
                                  wake-bot Lambda, with root's origin_kind; refused in a jobfail turn, and
@@ -222,7 +225,7 @@ def run(argv, stdin=None, now=None):
             raise Refused(f"not a process id: {pid!r}") from None
         print(turn.kind_of(pid) or "none")
         return 0
-    ok = (cmd == "begin" and len(args) == 2) or (cmd == "sign" and args in (["task"], ["job"])) or \
+    ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"])) or \
         (cmd in ("check", "verify") and args == ["job"])
     if not ok:
         print(USAGE, file=sys.stderr)
@@ -240,7 +243,7 @@ def run(argv, stdin=None, now=None):
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
-    r = turn.begin(args[0], args[1], caller, turn.bridge_main_pid())
+    r = turn.begin(args[0], args[1], caller, turn.bridge_main_pid(), origin=args[2] if len(args) == 3 else None)
     files.journal("ra-turn", f"turn {r['kind']}: pid {r['pid']} (uid {caller}, {r['cgroup'] or 'no cgroup'})")
     print(f"recorded: {r['kind']} turn, process {r['pid']}")
     return 0

@@ -298,5 +298,12 @@ the host. `peer.tap` records the Lambda’s result, including refusals before si
 activity event: the bridge takes the Lambda's push (no wake) or, if that push is lost, reads it
 from the activity log, and traces each tap once. `mailchat.set`, `mailchat.off` and `mailchat.status` record bridge commands
 (`superseded`: a newer `/mailchat` change came first).
+Reply mappings: ra-email's send trace adds `delegation` (`recorded`, `no_origin`, `several_peers`,
+`record_failed`); `mail.delegation_confirm` records the Message-ID read-back (`rewritten`, or a
+refused `no_message_id`); `mail.peer_match` records each card's match result (`matched`,
+`no_in_reply_to`, `no_match`, `ambiguous`, `expired`, `closed`, `duplicate`, `store_unavailable`);
+`mail.card_resume` the signed Resume tap on the host. In the bridge, `peer.resume` records a resumed
+turn and `peer.fallback` (refused, with a fixed reason and `at`: `card` or `dispatch`) a destination
+that couldn't take it.
 Email send traces include the peer count and round-trip count when applicable. These events
 carry no email subject, body or address.

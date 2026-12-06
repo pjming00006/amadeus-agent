@@ -102,6 +102,7 @@ class FakeGmail:
         self.labels = [{"id": "INBOX", "name": "INBOX", "type": "system"},
                        {"id": "Label_7", "name": "Receipts", "type": "user"}]
         self.msgs = {}  # id -> {"raw", "labels", "date"}
+        self.hidden = set()  # ids a list doesn't return (the bot's own sent messages: read by id only)
         self.token_status, self.token_resp = 200, {"access_token": ACCESS, "scope": rm.SCOPE}
 
     def add(self, msg_id, raw, unread=True, date=1795000000000, labels=()):
@@ -133,7 +134,7 @@ class FakeGmail:
             self.labels.append(new)
             return 200, new
         if base == rm.MESSAGES_URL:
-            ids = sorted(self.msgs, key=lambda i: -self.msgs[i]["date"])
+            ids = sorted((i for i in self.msgs if i not in self.hidden), key=lambda i: -self.msgs[i]["date"])
             return 200, {"messages": [{"id": i, "threadId": i} for i in ids], "resultSizeEstimate": len(ids)}
         rest = base[len(rm.MESSAGES_URL) + 1:].split("/")
         m = self.msgs.get(rest[0])
@@ -1399,6 +1400,123 @@ class ArchiveTest(Base):
         self.assertIn("RA-123", rm.load_peers()["paused"])
         self.assertEqual([x.get("notice") for x in self.spooled() if x.get("notice")], ["loop"])
         self.assertEqual(rm.load_archive_state()["peer"]["deferred"][entry.name][0]["id"], "loop")
+
+    # ---- reply mappings (ra_common.delegations): a peer's reply to an email a conversation sent ------------
+
+    ORIGIN = {"chat": "42", "conv": "0a1b2c3d", "account": "main", "agent": "claude"}
+    SET_ID = "<175.1.abc@ra-email.local>"
+
+    def sent_to(self, entry, kept, draft="a" * 12, gmail_id="sent1"):
+        """ra-email's record of an approved send to `entry`, and the sent message in Gmail with the Message-ID
+        Gmail kept (`kept`; None: none). Not in any list: ra-mail reads it back by id."""
+        rm.delegations.record(self.dir, draft=draft, peer=entry.name, address=entry.address, gmail_id=gmail_id,
+                              gmail_thread="t" + gmail_id, set_id=self.SET_ID, origin=self.ORIGIN, thread="RA-123",
+                              now=self.NOW)
+        self.gmail.add(gmail_id, make_raw(from_=BOT, to=entry.address, msgid=kept), labels=("SENT",))
+        self.gmail.hidden.add(gmail_id)
+
+    def add_reply(self, entry, msg_id, below=(), msgid="", subject="Re: [RA-#123] private subject", at=None):
+        ar = f"mx.google.com; dkim=pass header.d={entry.signing_domain}"
+        self.gmail.add(msg_id, make_raw(from_=entry.address, ar=ar, subject=subject, body="private body",
+                                        below=below, msgid=msgid), date=(at or self.NOW + 1) * 1000)
+
+    def cards(self):
+        """{email id: card} from the spool (the card names the archived path, which ends in the email id)."""
+        out = {}
+        for x in self.spooled():
+            if "card" in x:
+                saved = re.search(r"Saved to: (\S+)", x["card"]["text"])[1]
+                out[saved.rsplit("/", 1)[1]] = x["card"]
+        return out
+
+    def peer_activity(self):
+        evs = rm.activity.read_local(rm.activity.parse_since("2d"), owner_uid=os.getuid())
+        return [(e["action"], e["outcome"], e["details"]) for e in evs if e["source"] == "peer"]
+
+    def test_reply_matches_by_in_reply_to_after_read_back_in_the_same_run(self):
+        """Gmail rewrote the Message-ID ra-email set: only the one read back from the sent message matches,
+        and the read-back runs before the cards of the same archive run. References, the subject and the
+        id ra-email set never select the conversation."""
+        entry = self.registered_peer(inbound=50)
+        self.first_run()
+        kept = "<CAF+kept123@mail.gmail.com>"
+        self.sent_to(entry, kept)
+        self.add_reply(entry, "replyok", below=[("In-Reply-To", kept), ("References", kept)])
+        self.add_reply(entry, "setid", below=[("In-Reply-To", self.SET_ID)])
+        self.add_reply(entry, "refsonly", below=[("References", kept)])
+        self.add_reply(entry, "subjonly")
+        with mock.patch.object(rm, "trace_write", wraps=rm.trace_write) as traces:
+            text, ok = self.archive(self.NOW + 10)
+        self.assertTrue(ok, text)
+        self.assertEqual(rm.delegations.get(self.dir, "a" * 12, self.NOW + 10)["rfc_id"], kept)
+        cards = self.cards()
+        self.assertEqual(set(cards), {"replyok", "setid", "refsonly", "subjonly"})
+        self.assertEqual(cards["replyok"]["resume"], self.ORIGIN)
+        self.assertIn("Goes back to: private chat, conversation 0a1b2c3d", cards["replyok"]["text"])
+        self.assertIn("Resume Conversation or New Conversation", cards["replyok"]["text"])
+        self.assertNotIn("Goes back to", cards["replyok"]["fallback"])
+        self.assertIn("can't take this reply", cards["replyok"]["fallback"])
+        for other in ("setid", "refsonly", "subjonly"):
+            self.assertNotIn("resume", cards[other], other)
+            self.assertIn("until you tap New Conversation.", cards[other]["text"])
+        results = {c.kwargs["meta"]["id"]: c.kwargs["meta"]["result"] for c in traces.call_args_list
+                   if c.kwargs.get("action") == "mail.peer_match"}
+        self.assertEqual(results, {"replyok": "matched", "setid": "no_match", "refsonly": "no_in_reply_to",
+                                   "subjonly": "no_in_reply_to"})
+        confirm = [c.kwargs["meta"] for c in traces.call_args_list if c.kwargs.get("action") == "mail.delegation_confirm"]
+        self.assertEqual(confirm, [{"rule": entry.name, "rewritten": True}])
+        acts = self.peer_activity()
+        self.assertIn(("confirm", "done", {"rule": entry.name, "draft": "a" * 12, "rewritten": True}), acts)
+        self.assertTrue(any(a == "match" and o == "done" and d.get("result") == "matched" for a, o, d in acts), acts)
+        self.assertTrue(any(a == "match" and o == "noop" and d.get("result") == "no_match" for a, o, d in acts), acts)
+        logged = json.dumps(acts) + json.dumps([c.kwargs for c in traces.call_args_list], default=str)
+        self.assertNotIn("private", logged)
+        self.assertNotIn(kept, logged)
+
+    def test_no_message_id_read_back_means_no_match(self):
+        entry = self.registered_peer(inbound=50)
+        self.first_run()
+        self.sent_to(entry, None)  # Gmail's copy has no Message-ID we can trust
+        self.add_reply(entry, "reply", below=[("In-Reply-To", self.SET_ID)])
+        self.assertTrue(self.archive(self.NOW + 10)[1])
+        rec = rm.delegations.get(self.dir, "a" * 12, self.NOW + 10)
+        self.assertEqual((rec["rfc_id"], rec["checks"]), (None, 1))
+        self.assertNotIn("resume", self.cards()["reply"])
+
+    def test_wrong_peer_and_duplicate_inbound_get_no_resume(self):
+        a = self.registered_peer(name="a", inbound=50)
+        b = self.registered_peer(name="b", address="other@muse.example", inbound=50)
+        self.first_run()
+        kept = "<CAF+kept123@mail.gmail.com>"
+        self.sent_to(a, kept)
+        self.add_reply(b, "fromb", below=[("In-Reply-To", kept)])
+        self.add_reply(a, "first", below=[("In-Reply-To", kept)], msgid="<r1@muse.example>")
+        self.assertTrue(self.archive(self.NOW + 10)[1])
+        self.add_reply(a, "copy", below=[("In-Reply-To", kept)], msgid="<r1@muse.example>", at=self.NOW + 11)
+        self.assertTrue(self.archive(self.NOW + 20)[1])
+        cards = self.cards()
+        self.assertIn("resume", cards["first"])
+        self.assertNotIn("resume", cards["fromb"])
+        self.assertNotIn("resume", cards["copy"])
+        results = {d.get("result") for a_, _o, d in self.peer_activity() if a_ == "match"}
+        self.assertEqual(results, {"matched", "no_match", "duplicate"})
+
+    def test_delegations_list_and_close(self):
+        entry = self.registered_peer(inbound=50)
+        self.sent_to(entry, "<CAF+kept123@mail.gmail.com>")
+        listing = rm.cmd_delegations(self.NOW + 5)
+        self.assertIn(f"{'a' * 12} · {entry.name} · sent", listing)
+        self.assertIn("waiting for Gmail's Message-ID", listing)
+        self.assertIn("back to: private chat, conversation 0a1b2c3d (claude, personal)", listing)
+        with self.assertRaises(rm.Refused):
+            rm.cmd_close_delegation("../x", self.NOW + 6)
+        with self.assertRaises(rm.Refused):
+            rm.cmd_close_delegation("b" * 12, self.NOW + 6)
+        with mock.patch.dict(os.environ, {"SUDO_USER": "agent"}):
+            self.assertIn("gets no Resume Conversation", rm.cmd_close_delegation("a" * 12, self.NOW + 6))
+        self.assertIn("closed (agent)", rm.cmd_delegations(self.NOW + 7))
+        self.assertIn(("close", "done", {"rule": entry.name, "draft": "a" * 12, "reason": "agent"}),
+                      self.peer_activity())
 
     def test_first_run_archives_silently(self):
         self.gmail.add("m1", make_raw())

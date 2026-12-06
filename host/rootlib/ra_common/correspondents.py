@@ -173,13 +173,14 @@ def parse(data):
     return Registry(entries)
 
 
-def rules_path(rules_dir=RULES_DIR):
-    return os.path.join(rules_dir, RULES_FILE)
+def rules_path(rules_dir=None):
+    return os.path.join(rules_dir or RULES_DIR, RULES_FILE)
 
 
-def load(rules_dir=RULES_DIR):
+def load(rules_dir=None):
     """The registry (an empty one when there is no file). A file that isn't root's own and closed to writers, or
     isn't valid, gives an empty Registry with .error set: fail closed (no peers)."""
+    rules_dir = rules_dir or RULES_DIR
     p = rules_path(rules_dir)
     if not os.path.lexists(p):
         return Registry()
@@ -192,9 +193,10 @@ def load(rules_dir=RULES_DIR):
         return Registry(error=str(e))
 
 
-def save(reg, rules_dir=RULES_DIR):
+def save(reg, rules_dir=None):
     """Write the registry (root:root 0644 in a root 0755 dir: the agent reads it, never writes it)."""
     parse({"v": 1, "correspondents": [e.to_json() for e in reg.entries]})  # never write what load() would refuse
+    rules_dir = rules_dir or RULES_DIR
     files.ensure_dir(rules_dir, mode=0o755)
     files.write_private(rules_path(rules_dir), json.dumps(
         {"v": 1, "correspondents": [e.to_json() for e in reg.entries]}, indent=1, sort_keys=True) + "\n", 0o644)
