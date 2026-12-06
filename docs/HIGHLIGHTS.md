@@ -4,7 +4,7 @@ A short, human-readable introduction to this project: what it is, why it's inter
 about it. The [README](../README.md) is the operator's manual and [ARCHITECTURE.md](ARCHITECTURE.md) the
 full design; this page is the overview.
 
-*Numbers as of 2026-12-04.*
+*Numbers as of 2026-12-05.*
 
 ## In one sentence
 
@@ -32,10 +32,14 @@ the same agent to be:
   creates the schedule; it only becomes active after I tap Confirm.
 - **Email, Calendar, Drive**: send me reports, draft mail to others (I tap Send), read emails I forward
   to it, read my calendar and propose changes (I tap Approve), file documents in Drive (shares wait for me).
-- **Travel and life tools** through shared MCP servers: award seat search, Google Flights cash fares,
-  Google Hotels prices, a credit-card forum, a headless browser.
+- **Travel and life tools** through shared MCP servers: award seat search, Google Flights and Google
+  Hotels cash prices, a credit-card forum.
+- **A browser that escalates when a site blocks bots**: headless Chromium first, then a full Chrome on a
+  virtual display, then my home connection, and last a separate agent Chrome on my laptop that only works
+  while I switch it on. A per-site memory remembers which level worked.
 - **Background dev jobs**: "add X to repo Y" becomes a PR written by a dev agent and reviewed by a second
-  agent, without blocking the chat. I review and merge.
+  agent, without blocking the chat. Two jobs run at once when the files they touch don't overlap. I review
+  and merge.
 - **Deploy from the phone**: `/deploy` builds the commit I pick in CodeBuild, with automatic rollback if
   the host doesn't come back healthy.
 - **Self-maintenance**: every night, agents review the system (security, simplifications, observability
@@ -64,8 +68,8 @@ flowchart LR
   when idle and the Lambda wakes it when a message or scheduled task arrives. Typical cost is single-digit
   dollars a month of AWS plus the Claude subscription.
 - **No inbound ports, no SSH**: the host only makes outbound connections; admin is through AWS SSM.
-- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 61k lines
-  of Python/shell/Terraform and ~1,900 tests.
+- **Everything is code**: Terraform for AWS, one host bundle deployed through S3 + SSM, about 78k lines
+  of Python/shell/Terraform and ~2,350 tests.
 
 ## Engineering highlights
 
@@ -92,13 +96,13 @@ API, say), so even approved code or a compromised dependency can't send data any
 ### 3. Agents building the system that runs them
 
 Most of this repo was written by agents through the dev-job loop: a dev agent makes the change on a branch,
-a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 12 days:
-**~340 commits, ~150 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
+a reviewer agent reviews it, they iterate up to three rounds, and a PR lands for me. In 13 days:
+**~400 commits, 150 merged PRs**, with roughly 60% of commits authored by the agent identity. My role
 became product owner and reviewer: deciding what to build, reviewing PRs, approving deploys.
 
-Things I had to build to make that work: automatic sync with main when PRs conflict (git resolves what
-it can first, with shared conflict memory), one sync card at a time in PR order, a pre-push guard
-against accidental pushes to main, and deploys with auto-rollback.
+Things I had to build to make that work: automatic sync with main when PRs conflict, one sync card at a
+time in PR order, file-scope leases so two jobs can run in parallel without colliding, a validate run on
+each clean PR before I merge, a pre-push guard so agents can't push to main, and deploys with auto-rollback.
 
 ### 4. Observability for agents, not just for me
 
@@ -106,31 +110,17 @@ Every turn, tool call, approval and refusal is traced (metadata only, never mess
 activity log the agent can query ("did my tap go through?", "was it sent?"). The traces load into
 DuckDB + dbt for metrics. A nightly review checks that new features actually emit traces.
 
-### 5. Provider-neutral
+### 5. Provider-neutral, down to a self-hosted model
 
 The host runs Claude Code by default and Codex as fallback; memory, skills, MCP servers and instructions are
 written so any agent CLI can use them. Switching provider is a config change.
 
-## Through an analytics engineer's eyes
-
-My day job is analytics engineering. This isn't a data project, but the habits show up all over it,
-and they're a big part of why it feels good to use:
-
-- **Trace everything, as events.** Every turn, tool call, approval, refusal and deploy becomes an event
-  with a trace id that follows the request across Lambda, bridge, agent and root tools. When something odd
-  happens, I (or the agent) query what happened instead of guessing.
-- **One schema, one writer.** The activity log has one event schema and one helper per writer. The Lambda
-  keeps a byte-identical copy of the schema, and a test fails if the two drift apart. It works like a data
-  contract between two systems.
-- **A real modelling layer.** Raw JSONL traces go through dbt on DuckDB: staging models, a fact table of
-  traces, and a daily agent-metrics mart. The `report` summary (last 7 days by default) is built from the models, not ad-hoc scripts.
-- **Privacy by design.** Traces store metadata only (names, counts, durations, fixed reason codes), never
-  message text. Content stays in the agent's own transcripts, joined by session id when needed.
-- **Data quality checks on the system itself.** A weekly report compares expected scheduled runs with what
-  the traces show (ok / failed / missing). The nightly review checks "observability coverage": any new
-  feature that doesn't emit its events gets flagged, like a failing data test.
-- **The payoff is UX.** Because everything is recorded, the assistant can answer "did my tap go through?",
-  "was that email sent?" or "why did last night's job fail?" from facts.
+The same design reaches a model I host myself, in three layers: an on-demand AWS GPU box running vLLM
+(started only when needed, stops itself after 10 idle minutes, capped at 4 hours a day), a LiteLLM gateway
+on the host that hides it behind model aliases and traces every call, and a "local" provider that falls back
+to Claude automatically when the box isn't available. An eval harness replays fixed real-world turns through
+each model and compares quality, latency and cost. All of it is built and off by default; the first live
+benchmark is still to run.
 
 ## Lessons learned
 
@@ -144,6 +134,10 @@ and they're a big part of why it feels good to use:
 - **Conflicts are the real cost of many agents.** When every PR touches the same files, each merge
   conflicts with the next one. Splitting the hotspot modules and syncing PRs in order did more than adding
   workers.
+- **Experiment before escalating.** Before adding a heavier browser I ran the same blocked sites through
+  three setups. A headed Chrome on a virtual display got through two bot checks the headless one failed;
+  sites that block by IP address stayed blocked whatever the browser. That split the problem: better browser
+  for fingerprint checks, a different network path (home line, laptop) for IP blocks.
 - **Cheap scales surprisingly far.** Going from one chat at a time to two parallel workers needed a 4 GB
   instance and per-session browser contexts, nothing more.
 
@@ -162,7 +156,8 @@ approval-card pattern, the dev-job loop with numbers, and one lesson (the mail p
 **Deep dives, if asked**
 - Security model: privilege separation via narrow sudo commands, approval cards, untrusted-data labelling,
   sandbox for third-party code, IAM explicit denies.
-- Agent engineering: dev ⇄ reviewer loop, conflict handling, concurrency, provider fallback.
+- Agent engineering: dev ⇄ reviewer loop, conflict handling, concurrency, provider fallback, self-hosted
+  model with an eval harness.
 - Operations: idle stop and wake, deploy with rollback, tracing and nightly self-review.
 
 ## Where to look
