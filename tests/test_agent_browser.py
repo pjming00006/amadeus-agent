@@ -353,6 +353,7 @@ class InputCheckTest(unittest.TestCase):
         self.hits = None
         self.hit_frame = "main"
         self.hit_object = "hit-node"
+        self.clicks = []
         self.cdp.call.side_effect = self.answer
         pause = mock.patch.object(ab.time, "sleep")
         pause.start()
@@ -387,9 +388,19 @@ class InputCheckTest(unittest.TestCase):
         if "elementFromPoint" in script:
             self.assertIn("parent instanceof ShadowRoot ? parent.host : parent", script)
             self.assertIn("iframe", script)
+            self.assertIn("JSON.stringify(controls) !== JSON.stringify(checked)", script)
+            self.assertIn("hit.dispatchEvent(new PointerEvent('click'", script)
+            checked = params["arguments"][4]["value"]
             self.assertEqual(params["arguments"], [{"value": 40}, {"value": 70}, {"value": 40}, {"value": 270},
-                                                   {"objectId": self.hit_object}])
-            value = next(self.hits) if self.hits is not None else self.hit
+                                                   {"value": checked}, {"objectId": self.hit_object}])
+            current = next(self.hits) if self.hits is not None else self.hit
+            if checked is None:
+                value = current
+            elif current == checked:
+                self.clicks.append(self.hit_object)
+                value = True
+            else:
+                value = None
         elif "window.scrollY" in script:
             value = [40, 270]
         elif "getBoundingClientRect" in script:
@@ -405,23 +416,26 @@ class InputCheckTest(unittest.TestCase):
     def inputs(self):
         return [args[1] for args, _ in self.cdp.call.call_args_list if args[0].startswith("Input.")]
 
-    def test_click_dispatches_for_a_checked_descendant(self):
+    def test_click_activates_only_the_checked_descendant_without_routable_pointer_input(self):
         check = mock.Mock()
         with self.chrome.element("#control") as element:
             self.chrome.click_at(element, check)
-        self.assertEqual([ev["type"] for ev in self.inputs()], ["mouseMoved", "mousePressed", "mouseReleased"])
-        self.assertEqual(check.call_args_list, [mock.call(info) for info in self.hit] * 3)
+        # Pointer capture can redirect native mouse input. A target-bound DOM click has no press or release.
+        self.assertEqual(self.inputs(), [])
+        self.assertEqual(self.clicks, ["hit-node"])
+        self.assertEqual(check.call_args_list, [mock.call(info) for info in self.hit])
         self.assertEqual(self.cdp.call.call_args.args[0], "Runtime.releaseObjectGroup")
 
-    def test_click_refuses_another_hit_or_overlay_after_hover(self):
-        for hits, events in (([None], []), ([self.hit, None], ["mouseMoved"])):
-            with self.subTest(events=events):
+    def test_click_refuses_a_changed_hit_or_safety_details_without_leaving_a_press(self):
+        for hits in ([None], [self.hit, None], [self.hit, [{"tag": "button", "text": "Delete"}]]):
+            with self.subTest(hits=hits):
                 self.cdp.call.reset_mock()
                 self.hits = iter(hits)
                 with self.assertRaises(ab.Refused) as err, self.chrome.element("#control") as element:
                     self.chrome.click_at(element, mock.Mock())
                 self.assertEqual(err.exception.code, "hit_target")
-                self.assertEqual([ev["type"] for ev in self.inputs()], events)
+                self.assertEqual(self.inputs(), [])
+                self.assertEqual(self.clicks, [])
 
     def test_click_checks_the_control_hit_inside_a_shadow_host(self):
         self.hit_object = "shadow-button"
@@ -431,6 +445,7 @@ class InputCheckTest(unittest.TestCase):
             daemon.do_click({"target": "#control"})
         self.assertIn("sends, submits, deletes or books", str(err.exception))
         self.assertEqual(self.inputs(), [])
+        self.assertEqual(self.clicks, [])
 
     def test_click_refuses_another_frame_or_unresolved_hit(self):
         for frame, object_id in (("child", "hit-node"), ("main", None)):

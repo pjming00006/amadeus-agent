@@ -578,18 +578,13 @@ class Chrome:
         if point is None:
             raise Refused("That element isn't visible.", 409, "hidden")
         x, y = point
-        for kind, extra in (("mouseMoved", {}), ("mousePressed", {"button": "left", "clickCount": 1}),
-                            ("mouseReleased", {"button": "left", "clickCount": 1})):
-            for info in self.click_controls(element, x, y):
-                check(info)
-            self.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **extra})
-            time.sleep(random.uniform(0.05, 0.15))
+        self.click_hit(element, x, y, check)
 
-    def click_controls(self, element, x, y):
-        """Check Chrome's underlying hit, including controls inside shadow roots."""
+    def click_hit(self, element, x, y, check):
+        """Check and activate the native hit, including controls inside shadow roots."""
         refusal = Refused("Chrome couldn't verify the click target.", 409, "hit_target")
         try:
-            # CDP hit testing takes document coordinates. Input events take viewport coordinates.
+            # CDP hit testing takes document coordinates. DOM hit testing takes viewport coordinates.
             page_x, page_y = self.on_element(element, """function(x, y) {
                 return [Math.round(x + window.scrollX), Math.round(y + window.scrollY)];
             }""", x, y)
@@ -605,34 +600,57 @@ class Chrome:
             object_id = resolved["object"]["objectId"]
             if not object_id:
                 raise refusal
-            controls = self.on_element(element, f"""function(x, y, pageX, pageY, hit) {{
-                if (!(hit instanceof Element) || !hit.isConnected ||
-                    Math.round(x + window.scrollX) !== pageX || Math.round(y + window.scrollY) !== pageY ||
-                    hit.matches('iframe, frame, object, embed')) return null;
-                let retargeted = hit;
-                for (let root = retargeted.getRootNode(); root instanceof ShadowRoot; root = retargeted.getRootNode()) {{
-                    if (root.elementFromPoint(x, y) !== retargeted) return null;
-                    retargeted = root.host;
-                }}
-                if (document.elementFromPoint(x, y) !== retargeted) return null;
-                const info = el => Object.assign(({web_rules.CLICK_JS})(el), ({FORM_JS})(el));
-                const controls = [info(this)];
-                let containsHit = false;
-                for (let node = hit; node instanceof Element;) {{
-                    if (node === this) containsHit = true;
-                    else if (node === hit || node.matches('a, button, input, select, textarea, label, [role=button]')) {{
-                        controls.push(info(node));
-                    }}
-                    const parent = node.assignedSlot || node.parentNode;
-                    node = parent instanceof ShadowRoot ? parent.host : parent;
-                }}
-                return containsHit ? controls : null;
-            }}""", x, y, page_x, page_y, objects=(object_id,))
         except (KeyError, OSError, Refused):
+            raise refusal from None
+
+        # A trusted mouse release can follow pointer capture instead of the hit test. Dispatch
+        # a DOM click directly on the checked hit, in the same call as the final recheck.
+        inspect_hit = f"""function(x, y, pageX, pageY, checked, hit) {{
+            if (!(hit instanceof Element) || !hit.isConnected ||
+                Math.round(x + window.scrollX) !== pageX || Math.round(y + window.scrollY) !== pageY ||
+                hit.matches('iframe, frame, object, embed')) return null;
+            let retargeted = hit;
+            for (let root = retargeted.getRootNode(); root instanceof ShadowRoot; root = retargeted.getRootNode()) {{
+                if (root.elementFromPoint(x, y) !== retargeted) return null;
+                retargeted = root.host;
+            }}
+            if (document.elementFromPoint(x, y) !== retargeted) return null;
+            const info = el => Object.assign(({web_rules.CLICK_JS})(el), ({FORM_JS})(el));
+            const controls = [info(this)];
+            let containsHit = false;
+            for (let node = hit; node instanceof Element;) {{
+                if (node.matches(':disabled')) return null;
+                if (node === this) containsHit = true;
+                else if (node === hit || node.matches('a, button, input, select, textarea, label, [role=button]')) {{
+                    controls.push(info(node));
+                }}
+                const parent = node.assignedSlot || node.parentNode;
+                node = parent instanceof ShadowRoot ? parent.host : parent;
+            }}
+            if (!containsHit) return null;
+            if (checked === null) return controls;
+            if (JSON.stringify(controls) !== JSON.stringify(checked)) return null;
+            hit.dispatchEvent(new PointerEvent('click', {{
+                bubbles: true, cancelable: true, composed: true, view: window,
+                clientX: x, clientY: y, detail: 1, pointerId: -1,
+            }}));
+            return true;
+        }}"""
+        args = (x, y, page_x, page_y)
+        try:
+            controls = self.on_element(element, inspect_hit, *args, None, objects=(object_id,))
+        except Refused:
             raise refusal from None
         if controls is None:
             raise refusal
-        return controls
+        for info in controls:
+            check(info)
+        try:
+            clicked = self.on_element(element, inspect_hit, *args, controls, objects=(object_id,))
+        except Refused:
+            raise refusal from None
+        if clicked is not True:
+            raise refusal
 
     def require_focus(self, element, focus=False):
         active = self.on_element(element, """function(focus) {
