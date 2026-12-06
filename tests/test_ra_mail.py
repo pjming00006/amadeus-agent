@@ -1256,6 +1256,34 @@ class ArchiveTest(Base):
         self.assertTrue(self.archive(self.NOW + 20)[1])
         self.assertEqual(set(self.cards()), {"retry"})
 
+    def test_peer_replay_keys_are_isolated_from_other_peers_and_the_owner(self):
+        a = self.registered_peer(name="a")
+        b = self.registered_peer(name="b", address="other@muse.example")
+        self.first_run()
+        msgid = "<shared@example.com>"
+        at = self.NOW + 1
+        self.gmail.add("first", peer_raw(a, msgid=msgid), date=at * 1000)
+        self.assertTrue(self.archive(at + 1)[1])
+
+        self.gmail.add("other", peer_raw(b, msgid=msgid), date=(at + 2) * 1000)
+        owner_raw = make_raw(msgid=msgid, body="File this.")
+        self.gmail.add("owner", owner_raw, date=(at + 3) * 1000)
+        self.assertTrue(self.archive(at + 4)[1])
+        self.assertEqual(set(self.cards()), {"first", "other"})
+        [batch] = [item for item in self.spooled() if "forwards" in item]
+        self.assertEqual([f["id"] for f in batch["forwards"]], ["owner"])
+        ledger = rm.load_msgids(at + 4)
+        owner_key = rm.message_key([("Message-ID", msgid)], {"message-id"})
+        self.assertEqual(ledger[owner_key][0], "owner")
+
+        for first, copy in (("first", "peeragain"), ("owner", "owneragain")):
+            self.gmail.add(copy, self.gmail.msgs[first]["raw"], date=(at + 5) * 1000)
+        self.assertTrue(self.archive(at + 6)[1])
+        self.assertEqual(set(self.cards()), {"first", "other"})
+        self.assertEqual(len([item for item in self.spooled() if "forwards" in item]), 1)
+        self.assertEqual({i: r["reason"] for i, r in rm.load_refused().items()},
+                         {"peeragain": "replay", "owneragain": "duplicate"})
+
     def test_peer_pagination_keeps_owner_forward_and_peer_behind_full_page(self):
         peer = self.registered_peer()
         self.first_run()
@@ -1370,6 +1398,24 @@ class ArchiveTest(Base):
         cards = [x["card"]["text"] for x in self.spooled() if "card" in x]
         self.assertEqual(len(cards), 2)
         self.assertIn("Older", cards[-1])
+
+    def test_deferred_mail_without_scope_evidence_stays_archive_only(self):
+        entry = self.registered_peer(inbound=1)
+        self.first_run()
+        for offset, msg_id in enumerate(("slot", "legacy", "checked"), 1):
+            self.add_peer_mail(entry, msg_id, self.NOW + offset)
+        at = self.NOW + 4
+        self.assertTrue(self.archive(at)[1])
+        state = rm.load_archive_state()
+        legacy, checked = state["peer"]["deferred"][entry.name]
+        self.assertEqual((legacy["id"], checked["id"]), ("legacy", "checked"))
+        del legacy["scope_checked"]
+        rm.save_archive_state(state, at)
+
+        self.assertTrue(self.archive(at + 86401)[1])
+        self.assertEqual(set(self.cards()), {"slot", "checked"})
+        self.assertEqual({r["id"] for r in self.index()}, {"slot", "legacy", "checked"})
+        self.assertEqual(rm.load_archive_state()["peer"]["deferred"], {})
 
     def test_deferred_carry_over_is_per_peer_and_durable(self):
         a = self.registered_peer(name="a", inbound=1)

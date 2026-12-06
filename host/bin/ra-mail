@@ -1096,7 +1096,8 @@ def check_scope(headers, received, domain, bot, required=()):
 # each signed Message-ID (its hash) with the Gmail id that first had it, for MSGID_KEEP_DAYS (far longer than
 # FRESH_WINDOW); another Gmail message with the same one gets no turn ("duplicate"; archived, in `refused`).
 
-MSGIDS_FILE = "mail-msgids.json"  # {sha256 of a signed Message-ID: [Gmail id that first had it, time first seen]}
+MSGIDS_FILE = "mail-msgids.json"  # {replay key: [Gmail id that first had it, time first seen]}
+REPLAY_KEY = re.compile(r"(?:peer:)?[0-9a-f]{64}")
 MSGID_KEEP_DAYS = 30
 MSGID_KEEP = 5000
 
@@ -1112,7 +1113,7 @@ def load_msgids(now):
         return {}
     cutoff = now - MSGID_KEEP_DAYS * 86400
     return {k: [v[0], v[1]] for k, v in (data.items() if isinstance(data, dict) else ())
-            if isinstance(k, str) and re.fullmatch(r"[0-9a-f]{64}", k) and isinstance(v, list) and len(v) == 2
+            if isinstance(k, str) and REPLAY_KEY.fullmatch(k) and isinstance(v, list) and len(v) == 2
             and isinstance(v[0], str) and MSG_ID.fullmatch(v[0]) and type(v[1]) is int and v[1] >= cutoff}
 
 
@@ -2720,7 +2721,9 @@ def peer_counters(data):
         return {k: x for k, x in (v.items() if isinstance(v, dict) else ()) if isinstance(k, str)
                 and correspondents.NAME.fullmatch(k)}
 
-    deferred = {k: [i for i in v if isinstance(i, dict) and MSG_ID.fullmatch(str(i.get("id")))]
+    # Older queue entries passed sender verification only. Keep their emails in the archive.
+    deferred = {k: [i for i in v if isinstance(i, dict) and i.get("scope_checked") is True
+                    and MSG_ID.fullmatch(str(i.get("id")))]
                 for k, v in names(d.get("deferred")).items() if isinstance(v, list)}
     drops = d.get("drops") if isinstance(d.get("drops"), dict) else {}
     return {"since": d["since"] if type(d.get("since")) is int else 0,
@@ -2820,8 +2823,11 @@ def fetch_peer(gm, msg_id, entry, meta, msgids, now):
         raise NotVerified(msg_id, "signature_failed", False, received, entry.address)
     scope = check_scope(headers, received, entry.signing_domain, gm.address(), required=("from", "to"))
     code = "scope" if scope.code or scope.bcc else None
-    if not code and replay_scope(scope, msg_id, msgids, now, remember=True).code:
-        code = "replay"
+    if not code:
+        # Use the verified identity so a peer can't claim another sender's ID. Owner keys retain their old format.
+        identity_key = hashlib.sha256("\0".join((entry.address, entry.signing_domain, scope.key)).encode()).hexdigest()
+        if replay_scope(Scope(key=f"peer:{identity_key}"), msg_id, msgids, now, remember=True).code:
+            code = "replay"
     if code:
         log_event("refused", id=msg_id, reason=drop_reason(code), rule=entry.name, code=code)
         raise NotVerified(msg_id, code, False, received, entry.address, verified=True)
@@ -3098,7 +3104,9 @@ def peer_decide(e, counters, peers, gid, now, quiet, waiting):
 
 def defer(counters, entry, item):
     queue = counters["deferred"].setdefault(entry.name, [])
-    item.update(address=entry.address, domain=entry.signing_domain, activated_at=entry.activated_at)
+    # peer_decide() runs after the receipt scope check and replay record are complete.
+    item.update(address=entry.address, domain=entry.signing_domain, activated_at=entry.activated_at,
+                scope_checked=True)
     if not any(old["id"] == item["id"] for old in queue):
         queue.append(item)
 
