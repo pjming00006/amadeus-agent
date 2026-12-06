@@ -133,9 +133,10 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import activity, approval, files, sealed  # noqa: E402
+from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.files import is_root  # noqa: E402
 from ra_common.text import hidden_char, one_line  # noqa: E402
-from ra_common.trace import TRACE, TRACE_DOMAIN, trace, trace_reason, trace_write  # noqa: E402
+from ra_common.trace import TRACE, TRACE_DOMAIN, link_request_trace, trace, trace_reason, trace_write  # noqa: E402
 
 SECRETS_DIR = "/srv/agent/secrets"
 PUBLIC_DIR = "/var/lib/ra-homeline"
@@ -187,9 +188,15 @@ MAX_EVENT = 8 * 1024
 MAX_URL = 2048
 HEALTH_TIMEOUT = 1.5
 PER_DAY = 5                                # home_line.PER_DAY (for --status)
-SPOOL_NAME = re.compile(r"(use|request|full)-([0-9a-f]{12})\.json")
+SPOOL_NAME = re.compile(r"(use|request|full|call)-([0-9a-f]{12})\.json")
+BROWSER_TOOLS = ("browser_open", "browser_read", "browser_links", "browser_click", "browser_type",
+                 "browser_screenshot", "browser_close")
+BROWSER_POLICY_REASONS = ("url_policy", "resolve_policy", "navigation_policy", "request_policy", "copy_navigation",
+                          "click_policy", "field_policy", "view_only")
+BROWSER_SESSION_ID = re.compile(r"[0-9a-f]{12}")
 FULL_RESULTS = ("opened", "blocked", "failed", "busy")  # the browser's full-browser level (full_browser.py)
-BLOCK_KIND = re.compile(r"[a-z0-9-]{1,24}")  # browser_core.BLOCK_KINDS codes (never page text)
+BLOCK_KINDS = ("cloudflare", "perimeterx", "datadome", "imperva", "akamai", "amazon-captcha", "captcha",
+               "rate-limit", "bare-403", "block-page")  # browser_core.BLOCK_KINDS
 NONCE = re.compile(r"[0-9a-f]{32}")
 TAILNET = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 # tailscale up: join as tag:ra-host, accept no connections (shields up), keep the host's DNS and routes.
@@ -410,7 +417,7 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
-def propose(url, eid, now):
+def propose(url, eid, now, origin_trace_id=None):
     """Freeze an approval request for url (from the browser's outbox) and show it in Telegram."""
     url = check_url(url)
     with lock():
@@ -424,6 +431,8 @@ def propose(url, eid, now):
             else secrets.token_hex(6)
         meta = {"v": 1, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "url": url,
                 "host": host_of(url)}
+        if origin_trace_id := valid_trace_id(origin_trace_id):
+            meta["origin_trace_id"] = origin_trace_id
         h = approval.request_hash(meta)
         preview = render_preview(meta, h)
         write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
@@ -471,8 +480,8 @@ def apply_open(token, now):
                                                                     SECRETS_DIR), now, OPEN_DOMAIN, ACTIONS)
     meta, h = take_request(token, now)
     rid = meta["id"]
-    trace("homeline.discard" if token["a"] == "discard" else "homeline.approve", via="telegram_approval",
-          request_id=rid)
+    trace("homeline.discard" if token["a"] == "discard" else "homeline.approve", via="telegram_approval")
+    link_request_trace(meta)
     if token["a"] == "discard":
         log_event("discarded", request=rid, host=meta["host"], by_telegram=token["u"])
         return f"🗑 Home line request discarded\nRequest: {rid}\nSite: {one_line(meta['host'], 253)}"
@@ -655,6 +664,29 @@ def record_use(ev, eid):
               subject=f"{host} via the home line ({how}, reported by the browser)",
               details={"how": how, "result": result, "today": count, "reported_by": "browser"},
               by="browser", id=eid, host=host, how=how, result=result, request=req, day_count=count)
+    trace_event("homeline.use", "ok" if result == "opened" else "error", trace_id=ev.get("trace_id"),
+                domain=site_name(host), how=how, result=result, request_id=req, reported_by="browser")
+
+
+def record_proposal(ev, eid):
+    trace_id = ev.get("trace_id")
+    try:
+        rid = propose(ev.get("url"), eid, time.time(), origin_trace_id=trace_id)
+    except (Refused, Failed, OSError) as e:
+        refused = isinstance(e, Refused)
+        trace_event("homeline.request", "refused" if refused else "error", trace_id=trace_id,
+                    reason="proposal_refused" if refused else "proposal_failed", reported_by="browser")
+        raise
+    trace_event("homeline.request", "ok" if rid else "noop", trace_id=trace_id, request_id=rid,
+                reported_by="browser")
+
+
+def record_browser_call(ev):
+    tool, reason = ev.get("tool"), ev.get("reason")
+    if tool not in BROWSER_TOOLS or reason not in BROWSER_POLICY_REASONS:
+        raise Refused("a browser call without a known tool and policy reason")
+    trace_event("browser.call", "refused", trace_id=ev.get("trace_id"), reason=reason, tool=tool,
+                reported_by="browser")
 
 
 def record_full(ev, eid):
@@ -663,11 +695,10 @@ def record_full(ev, eid):
     def count(k, top):
         return ev.get(k) if type(ev.get(k)) is int and 0 <= ev.get(k) <= top else None
     result = ev.get("result") if ev.get("result") in FULL_RESULTS else "failed"
-    kind = ev.get("block_kind") if isinstance(ev.get("block_kind"), str) and BLOCK_KIND.fullmatch(ev["block_kind"]) \
-        else None
+    kind = ev.get("block_kind") if ev.get("block_kind") in BLOCK_KINDS else None
     trace_event("browser.full_browser", "ok" if result == "opened" else "refused" if result == "busy" else "error",
-                level="fullbrowser", domain=site_name(ev.get("host")), result=result, block_kind=kind,
-                load_ms=count("load_ms", 600000), peak_mb=count("peak_mb", 100000), reported_by="browser")
+                trace_id=ev.get("trace_id"), level="fullbrowser", domain=site_name(ev.get("host")), result=result,
+                block_kind=kind, load_ms=count("load_ms", 600000), peak_mb=count("peak_mb", 100000), reported_by="browser")
 
 
 def drain_outbox(d, uid, name_re, handle, what):
@@ -682,7 +713,8 @@ def drain_outbox(d, uid, name_re, handle, what):
     dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     handled = dropped = 0
     try:
-        names = sorted(os.listdir(dfd))
+        # New refusal telemetry shares the browser outbox. Keep request/use processing ahead of it.
+        names = sorted(os.listdir(dfd), key=lambda name: (name_re is SPOOL_NAME and name.startswith("call-"), name))
         for i, name in enumerate(names):
             m = name_re.fullmatch(name)
             ev = read_spooled(dfd, name, uid) if m and i < MAX_SPOOL else None
@@ -698,7 +730,7 @@ def drain_outbox(d, uid, name_re, handle, what):
                 handled += 1
             except (Refused, Failed, OSError) as e:
                 dropped += 1
-                outcome("spool-refused", reason=str(e), kind=m[1])
+                outcome("spool-refused", reason=str(e), event_kind=m[1])
     finally:
         os.close(dfd)
     return handled, dropped
@@ -713,8 +745,10 @@ def cmd_spool(base=None, uid=None):
             record_use(ev, eid)
         elif kind == "full":
             record_full(ev, eid)
+        elif kind == "call":
+            record_browser_call(ev)
         else:
-            propose(ev.get("url"), eid, time.time())
+            record_proposal(ev, eid)
     handled, dropped = drain_outbox(os.path.join(base or BROWSER_STATE, OUTBOX_NAME),
                                     browser_uid() if uid is None else uid, SPOOL_NAME, handle, "browser")
     trace("homeline.spool", handled=handled, dropped=dropped)
@@ -730,18 +764,13 @@ def laptop_uid():
         return None
 
 
-def trace_event(action, ev_outcome, **meta):
-    """One more action event in this run (besides the run's own): a reported laptop-browser call or session."""
-    saved = {k: dict(v) if isinstance(v, dict) else v for k, v in TRACE.items()}
-    TRACE.clear()
-    trace(action, ev_outcome, **meta)
-    trace_write("ra-homeline", 0)
-    TRACE.clear()
-    TRACE.update(saved)
+def trace_event(action, ev_outcome, *, trace_id=None, reason=None, **meta):
+    """Write one reported event with its own correlation, independent of this spool run."""
+    trace_write("ra-homeline", action=action, outcome=ev_outcome, meta=meta, reason=reason, trace_id=trace_id)
 
 
 def site_name(value):
-    """A host name the laptop browser reported, if it looks like one (anything else is dropped)."""
+    """Keep a reported domain only if it matches the trace hostname format."""
     text = value.lower().rstrip(".") if isinstance(value, str) else ""
     return text if TRACE_DOMAIN.fullmatch(text) else None
 
@@ -753,8 +782,11 @@ def record_laptop(kind, ev, eid):
         tool = ev.get("tool") if ev.get("tool") in (*LAPTOP_TOOLS, "mcp_auth") else "unknown"
         reason = ev.get("reason") if ev.get("reason") in LAPTOP_REASONS else None
         result = ev.get("outcome") if ev.get("outcome") in LAPTOP_RESULTS else "error"
+        sid = ev.get("session_id")
+        sid = sid if isinstance(sid, str) and BROWSER_SESSION_ID.fullmatch(sid) else None
         trace_event("laptop_browser.call", "ok" if result == "ok" else "refused"
                     if result in ("refused", "busy", "switched_off") else "error", reason=reason,
+                    trace_id=ev.get("trace_id") if tool != "mcp_auth" else None, session_id=sid,
                     tool=tool, domain=site_name(ev.get("domain")), level="laptop", result=result,
                     reported_by="laptop-browser")
         if tool == "laptop_open" and result in ("ok", "blocked"):
@@ -769,14 +801,16 @@ def record_laptop(kind, ev, eid):
     raw = ev.get("sites") if isinstance(ev.get("sites"), list) else []
     sites = sorted({s for s in (site_name(x) for x in raw[:50]) if s})[:10]
     counts = {k: count(k) for k in ("opens", "calls", "blocked", "refused", "seconds")}
-    trace_event("laptop_browser.session", "ok", phase=phase, sites=sites, **counts)
+    sid = ev.get("id")
+    sid = sid if isinstance(sid, str) and BROWSER_SESSION_ID.fullmatch(sid) else eid
+    trace_event("laptop_browser.session", "ok", trace_id=ev.get("trace_id") if phase == "start" else None,
+                session_id=sid, phase=phase, sites=sites, reported_by="laptop-browser", **counts)
     if phase == "start":
         subject = "laptop browser session started (reported by the laptop browser)"
     else:
         on = f" on {', '.join(sites[:3])}" + (" …" if len(sites) > 3 else "") if sites else ""
         subject = (f"laptop browser session: {counts['opens']} page(s){on}, {counts['calls']} calls "
                    "(reported by the laptop browser)")
-    sid = ev.get("id") if isinstance(ev.get("id"), str) and re.fullmatch(r"[0-9a-f]{12}", ev["id"]) else eid
     log_event("laptop-session", actor="agent", ev_outcome="started" if phase == "start" else "done",
               subject=subject, details={"phase": phase, "sites": sites, "reported_by": "laptop-browser", **counts},
               by="laptop-browser", id=sid, phase=phase, sites=sites, **counts)

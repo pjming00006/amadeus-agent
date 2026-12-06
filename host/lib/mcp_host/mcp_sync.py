@@ -22,7 +22,7 @@ providers/<name>/mcp.py contract (provider-specific file formats stay in the pro
                                        to a shared file); the state is kept for each of them
 ctx: account, account_dir, personal_dir, home (pathlib.Path), log(msg), write_text(path, text)
      (atomic, keeps the mode and follows a symlink to its target), read_text(path) -> str or None.
-servers: [{"name", "runtime", "url", "allow", "deny", "startup_timeout_sec", "headers"}], the wanted ones.
+servers: [{"name", "runtime", "url", "allow", "deny", "startup_timeout_sec", "headers", "trace_header"}], the wanted ones.
 state: what this provider's sync returned last time for this account (JSON; {} at first), kept
 in ~/.local/state/remote-agent/mcp-sync.json, so it can tell its own entries from the owner's.
 
@@ -43,6 +43,7 @@ from functools import partial
 sys.dont_write_bytecode = True  # no __pycache__ in the deployed bundle (root runs install)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 import accounts  # noqa: E402  (same directory)
+from browser_trace import TRACE_HEADER  # noqa: E402
 import laptop_mcp_auth as laptop_auth  # noqa: E402
 from mcp_host import mcp_registry as reg  # noqa: E402
 
@@ -139,7 +140,9 @@ def groups(mod, provider, home=None, root=RA_ROOT):
 def desired(servers, provider, account):
     return [{"name": s["name"], "runtime": s["runtime"], "url": reg.url(s),
              "allow": s["tools"]["allow"], "deny": s["tools"]["deny"],
-             "startup_timeout_sec": s.get("startup_timeout_sec"), "headers": s.get("headers", {})}
+             "startup_timeout_sec": s.get("startup_timeout_sec"), "headers": s.get("headers", {}),
+             "trace_header": TRACE_HEADER if s["runtime"] != "remote" and s.get("transport") == "http"
+             and s["name"] in ("browser", "laptop-browser") else None}
             for s in servers if reg.wanted(s, provider, account)]
 
 

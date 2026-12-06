@@ -46,6 +46,7 @@ import time
 import urllib.parse
 
 import site_ladder
+from browser_trace import current_trace_id
 import web_rules  # host/lib/web_rules.py, copied next to this file by the install
 
 CREDENTIAL = "laptop-browser"  # LoadCredential name (ra-homeline --install writes the drop-in)
@@ -228,9 +229,10 @@ class LaptopBrowser:
         except OSError as e:
             log(f"outbox write failed: {e}")
 
-    def record(self, tool, domain, outcome, reason=None):
+    def record(self, tool, domain, outcome, reason=None, session_id=None):
         fields = {"reason": reason} if reason else {}
-        self.spool("call", tool=tool, domain=domain or None, outcome=outcome, **fields)
+        self.spool("call", tool=tool, domain=domain or None, outcome=outcome, trace_id=current_trace_id(),
+                   session_id=session_id, **fields)
 
     def auth_refused(self):
         # An unauthenticated caller must not be able to flood the spool.
@@ -269,7 +271,7 @@ class LaptopBrowser:
         if status != 200 or not isinstance(answer.get("session"), str):
             return "error", f"The laptop browser refused a session: {self.daemon_error(answer)}"
         s.sid = answer["session"]
-        self.spool("session", id=s.event, phase="start")
+        self.spool("session", id=s.event, phase="start", trace_id=current_trace_id())
         return None
 
     @staticmethod
@@ -323,7 +325,7 @@ class LaptopBrowser:
                 outcome, text, domain = "refused", str(e), None
             if outcome == "refused":
                 s.refused += 1
-            self.record(tool, domain, outcome, s.call_reason)
+            self.record(tool, domain, outcome, s.call_reason, session_id=s.event)
             return text
 
     def render_page(self, s, answer, max_chars):
@@ -496,7 +498,7 @@ class LaptopBrowser:
                 except OSError:
                     pass
         if why == "closed":
-            self.record("laptop_close", s.sites[-1] if s.sites else None, "ok")
+            self.record("laptop_close", s.sites[-1] if s.sites else None, "ok", session_id=s.event)
         return "Closed this conversation's laptop-browser session." if s.sid else NOTHING_OPEN
 
     def close_idle(self, now=None):

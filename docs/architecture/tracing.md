@@ -239,6 +239,44 @@ any other word. Grep/Glob patterns, WebFetch URLs and search queries are content
 turns share one trace id, and `session_id` tells its dev and review sessions apart). Remote Control sessions
 have no trace id or turn event: group their tool events by `session_id`.
 
+#### Browser MCP correlation
+
+The host browser and laptop-browser services use Streamable HTTP on loopback. Their managed entries
+send `x-ra-trace-id` with requests from a chat CLI process. Each headless chat or task runs a fresh CLI
+process, including when it resumes a conversation. Dev job calls inherit the job's trace ID.
+
+- **Claude Code** expands `${RA_TRACE_ID:-untracked}` in the managed user config.
+  [Claude Code MCP header expansion](https://code.claude.com/docs/en/mcp#environment-variable-expansion-in-mcpjson)
+- **Codex** uses `mcp_servers.<name>.env_http_headers`. The MCP client resolves `RA_TRACE_ID` when
+  building the HTTP transport and skips an unset or empty value.
+  [Pinned Codex MCP client](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/rmcp-client/src/utils.rs)
+- **Local** uses the Codex MCP client and config. The lean profile registers only the host browser by
+  default. The model gateway has its own header configuration.
+
+The ID is read from each tool request, checked again by the root outbox reader and used only for
+correlation. Missing or malformed values become null. Remote Control and shell sessions launched
+without a turn ID stay unlinked. Privileges, tab identity and approval checks use their existing inputs.
+
+- The browser reports `browser.full_browser` and `browser.call`. A policy refusal during a host browser
+  call has outcome `refused`, the tool name, and a fixed reason code. Route refusals are reported at
+  most once per reason per active call on that tab. Routine audio/video filtering and requests between
+  calls have no tool refusal event.
+- `homeline.request` uses the proposing turn's ID. A signed owner decision links back through
+  `meta.origin_trace_id` and `meta.request_id`. `homeline.use` uses the turn that opens the page and
+  includes the request ID when using a grant. Browser-reported approval continues to be checked against
+  the root record.
+- `laptop_browser.call` uses the ID on that call. A session start uses the call that opens the Mac
+  session. Session end totals span calls and always have a null trace ID, including after an explicit
+  close. Join the start, call and end events on `meta.session_id` where present. Loopback auth refusals
+  are unlinked.
+
+For a post-deploy smoke test, start a fresh chat on each enabled provider and use `browser_open` with
+a harmless non-web address such as `about:blank`. Confirm that the refusal event's `trace_id` matches
+the turn in `/srv/agent/traces/turns/`. Check the full-browser retry on a normal browsing turn that
+naturally reaches that level. Smoke-test home-line request, decision and use, and laptop open, read
+and close only with the corresponding owner switch and authorization. Compare the browser actions in
+`/srv/agent/traces/actions/` with the originating turns, request IDs and laptop session ID.
+
 #### Analytics (DuckDB + dbt)
 
 A small warehouse over the JSONL, rebuilt from the files on every run: `agentctl traces build|report|sql`
