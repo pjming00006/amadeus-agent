@@ -183,3 +183,54 @@ flowchart LR
   2 minutes after the next boot. The archive run writes no agent transcripts and never the bridge's
   `last-turn.json`, so it isn't activity. A note's turn is queued like a scheduled task (`on_task_queued`), so
   it isn't owner activity either and the task idle clock applies after it.
+
+### Mail correspondents and Telegram routing
+
+The root-owned registry at `/srv/agent/mail-rules/correspondents.json` is readable by the
+agent and editable from the owner's SSM shell with `ra-mail --add-correspondent` and
+`--remove-correspondent`. Each entry combines a receive template (exact address, signing
+domain, role, action, inbound budget and subject ID policy) and a send template (approval
+policy and outbound budget). The explicit owner identifies the inbound owner, default To
+and owner Cc. Hosts without that entry use the first send allowlist address.
+
+With a peer configured, the timer scans inbox pages and saves its place. The exact From
+address picks the candidate rule. Gmail's topmost authentication results must report DKIM
+pass for the peer's configured signing domain in both metadata and raw headers. The owner's
+existing DKIM or aligned DMARC verification and the stricter signed-header checks for owner
+instructions still apply. An issue tag identifies a thread only after sender verification.
+When Gmail omits the signing domain, its reported signature prefix must identify exactly
+one signature across all domains before ra-mail checks the domain.
+
+A verified peer can produce a **Process / Later / Ignore** card, be archived, or be dropped
+according to its rule. **Process** requires a Lambda-signed owner tap bound to the exact
+preview and request. Root checks the current rule, off switch and thread pause again before
+spooling the turn. The agent reads the peer's email as untrusted data. The daily budget
+limits how many cards are issued. Eligible archived messages get the next slots before new
+arrivals. Paused threads stay queued while other threads can proceed. A stable Gmail message
+ID keeps archive and card retries from creating another request.
+
+Reports for dropped messages contain the time, a fixed reason and the claimed sender marked
+unverified. The first ten drops in the owner's day get individual lines, then the owner gets
+at most one cumulative update per hour. A message whose MIME can't be parsed is dropped the
+same way (reason `unreadable`), once: the scan goes on to the messages after it. Only Gmail
+trouble stops a run, and the rest waits for the next one. Mail from before peer registration is handled
+quietly. Owner mail with a verified instruction still turns as before. An owner email
+without an instruction gets an archive line when peer mode or a mail group is active.
+
+The shared loop ledger counts paired inbound and outbound legs for `[RA-#123]` in a
+rolling 24 hours. The seventh complete pair pauses the thread until `/peer resume RA-123`.
+`[NEW]` marks an opening mail. `/peer off NAME|all` disables inbound trust and processing
+of existing cards without changing GitHub permissions. Signed switch commands use Telegram's
+message time and update ID to disambiguate commands sent in the same second.
+
+`/mailchat here` routes cards, notices and mail turns to a group with only the owner and
+the bot. Replies and proposals made during those turns inherit that chat. `here` and `off`
+are ordered by Telegram's message time and update ID: a `here` still checking membership
+when a later `/mailchat off` arrives doesn't commit, and an older command arriving late is
+refused. Delivery falls
+back to the owner's private chat when the group cannot be used. A migrated group must pass
+the same membership check before receiving any mail content. Proposals made from
+other chats retain their existing approval routing.
+
+See [Mail correspondents setup](../setup/mail-correspondents.md#mail-correspondents) for the
+owner commands and post-deploy Gmail checks.

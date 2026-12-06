@@ -23,6 +23,9 @@ way came first):
 - catch_up (a chat turn's worker, before it takes its conversation's lines): a read of both halves when the
   Lambda's half is older than FRESH s, waiting at most FRESH_WAIT s for it.
 Reads and pushes share one lock (_lock), so the state file is never written by two threads at once.
+Taps only the Lambda sees (TRACED_SOURCES: a peer card tap, refused or not, and a non-owner /mailchat) make no
+line: the bridge writes one trace event per event (tap_trace), from the push or from the log read (the
+Lambda's half is read for these sources too), whichever comes first ("traced" in the state dedupes).
 
 Each decision becomes one context line in the conversation's pending lines
 (chat_reactions.add_line: per-conversation cap, 7-day expiry, prepended to its next turn), e.g.
@@ -82,6 +85,9 @@ LOCAL_EVERY, REMOTE_EVERY = 15, 300
 FRESH, FRESH_WAIT = 30, 5  # catch_up: read first when the Lambda's half is older than FRESH s; wait at most FRESH_WAIT
 PUSH_KEY = "activity_event"  # the Lambda's pushed event on the chat queue (wake-bot activity.py push())
 REMOTE_SOURCES = ("task", "followup", "repo", "deploy", "job")  # the Lambda's own decisions (and deploy results)
+# Taps and refusals only the Lambda sees (a peer card tap it refused never reaches root; a non-owner /mailchat):
+# traced once by the bridge (tap_trace), from the push or from the log read, whichever comes first ("traced").
+TRACED_SOURCES = ("peer", "chat")
 DECIDED = ("approved", "confirmed", "discarded", "cancelled", "expired", "sent", "done", "failed", "started")
 NOT_DECISIONS = ("deliver", "move_chat")  # a task's chat gone or moved (tasks.chat_gone_request): no line
 FINAL = tuple(o for o in DECIDED if o not in ("approved", "started"))
@@ -107,7 +113,7 @@ def load(now, path=None):
             raise ValueError
     except (OSError, ValueError):
         st = {"local": now, "remote": now}
-    for k, empty in (("seen", {}), ("reqs", {}), ("wakes", [])):
+    for k, empty in (("seen", {}), ("reqs", {}), ("wakes", []), ("traced", {})):
         if not isinstance(st.get(k), type(empty)):
             st[k] = empty
     return st
@@ -116,6 +122,7 @@ def load(now, path=None):
 def save(st, now, path=None):
     """Write the state, without anything older than KEEP."""
     st["seen"] = {k: v for k, v in st["seen"].items() if now - (v or 0) <= KEEP + OVERLAP}
+    st["traced"] = {k: v for k, v in st["traced"].items() if type(v) is int and now - v <= KEEP + OVERLAP}
     st["reqs"] = {k: v for k, v in st["reqs"].items() if isinstance(v, dict) and now - (v.get("at") or 0) <= KEEP}
     st["wakes"] = [w for w in st["wakes"] if isinstance(w, list) and now - (w[0] or 0) <= 86400]
     host_config.write_json(path or DONE, st)
@@ -133,7 +140,7 @@ def wanted_key(since):
 
     def keep(key):
         m = KEY_NAME.fullmatch(key)
-        return bool(m) and m[5] in REMOTE_SOURCES and "".join(m.groups()[:4]) >= floor
+        return bool(m) and m[5] in REMOTE_SOURCES + TRACED_SOURCES and "".join(m.groups()[:4]) >= floor
     return keep
 
 
@@ -351,6 +358,44 @@ def catch_up(state=None, bridge=None, now=None, wait=None):
     return outcome
 
 
+def tap_kind(ev):
+    """"peer" for a peer card tap, "mailchat" for a refused non-owner /mailchat, else None."""
+    if ev["source"] == "peer" and ev["details"].get("tap") is True:
+        return "peer"
+    if ev["source"] == "chat" and ev["action"] == "mailchat" and ev["outcome"] == "refused":
+        return "mailchat"
+    return None
+
+
+def tap_trace(st, ev, trace=None):
+    """The bridge's trace event for a tap_kind() event, once per event (st["traced"] by event_id): the push and
+    the log read both call this. -> written now?"""
+    kind, eid = tap_kind(ev), event_id(ev)
+    if kind is None or eid in st["traced"]:
+        return False
+    st["traced"][eid] = epoch(ev["ts"])
+    trace = trace or tracing.new_trace_id()
+    if kind == "peer":
+        action = ev["action"] if ev["action"] in ("process", "hold", "ignore") else "unknown"
+        outcome = {"refused": "refused", "failed": "error"}.get(ev["outcome"], "ok")
+        tracing.write_action("bridge", "peer.tap", outcome, None, trace, button=action,
+                             request_id=ev["request_id"])
+    else:
+        tracing.write_action("bridge", "mailchat.command", "refused", "not_owner", trace)
+    return True
+
+
+def traced_taps(st, events):
+    """Trace the taps among events read from the log (tap_trace); -> the rest, for apply()."""
+    rest = []
+    for ev in events:
+        if tap_kind(ev):
+            tap_trace(st, ev)
+        else:
+            rest.append(ev)
+    return rest
+
+
 def receive(bridge, body, now=None):
     """Main thread: one event the Lambda pushed (body[PUSH_KEY]; the SQS message is already deleted) -> the same
     line the poll would make, at once. A malformed event or a source we don't read is dropped; an owner's
@@ -358,6 +403,16 @@ def receive(bridge, body, now=None):
     -> lines attached (count). Never raises."""
     trace = tracing.new_trace_id()
     ev = activity_event.check(body.get(PUSH_KEY))
+    if ev and tap_kind(ev):
+        now = int(now or time.time())
+        try:
+            with _lock:
+                st = load(now)
+                if tap_trace(st, ev, trace):
+                    save(st, now)
+        except Exception as e:  # noqa: BLE001
+            log(f"decisions: pushed tap: {e!r}")
+        return 0
     if not bridge.owner or not ev or ev["source"] not in REMOTE_SOURCES:
         tracing.write_action("bridge", "decision.push", "refused", "off" if not bridge.owner else "bad_event", trace)
         return log("decisions: pushed event dropped (malformed, or not one we read)") or 0
@@ -372,7 +427,7 @@ def receive(bridge, body, now=None):
                 bridge.__dict__.setdefault("decisions_read", {"local": 0, "remote": 0}).update(local=now, remote=now)
             else:
                 events = []
-            kept = apply(bridge, st, sorted(events + [ev], key=lambda e: e["ts"]), now)
+            kept = apply(bridge, st, sorted(traced_taps(st, events) + [ev], key=lambda e: e["ts"]), now)
             save(st, now)
     except Exception as e:  # noqa: BLE001
         tracing.write_action("bridge", "decision.push", "error", e.__class__.__name__, trace)
@@ -393,7 +448,7 @@ def _tick(bridge, now, force_remote):
     last["local"] = now
     if remote:
         last["remote"] = now
-    apply(bridge, st, events, now)
+    apply(bridge, st, traced_taps(st, events), now)
     save(st, now)
 
 

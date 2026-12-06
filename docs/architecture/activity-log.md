@@ -18,7 +18,7 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat, job, homeline, mail, github, gateway, gpu), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job, homeline, mail, github, gateway, gpu, peer), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
@@ -95,3 +95,9 @@ task it moves, or `move_chat refused` (reason `not confirmed`) per task on the o
   <id> · to x@example.org: Hi`. A tap carries only the request id; its subject is filled from the request's
   earlier event. Host files that aren't root-owned and closed to writers are skipped with a warning. It reads with
   the instance role, so it needs no sudo.
+
+
+Use `activity --source mail` for owner mail decisions and `activity --source peer` for
+correspondent decisions, cards, taps, rule edits, switches and loop pauses. Decisions record
+IDs, verification and match results, disposition and budget or loop state. The activity log
+omits mail content. Telegram records `/mailchat here|off` as `chat mailchat`.

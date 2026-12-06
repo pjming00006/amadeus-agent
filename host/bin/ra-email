@@ -184,7 +184,7 @@ load_rootlib()
 
 from ra_common import Failed, Refused  # noqa: E402
 from ra_common import turn  # noqa: E402
-from ra_common import activity, approval, files, google, history  # noqa: E402
+from ra_common import activity, approval, correspondents, files, google, history  # noqa: E402
 from ra_common.files import check_private, is_root  # noqa: E402
 from ra_common import sent_ids  # noqa: E402
 from ra_common import text as ratext  # noqa: E402
@@ -213,6 +213,7 @@ TIMEOUT = 60
 MAX_EXTERNAL_PER_DAY = 10      # approved or temporarily allowed external emails per rolling 24 h
 MAX_PENDING = 10               # drafts waiting for the owner at once
 MAX_PROPOSALS_PER_DAY = 30     # drafts proposed per rolling 24 h (each one is a Telegram message)
+PEER_DRAFT_TTL = 7 * 86400
 DRAFT_TTL = 24 * 3600          # a draft not approved by then is dropped
 TEMP_ALLOW_DAYS = 7            # "Send + Allow To 7 Days"
 ALLOW_LABEL = f"Allowed {TEMP_ALLOW_DAYS} days if you tap Send + Allow To"  # preview line: the exact addresses
@@ -276,6 +277,24 @@ def load_allowlist():
         if line and line not in out:
             out.append(line)
     return out
+
+
+def mail_registry():
+    registry = correspondents.load()
+    if registry.error:
+        raise Refused("the mail rules file is invalid; ask the owner to fix it from an SSM shell")
+    return registry
+
+
+def effective_allowlist(registry):
+    allowed = [addr for addr in load_allowlist() if not registry.is_peer_address(addr)]
+    if registry.owner:
+        allowed = [registry.owner.address] + [addr for addr in allowed if addr != registry.owner.address]
+    return allowed
+
+
+def peer_recipients(registry, addresses):
+    return [entry for entry in registry.peers if entry.address in addresses]
 
 
 def save_allowlist(addrs):
@@ -735,16 +754,20 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False, cc=(), c
         raise Refused(FROM_NEEDS_PROPOSE)
     subject = check_subject(subject)
     body = check_body(body_bytes)
-    allowlist = load_allowlist()
+    reg = mail_registry()
+    allowlist = effective_allowlist(reg)
     rcpts, cc = parse_recipients(to, allowlist, cc)
     everyone = rcpts + cc
+    peers = peer_recipients(reg, everyone)
     with Lock("email-pending"):
         temp = housekeeping()
     external = any(a not in allowlist for a in everyone)
     trace(recipients=len(everyone), cc=len(cc), recipient_domains=trace_domains(everyone),
           external=sum(a not in allowlist for a in everyone), temp_allowlisted=sum(a in temp for a in everyone))
-    if propose or any(a not in allowlist and a not in temp for a in everyone):
-        return propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice)
+    peer_turn = os.environ.get("SUDO_USER") == AGENT_USER and turn.kind_of() == "peer_mail"
+    if peers or propose or peer_turn or any(a not in allowlist and a not in temp for a in everyone):
+        return propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice, peers=peers) if peers else \
+            propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice)
     attachments = read_attachments(list(attach))  # before the token is loaded: the reader forks
     trace_attachments(attachments)
     headers = mail_headers(rcpts, cc, allowlist, external)
@@ -757,7 +780,10 @@ def send(to, subject, body_bytes, html=False, attach=(), propose=False, cc=(), c
     if external:
         extra.update(external=True, temporary=[a for a in everyone if a in temp],
                      sender=mode, **({"from": addr} if addr else {}))
-    msg_id = deliver(raw, rcpts, subject, external, **extra)
+    with Lock("mail-peers"):
+        if peer_recipients(mail_registry(), everyone):
+            raise Refused("a recipient became a correspondent; propose the email again for approval")
+        msg_id = deliver(raw, rcpts, subject, external, **extra)
     return f"Sent to {', '.join(rcpts)}{cc_note(headers['cc'])} from {sender_label(mode, addr)} (Gmail id {msg_id})."
 
 
@@ -766,10 +792,11 @@ def trace_attachments(attachments):
           attachment_exts=sorted({e for e in (trace_ext(a.name) for a in attachments) if e}))
 
 
-def deliver(raw, rcpts, subject, counts_external, **extra):
+def deliver(raw, rcpts, subject, counts_external, *, reserved=False, **extra):
     """Rate-limit slots, the "attempt" log line, the Gmail call and its outcome. Returns the Gmail id."""
     cfg = load_config()
-    take_send_slots(counts_external)
+    if not reserved:
+        take_send_slots(counts_external)
     try:
         log_event("attempt", rcpts, subject, **extra)
     except OSError as e:
@@ -1065,6 +1092,8 @@ def render_preview(meta, h):
         lines.append(f"Cc: {', '.join(meta['cc'])}")
     if meta.get("reply_to"):
         lines.append(f"Reply-To: {meta['reply_to']}")
+    if meta.get("peer"):
+        lines.append("Correspondent: Owner approval required")
     if meta.get("allow"):  # exactly what "Send + Allow To 7 Days" allows (drafts before it: no line)
         lines.append(f"{ALLOW_LABEL}: {', '.join(meta['allow'])}")
     lines.append(f"Subject: {meta['subject']}")
@@ -1091,7 +1120,7 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
-def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None):
+def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None, *, peers=()):
     """Freeze the message as a draft (root-only), log it, and show it to the owner in Telegram. choice: the
     agent's --from (bot|me), else the /sendas default."""
     trace("email.propose")
@@ -1103,6 +1132,11 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
         refuse_hidden(f"attachment name {a.name!r}", a.name)
     external = any(a not in allowlist for a in rcpts + cc)
     headers = mail_headers(rcpts, cc, allowlist, external)
+    if peers:
+        # Replies must go to the mailbox ra-mail watches, including when using the owner's From alias.
+        headers["reply_to"] = load_settings().get("bot_address")
+        if not headers["reply_to"]:
+            raise Refused("register the bot's Gmail address before proposing mail to a correspondent")
     # Frozen: an explicit From (when known) in the bytes, the mode in the hash.
     mode, addr = chosen_sender(choice) if choice else sender(external)
     how = "agent" if choice else "default"
@@ -1121,12 +1155,14 @@ def propose_draft(rcpts, cc, allowlist, subject, body, html, attach, choice=None
             did = secrets.token_hex(6)
             if not any(n.startswith(did + ".") for n in os.listdir(d)):
                 break
-        meta = {"v": 3, "id": did, "created": now, "expires": now + DRAFT_TTL, "to": rcpts,
+        meta = {"v": 3, "id": did, "created": now, "expires": now + (PEER_DRAFT_TTL if peers else DRAFT_TTL), "to": rcpts,
                 "cc": list(headers["cc"]), "reply_to": headers["reply_to"],
                 "sender": mode, "sender_choice": how, "from": addr, "subject": subject, "html": bool(html), "body": body,
                 "attachments": [a.record() for a in attachments], "external": external,
-                "allow": temp_allow_candidates(rcpts, allowlist),
+                "allow": [] if peers else temp_allow_candidates(rcpts, allowlist),
                 "eml_sha256": hashlib.sha256(raw).hexdigest(), "eml_size": len(raw)}
+        if peers:
+            meta["peer"] = True
         chat = approval.request_chat()
         if chat is not None:
             meta["chat"] = chat  # where the owner asked: the proposal and its outcome go there (Lambda checks)
@@ -1175,19 +1211,7 @@ SENDAS_SHAPE = {"v": lambda v: v == 1, "act": "set_from".__eq__, "mode": SENDAS_
 def check_sendas_token(token, key, now):
     """The Lambda's signed /sendas tap (draft approvals: approval.check_token in SIGNING_DOMAIN): well-formed,
     authentic, not expired, and issued no later than now (iat orders taps)."""
-    if not (isinstance(token, dict) and set(token) == set(SENDAS_SHAPE) and all(
-            (isinstance(token[k], str) or k in ("v", "exp", "iat")) and ok(token[k]) for k, ok in SENDAS_SHAPE.items())):
-        raise Refused("not a well-formed /sendas tap")
-    want = hmac.new(key, sendas_signing_input(token), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(want, token["sig"]):
-        raise Refused("the /sendas tap's signature is wrong (not from the owner's Telegram tap)")
-    if token["exp"] <= now:
-        raise Refused("the /sendas tap expired; send /sendas again")
-    if token["exp"] > now + approval.APPROVAL_TTL + 300:
-        raise Refused("the /sendas tap's expiry is too far ahead")
-    if token["iat"] > now + 300 or token["exp"] - token["iat"] != approval.APPROVAL_TTL:
-        raise Refused("the /sendas tap's times don't add up")
-    return token
+    return approval.check_signed_command(token, key, now, SENDAS_SHAPE, sendas_signing_input, "/sendas", "/sendas tap")
 
 
 NO_ALIAS = ("no alias is registered, so there's no 'Me' address to send from. Set up Gmail 'Send mail as' "
@@ -1224,7 +1248,45 @@ def apply_sendas(token, now=None):
     return text
 
 
-def take_draft(token, now):
+class PeerBudget(Refused):
+    def __init__(self, name, limit):
+        super().__init__(f"{name} reached the limit of {limit} sends in 24 hours. The draft stays pending.")
+        self.name = name
+
+
+# Per-correspondent state files: send counters and budget-notice marks live under distinct prefixes, so no
+# peer name (correspondents.NAME) can make one's file another's (e.g. peers "muse" and "notice-muse").
+PEER_SEND_STATE, PEER_NOTICE_STATE = "email-peer-send-", "email-peer-notice-"
+
+
+def peer_send_bucket(entry):
+    return RateLimit(PEER_SEND_STATE + entry.name, entry.send["daily_outbound"], "correspondent emails")
+
+
+def peer_notice_bucket(name):
+    return RateLimit(PEER_NOTICE_STATE + name, 1)
+
+
+def reserve_peer_send(meta, registry, peers, now):
+    """Reserve all applicable buckets before consuming a signed draft."""
+    recipients = meta["to"] + meta["cc"]
+    allowed = effective_allowlist(registry)
+    owner = allowed[0] if allowed else None
+    if owner not in recipients:
+        raise Refused("the owner copy changed; ask the agent to propose the email again")
+    ordinary = [addr for addr in recipients if addr != owner and not registry.is_peer_address(addr)]
+    buckets = [(e, peer_send_bucket(e)) for e in peers if e.send["daily_outbound"] is not None]
+    for entry, bucket in buckets:
+        if len(bucket.recent(now)) >= entry.send["daily_outbound"]:
+            raise PeerBudget(entry.name, entry.send["daily_outbound"])
+    if ordinary:
+        take_send_slots(any(addr not in allowed for addr in ordinary), now)
+    # All peer reservations run under the email-pending lock in take_draft.
+    for _, bucket in buckets:
+        bucket.take(now)
+
+
+def take_draft(token, now, registry=None):
     """Under the lock: the pending draft the token names, unchanged and matching what the owner saw,
     used up (renamed to <id>.used.json) before anything is sent. Returns (meta, raw bytes)."""
     did = token["id"]
@@ -1252,6 +1314,21 @@ def take_draft(token, now):
                 raw = f.read()
             if hashlib.sha256(raw).hexdigest() != meta["eml_sha256"]:
                 raise Refused(f"draft {did}'s message bytes changed")
+        if token["a"] != "discard" and registry is not None:
+            peers = peer_recipients(registry, meta["to"] + meta.get("cc", []))
+            if peers:
+                if token["a"] == "allow":
+                    raise Refused("correspondents require Send approval each time; ask for a new draft")
+                if not meta.get("peer"):
+                    raise Refused("the recipient became a correspondent; ask the agent to propose the email again")
+                paused = peer_pauses()
+                thread = correspondents.thread_id(meta["subject"]) if any(
+                    e.receive["subject_id"] == "ra" for e in peers) else None
+                if thread in paused or correspondents.trips(SECRETS_DIR, thread, now) > correspondents.LOOP_TRIPS:
+                    raise Refused(f"thread {thread} is paused. Resume it before tapping Send.")
+                reserve_peer_send(meta, registry, peers, now)
+            elif registry.owner and registry.owner.address not in meta["to"] + meta.get("cc", []):
+                raise Refused("the owner copy changed; ask the agent to propose the email again")
         used = dict(meta, used={"action": token["a"], "by": token["u"], "at": int(now)})
         used.pop("body", None)
         write_private(draft_file(did, "used.json"), json.dumps(used, ensure_ascii=False))
@@ -1267,7 +1344,34 @@ def apply_approval(token, now=None):
     token = approval.check_token(token, load_approval_key(), now, SIGNING_DOMAIN, ACTIONS,
                                  again="ask the agent to propose the email again")
     trace(draft_id=token.get("id"))
-    meta, h, raw = take_draft(token, now)
+    with Lock("mail-peers"):
+        return send_approved(token, now)
+
+
+def peer_pauses():
+    p = path("mail-peers.json")
+    return json.loads(read_private(p)).get("paused", {}) if os.path.lexists(p) else {}
+
+
+def pause_after_send(thread, count, now):
+    if count <= correspondents.LOOP_TRIPS:
+        return ""
+    p = path("mail-peers.json")
+    status = json.loads(read_private(p)) if os.path.lexists(p) else {}
+    paused = status.setdefault("paused", {})
+    if thread in paused:
+        return ""
+    paused[thread] = now
+    write_private(p, json.dumps(status, sort_keys=True))
+    activity.record("peer", "pause", "done", thread, "system", details={"trips": count}, tool="ra-email")
+    trace(loop_paused=True)
+    return f"\n⏳ Thread {thread} paused. Send /peer resume {thread}."
+
+
+def send_approved(token, now):
+    registry = mail_registry() if token["a"] != "discard" else None
+    meta, h, raw = take_draft(token, now, registry)
+    peers = peer_recipients(registry, meta["to"] + meta.get("cc", [])) if registry else []
     rcpts, subject, did = meta["to"], meta["subject"], meta["id"]
     trace("email.discard" if token["a"] == "discard" else "email.send", via="telegram_approval",
           recipients=len(rcpts), recipient_domains=trace_domains(rcpts), external=int(bool(meta.get("external"))),
@@ -1282,12 +1386,25 @@ def apply_approval(token, now=None):
              "eml_sha256": meta["eml_sha256"]}
     if meta.get("attachments"):
         extra["attachments"] = meta["attachments"]
-    msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
+    if peers:
+        trace(peer_count=len(peers))
+        msg_id = deliver(raw, rcpts, subject, meta["external"], reserved=True, **extra)
+        thread = correspondents.thread_id(subject) if any(e.receive["subject_id"] == "ra" for e in peers) else None
+        try:
+            count = correspondents.record_trip(SECRETS_DIR, thread, "out", now, msg_id)
+            trace(round_trips=count)
+            warning = pause_after_send(thread, count, now)
+        except (OSError, Failed):
+            trace(loop_record_failed=True)
+            warning = "\n⚠️ The email was sent. The round-trip record could not be saved."
+    else:
+        msg_id = deliver(raw, rcpts, subject, meta["external"], **extra)
+        warning = ""
     text = (f"✅ Email sent\nDraft: {did}\nTo: {', '.join(rcpts)}\n" + (f"Cc: {', '.join(meta['cc'])}\n" if meta["cc"] else "")
             + f"Subject: {subject}\nGmail ID: {msg_id}")
     if token["a"] == "allow":
         try:  # it's sent: whatever happens here must not read as "not sent"
-            allowlist = load_allowlist()
+            allowlist = effective_allowlist(registry)
             # Only the To addresses the preview named (drafts before that line: their To), never Cc.
             add = temp_allow_candidates(meta.get("allow", rcpts), allowlist)
             until = now + TEMP_ALLOW_DAYS * 86400
@@ -1300,13 +1417,14 @@ def apply_approval(token, now=None):
                 text += f"\nAllowed until {utc(until)}: {', '.join(add)}"
         except (OSError, ValueError, Refused, Failed) as e:
             text += f"\n⚠️ Couldn't allow the recipients for {TEMP_ALLOW_DAYS} days: {e}"
-    return text
+    return text + warning
 
 
 def cmd_approval(stdin):
     """--approval: token JSON on stdin. Tells the owner the outcome in Telegram and prints one JSON line
     {"text", "ok", "notified"} for the chat bridge (it sends the text itself if notified is false)."""
     code, failed, did, chat = 0, "❌ Email not sent", None, None
+    show = True
     trace("email.approval")
     try:
         try:
@@ -1324,6 +1442,16 @@ def cmd_approval(stdin):
     except (ValueError, KeyError, TypeError, OSError) as e:  # e.g. a damaged draft file
         code, text = 1, f"{failed}\nReason: internal error ({e.__class__.__name__}: {e})"
         trace(reason="internal")
+    except PeerBudget as e:
+        code, text = 3, f"⏳ Mail budget reached\nReason: {e}"
+        now = int(time.time())
+        with Lock("email-pending"):
+            notices = peer_notice_bucket(e.name)
+            show = not notices.recent(now)
+            if show:
+                notices.take(now)
+        trace("email.send", outcome="refused", reason="peer_budget", draft_id=did)
+        outcome("approval-refused", [], "", reason="peer_budget", draft=did)
     except Refused as e:
         code, text = 3, f"{failed}\nReason: {e}"
         trace(reason=trace_reason(e))
@@ -1336,7 +1464,8 @@ def cmd_approval(stdin):
         trace(reason=trace_reason(e))
     notified = True
     try:
-        invoke_bot({"email_notice": approval.with_chat({"text": text}, chat)})
+        if show:
+            invoke_bot({"email_notice": approval.with_chat({"text": text}, chat)})
     except (Failed, Refused):  # not reached, or the bot refused it
         notified = False
     print(json.dumps({"text": text, "ok": code == 0, "notified": notified}, ensure_ascii=False))
@@ -1613,11 +1742,14 @@ def cmd_setup(ask=input, ask_secret=getpass.getpass, say=print):
 def cmd_add(addr):
     need_owner("--add-recipient")
     a = clean_address(addr)
-    allow = load_allowlist()
-    drop_temporary(a)  # permanent now
-    if a in allow:
-        return f"{a} is already allowed."
-    save_allowlist(allow + [a])
+    with Lock("mail-peers"):
+        if mail_registry().is_peer_address(a):
+            raise Refused("correspondents require approval each time")
+        allow = load_allowlist()
+        drop_temporary(a)  # permanent now
+        if a in allow:
+            return f"{a} is already allowed."
+        save_allowlist(allow + [a])
     return f"Added {a}. Allowlist: {', '.join(allow + [a])}"
 
 
@@ -1633,9 +1765,10 @@ def drop_temporary(a):
 
 
 def list_recipients():
-    allow = load_allowlist()
+    reg = mail_registry()
+    allow = effective_allowlist(reg)
     with Lock("email-pending"):
-        temp = housekeeping()
+        temp = {address: expiry for address, expiry in housekeeping().items() if not reg.is_peer_address(address)}
     lines = list(allow) or ["(allowlist is empty)"]
     lines += [f"{a}  (temporary, until {utc(t)})" for a, t in sorted(temp.items()) if a not in allow]
     if load_settings().get("alias"):

@@ -336,6 +336,7 @@ CALLBACKS = {
     "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
     "email": (callback_handler("email_approval", "handle_callback"), "email"),
+    "peer": (callback_handler("email_approval", "handle_peer_callback"), "peer"),
     "sendas": (callback_handler("email_approval", "handle_sendas_callback"), "sendas"),
     "drive": (callback_handler("email_approval", "handle_drive_callback"), "drive"),
     "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
@@ -398,9 +399,11 @@ def handle_telegram(event, headers):
         return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
     where, run = COMMANDS.get(command_name(text), (None, None))
     if where == LAMBDA:
+        if run is cmd_peer:
+            return run(text, chat_id, user_id, msg.get("date"), update.get("update_id"))
         return run(text, chat_id, user_id)
     if where == BRIDGE:
-        return forward_command(chat_id, user_id, msg, text)
+        return forward_command(chat_id, user_id, msg, text, update.get("update_id"))
     if where == BRIDGE_IF_UP:
         return host_report(chat_id, user_id, msg, text)
     return telegram_reply(chat_id, UNKNOWN)
@@ -509,6 +512,11 @@ def cmd_bill(text, chat_id, user_id):
     return telegram_reply(chat_id, bill.report())
 
 
+def cmd_peer(text, chat_id, user_id, date, update_id):
+    import email_approval
+    return email_approval.cmd_peer(text, chat_id, user_id, date, update_id)
+
+
 def cmd_sendas(text, chat_id, user_id):
     import email_approval
     return email_approval.cmd_sendas(text, chat_id, user_id)
@@ -546,10 +554,11 @@ COMMANDS = {
     "deploy": (LAMBDA, cmd_deploy),
     "bill": (LAMBDA, cmd_bill),
     "sendas": (LAMBDA, cmd_sendas),
+    "peer": (LAMBDA, cmd_peer),
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
-    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "overview"),
+    **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
                     (BRIDGE, None)),
     **dict.fromkeys(("host", "usage"), (BRIDGE_IF_UP, None)),
 }
@@ -622,11 +631,11 @@ def origin_name(origin):
             or (origin.get("chat") or origin.get("sender_chat") or {}).get("title"))
 
 
-def forward_to_chat(chat_id, user_id, msg, text, file=None):
+def forward_to_chat(chat_id, user_id, msg, text, file=None, **extra):
     """Queue a chat message (and/or a file's metadata) for the host's bridge; wake the host if it's down."""
     if not CHAT_QUEUE_URL:
         return telegram_reply(chat_id, HELP)
-    body = chat_body(chat_id, user_id, msg, text)
+    body = chat_body(chat_id, user_id, msg, text, **extra)
     if file:
         body["file"] = file
         if msg.get("media_group_id"):  # one photo of an album: the bridge merges them into one turn
@@ -672,20 +681,31 @@ def bridge_command_event(text, msg):
         chat = (msg.get("chat") or {}).get("id")
         return ("devchat", "started", None, "dev chat here" if word == "here" else "dev chat off",
                 {"set": word, "chat": str(chat) if chat is not None else None})
+    if name == "mailchat" and len(words) == 1 and words[0].lower() in ("here", "off"):
+        return "mailchat", "started", None, "", {"set": words[0].lower()}
     if name == "overview" and words and words[0].lower() in ("on", "off"):
         word = words[0].lower()
         return "overview", "started", None, f"pinned overview {word}", {"set": word}
     return None
 
 
-def forward_command(chat_id, user_id, msg, text):
-    """A BRIDGE command: queued like chat (forward_to_chat), recorded once the queue has it (failed if not)."""
+def forward_command(chat_id, user_id, msg, text, update_id=None):
+    """Queue a bridge command and record changes when queued. /mailchat carries Telegram's update id: the
+    bridge orders routing changes by (date, update id), as /peer does."""
+    extra = {}
+    if command_name(text) == "mailchat":
+        from email_approval import is_owner
+        if not is_owner(user_id):
+            activity.record("chat", "mailchat", "refused", actor=who(user_id), details={"reason": "not_owner"})
+            return telegram_reply(chat_id, notice("⛔ Owner only"))
+        if type(update_id) is int:
+            extra["update_id"] = update_id
     event = bridge_command_event(text, msg)
     if not event or not CHAT_QUEUE_URL:
-        return forward_to_chat(chat_id, user_id, msg, text)
+        return forward_to_chat(chat_id, user_id, msg, text, **extra)
     action, outcome, rid, subject, details = event
     try:
-        reply = forward_to_chat(chat_id, user_id, msg, text)
+        reply = forward_to_chat(chat_id, user_id, msg, text, **extra)
     except Exception as e:
         activity.record("chat", action, "failed", rid, who(user_id), subject,
                         dict(details, reason=e.__class__.__name__))

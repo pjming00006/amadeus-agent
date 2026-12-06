@@ -78,6 +78,7 @@ import unicodedata
 
 import activity
 import handler as h
+from peer_keyboard import PEER_BUTTONS
 from tgfmt import BUTTON, notice
 
 KEY_NAME = "email-approval-key"
@@ -153,6 +154,12 @@ def homeline_signing_input(t):
 
 def sign_homeline(key, token):
     return hmac.new(key, homeline_signing_input(token), hashlib.sha256).hexdigest()
+
+
+def sign_peer(key, token):
+    signed = "\n".join(["ra-mail-peer/v1", token["id"], token["h"], token["a"], str(token["exp"]),
+                        token["p"], token["u"]]).encode()
+    return hmac.new(key, signed, hashlib.sha256).hexdigest()
 
 
 def sendas_signing_input(t):
@@ -319,7 +326,10 @@ def handle_callback(cq, headers, kind="email"):
     action, rid = (k["actions"][m[1]], m[2]) if m else ("approve", None)
 
     def record(outcome, reason=None):
-        activity.record(kind, action, outcome, rid, h.who(user_id), "", {"reason": reason})
+        details = {"reason": reason}
+        if kind == "peer":
+            details["tap"] = True
+        activity.record(kind, action, outcome, rid, h.who(user_id), "", details)
 
     if not h.same(headers.get("x-telegram-bot-api-secret-token"), webhook_secret_now()):
         print(f"{kind} callback with a stale or wrong webhook secret")
@@ -353,7 +363,54 @@ def handle_callback(cq, headers, kind="email"):
     token["sig"] = k["sign"](key, token)
     print(f"{kind} request {m[2]}: {action} approved by {user_id}")
     # The host also uses each request up once.
+    if kind == "peer" or (kind == "email" and "Correspondent: Owner approval required" in text.splitlines()):
+        # A paused card or rate-limited draft can be tried again. Root consumes successful taps once.
+        note = h.queue_for_bridge(h.chat_body(chat_id, user_id, msg, "", keep_approval=True, **{k["queue"]: token}))
+        if note:
+            h.telegram_send(chat_id, note)
+        return answer(cq, "Checking the draft…" if kind == "email" and action == "send" else k["results"][action])
     return queue_signed(cq, chat_id, user_id, msg, k["queue"], token, k["results"][action])
+
+
+def handle_peer_callback(cq, headers):
+    return handle_callback(cq, headers, "peer")
+
+
+def cmd_peer(text, chat_id, user_id, date, update_id):
+    """Queue a status request or sign a change from the owner."""
+    if not is_owner(user_id):
+        activity.record("peer", "command", "refused", actor=h.who(user_id), details={"reason": "not_owner"})
+        return h.telegram_reply(chat_id, notice("⛔ Owner only"))
+    words = text.lower().split()[1:]
+    op = words[0] if words else "status"
+    if op == "status" and len(words) <= 1:
+        body = {"peer_status": True}
+    elif (op in ("off", "on", "resume") and len(words) == 2
+          and re.fullmatch(r"[a-z0-9#-]{1,24}", words[1])):
+        if type(date) is not int or date < 0 or type(update_id) is not int or update_id < 0:
+            activity.record("peer", op, "refused", actor=h.who(user_id), details={"reason": "missing_update"})
+            return h.telegram_reply(chat_id, notice("❌ Mail request failed", "Send the command again."))
+        key = approval_key()
+        if not key:
+            activity.record("peer", op, "failed", actor=h.who(user_id), details={"reason": "no_key"})
+            return h.telegram_reply(chat_id, notice("❌ Approvals unavailable", "Run make email-approval-key."))
+        now = int(time.time())
+        token = {"v": 2, "act": "peer", "op": op, "arg": words[1], "n": secrets.token_hex(16),
+                 "order": f"{date}:{update_id}", "iat": now, "exp": now + APPROVAL_TTL, "u": user_id}
+        signed = "\n".join(["ra-mail-peer-switch/v2", "peer", op, words[1], token["n"], token["order"],
+                            str(now), str(token["exp"]), user_id]).encode()
+        token["sig"] = hmac.new(key, signed, hashlib.sha256).hexdigest()
+        body = {"peer_approval": token}
+    else:
+        return h.telegram_reply(chat_id, notice("❓ Unknown /peer option",
+                                "Use /peer status, /peer off NAME|all, /peer on NAME or /peer resume RA-123."))
+    try:
+        note = h.queue_for_bridge(h.chat_body(chat_id, user_id, {}, "", **body))
+    except Exception as e:  # noqa: BLE001
+        activity.record("peer", op, "failed", actor=h.who(user_id), details={"reason": e.__class__.__name__})
+        return h.telegram_reply(chat_id, notice("❌ Mail request failed"))
+    activity.record("peer", op, "started", actor=h.who(user_id))
+    return h.telegram_reply(chat_id, note or notice("⏳ Mail request queued"))
 
 
 def handle_drive_callback(cq, headers):
@@ -373,6 +430,11 @@ def handle_homeline_callback(cq, headers):
 
 
 KINDS = {
+    "peer": {"re": re.compile(r"peer:([phi]):([0-9a-f]{12}):([0-9a-f]{32})"),
+             "actions": {"p": "process", "h": "hold", "i": "ignore"}, "sign": sign_peer,
+             "queue": "peer_approval", "buttons": PEER_BUTTONS,
+             "results": {"process": "Processing…", "hold": "Keeping for later…", "ignore": "Ignoring…"},
+             "not_preview": "This message can't approve processing an email."},
     "email": {"re": CALLBACK_RE, "actions": ACTIONS, "sign": sign, "queue": "email_approval",
               # "a" allows the To addresses only, the ones the preview lists (ra-email; never Cc).
               "buttons": [[("s", BUTTON["send"]), ("d", BUTTON["discard"])], [("a", "Send + Allow To 7 Days")]],

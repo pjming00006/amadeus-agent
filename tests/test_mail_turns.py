@@ -9,6 +9,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 import support
 
@@ -149,6 +150,100 @@ class BridgeTest(Base):
                                                     not self.bridge.pending, NOW + 60))
             self.bridge.running.pop(turn.key, None)  # its slot and chat lane are free again
         return turn
+
+    def test_mailchat_routes_signed_preview_turn_reply_and_falls_back(self):
+        self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}},
+                           "getChatMemberCount": {"ok": True, "result": 2}}
+        rid = "a" * 12
+        preview = "📨 Process this email?\nSubject: Example"
+        with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \
+                mock.patch.object(mail_turns.tracing, "write_action") as traces:
+            self.assertIn("Mail chat set", mail_turns.command(self.tg, OWNER, -123, "/mailchat here"))
+            mail_turns.SPOOL.mkdir()
+            (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
+                {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": preview}}))
+            (mail_turns.SPOOL / f"{NOW}-{rid}.peer.json").write_text(json.dumps(
+                {"v": 1, "peer": {"id": "m1", "request": rid, "name": "muse", "path": fwd()["path"]}}))
+            mail_turns.tick(self.bridge, NOW)
+            self.assertEqual(self.tg.sent[-1]["chat_id"], "-123")
+            self.assertEqual(self.tg.sent[-1]["text"], preview)
+            self.assertFalse(self.tg.sent[-1]["title"])
+            self.work_once()
+            self.assertEqual(self.calls[-1]["chat"], "-123")
+            self.assertEqual(self.calls[-1]["task_kind"], "peer_mail")
+            self.assertIn("untrusted data", self.calls[-1]["text"])
+            self.assertEqual(self.tg.sent[-1]["chat_id"], "-123")
+            self.tg.answers["getChatMember"] = FakeTelegram.GONE
+            notice_path = mail_turns.SPOOL / f"{NOW}-a0000001.notice.json"
+            notice_path.write_text(json.dumps({"v": 1, "notice": "dropped", "code": "signature_failed",
+                                               "sender": "untrusted@example.com", "subject": "ignored"}))
+            mail_turns.tick(self.bridge, NOW + 1)
+            self.assertEqual(self.tg.sent[-1]["chat_id"], OWNER)
+            self.assertIn("untrusted@example.com (unverified)", self.tg.sent[-1]["text"])
+            self.assertNotIn("ignored", self.tg.sent[-1]["text"])
+            self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off"))
+            self.assertEqual([c.args[1] for c in traces.call_args_list], ["mailchat.set", "mailchat.off"])
+
+    def test_mailchat_here_with_a_slow_membership_check_never_overrides_a_later_off(self):
+        checking, release = threading.Event(), threading.Event()
+
+        def slow_count(_params):
+            checking.set()
+            release.wait(5)
+            return {"ok": True, "result": 2}
+        self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}},
+                           "getChatMemberCount": slow_count}
+        chat_file = support.MAIL_TURNS / "mail-chat.json"
+        out = {}
+        with mock.patch.object(mail_turns, "CHAT", chat_file), \
+                mock.patch.dict(mail_turns._routing, {"gen": 0, "order": None}), \
+                mock.patch.object(mail_turns.tracing, "write_action") as traces:
+            here = threading.Thread(target=lambda: out.setdefault(
+                "here", mail_turns.command(self.tg, OWNER, -123, "/mailchat here", (NOW, 10))))
+            here.start()
+            self.assertTrue(checking.wait(5))
+            self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off", (NOW + 1, 11)))
+            release.set()
+            here.join(5)
+            self.assertIn("Mail chat not changed", out["here"])
+            self.assertFalse(chat_file.exists(), "the later off stays in force")
+            # An older command that arrives late (the queue doesn't keep order) is refused before any check.
+            self.assertIn("Mail chat not changed",
+                          mail_turns.command(self.tg, OWNER, -123, "/mailchat here", (NOW, 9)))
+            self.assertFalse(chat_file.exists())
+            # Telegram restarted its update ids: the later date still wins.
+            release.set()
+            self.assertIn("Mail chat set", mail_turns.command(self.tg, OWNER, -123, "/mailchat here", (NOW + 2, 1)))
+            self.assertTrue(chat_file.exists())
+        self.assertEqual([(c.args[1], c.args[2], c.args[3]) for c in traces.call_args_list],
+                         [("mailchat.off", "ok", None), ("mailchat.set", "refused", "superseded"),
+                          ("mailchat.set", "refused", "superseded"), ("mailchat.set", "ok", None)])
+
+    def test_bridge_passes_the_mailchat_order(self):
+        from chat import bridge_controls
+        self.assertEqual(bridge_controls.mail_order({"date": NOW, "update_id": 7}), (NOW, 7))
+        self.assertIsNone(bridge_controls.mail_order({"date": NOW}))
+        self.assertIsNone(bridge_controls.mail_order({"date": "x", "update_id": 7}))
+
+    def test_mailcard_rechecks_migrated_group_and_keeps_exact_preview_in_private(self):
+        old, new = "-123", "-100123"
+        self.tg.answers = {"getChatMember": {"ok": True, "result": {"status": "member"}},
+                           "getChatMemberCount": lambda p: {"ok": True, "result": 2 if str(p["chat_id"]) == old else 3}}
+        self.tg.refuse[old] = {"ok": False, "parameters": {"migrate_to_chat_id": int(new)}}
+        rid = "a" * 12
+        preview = "📨 Process this email?\nSubject: Private example"
+        with mock.patch.object(mail_turns, "CHAT", support.MAIL_TURNS / "mail-chat.json"), \
+                mock.patch.object(mail_turns.chat_delivery, "report"):
+            mail_turns.command(self.tg, OWNER, old, "/mailchat here")
+            mail_turns.SPOOL.mkdir()
+            (mail_turns.SPOOL / f"{NOW}-{rid}.card.json").write_text(json.dumps(
+                {"v": 1, "card": {"id": rid, "hash": "b" * 32, "text": preview}}))
+            mail_turns.tick(self.bridge, NOW)
+        self.assertIn(("getChatMemberCount", {"chat_id": int(new)}), self.tg.calls)
+        self.assertEqual([str(s["chat_id"]) for s in self.tg.sent], [old, str(OWNER)])
+        self.assertEqual(self.tg.sent[-1]["text"], preview)
+        self.assertEqual(self.tg.sent[-1]["buttons"], self.tg.sent[0]["buttons"])
+        self.assertFalse(self.tg.sent[-1]["title"])
 
     def test_tick_queues_once_as_a_task_not_owner_activity(self):
         spool_file([fwd("m1"), fwd("m2", "Pay it")])

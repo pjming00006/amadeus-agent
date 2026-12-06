@@ -243,7 +243,7 @@ flowchart LR
   "running total on a resumed thread" caveat above still applies). `stg_actions` is `actions/` plus the
   agent's action events in `turns/`. Its `writer` comes from the directory, never from the event, and `turns/`
   contributes only actions whose family is on an explicit list of agent families (`agent_action_families()`
-  in `macros/action_families.sql`: `tg`, `tasks`, `chats`, `devchat`, `overview`, `chat`, `bridge`, `elsewhere`,
+  in `macros/action_families.sql`: `tg`, `tasks`, `chats`, `devchat`, `mailchat`, `peer`, `overview`, `chat`, `bridge`, `elsewhere`,
   `decision`, `dev_job`, `pr_validate`, `pr_sync`, `git`, `site_ladder`; a test checks it against the code's `write_action`
   calls), so a line the agent writes there in a root tool's family (an `email.send`, a `turn.begin`, whatever
   its `writer` claims) counts nowhere: root action numbers come only from the root-owned `actions/`.
@@ -289,3 +289,14 @@ flowchart LR
   (`lib/common.sh warehouse_dir`), so a Codex chat or scheduled task can run the report.
 
 Nothing is scheduled by default; README, "Reading traces", shows how to have a weekly report sent.
+
+
+`mail.inbound` records the Gmail ID, rule, verification and match results, final action and
+applicable budget or loop state. `mail.card_process`, `mail.card_hold`, `mail.card_ignore`,
+and `mail.peer_off`, `mail.peer_on`, `mail.peer_resume` record signed taps and commands on
+the host. `peer.tap` records the Lambda’s result, including refusals before signing, from the
+activity event: the bridge takes the Lambda's push (no wake) or, if that push is lost, reads it
+from the activity log, and traces each tap once. `mailchat.set`, `mailchat.off` and `mailchat.status` record bridge commands
+(`superseded`: a newer `/mailchat` change came first).
+Email send traces include the peer count and round-trip count when applicable. These events
+carry no email subject, body or address.
