@@ -25,6 +25,7 @@ gateway_hooks.py, loaded inside LiteLLM's own venv.
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import re
@@ -55,6 +56,7 @@ EGRESS_UNIT = "ra-gateway-egress.service"
 USER = "ra-gateway"  # runs LiteLLM
 EGRESS_USER = "ra-gateway-egress"  # runs the egress proxy (in USER's group: reads egress.json, writes traces)
 AGENT_GROUP = "agent"
+DEFAULT_DAILY_USD = 2.0
 PORT = 39200  # LiteLLM on 127.0.0.1 (MCP servers use 39100-39199)
 EGRESS_PORT = 39201  # the egress proxy on 127.0.0.1
 BASE_URL = f"http://127.0.0.1:{PORT}/v1"
@@ -132,8 +134,8 @@ def load_models(root=RA_ROOT):
             raise GatewayError(f"{where}: base_url_setting is for self-hosted backends only, and they need it")
         cost = spec.get("cost_per_mtok", [0, 0])
         if (not isinstance(cost, list) or len(cost) != 2
-                or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and c >= 0 for c in cost)):
-            raise GatewayError(f"{where}: cost_per_mtok must be [input, output] USD per million tokens")
+                or not all(isinstance(c, (int, float)) and not isinstance(c, bool) and 0 <= c < math.inf for c in cost)):
+            raise GatewayError(f"{where}: cost_per_mtok must be finite [input, output] USD per million tokens")
         window = spec.get("context_window")
         if window is not None and (not isinstance(window, int) or isinstance(window, bool) or window < 1024):
             raise GatewayError(f"{where}: context_window must be a whole number of tokens (>= 1024)")
@@ -193,12 +195,26 @@ def resolve(models, settings, have):
                     error = error or f"agent_settings.{spec['base_url_setting']} {e}"
         if spec["key"] not in have:
             error = error or f"its key isn't set (make gateway-secret NAME={spec['key']})"
+        limit = daily_budget(spec["backend"], alias, settings)
+        if limit is not None and not any(spec["cost_per_mtok"]):
+            error = error or "hosted token rates aren't configured"
         # ip: the base URL's address alone, even while the alias waits for its key: the gateway unit's drop-in
         # (NO_PROXY, IPAddressAllow=) must already let the box through when the key arrives later.
         out[alias] = {"backend": spec["backend"], "model": model, "api_base": None if error else api_base,
                       "ip": ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error,
-                      "context_window": spec.get("context_window")}
+                      "context_window": spec.get("context_window"),
+                      "daily_budget_usd": limit}
     return out
+
+
+def daily_budget(backend, alias, settings):
+    if BACKENDS[backend].get("self_hosted"):
+        return None
+    try:
+        value = float(settings.get(f"model_gateway_daily_usd_{alias}", DEFAULT_DAILY_USD))
+    except (TypeError, ValueError):
+        return DEFAULT_DAILY_USD
+    return value if 0 <= value < math.inf else DEFAULT_DAILY_USD
 
 
 def litellm_config(resolved):
@@ -216,6 +232,8 @@ def litellm_config(resolved):
         "model_list": model_list,
         "litellm_settings": {
             "callbacks": ["gateway_hooks.logger"],
+            # Client logging options must not bypass budget settlement or model-call traces.
+            "global_disable_no_log_param": True,
             # Never keep prompt or completion text in LiteLLM's own logging paths or error messages.
             "turn_off_message_logging": True,
             "redact_messages_in_exceptions": True,
@@ -238,7 +256,8 @@ def litellm_config(resolved):
 
 def hooks_config(resolved):
     """CONF_DIR/aliases.json, read by gateway_hooks.py: what each alias costs and why it can't be used."""
-    return {"aliases": {alias: {"backend": a["backend"], "cost_per_mtok": a["cost"], "error": a["error"]}
+    return {"aliases": {alias: {"backend": a["backend"], "cost_per_mtok": a["cost"], "error": a["error"],
+                                "daily_budget_usd": a["daily_budget_usd"]}
                         for alias, a in resolved.items()}}
 
 
@@ -278,7 +297,7 @@ def client_doc(resolved, key):
 
 
 # The code each unit runs from the bundle: a change restarts the unit (its drop-in carries the hash).
-GATEWAY_CODE = ("lib/gateway/gateway_hooks.py", "lib/tracing/tracing.py")
+GATEWAY_CODE = ("lib/gateway/gateway_hooks.py", "lib/gateway/gateway_budget.py", "lib/tracing/tracing.py")
 EGRESS_CODE = ("lib/gateway/egress.py", "lib/sandbox_net.py", "lib/tracing/tracing.py")
 
 

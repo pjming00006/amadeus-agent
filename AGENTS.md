@@ -118,6 +118,7 @@ host/lib/chat/gpu_wake.py        before a turn of an agent whose provider_featur
 host/lib/chat/gpu_idle_notice.py the GPU box's idle-stop heads-up (bridge tick): last self-hosted model_call (traces/models)
                             + agent_settings.gpu_idle_stop_minutes -> one notice to the owner max(1, idle/5) min
                             before the box stops itself, once per idle period, only while ra-gpu says healthy
+host/lib/chat/gateway_budget_notice.py  private Telegram notice on the first hosted model budget refusal each day
 host/lib/chat/chat_idle.py       idle-conversation notice (chat_idle_notice_minutes): a line + button edited onto the
                             last reply (no notification; silent message as fallback) + its "New conversation" tap check
 host/lib/chat/bridge_controls.py Bridge mixin: slash commands (/new, /here, /where...), stay/idle buttons, idle_tick
@@ -179,7 +180,8 @@ host/gateway/               the model gateway (docs/architecture/model-gateway.m
 host/lib/gateway/           model_gateway.py (root: install from agentctl, config from agent_settings, root-only keys
                             via `make gateway-secret`, status/brief, client file for harnesses), gateway_hooks.py
                             (inside LiteLLM: client-key auth + routes, alias refusals, model_call trace events in
-                            traces/models/), egress.py (ra-gateway-egress: the hostname-allowlist proxy, sandbox_net);
+                            traces/models/), gateway_budget.py (private hosted-model spend ledger), egress.py
+                            (ra-gateway-egress: the hostname-allowlist proxy, sandbox_net);
                             units systemd/ra-gateway.service + ra-gateway-egress.service; off unless model_gateway=on
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with
                             SKILLS_DIR in provider.sh (agentctl install). The repo is the source of truth
