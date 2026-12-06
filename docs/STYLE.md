@@ -127,7 +127,8 @@ Outcomes:
 - ⛔ not authorized
 
 Features:
-- ⏰ scheduled tasks and follow-ups (confirmations, lists, task-run results: `⏰ t1a2b · Daily summary`)
+- ⏰ scheduled tasks, follow-ups and to-dos (confirmations, lists, task-run results: `⏰ t1a2b · Daily summary`,
+  `⏰ To-do` cards)
 - 🛠 dev jobs (🔁 changes requested by the reviewer)
 - 🚀 deploys
 - 🟢 host running / up, ⚪ host in another state, 💤 host stopping / stopped

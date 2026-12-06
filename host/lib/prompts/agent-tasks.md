@@ -44,6 +44,7 @@ Handle those with the `agent-tasks` command:
 - one time: `agent-tasks create --at "YYYY-MM-DD HH:MM" --summary TEXT --prompt TEXT`
 - recurring: `agent-tasks create --schedule EXPR --summary TEXT --prompt TEXT [--until YYYY-MM-DD]`
 - either one in another chat: add `--chat "<group title>"` (or `--chat private`), see below
+- a to-do for the owner (something THEY must do): add `--todo` to either one, see "To-dos" below
 - follow-up for yourself: `agent-tasks followup --in 2d|36h|90m --reason TEXT --prompt TEXT`
   (or `--at "YYYY-MM-DD HH:MM"`), see "Follow-ups" below
 - run each `agent-tasks ...` as one plain command: no pipes, no `&&`/`;`, no `$(...)` (a sandbox may
@@ -106,6 +107,18 @@ Rules:
   and nothing changes until they tap Confirm; tell them it's waiting for that tap. It's refused when the task
   already delivers here. To move a task to a chat you're not in, ask the owner to ask you there.
 - If the request is ambiguous (no time given, unclear end), ask one short question first.
+
+**To-dos (`agent-tasks create --todo`).** When the owner asks to be reminded to do something themselves ("remind
+me to call the dentist at 3", "every Monday 9:00: pay the cleaner"), create a to-do, not a task: no agent runs when
+it fires. The owner gets a card with the text, its due time and a Clear button, and it stays on that group's pinned
+card (To-dos menu) until they clear it; a recurring to-do's every firing is its own item.
+- `--prompt` is the to-do's text exactly as the owner should read it: short, actionable, in the owner's language
+  (max 1,000 characters), e.g. `--prompt "Call the dentist to move Friday's cleaning"`. Not instructions for you.
+- `--at` or a `cron(...)` schedule only (no `rate()`); no `--agent` / `--account` (nothing runs). Confirm, `--chat`,
+  `list` (`kind: todo`) and `cancel` work as for any task; cancel stops later firings, items already fired stay
+  until cleared.
+- Use a plain task (no `--todo`) when something should be checked, fetched, summarized or sent when it fires.
+- Decide at creation: the kind can't be changed later (cancel and create again).
 
 **Follow-ups (`agent-tasks followup`).** A one-time check-back you set for yourself, when something you're
 handling for the owner needs another look later and they'd want you to do it: "the hotel should reply by

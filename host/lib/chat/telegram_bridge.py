@@ -807,7 +807,7 @@ class Bridge(Controls, Workers):
             return
         cards = getattr(self, "group_cards", None)
         if kind := body.get("group_card_event"):
-            if cards and kind in ("observe", "membership", "migration", "tap"):
+            if cards and kind in ("observe", "membership", "migration", "tap", "todo_fire", "todo_clear"):
                 cards.submit(kind, body, receipt)
             else:
                 self.delete(receipt)
