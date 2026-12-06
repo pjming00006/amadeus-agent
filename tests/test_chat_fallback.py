@@ -125,6 +125,9 @@ class CodexParserTest(unittest.TestCase):
 RULE = 'prefix_rule(pattern=["sudo", ["ra-email", "ra-mail", "ra-drive", "ra-calendar", "ra-repo", "ra-app", "ra-github", "ra-homeline", "ra-gpu", "ra-sleep", "ra-turn"]], decision="allow")'
 # ra-sandbox (no sudo) runs outside codex's sandbox too: it is its own bwrap sandbox, which can't nest.
 SANDBOX_RULE = 'prefix_rule(pattern=["ra-sandbox"], decision="allow")'
+# agent-tasks / agent-dev / activity read root-owned state (turn records, activity log) that codex's user + PID
+# namespaces hide, and the first two run `sudo ra-turn sign`: outside the sandbox too, as one plain command.
+HOST_RULES = [f'prefix_rule(pattern=["{name}"], decision="allow")' for name in ("agent-tasks", "agent-dev", "activity")]
 
 
 @unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
@@ -149,7 +152,7 @@ class CodexRulesTest(unittest.TestCase):
         self.ensure()
         text = self.rules.read_text()
         rules = [line for line in text.splitlines() if line and not line.startswith("#")]
-        self.assertEqual(rules, [RULE, SANDBOX_RULE])
+        self.assertEqual(rules, [RULE, SANDBOX_RULE, *HOST_RULES])
         self.assertEqual(oct(self.rules.stat().st_mode & 0o777), "0o644")
         os.utime(self.rules, (1, 1))
         self.ensure()  # unchanged: not rewritten
@@ -171,9 +174,12 @@ class CodexRulesTest(unittest.TestCase):
         self.assertEqual(sorted(m.group(1).split()), sorted(json.loads(f"[{tools}]")))
 
     @unittest.skipUnless(shutil.which("codex"), "needs the codex CLI")
-    def test_codex_execpolicy_allows_plain_sudo_only(self):
+    def test_codex_execpolicy_allows_only_the_listed_commands(self):
         self.ensure()
-        for cmd, want in ((["sudo", "ra-mail", "list"], "allow"), (["sudo", "rm", "-rf", "/"], None)):
+        for cmd, want in ((["sudo", "ra-mail", "list"], "allow"), (["sudo", "rm", "-rf", "/"], None),
+                          (["agent-tasks", "create", "--at", "2026-12-07 09:00"], "allow"),
+                          (["agent-dev", "start", "--repo", "r"], "allow"), (["activity", "-n", "5"], "allow"),
+                          (["agentctl", "install"], None)):
             p = subprocess.run(["codex", "execpolicy", "check", "--rules", str(self.rules), *cmd],
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 0, p.stderr)

@@ -123,6 +123,15 @@ class TurnRecordsTest(unittest.TestCase):
                 with self.assertRaises(Failed):
                     turn.kind_of()
 
+    def test_user_namespace_is_told_apart(self):
+        # Codex's sandbox: a user namespace, where root's files show as uid 65534. It only explains a refusal.
+        with tempfile.TemporaryDirectory() as d:
+            (pathlib.Path(d) / "self").mkdir()
+            self.assertFalse(turn.in_user_namespace(d))  # no uid_map: not told
+            for text, want in (("         0          0 4294967295\n", False), ("      2000          0          1\n", True)):
+                (pathlib.Path(d) / "self/uid_map").write_text(text)
+                self.assertEqual(turn.in_user_namespace(d), want, text)
+
     def test_detached_children_in_the_service_cgroup(self):
         chat, rc = "/system.slice/remote-agent-chat.service", "/system.slice/remote-agent.service"
         fp = FakeProc({50: (1, 5, chat), 60: (50, 6, chat), 100: (50, 10, chat), 101: (100, 11, chat),
@@ -385,6 +394,39 @@ class AgentCliTest(unittest.TestCase):
         code, calls, out = self.run_tasks(["followup", "--in", "2d", "--reason", "r", "--prompt", "p"], "followup")
         self.assertEqual((code, calls), (1, []))
         self.assertIn("no chains", out)
+
+
+class SandboxedRefusalTest(unittest.TestCase):
+    """Records unreadable from inside a sandbox (Codex's user namespace): still refused, but said so."""
+
+    def unknown(self, tool, sandboxed):
+        return mock.patch.multiple(tool.turn_record, current=lambda pid=None: "unknown",
+                                   sandboxed=lambda: sandboxed)
+
+    def test_agent_tasks(self):
+        agent_tasks = support.load_tool("agent-tasks")
+        for sandboxed, want, reason in ((True, "inside a sandbox", "sandboxed"),
+                                        (False, "investigates a failed dev job", "read_only")):
+            traced = []
+            with self.subTest(sandboxed=sandboxed), self.unknown(agent_tasks, sandboxed), \
+                    mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                    mock.patch.object(agent_tasks, "trace", lambda *a, **k: traced.append(k.get("refused"))), \
+                    mock.patch.object(sys, "argv", ["agent-tasks", "followup", "--in", "2d", "--reason", "r",
+                                                    "--prompt", "p"]), \
+                    mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(agent_tasks.main(), 1)
+                self.assertIn(want, out.getvalue())
+                self.assertEqual(traced, [reason])
+
+    def test_agent_dev(self):
+        agent_dev = support.load_tool("agent-dev")
+        for sandboxed, want in ((True, "inside a sandbox"), (False, "investigates a failed job")):
+            with self.subTest(sandboxed=sandboxed), self.unknown(agent_dev, sandboxed), \
+                    mock.patch.dict(os.environ, ENV_WITHOUT_KIND, clear=True), \
+                    mock.patch.object(sys, "argv", ["agent-dev", "cancel", "abc123"]), \
+                    mock.patch.object(agent_dev.dj, "request_cancel", called), self.assertRaises(SystemExit) as cm:
+                agent_dev.main()
+            self.assertIn(want, str(cm.exception.code))
 
 
 class BridgeRecordsTest(unittest.TestCase):
