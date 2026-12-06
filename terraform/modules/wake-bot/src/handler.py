@@ -77,6 +77,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import urllib.error
 import urllib.request
@@ -104,7 +105,7 @@ HOST_LABEL = os.environ.get("HOST_LABEL", "agent host")
 IDLE_STOP_MINUTES = int(os.environ.get("IDLE_STOP_MINUTES", "0") or 0)
 CHAT_QUEUE_URL = os.environ.get("CHAT_QUEUE_URL", "")
 # The update types Telegram sends to the webhook (scripts/wake-setup.sh registers the same list; a test checks).
-ALLOWED_UPDATES = ["message", "callback_query", "message_reaction"]
+ALLOWED_UPDATES = ["message", "callback_query", "message_reaction", "my_chat_member"]
 
 ec2 = boto3.client("ec2")
 ssm = boto3.client("ssm")
@@ -312,6 +313,8 @@ def append_result(chat_id, msg, result, **extra):
 
 def chat_body(chat_id, user_id, msg, text, **extra):
     """An SQS body for the bridge about a Telegram message (or the message a button was under)."""
+    if group_chat(msg.get("chat")) and not msg.get("sender_chat"):
+        extra["group_interaction"] = True
     return {"chat_id": chat_id, "user_id": user_id, "text": text,
             "message_id": msg.get("message_id"), "date": msg.get("date"), **extra}
 
@@ -334,6 +337,7 @@ def callback_handler(module, name, with_headers=True):
 # it records its own activity events.
 CALLBACKS = {
     "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
+    "gcard": (callback_handler(None, "handle_group_card_callback", False), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
     "email": (callback_handler("email_approval", "handle_callback"), "email"),
     "peer": (callback_handler("email_approval", "handle_peer_callback"), "peer"),
@@ -354,7 +358,12 @@ def handle_callback_query(cq, headers):
     run, source = CALLBACKS.get(prefix, CALLBACKS["task"])
     activity.begin()
     try:
-        return run(cq, headers)
+        result = run(cq, headers)
+        if prefix != "gcard" and any(e["outcome"] in ("done", "started", "approved", "confirmed", "cancelled",
+                                                      "discarded", "noop", "sent") for e in activity.RECORDED):
+            user_id, msg, _ = callback_parts(cq)
+            observe_group(msg, user_id, date=int(time.time()))
+        return result
     finally:
         if not activity.RECORDED:
             activity.record(source, "tap", "noop", actor=who((cq.get("from") or {}).get("id", "")),
@@ -370,8 +379,12 @@ def handle_telegram(event, headers):
         return handle_callback_query(update["callback_query"], headers)
     if update.get("message_reaction"):
         return handle_reaction(update["message_reaction"])
+    if update.get("my_chat_member"):
+        return handle_bot_membership(update["my_chat_member"], update.get("update_id"))
     msg = update.get("message") or {}
     if msg.get("migrate_to_chat_id") or msg.get("migrate_from_chat_id"):
+        if not forward_group_migration(msg, update.get("update_id")):
+            return http(503, "try again")
         import tasks  # a group became a supergroup: its tasks follow (getChat confirms it first)
         tasks.chat_migrated(msg)
         return http(200, "ok")
@@ -388,29 +401,131 @@ def handle_telegram(event, headers):
         print(f"rejected telegram user {user_id}")
         return telegram_reply(chat_id, notice("⛔ Not authorized", ("Your Telegram user ID", user_id)))
 
+    update_id = update.get("update_id")
+    group_order = {"update_id": update_id} if group_chat(msg.get("chat")) else {}
     if file:
         if (file.get("size") or 0) > TG_DOWNLOAD_LIMIT:
             mb = file["size"] / (1024 * 1024)
             return telegram_reply(chat_id, notice("❌ File too big", ("Size", f"{mb:.1f} MB"),
                                                   ("Limit", f"{TG_DOWNLOAD_LIMIT // (1024 * 1024)} MB (bot downloads)"),
                                                   "Nothing was sent to the agent."))
-        return forward_to_chat(chat_id, user_id, msg, text, file)  # a caption is never a command
+        return forward_to_chat(chat_id, user_id, msg, text, file, **group_order)  # a caption is never a command
     if not text.startswith("/"):
-        return forward_to_chat(chat_id, user_id, msg, text)  # chat: the agent answers, in order
+        return forward_to_chat(chat_id, user_id, msg, text, **group_order)  # chat: the agent answers, in order
     where, run = COMMANDS.get(command_name(text), (None, None))
+    if where != BRIDGE:
+        observe_group(msg, user_id, update_id)
     if where == LAMBDA:
         if run is cmd_peer:
             return run(text, chat_id, user_id, msg.get("date"), update.get("update_id"))
         return run(text, chat_id, user_id)
     if where == BRIDGE:
-        return forward_command(chat_id, user_id, msg, text, update.get("update_id"))
+        return forward_command(chat_id, user_id, msg, text, update_id)
     if where == BRIDGE_IF_UP:
         return host_report(chat_id, user_id, msg, text)
     return telegram_reply(chat_id, UNKNOWN)
 
 
-REACTION_GROUPS = ("group", "supergroup")  # besides the owner's private chat; never "channel"
+GROUP_TYPES = ("group", "supergroup")
 REACTIONS_MAX = 5  # Telegram allows up to 3 per user (Premium); anything past this is dropped
+
+
+def group_id(cid):
+    return type(cid) is int and cid < 0
+
+
+def group_chat(chat):
+    return isinstance(chat, dict) and chat.get("type") in GROUP_TYPES and group_id(chat.get("id"))
+
+
+def queue_group_event(kind, body, **details):
+    """Activity and queue handoff share a trace ID. Lifecycle events never wake the host."""
+    from email_approval import is_owner
+    trace = "t_" + secrets.token_hex(8)
+    actor = "owner" if is_owner(body.get("user_id")) else "system"
+    body.update(group_card_event=kind, trace_id=trace)
+    try:
+        send_to_bridge(body)
+    except Exception as e:  # noqa: BLE001 (a verified lifecycle update can be retried by Telegram)
+        activity.record("chat", f"group_card_{kind}", "failed", actor=actor,
+                        details={"trace_id": trace, "reason": type(e).__name__, **details})
+        return False
+    activity.record("chat", f"group_card_{kind}", "started", actor=actor,
+                    details={"trace_id": trace, **details})
+    return True
+
+
+def observe_group(msg, user_id, update_id=None, date=None):
+    """Some commands and taps finish in the Lambda; pass their owner interaction on without waking."""
+    from email_approval import is_owner
+    chat = msg.get("chat")
+    if not CHAT_QUEUE_URL or not group_chat(chat) or msg.get("sender_chat") or not is_owner(user_id):
+        return
+    try:
+        send_to_bridge({"group_card_event": "observe", "chat_id": chat["id"], "user_id": user_id,
+                        "date": date if date is not None else msg.get("date"), "update_id": update_id})
+    except Exception as e:  # noqa: BLE001 (an optional refresh must not break an existing route)
+        print(f"group card: interaction not queued ({type(e).__name__})")
+
+
+def handle_bot_membership(change, update_id):
+    """Only my_chat_member from the secret-verified webhook can reach this route."""
+    from email_approval import is_owner
+    chat, actor = change.get("chat"), change.get("from") or {}
+    after, before = change.get("new_chat_member") or {}, change.get("old_chat_member") or {}
+    bot, old_bot = after.get("user") or {}, before.get("user") or {}
+    if (not CHAT_QUEUE_URL or not group_chat(chat) or type(update_id) is not int
+            or type(change.get("date")) is not int or bot.get("is_bot") is not True
+            or type(bot.get("id")) is not int or old_bot.get("id") != bot["id"]):
+        return http(200, "ok")
+    user_id = str(actor.get("id", ""))
+    status = after.get("status")
+    if status not in ("administrator", "member", "restricted", "left", "kicked"):
+        return http(200, "ok")
+    present = status not in ("left", "kicked") and (status != "restricted" or after.get("is_member") is True)
+    can_pin = status == "administrator" and after.get("can_pin_messages") is True
+    was_admin = before.get("status") == "administrator"
+    had_pin = was_admin and before.get("can_pin_messages") is True
+    permission_changed = before.get("status") in ("administrator", "member", "restricted") and had_pin != can_pin
+    if not is_owner(user_id) and present and not permission_changed:
+        return http(200, "ok")
+    queued = queue_group_event("membership", {"chat_id": chat["id"], "user_id": user_id, "present": present,
+                                               "date": change["date"], "update_id": update_id},
+                               present=present, can_pin=can_pin)
+    return http(200, "ok") if queued else http(503, "try again")
+
+
+def forward_group_migration(msg, update_id):
+    chat = msg.get("chat") or {}
+    if not CHAT_QUEUE_URL or not group_chat(chat):
+        return True
+    old, new = ((chat["id"], msg.get("migrate_to_chat_id")) if chat["type"] == "group" else
+                (msg.get("migrate_from_chat_id"), chat["id"]))
+    if not (group_id(old) and group_id(new) and old != new):
+        return True
+    return queue_group_event("migration", {"old": old, "new": new, "date": msg.get("date"),
+                                           "update_id": update_id}, migrated=True)
+
+
+def handle_group_card_callback(cq):
+    from email_approval import is_owner
+    user_id, msg, chat_id = callback_parts(cq)
+    data = cq.get("data") or ""
+    match = re.fullmatch(r"gcard:([a-f0-9]{12}):(conversations|usage|back|go(?::([a-f0-9]{1,16})))", data)
+    actor = "owner" if is_owner(user_id) else "system"
+    if (actor != "owner" or user_id not in ALLOWED_USER_IDS or not group_chat(msg.get("chat"))
+            or type(msg.get("message_id")) is not int or not msg.get("date") or not match):
+        activity.record("chat", "group_card_tap", "refused", actor=actor, details={"reason": "not_allowed"})
+        return answer_ok(cq, "Not allowed.")
+    if not CHAT_QUEUE_URL or instance()["State"]["Name"] != "running":
+        activity.record("chat", "group_card_tap", "refused", actor=actor, details={"reason": "host_unavailable"})
+        return answer_ok(cq, "Send /wake, then tap again.")
+    action = match[2].split(":", 1)[0]
+    body = {"chat_id": chat_id, "user_id": user_id, "message_id": msg["message_id"],
+            "event_date": int(time.time()), "revision": match[1], "action": action, "target": match[3]}
+    if not queue_group_event("tap", body, button=action):
+        return answer_ok(cq, "Could not reach the host. Tap again.")
+    return answer_ok(cq, "")
 
 
 def reaction_labels(reactions):
@@ -436,7 +551,7 @@ def handle_reaction(r):
     chat, user = r.get("chat") or {}, r.get("user") or {}
     user_id, mid, kind = str(user.get("id", "")), r.get("message_id"), chat.get("type")
     where_ok = (kind == "private" and str(chat.get("id")) == user_id) or (
-        kind in REACTION_GROUPS and isinstance(chat.get("id"), int) and chat["id"] < 0)
+        kind in GROUP_TYPES and isinstance(chat.get("id"), int) and chat["id"] < 0)
     if (not where_ok or user_id not in ALLOWED_USER_IDS or r.get("actor_chat")
             or not isinstance(mid, int) or not CHAT_QUEUE_URL):
         return http(200, "ok")
@@ -685,7 +800,11 @@ def bridge_command_event(text, msg):
         return "mailchat", "started", None, "", {"set": words[0].lower()}
     if name == "overview" and words and words[0].lower() in ("on", "off"):
         word = words[0].lower()
-        return "overview", "started", None, f"pinned overview {word}", {"set": word}
+        chat = msg.get("chat")
+        details = {"set": word}
+        if group_chat(chat):
+            details["chat"] = chat["id"]
+        return "overview", "started", None, f"pinned overview {word}", details
     return None
 
 
@@ -693,7 +812,14 @@ def forward_command(chat_id, user_id, msg, text, update_id=None):
     """Queue a bridge command and record changes when queued. /mailchat carries Telegram's update id: the
     bridge orders routing changes by (date, update id), as /peer does."""
     extra = {}
-    if command_name(text) == "mailchat":
+    name = command_name(text)
+    if name == "overview" and group_chat(msg.get("chat")):
+        from email_approval import is_owner
+        if not is_owner(user_id) or msg.get("sender_chat"):
+            activity.record("chat", "overview", "refused", actor=who(user_id), details={"reason": "not_owner"})
+            return telegram_reply(chat_id, notice("⛔ Owner only"))
+        extra["update_id"] = update_id
+    if name == "mailchat":
         from email_approval import is_owner
         if not is_owner(user_id):
             activity.record("chat", "mailchat", "refused", actor=who(user_id), details={"reason": "not_owner"})
@@ -706,6 +832,8 @@ def forward_command(chat_id, user_id, msg, text, update_id=None):
     if not event or not CHAT_QUEUE_URL:
         return forward_to_chat(chat_id, user_id, msg, text, **extra)
     action, outcome, rid, subject, details = event
+    if name == "overview" and group_chat(msg.get("chat")):
+        extra["trace_id"] = activity.new_trace_id()
     if extra.get("trace_id"):
         details["trace_id"] = extra["trace_id"]
     try:

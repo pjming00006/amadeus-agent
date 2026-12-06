@@ -188,7 +188,14 @@ def prune(chat, t=None):
     if len(msgs) > MSG_MAX:
         msgs = dict(sorted(msgs.items(), key=lambda kv: (kv[1][1], int(kv[0]) if kv[0].isdigit() else 0))[-MSG_MAX:])
     chat["msgs"] = msgs
-    keep = {v[0] for v in msgs.values()} | {(chat.get("switch") or {}).get("from")}
+    imported = chat.get("migrated_convs") or {}
+    if imported:
+        imported = {cid: expires for cid, expires in imported.items() if t < expires}
+        if imported:
+            chat["migrated_convs"] = imported
+        else:
+            chat.pop("migrated_convs", None)
+    keep = {v[0] for v in msgs.values()} | {(chat.get("switch") or {}).get("from")} | set(imported)
     if chat.get("convs"):
         chat["convs"] = {c: v for c, v in chat["convs"].items() if c in keep}
 
@@ -451,21 +458,23 @@ def short_title(conv):
     return text if len(text) <= SHORT_CHARS else text[:SHORT_CHARS].rstrip() + "…"
 
 
-def chats_report(chat, tz=None, default_agent=None):
-    """The /chats list. Remembers the numbering in chat["recent"]. -> (text, buttons)."""
+def chats_report(chat, tz=None, default_agent=None, *, menu=False):
+    """The recent list and buttons. Only /chats remembers the numbering and shows other agents."""
     convs = recent(chat)
-    chat["recent"] = [c["conv_id"] for c in convs]
+    if not menu:
+        chat["recent"] = [c["conv_id"] for c in convs]
     if not convs:
         return notice("💬 Recent conversations", "None yet: just send a message."), None
     cur, lines = chat.get("conv_id"), []
     for i, c in enumerate(convs, 1):
         who = label(c, default_agent)
         fields = [f"{i}. {short_title(c)}", stamp(c.get("last_active") or c.get("created"), tz)]
-        if who != (default_agent or who):
+        if not menu and who != (default_agent or who):
             fields.append(who)
         lines.append(" · ".join(fields) + (" ← current" if c["conv_id"] == cur else ""))
     buttons = [(str(i), f"chat:go:{c['conv_id']}") for i, c in enumerate(convs, 1)]
-    return notice("💬 Recent conversations", *lines, "Tap a number (or send /chats 2) to switch."), buttons
+    hint = "Tap a number to switch." if menu else "Tap a number (or send /chats 2) to switch."
+    return notice("💬 Recent conversations", *lines, hint), buttons
 
 
 def pick_recent(chat, number):

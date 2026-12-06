@@ -47,6 +47,7 @@ from chat import chat_selection
 from chat import chat_titles
 from chat import conversations
 from chat import dev_chat
+from chat import group_cards
 from chat import overview
 from devjobs import job_failures
 from devjobs import pr_sync
@@ -103,6 +104,21 @@ class Controls:
             log(f"ignored command from user {body.get('user_id')}")
             return
         how = self.tb.COMMANDS.get(name)
+        if how == "overview" and group_cards.group_id(body.get("chat_id")):
+            cards = getattr(self, "group_cards", None)
+            if not cards:
+                self.delete(receipt)
+                return self.tg.send(body["chat_id"], notice("❌ Conversation card unavailable"))
+            cards.submit("command", body, receipt)
+            return
+        if how == "overview" and (str(body.get("chat_id")) != str(self.owner)
+                                  or str(body.get("user_id")) != str(self.owner)):
+            self.delete(receipt)
+            tracing.write_action("bridge", "overview.set", "refused", "not_owner_chat", tracing.new_trace_id())
+            return self.tg.send(body["chat_id"], notice("⛔ Owner only"))
+        if how == "slow" and group_cards.group_id(body.get("chat_id")) and getattr(self, "group_cards", None):
+            self.group_cards.submit("usage", body, receipt)
+            return
         if how == "mailchat" and str(body.get("user_id")) != str(self.owner):
             self.delete(receipt)
             tracing.write_action("bridge", "mailchat.command", "refused", "not_owner",
@@ -199,15 +215,17 @@ class Controls:
             return "refused", "not_found"
         return self.switch_to(chat_id, cid)
 
-    def switch_to(self, chat_id, cid):
-        """Make conversation cid current (/chats <n> or its button)."""
+    def switch_to(self, chat_id, cid, *, menu=None):
+        """Make a conversation current. The pinned menu also checks the list the owner saw."""
         tb, key = self.tb, str(chat_id)
         with self.lock:
             chat = self.state.get(key) or {}
             with self.cond:
                 busy = self.waiting(key)
             prev = conversations.current(chat)
-            if busy and cid != chat.get("conv_id"):
+            if menu is not None and tuple(menu) != group_cards.menu_context(chat):
+                target, why = None, "the conversation list changed; open it again"
+            elif busy and cid != chat.get("conv_id"):
                 target, why = (chat.get("convs") or {}).get(cid), "a reply is still running; try again once it's answered"
             else:
                 agents = tb.chat_agents()
@@ -218,7 +236,11 @@ class Controls:
         if why:
             self.tg.send(chat_id, notice("❌ Not switched", ("Conversation", target and conversations.quoted(
                 conversations.title(target))), ("Reason", why)))
+            if menu is not None:
+                return False
             return "refused", "busy" if busy and cid != prev.get("conv_id") else "unavailable"
+        if menu is not None:
+            return True
         if cid == prev.get("conv_id"):
             self.tg.send(chat_id, notice("💬 Already here", ("Conversation", conversations.quoted(
                 conversations.title(target)))))
