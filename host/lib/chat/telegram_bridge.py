@@ -104,7 +104,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
-from chat import email_relay, gpu_wake
+from chat import email_relay, gpu_idle_notice, gpu_wake
 import host_config  # same directory
 import idle_stop, task_alerts
 from devjobs import job_failures, pr_sync
@@ -779,7 +779,8 @@ class Bridge(Controls, Workers):
                     refreshed = time.monotonic()
                     refresh_allowed()
                 self.poll(wait)
-                for feature in (mail_turns, job_failures, chat_decisions, overview):  # spooled turns, decisions, pin
+                # spooled turns, decisions, pin, the GPU box's idle-stop heads-up
+                for feature in (mail_turns, job_failures, chat_decisions, overview, gpu_idle_notice):
                     feature.tick(self)
                 self.idle_tick()
             except Exception as e:  # noqa: BLE001
@@ -869,6 +870,7 @@ def main():
     chat_titles.set_client(bridge.tg)  # "[Chat: …]" lines: group titles via getChat
     bridge.start()
     chat_decisions.start(bridge, cfg)  # decisions made while the bridge was down (a deploy restarts it)
+    gpu_idle_notice.start(bridge)  # heads-up before the GPU box stops itself as idle
     overview.start(bridge)  # the pinned overview in the owner's private chat: first refresh on the next tick
     log(f"bridge up: queue {cfg['queue_url']}, agents {chat_agents()}, default {default_agent()}")
     threading.Thread(target=pr_sync.scan_all, args=(bridge.tg, bridge.owner), daemon=True).start()  # + webhook rescans

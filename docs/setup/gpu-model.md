@@ -109,7 +109,7 @@ scripts/gpu-model/push.sh <instance id> logs            # vLLM's journal, last 2
 scripts/gpu-model/push.sh <instance id> logs setup 50   # or: benchmark, idle
 ```
 
-The defaults (fp8 KV cache, `MAX_MODEL_LEN` 53248) need FlashInfer's prebuilt kernels, which setup installs. If
+The defaults (fp8 KV cache, `MAX_MODEL_LEN` 45056) need FlashInfer's prebuilt kernels, which setup installs. If
 fp8 can't run, vLLM starts with the 16-bit cache and 28,672 tokens instead and `status` says why
 ([GPU model server](../architecture/gpu-model-server.md#server-and-api-key)). Overrides go in
 `/etc/gpu-model/settings.local.env` on the box; keep it empty unless something needs one.
