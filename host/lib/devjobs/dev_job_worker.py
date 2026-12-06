@@ -101,9 +101,10 @@ def main():
     dj.JOBS_DIR.mkdir(parents=True, exist_ok=True)
     started_with = dj.code_hash()
     tg, default_chat = dj.telegram()
+    rejected = set()
     # A restart mid-job (reboot, crash, a deploy's needrestart) leaves it "running": mark it failed and say so;
     # its checkouts get removed.
-    for j in dj.list_jobs():
+    for j in dj.list_jobs(rejected=rejected):
         if j["status"] == "running":
             recover_interrupted(j, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
     dj.leases.clear_active(dj.JOBS_DIR)
@@ -122,7 +123,7 @@ def main():
                 return 0
         else:
             settled = time.monotonic() - last_start >= dj.leases.START_GAP
-            start, _ = dj.startable(dj.list_jobs(), dj.leases.mem_available_mb() if settled else None)
+            start, _ = dj.startable(dj.list_jobs(rejected=rejected), dj.leases.mem_available_mb() if settled else None)
             job = start[0] if start else None  # one start per pass: the next one sees its lease and memory
             if job and not dj.root_checked(job, tg, default_chat):
                 continue

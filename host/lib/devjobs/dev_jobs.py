@@ -133,13 +133,20 @@ def save_job(job):
     host_config.write_json(job_path(job["id"]), job, indent=1)
 
 
-def list_jobs():
+def list_jobs(*, rejected=None):
+    """Read records whose IDs match their queue filenames. The worker tracks refusals across scans."""
     jobs = []
     for p in JOBS_DIR.glob("*.json"):
         try:
-            jobs.append(json.loads(p.read_text()))
+            job = json.loads(p.read_text())
         except (OSError, ValueError):
-            pass
+            continue
+        if isinstance(job, dict) and ID_RE.fullmatch(p.stem) and job.get("id") == p.stem:
+            jobs.append(job)
+        elif rejected is not None and p not in rejected:
+            rejected.add(p)
+            trace_id = job.get("trace_id") if isinstance(job, dict) else None
+            job_action({"trace_id": trace_id}, "start", "refused", "invalid_queue_id")
     return sorted(jobs, key=lambda j: j.get("created", ""))
 
 
