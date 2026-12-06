@@ -46,8 +46,12 @@ for it gets a 503 that says why, e.g. `local-qwen isn't set up yet: agent_settin
 Any other model name gets a 400 listing the aliases.
 
 The base URL must be `http(s)://<private IP>:<port>/v1`: an IP literal in a private range, no credentials or
-query. It's what the gateway unit may reach directly (`IPAddressAllow=`), so a hostname or a public address is
-refused. The GPU box keeps its private IP across stop/start.
+query. It's what the gateway unit may reach directly (`IPAddressAllow=`, and `NO_PROXY` so the egress proxy isn't
+asked), so a hostname or a public address is refused. The GPU box keeps its private IP across stop/start. The
+address goes into the unit's drop-in as soon as the base URL is set, even while the alias still waits for its key,
+and storing a key (`make gpu-key`, `make gateway-secret`, i.e. `agentctl gateway secret`) rewrites the drop-in
+too: a key set after the deploy works without another deploy (first live test: requests went to the egress
+proxy and got 403).
 
 `cost_per_mtok` (USD per million tokens, `[input, output]`) is what the trace events' `cost_usd` uses; LiteLLM's
 own price map is never fetched (offline mode). `local-qwen` costs `0` per token: its cost is the GPU's hours.

@@ -69,6 +69,8 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
                             (except root-owned ra-* tools and idle_stop.py, which run without host/lib on sys.path)
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
+host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in provider.sh, agent_settings.<agent>_prompt_profile):
+                            lean = prompts/agent-tasks-lean.md + agent-memory-lean.md (local: small context window)
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone
@@ -317,14 +319,17 @@ docs/STYLE.md               style guide for everything the owner sees (Telegram,
 scripts/                    laptop-side helpers (dev-setup.sh, repo-add.sh, wake-setup.sh, deploy-setup.sh,
                             email-approval-key.sh, app-add.sh, app-secret.sh, home-line-setup.sh, gpu-key.sh (box -> gateway key, sealed), chromium-pin.sh, cli-pin.py: agent CLI pins + weekly check); ssm-exec.sh is the one way to run a
                             command on the host
+scripts/prompt-size.py      on the host: a chat turn's prompt size per part (Codex base, instructions, memory, skills,
+                            MCP tool schemas), full vs lean profile, estimated tokens
 scripts/llm-eval/           LLM evaluation on the host (docs/architecture/llm-eval.md): run.py (check/run/report/login),
                             cases.json (versioned test set), evalbox.py (isolated sandbox: scratch HOME, setpriv
                             --no-new-privs, no AWS creds), stub.py (records + fakes every side-effecting tool),
                             scoring.py (deterministic checks), fixtures/ (synthetic memory, mail, calendar, files)
 scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the host): setup.sh (driver, hash-locked
                             vLLM, sha256-checked weights, API key, systemd), vllm-serve.sh, gpu_idle.py (self-shutdown:
-                            idle minutes + daily cap from vLLM's metrics), benchmark.py, push.sh (laptop: over SSM),
-                            pins.py (laptop: model manifests in models/, vllm-requirements.txt);
+                            idle minutes + daily cap from vLLM's metrics; loading isn't idle), kv_plan.py (fp8 KV or
+                            the auto fallback, never a crash loop), benchmark.py, push.sh (laptop: over SSM; logs),
+                            pins.py (laptop: model manifests in models/, vllm-requirements.txt + FlashInfer kernels);
                             docs/architecture/gpu-model-server.md
 terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegram_api, answer_callback,
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,

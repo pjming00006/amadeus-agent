@@ -5,12 +5,14 @@
 #   scripts/gpu-model/push.sh INSTANCE_ID status     setup progress, vLLM state, health, today's hours
 #   scripts/gpu-model/push.sh INSTANCE_ID benchmark  start benchmark.py in the background (gpu-model-benchmark)
 #   scripts/gpu-model/push.sh INSTANCE_ID report     print the last benchmark report
+#   scripts/gpu-model/push.sh INSTANCE_ID logs [vllm|setup|benchmark|idle] [LINES]
+#                                                    the unit's journal on the box (default: vllm, 200 lines)
 # Uses .venv/bin/aws (make dev) and scripts/ssm-exec.sh. Region: AWS_REGION, else us-west-2.
 # shellcheck disable=SC2016 # the single-quoted commands expand on the box, not here
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-usage() { sed -n '2,7p' "$here/push.sh" >&2; exit 2; }
+usage() { sed -n '2,9p' "$here/push.sh" >&2; exit 2; }
 cd "$here/../.."
 id=${1:-}
 cmd=${2:-}
@@ -47,6 +49,7 @@ case "$cmd" in
          port=$(. /etc/gpu-model/settings.env 2>/dev/null; [ -f /etc/gpu-model/settings.local.env ] && . /etc/gpu-model/settings.local.env; echo "${MODEL_PORT:-8000}")
          if curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$port/health" 2>/dev/null; then echo "Health: ok"; else echo "Health: not ready"; fi
          python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/idle-state.json\")); print(\"Hours today: %.2f\" % (s[\"run_seconds\"]/3600))" 2>/dev/null || true
+         python3 -c "import json; s=json.load(open(\"/var/lib/gpu-model/vllm/kv-state.json\")); print(\"KV cache: %s, MAX_MODEL_LEN %s (%s)\" % (s.get(\"dtype\"), s.get(\"max_model_len\"), s.get(\"phase\"))); s.get(\"fallback\") and print(\"KV fallback: \" + s[\"fallback\"])" 2>/dev/null || true
          echo "--- setup log (last 15 lines)"; journalctl -u gpu-model-setup -n 15 --no-pager -o cat 2>/dev/null || true
          echo "--- vLLM log (last 10 lines)"; journalctl -u gpu-model-vllm -n 10 --no-pager -o cat 2>/dev/null || true'
     ;;
@@ -59,6 +62,13 @@ case "$cmd" in
   report)
     run 'cat /var/lib/gpu-model/benchmark.txt 2>/dev/null || echo "No report yet."
          systemctl is-active --quiet gpu-model-benchmark && echo "(benchmark still running)" || true'
+    ;;
+  logs)
+    unit=${3:-vllm}
+    lines=${4:-200}
+    [[ "$unit" =~ ^(vllm|setup|benchmark|idle)$ ]] || usage
+    [[ "$lines" =~ ^[0-9]{1,5}$ ]] || usage
+    run "journalctl -u gpu-model-$unit -n $lines --no-pager -o short-iso 2>&1 || true"
     ;;
   *) usage ;;
 esac

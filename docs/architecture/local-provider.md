@@ -48,6 +48,29 @@ fails with the same words.
 - `local_turn_timeout_minutes`: a turn running longer is stopped and falls back (default 15).
 - `local_wake_timeout_minutes`: how long to wait for the GPU box to be healthy (default 10).
 - `tool_trace`: shared with codex.
+- `local_prompt_profile`: `lean` (default, from `PROMPT_PROFILE=lean` in provider.sh) or `full` (below).
+- `local_mcp_servers`: the MCP servers registered for it, comma-separated; `all` or `none`. Default with the lean
+  profile: `browser`; with `full`: every server meant for `local`. Takes effect at the next deploy's MCP sync.
+
+#### Lean prompt
+
+Every turn's prompt starts with Codex's own instructions, the host's instructions, the memory rules and every
+registered MCP server's tool schemas, before the owner's message. With the full set that was more than the
+self-hosted model's whole window (first live test: ≥ 28,673 tokens refused at `MAX_MODEL_LEN` 28,672). So the
+local provider uses the **lean profile** (`lib/prompt_profile.py`):
+
+- instructions: `lib/prompts/agent-tasks-lean.md` (reply rules, the host tools by name, and the path of the full
+  rules: the agent reads a tool's section there before it uses the tool) instead of `agent-tasks.md`;
+- memory: `lib/prompts/agent-memory-lean.md` (short rules; the agent reads `MEMORY.md` itself when the message
+  may need it) instead of the full rules with the whole index inline;
+- MCP: only `local_mcp_servers` (default `browser`), in `providers/local/mcp.py`; the other servers' tables are
+  removed from its `config.toml` at the next sync.
+
+`scripts/prompt-size.py [--agent local]` (on the host) prints each part's size for both profiles: Codex's base
+prompt, skills list and environment from the newest session in `~/.codex-local`, MCP tool schemas from each
+server's `tools/list` on 127.0.0.1, tokens estimated from characters. Measured 2026-12-06: about 45K tokens with
+`full`, 11.9K with `lean`. Any provider can opt in (`PROMPT_PROFILE=lean`, or
+`agent_settings.<agent>_prompt_profile`).
 
 #### How a turn runs
 
@@ -59,8 +82,11 @@ fails with the same words.
    `/usr/local/bin/ra-gpu` exists: `sudo -n ra-gpu start --wait`, at most `local_wake_timeout_minutes`. Skipped
    when the bridge already did it (`RA_GPU_READY=1`, below). Without the tool it just tries the gateway.
 4. The gateway's liveness probe (`/health/liveliness`, no key) answers within 5 s.
-5. `gateway_config.py` keeps one marked table in the account's `config.toml` (other lines, e.g. the MCP tables,
-   are left alone; a same-named table that isn't ours is never overwritten):
+5. `gateway_config.py` keeps one marked table in the account's `config.toml`, where it already is (other lines,
+   e.g. the MCP tables, are left alone; a same-named table that isn't ours is never overwritten). Ours is the
+   marked table or, if an MCP sync lost the marker, the table named "remote-agent model gateway"; a second copy
+   is removed (an older MCP sync dropped the marker, and the appended copy broke the file after every deploy).
+   The codex MCP sync keeps comments right above a table with that table, so it no longer drops the marker:
 
    ```toml
    # remote-agent model gateway (host/providers/local; changes are overwritten)
@@ -94,8 +120,8 @@ unset for a main account (that would be the CLI's default dir), so the provider 
 There is no alt login; a `work` account just gets its own empty dir.
 
 **Memory.** It does not declare `provider_native_memory`, so every chat turn and dev job gets the shared-memory
-rules and the current `MEMORY.md` index in its instructions (`lib/agent_memory.py`;
-`tests/test_local_provider.py` checks it). Memory text then goes to the model inside prompts, as for codex.
+rules in its instructions (`lib/agent_memory.py`; `tests/test_local_provider.py` checks it): the lean ones,
+without the index, unless `local_prompt_profile = "full"`. Memory text then goes to the model inside prompts, as for codex.
 
 **Tracing.** The bridge's turn event as for every provider (`provider: local`); tool events from the codex stream
 tracer with `provider: local`; the gateway's `model_call` events carry the turn's trace id from the
