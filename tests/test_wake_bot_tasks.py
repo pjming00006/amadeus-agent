@@ -812,6 +812,7 @@ class TasksTest(unittest.TestCase):
             if (previous and IfNoneMatch) or (IfMatch and (not previous or IfMatch != previous["ETag"])):
                 raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
             objects[Key] = {"Body": Body, "ETag": str(hash(Body))}
+            return {"ETag": objects[Key]["ETag"]}
 
         s3 = types.SimpleNamespace(
             list_objects_v2=lambda Prefix, **_: {"Contents": [{"Key": k} for k in objects if k.startswith(Prefix)]},
@@ -830,8 +831,11 @@ class TasksTest(unittest.TestCase):
         self.confirm(tid, create_card)
         persisted = self.stored(tid)
 
+        def edit_request(value):
+            return {"action": "edit", "id": tid, "preferences": value, "chat_id": "7", "user_id": "42"}
+
         def propose(value):
-            req = {"action": "edit", "id": tid, "preferences": value, "chat_id": "7", "user_id": "42"}
+            req = edit_request(value)
             self.assertFalse(tasks.handle_request(req)["ok"], "only root can sign an edit request")
             signed = self.sign(req)
             self.assertFalse(tasks.handle_request(dict(signed, preferences={"reasoning_effort": "high"}))["ok"])
@@ -842,8 +846,32 @@ class TasksTest(unittest.TestCase):
             return {"id": "cq", "from": {"id": 42}, "data": data, "message": message}
 
         first = propose({"reasoning_effort": "medium"})
+        s, t = tasks.get(tid)
+        pending, _ = tasks.task_settings.read(s, t)
+        rejected = {"ok": False, "error_code": 403}
+        with mock.patch.object(h, "telegram_api", return_value=rejected):
+            failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
+        self.assertEqual(failed, {"ok": False, "error": "Telegram could not post the confirmation card."})
+        restored, _ = tasks.task_settings.read(s, t)
+        self.assertEqual(restored["proposal"], pending["proposal"])
+        tasks.handle_callback(first)
+        self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "confirmed")
+        first = propose({"reasoning_effort": "low"})
+
+        # A successful newer request can land while the failed request is still sending its card.
         approved = {"turn_timeout_seconds": 90}
-        second = propose(approved)
+        send = h.telegram_api
+        newer = []
+
+        def reject_after_newer(*args, **kwargs):
+            with mock.patch.object(h, "telegram_api", side_effect=send):
+                newer.append(propose(approved))
+            return rejected
+
+        with mock.patch.object(h, "telegram_api", side_effect=reject_after_newer):
+            failed = tasks.handle_request(self.sign(edit_request({"reasoning_effort": "high"})))
+        self.assertFalse(failed["ok"])
+        second, = newer
         tasks.handle_callback(first)
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
         tasks.handle_callback(dict(second, **{"from": {"id": 7}}))
@@ -851,7 +879,6 @@ class TasksTest(unittest.TestCase):
         tasks.handle_callback(dict(second, message=dict(second["message"], text="Altered card")))
         self.assertEqual(tasks.activity.RECORDED[-1]["outcome"], "refused")
 
-        s, t = tasks.get(tid)
         staged, stale_etag = tasks.task_settings.read(s, t)
         tasks.retarget(tid, t, "-1009")  # a delivery change while the approval is waiting
         tasks.handle_callback(second)

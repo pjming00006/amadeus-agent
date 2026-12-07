@@ -217,6 +217,24 @@ class TaskAttemptTest(unittest.TestCase):
             self.assertEqual((recorded["action"], recorded["reason"]), ("bridge.scheduled", "account_required"))
             self.assertEqual(recorded["meta"]["task_id"], task["id"])
 
+    def test_legacy_gateway_personal_alias_can_fall_back_to_another_gateway(self):
+        msg = {"chat_id": 42, "user_id": "42", "text": "prompt"}
+        with mock.patch.object(bridge, "fallback_agents", return_value=["local"]), \
+                mock.patch.object(bridge, "logged_in", return_value=True) as logged_in, \
+                mock.patch.object(bridge, "run_agent", side_effect=[
+                    (None, "", {"unavailable": "gateway unavailable"}), (None, "NO_UPDATE", None),
+                ] * 2) as launch, mock.patch.object(task_alerts, "Run") as alerts, \
+                mock.patch.object(tracing, "append"):
+            alerts.return_value.use_fallback.side_effect = lambda _agent, _account, trace: dict(trace, fallback=True)
+            for account in ("main", None):
+                task = {"id": "t1234", "agent": "deepseek", "account": account, "account_source": "explicit"}
+                bridge.run_task(support.FakeTelegram(), ["deepseek", "local"], msg, task)
+                self.assertEqual(task["account"], account)
+                self.assertEqual(task["account_source"], "explicit")
+            self.assertEqual([(call.args[0], call.kwargs["account"]) for call in launch.call_args_list],
+                             [("deepseek", None), ("local", None)] * 2)
+            self.assertEqual(logged_in.call_args_list, [mock.call("local", "main")] * 2)
+
     def test_required_control_skip_only_marks_the_run_refused_if_it_cannot_fallback(self):
         task = {"id": "t1234", "agent": "deepseek", "account_source": "inherited",
                 "preferences": {"requires": ["reasoning_effort_control"]}}
@@ -255,6 +273,7 @@ class AttemptAnalyticsTest(unittest.TestCase):
         trace_id = "t_0123456789abcdef"
         refusal_id = "t_0123456789abcdea"
         skip_id = "t_0123456789abcdeb"
+        gateway_first_id = "t_0123456789abcdec"
         t = datetime.datetime.fromisoformat("2026-11-21T12:30:00-08:00")
 
         def turn(provider, account, alias, outcome, fallback):
@@ -269,6 +288,12 @@ class AttemptAnalyticsTest(unittest.TestCase):
 
         turns = [turn("claude", "alt", None, "limited", False),
                  turn("deepseek", None, "deepseek-pro", "ok", True)]
+        gateway_first = [
+            tracing.turn_event(gateway_first_id, "scheduled", "claude", "ok", t=t, task_id="t5678",
+                               account="main", fallback=True),
+            tracing.turn_event(gateway_first_id, "scheduled", "deepseek", "limited", t=t, task_id="t5678",
+                               account=None, fallback=False),
+        ]
         skip_turn = tracing.turn_event(skip_id, "scheduled", "claude", "ok", t=t, task_id="t4321", fallback=True)
         refusal = {"v": 1, "type": "action", "ts": t.isoformat(), "trace_id": refusal_id, "tool": "bridge",
                    "action": "bridge.scheduled", "outcome": "refused", "reason": "missing_reasoning_control",
@@ -283,7 +308,7 @@ class AttemptAnalyticsTest(unittest.TestCase):
                           usage={"input_tokens": 20, "output_tokens": 8})
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory)
-            for kind, events in (("turns", [refusal, skip, skip_turn, *turns]), ("tools", tools),
+            for kind, events in (("turns", [refusal, skip, skip_turn, *turns, *gateway_first]), ("tools", tools),
                                  ("models", [model, correlated])):
                 (base / kind).mkdir()
                 (base / kind / "2026-11-21.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
@@ -299,6 +324,10 @@ class AttemptAnalyticsTest(unittest.TestCase):
                 select task_id, entry, outcome, run_completed, turn_count
                 from marts.fct_traces where trace_id in ('{refusal_id}', '{skip_id}') order by task_id
             """)
+            first_binding = query(base, f"""
+                select provider, account from marts.fct_traces where trace_id = '{gateway_first_id}'
+            """)
+        self.assertEqual(first_binding, [{"provider": "deepseek", "account": None}])
         self.assertEqual(outcomes, [
             {"task_id": "t4321", "entry": "scheduled", "outcome": "ok", "run_completed": True, "turn_count": 1},
             {"task_id": "t9876", "entry": "scheduled", "outcome": "refused", "run_completed": False, "turn_count": 0},

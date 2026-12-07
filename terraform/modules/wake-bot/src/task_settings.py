@@ -42,19 +42,20 @@ def read(schedule, task):
 
 
 def write(task_id, state, etag):
+    """Return the new ETag, or None if another request won the write."""
     if not activity.BUCKET:
         raise ValueError("Task settings storage is unavailable.")
     condition = {"IfMatch": etag} if etag else {"IfNoneMatch": "*"}
     state = dict(state, revision=secrets.token_hex(16))
     try:
-        activity.s3().put_object(Bucket=activity.BUCKET, Key=PREFIX + task_id,
-                                      Body=json.dumps(state, sort_keys=True).encode(),
-                                      ContentType="application/json", **condition)
+        result = activity.s3().put_object(Bucket=activity.BUCKET, Key=PREFIX + task_id,
+                                          Body=json.dumps(state, sort_keys=True).encode(),
+                                          ContentType="application/json", **condition)
     except ClientError as e:
         if e.response.get("Error", {}).get("Code") in {"PreconditionFailed", "ConditionalRequestConflict", "412", "409"}:
-            return False
+            return None
         raise
-    return True
+    return result["ETag"]
 
 
 def effective(schedule, task, state=None):
@@ -86,16 +87,24 @@ def propose(schedule, task, req):
                 "expires": int(time.time()) + TTL,
                 "chat": str(owner), "trace_id": valid_trace_id(req.get("trace_id"))}
     try:
-        saved = write(task["id"], dict(state, proposal=proposal), etag)
+        staged_etag = write(task["id"], dict(state, proposal=proposal), etag)
     except ClientError:
         raise ValueError("Task settings storage is unavailable.") from None
-    if not saved:
+    if not staged_etag:
         raise ValueError("Task settings changed. Ask again for a new confirmation.")
     task_id, nonce = task["id"], proposal["id"]
-    sent = h.telegram_send(owner, preview(task, proposal), reply_markup={"inline_keyboard": [[
-        {"text": BUTTON["confirm"], "callback_data": f"task:ec:{task_id}:{nonce}"},
-        {"text": BUTTON["cancel"], "callback_data": f"task:ex:{task_id}:{nonce}"}]]})
-    if not isinstance(sent, dict) or not sent.get("ok"):
+    text = preview(task, proposal)
+    sent = h.telegram_answer("sendMessage", chat_id=owner, text=text, disable_web_page_preview=True,
+                             entities=title_entities(text), reply_markup={"inline_keyboard": [[
+                                 {"text": BUTTON["confirm"], "callback_data": f"task:ec:{task_id}:{nonce}"},
+                                 {"text": BUTTON["cancel"], "callback_data": f"task:ex:{task_id}:{nonce}"}]]})
+    if not sent or not sent.get("ok"):
+        # A timeout or server error can leave a delivered card. Restore only after a definite rejection.
+        if sent and sent.get("ok") is False and 400 <= sent.get("error_code", 400) < 500:
+            try:
+                write(task_id, state, staged_etag)
+            except ClientError:
+                raise ValueError("Task settings storage is unavailable.") from None
         raise ValueError("Telegram could not post the confirmation card.")
     return {"ok": True, "id": task_id, "state": "waiting for the owner to confirm in Telegram",
             "preferences": prefs, "card_id": f"{owner}:{sent.get('result', {}).get('message_id')}"}
