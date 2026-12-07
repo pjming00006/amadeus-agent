@@ -65,7 +65,8 @@
   "providers": [
     "claude",
     "codex",
-    "local"
+    "local",
+    "deepseek"
   ],
   "accounts": [
     "main",

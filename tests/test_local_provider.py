@@ -216,7 +216,9 @@ class ProviderDeclarationsTest(unittest.TestCase):
         self.assertEqual(mod.Tracer().provider, "codex")
         self.assertEqual(mod.Tracer(provider="x;y").provider, "codex", "a fixed set: never free text")
         self.assertIn('"${CODEX_TRACE_PROVIDER:-codex}"', (ROOT / "host/providers/codex/provider.sh").read_text())
-        self.assertIn("CODEX_TRACE_PROVIDER=local", (LOCAL / "provider.sh").read_text())
+        self.assertIn("CODEX_TRACE_PROVIDER=$LOCAL_AGENT", (LOCAL / "provider.sh").read_text())
+        self.assertIn("\nLOCAL_AGENT=local\n", (LOCAL / "provider.sh").read_text())
+        self.assertEqual(mod.Tracer(provider="deepseek").provider, "deepseek")
 
     def test_dev_jobs_guard_codex_not_local(self):
         from cli_guard import names
@@ -235,7 +237,8 @@ class ProviderDeclarationsTest(unittest.TestCase):
         models = model_gateway.load_models()
         self.assertEqual(models["local-qwen"]["context_window"], 45056)
         doc = model_gateway.client_doc(model_gateway.resolve(models, {}, set()), "k")
-        self.assertEqual(doc["context_windows"], {"local-qwen": 45056})
+        self.assertEqual(doc["context_windows"], {"local-qwen": 45056, "deepseek-flash": 262144,
+                                                  "deepseek-pro": 262144})
         bad = {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "context_window": "big"}}}
         with tempfile.TemporaryDirectory() as tmp:
             (pathlib.Path(tmp) / "gateway").mkdir()
@@ -249,9 +252,11 @@ EVENTS_OK = [{"type": "thread.started", "thread_id": "t-new"},
              {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 2}}]
 
 
-@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
-class LocalChatTest(unittest.TestCase):
-    """provider_chat with fake codex, curl and sudo on PATH."""
+class GatewayChatHarness(unittest.TestCase):
+    """Fake codex, sudo and gateway liveness on PATH, for provider_chat of a gateway provider (PROVIDER_DIR;
+    tests/test_deepseek_provider.py uses it too). No tests of its own."""
+    PROVIDER_DIR = LOCAL
+    ACCOUNT_DIR = ".codex-local"
 
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
@@ -294,21 +299,21 @@ class LocalChatTest(unittest.TestCase):
     def events(self, events):
         (self.tmp / "events").write_text("".join(json.dumps(e) + "\n" for e in events))
 
-    def client(self, aliases, self_hosted=("local-qwen",), base=None, windows=None):
+    def client(self, aliases, self_hosted=("local-qwen",), base=None, windows=None, text_only=()):
         (self.tmp / "client.json").write_text(json.dumps(
             {"v": 1, "base_url": base or self.gateway, "api_key": "client-key-1", "aliases": aliases,
-             "self_hosted": list(self_hosted), "trace_header": "x-ra-trace-id",
+             "self_hosted": list(self_hosted), "trace_header": "x-ra-trace-id", "text_only": list(text_only),
              "context_windows": {"local-qwen": 45056} if windows is None else windows}))
 
     def chat(self, settings=None, session="", **env):
         cfg = self.tmp / "config.json"
         cfg.write_text(json.dumps({"provider": "claude", "settings": {"tool_trace": "off", **(settings or {})}}))
         base = {k: v for k, v in os.environ.items() if k not in ("CODEX_HOME", "RA_GATEWAY_API_KEY")}
-        script = (f". '{ROOT}/host/lib/common.sh'; . '{LOCAL}/provider.sh'; provider_chat '{session}'")
+        script = (f". '{ROOT}/host/lib/common.sh'; . '{self.PROVIDER_DIR}/provider.sh'; provider_chat '{session}'")
         p = subprocess.run(["bash", "-c", "set -euo pipefail; " + script], input="hello", capture_output=True,
                            text=True, timeout=60, env=dict(
                                base, HOME=str(self.tmp), PATH=f"{self.bin}:{base.get('PATH', '/usr/bin:/bin')}",
-                               RA_CONFIG=str(cfg), RA_WORKDIR=str(self.work), RA_ACCOUNT_DIR=str(self.tmp / ".codex-local"),
+                               RA_CONFIG=str(cfg), RA_WORKDIR=str(self.work), RA_ACCOUNT_DIR=str(self.tmp / self.ACCOUNT_DIR),
                                RA_GATEWAY_CLIENT_FILE=str(self.tmp / "client.json"), RA_GPU_TOOL=str(self.gpu),
                                **env))
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -316,6 +321,11 @@ class LocalChatTest(unittest.TestCase):
 
     def args(self):
         return (self.tmp / "args").read_text().splitlines()
+
+
+@unittest.skipUnless(HAVE_SHELL, "needs bash and jq (the host has both)")
+class LocalChatTest(GatewayChatHarness):
+    """provider_chat with fake codex, curl and sudo on PATH."""
 
     def test_turn_goes_to_the_gateway_with_the_alias(self):
         out = self.chat()

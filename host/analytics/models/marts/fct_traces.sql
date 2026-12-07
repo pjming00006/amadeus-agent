@@ -50,7 +50,7 @@ turn_agg as (
     count(*) as turn_count,
     sum(cost_usd) as total_cost_usd,
     count_if(cost_usd is null) as turns_without_cost,
-    count_if(provider = 'local') as local_turns,
+    count_if(provider in {{ gateway_providers() }}) as local_turns,
     count(wall_ms) as timed_turns,
     sum(wall_ms) as duration_ms,
     sum(duration_ms) as provider_duration_ms,
