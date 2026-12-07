@@ -219,10 +219,6 @@ class SyncSteps:
         return self.sync_turn(conflicts, rnd) if conflicts else None
 
     def sync_conflicts(self):
-        # A validated merge awaiting publication must still be reviewed after a restart.
-        pending = getattr(self, "pending_sync", None)
-        if pending:
-            return pending["files"]
         # This step owns the merge and passes it on to the reviewer.
         self.lease_check("sync", resync=False)
         return self.refresh_conflicts()
@@ -233,13 +229,10 @@ class SyncSteps:
         merge or the check still fails after the fix turn. Until the check has passed, any way out (NeedsAttention,
         a usage limit or timeout in either turn or check run, a provider error, a cancel) resets the branch to
         before the sync turn, so neither salvage nor a later --continue can push an unchecked merge."""
-        if not getattr(self, "pending_sync", None):
-            self.pending_sync = self.prepare_sync(conflicts, rnd)
-        sync = self.pending_sync
+        sync = self.prepare_sync(conflicts, rnd)
         self.lease_check("sync", resync=False)
         self.push_branch(self.dev_dir, self.branch, "sync")
         self.pr_comment(self.pr_number, synced_comment(self.job, self.base, sync["files"], sync["merge"]), stage="sync")
-        self.pending_sync = None
         return sync
 
     def prepare_sync(self, conflicts, rnd):
@@ -425,10 +418,6 @@ class SyncSteps:
         if result["verdict"] != "approve":
             raise NeedsAttention("the reviewer has findings on the merge resolution", conflicts,
                                  format_findings(result)[:1500])
-        return self.complete_sync_job(result)
-
-    def complete_sync_job(self, result):
-        self.resume_step = ("sync_final", result)
         self.final_check()
         return "approve", result
 

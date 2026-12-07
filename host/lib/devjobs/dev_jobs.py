@@ -4,7 +4,7 @@
 Runs on the host as the agent user, via remote-agent-jobs.service, separate from
 the Telegram chat bridge so chatting isn't blocked while a job runs. Up to dev_jobs_parallel (default 2) jobs at
 once, one thread each (lib/devjobs/dev_job_worker.py), on file-scope leases (lib/devjobs/dev_job_leases.py).
-Queue order (queue_order): sync jobs (lib/devjobs/pr_sync.py) first, then oldest first; never preempts a job.
+Queue order (queue_order): sync jobs (lib/devjobs/pr_sync.py), continuations, then new jobs, oldest first in each group.
 
 A job (queued with bin/agent-dev):
   1. gets its own git worktree on a new agent/<slug>-<id> branch off the default branch (zdiff3 + rerere set
@@ -95,6 +95,7 @@ from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
 from devjobs.dev_job_steps import JobSteps
 from devjobs import dev_job_worker
+from ra_common.signed import job_branch
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 HOME = pathlib.Path.home()
@@ -274,11 +275,6 @@ def share_venv(repo_dir, worktree):
         (worktree / ".venv").symlink_to(venv)
 
 
-def slugify(text):
-    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-    return s[:40].rstrip("-") or "change"
-
-
 def set_git_identity(repo_dir, worktree, identity):
     """Commit as `identity` in this worktree only (per-worktree config; the clone's own identity is untouched)."""
     name, email = identity
@@ -357,8 +353,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
         self.dev_rules = self.review_rules = self.review_session = None
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
-        self.resume_step = self.pending_sync = None
-        self.resync_on_resume = self.resyncing = False
 
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
@@ -497,25 +491,17 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         auth = GitHubAuth(gh_repo, self.note)
         gh = GitHub(auth, gh_repo) if auth.mode else None
         cont, pr = job.get("continues"), None
-        checkpoint = job.get("checkpoint")
-        if checkpoint:
-            branch, base = job["branch"], job["base"]
-            base_ref = f"origin/{base}"
-            if git(dev_dir, "rev-parse", "HEAD") != checkpoint["head"] or git(
-                    dev_dir, "symbolic-ref", "--short", "HEAD") != branch:
-                self.fail("the parked worktree's branch or commit changed")
-        elif cont:
+        if cont:
             branch, pr = self.checkout_continued(repo_dir, gh, base, dev_dir)
         else:
-            branch = f"agent/{slugify(job.get('title') or job['task'])}-{job['id']}"
+            branch = job_branch(job)
             git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
-        if not checkpoint:
-            share_venv(repo_dir, dev_dir)
-            self.merge_settings(repo_dir, dev_dir)  # zdiff3 + rerere (lib/devjobs/dev_job_sync.py)
-            self.update(branch=branch, base=base, base_sha=git(repo_dir, "rev-parse", base_ref))
+        share_venv(repo_dir, dev_dir)
+        self.merge_settings(repo_dir, dev_dir)  # zdiff3 + rerere (lib/devjobs/dev_job_sync.py)
+        self.update(branch=branch, base=base, base_sha=git(repo_dir, "rev-parse", base_ref))
         self.dev_dir, self.base_ref, self.gh = dev_dir, base_ref, gh
         self.repo_dir, self.review_dir, self.base, self.branch = repo_dir, review_dir, base, branch
-        identity = auth.git_identity() if not checkpoint else None
+        identity = auth.git_identity()
         if identity:
             try:
                 set_git_identity(repo_dir, dev_dir, identity)
@@ -523,9 +509,8 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
                 self.note(f"commits as {identity[0]}")
             except JobError as e:
                 self.note(f"couldn't set the commit identity ({e}); commits keep the default identity")
-        if not checkpoint:
-            self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
-                      ("Continues", continues_label(cont) if cont else None))
+        self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
+                  ("Continues", continues_label(cont) if cont else None))
 
         dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
         try:
@@ -535,8 +520,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
             self.note(f"shared memory section skipped: {e}")
         self.dev_rules = dev_rules
         self.review_rules = load_rules(REVIEW_RULES_FILE, branch=branch, repo=gh_repo, base_ref=base_ref)
-        if checkpoint:
-            return self.resume(checkpoint)
         if cont:
             return self.begin_continuation(pr)
         self.phase = ("dev", 0)
@@ -632,6 +615,35 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
 
+    def defer_for_pr(self, holder):
+        """Publish the branch as it stands and queue one fresh continuation."""
+        from devjobs import pr_sync
+
+        job, jid = self.job, self.job["id"]
+        self.check_cancel()
+        # If the worker stopped during legacy migration, the queued child already has the branch.
+        for child in self._list_jobs():
+            if child.get("continuation_of") == jid:
+                pr_sync.refresh_dependencies(child["after"], child["trace_id"])
+                return child["id"]
+        branch, repo = job["branch"], job["repo"]
+        repo_dir = WORKSPACE / repo
+        check_job_branch(branch, default_branch(repo_dir))
+        target = {"branch": branch}
+        if job.get("pr_number"):
+            target["pr"] = job["pr_number"]
+        child = new_job(job["repo"], job["task"], job.get("title"), job["agent"], job.get("account"),
+                        job.get("chat_id"), job.get("origin"), continues=target, scope=job.get("scope"),
+                        selection=job.get("selection"), after=[holder["id"]], continuation_of=jid)
+
+        def publish():
+            self.push_branch(self.dev_dir or repo_dir, branch, "defer", upstream=True)
+
+        queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
+        job_action(child, "queue", "ok", "pr_wait", origin_trace_id=job["trace_id"])
+        pr_sync.refresh_dependencies(child["after"], child["trace_id"])
+        return child["id"]
+
     def cleanup(self):
         remove_checkouts(self.job, self.note)
         self.logf.close()
@@ -639,38 +651,27 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 
 # --- Worker ------------------------------------------------------------------
 
-def run_job(job, tg, default_chat):
+def run_job(job, tg, default_chat, *, legacy_holder=None):
     if not claim(job):
         return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
-    resuming = bool(job.get("checkpoint"))
-    if resuming and (problem := dev_job_worker.authorize_checkpoint("resume", job)):
-        # The record and checkout belong to the agent. Keep the worktree for recovery.
-        job.pop("checkpoint", None)
-        job.pop("waiting", None)
-        finish_job(job, "failed", "error", "resume_refused", error=problem)
-        try:
-            runner.tell("failed", ("Reason", problem), "The worktree is still on the host.",
-                        emoji="❌", terminal=True)
-        finally:
-            runner.logf.close()
-            leases.unmark_active(JOBS_DIR, job["id"])
-            leases.drop_pauses(job["id"])
-        return
-    if not resuming:
-        runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
-    parked = False
+    runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
+    continuation_id = None
     try:
-        if resuming:
-            runner.check_cancel()
-        verdict, result = runner.run()
-        target = job.get("pr_url") or job.get("compare_url")
-        published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
-                              and job.get("review_published"))
-        if published_approval:
-            runner.verify_pr("final")
-    except leases.Parked:
-        parked = True
+        try:
+            if legacy_holder:
+                raise leases.PRHeld(legacy_holder)
+            verdict, result = runner.run()
+        except leases.PRHeld as e:
+            holder = e.holder
+            runner.note(str(e))
+            continuation_id = runner.defer_for_pr(holder)
+        if not continuation_id:
+            target = job.get("pr_url") or job.get("compare_url")
+            published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
+                                  and job.get("review_published"))
+            if published_approval:
+                runner.verify_pr("final")
     except NeedsAttention as e:
         # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
         finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(e),
@@ -707,6 +708,17 @@ def run_job(job, tg, default_chat):
         else:
             runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌", terminal=True)
     else:
+        if continuation_id:
+            job.pop("checkpoint", None)
+            job.pop("waiting", None)
+            # The continuation can start as soon as the dependency merges and this checkout is gone.
+            remove_checkouts(job, runner.note)
+            pr_number = holder["pr_number"]
+            finish_job(job, "done", "ok", "pr_wait", verdict=f"waiting for #{pr_number}",
+                       continuation_id=continuation_id)
+            runner.tell(f"waiting for #{pr_number}", ("Continuation", continuation_id),
+                        ("Link", holder.get("pr_url")), f"Cancel with /stopjob {continuation_id}.", emoji="⏳")
+            return
         finish_job(job, "done", "ok", verdict=verdict)
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
                        if not job.get("pr_number") else "The review was not published to GitHub.")
@@ -727,22 +739,20 @@ def run_job(job, tg, default_chat):
                         ("Link", target), None if job.get("review_published") else review_note,
                         format_findings(result)[:2500], emoji="⚠️", terminal=True)
     finally:
-        if parked:
+        if job.pop("checkpoint", None) or job.get("waiting"):
+            job.pop("waiting", None)
+            save_job(job)
+        trace_job_timing(job)
+        if continuation_id:
             runner.logf.close()
         else:
-            if job.get("checkpoint") or job.get("waiting"):
-                job.pop("checkpoint", None)
-                job.pop("waiting", None)
-                save_job(job)
-            trace_job_timing(job)
             runner.cleanup()
-            (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
+        (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
         leases.unmark_active(JOBS_DIR, job["id"])
-        leases.drop_pauses(job["id"])
 
 
-# The worker loop (threads, scheduling, early check, restart after a deploy): lib/devjobs/dev_job_worker.py.
-spawn, early_check, main = dev_job_worker.spawn, dev_job_worker.early_check, dev_job_worker.main
+# The worker loop (threads, scheduling, restart after a deploy): lib/devjobs/dev_job_worker.py.
+spawn, main = dev_job_worker.spawn, dev_job_worker.main
 telegram, code_hash = dev_job_worker.telegram, dev_job_worker.code_hash
 
 

@@ -317,6 +317,7 @@ ensure_sudoers() {
   done
   install -d -m 700 -o root -g root "$SECRETS_DIR"
   chown root:root "$SECRETS_DIR" && chmod 700 "$SECRETS_DIR" # install -d leaves an existing dir as it was
+  rm -rf -- "$SECRETS_DIR/dev-jobs-parked" # retired job checkpoint digests
   ensure_traces
   ensure_activity
   local tmp list

@@ -239,12 +239,12 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             RA_REPLY_TEXTS) or one re-ask (lib/prompts/review-verdict.md), the PR review comment;
                             lib/devjobs/job_queue.py: queue_job (root signs every new job, `ra-turn sign job`) and
                             root_checked (the runner runs only jobs root checks, `ra-turn check job`, once each);
-                            lib/devjobs/dev_job_steps.py: publish and review stages, with checkpoints for PR waits;
+                            lib/devjobs/dev_job_steps.py: publish and review stages;
                             lib/devjobs/dev_job_worker.py: the worker loop (one thread per job, restart after a
                             deploy once no job runs);
                             lib/devjobs/dev_job_leases.py: parallel jobs (agent_settings.dev_jobs_parallel, default
                             2) on file-scope leases (agent-dev --scope): scheduler (repo + glob overlap, memory gate),
-                            lease widen/pause at pushes and syncs, merge-tree early check, per-job jobs/active/<id>
+                            lease widen/pause at pushes and syncs, per-job jobs/active/<id>
                             markers (agentctl, ra-sleep, /host), per-repo git lock /tmp/ra-git-<repo>.lock;
                             lib/devjobs/dev_job_gates.py: unresolved PR leases, --after dependencies and owner releases
                             (PR states from pr_sync rescans; job records stay signed while queued);
@@ -466,6 +466,9 @@ A new module gets a line in the Layout above (tests/test_repo_tidy.py checks hos
 ## Dev jobs on this repo
 Background dev jobs (`agent-dev`) follow the generic `host/lib/prompts/dev-job-rules.md` / `review-rules.md`; these are
 this repo's details for them (and for anyone writing a PR here).
+- File leases at pushes and syncs already prevent textual conflicts between running jobs. Keep waits for
+  running holders in memory. A job blocked by an unresolved PR saves its branch and ends. A signed
+  continuation starts after the holder's PR merges.
 - **Validation:** `make validate` (fmt, validate, ruff, shellcheck, tests) before committing. Say what was NOT
   tested (e.g. "not run against real AWS/GitHub/Telegram").
 - **Deployment section of the PR description:**
