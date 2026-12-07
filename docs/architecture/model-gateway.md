@@ -8,7 +8,8 @@ The on-demand personal LLM has three separate layers, so the agent harness and t
 2. **Model gateway** (this page): LiteLLM proxy on the host, `127.0.0.1:39200` only. It maps **aliases** to
    backends and holds the backends' real keys.
 3. **Agent harness**: a provider (`host/providers/<name>/provider.sh`) pointed at the gateway, never at a
-   model directly: `local`, Codex on the gateway ([local-provider.md](local-provider.md)).
+   model directly: `local`, Codex on the gateway ([local-provider.md](local-provider.md)), and `deepseek`, the
+   same harness on DeepSeek's aliases ([deepseek-provider.md](deepseek-provider.md)).
 
 Why a gateway: a harness only knows "the model `local-qwen` at the gateway". Switching the model behind an alias,
 comparing it with another (`luna`), or adding a backend is a config change, not a harness change. The real API
@@ -40,6 +41,9 @@ flowchart LR
   `vllm_api_key`. The served model name defaults to `qwen3.6-27b`; `agent_settings.local_model_name` overrides
   it (it must match vLLM's `--served-model-name`).
 - `luna` → OpenAI `gpt-6-luna` (OpenAI's model page lists that id), key `openai_api_key`, for the comparison.
+- `deepseek-flash` → `deepseek/deepseek-flash`, `deepseek-pro` → `deepseek/deepseek-v4-pro`, key
+  `deepseek_api_key`, for the `deepseek` provider ([deepseek-provider.md](deepseek-provider.md)). Their
+  `cost_per_mtok` is the peak-hour cache-miss price, an upper bound; `deepseek-pro` has `"vision": false`.
 
 An alias that isn't ready (no base URL yet, an invalid one, or its key not set) stays listed, and every request
 for it gets a 503 that says why, e.g. `local-qwen isn't set up yet: agent_settings.local_model_base_url isn't set`.
@@ -56,11 +60,14 @@ proxy and got 403).
 `cost_per_mtok` (USD per million tokens, `[input, output]`) is what the trace events' `cost_usd` uses; LiteLLM's
 own price map is never fetched (offline mode). `local-qwen` costs `0` per token: its cost is the GPU's hours.
 
+`vision: false` marks an alias whose model can't read images; the client file lists those as `text_only`, and a
+harness doesn't take images for them. `BACKENDS[...]["params"]` are fixed LiteLLM params for every call of a
+backend (deepseek: `thinking` enabled, see [deepseek-provider.md](deepseek-provider.md#aliases)).
+
 #### Adding a backend or alias
 
 1. A new kind of backend: one `BACKENDS` entry in `model_gateway.py` (LiteLLM's provider prefix and the API's
-   hostnames for the egress allowlist, or `self_hosted` for a private address). Anthropic and DeepSeek are there
-   already.
+   hostnames for the egress allowlist, or `self_hosted` for a private address). Anthropic is there already.
 2. One alias in `models.json`: `backend`, `model`, `key` (a new secret name), `cost_per_mtok`.
 3. `make gateway-secret NAME=<key>` and a deploy. The new key name is accepted as soon as the alias is deployed.
 
@@ -140,8 +147,14 @@ Metadata only, into the host's tracing ([tracing.md](tracing.md)): `/srv/agent/t
 {"v": 1, "ts": "...", "trace_id": "t_..." | null, "type": "model_call", "writer": "gateway",
  "alias": "luna", "backend": "openai", "call_type": "acompletion" | "aresponses" | null, "stream": false,
  "outcome": "ok" | "error" | "refused", "reason": null | "<code>", "status": 200,
- "usage": {"input_tokens": 812, "output_tokens": 95}, "latency_ms": 1420, "ttft_ms": null, "cost_usd": 0.000129}
+ "usage": {"input_tokens": 812, "output_tokens": 95, "cache_hit_tokens": 640}, "latency_ms": 1420, "ttft_ms": null,
+ "cost_usd": 0.000129}
 ```
+
+- `usage.cache_hit_tokens`: input tokens the backend served from its cache, from LiteLLM's usage dict
+  (`metadata.usage_object`, `prompt_tokens_details.cached_tokens`; for DeepSeek its `prompt_cache_hit_tokens`).
+  `null` when the backend didn't say. Events written before this field have no key. `cost_usd` and the daily
+  budget don't use it (they stay at the alias's flat rates); DeepSeek's `/usage` spend does.
 
 - `reason` is a fixed code. Refusals include `bad_key`, `route`, `unknown_alias`, `not_set_up`,
   `daily_budget`, `budget_busy`, `budget_unavailable`, `routing_override` and `background`. Failures include `backend_auth`,

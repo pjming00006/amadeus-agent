@@ -69,11 +69,15 @@ GENERATED = (MASTER, CLIENT)
 PIN = pathlib.Path("gateway/litellm.json")  # under RA_ROOT: the LiteLLM requirement + what the lock omits
 
 # Kinds of backend. prefix: LiteLLM's provider prefix; hosts: what the egress proxy lets through for it;
-# self_hosted: reached directly at the alias's base URL (a private VPC address, never through the proxy).
+# self_hosted: reached directly at the alias's base URL (a private VPC address, never through the proxy);
+# params: fixed LiteLLM params on every call. deepseek: thinking is on server-side by default, but LiteLLM
+# 1.112.1 only puts back the reasoning_content DeepSeek requires on earlier assistant turns ("must be passed
+# back to the API") when the request enables thinking itself (DeepSeekChatConfig._thinking_mode_active).
+# LiteLLM's default api_base for deepseek/ is https://api.deepseek.com/beta (in hosts).
 BACKENDS = {
     "openai": {"prefix": "openai", "hosts": ["api.openai.com"]},
     "anthropic": {"prefix": "anthropic", "hosts": ["api.anthropic.com"]},
-    "deepseek": {"prefix": "deepseek", "hosts": ["api.deepseek.com"]},
+    "deepseek": {"prefix": "deepseek", "hosts": ["api.deepseek.com"], "params": {"thinking": {"type": "enabled"}}},
     "vllm": {"prefix": "hosted_vllm", "hosts": [], "self_hosted": True},
 }
 ALIAS_RE = re.compile(r"[a-z][a-z0-9-]{0,39}")
@@ -139,6 +143,8 @@ def load_models(root=RA_ROOT):
         window = spec.get("context_window")
         if window is not None and (not isinstance(window, int) or isinstance(window, bool) or window < 1024):
             raise GatewayError(f"{where}: context_window must be a whole number of tokens (>= 1024)")
+        if not isinstance(spec.get("vision", True), bool):
+            raise GatewayError(f"{where}: vision must be true or false")
         out[alias] = dict(spec, cost_per_mtok=[float(c) for c in cost])
     return out
 
@@ -203,6 +209,7 @@ def resolve(models, settings, have):
         out[alias] = {"backend": spec["backend"], "model": model, "api_base": None if error else api_base,
                       "ip": ip, "key": spec["key"], "cost": spec["cost_per_mtok"], "error": error,
                       "context_window": spec.get("context_window"),
+                      "vision": spec.get("vision", True),
                       "daily_budget_usd": limit}
     return out
 
@@ -225,8 +232,10 @@ def litellm_config(resolved):
         params = {"model": f"{b['prefix']}/{a['model']}", "api_key": f"os.environ/{env_name(a['key'])}"}
         if a["error"]:
             params = {"model": f"{b['prefix']}/{a['model']}", "api_key": "unset", "api_base": UNSET_BASE}
-        elif b.get("self_hosted"):
-            params["api_base"] = a["api_base"]
+        else:
+            if b.get("self_hosted"):
+                params["api_base"] = a["api_base"]
+            params.update(b.get("params") or {})
         model_list.append({"model_name": alias, "litellm_params": params, "model_info": {"id": alias}})
     return {
         "model_list": model_list,
@@ -286,13 +295,15 @@ def client_doc(resolved, key):
     """CLIENT_FILE: everything a harness needs (and may have). self_hosted: the aliases served by the GPU box
     (a self-hosted backend), so a harness knows when to wake it first (providers/local/provider.sh).
     context_windows: {alias: tokens} for the aliases models.json gives a context_window (the harness's
-    compaction threshold comes from it)."""
+    compaction threshold comes from it). text_only: the aliases whose model can't read images ("vision": false;
+    the harness doesn't advertise images for them)."""
     return {"v": 1, "base_url": BASE_URL, "api_key": key,
             "aliases": {alias: a["error"] for alias, a in resolved.items()},
             "self_hosted": sorted(alias for alias, a in resolved.items()
                                   if BACKENDS.get(a["backend"], {}).get("self_hosted")),
             "context_windows": {alias: a["context_window"] for alias, a in resolved.items()
                                 if a.get("context_window")},
+            "text_only": sorted(alias for alias, a in resolved.items() if a.get("vision") is False),
             "trace_header": "x-ra-trace-id"}
 
 

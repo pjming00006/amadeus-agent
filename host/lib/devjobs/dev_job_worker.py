@@ -45,6 +45,17 @@ def code_hash():
     return h.hexdigest()
 
 
+def recover_interrupted(job, tg, default_chat, reason, error):
+    dj = _dj()
+    job.pop("waiting", None)
+    dj.finish_job(job, "failed", "error", reason, error=error)
+    if reason == "worker_restart":
+        dj.remove_checkouts(job)  # run_job's finally already cleans up when its thread unwinds
+    dj.job_failures.report(job)
+    msg = "❌ " + dj.notice(f"Job {job['id']} failed", ("Reason", error))
+    tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"])
+
+
 def spawn(job, tg, default_chat):
     """Run the job in its own thread. -> the thread."""
     dj = _dj()
@@ -53,7 +64,18 @@ def spawn(job, tg, default_chat):
             dj.run_job(job, tg, default_chat)
         except BaseException as e:  # noqa: BLE001  (run_job catches the job's errors; this is a last resort)
             dj.log(f"job {job.get('id')}: worker thread died: {e!r}")
-            dj.leases.unmark_active(dj.JOBS_DIR, job["id"])
+            try:
+                try:
+                    saved = dj.load_job(job["id"])
+                except (OSError, ValueError):
+                    saved = None
+                if saved and saved["status"] == "running":
+                    recover_interrupted(saved, tg, default_chat, "thread_died", "the job worker thread stopped unexpectedly")
+                else:
+                    dj.job_action(saved or job, "worker", "error", "thread_died")
+            finally:
+                dj.leases.unmark_active(dj.JOBS_DIR, job["id"])
+                dj.leases.drop_pauses(job["id"])
     t = threading.Thread(target=target, name=f"job-{job['id']}", daemon=True)
     t.start()
     return t
@@ -79,17 +101,12 @@ def main():
     dj.JOBS_DIR.mkdir(parents=True, exist_ok=True)
     started_with = dj.code_hash()
     tg, default_chat = dj.telegram()
+    rejected = set()
     # A restart mid-job (reboot, crash, a deploy's needrestart) leaves it "running": mark it failed and say so;
     # its checkouts get removed.
-    for j in dj.list_jobs():
+    for j in dj.list_jobs(rejected=rejected):
         if j["status"] == "running":
-            j.update(status="failed", error="the job worker restarted mid-job", finished=dj.now_iso())
-            j.pop("waiting", None)
-            dj.save_job(j)
-            dj.remove_checkouts(j)
-            dj.job_failures.report(j)
-            msg = "❌ " + dj.notice(f"Job {j['id']} failed", ("Reason", j["error"]))
-            tg and dj.dev_chat.send(tg, j.get("chat_id") or default_chat, msg, default_chat, j["id"])
+            recover_interrupted(j, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
     dj.leases.clear_active(dj.JOBS_DIR)
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
     threads, restart = {}, False
@@ -106,12 +123,11 @@ def main():
                 return 0
         else:
             settled = time.monotonic() - last_start >= dj.leases.START_GAP
-            start, _ = dj.startable(dj.list_jobs(), dj.leases.mem_available_mb() if settled else None)
+            start, _ = dj.startable(dj.list_jobs(rejected=rejected), dj.leases.mem_available_mb() if settled else None)
             job = start[0] if start else None  # one start per pass: the next one sees its lease and memory
             if job and not dj.root_checked(job, tg, default_chat):
                 continue
-            if job:
-                dj.claim(job)
+            if job and dj.claim(job):
                 threads[job["id"]] = dj.spawn(job, tg, default_chat)
                 last_start = time.monotonic()
                 continue

@@ -4,6 +4,7 @@ Provider-neutral. Each provider can ship host/providers/<name>/usage.py defining
 
     NAME = "Claude"                      # display name (optional; default: provider name)
     def usage(fetch, config_dir, now) -> dict
+    def usage(fetch, config_dir, now, tz) -> dict   # or this: tz = the owner's tzinfo (None: look it up)
 
   fetch(url, headers)  GET with a short timeout -> (HTTP status, parsed JSON or None);
                        raises OSError (URLError, timeout) when there's no answer at all
@@ -20,7 +21,9 @@ and returning
      "note": "..." | absent,                         # one extra line
      "logged_out": True | absent,                    # no login in that dir (work blocks are hidden)
      "error": "..." | None,
-     "not_applicable": "<why>" | absent}               # no usage limits at all: "usage: not applicable (why)"
+     "not_applicable": "<why>" | absent,               # no usage limits at all: "usage: not applicable (why)"
+     "lines": ["Spend this month: $1.20", ...] | absent}  # plain lines after the windows (e.g. pay-as-you-go
+                                                         # spend); with lines, no windows is not worth a line
 
 Each provider gets one block per account: main always, work only when its dir exists and
 it's logged in. With two blocks (or when this chat is on a non-main account) they're
@@ -34,6 +37,7 @@ failing never hides another. Stdlib only, nothing is logged.
 """
 
 import concurrent.futures
+import inspect
 import json
 import pathlib
 import time
@@ -75,11 +79,12 @@ def load_provider(name, root=RA_ROOT):
     return mod
 
 
-def query(name, mod, config_dir, now, fetcher):
+def query(name, mod, config_dir, now, fetcher, tz=None):
     if mod is None or not hasattr(mod, "usage"):
         return None
     try:
-        result = mod.usage(fetcher, config_dir, now)
+        wants_tz = "tz" in inspect.signature(mod.usage).parameters
+        result = mod.usage(fetcher, config_dir, now, tz=tz) if wants_tz else mod.usage(fetcher, config_dir, now)
         return result if isinstance(result, dict) else {"error": "usage: unexpected result"}
     except OSError as e:  # URLError, socket timeout: no answer at all
         return {"error": f"usage request failed ({describe_error(getattr(e, 'reason', None) or e)})"}
@@ -178,10 +183,11 @@ def block(name, display, result, now, tz, current, fallbacks, account=None, is_c
         lines.append("limit reached")
     for w in result.get("windows") or []:
         lines.append(window_line(w, lambda ts: when(ts, now, tz)))
-    if not result.get("windows"):
+    if not result.get("windows") and not result.get("lines"):
         lines.append("no usage windows reported")
     if result.get("as_of"):
         lines.append(f"as of {result.get('as_of_label') or 'last check'} {stamp(float(result['as_of']), now, tz)}")
+    lines += [str(line) for line in result.get("lines") or []]
     if result.get("note"):
         lines.append(result["note"])
     return lines
@@ -216,7 +222,7 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
     jobs = [(name, acct, d) for name in providers for acct, d in targets(name, home, root)]
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(len(jobs), 1))
     try:
-        futures = {(name, acct): pool.submit(query, name, mods[name], d, now, fetcher) for name, acct, d in jobs}
+        futures = {(name, acct): pool.submit(query, name, mods[name], d, now, fetcher, tz) for name, acct, d in jobs}
         deadline = time.monotonic() + OVERALL_TIMEOUT
         for key, fut in futures.items():
             try:
@@ -263,13 +269,13 @@ class AccountCache:
         self.root, self.home, self.fetcher = root, home or pathlib.Path.home(), fetcher
         self.entries = OrderedDict()
 
-    def get(self, agent, account, now):
+    def get(self, agent, account, now, tz=None):
         key = agent, account
         entry = self.entries.pop(key, None)
         if entry is None or now >= entry[0]:
             _, previous, observed, _ = entry or (0, None, 0, False)
             directory = accounts.config_dir(agent, account, self.home, self.root) or self.home
-            result = query(agent, load_for_report(agent, self.root), directory, now, self.fetcher)
+            result = query(agent, load_for_report(agent, self.root), directory, now, self.fetcher, tz)
             failed = bool(result and result.get("error"))
             if result and not failed:
                 source_at = min(float(result.get("as_of") or now), now)
@@ -326,6 +332,8 @@ def account_lines(snapshot, now, tz, detailed=False):
     if detailed and result.get("limited"):
         lines.append("Limit reached at last check" if stale else "Limit reached")
     lines.extend(window_line(w, reset) for w in windows[:12 if detailed else 4])
-    if not windows:
+    extra = [str(line) for line in result.get("lines") or []]
+    lines.extend(extra if detailed else extra[:1])
+    if not windows and not extra:
         lines.append("No usage windows reported.")
     return lines

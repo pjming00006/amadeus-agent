@@ -97,18 +97,27 @@ class RunJobTest(JobHarness):
         self.assertEqual(dev_jobs.active_ids(), [])
 
     def test_cancelled_job(self):
-        (self.tmp / "jobs/abcdef.cancel").touch()
-        self.job.update(status="running", created="2026-11-21T08:59:00Z", started="2026-11-21T09:00:00Z")
+        self.job["created"] = "2026-11-21T08:59:00Z"
+        with mock.patch.object(dev_jobs, "now_iso", return_value="2026-11-21T09:00:00Z"):
+            self.assertTrue(dev_jobs.claim(self.job))
+        outcome = mock.Mock()
+        self.assertIn("stopping", dev_jobs.telegram_command("/stopjob abcdef", on_outcome=outcome))
+        outcome.assert_called_once_with("ok", "stop_requested")
         with mock.patch.object(dev_jobs.subprocess, "Popen", self.popen(self)), \
-                mock.patch.object(dev_jobs, "now_iso", return_value="2026-11-21T09:03:00Z"), \
-                mock.patch.object(dev_jobs.tracing, "write_action") as trace:
+                mock.patch.object(dev_jobs, "now_iso", return_value="2026-11-21T09:03:00Z"):
             dev_jobs.run_job(self.job, None, None)
-        trace.assert_any_call("dev_job", "dev_job.timing", "ok", trace_id=self.job["trace_id"],
-                              job_id="abcdef", status="cancelled", queue_ms=60000, duration_ms=180000)
+        (timing,) = [e for e in support.agent_actions("dev_job.timing") if e["trace_id"] == self.job["trace_id"]]
+        self.assertEqual(timing["outcome"], "ok")
+        self.assertEqual(timing["meta"],
+                         {"job_id": "abcdef", "status": "cancelled", "queue_ms": 60000, "duration_ms": 180000})
         self.assertEqual(self.saved()["status"], "cancelled")
         self.assertEqual(self.calls, [])  # stopped before the first agent turn
         self.assertFalse((self.tmp / "jobs/abcdef.cancel").exists())
         self.assertEqual(dev_jobs.active_ids(), [])
+        for action, reason, meta in (("start", None, {"origin_trace_id": None}), ("cancel", None, {}),
+                                      ("state", "cancelled", {"status": "cancelled"})):
+            (ev,) = [e for e in support.agent_actions(f"dev_job.{action}") if e["trace_id"] == self.job["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("ok", reason, dict(meta, job_id="abcdef")))
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")

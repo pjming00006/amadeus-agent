@@ -18,7 +18,7 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat, job, homeline, mail, github, gateway, gpu, peer), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job, homeline, mail, github, gateway, gpu, peer, routes), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.
@@ -26,14 +26,19 @@ flowchart LR
   - root Python tools: the tool's `log_event()` writes its audit line, then `ra_common.activity.from_audit()`
     maps it (`AUDIT_EVENTS`, or the tool's own table: ra-mail's `MAIL_EVENTS`, ra-repo's `REPO_EVENTS`,
     ra-homeline's `HOMELINE_EVENTS`; `actor` / `outcome` only when the line decides them);
-  - root shell scripts (ra-sleep, agentctl): `activity_record [--request-id ID] SOURCE ACTION OUTCOME ...`, the
-    CLI form of the same module;
-  - `ra-gpu` (root): `ra_common.activity.record("gpu", start | stop, started | done | refused, ...)` for a start
-    or stop that changed something, a refused start, and the stop asked at the host's power-off;
+  - root shell scripts: `activity_record [--request-id ID] SOURCE ACTION OUTCOME ...`, the CLI form of the same
+    module (`agentctl update`); ra-sleep's `power_event` and agentctl's idle stop (`idle_stop_event`) call
+    `ra_common.activity.record` and `trace.trace_write` in one embedded Python step, so each power outcome has its
+    activity line and its action event (`power.sleep` / `power.cancel` / `power.idle_stop`) under one trace id;
+  - `ra-gpu` (root): `ra_common.activity.record("gpu", start | stop, started | done | refused, ...)`: a start
+    that changed something, a refused start, a stop asked (`started`), the stop it later observed (`done`,
+    actor `system`, once per run) and the stop asked at the host's power-off;
   - `agentctl gateway secret` (`host/lib/gateway/model_gateway.py`, root, from `make gateway-secret`):
     `ra_common.activity.record("gateway", "secret", done | refused, actor="owner")`, the key's name only;
   - the wake-bot Lambda: `activity.record(source, action, outcome, request_id, who(user_id), ...)` (no other
-    wrapper);
+    wrapper); automatic wakes (a queued message or a fired task found the host off) record system `power wake`
+    / `wake_wait` events under the wake's own trace id, with `via` (`queue` / `schedule`), a fixed `reason` on
+    failure or refusal, and `origin_trace_id`: the trace id of the message or task that caused the wake;
   - the deployer's build: `deploy.sh`'s `record()` imports the embedded copy of `activity_event.py` (the
     buildspec writes it to `/tmp/activity/`).
 
@@ -55,7 +60,8 @@ flowchart LR
   `laptop-on` / `laptop-off`), its approval requests and the browser's
   uses. A use comes from the browser's outbox, so it's logged as `reported_by: browser`, and its "approved" only
   stands when root's used-request record shows the owner's Approve for that request and site (else
-  `approved-unverified`). ra-sleep records its power-off / cancel / refusal; `agentctl update` the host update
+  `approved-unverified`). ra-sleep records its power-off / cancel / refusal / failure; agentctl's idle stop its
+  request, acceptance or failure; `agentctl update` the host update
   and any automatic rollback. One file per UTC day under `/srv/agent/activity` (root-owned, 0644, append-only;
   the directory is `root:agent 0750`), pruned after 400 days. The per-tool audit logs stay the source of each
   tool's `--history` (they hold more, e.g. hashes, and older requests); the activity log is the cross-tool index.

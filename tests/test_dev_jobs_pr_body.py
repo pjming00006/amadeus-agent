@@ -14,6 +14,10 @@ GOOD = ("## Why\nX was missing.\n\n## What\n- host/lib/x.py: does X\n\n"
 
 class FakeRunner:
     """Just what Runner.publish_fix / refresh_pr_body touch."""
+
+    _git = dj.Runner._git
+    push_branch = dj.Runner.push_branch
+    patch_pr_body = dj.Runner.patch_pr_body
     refresh_pr_body = dj.Runner.refresh_pr_body
     publish_fix = dj.Runner.publish_fix
 

@@ -328,8 +328,9 @@ class Overview:
             act = rootlib()
             problems = []
             events += act.read_local(now - timedelta(seconds=APPROVAL_TTL + 3600), problems=problems)
-            events += self.remote_events(act, now)
+            events += self.remote_events(act, now, problems)
             if problems:
+                failed.append("approvals")
                 log(f"overview: activity log: {problems[0]}")
         except Exception as e:  # noqa: BLE001
             failed.append("approvals")
@@ -371,19 +372,19 @@ class Overview:
                 log(f"overview: agent-tasks list: {e!r}")
         return self.tasks
 
-    def remote_events(self, act, now):
+    def remote_events(self, act, now, problems):
         bucket = getattr(self.bridge, "activity_bucket", None)
         if not bucket:
             return []
         t = now.timestamp()
         if self.remote_stale or t - self.remote_at >= REMOTE_EVERY:
             self.remote_stale = False
-            problems = []
+            remote_problems = []
             s3 = self.s3 or host_config.aws_client("s3")
-            got = act.read_remote(s3, bucket, now - timedelta(seconds=APPROVAL_TTL + 3600), problems,
+            got = act.read_remote(s3, bucket, now - timedelta(seconds=APPROVAL_TTL + 3600), remote_problems,
                                   keep=lambda key: bool(REMOTE_KEY.fullmatch(key)))
-            if problems:
-                log(f"overview: Telegram-side activity log: {problems[0]}")
+            if remote_problems:
+                problems.extend(remote_problems)
             else:
                 self.remote, self.remote_at = got, t
         return self.remote
@@ -396,7 +397,7 @@ class Overview:
                 return self._refresh(safety, now or datetime.now(timezone.utc), trace)
         except Exception as e:  # noqa: BLE001
             log(f"overview: refresh failed: {e!r}")
-            tracing.write_action("bridge", "overview.refresh", "error", e.__class__.__name__, trace)
+            tracing.write_action("bridge", "overview.refresh", "error", "refresh_failed", trace)
             return "error"
 
     def _refresh(self, safety, now, trace):
@@ -411,10 +412,13 @@ class Overview:
                   "queued": len(data.get("queued") or []), "due": len(data.get("due") or [])}
         reason = "partial" if failed else None
         mid = st.get("message_id")
-        if mid and body == st.get("body") and not safety:
-            tracing.write_action("bridge", "overview.refresh", "ok", reason, trace, mode="unchanged", **counts)
+        changed = not mid or body != st.get("body")
+        if not changed and not safety:
+            if reason:
+                tracing.write_action("bridge", "overview.refresh", "error", reason, trace, mode="unchanged", **counts)
             return "unchanged"
         mode = "edit"
+        pin_reason = None
         if mid:
             answer = self.call("editMessageText", chat_id=int(owner), message_id=mid, text=text, parse_mode="HTML",
                                disable_web_page_preview=True)
@@ -424,37 +428,48 @@ class Overview:
                 tracing.write_action("bridge", "overview.refresh", "error", "edit_failed", trace, mode=mode, **counts)
                 return "error"
             elif safety:
-                self.check_pinned(owner, mid)
+                repinned, pin_reason = self.check_pinned(owner, mid)
+                if repinned:
+                    mode = "repin"
         if not mid:
             mode = "create" if mode == "edit" else mode
-            mid = self.create(owner, text)
+            mid, pin_reason = self.create(owner, text)
             if not mid:
                 tracing.write_action("bridge", "overview.refresh", "error", "send_failed", trace, mode=mode, **counts)
                 return "error"
         st.update(message_id=mid, body=body, at=int(now.timestamp()))
         save(st)
-        tracing.write_action("bridge", "overview.refresh", "ok", reason, trace, mode=mode, **counts)
+        reason = pin_reason or reason
+        if changed or mode != "edit" or reason:
+            tracing.write_action("bridge", "overview.refresh", "error" if reason else "ok", reason, trace,
+                                 mode=mode, **counts)
         return mode
 
     def call(self, method, **params):
         return self.bridge.tg.call(method, **params)
 
     def create(self, owner, text):
-        """Send the overview silently and pin it without a notification. -> its message id, or None."""
+        """Send and pin silently. Return the message ID and any pin failure code."""
         answer = pinned_card.send(self.call, owner, text, parse_mode="HTML")
         mid = pinned_card.message_id(answer)
         if mid:
             pinned = pinned_card.pin(self.call, owner, mid)
             if not ok(pinned):
                 log(f"overview: couldn't pin it: {(pinned or {}).get('description')}")
-        return mid
+                return mid, "pin_failed"
+        return mid, None
 
     def check_pinned(self, owner, mid):
-        """No pinned message in the private chat at all (ours was unpinned by hand): pin ours again."""
+        """Restore a missing pin. Return whether it was restored and any failure code."""
         chat = self.call("getChat", chat_id=int(owner))
         info = chat.get("result") if ok(chat) else None
-        if isinstance(info, dict) and not info.get("pinned_message"):
-            pinned_card.pin(self.call, owner, mid)
+        if not isinstance(info, dict):
+            return False, "pin_check_failed"
+        if info.get("pinned_message"):
+            return False, None
+        if not ok(pinned_card.pin(self.call, owner, mid)):
+            return False, "pin_failed"
+        return True, None
 
     # /overview ----
 

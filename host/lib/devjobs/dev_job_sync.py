@@ -127,7 +127,7 @@ def tail(text, chars):
 class SyncSteps:
     """Needs from the Runner: job, repo_dir, dev_dir, base, base_ref, branch, dev_rules, pr_number, _git(),
     note(), tell(), update(), agent_turn(), wait_killable(), pr_comment(), review_checkout(), review_turn(),
-    load(), lease_check() (lib/devjobs/dev_job_leases.py: every sync checks the job's lease first)."""
+    load(), push_branch(), lease_check() (lib/devjobs/dev_job_leases.py: every sync checks the job's lease first)."""
 
     def merge_settings(self, repo_dir, worktree):
         """MERGE_CONFIG in a job's dev worktree. A git that refuses it is noted, never a failed job."""
@@ -264,8 +264,8 @@ class SyncSteps:
                 self._git(self.dev_dir, "reset", "--quiet", "--hard", before, check=False)
                 self.note(f"reset {self.branch} to {before[:7]} (before the sync turn): a merge that hasn't passed "
                           "the repo check is never pushed")
-        self._git(self.dev_dir, "push", "--quiet", "origin", self.branch)
-        self.pr_comment(self.pr_number, synced_comment(job, self.base, conflicts, merge))
+        self.push_branch(self.dev_dir, self.branch, "sync")
+        self.pr_comment(self.pr_number, synced_comment(job, self.base, conflicts, merge), stage="sync")
         return {"merge": merge, "files": conflicts, "reply": reply or "", "check": check}
 
     def merge_left_clean(self, conflicts, who, reply=None):

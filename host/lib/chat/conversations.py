@@ -7,7 +7,8 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         so "agent"/"account"/"session"/"history"/"stalled" mean "this chat now"):
                         conv_id, agent, account, session, title, created, last_active, last_reply
                         (epoch of the agent's last reply), history, stalled, ctx ({"tokens", "cost"}
-                        of the last turn, lib/chat/chat_idle.py)
+                        of the last turn, lib/chat/chat_idle.py), context_nudge (last threshold reached),
+                        previous_summary (quoted on the first turn after a summary handoff)
   "convs"               the other conversations, parked: {conv_id: {the same CONV_KEYS}}. /new,
                         "Continue with", a reply-switch park the current one here; scheduled task
                         runs register theirs here (never current until the owner replies to them); a
@@ -25,7 +26,7 @@ Chat state (one entry per Telegram chat in telegram-chats.json):
                         (take_carry, from switch_for_reply). Used once; any /new (start_new) drops an unused one
   "reactions"           the owner's emoji reactions waiting for their conversation's next turn (lib/chat/chat_reactions.py)
   "new_at", "owner_sent", "idle"   chat-level watermarks (/new; the owner's latest chat message's
-                        SentTimestamp; the idle notice, lib/chat/chat_idle.py)
+                        SentTimestamp; the idle or size notice, lib/chat/chat_idle.py)
   "reply_msg"           the last part of the current conversation's latest answered reply, as sent:
                         {"conv", "reply" (its last_reply), "id", "text", "html"}: the idle notice is
                         appended to it (lib/chat/chat_idle.py). Set only for chat replies (no buttons of their own)
@@ -46,7 +47,7 @@ import host_config  # same directory
 from chat.telegram_format import BUTTON, notice
 
 CONV_KEYS = ("conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
-             "history", "stalled", "ctx")
+             "history", "stalled", "ctx", "context_nudge", "previous_summary")
 TITLE_CHARS = 40
 MSG_DAYS = 30
 MSG_MAX = 400
@@ -402,6 +403,33 @@ def reply_sent(chat, conv_id, parts):
         last = parts[-1]
         chat["reply_msg"] = {"conv": conv_id, "reply": chat["last_reply"], "id": last.get("id"),
                              "text": last.get("text"), "html": bool(last.get("html"))}
+
+
+def save_reply(state, key, lock, save, conv, ids, reply=None, parts=None):
+    """Index sent or received messages, and keep the last sent reply part for a conversation notice."""
+    ids = [i for i in ids if i]
+    if ids:
+        with lock:
+            chat = state.setdefault(key, {})
+            index(chat, ids, conv, text=reply)
+            if parts:
+                reply_sent(chat, conv, parts)
+            save(state)
+
+
+def commit_turn(state, key, turn, initial_chat, session, account, what, update, save):
+    """Commit the session and its state together, unless /new superseded the turn."""
+    with turn.lock:
+        if turn.aborted:
+            host_config.log(f"chat {key}: {what} stopped by /new; nothing sent or saved")
+            return False
+        turn.committed = True
+        chat = state.setdefault(key, initial_chat)
+        if session:
+            chat["session"], chat["account"] = session, account
+        update(chat)
+        save(state)
+    return True
 
 
 def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None):

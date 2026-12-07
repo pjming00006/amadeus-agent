@@ -44,6 +44,14 @@ finish() {
 
 g() { git -C "$REPO" "$@"; }
 
+backup_trace_id=
+backup_action() {
+  if [ -z "$backup_trace_id" ]; then
+    backup_trace_id=$(python3 -I "$RA_ROOT/lib/tracing/tracing.py" new-id) || return 0
+  fi
+  RA_TRACE_ID=$backup_trace_id python3 -I "$RA_ROOT/lib/tracing/tracing.py" action memory-backup "$@" || true
+}
+
 # Secret-looking content: private key blocks and well-known token formats. Deliberately simple.
 SECRET_RE='-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{32,}|xox[abposr]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|ya29\.[0-9A-Za-z_-]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{33}'
 
@@ -106,14 +114,22 @@ while IFS= read -r -d '' f; do
     g reset -q -- "$f"
   fi
 done < <(g diff --cached --name-only -z --diff-filter=AM)
-[ "${#held[@]}" -eq 0 ] || log "refused to commit secret-looking file(s): ${held[*]} (remove the secret from $MEM)"
+if [ "${#held[@]}" -gt 0 ]; then
+  log "refused to commit secret-looking file(s): ${held[*]} (remove the secret from $MEM)"
+  backup_action memory_backup.commit refused --reason files_held
+fi
 
 committed=""
 changed=$(g diff --cached --name-only | wc -l)
 if [ "$changed" -gt 0 ]; then
   msg="sync $(TZ=$TZ_NAME date +%F): $changed changed"
   g -c user.name=remote-agent -c "user.email=remote-agent@$(hostname)" -c commit.gpgsign=false \
-    commit -q -m "$msg"
+    commit -q -m "$msg" || {
+      rc=$?
+      backup_action memory_backup.commit error --reason commit_failed
+      exit "$rc"
+    }
+  backup_action memory_backup.commit ok
   committed=$msg
 fi
 
@@ -122,8 +138,10 @@ pushed=0
 if g rev-parse -q --verify HEAD >/dev/null; then
   if [ "$has_remote" = 0 ] || [ "$(g rev-list --count "$remote_ref..HEAD")" -gt 0 ]; then
     if ! timeout 120 git -C "$REPO" push -q origin "HEAD:refs/heads/$BRANCH" 2>/dev/null; then
+      backup_action memory_backup.push error --reason push_failed
       finish 1 error "${committed:-no new changes}; git push failed (retried next run)"
     fi
+    backup_action memory_backup.push ok
     pushed=1
   fi
 fi

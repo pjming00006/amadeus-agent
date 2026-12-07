@@ -331,6 +331,36 @@ def _isolate_chat_decisions():
 
 _isolate_chat_decisions()
 
+JOB_ROUTES = pathlib.Path(tempfile.mkdtemp(prefix="ra-routing-"))
+atexit.register(shutil.rmtree, JOB_ROUTES, True)
+
+
+def _isolate_job_routes():
+    """lib/job_routes.py reads its rules from a throwaway dir this user owns, never /srv/agent/routing: no test runs
+    on a routing rule unless it writes one (write_routes)."""
+    import job_routes  # host/lib
+
+    job_routes.ROUTES_FILE = str(JOB_ROUTES / "routing" / "routes.json")
+    job_routes.OWNER_UID = os.getuid()
+
+
+def write_routes(rules, changed=1):
+    """Routing rules for lib/job_routes.py ({kind: (agent, account)}; {} removes the file)."""
+    import job_routes
+    from ra_common import routes
+
+    p = pathlib.Path(job_routes.ROUTES_FILE)
+    if not rules:
+        p.unlink(missing_ok=True)
+        return
+    p.parent.mkdir(mode=0o755, exist_ok=True)
+    p.write_text(routes.dump({"changed": changed, "rules": {k: {"agent": a, "account": c, "changed": changed}
+                                                            for k, (a, c) in rules.items()}}))
+    p.chmod(0o644)
+
+
+_isolate_job_routes()
+
 
 def point_traces(mod):
     """A loaded root tool writes its action events under TRACES (ra_common.trace.TRACE_DIR, set above)."""

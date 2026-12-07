@@ -27,7 +27,7 @@ from tracing import tracing
 
 ROOT = support.ROOT
 SETTINGS_ON = {"model_gateway": "on", "local_model_base_url": "http://10.0.1.23:8000/v1"}
-ALL_KEYS = {"openai_api_key", "vllm_api_key"}
+ALL_KEYS = {"openai_api_key", "vllm_api_key", "deepseek_api_key"}
 
 
 def mode(p):
@@ -37,10 +37,40 @@ def mode(p):
 class Aliases(unittest.TestCase):
     def test_repo_models(self):
         models = mg.load_models(ROOT / "host")
-        self.assertEqual(sorted(models), ["local-qwen", "luna"])
+        self.assertEqual(sorted(models), ["deepseek-flash", "deepseek-pro", "local-qwen", "luna"])
         self.assertEqual(models["luna"]["model"], "gpt-6-luna")
         self.assertEqual(models["local-qwen"]["backend"], "vllm")
-        self.assertEqual(mg.secret_names(models), ["openai_api_key", "vllm_api_key"])
+        self.assertEqual(mg.secret_names(models), ["deepseek_api_key", "openai_api_key", "vllm_api_key"])
+
+    def test_deepseek_aliases(self):
+        # Both on DeepSeek's own API (LiteLLM's deepseek/ prefix; its default api_base is on api.deepseek.com,
+        # the backend's egress host), one key; cost = the peak-hour cache-miss price (an upper bound).
+        models = mg.load_models(ROOT / "host")
+        flash, pro = models["deepseek-flash"], models["deepseek-pro"]
+        self.assertEqual((flash["backend"], flash["model"], flash["key"]), ("deepseek", "deepseek-flash", "deepseek_api_key"))
+        self.assertEqual((pro["backend"], pro["model"], pro["key"]), ("deepseek", "deepseek-v4-pro", "deepseek_api_key"))
+        self.assertEqual((flash["cost_per_mtok"], pro["cost_per_mtok"]), ([0.30, 1.20], [1.32, 3.96]))
+        self.assertEqual((flash["context_window"], pro["context_window"]), (262144, 262144))
+        r = mg.resolve(models, {}, {"deepseek_api_key"})
+        self.assertEqual((r["deepseek-flash"]["error"], r["deepseek-pro"]["error"]), (None, None))
+        self.assertEqual((r["deepseek-flash"]["daily_budget_usd"], r["deepseek-pro"]["daily_budget_usd"]),
+                         (mg.DEFAULT_DAILY_USD, mg.DEFAULT_DAILY_USD))
+        self.assertEqual(mg.egress_hosts(r), ["api.deepseek.com"])
+        by = {m["model_name"]: m["litellm_params"] for m in mg.litellm_config(r)["model_list"]}
+        thinking = {"thinking": {"type": "enabled"}}  # LiteLLM then puts back reasoning_content on earlier turns
+        self.assertEqual(by["deepseek-flash"], {"model": "deepseek/deepseek-flash",
+                                                "api_key": "os.environ/DEEPSEEK_API_KEY", **thinking})
+        self.assertEqual(by["deepseek-pro"], {"model": "deepseek/deepseek-v4-pro",
+                                              "api_key": "os.environ/DEEPSEEK_API_KEY", **thinking})
+        self.assertNotIn("api_base", by["deepseek-flash"])  # LiteLLM's default, on api.deepseek.com
+        unset = mg.litellm_config(mg.resolve(models, {}, set()))["model_list"]
+        self.assertNotIn("thinking", next(m for m in unset if m["model_name"] == "deepseek-pro")["litellm_params"])
+        doc = mg.client_doc(r, "k")
+        self.assertEqual(doc["text_only"], ["deepseek-pro"])  # flash reads images, pro doesn't
+        self.assertEqual(doc["context_windows"]["deepseek-flash"], 262144)
+        self.assertNotIn("deepseek-flash", doc["self_hosted"])
+        missing = mg.resolve(models, {}, set())
+        self.assertIn("make gateway-secret NAME=deepseek_api_key", missing["deepseek-flash"]["error"])
 
     def test_broken_models_refused(self):
         bad = [
@@ -51,6 +81,7 @@ class Aliases(unittest.TestCase):
             {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "base_url_setting": "u_url"}}},
             {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "cost_per_mtok": [1]}}},
             {"aliases": {"Bad Alias": {"backend": "openai", "model": "m", "key": "k_key"}}},
+            {"aliases": {"x": {"backend": "openai", "model": "m", "key": "k_key", "vision": "no"}}},
         ]
         for raw in bad:
             with tempfile.TemporaryDirectory() as d, self.subTest(raw=raw):
@@ -95,13 +126,14 @@ class Config(unittest.TestCase):
 
     def test_ready(self):
         r = mg.resolve(self.models, dict(SETTINGS_ON, local_model_name="qwen-test"), ALL_KEYS)
-        self.assertEqual({a: v["error"] for a, v in r.items()}, {"local-qwen": None, "luna": None})
+        self.assertEqual({a: v["error"] for a, v in r.items()},
+                         {"local-qwen": None, "luna": None, "deepseek-flash": None, "deepseek-pro": None})
         cfg = mg.litellm_config(r)
         by = {m["model_name"]: m["litellm_params"] for m in cfg["model_list"]}
         self.assertEqual(by["local-qwen"], {"model": "hosted_vllm/qwen-test", "api_key": "os.environ/VLLM_API_KEY",
                                             "api_base": "http://10.0.1.23:8000/v1"})
         self.assertEqual(by["luna"], {"model": "openai/gpt-6-luna", "api_key": "os.environ/OPENAI_API_KEY"})
-        self.assertEqual(mg.egress_hosts(r), ["api.openai.com"])
+        self.assertEqual(mg.egress_hosts(r), ["api.deepseek.com", "api.openai.com"])
         self.assertEqual(mg.direct_ips(r), ["10.0.1.23"])
         dropin = mg.dropin_text(pathlib.Path("/opt/ra-gateway/abc"), mg.direct_ips(r), ROOT / "host")
         self.assertIn("IPAddressAllow=10.0.1.23/32", dropin)
@@ -293,13 +325,29 @@ class Hooks(unittest.TestCase):
         ev = gateway_hooks.call_event(slo, True, self.ALIASES, "t_0123456789abcdef")
         self.assertEqual(ev["alias"], "luna")
         self.assertEqual(ev["backend"], "openai")
-        self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200})
+        self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200, "cache_hit_tokens": None})
         self.assertEqual((ev["latency_ms"], ev["ttft_ms"]), (1500, 250))
         self.assertAlmostEqual(ev["cost_usd"], (1000 * 0.1 + 200 * 0.5) / 1e6)
         self.assertEqual((ev["outcome"], ev["status"], ev["trace_id"]), ("ok", 200, "t_0123456789abcdef"))
         text = json.dumps(ev)
         for leak in ("PROMPT-TEXT", "COMPLETION-TEXT", "api.openai.com", "HASH"):
             self.assertNotIn(leak, text)
+
+    def test_cache_hit_tokens_from_litellms_usage_object(self):
+        def hits(usage_object, tokens_in=1000):
+            slo = {"model_group": "luna", "prompt_tokens": tokens_in, "completion_tokens": 10,
+                   "metadata": {"usage_object": usage_object}}
+            return gateway_hooks.call_event(slo, True, self.ALIASES)["usage"]["cache_hit_tokens"]
+        # chat usage, and a Responses call's usage after LiteLLM maps it to chat usage (checked in 1.112.1)
+        self.assertEqual(hits({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 900}}), 900)
+        self.assertEqual(hits({"prompt_cache_hit_tokens": 640, "prompt_cache_miss_tokens": 360}), 640)
+        self.assertEqual(hits({"input_tokens_details": {"cached_tokens": 12}}), 12)
+        self.assertEqual(hits({"prompt_tokens_details": {"cached_tokens": 0}}), 0)
+        for unknown in ({}, None, {"prompt_tokens_details": None}, {"prompt_tokens_details": {"cached_tokens": -1}},
+                        {"prompt_tokens_details": {"cached_tokens": 1001}}):
+            self.assertIsNone(hits(unknown), unknown)
+        self.assertIsNone(hits({"prompt_cache_hit_tokens": 5}, tokens_in=None))
+        self.assertIsNone(gateway_hooks.refusal_event("route")["usage"]["cache_hit_tokens"])
 
     def test_failure_event_reason_codes(self):
         def fail(**err):

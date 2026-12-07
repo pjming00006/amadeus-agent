@@ -2,6 +2,7 @@
 before other queued jobs, oldest first within each group; the running job is never interrupted; /jobs, the
 agent-dev start line and the Sync tap answer show that order."""
 
+import json
 import os
 import pathlib
 import shutil
@@ -128,9 +129,25 @@ class QueueTest(unittest.TestCase):
         agent_dev = support.load_tool("agent-dev")
         argv = ["agent-dev", "start", "--repo", "r", "--agent", "claude", "--task", "A change."]
         with mock.patch.object(agent_dev.accounts, "logged_in", lambda agent, account, root=None: True), \
-                mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out:
+                mock.patch.object(sys, "argv", argv), mock.patch("builtins.print") as out, \
+                mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_adc0000000000006"}):
             agent_dev.main()
         self.assertIn("(3 job(s) ahead; waits: lease overlap with run001 in r)", out.call_args[0][0])
+        ev = support.agent_actions("dev_job.queue")[-1]
+        queued = dev_jobs.load_job(ev["meta"]["job_id"])
+        self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
+                         (queued["trace_id"], "ok", None,
+                          {"job_id": queued["id"], "origin_trace_id": "t_adc0000000000006"}))
+
+    def test_start_refusal_uses_origin_trace_without_cli_arguments(self):
+        agent_dev = support.load_tool("agent-dev")
+        argv = ["agent-dev", "start", "--repo", "missing", "--task", "private prompt"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_adc0000000000007"}), \
+                self.assertRaises(SystemExit):
+            agent_dev.main()
+        ev = support.agent_actions("dev_job.start")[-1]
+        self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
+                         ("t_adc0000000000007", "refused", "clone_missing", {}))
 
 
 class QueueTraceTest(unittest.TestCase):
@@ -165,11 +182,35 @@ class QueueTraceTest(unittest.TestCase):
         self.assertNotIn("origin_trace_id", new)
         self.assertEqual(support.ROOT_CALLS, [("sign_job", new["trace_id"])])
 
+    def test_signer_launch_failure_is_traced_on_the_job(self):
+        new = job("sig001", "queued", "", trace_id="t_adc0000000000008")
+        origin = "t_adc0000000000009"
+        sign = support.turn_record.sign
+        sudo = mock.Mock(side_effect=FileNotFoundError("private launch failure"))
+        with (mock.patch.object(support.turn_record, "sign", side_effect=lambda *args, **kw: sign(*args, run=sudo, **kw)),
+              self.assertRaisesRegex(ValueError, "root didn't sign it")):
+            dev_jobs.queue_job(new, trace_id=origin)
+        self.assertEqual(sudo.call_args.kwargs["env"]["RA_TRACE_ID"], origin)
+        self.assertEqual(dev_jobs.list_jobs(), [])
+        (ev,) = [e for e in support.agent_actions("dev_job.queue") if e["trace_id"] == new["trace_id"]]
+        self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]),
+                         ("error", "root_unavailable", {"job_id": "sig001", "origin_trace_id": origin}))
+
+    def test_root_signing_refusal_does_not_add_a_queue_event(self):
+        new = job("sig002", "queued", "", trace_id="t_adc000000000000a")
+        with (mock.patch.object(support.turn_record, "sign", return_value=(None, "read-only turn", True)),
+              self.assertRaisesRegex(ValueError, "root didn't sign it")):
+            dev_jobs.queue_job(new)
+        self.assertEqual(dev_jobs.list_jobs(), [])
+        self.assertFalse(any(e["trace_id"] == new["trace_id"] for e in support.agent_actions("dev_job.queue")))
+
     def test_a_refused_job_leaves_a_trace_event(self):
         bad = dict(dev_jobs.new_job("r", "Written straight into the queue", "", "claude", "main"),
                    trace_id="t_00000000dddddddd")
+        dev_jobs.save_job(bad)
         with mock.patch.object(dev_jobs.dev_chat, "send"):
             self.assertFalse(dev_jobs.root_checked(bad, object(), "42"))
+        self.assertEqual(dev_jobs.load_job(bad["id"])["status"], "failed")
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
                          ("t_00000000dddddddd", "refused", "root_refused", {"job_id": bad["id"]}))
@@ -180,6 +221,132 @@ class QueueTraceTest(unittest.TestCase):
             self.assertFalse(dev_jobs.root_checked(dict(bad, id="../x"), None, "42"))
         ev = support.agent_actions("dev_job.root_check")[-1]
         self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("error", "root_unavailable", {"job_id": "other"}))
+
+    def test_worker_refuses_malformed_ids_once_and_starts_the_next_job(self):
+        invalid = job("not a job id", "queued", "2026-12-02T03:00:00Z", trace_id="t_adc000000000000d")
+        mismatch = job("absent", "queued", "2026-12-02T03:01:00Z", trace_id="t_adc000000000000e")
+        valid = job("good01", "queued", "2026-12-02T03:02:00Z", trace_id="t_adc000000000000f")
+        for filename, record in (("bad001.json", invalid), ("bad002.json", mismatch)):
+            (dev_jobs.JOBS_DIR / filename).write_text(json.dumps(record))
+        dev_jobs.queue_job(valid)
+        support.ROOT_CALLS.clear()
+        root_checked = dev_jobs.root_checked
+
+        def check(record, tg, chat):
+            self.assertEqual(record["id"], valid["id"])
+            return root_checked(record, tg, chat)
+
+        with (
+            mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),
+            mock.patch.object(dev_jobs, "code_hash", return_value="same"),
+            mock.patch.object(dev_jobs.leases, "mem_available_mb", return_value=4096),
+            mock.patch.object(dev_jobs.time, "sleep", side_effect=[None, Stop]),
+            mock.patch.object(dev_jobs, "root_checked", side_effect=check),
+            mock.patch.object(dev_jobs, "spawn") as spawn,
+            self.assertRaises(Stop),
+        ):
+            dev_jobs.main()
+        started = dev_jobs.load_job(valid["id"])
+        self.assertEqual(started["status"], "running")
+        spawn.assert_called_once_with(started, None, None)
+        self.assertEqual(support.ROOT_CALLS, [("check_job", valid["trace_id"])])
+        for record in (invalid, mismatch):
+            (ev,) = [e for e in support.agent_actions("dev_job.start") if e["trace_id"] == record["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), ("refused", "invalid_queue_id", {}))
+
+    def test_root_check_failure_does_not_overwrite_concurrent_cancellation(self):
+        queued = job("can004", "queued", "", trace_id="t_adc000000000000b")
+        dev_jobs.save_job(queued)
+
+        def cancel_during_check(snapshot, *, trace_id):
+            self.assertEqual(trace_id, queued["trace_id"])
+            self.assertIn("It hadn't started.", dev_jobs.telegram_command("/stopjob can004"))
+            self.assertEqual(snapshot["status"], "queued")
+            return None, "private root error", False
+
+        with (mock.patch.object(support.turn_record, "check_job", side_effect=cancel_during_check),
+              mock.patch.object(dev_jobs.dev_chat, "send") as send):
+            self.assertFalse(dev_jobs.root_checked(queued, object(), "42"))
+        send.assert_not_called()
+        saved = dev_jobs.load_job("can004")
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertNotIn("error", saved)
+        for action, outcome, reason, meta in (("state", "ok", "cancelled", {"status": "cancelled"}),
+                                              ("root_check", "error", "root_unavailable", {})):
+            (ev,) = [e for e in support.agent_actions(f"dev_job.{action}") if e["trace_id"] == queued["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]), (outcome, reason, dict(meta, job_id="can004")))
+
+    def test_queued_cancel_refuses_a_second_request_and_prevents_a_stale_claim(self):
+        queued = job("can001", "queued", "", trace_id="t_adc0000000000001")
+        dev_jobs.save_job(queued)
+        outcome = mock.Mock()
+        self.assertIn("cancelled", dev_jobs.telegram_command("/stopjob can001", on_outcome=outcome))
+        outcome.assert_called_once_with("ok", "cancelled")
+        self.assertFalse(dev_jobs.claim(queued))
+        outcome.reset_mock()
+        self.assertIn("already cancelled", dev_jobs.telegram_command("/stopjob can001", on_outcome=outcome))
+        outcome.assert_called_once_with("noop", "already_finished")
+        for action, expected in (("cancel", [("ok", None, {"job_id": "can001"}),
+                                             ("refused", "already_finished", {"job_id": "can001"})]),
+                                 ("state", [("ok", "cancelled", {"job_id": "can001", "status": "cancelled"})]),
+                                 ("start", [])):
+            events = [ev for ev in support.agent_actions(f"dev_job.{action}") if ev["trace_id"] == queued["trace_id"]]
+            self.assertEqual([(ev["outcome"], ev["reason"], ev["meta"]) for ev in events], expected)
+
+    def test_cli_refuses_read_only_cancel_on_the_job_trace(self):
+        queued = job("can002", "queued", "", trace_id="t_adc0000000000002")
+        dev_jobs.save_job(queued)
+        agent_dev = support.load_tool("agent-dev")
+        with (
+            mock.patch.object(agent_dev.turn_record, "read_only", return_value=True),
+            mock.patch.object(sys, "argv", ["agent-dev", "cancel", "can002"]),
+            self.assertRaises(SystemExit),
+        ):
+            agent_dev.main()
+        ev = support.agent_actions("dev_job.cancel")[-1]
+        self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
+                         (queued["trace_id"], "refused", "read_only", {"job_id": "can002"}))
+        self.assertEqual(dev_jobs.load_job("can002"), queued)
+        self.assertFalse(dev_jobs.cancelled("can002"))
+
+    def test_invalid_or_unknown_cancel_does_not_trace_arguments(self):
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_adc0000000000003"}):
+            for arg, reason, meta in (("private input", "invalid_id", {}), ("can003", "not_found", {"job_id": "can003"})):
+                with self.subTest(reason=reason), self.assertRaises((ValueError, FileNotFoundError)):
+                    dev_jobs.request_cancel(arg)
+                ev = support.agent_actions("dev_job.cancel")[-1]
+                self.assertEqual((ev["trace_id"], ev["outcome"], ev["reason"], ev["meta"]),
+                                 ("t_adc0000000000003", "refused", reason, meta))
+
+    def test_worker_restart_and_dead_thread_finish_running_jobs_once(self):
+        restarted = job("run002", "running", "", trace_id="t_adc0000000000004", waiting="private detail")
+        dead = job("run003", "running", "", trace_id="t_adc0000000000005")
+        dev_jobs.save_job(restarted)
+        with (
+            mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),
+            mock.patch.object(dev_jobs, "code_hash", return_value="same"),
+            mock.patch.object(dev_jobs.time, "sleep", side_effect=Stop),
+            mock.patch.object(dev_jobs, "remove_checkouts") as cleanup,
+            mock.patch.object(dev_jobs.job_failures, "report"),
+        ):
+            for _ in range(2):
+                with self.assertRaises(Stop):
+                    dev_jobs.main()
+            dev_jobs.save_job(dead)
+            dev_jobs.leases.mark_active(dev_jobs.JOBS_DIR, dead["id"])
+            with mock.patch.object(dev_jobs, "run_job", side_effect=RuntimeError("private error")):
+                thread = dev_jobs.spawn(dead, None, None)
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+        cleanup.assert_called_once_with(dev_jobs.load_job(restarted["id"]))
+        self.assertEqual(dev_jobs.active_ids(), [])
+        for record, reason in ((restarted, "worker_restart"), (dead, "thread_died")):
+            saved = dev_jobs.load_job(record["id"])
+            self.assertEqual(saved["status"], "failed")
+            self.assertNotIn("waiting", saved)
+            (ev,) = [ev for ev in support.agent_actions("dev_job.state") if ev["trace_id"] == record["trace_id"]]
+            self.assertEqual((ev["outcome"], ev["reason"], ev["meta"]),
+                             ("error", reason, {"job_id": record["id"], "status": "failed"}))
 
 
 if __name__ == "__main__":

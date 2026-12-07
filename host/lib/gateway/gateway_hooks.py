@@ -6,7 +6,7 @@ auth: the only key LiteLLM accepts is the harnesses' client key (RA_GATEWAY_CLIE
 logger: before a call, refuses an alias that isn't in /etc/ra-gateway/aliases.json or isn't set up yet (with the
   reason, e.g. the GPU box's address isn't configured), and takes the caller's trace id from the x-ra-trace-id
   header; after it, one "model_call" event per request into /srv/agent/traces/models/ (lib/tracing/tracing.py):
-  alias, backend, outcome, status, tokens in/out, latency, cost. Metadata only: never messages, completions,
+  alias, backend, outcome, status, tokens in/out (+ cache-hit input tokens), latency, cost. Metadata only: never messages, completions,
   tool arguments, keys or URLs. Refusals write one too (outcome "refused", a fixed reason code).
 
 The event and check logic is plain Python (tests/test_model_gateway.py runs it without LiteLLM); only the class
@@ -136,6 +136,26 @@ def ours(error_information):
     return e.get("error_class") == "HTTPException" and MARK in str(e.get("error_message") or "")
 
 
+def cache_hit_tokens(slo, tokens_in):
+    """Prompt tokens the backend served from its cache, or None when it didn't say. LiteLLM 1.112.1 puts the
+    call's usage dict in metadata.usage_object: chat usage (prompt_tokens_details.cached_tokens, DeepSeek's
+    prompt_cache_hit_tokens) or, for a Responses call, the same after its usage is mapped to chat usage
+    (input_tokens_details kept as a fallback)."""
+    if tokens_in is None:
+        return None
+    meta = slo.get("metadata") if isinstance(slo.get("metadata"), dict) else {}
+    usage = meta.get("usage_object") if isinstance(meta.get("usage_object"), dict) else {}
+    for value in ((usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                  if isinstance(usage.get("prompt_tokens_details"), dict) else None,
+                  usage.get("prompt_cache_hit_tokens"),
+                  (usage.get("input_tokens_details") or {}).get("cached_tokens")
+                  if isinstance(usage.get("input_tokens_details"), dict) else None):
+        n = _int(value)
+        if n is not None:
+            return n if n <= tokens_in else None
+    return None
+
+
 def cost_usd(alias_info, tokens_in, tokens_out):
     rates = (alias_info or {}).get("cost_per_mtok")
     if not (isinstance(rates, list) and len(rates) == 2) or tokens_in is None or tokens_out is None:
@@ -167,7 +187,8 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None):
         "reason": None if ok else reason_for(status, err.get("error_class"), err.get("normalized_error"),
                                              err.get("llm_provider")),
         "status": status,
-        "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out},
+        "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out,
+                  "cache_hit_tokens": cache_hit_tokens(slo, tokens_in)},
         "latency_ms": int((end - start) * 1000) if start and end and end >= start else None,
         "ttft_ms": int((first - start) * 1000) if slo.get("stream") and start and first and first >= start else None,
         "cost_usd": cost_usd(info, tokens_in, tokens_out) if ok else None,
@@ -180,7 +201,7 @@ def refusal_event(reason, alias=None, aliases=None, status=None, trace_id=None):
     return {"v": tracing.V, "ts": tracing.stamp(), "trace_id": tracing.valid_trace_id(trace_id), "type": "model_call",
             "writer": "gateway", "alias": known, "backend": (aliases.get(known) or {}).get("backend"),
             "call_type": None, "stream": False, "outcome": "refused", "reason": reason, "status": status,
-            "usage": {"input_tokens": None, "output_tokens": None}, "latency_ms": None, "ttft_ms": None,
+            "usage": {"input_tokens": None, "output_tokens": None, "cache_hit_tokens": None}, "latency_ms": None, "ttft_ms": None,
             "cost_usd": None}
 
 

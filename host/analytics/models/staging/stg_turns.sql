@@ -35,7 +35,7 @@ select
   total_cost_usd as cost_usd,
   usage.input_tokens as reported_input_tokens,
   case
-    when provider in ('codex', 'local') then
+    when provider = 'codex' or provider in {{ gateway_providers() }} then
       case when usage.input_tokens >= usage.cache_read_input_tokens
            then usage.input_tokens - usage.cache_read_input_tokens end
     else usage.input_tokens

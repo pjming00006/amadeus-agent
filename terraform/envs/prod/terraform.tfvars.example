@@ -21,8 +21,10 @@ agent_provider = "claude"
 #                     `remote-control` in tmux) uses. Each Telegram chat picks its own with /new
 #                     (tasks and dev jobs: the creating chat's) (README: "Main and alt accounts")
 #   chat_idle_notice_minutes = Telegram: after this many minutes without a new message, one silent note that the
-#                     conversation is idle (and big), with a "New conversation" button (default "30", "0" = off)
+#                     conversation is idle (and big), with buttons to start fresh (default "30", "0" = off)
 #                     (README: "Conversations: reply-to-switch and the idle notice")
+#   chat_context_nudge_tokens = Telegram: add a nudge at this many tokens per model call and every 80000
+#                     above it, once per threshold per conversation (default "120000", "0" = off)
 #   dev_jobs_parallel = background dev jobs at once (default "2"; "1" = one at a time). Same-repo jobs run
 #                     together only with disjoint --scope leases (docs/setup/dev-jobs.md "Two jobs at once")
 #   dev_jobs_min_free_mb = MemAvailable needed to start a job while another runs (default "1200")
@@ -36,6 +38,10 @@ agent_provider = "claude"
 #   local_chat_sandbox = like codex_chat_sandbox (default workspace-write)
 #   local_turn_timeout_minutes = a longer turn stops and falls back to chat_fallback (default "15")
 #   local_wake_timeout_minutes = wait this long for the GPU box (default "10")
+# For deepseek (the same harness on DeepSeek's API, needs model_gateway = "on";
+# docs/architecture/deepseek-provider.md):
+#   deepseek_model_alias = deepseek-flash (default) | deepseek-pro
+#   deepseek_chat_sandbox, deepseek_turn_timeout_minutes = as for local
 #   gpu_idle_stop_minutes = the GPU box's IDLE_STOP_MINUTES, for the Telegram heads-up max(1, n/5) min before it
 #                     stops itself (default "10", the box's default; "0" = no heads-up)
 agent_settings = {

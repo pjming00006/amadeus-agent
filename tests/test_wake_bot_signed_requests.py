@@ -310,14 +310,17 @@ class AgentSideTest(unittest.TestCase):
 
     def test_the_runner_skips_a_job_root_did_not_sign(self):
         job = dj.new_job("remote-agent", "Written straight into the queue", "", "claude", "main")
-        tg = object()
-        with mock.patch.object(dj, "save_job") as save, mock.patch.object(dj.dev_chat, "send") as send:
-            self.assertFalse(dj.root_checked(job, tg, "42"))
-        self.assertEqual(save.call_args[0][0]["status"], "failed")
-        self.assertIn("not run: the job has no root signature", job["error"])
-        self.assertIn("not run", send.call_args[0][2])
         job2 = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
-        with mock.patch.object(dj, "save_job"), mock.patch.object(dj.dev_chat, "send"):
+        tg = object()
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(dj, "JOBS_DIR", pathlib.Path(directory)),
+              mock.patch.object(dj.dev_chat, "send") as send):
+            dj.save_job(job)
+            self.assertFalse(dj.root_checked(job, tg, "42"))
+            saved = dj.load_job(job["id"])
+            self.assertEqual(saved["status"], "failed")
+            self.assertIn("not run: the job has no root signature", saved["error"])
+            self.assertIn("not run", send.call_args[0][2])
             dj.queue_job(job2)
             self.assertTrue(dj.root_checked(dict(job2), tg, "42"))
             self.assertFalse(dj.root_checked(dict(job2), tg, "42"), "a signature runs once")

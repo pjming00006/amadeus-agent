@@ -47,7 +47,7 @@ models:
                 values: [email, mail, drive, calendar, app, repo, turn, homeline, github,
                          tg, tasks, chats, devchat, mailchat, peer, overview, group_card, chat, bridge, elsewhere,
                          decision, dev_job, pr_validate, pr_sync, git, site_ladder, browser, laptop_browser, gpu,
-                         gateway]
+                         gateway, power, sandbox, memory_backup]
               config: {severity: warn}
       - name: counts_as_request
         data_tests: [not_null]

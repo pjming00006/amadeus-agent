@@ -240,7 +240,7 @@ class ContinueSteps:
                 self.fail(f"local branch {branch} and origin/{branch} have diverged; sort it out by hand first")
             self._git(repo_dir, "worktree", "add", "--quiet", str(dev_dir), branch)
             if self._git(repo_dir, "rev-parse", local) != self._git(repo_dir, "rev-parse", remote):
-                self._git(dev_dir, "push", "--quiet", "origin", branch)  # ahead: the review and PR should see it
+                self.push_branch(dev_dir, branch, "continue")  # ahead: the review and PR should see it
                 self.note(f"pushed the commits local branch {branch} had that origin didn't")
         else:
             self._git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), remote)
@@ -250,8 +250,10 @@ class ContinueSteps:
     def continued_pr(self):
         """Find or open the PR for a checked-out branch. Return (PR or None, created here)."""
         job, gh = self.job, self.gh
+        action, trace = "dev_job.open_continued_pr", job.get("trace_id")
         compare = f"https://github.com/{self.gh_repo()}/compare/{self.base}...{self.branch}"
         if not gh:
+            tracing.write_action("dev_job", action, "refused", "no_github_identity", trace, job_id=job["id"])
             self.update(compare_url=compare)
             return None, False
         try:
@@ -267,8 +269,6 @@ class ContinueSteps:
 
         summary = self.continued_pr_body()
         title = job.get("title") or shorten(job["task"], 70)
-        action = "dev_job.open_continued_pr"
-        trace = job.get("trace_id")
         try:
             pr = gh.open_pr(self.branch, self.base, title, summary)
         except Exception as e:  # noqa: BLE001  (including a duplicate or a lost response after creation)
@@ -315,7 +315,8 @@ class ContinueSteps:
 
 class SalvageSteps:
     """The Runner's salvage after a timeout / usage limit (module docstring). Needs from the Runner: job, phase,
-    dev_dir, base_ref, gh, summary, result, _git(), note(), update(), gh_repo(), pr_comment()."""
+    dev_dir, base_ref, gh, summary, result, _git(), note(), update(), gh_repo(), push_branch(), patch_pr_body(),
+    pr_comment()."""
 
     def salvage(self, err):
         """After a timeout or usage limit (err.reason) in an agent turn: push what the dev agent committed
@@ -348,14 +349,12 @@ class SalvageSteps:
                 if pushed and phase == "fix":
                     note = (f"⚠️ Dev job {job['id']} {why} during fix round {rnd}: {pushed} commit(s) from that "
                             "round were pushed, but this description is from before them. See the last comment.")
-                    try:
-                        self.gh.update_pr_body(pr_number, pr_body(self.summary, job, note=note))
+                    if self.patch_pr_body(self.gh, pr_number, pr_body(self.summary, job, note=note), stage="salvage"):
                         self.note("PR description refreshed with the salvage note")
-                    except Exception as e:  # noqa: BLE001
-                        self.note(f"couldn't update the PR description: {str(e)[:300]}")
                 result_round = rnd if phase == "fix" else (rnd - 1 if isinstance(rnd, int) else 0)
                 if self.pr_comment(pr_number, salvage_comment(job, err.reason, phase, rnd, facts,
-                                                              self.result if result_round else None, result_round)):
+                                                              self.result if result_round else None, result_round),
+                                   stage="salvage"):
                     facts.append("Comment posted on the PR.")
         except Exception as e:  # noqa: BLE001
             self.note(f"salvage: {str(e)[:300]}")
@@ -371,5 +370,5 @@ class SalvageSteps:
         since = remote if self._git(self.dev_dir, "rev-parse", "--verify", "--quiet", remote, check=False) else self.base_ref
         count = int(self._git(self.dev_dir, "rev-list", "--count", f"{since}..refs/heads/{branch}") or 0)
         if count:
-            self._git(self.dev_dir, "push", "--quiet", "-u", "origin", branch)
+            self.push_branch(self.dev_dir, branch, "salvage", upstream=True)
         return count

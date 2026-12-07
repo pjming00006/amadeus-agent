@@ -143,7 +143,7 @@ class RealRegistryTest(unittest.TestCase):
         # exactly the 8 anonymous tools (all readOnlyHint): Pro and alert-writing tools aren't auto-approved
         self.assertEqual(sorted(s["tools"]["allow"]), SEATS_TOOLS)
         self.assertFalse([t for t in s["tools"]["allow"] if "alert" in t])
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], ["main", "alt"]))
         self.assertNotIn(s, reg.local(reg.load(HOST)))  # nothing to install or run here
 
     def test_google_flights_is_pinned_read_only_and_omits_ratelimit(self):
@@ -153,7 +153,7 @@ class RealRegistryTest(unittest.TestCase):
         self.assertFalse(s["state"])
         self.assertEqual(sorted(s["tools"]["allow"]), ["find_airports", "search_dates", "search_explore", "search_flights"])
         self.assertIn("get_booking_options", s["tools"]["deny"])  # broken upstream (fli#223)
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], ["main", "alt"]))
         self.assertEqual(s["source"]["commit"], "f43a92d85fcab34d80ea822c6cb0870aaeb33d90")
         req = HOST / "mcp/servers/google-flights/requirements.txt"
         names = reg.requirement_names(req.read_text())
@@ -170,7 +170,7 @@ class RealRegistryTest(unittest.TestCase):
         self.assertEqual(s["env"], {"STAYS_RPS": "2"})  # one shared IP: well under upstream's 10/s
         self.assertFalse(s["state"])
         self.assertEqual(sorted(s["tools"]["allow"]), ["get_hotel_details", "search_hotels", "search_hotels_with_details"])
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local", "deepseek"], ["main", "alt"]))
         self.assertEqual(s["source"]["commit"], "2b4717bed7c26401661d595046436eed77df2673")
         req = HOST / "mcp/servers/google-hotels/requirements.txt"
         names = reg.requirement_names(req.read_text())
@@ -230,7 +230,7 @@ class ValidationTest(TempRoot):
     def test_valid_server(self):
         self.assertEqual(self.errors(node_server()), [])
         self.assertEqual(self.load()[0]["accounts"], ["main", "alt"])
-        self.assertEqual(self.load()[0]["providers"], ["claude", "codex", "local"])
+        self.assertEqual(self.load()[0]["providers"], ["claude", "codex", "deepseek", "local"])
 
     def test_unpinned_versions_are_rejected(self):
         for v in ("^1.2.3", "latest", "~1.2", "1.x", ">=1", ""):
@@ -268,7 +268,7 @@ class ValidationTest(TempRoot):
     def test_remote_server(self):
         self.assertEqual(self.errors(remote_server()), [])
         s = self.load()[0]
-        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "local"], ["main", "alt"]))
+        self.assertEqual((s["providers"], s["accounts"]), (["claude", "codex", "deepseek", "local"], ["main", "alt"]))
         self.assertEqual(reg.local(self.load()), [])
         for bad in ({"port": 39150}, {"package": "x"}, {"secrets": ["X_TOKEN"]}):
             self.assertTrue(any("unknown keys" in e for e in self.errors(remote_server(**bad))), bad)

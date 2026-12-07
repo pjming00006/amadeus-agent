@@ -65,7 +65,7 @@ class FormatTest(unittest.TestCase):
 
     def test_buttons_are_plain_title_case(self):
         for label in tf.BUTTON.values():
-            self.assertRegex(label, r"^[A-Z][a-z]*( (?:in|with|of|[A-Z][a-z]*))*$")
+            self.assertRegex(label, r"^[A-Z][a-z]*( (?:in|with|of|\+|[A-Z][a-z]*))*$")
 
     def test_lambda_mirror_matches(self):
         m = load_tgfmt()

@@ -26,6 +26,7 @@ dev job's Retry: the bridge's);
 "app:..." -> email_approval.handle_app_callback (Approve/Discard for an app's new commit or apply step, ra-app);
 "calendar:..." -> email_approval.handle_calendar_callback (Approve/Discard for a Google Calendar change, ra-calendar).
 "homeline:..." -> email_approval.handle_homeline_callback (Approve/Discard for a page via the home line, ra-homeline).
+"routes:..." -> email_approval.handle_routes_callback (Approve/Discard for an agent's job routing proposal, ra-routes).
 "repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Emoji reactions (message_reaction): the owner's (ALLOWED_USER_IDS), in their private chat with the bot or in a
@@ -46,7 +47,8 @@ Direct invocations (no URL):
   {"task_request": ...}     the host's agent-tasks tool (create/followup/list/cancel/chats/move), and the bridge's
                             chat_gone report (a task's chat is gone or migrated: tasks.chat_gone_request)
   {"follow_up_chat_id": n}  async: report when the host is up
-  {"ensure_running": true}  async: start the host once it has finished stopping
+  {"ensure_running": true, "wake_trace_id": ..., "origin_trace_id": ...}  async: start the host once it has
+                            finished stopping
   {"webhook_check": true}   async: make the webhook's allowed_updates match ALLOWED_UPDATES (and
                             tasks.migrate_one_time: older one-time tasks kept until they fire)
   {"email_proposal": ...}   host's ra-email: show a draft for approval (email_approval.py)
@@ -58,13 +60,14 @@ Direct invocations (no URL):
   {"calendar_proposal": ...} host's ra-calendar: show an event change for approval (email_approval.py)
   {"calendar_notice": ...}  host's ra-calendar: the outcome of an approved change
   {"homeline_proposal": ...} host's ra-homeline: show an over-budget home-line page open for approval
+  {"routes_proposal": ...}  host's ra-routes: show an agent's job routing proposal for approval
   {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
   {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
   {"gpu_request": ...}      host's ra-gpu: status/start/stop of the GPU model box, root-signed (gpu.py)
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
-/sleep, /deploy, /sendas, /homeline, /laptop, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
+/sleep, /deploy, /sendas, /homeline, /laptop, /routes, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
 /stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued: forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
@@ -85,6 +88,7 @@ from datetime import datetime, timezone
 import boto3
 
 import activity
+from activity_event import valid_trace_id
 from commands import HELP
 from tgfmt import BUTTON, kept_bold, notice, split_messages, title_entities
 
@@ -346,6 +350,7 @@ CALLBACKS = {
     "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
     "calendar": (callback_handler("email_approval", "handle_calendar_callback"), "calendar"),
     "homeline": (callback_handler("email_approval", "handle_homeline_callback"), "homeline"),
+    "routes": (callback_handler("email_approval", "handle_routes_callback"), "routes"),
     "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
     "task": (callback_handler("tasks", "handle_callback", False), "task"),
 }
@@ -674,6 +679,11 @@ def cmd_laptop(text, chat_id, user_id):
     return homeline.cmd_laptop(text, chat_id, user_id)
 
 
+def cmd_routes(text, chat_id, user_id):
+    import routes
+    return routes.cmd_routes(text, chat_id, user_id)
+
+
 def cmd_reply(fn):
     return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
 
@@ -699,6 +709,7 @@ COMMANDS = {
     "peer": (LAMBDA, cmd_peer),
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
+    "routes": (LAMBDA, cmd_routes),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
                     (BRIDGE, None)),
@@ -877,7 +888,7 @@ def queue_for_bridge(body):
     """Sends body to the chat queue and makes sure the host will run. Returns a note for
     the user when the host isn't running yet, else None."""
     send_to_bridge(body)
-    return wake_for_bridge()
+    return wake_for_bridge(body.get("trace_id"))
 
 
 def queue_approval(body, source, request_id, **links):
@@ -891,7 +902,7 @@ def queue_approval(body, source, request_id, **links):
         raise
     activity.record(source, "dispatch", "done", request_id, "system", details=details)
     try:
-        return wake_for_bridge()
+        return wake_for_bridge(body["trace_id"])
     except Exception:
         activity.record(source, "wake", "failed", request_id, "system",
                         details=dict(details, reason="wake_failed"))
@@ -909,20 +920,56 @@ def notify_approval(source, request_id, trace_id, reason, send, **links):
                     details=dict(links, trace_id=trace_id, reason=reason))
 
 
-def wake_for_bridge():
-    """Make sure the host runs after queueing. Return a note if it isn't running yet."""
-    state = instance()["State"]["Name"]
+def queued_wake_event(trace_id, via, outcome, reason=None, action="wake", origin_trace_id=None):
+    """The wake keeps its own trace id; origin_trace_id ties it to the message or task that caused it."""
+    details = {"trace_id": trace_id, "via": via, "reason": reason}
+    if valid_trace_id(origin_trace_id):
+        details["origin_trace_id"] = origin_trace_id
+    activity.record("power", action, outcome, trace_id, "system", details=details)
+
+
+def queued_host_state(trace_id, via, origin=None):
+    try:
+        return instance()["State"]["Name"]
+    except Exception:
+        queued_wake_event(trace_id, via, "failed", "describe_failed", origin_trace_id=origin)
+        raise
+
+
+def start_queued_host(trace_id, via, origin=None):
+    try:
+        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+    except Exception:
+        queued_wake_event(trace_id, via, "failed", "start_failed", origin_trace_id=origin)
+        raise
+    queued_wake_event(trace_id, via, "started", origin_trace_id=origin)
+
+
+def wake_for_bridge(origin=None):
+    """Make sure the host runs after queueing. Return a note if it isn't running yet.
+
+    origin: the queued body's trace id, recorded as origin_trace_id on the wake's events."""
+    trace_id, via = activity.new_trace_id(), "queue"
+    origin = valid_trace_id(origin)
+    state = queued_host_state(trace_id, via, origin)
     if state == "running":
         return None
     if state == "stopped":
-        ec2.start_instances(InstanceIds=[INSTANCE_ID])
+        start_queued_host(trace_id, via, origin)
         return notice("⏳ Waking the host", ("Host", HOST_LABEL), "I'll answer in a minute or two.")
     if state == "pending":
         return notice("⏳ Host starting", ("Host", HOST_LABEL), "I'll answer shortly.")
     if state == "stopping":
-        invoke_self({"ensure_running": True})
+        try:
+            invoke_self({"ensure_running": True, "wake_trace_id": trace_id,
+                         **({"origin_trace_id": origin} if origin else {})})
+        except Exception:
+            queued_wake_event(trace_id, via, "failed", "invoke_failed", action="wake_wait", origin_trace_id=origin)
+            raise
+        queued_wake_event(trace_id, via, "started", action="wake_wait", origin_trace_id=origin)
         return notice("⏳ Host shutting down", ("Host", HOST_LABEL),
                       "I'll start it again right after and answer in a few minutes.")
+    queued_wake_event(trace_id, via, "refused", "state_unstartable", origin_trace_id=origin)
     return notice(f"⚪ Host {state}", ("Host", HOST_LABEL), "Your message is queued.")
 
 
@@ -938,15 +985,16 @@ def handle_chat_callback(cq):
     chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
     chat:wait              just acknowledge; the user sends the message again later
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
-    chat:idlenew:<at>      (idle notice) queue {"command": "idle_new"}: a new conversation, same agent + account
+    chat:idlenew:<token>   (conversation notice) queue {"command": "idle_new"}: start fresh, same agent + account
+    chat:idlesummary:<token> queue {"command": "idle_summary"}: summarize before starting fresh
     chat:go:<conv_id>      (/chats list) queue {"command": "go"}: make that conversation current
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
-    The bridge checks stay/idlenew/go/retry taps against its state (an out-of-date one changes nothing)."""
+    The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
     if (cq.get("data") or "").startswith(("chat:sync:", "chat:syncignore:")):
         return handle_sync_callback(cq)
     user_id, msg, chat_id = callback_parts(cq)
-    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|go):([0-9a-f]{1,16})|"
+    m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|idlesummary|go):([0-9a-f]{1,16})|"
                      r"(retry):([a-z0-9]{6}))", cq.get("data") or "")
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         activity.record("chat", "tap", "refused", actor=who(user_id), subject="Not allowed")
@@ -957,7 +1005,8 @@ def handle_chat_callback(cq):
         print(f"chat callback {cq.get('data')} on a message that isn't the bridge's own card")
         activity.record("chat", "tap", "refused", actor=who(user_id), subject="not the bridge's own card")
         return answer_ok(cq, NOT_OWN_CARD)
-    action = {"idlenew": "new_conversation", "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
+    action = {"idlenew": "new_conversation", "idlesummary": "new_with_summary",
+              "retry": "retry_job"}.get(verb, verb) or m[3] or "fallback"
 
     trace_id = activity.new_trace_id() if m[1] or verb else None
 
@@ -972,7 +1021,8 @@ def handle_chat_callback(cq):
         result = "⚠️ Telegram chat isn't set up"
     elif m[1] or verb:
         body = (chat_body(chat_id, user_id, msg, "", token=token,
-                          command={"idlenew": "idle_new", "retry": "retry_job"}.get(verb, verb)) if verb else
+                          command={"idlenew": "idle_new", "idlesummary": "idle_summary",
+                                   "retry": "retry_job"}.get(verb, verb)) if verb else
                 chat_body(chat_id, user_id, msg, "", command="fallback", agent=m[2]))
         body["trace_id"] = trace_id
         try:
@@ -983,14 +1033,14 @@ def handle_chat_callback(cq):
             return answer_ok(cq, "❌ Not sent to the host. Nothing changed; tap again in a minute.")
         record("started")  # handed to the bridge, which checks it against its state and does it
         result = {"stay": "↩️ Going back to the previous conversation…", "go": f"↩️ Switching to {msg_button(cq)}…",
+                  "idlesummary": "⏳ Summarizing the conversation…",
                   "retry": "🛠 Retrying the job…", None: f"🔀 Continuing with {m[2]}…"}.get(
                       verb, "🆕 Starting a new conversation…")
     else:
         record("done")
         result = "⏳ Waiting: send your message again after the reset"
-    if verb == "idlenew" and idle_on_reply(msg):
-        # The idle notice on an agent reply (host lib/chat/chat_idle.py): rewriting its text here would lose the
-        # reply's formatting, so only the button goes; the result shows as the toast.
+    if verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(msg):
+        # Preserve the agent reply's formatting. Remove its buttons and show the result as a toast.
         answer_callback(cq, result + (f" {note.splitlines()[0]}" if note else ""))
         return webhook_call("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
                             reply_markup={"inline_keyboard": []})
@@ -999,26 +1049,28 @@ def handle_chat_callback(cq):
 
 
 NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
+CONVERSATION_NOTICE_VERBS = ("idlenew", "idlesummary")
+CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conversation")
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
     "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
-    "idlenew": re.compile(r"💤 Conversation idle"),          # chat_idle.card (the fallback message)
+    **dict.fromkeys(CONVERSATION_NOTICE_VERBS, CONVERSATION_NOTICE_TITLE),  # chat_idle.card (silent fallback)
     "go": re.compile(r"💬 Recent conversations"),           # conversations.chats_report
     "sync": re.compile(r"⚠️ PRs? conflicts? with \S.*"),      # pr_sync.card_message
     "syncignore": re.compile(r"⚠️ PRs? conflicts? with \S.*"),
 }
 
 
-# The idle notice appended to an agent reply's last line instead (host lib/chat/chat_idle.py line()).
-IDLE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?")
+# A notice appended to an agent reply (host lib/chat/chat_idle.py line()).
+CONVERSATION_NOTICE_LINE = re.compile(r"💤 Idle \d+ min(?: · .*)?|💬 Long conversation · context ~\d+k tokens per call")
 
 
-def idle_on_reply(msg):
-    """The tapped message is an agent reply carrying the idle line as its last line."""
+def notice_on_reply(msg):
+    """The tapped message is an agent reply carrying a conversation notice as its last line."""
     text = msg.get("text") if isinstance(msg, dict) else None
-    return isinstance(text, str) and bool(IDLE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
+    return isinstance(text, str) and bool(CONVERSATION_NOTICE_LINE.fullmatch(text.rsplit("\n", 1)[-1]))
 
 
 def chat_button_ok(msg, data, verb, arg):
@@ -1037,8 +1089,8 @@ def chat_button_ok(msg, data, verb, arg):
     first = text.split("\n", 1)[0]
     if verb == "retry":
         title_ok = first.startswith(f"🛠 Job {arg} failed")  # job_failures: the label of its reply or notice
-    elif verb == "idlenew" and idle_on_reply(msg):
-        title_ok = True  # the idle line closes the agent reply it was appended to
+    elif verb in CONVERSATION_NOTICE_VERBS and notice_on_reply(msg):
+        title_ok = True
     else:
         title_ok = bool(CHAT_CARD_TITLES[verb].fullmatch(first))
     if verb == "sync":
@@ -1049,6 +1101,7 @@ def chat_button_ok(msg, data, verb, arg):
         want = lambda x: x == f"Continue with {arg}" or x.startswith(f"Continue with {arg} (")  # noqa: E731
     else:
         want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
+                "idlesummary": BUTTON["new_summary"],
                 "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
@@ -1130,16 +1183,28 @@ def invoke_self(payload):
                Payload=json.dumps(payload).encode())
 
 
-def ensure_running():
-    """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min)."""
-    state = instance()["State"]["Name"]
+def ensure_running(trace_id=None, via="schedule", origin=None):
+    """Start the host, waiting out a shutdown in progress first (async path, up to ~4 min).
+
+    origin: the trace id of the task or message that needs the host (origin_trace_id on the wake's events)."""
+    waiting = valid_trace_id(trace_id)
+    trace_id = waiting or activity.new_trace_id()
+    origin = valid_trace_id(origin)
+    state = queued_host_state(trace_id, via, origin)
     if state == "stopping":
-        ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
-                                                WaiterConfig={"Delay": 5, "MaxAttempts": 48})
-        state = "stopped"
+        try:
+            ec2.get_waiter("instance_stopped").wait(InstanceIds=[INSTANCE_ID],
+                                                    WaiterConfig={"Delay": 5, "MaxAttempts": 48})
+        except Exception:
+            queued_wake_event(trace_id, via, "failed", "wait_failed", origin_trace_id=origin)
+            raise
+        state = queued_host_state(trace_id, via, origin)
     if state == "stopped":
-        ec2.start_instances(InstanceIds=[INSTANCE_ID])
-        print("started host")
+        start_queued_host(trace_id, via, origin)
+    elif state not in ("running", "pending"):
+        queued_wake_event(trace_id, via, "refused", "state_unstartable", origin_trace_id=origin)
+    elif waiting:
+        queued_wake_event(trace_id, via, "noop", "already_starting_or_running", origin_trace_id=origin)
 
 
 def handle_scheduled(event_task):
@@ -1178,6 +1243,7 @@ def handle_scheduled(event_task):
         send_to_bridge({
             "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
             "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
+                     **({"account_source": task["account_source"]} if task.get("account_source") else {}),
                      "summary": task.get("summary"), "kind": task.get("kind") or "task",
                      **({"origin_trace_id": origin_trace_id} if origin_trace_id else {})},
         })
@@ -1187,7 +1253,7 @@ def handle_scheduled(event_task):
     activity.record(kind, "fire", "started", task["id"], "system", details=details)
     print(f"queued task {task['id']}")
     tasks.after_fire(s, task)
-    ensure_running()
+    ensure_running(origin=trace_id)
     tasks.migrate_one_time()
 
 
@@ -1244,7 +1310,7 @@ def handler(event, context):
         follow_up(event["follow_up_chat_id"])
         return None
     if "ensure_running" in event:
-        ensure_running()
+        ensure_running(event.get("wake_trace_id"), via="queue", origin=event.get("origin_trace_id"))
         return None
     if "webhook_check" in event:
         ensure_webhook()
@@ -1284,6 +1350,9 @@ def handler(event, context):
     if "homeline_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["homeline_proposal"], "homeline")
+    if "routes_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["routes_proposal"], "routes")
     if "repo_proposal" in event:
         import repo_create
         return repo_create.handle_proposal(event["repo_proposal"])

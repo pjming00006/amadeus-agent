@@ -1,7 +1,7 @@
 """What the bridge makes of a provider_chat reply (host/lib/chat/telegram_bridge.py re-exports these).
 
 parse_reply: provider_chat's JSON line (or raw output when the CLI failed early) -> (session id,
-reply text without the echoed "[Now: …]" line, limit or None). limit: {"resets"} for a usage limit, or
+reply text without echoed chat metadata, limit or None). limit: {"resets"} for a usage limit, or
 {"resets": None, "unavailable": "<plain reason>"} when the provider couldn't reach its model (provider_chat's
 "unavailable", e.g. providers/local: the gateway is off or the GPU box didn't start). Both go to the
 fallback; an unavailable one in a chat without asking (lib/chat/telegram_bridge.py chat_turn).
@@ -13,7 +13,9 @@ nothing worth telling the owner; the bridge logs it and sends nothing (lib/promp
 import json
 import re
 
-NOW_LINE = re.compile(r"\A\s*\[Now: [^\]\n]*\][ \t]*(?:\n|\Z)")
+NOW_LINE = re.compile(
+    r"\A(?:\s*(?:\[(?:Now|Chat): [^\n]*\]|\[Context: ~\d+K tokens per call\])[ \t]*(?:\n|\Z))+"
+)
 
 
 def usage_limit(text):
