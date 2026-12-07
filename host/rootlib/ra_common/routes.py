@@ -10,8 +10,9 @@ from ra_common import Failed, destinations
 ROUTES_DIR = "/srv/agent/routing"
 ROUTES_FILE = os.path.join(ROUTES_DIR, "routes.json")
 KINDS = ("email", "task", "followup", "dev")
+RULE_KINDS = (*KINDS, destinations.CHAT)
 LABELS = {"email": "Fresh email turns", "task": "Scheduled tasks", "followup": "Follow-ups",
-          "dev": "New dev jobs", "chain": "Global chain"}
+          "dev": "New dev jobs", "chain": "Global chain", "chat": "Telegram chats"}
 ACCOUNTS = ("main", "alt")  # lib/accounts.py ACCOUNTS
 DEFAULT_ACCOUNT = "main"
 AGENT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -23,11 +24,18 @@ NO_DEV_JOBS = re.compile(r"^DEV_JOBS=no\s*$", re.M)
 CHAT = re.compile(r"^provider_chat\(\)", re.M)
 
 
-def clean_rule(r):
+def clean_rule(r, kind=None):
     """A stored rule, well-formed, or None."""
     if not isinstance(r, dict) or type(r.get("changed")) is not int:
         return None
-    if "ref" in r:
+    mode = r.get("mode")
+    if "mode" in r and mode not in destinations.FALLBACK_MODES:
+        return None
+    if kind == destinations.CHAT:
+        if not mode or any(key in r for key in ("ref", "agent", "account")):
+            return None
+        out = {}
+    elif "ref" in r:
         if not isinstance(r["ref"], str) or not destinations.ID.fullmatch(r["ref"]):
             return None
         out = {"ref": r["ref"]}
@@ -36,6 +44,8 @@ def clean_rule(r):
     else:
         return None
     out["changed"] = r["changed"]
+    if mode:
+        out["mode"] = mode
     if BY.fullmatch(str(r.get("by"))):
         out["by"] = r["by"]
     if VIA.fullmatch(str(r.get("via"))):
@@ -52,8 +62,8 @@ def parse(text):
         raise ValueError("not a routes file")
     rules = {}
     for kind, r in v["rules"].items():
-        rule = clean_rule(r)
-        if kind not in KINDS or rule is None:
+        rule = clean_rule(r, kind)
+        if kind not in RULE_KINDS or rule is None:
             raise ValueError(f"bad rule for {kind!r}")
         rules[kind] = rule
     state = {"changed": v.get("changed", 0), "rules": rules}
@@ -64,7 +74,7 @@ def parse(text):
 
 def dump(state):
     data = {"v": 1, "changed": int(state.get("changed") or 0),
-            "rules": {k: state["rules"][k] for k in KINDS if k in state["rules"]}}
+            "rules": {k: state["rules"][k] for k in RULE_KINDS if k in state["rules"]}}
     if "chain" in state:
         data["chain"] = destinations.chain_ids(state["chain"])
     return json.dumps(data, ensure_ascii=True, sort_keys=True)
@@ -114,7 +124,7 @@ def provider_facts(provider_text):
 def support_problem(kind, agent, account, provider_text):
     """None when (agent, account) may be routed `kind` work, else why not (one plain line). provider_text: the agent's
     provider.sh, None when it has none."""
-    if kind not in KINDS:
+    if kind not in RULE_KINDS:
         return f"unknown kind {kind!r} (use {', '.join(KINDS)})"
     if not AGENT.fullmatch(str(agent)):
         return "not an agent name"

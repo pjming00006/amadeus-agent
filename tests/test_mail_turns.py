@@ -472,7 +472,7 @@ class BridgeTest(Base):
         for k, v in {"chat_agents": lambda: ["claude", "codex", "deepseek"]}.items():
             self.addCleanup(setattr, tb, k, getattr(tb, k))
             setattr(tb, k, v)
-        p = mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, root=None: logged_in)
+        p = mock.patch.object(job_routes.accounts, "logged_in", return_value=logged_in)
         p.start()
         self.addCleanup(p.stop)
 

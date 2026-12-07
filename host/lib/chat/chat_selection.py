@@ -266,7 +266,8 @@ def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
     label = current.label if chain is not None and current else accounts.label(agent, account)
     lines = ["🤖 Agents", f"Agent: {label}", *([f"Model: {model}"] if model else []),
              f"Conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
-             f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)", "",
+             ("Fallback: global chain (/routes)" if chain is not None else
+              f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)"), "",
              "Availability (▶ = this chat):" if chain is None else "Destinations (▶ = this chat):"]
     if chain is None:
         for a in agents:
