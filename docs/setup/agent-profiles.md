@@ -32,7 +32,7 @@ conversation that still refers to it. `/routes` shows active names and IDs, plus
 
 ## Select a profile
 
-After all stages ship, use `/agent` to find the profile's ID. Use `/new PROFILE_ID` to start a
+Use `/agent` to find the profile's ID. Use `/new PROFILE_ID` to start a
 conversation with it. A bare `/new` keeps your profile. Choosing another destination replaces it.
 A chat fallback uses its own binding and offers the original profile ID as the return command.
 Parked conversations keep their selection across a rename. A retired profile
@@ -52,35 +52,12 @@ and conversation IDs again when the owner approves. A changed reference list nee
 A task or conversation saved concurrently can retain the retired ID and reports it as unavailable
 when selected or run.
 
-## Merge order and checks
+## Execution and traces
 
-Merge ordered fallback (`5pa9p3`), capabilities (`wm80zv`) and task execution settings and
-tracing (`l0nmgr`) before syncing this branch. The predecessors touch the same dispatch and
-approval functions. Preserve the following integration when resolving overlaps.
-
-- **Signed routing:** keep the ordered branch's token and route formats, including pending v1
-  route previews and chain commands. Use `routing_registry()` in the ordered branch's
-  `check_change` and `new_rule` for ID lookup. Keep the profile request metadata, frozen route
-  label, preview and replay checks in `ra-routes`. Use the registry for host status and show retired IDs in
-  `named_profiles.route_status`.
-- **Dispatch:** use `named_profiles.plan` in the scheduled and fresh-mail entry points. Keep the
-  ordered stage's `run(..., candidates=...)` and `dispatch`. Pass `**named_profiles.route_launch(selection)`
-  to `run_agent` after preflight for each ordered candidate and on the strict route path. Handle a profile
-  retired between planning and launch as unavailable. Keep the settings stage's validated task preferences
-  on the trace copied to each retry. Use the destination's optional account for displays and failure notices.
-  Park the actual destination and model returned by dispatch.
-- **Attempts:** use the settings stage's `run_agent` and `_run_agent` in the bridge. Extend its target
-  resolution and attempt gate to `task_kind == "task" or destination is not None`. Carry the ordered
-  stage's `ordered` flag through `_run_agent` and preserve `unavailable_before_dispatch` on failed
-  preflight. Keep the local adapter's exact-alias validation, gateway readiness check and per-attempt headers.
-  Use the same producer for named conversations, mail, decision turns, summaries and chat fallback.
-- **Capabilities:** use `named_profiles.report` for a selected profile in the capability card.
-  Render its name separately from provider and account. Legacy DeepSeek `personal` records
-  continue to resolve to the accountless gateway binding.
-
-Run `make validate` on the integrated tree. The profile contract tests cover concurrent scheduled
-launches with the same alias and gateway binding, ordered fallback with a task override, and dbt
-attribution. Check `/agent`, `/routes` and a task Confirm card in Telegram after rollout.
+Route approval, dispatch and `/routes` use the same destination catalog. Existing DeepSeek
+`personal` records still resolve to the gateway binding. Ordered dispatch checks that a
+profile is active before each launch. If a profile retires after planning, dispatch records
+the skip and checks the remaining destinations in order.
 
 The versioned configuration fingerprint measures the stable destination ID, provider, account
 label, exact model alias and allowlisted effective launch settings. Unknown values stay distinct

@@ -169,6 +169,12 @@ class ProfileContractTest(unittest.TestCase):
 @unittest.skipUnless(HAS_PREDECESSORS, "requires ordered routing, capabilities and execution settings")
 class ProfileDispatchTest(unittest.TestCase):
     def test_local_profile_in_fresh_mail_uses_exact_alias_and_ordered_suffix(self):
+        self.check_ordered_fresh_mail()
+
+    def test_fresh_mail_does_not_launch_a_profile_retired_after_planning(self):
+        self.check_ordered_fresh_mail(retire=True)
+
+    def check_ordered_fresh_mail(self, retire=False):
         from types import SimpleNamespace
 
         support.stub_boto3()
@@ -188,12 +194,14 @@ class ProfileDispatchTest(unittest.TestCase):
         launches, events = [], []
 
         def start(agent, account, session, env, *args, **kwargs):
-            launches.append((agent, account, env["RA_MODEL"]))
+            launches.append((agent, account, env["RA_MODEL"], env["RA_ATTEMPT_ID"]))
             return SimpleNamespace(returncode=0)
 
         def collect(_proc, _text, _turn, timeout, _kill_wait):
             self.assertEqual(timeout, 90 if len(launches) == 1 else 60)
             if len(launches) == 1:
+                if retire:
+                    catalog[second.id] = replace(second, retired=True)
                 return '{"limited":true,"error":"quota","safe_retry":"quota"}', "", False
             return '{"session_id":"s","text":"NO_UPDATE","error":null}', "", False
 
@@ -211,11 +219,17 @@ class ProfileDispatchTest(unittest.TestCase):
             mail_turns.run(bridge, support.FakeTelegram(), ["local", "claude"],
                            {"chat_id": 42, "user_id": 42, "mail": batch})
 
-        self.assertEqual(launches, [("local", "main", "luna")] * 2)
+        expected = [first] if retire else [first, second]
+        self.assertEqual([launch[:3] for launch in launches], [("local", "main", "luna")] * len(expected))
         attempts = [e for e in events if e["type"] == "turn"]
         self.assertEqual([(e["destination_id"], e["account"]) for e in attempts],
-                         [(first.id, None), (second.id, None)])
-        self.assertEqual(attempts[0]["trace_id"], attempts[1]["trace_id"])
+                         [(profile.id, None) for profile in expected])
+        self.assertEqual(len({e["trace_id"] for e in attempts}), 1)
+        self.assertEqual([e["attempt_id"] for e in attempts], [launch[3] for launch in launches])
+        self.assertEqual(len({e["attempt_id"] for e in attempts}), len(expected))
+        if retire:
+            self.assertTrue(any(e.get("reason") == "profile_unavailable" and e["meta"]["candidate"] == second.id
+                                for e in events))
 
     def test_work_profile_handoff_uses_gateway_alias_and_preserves_return_id(self):
         from types import SimpleNamespace
@@ -235,7 +249,7 @@ class ProfileDispatchTest(unittest.TestCase):
         tg = support.FakeTelegram()
 
         def start(agent, account, session, env, *args, **kwargs):
-            launches.append((agent, account, env["RA_MODEL"]))
+            launches.append((agent, account, env["RA_MODEL"], env["RA_ATTEMPT_ID"]))
             return SimpleNamespace(returncode=0)
 
         def collect(_proc, prompt, _turn, _timeout, _kill_wait):
@@ -254,10 +268,12 @@ class ProfileDispatchTest(unittest.TestCase):
 
         self.assertIn(f"/new {profile.id} switches back.", tg.texts()[0])
         self.assertNotIn("main", tg.texts()[0])
-        self.assertEqual(launches, [("deepseek", "main", "deepseek-pro")])
+        launch, = launches
+        self.assertEqual(launch[:3], ("deepseek", "main", "deepseek-pro"))
+        self.assertTrue(tracing.valid_trace_id(launch[3]))
         attempt, = [e for e in events if e["type"] == "turn"]
-        self.assertEqual((attempt["trace_id"], attempt["destination_id"], attempt["account"]),
-                         (trace_id, "deepseek-pro", None))
+        self.assertEqual((attempt["trace_id"], attempt["destination_id"], attempt["account"], attempt["attempt_id"]),
+                         (trace_id, "deepseek-pro", None, launch[3]))
         self.assertTrue(attempt["fallback"])
         self.assertEqual(state["42"]["model"], "deepseek-pro")
 
