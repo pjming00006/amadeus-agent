@@ -36,7 +36,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent / "lib"))
 from tracing import tracing  # noqa: E402
 
-PROVIDERS = ("codex", "local")  # the providers that run Codex (a fixed set: the name goes into the events)
+PROVIDERS = ("codex", "local", "deepseek")  # the providers that run Codex (a fixed set: the name goes into the events)
 TOOL_ITEMS = {"command_execution": "shell", "file_change": "file", "mcp_tool_call": "mcp", "web_search": "web"}
 
 

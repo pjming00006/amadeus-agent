@@ -698,3 +698,15 @@ class ActionFamiliesTest(unittest.TestCase):
         doc = (ROOT / "docs/architecture/tracing.md").read_text()
         for fam in sorted(macro_list("agent_action_families") | ROOT_FAMILIES):
             self.assertIn(f"`{fam}.", doc, fam)
+
+
+class GatewayProvidersTest(unittest.TestCase):
+    """macros/gateway_providers.sql names every provider that runs on the model gateway (USES_MODEL_GATEWAY=1):
+    their usage comes from the gateway's model_call events (fct_usage)."""
+
+    def test_macro_matches_the_providers(self):
+        text = (ROOT / "host/analytics/macros/gateway_providers.sql").read_text()
+        listed = set(re.findall(r"'([a-z0-9_-]+)'", text.split("{% macro", 1)[1]))
+        declared = {p.parent.name for p in (ROOT / "host/providers").glob("*/provider.sh")
+                    if re.search(r"^USES_MODEL_GATEWAY=1$", p.read_text(), re.M)}
+        self.assertEqual(listed, declared)

@@ -41,6 +41,9 @@ host/providers/local/       Codex on the model gateway (docs/architecture/local-
                             own CODEX_HOME (.codex-local), gateway_config.py (the [model_providers.ra-gateway] table),
                             "unavailable" -> the bridge's automatic fallback; USES_MODEL_GATEWAY=1 (agentctl
                             gateway_providers: installed only while model_gateway = on)
+host/providers/deepseek/    the local provider under another name (sources it; LOCAL_AGENT/LOCAL_ALIAS_DEFAULT/
+                            LOCAL_ALIASES): DeepSeek aliases on the gateway, .codex-deepseek, full prompt
+                            (docs/architecture/deepseek-provider.md)
 host/lib/                   generic helpers at the top; the rest in packages (`from chat import telegram_api`,
                             host/lib on sys.path): chat/ (bridge + Telegram), devjobs/ (dev jobs, PRs, GitHub),
                             mcp_host/ (MCP servers), tracing/ (traces, turn records, task report), prompts/ (*.md)

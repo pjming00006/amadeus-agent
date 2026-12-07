@@ -1,5 +1,5 @@
 {
-  "_doc": "Model gateway aliases (docs/architecture/model-gateway.md). Harnesses ask for an alias, never a model. backend: a key of BACKENDS in host/lib/gateway/model_gateway.py. model: the backend's model id (model_setting: an agent_settings key that overrides it). key: the secret name (make gateway-secret NAME=...). base_url_setting: the agent_settings key with the backend's URL (self-hosted backends only). cost_per_mtok: USD per million tokens [input, output], for the trace events. context_window: the longest prompt + reply the backend serves, in tokens (self-hosted: the GPU box's MAX_MODEL_LEN in scripts/gpu-model/settings.env, a test keeps them equal); harnesses size their compaction from it (providers/local).",
+  "_doc": "Model gateway aliases (docs/architecture/model-gateway.md). Harnesses ask for an alias, never a model. backend: a key of BACKENDS in host/lib/gateway/model_gateway.py. model: the backend's model id (model_setting: an agent_settings key that overrides it). key: the secret name (make gateway-secret NAME=...). base_url_setting: the agent_settings key with the backend's URL (self-hosted backends only). cost_per_mtok: USD per million tokens [input, output], for the trace events. context_window: the longest prompt + reply the backend serves, in tokens (self-hosted: the GPU box's MAX_MODEL_LEN in scripts/gpu-model/settings.env, a test keeps them equal); harnesses size their compaction from it (providers/local). vision: false when the model can't read images (default true; the harness then doesn't take them). Hosted cost_per_mtok is an upper bound where the price varies (deepseek: the peak-hour cache-miss rate; docs/architecture/deepseek-provider.md).",
   "aliases": {
     "local-qwen": {
       "backend": "vllm",
@@ -15,6 +15,21 @@
       "model": "gpt-6-luna",
       "key": "openai_api_key",
       "cost_per_mtok": [0.10, 0.50]
+    },
+    "deepseek-flash": {
+      "backend": "deepseek",
+      "model": "deepseek-flash",
+      "key": "deepseek_api_key",
+      "context_window": 262144,
+      "cost_per_mtok": [0.30, 1.20]
+    },
+    "deepseek-pro": {
+      "backend": "deepseek",
+      "model": "deepseek-v4-pro",
+      "key": "deepseek_api_key",
+      "context_window": 262144,
+      "vision": false,
+      "cost_per_mtok": [1.32, 3.96]
     }
   }
 }
