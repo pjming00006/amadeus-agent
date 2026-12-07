@@ -1,94 +1,42 @@
 """Resolve scheduled invocation settings after routing has authorized the destination."""
 
-from importlib.util import find_spec
 import json
-import re
-import subprocess
 
 import accounts
 import execution_settings
 import host_config
 import job_routes
-from gateway.model_gateway import GatewayError, load_models
+import model_capabilities
+import task_preferences
+from chat import chat_selection
 from tracing import tracing
 
 
-def gateway_binding(agent, root=accounts.RA_ROOT):
-    """Legacy launch path until the routing registry supplies the binding."""
-    return bool(re.search(r"^USES_MODEL_GATEWAY=1\s*$", accounts.provider_text(agent, root), re.M))
+def destination_for(agent, account, model, root):
+    """Resolve the legacy launch to the same destination identity used by ordered routing."""
+    alias = model or chat_selection.default_model(agent, root)
+    return job_routes.destination(agent, account or accounts.DEFAULT, chat_selection.model_env(agent, alias, root), root)
 
 
-def launch_target(agent, account, model, destination, scheduled, selector, root):
-    """Use the authorized destination's binding and exact alias at launch."""
-    if scheduled and destination is not None:
-        if destination.agent != agent:
-            raise ValueError("The scheduled destination's provider does not match the launch provider.")
-        return destination.account, destination.alias
-    if scheduled and not model:
-        model = selector.default_model(agent, root=root)
-    if scheduled and gateway_binding(agent, root) and account == accounts.DEFAULT:
-        account = None
-    return account, selector.model_env(agent, model, root)
-
-
-def prepare(agent, binding, model, preferences, bridge_timeout, destination=None, defaults=None, root=accounts.RA_ROOT):
-    """A trusted destination can supply its stable ID, optional account and exact model alias.
-
-    The main-based capability projection is optional until it ships. It supplies identity for
-    legacy dispatch only. Ordered dispatch should pass its own resolved destination.
-    """
-    provider_text = accounts.provider_text(agent, root)
-    gateway = gateway_binding(agent, root)
-    effort = bool(re.search(r"^CHAT_REASONING_CONTROL=1\s*$", provider_text, re.M))
-    destination_id, alias = None, model
-    account = None if gateway and binding in (None, accounts.DEFAULT) else (binding or accounts.DEFAULT)
-    gateway_timeout = None
-    context_window = compaction_threshold = None
-    if destination is not None:
-        destination_id, account, alias = destination.ref.id, destination.account, destination.alias
-    if find_spec("model_capabilities") is not None:
-        import model_capabilities
-
-        config = host_config.load()
-        if destination is None:
-            report = model_capabilities.selected(agent, binding, model, config)
-        else:
-            target = model_capabilities.Destination(destination_id, agent, account, alias)
-            report = model_capabilities.describe(target, config)
-        destination_id = report.destination.id
-        account = report.destination.account
-        alias = report.observed_model_alias
-
-    if gateway:
-        # The local adapter uses the same shell helpers at launch. A failed probe
-        # leaves the provider bound unknown and the bridge bound still applies.
-        try:
-            extra = accounts.env(agent, binding or accounts.DEFAULT, root=root)
-            extra.pop("RA_MODEL", None)
-            extra["RA_TASK_KIND"] = "task"
-            if model:
-                extra["RA_MODEL"] = model
-            probe = subprocess.run(
-                ["bash", "-c", accounts.provider_script(agent, "provider_turn_metadata", root, optional=True)],
-                env=extra, capture_output=True, text=True, timeout=3, check=True)
-            observed_alias, seconds, *options = probe.stdout.splitlines()
-            gateway_timeout = int(seconds)
-            if not 0 < gateway_timeout <= 2**63 - 1:
-                gateway_timeout = None
-            if alias is None and observed_alias in load_models(root):
-                alias = observed_alias
-            for option in options:
-                if option.startswith("model_context_window="):
-                    context_window = int(option.partition("=")[2])
-                elif option.startswith("model_auto_compact_token_limit="):
-                    compaction_threshold = int(option.partition("=")[2])
-        except (OSError, ValueError, GatewayError, subprocess.SubprocessError):
-            pass
-
-    resolved = execution_settings.resolve(defaults or {}, preferences,
-                                          execution_settings.Policy(bridge_timeout, gateway_timeout, effort,
-                                                                    context_window, compaction_threshold))
-    config = execution_settings.snapshot(destination_id, agent, account, alias, resolved.effective)
+def prepare(destination, preferences, bridge_timeout, defaults=None):
+    """Resolve settings for the selected attempt using the provider's capability report."""
+    target = model_capabilities.Destination(destination.ref.id, destination.agent, destination.account, destination.alias)
+    report = model_capabilities.describe(target, host_config.load())
+    values = report.settings
+    deadline = values.turn_timeout_seconds
+    provider_timeout = deadline.runtime_override
+    if provider_timeout.status == "unset":
+        provider_timeout = deadline.provider_default
+    effort = values.reasoning_effort.domain
+    # The native adapters forward the task effort. Acceptance by the selected model remains unknown.
+    effort_control = (report.binding == "login" and effort.status in ("supported", "model_dependent")
+                      and set(task_preferences.EFFORTS).issubset(effort.choices))
+    policy = execution_settings.Policy(bridge_timeout, provider_timeout.value, effort_control,
+                                       values.context_window_tokens.effective.value,
+                                       values.compaction_threshold_tokens.effective.value)
+    resolved = execution_settings.resolve(defaults or {}, preferences, policy)
+    config = execution_settings.snapshot(target.id, target.provider, target.account, report.observed_model_alias,
+                                         resolved.effective)
     return resolved, config
 
 
@@ -132,33 +80,46 @@ def task_attempts(task_id, runs=3):
     return attempts
 
 
-def begin(trace, caller, agent, account, model, timeout, destination, defaults, root):
-    """Record a capability refusal or prepare the metadata for the launch."""
-    if destination is None:
-        destination = job_routes.destination(agent, account or accounts.DEFAULT, model, root)
-    resolved, config = prepare(agent, account, model, trace.get("preferences", {}), timeout,
-                               destination, defaults, root=root)
+def begin(trace, caller, agent, account, model, destination, timeout, defaults, root):
+    """Return the exact launch binding and alias, or a capability refusal."""
+    destination = destination or destination_for(agent, account, model, root)
+    if destination.agent != agent:
+        raise ValueError("The scheduled destination's provider does not match the launch provider.")
+    resolved, config = prepare(destination, trace.get("preferences", {}), timeout, defaults)
     if resolved.missing:
         reason = "missing_reasoning_control"
         tracing.write_action("bridge", "bridge.task_settings", "refused", reason, trace["trace_id"],
-                             task_id=trace.get("task_id"), agent=agent, destination_id=config["destination_id"])
+                             task_id=trace.get("task_id"), agent=destination.agent, destination_id=config["destination_id"])
         if isinstance(caller, dict):
             caller.update(outcome="refused", reason=reason, execution=None)
         why = "This destination has no verified reasoning effort control."
-        return None, why, {"unavailable": why, "safe_retry": reason}
+        return None, None, (None, why, {"unavailable": why, "safe_retry": reason})
     trace.update(account=config["account"], execution={
         **config, "requested": resolved.requested, "sources": resolved.sources, "reasons": resolved.reasons,
         "execution_config_id": execution_settings.fingerprint(config), "attempt_id": tracing.new_trace_id(),
     })
-    return None
+    alias = destination.alias
+    if alias is None and accounts.single_binding(agent, root):
+        # The local registry entry follows the host's alias. Pin that alias for this launch.
+        alias = config["model_alias"]
+    return destination.account, alias, None
+
+
+def launch_options(execution, env, bridge_timeout):
+    """Apply the attempt's launch settings and return its bridge deadline."""
+    effective = execution["effective"] if execution else {}
+    env.update(RA_ATTEMPT_ID=execution["attempt_id"] if execution else None,
+               RA_REASONING_EFFORT=effective.get("launch_reasoning_effort"))
+    return effective.get("bridge_timeout_seconds", bridge_timeout)
 
 
 def fallback(current, agents, ordered, logged_in, account, same_account, task_account_source, root):
     """Use the gateway binding for eligible scheduled tasks in the legacy provider order."""
+    required_account = accounts.DEFAULT if account is None and task_account_source is not None else account
     for agent in ordered:
         if agent == current or agent not in agents:
             continue
-        gateway = task_account_source is not None and gateway_binding(agent, root)
+        gateway = task_account_source is not None and accounts.single_binding(agent, root)
         if gateway and task_account_source == "explicit":
             continue
         if gateway:
@@ -168,7 +129,7 @@ def fallback(current, agents, ordered, logged_in, account, same_account, task_ac
                 return agent, None
         else:
             binding = accounts.pick(agent, account)
-            if same_account and binding != (account or accounts.DEFAULT):
+            if same_account and binding != required_account:
                 continue
             if logged_in(agent, binding):
                 return agent, binding

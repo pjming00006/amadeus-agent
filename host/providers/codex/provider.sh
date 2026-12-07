@@ -178,8 +178,6 @@ provider_last_activity() {
 # "resets" when the ChatGPT plan's usage limit is hit. Same contract as claude's. RA_TRACE_ID is
 # inherited by codex's shell commands (its default env policy only drops *KEY*/*SECRET*/*TOKEN*),
 # including the exec-policy `sudo ra-*` ones that run outside the sandbox.
-# shellcheck disable=SC2034 # read by lib/chat/task_execution.py
-CHAT_REASONING_CONTROL=1
 
 provider_chat() {
   local effort=() model

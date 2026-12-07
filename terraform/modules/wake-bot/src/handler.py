@@ -991,6 +991,8 @@ def handle_chat_callback(cq):
     chat:retry:<job id>    (failed dev job) queue {"command": "retry_job"}: the bridge re-queues the job once
     chat:sync:..., chat:syncignore:...  (PR conflicts card) handle_sync_callback
     The bridge checks conversation and retry taps against its state (an out-of-date one changes nothing)."""
+    if cq.get("data") == "chat:capabilities":
+        return handle_capabilities_callback(cq)
     if (cq.get("data") or "").startswith(("chat:sync:", "chat:syncignore:")):
         return handle_sync_callback(cq)
     user_id, msg, chat_id = callback_parts(cq)
@@ -1048,11 +1050,34 @@ def handle_chat_callback(cq):
     return append_result(chat_id, msg, result + (f"\n\n{note}" if note else ""))  # the choice replaces the buttons
 
 
+def handle_capabilities_callback(cq):
+    """Open the read-only capability card for the chat's current selection."""
+    user_id, msg, chat_id = callback_parts(cq)
+    trace_id = activity.new_trace_id()
+    kwargs = {"actor": who(user_id), "details": {"trace_id": trace_id}}
+    if user_id not in ALLOWED_USER_IDS or not chat_id:
+        activity.record("chat", "capabilities", "refused", **kwargs)
+        return answer_ok(cq, "Not allowed.")
+    if not chat_button_ok(msg, "chat:capabilities", "capabilities", None):
+        activity.record("chat", "capabilities", "refused", **kwargs)
+        return answer_ok(cq, NOT_OWN_CARD)
+    try:
+        body = chat_body(chat_id, user_id, msg, "", command="capabilities")
+        note = queue_for_bridge(dict(body, trace_id=trace_id))
+    except Exception as e:  # noqa: BLE001
+        print(f"capabilities callback: not queued: {type(e).__name__}")
+        activity.record("chat", "capabilities", "failed", **kwargs)
+        return answer_ok(cq, "❌ Not sent to the host")
+    activity.record("chat", "capabilities", "started", **kwargs)
+    return answer_ok(cq, note or "Opening capabilities…")
+
+
 NOT_OWN_CARD = "This button isn't on the card it names. Nothing was done."
 CONVERSATION_NOTICE_VERBS = ("idlenew", "idlesummary")
 CONVERSATION_NOTICE_TITLE = re.compile(r"💤 Conversation idle|💬 Long conversation")
 # First lines of the bridge's cards (host/lib modules; tests/test_chat_buttons.py renders the real ones).
 CHAT_CARD_TITLES = {
+    "capabilities": re.compile(r"🤖 Agents"),
     "fallback": re.compile(r"⏳ Usage limit reached"),       # telegram_bridge.offer_fallback
     "wait": re.compile(r"⏳ Usage limit reached"),
     "stay": re.compile(r"↩️ Switched conversation"),         # conversations.switch_notice
@@ -1102,7 +1127,7 @@ def chat_button_ok(msg, data, verb, arg):
     else:
         want = {"wait": BUTTON["wait"], "stay": BUTTON["stay"], "idlenew": BUTTON["new_conversation"],
                 "idlesummary": BUTTON["new_summary"],
-                "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
+                "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
 
 

@@ -110,17 +110,8 @@ local_minutes() {
   printf '%s' "$m"
 }
 
-# The bridge can inspect the same alias and deadline that provider_chat uses.
 local_turn_minutes() {
   local_minutes "${LOCAL_AGENT}_turn_timeout_minutes" 15
-}
-
-provider_turn_metadata() {
-  local alias="" minutes
-  alias=$(local_alias) || true
-  minutes=$(local_turn_minutes)
-  printf '%s\n%s\n' "$alias" "$((minutes * 60))"
-  [ -z "$alias" ] || local_context_args "$alias"
 }
 
 # local_client FIELD: a field of the gateway's client file ("" when missing).

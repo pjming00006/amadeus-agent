@@ -90,7 +90,7 @@ def task_account(agent, wanted=None, environ=None):
     if agent == "auto":
         acct = wanted or environ.get("RA_ACCOUNT")
         return acct if acct in accounts.ACCOUNTS else accounts.DEFAULT
-    if task_execution.gateway_binding(agent):
+    if accounts.single_binding(agent):
         if wanted is not None:
             raise ValueError(f"{agent} uses a gateway credential and has no selectable login.")
         return None

@@ -151,8 +151,6 @@ provider_last_activity() {
 # job runner's trace id) is inherited by claude and its Bash tool, so `sudo ra-*` can log it.
 # RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
 # away the file-editing tools (the job reviewer).
-# shellcheck disable=SC2034 # read by lib/chat/task_execution.py
-CHAT_REASONING_CONTROL=1
 
 provider_chat() {
   cd "${RA_WORKDIR:-$(workdir)}" || return

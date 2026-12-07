@@ -13,6 +13,8 @@ run.chat_gone(delivery) (task_alerts: the failure email) is told.
 The bridge's functions are reached through `tb` (the bridge module), so tests that patch them still work.
 """
 
+from dataclasses import replace
+
 import accounts
 import job_routes
 import task_alerts
@@ -63,6 +65,8 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if candidates is not None:
         result, reasons = dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates)
         if result is None:
+            if task_kind == "task":
+                scheduled_refusal(trace, "no_eligible_candidate")
             run.fallback_note = "Global chain exhausted."
             return run.not_run(tg, chat_id, label, run.fallback_note, *reasons, trace=trace)
         selected, (session, reply, limit), trace = result
@@ -226,9 +230,13 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
     else:
         required_login = (kind == "task" and agent in agents and sel.account_source == "explicit"
                           and sel.account not in accounts.accounts_of(agent))
-    if required_login and (not sel.ordered or len(candidates) == 1 and not sel.blocked):
-        scheduled_refusal(trace, "account_required", agent=agent)
-        return alerts.not_run(tg, chat_id, label, "This destination cannot use the required login.", trace=trace)
+    if required_login:
+        why = "This destination cannot use the required login."
+        if not sel.ordered:
+            scheduled_refusal(trace, "account_required", agent=agent)
+            return alerts.not_run(tg, chat_id, label, why, trace=trace)
+        if not sel.blocked:
+            candidates = (replace(sel, blocked=why), *candidates[1:])
     if sel.ordered:
         return run(tb, tg, agents, msg, alerts, label, prompt, agent, account, trace, task, kind, state, lock,
                    candidates=candidates)
