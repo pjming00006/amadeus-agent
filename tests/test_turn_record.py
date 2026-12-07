@@ -476,7 +476,7 @@ class BridgeRecordsTest(unittest.TestCase):
         self.assertIn("couldn't record this followup turn", turn_record.started(p, "followup", 1, run=fail))
         self.assertIsNotNone(p.poll())  # no chains: it must not run unrecorded
         q = self.popen_cat()
-        self.assertIsNone(turn_record.started(q, "task", 1, run=called))  # other kinds aren't recorded
+        self.assertIsNone(turn_record.started(q, "decision", 1, run=called))  # other kinds aren't recorded
         self.assertIsNone(q.poll())
 
     def test_start_chat_records_before_the_prompt(self):

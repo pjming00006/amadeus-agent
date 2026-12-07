@@ -28,6 +28,12 @@ defaults to the task of the earlier job on that PR/branch (required when there's
 Telegram chat that queues it (RA_ACCOUNT), when the agent has it, else personal. It's stored in
 the job. Refused when that account isn't logged in.
 
+Routing (lib/job_routes.py, `sudo ra-routes list`): with a rule for new dev jobs, a job without --agent runs on
+the rule's agent, and on its account unless --account is given (each explicit flag wins on its own). A routed job
+is refused when that agent or account can't run it (no other one is tried). The job records the agent and account
+it got and where each came from (job["selection"]: explicit, route or default); a queued job or a Retry
+never re-reads the rules. Agents whose provider.sh says DEV_JOBS=no (deepseek) never run dev jobs.
+
 A job queued in a Telegram chat turn records that conversation (RA_CONV_ID, RA_AGENT, RA_ACCOUNT:
 job["origin"]); if the job fails, the bridge resumes it for one read-only investigation turn
 (lib/devjobs/job_failures.py). That turn can't start or cancel jobs: no chains. The check reads root's record of
@@ -46,6 +52,7 @@ import accounts  # noqa: E402
 from devjobs import dev_jobs as dj  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 import host_config  # noqa: E402
+import job_routes  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
 
@@ -62,15 +69,30 @@ def cmd_start(a):
     if not (dj.WORKSPACE / a.repo / ".git").exists():
         repos = sorted(p.parent.name for p in dj.WORKSPACE.glob("*/.git"))
         refuse_start("clone_missing", f"no clone at ~/workspace/{a.repo} (have: {', '.join(repos) or 'none'})")
-    agent = a.agent or host_config.default_agent()
+    try:
+        sel = job_routes.resolve("dev", host_config.default_agent(), a.agent, a.account,
+                                 os.environ.get("RA_ACCOUNT"), root=dj.RA_ROOT, keep_account=True)
+    except job_routes.RouteError as e:
+        job_routes.record(None, "error", "rules_unreadable", tool="agent-dev")
+        refuse_start("rules_unreadable", f"the routing rules can't be read ({e}); nothing queued")
+    agent, account = sel.agent, sel.account
+    why = job_routes.problem(sel, check_login=False, root=dj.RA_ROOT)
+    if why:
+        job_routes.record(sel, "refused", "route_unavailable", tool="agent-dev")
+        refuse_start("route_unavailable", f"the routing rule for new dev jobs picks {sel.label()}, which can't run "
+                                          f"it: {why}. Nothing queued; the owner can change it with /routes.")
     provider = dj.RA_ROOT / "providers" / agent / "provider.sh"
     if not provider.exists() or "provider_chat()" not in provider.read_text():
         refuse_start("provider_unavailable", f"agent '{agent}' can't run headless (no provider_chat)")
-    account = a.account or accounts.from_env(agent)
+    if not job_routes.dev_capable(agent, dj.RA_ROOT):
+        refuse_start("provider_unavailable", f"agent '{agent}' doesn't run dev jobs (its provider.sh: DEV_JOBS=no)")
     try:
         accounts.require_logged_in(agent, account)
     except ValueError as e:
-        refuse_start("not_logged_in", str(e))
+        job_routes.record(sel, "refused", "not_logged_in", tool="agent-dev")
+        refuse_start("not_logged_in", str(e) + (" (picked by the routing rule for new dev jobs; no other account "
+                                                "is tried)" if sel.strict else ""))
+    job_routes.record(sel, "ok", tool="agent-dev")
     task, title, cont = (a.task or "").strip(), (a.title or "").strip(), None
     if a.continue_ref:
         try:
@@ -94,7 +116,8 @@ def cmd_start(a):
     if scope and leases.WHOLE_REPO in scope:
         scope = None  # "**" is the default
     job = dj.new_job(a.repo, task, title, agent, account, os.environ.get("RA_CHAT_ID"), origin=dj.origin_from_env(),
-                     continues=cont, scope=scope)  # scope is signed with the rest of the record
+                     continues=cont, scope=scope,  # scope is signed with the rest of the record
+                     selection={"agent": sel.agent_source, "account": sel.account_source})
     job_id = job["id"]
     dj.queue_job(job)  # root signs it before it is saved
     dj.job_action(job, "queue", "ok", origin_trace_id=job.get("origin_trace_id"))
@@ -106,7 +129,8 @@ def cmd_start(a):
     else:
         where = f"{len(ahead)} job(s) ahead" + (f"; waits: {waits[job_id]}" if waits.get(job_id) else "")
     what = f" continuing {dj.continues_label(cont)}" if cont else ""
-    print(f"queued job {job_id}{what} on {accounts.label(agent, account)} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
+    routed = " (routing rule)" if sel.strict else ""
+    print(f"queued job {job_id}{what} on {accounts.label(agent, account)}{routed} ({where}). Progress comes on Telegram; /jobs lists jobs, /stopjob {job_id} cancels.")
 
 
 def main():
