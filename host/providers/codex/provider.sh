@@ -21,6 +21,8 @@
 # the sqlite state/history and logs. The dir must exist: codex refuses to start otherwise.
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_ENV=CODEX_HOME
+# shellcheck disable=SC2034 # routing and accounts read this capability
+ACCOUNT_BINDINGS=multi
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_DIR=.codex
 ACCOUNT_CREDENTIALS=auth.json
@@ -303,10 +305,18 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 #   {"type":"turn.completed","usage":{input_tokens,cached_input_tokens,output_tokens}}  -> "metrics"
 #                                                     (turn trace event, lib/tracing/tracing.py; the rest stays null)
 # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): "texts", every agent_message of the turn, in order.
+# Ordered retry uses the final turn.failed message in a pre-tool stream. The pinned exec schema has no
+# structured error code, so match the specific messages emitted by its protocol error formatter.
 # Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
   jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '
-    [inputs | fromjson? | objects] as $ev
+    def resets: ([capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first);
+    def provider_status($status):
+      startswith("unexpected status \($status):") or
+      ("exceeded retry limit, last status: \($status)" as $prefix |
+       . == $prefix or startswith("\($prefix), request id: "));
+    [inputs | try fromjson catch null] as $stream
+    | [$stream[] | objects] as $ev
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
     | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
     | (if any($ev[]; .type == "turn.completed") then null
@@ -326,7 +336,21 @@ codex_parse() {
                      | strings | select(. != "")]}
       else . end
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
-        . + {limited: true,
-             resets: ([$error | capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first)}
+        . + {limited: true, resets: ($error | resets)}
+      else . end
+    | if $ENV.RA_ORDERED_ROUTE == "1" and $resume == "" and $rc == "1" and
+         (($stream[-1] | objects | .type) // "") == "turn.failed" and
+         all($stream[:-1][]; if type != "object" then false else
+             (.type == "thread.started" or .type == "turn.started" or .type == "error") end)
+      then
+        ($stream[-1].error | if type == "object" then .message else null end | if type == "string" then . else "" end) as $failure
+        | if ($failure | provider_status("429 Too Many Requests") or
+              test("\\AYou[\u0027\u2019]ve hit your usage limit(\\.| for )") or
+              . == "Quota exceeded. Check your plan and billing details.") then
+            . + {safe_retry: "quota", limited: true, resets: ($failure | resets)}
+          elif ($failure | provider_status("503 Service Unavailable") or
+                . == "Selected model is at capacity. Please try a different model.") then
+            del(.limited, .resets) | . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
+          else . end
       else . end'
 }

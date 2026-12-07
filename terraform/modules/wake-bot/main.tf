@@ -15,6 +15,7 @@ data "archive_file" "bot" {
       {
         "peer_keyboard.py"    = "${path.module}/../../../host/lib/peer_keyboard.py"
         "task_preferences.py" = "${path.module}/../../../host/lib/task_preferences.py"
+        "destinations.py"     = "${path.module}/../../../host/rootlib/ra_common/destinations.py"
       },
     )
     content {

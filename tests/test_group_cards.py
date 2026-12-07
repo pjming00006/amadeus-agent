@@ -350,6 +350,47 @@ class GroupCardTest(unittest.TestCase):
         self.assertEqual(self.bridge.state[str(FIRST)]["conv_id"], "bbbbbb")
         self.assertIn("Recent conversations", self.message()["text"])
 
+    def test_group_usage_button_and_command_share_rank_and_scope(self):
+        self.patch(tb, "chat_agents", lambda: ["claude", "codex", "deepseek"])
+        self.query.return_value = None
+        self.query.side_effect = lambda *a: {"lines": ["Spend this month: $2.10"]}
+        support.write_routes({}, chain=["deepseek-pro", "codex-alt", "deepseek-flash"])
+        self.addCleanup(support.write_routes, {})
+        self.bridge.state[str(FIRST)] = dict(conv("aaaaaa", "First current", "deepseek"), model="deepseek-flash")
+        self.promote()
+        self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/usage", "date": 3})
+        report = self.tg.sent[-1]["text"]
+        self.tap("usage")
+        self.assertEqual(self.message()["text"], report)
+        self.assertLess(report.index("1. DeepSeek Pro"), report.index("2. codex (alt)"))
+        self.assertIn("▶ 3. DeepSeek Flash", report)
+        self.assertIn("Unranked · claude (main)", report)
+        self.assertEqual(report.count("$2.10"), 1)
+        self.assertTrue(all(call.args[0] == "deepseek" for call in self.query.call_args_list))
+
+    def test_ordered_group_usage_keeps_a_failed_refresh_stale_in_command_and_button(self):
+        support.write_routes({}, chain=["codex-main", "claude-main"])
+        self.addCleanup(support.write_routes, {})
+        self.bridge.state[str(FIRST)] = conv("aaaaaa", "First current", "codex")
+        now = 1796570000
+        resets = now + 120
+        self.query.side_effect = None
+        self.query.return_value = {"limited": True, "windows": [{"label": "5-hour", "resets_at": resets,
+                                                                "used_percent": 100}]}
+        with mock.patch.object(group_cards.time, "time", side_effect=lambda: now):
+            self.promote()
+            now += usage_limits.AccountCache.FRESH + 1
+            self.query.return_value = {"error": "usage check failed"}
+            self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/usage", "date": 3})
+            report = self.tg.sent[-1]["text"]
+            self.tap("usage")
+        self.assertEqual(self.message()["text"], report)
+        self.assertIn("▶ 1. codex (main)\nUsage: stale", report)
+        self.assertIn("Limit reached at last check", report)
+        self.assertIn("5-hour: 100% used, resets ", report)
+        self.assertNotIn("resets now", report)
+        self.assertNotIn("(in ", report)
+
     def test_scope_usage_command_and_retry_a_menu_edit(self):
         self.bridge.state[str(FIRST)] = conv("aaaaaa", "First current", "codex")
         self.bridge.state[str(SECOND)] = conv("bbbbbb", "Other current", "claude")

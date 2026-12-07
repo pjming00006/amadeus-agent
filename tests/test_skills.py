@@ -20,7 +20,7 @@ from support import LIB, ROOT
 
 import skills
 
-PROVIDER = "ACCOUNT_ENV={env}\nACCOUNT_DIR={dir}\nSKILLS_DIR=skills\n"
+PROVIDER = "ACCOUNT_ENV={env}\nACCOUNT_DIR={dir}\nACCOUNT_BINDINGS=multi\nSKILLS_DIR=skills\n"
 
 
 class TempRoot(unittest.TestCase):
