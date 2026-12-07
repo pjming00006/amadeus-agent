@@ -6,6 +6,7 @@ fallback when the alias's key isn't set or the gateway fails.
 Nothing talks to DeepSeek, the real gateway, AWS or Telegram: fake codex and gateway from test_local_provider.
 """
 
+import datetime
 import json
 import os
 import pathlib
@@ -13,6 +14,8 @@ import subprocess
 import tempfile
 import types
 import unittest
+from unittest import mock
+from zoneinfo import ZoneInfo
 
 import support
 from support import ROOT
@@ -59,11 +62,6 @@ class DeclarationsTest(unittest.TestCase):
         self.assertEqual(skills.skills_subdir("deepseek"), "skills")
         self.assertIn("codex", guarded_names())
         self.assertNotIn("deepseek", guarded_names(), "its CLI is codex")
-
-    def test_usage_not_applicable(self):
-        mod = usage_limits.load_provider("deepseek")
-        result = usage_limits.query("deepseek", mod, pathlib.Path("/nonexistent"), 0, None)
-        self.assertIn("not_applicable", result)
 
     def test_every_mcp_server_meant_for_local_is_meant_for_deepseek(self):
         for server in mcp_registry.load(ROOT / "host"):
@@ -199,3 +197,118 @@ class LocalUnchangedTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MonthlySpendTest(unittest.TestCase):
+    """/usage: DeepSeek's month-to-date spend from the gateway's model_call events (providers/deepseek/usage.py)."""
+
+    TZ = ZoneInfo("America/Los_Angeles")
+    # Mon 2026-12-07 10:00 PST
+    NOW = datetime.datetime(2026, 12, 7, 18, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.models = pathlib.Path(self.tmp.name) / "models"
+        self.models.mkdir()
+        self.mod = usage_limits.load_provider("deepseek")
+        patcher = mock.patch.dict(os.environ, {"RA_TRACES": self.tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, day, *events):
+        with (self.models / f"{day}.jsonl").open("a") as f:
+            for ev in events:
+                f.write(json.dumps(ev) + "\n")
+
+    @staticmethod
+    def call(ts, alias="deepseek-flash", tokens_in=1_000_000, tokens_out=0, hits="absent", outcome="ok"):
+        usage = {"input_tokens": tokens_in, "output_tokens": tokens_out}
+        if hits != "absent":
+            usage["cache_hit_tokens"] = hits
+        return {"v": 1, "ts": ts, "type": "model_call", "writer": "gateway", "alias": alias, "backend": "deepseek",
+                "outcome": outcome, "usage": usage, "cost_usd": None}
+
+    def lines(self, tz=TZ):
+        result = usage_limits.query("deepseek", self.mod, pathlib.Path("/nonexistent"), self.NOW, None, tz)
+        self.assertNotIn("error", result)
+        return result["lines"]
+
+    def test_local_month_cutoff(self):
+        # 23:59 PST on Nov 30 is Dec 1 07:59 UTC: last month for the owner, so not counted.
+        self.write("2026-11-30", self.call("2026-11-30T23:59:00.000-08:00", tokens_in=9_000_000))
+        self.write("2026-12-01", self.call("2026-12-01T00:00:00.000-08:00"))  # Tue 08:00 UTC: peak
+        lines = self.lines()
+        self.assertEqual(lines[:2], ["Spend this month: $0.30 (gateway estimate)", "Since: Dec 1 00:00 PST"])
+        self.assertIn("deepseek-flash: $0.30 · 1 call", lines)
+        # In UTC the month starts 8 hours later: the Nov 30 call is December there.
+        utc = self.lines(datetime.timezone.utc)
+        self.assertEqual(utc[0], "Spend this month: $3.00 (gateway estimate)")
+
+    def test_both_aliases_cache_hits_and_off_peak(self):
+        self.write("2026-12-02",
+                   # Wed 08:00 UTC, peak; 600k hits, 400k misses, 100k output
+                   self.call("2026-12-02T00:00:00.000-08:00", tokens_out=100_000, hits=600_000),
+                   # Sat 20:00 UTC, off-peak: half
+                   self.call("2026-12-05T12:00:00.000-08:00", alias="deepseek-pro", tokens_out=1_000_000, hits=0))
+        lines = self.lines()
+        flash = 0.6 * 0.006 + 0.4 * 0.30 + 0.1 * 1.20
+        pro = (1.32 + 3.96) / 2
+        self.assertEqual(lines[0], f"Spend this month: ${flash + pro:,.2f} (gateway estimate)")
+        self.assertIn(f"deepseek-flash: ${flash:,.2f} · 1 call", lines)
+        self.assertIn(f"deepseek-pro: ${pro:,.2f} · 1 call", lines)
+        self.assertFalse([line for line in lines if line.startswith(("Upper bound", "Not counted"))])
+
+    def test_legacy_events_are_an_upper_bound(self):
+        self.write("2026-12-03", self.call("2026-12-03T00:00:00.000-08:00"),             # no cache field: legacy
+                   self.call("2026-12-03T00:01:00.000-08:00", hits=None),                # backend didn't say
+                   self.call("2026-12-03T00:02:00.000-08:00", hits=1_000_000))
+        lines = self.lines()
+        self.assertIn("Upper bound: $0.60 of it, 2 calls without cache data", lines)
+        self.assertIn("deepseek-flash: $0.61 · 3 calls", lines)
+
+    def test_missing_data_is_not_zero(self):
+        self.write("2026-12-04",
+                   self.call("2026-12-04T00:00:00.000-08:00", tokens_in=None),            # billed, no tokens
+                   self.call("2026-12-04T00:01:00.000-08:00", tokens_in=None, outcome="refused"),  # free
+                   self.call("2026-12-04T00:02:00.000-08:00", alias="luna"))               # not DeepSeek
+        lines = self.lines()
+        self.assertEqual(lines[0], "Spend this month: $0.00 (gateway estimate)")
+        self.assertIn("Not counted: 1 call without token counts", lines)
+        self.assertNotIn("No DeepSeek calls this month.", lines)
+        (self.models / "2026-12-04.jsonl").unlink()
+        self.assertIn("No DeepSeek calls this month.", self.lines())
+        self.models.rmdir()
+        self.assertEqual(self.lines()[0], "Spend this month: unavailable (gateway traces not readable)")
+
+    def test_unreadable_file_is_flagged(self):
+        self.write("2026-12-05", self.call("2026-12-05T00:00:00.000-08:00"))
+        with mock.patch.object(pathlib.Path, "read_text", side_effect=PermissionError):
+            lines = self.lines()
+        self.assertIn("Not counted: 1 unreadable trace file", lines)
+
+    def test_peak_rates_match_the_gateways_cost_per_mtok(self):
+        aliases = json.loads((ROOT / "host/gateway/models.json").read_text())["aliases"]
+        for alias, (_, miss, out) in self.mod.PEAK_PER_MTOK.items():
+            self.assertEqual(aliases[alias]["cost_per_mtok"], [miss, out], alias)
+        self.assertEqual(set(self.mod.PEAK_PER_MTOK),
+                         {a for a, v in aliases.items() if v["backend"] == "deepseek"})
+
+    def test_report_block(self):
+        self.write("2026-12-01", self.call("2026-12-01T00:00:00.000-08:00"))
+        with mock.patch.object(tb, "chat_agents", return_value=["deepseek"]):
+            text = usage_limits.report(["deepseek"], current="deepseek", tz_name="America/Los_Angeles",
+                                       now=self.NOW, fetcher=None)
+        self.assertIn("DeepSeek (current chat agent)\nSpend this month: $0.30 (gateway estimate)", text)
+        self.assertNotIn("no usage windows reported", text)
+        self.assertNotIn("not applicable", text)
+
+    def test_group_card_lines(self):
+        self.write("2026-12-01", self.call("2026-12-01T00:00:00.000-08:00"))
+        cache = usage_limits.AccountCache()
+        snap = cache.get("deepseek", "main", self.NOW, self.TZ)
+        short = usage_limits.account_lines(snap, self.NOW, self.TZ)
+        self.assertEqual(short[1:], ["Spend this month: $0.30 (gateway estimate)"])
+        full = usage_limits.account_lines(snap, self.NOW, self.TZ, detailed=True)
+        self.assertIn("deepseek-flash: $0.30 · 1 call", full)
+        self.assertNotIn("No usage windows reported.", full)

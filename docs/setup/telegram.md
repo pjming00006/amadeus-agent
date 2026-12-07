@@ -57,7 +57,8 @@ and "in an hour" are right even deep into a resumed conversation.
 `/usage` reads each provider's own login on the host (read-only: tokens are never refreshed, sent or shown) and asks
 its usage API with a 10 s timeout. A provider adds support with `host/providers/<name>/usage.py` (contract in
 `host/lib/usage_limits.py`); without one it shows "usage: not available". When the Codex API doesn't answer,
-the last snapshot Codex wrote in `~/.codex/sessions` is shown, labeled with its time. An expired token shows
+the last snapshot Codex wrote in `~/.codex/sessions` is shown, labeled with its time. DeepSeek shows this month's
+spend instead, estimated from the model gateway's trace events (not DeepSeek's bill). An expired token shows
 "login token expired": the next run of that CLI refreshes it.
 
 - Remote Control keeps working alongside; Telegram is an extra way in, not a replacement.

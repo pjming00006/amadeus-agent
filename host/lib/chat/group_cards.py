@@ -360,7 +360,8 @@ class GroupCards:
             text, choices = conversations.chats_report(chat, zone, default, menu=True)
             buttons = [[button(label, f"go:{data.rsplit(':', 1)[-1]}") for label, data in choices]] if choices else []
             return text, buttons + [[button("Back", "back")]]
-        lines = usage_limits.account_lines(self.quota.get(agent, account, now), now, host_config.zone(zone),
+        tz = host_config.zone(zone)
+        lines = usage_limits.account_lines(self.quota.get(agent, account, now, tz), now, tz,
                                            detailed=view == "usage")
         who = ("Agent", accounts.label(agent, account))
         if view == "usage":
