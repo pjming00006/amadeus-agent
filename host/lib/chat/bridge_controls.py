@@ -19,6 +19,7 @@ buttons and the idle notice.
                         the same text there; out of date once another message or switch followed
   chat:idlenew:<at>     the idle notice's "New conversation" (lib/chat/chat_idle.py): exactly
                         /new <same agent> <same account>; out of date once anything happened since
+  chat:idlesummary:<token>  queue one summary turn, then park the conversation and start a new one
   chat:retry:<job id>   a failed dev job's Retry (lib/devjobs/job_failures.py): re-queues it once, on a thread
                         (the branch lookup asks GitHub); only ever on this tap
   chat:sync:<card>:<N>  the PR conflicts card's Sync #N (lib/devjobs/pr_sync.py): queues a sync job for the PR if
@@ -29,15 +30,17 @@ buttons and the idle notice.
   {"command": "pr_rescan"}  the GitHub webhook (no user, from the Lambda): unattended() hands it to
                         lib/devjobs/pr_sync.py request_rescan (own thread); never a turn, a reply or owner activity
 
-The Lambda turns the button taps into {"command": "stay"|"idle_new"|"go"|"retry_job"|"sync_pr"|"sync_ignore",
+The Lambda turns the button taps into {"command": "stay"|"idle_new"|"idle_summary"|"go"|"retry_job"|"sync_pr"|"sync_ignore",
 "token": ...}
 queue messages.
 Bridge functions (chat_agents, save_state, ...) are reached through self.tb, the bridge module, so
 tests that patch them there patch them here too. Lock order as in the bridge: lock, then cond.
 """
 
+import re
 import threading
 import time
+from pathlib import Path
 
 import accounts  # same directory
 from chat import chat_decisions
@@ -57,6 +60,8 @@ from chat.telegram_format import notice
 
 IDLE_EVERY = 30  # s between idle checks
 OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
+SUMMARY_PROMPT = Path(__file__).resolve().parents[1] / "prompts" / "chat-summary.md"
+SUMMARY_MAX_CHARS, SUMMARY_MAX_WORDS = 2400, 300
 
 
 def record_queued_here(body, outcome, reason):
@@ -66,7 +71,7 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
-    BUTTONS = ("stay", "idle_new", "go", "retry_job", "sync_pr", "sync_ignore")  # the Lambda's button messages
+    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore")
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -340,6 +345,9 @@ class Controls:
                 self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True))
         for item in dropped:
             record_queued_here(item["body"], "refused", "superseded")
+            if item["body"].get("command") == "idle_summary":
+                tracing.write_action("bridge", "chat.handoff_summary", "refused", "superseded",
+                                     item["body"].get("trace_id"))
             h = item["handle"]
             if h:  # None: an in-memory re-run (see above), nothing in SQS
                 self.delete(h)
@@ -377,11 +385,14 @@ class Controls:
                    and (after is None or (i["sent"] or 0) > after) for i in self.pending.values())
 
     def button(self, body, mid, receipt, sent):
-        self.delete(receipt)
         action = body.get("command")
+        if action != "idle_summary":  # a queued summary keeps its receipt until the worker takes it
+            self.delete(receipt)
         trace_id = tracing.valid_trace_id(body.get("trace_id")) or tracing.new_trace_id()
         body = dict(body, trace_id=trace_id)
         if str(body.get("user_id")) not in self.allowed:
+            if action == "idle_summary":
+                self.delete(receipt)
             tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
             log(f"ignored a button from user {body.get('user_id')}")
             return
@@ -407,7 +418,7 @@ class Controls:
             threading.Thread(target=pr_sync.ignore, args=(str(body.get("token") or ""), self.tg, getattr(self, "owner", None)),
                              daemon=True).start()
         else:
-            self.control(body, "idle_new", self.tap_idle_new, body, mid, receipt, sent)
+            self.control(body, action, self.tap_idle_new, body, mid, receipt, sent)
 
     def tap_stay(self, body, mid, sent):
         """Back to the conversation a reply-switch left; the switched turn is stopped (unless it's
@@ -446,17 +457,75 @@ class Controls:
         return "refused", "out_of_date"
 
     def tap_idle_new(self, body, mid, receipt, sent):
-        """The idle notice's "New conversation": /new on the same agent and account, if still current."""
+        """Start fresh or queue a summary turn, if the conversation notice is still current."""
         key = str(body["chat_id"])
+        with_summary = body["command"] == "idle_summary"
         with self.lock:
             chat = self.state.get(key) or {}
             with self.cond:
                 ok = chat_idle.tap_current(chat, body.get("token"), self.waiting(key))
             agent, account = chat.get("agent"), chat_selection.chat_account(chat, self.tb.default_agent())
-        if not ok or agent not in self.tb.chat_agents():
+            ok = ok and agent in self.tb.chat_agents()
+            if ok and with_summary:
+                self.add_pending(mid, receipt, sent, body)
+                return "ok", "summary_queued"
+        if not ok:
+            if with_summary:
+                self.delete(receipt)
             self.tg.send(body["chat_id"], OUT_OF_DATE)
             return "refused", "out_of_date"
         return self.cmd_new(body, f"/new {agent} {account}", mid, None, sent)
+
+    def run_idle_summary(self, body, turn):
+        """Run in the tapped session within the chat's worker lane, then switch atomically."""
+        tb, key, chat_id = self.tb, turn.key, body["chat_id"]
+        trace = {"trace_id": body["trace_id"], "entry": "telegram"}
+
+        def record(outcome, reason=None):
+            tracing.write_action("bridge", "chat.handoff_summary", outcome, reason, trace["trace_id"])
+
+        with self.lock:
+            chat = self.state.get(key) or {}
+            agents = tb.chat_agents()
+            agent, session, account = chat.get("agent"), chat.get("session"), tb.chat_account(chat)
+            current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
+                       and chat_idle.tap_current(chat, body.get("token"), False) and session and agent in agents)
+            turn.conv_id = chat.get("conv_id")
+        if not current:
+            record("refused", "out_of_date")
+            if not turn.aborted:
+                self.tg.send(chat_id, OUT_OF_DATE)
+            return
+
+        summary, reason = "", "provider_error"
+        try:
+            resumed, reply, limit = tb.run_with_typing(self.tg, agent, session, SUMMARY_PROMPT.read_text(), body,
+                                                        turn, account=account, trace=trace)
+            if limit is not None:
+                reason = "limited"
+            elif trace.get("outcome") == "ok":
+                summary = reply.strip()
+                reason = "empty_summary"
+        except Exception as e:  # noqa: BLE001
+            log(f"chat summary failed: {type(e).__name__}")
+        words = list(re.finditer(r"\S+", summary))
+        end = min(SUMMARY_MAX_CHARS, words[SUMMARY_MAX_WORDS].start() if len(words) > SUMMARY_MAX_WORDS else len(summary))
+        if end < len(summary):
+            summary = summary[:end].rstrip() + "…"
+        with self.lock:
+            if turn.aborted or (self.state.get(key) or {}).get("conv_id") != turn.conv_id:
+                record("refused", "superseded")
+                return
+            turn.committed = True
+            if summary and resumed:
+                chat["session"] = resumed
+            tb.new_conversation(self.state, key, f"/new {agent} {account}", agents, turn.sent, (agent, account),
+                                previous_summary=summary)
+        record("ok" if summary else "error", None if summary else reason)
+        self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", accounts.label(agent, account)),
+                                    ("Your next message gets the previous conversation's summary." if summary else
+                                     "The summary failed. This conversation starts fresh."),
+                                    "Reply to an old message to go back to it."))
 
     def idle_tick(self, t=None):
         """Show the idle notices that are due and remove out-of-date ones' buttons (lib/chat/chat_idle.py); at
@@ -467,8 +536,6 @@ class Controls:
             return
         self.idle_next = mono + IDLE_EVERY
         limit = chat_idle.minutes()
-        if not limit:
-            return
         t, due, stale = int(t or time.time()), [], []
         with self.lock:
             for key, chat in self.state.items():
@@ -482,35 +549,14 @@ class Controls:
                 info = None if busy else chat_idle.idle_info(chat, t, limit)
                 if info:
                     mid, text, how = chat_idle.edit_target(chat, info, t)
-                    due.append((key, info, mid, text, how, chat_idle.mark(chat, t, mid)))
+                    due.append((key, info, (mid, text, how), chat_idle.mark(chat, t, mid)))
             if due or stale:
                 self.tb.save_state(self.state)
         for key, mid in stale:  # an out-of-date notice on a reply: its button goes (the idle line stays)
             self.tg.edit_buttons(chat_ref(key), mid)
-        for key, info, mid, text, how, data in due:
-            self.idle_notice(key, info, mid, text, how, data, t)
-
-    def idle_notice(self, key, info, mid, text, how, data, t):
-        """One due idle notice: appended to the last reply (an edit notifies nobody), else a silent new
-        message. Traced as metadata only: mode edit|send, the fallback's reason code."""
-        buttons, reason = [(chat_idle.BUTTON, data)], None
-        if mid:
-            if self.tg.edit_text(chat_ref(key), mid, text, html=how, buttons=buttons):
-                log(f"chat {key}: idle notice on the last reply")
-                tracing.write_action("bridge", "chat.idle_notice", "ok", None, tracing.new_trace_id(), mode="edit")
-                return
-            reason = "edit_failed"
-            with self.lock:  # not attached after all: nothing to remove later
-                sent = (self.state.get(key) or {}).get("idle") or {}
-                if sent.get("at") == t and sent.get("msg") == mid:
-                    sent.pop("msg")
-                    self.tb.save_state(self.state)
-        else:
-            reason = how
-        log(f"chat {key}: idle notice ({reason})")
-        ids = self.tg.send(chat_ref(key), chat_idle.card(info), buttons=buttons, silent=True)
-        tracing.write_action("bridge", "chat.idle_notice", "ok" if ids is None or ids else "error", reason,
-                             tracing.new_trace_id(), mode="send")
+        for key, info, target, token in due:
+            chat_idle.show(self.tg, self.state, key, self.lock, self.tb.save_state, chat_ref(key), info, target,
+                           token, tracing.new_trace_id())
 
 
 def chat_ref(key):

@@ -21,8 +21,10 @@ agent_provider = "claude"
 #                     `remote-control` in tmux) uses. Each Telegram chat picks its own with /new
 #                     (tasks and dev jobs: the creating chat's) (README: "Main and alt accounts")
 #   chat_idle_notice_minutes = Telegram: after this many minutes without a new message, one silent note that the
-#                     conversation is idle (and big), with a "New conversation" button (default "30", "0" = off)
+#                     conversation is idle (and big), with buttons to start fresh (default "30", "0" = off)
 #                     (README: "Conversations: reply-to-switch and the idle notice")
+#   chat_context_nudge_tokens = Telegram: add a nudge at this many tokens per model call and every 80000
+#                     above it, once per threshold per conversation (default "120000", "0" = off)
 #   dev_jobs_parallel = background dev jobs at once (default "2"; "1" = one at a time). Same-repo jobs run
 #                     together only with disjoint --scope leases (docs/setup/dev-jobs.md "Two jobs at once")
 #   dev_jobs_min_free_mb = MemAvailable needed to start a job while another runs (default "1200")
