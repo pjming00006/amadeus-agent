@@ -9,8 +9,8 @@
 #
 # Settings (agent_settings in Terraform):
 #   deepseek_model_alias           deepseek-flash (default) or deepseek-pro; anything else -> fallback. The
-#                                  default for /new deepseek and scheduled tasks; /new deepseek flash|pro picks
-#                                  one for that conversation only (CHAT_MODELS below, RA_MODEL)
+#                                  default for /new deepseek and unqualified background routes. An exact
+#                                  conversation or background route passes RA_MODEL per attempt.
 #   deepseek_chat_sandbox          like codex_chat_sandbox (default workspace-write)
 #   deepseek_turn_timeout_minutes  a longer turn is stopped and falls back (default 15)
 #   deepseek_mcp_servers           which MCP servers to register (providers/deepseek/mcp.py; default all)
@@ -28,6 +28,8 @@ eval "local_$(declare -f provider_chat)"
 # Accounts (lib/accounts.py): its own CODEX_HOME, apart from codex's and local's.
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_ENV=CODEX_HOME
+# shellcheck disable=SC2034 # routing and accounts read this capability
+ACCOUNT_BINDINGS=single
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_DIR=.codex-deepseek
 # shellcheck disable=SC2034 # read by lib/skills.py

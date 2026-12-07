@@ -2,10 +2,9 @@
 follow-up (telegram_bridge.run_task), a forwarded-email turn (lib/chat/mail_turns.py) or a failed dev job's
 investigation in a fresh conversation (lib/devjobs/job_failures.py).
 
-run() takes it from the first provider_chat call: a usage limit (or an unavailable model) goes to the fallback on the same account
-(never another one: a work task stays on alt logins; none at all for a run a routing rule chose, lib/job_routes.py),
-else "❌ Not run"; a NO_UPDATE reply sends nothing;
-otherwise the labeled reply goes out and its conversation is parked in the chat state (the owner replies
+Fresh email, scheduled tasks and follow-ups can use an ordered routing plan. The legacy path retains the
+same-account usage fallback for unrouted turns. A NO_UPDATE reply sends nothing.
+A labeled reply is sent and its conversation is parked in the chat state (the owner replies
 to it to go on). `run` is the caller's bookkeeping: task_alerts.Run (failure emails), mail_turns.Run or
 job_failures.Run. buttons: under the reply (job_failures: Retry).
 A chat that's gone (group deleted, bot removed, group migrated): lib/chat/chat_delivery.py sends the reply to the new
@@ -48,14 +47,31 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
 
 
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
-        lock=None, buttons=None, chat_note=None, route=None):
+        lock=None, buttons=None, chat_note=None, route=None, candidates=None):
     """chat_note: a line under the label saying why it's in this chat (lib/chat/dev_chat.py away_note).
-    route: lib/job_routes.py's Selection; a strict one (a routing rule chose the agent or account) gets no
-    fallback: a usage limit or an unavailable model is a visible "Not run"."""
+    route: the primary selection on the legacy path. candidates: ordered routing plan when configured."""
     chat_id = msg["chat_id"]
-    session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                         trace=trace, task_kind=task_kind)
     note = chat_note or ""
+    model = route.settings.effective_alias if route else None
+    if candidates is not None:
+        result, reasons = dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates)
+        if result is None:
+            run.fallback_note = "Global chain exhausted."
+            return run.not_run(tg, chat_id, label, run.fallback_note, *reasons, trace=trace)
+        selected, (session, reply, limit), trace = result
+        agent, account, model = selected.agent, selected.account, selected.settings.effective_alias
+        if limit is not None:
+            return run.not_run(tg, chat_id, label, tb.limit_note(selected.label(), limit),
+                               *reasons, "The route stopped after dispatch.", trace=trace)
+        if reasons or model:
+            where = f"Destination: {selected.label()}" if trace.get("outcome") == "error" else (
+                f"Ran on {selected.label()}.")
+            note = "\n".join(filter(None, (note, where, *reasons)))
+    else:
+        session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
+                                             trace=trace, task_kind=task_kind, **({"model": model} if model else {}))
+        if model and limit is None and trace.get("outcome") != "error":
+            note = "\n".join(filter(None, (note, f"Ran on {route.label()}.")))
     if limit is not None and route is not None and route.strict:
         run.fallback_note = why = "No fallback: a routing rule picked this agent and account."
         tracing.write_action("bridge", "route.fallback", "refused", "strict_route", trace.get("trace_id"),
@@ -88,8 +104,35 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     if session and sent.ids and state is not None:
         with lock:
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
-                                      reply, sent.ids, tb.TIMEZONE)
+                                      reply, sent.ids, tb.TIMEZONE, model=model)
             tb.save_state(state)
+
+
+def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
+    """Return the first terminal attempt. Advance only on preflight or a provider replay-safety signal."""
+    reasons = []
+    for position, sel in enumerate(candidates, 1):
+        meta = {"trace_id": trace["trace_id"], "task_id": trace.get("task_id"), "position": position}
+        why = job_routes.problem(sel, agents)
+        if why:
+            job_routes.record(sel, "skipped", job_routes.skip_code(sel, agents), **meta)
+            reasons.append(f"Skipped {sel.label()} · {why}")
+            continue
+        job_routes.record(sel, "started", **meta)
+        attempt = run.use_fallback(sel.agent, sel.account, trace) if reasons else trace
+        result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=sel.account,
+                              trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True)
+        limit = result[2]
+        if limit and limit.get("safe_retry"):
+            job_routes.record(sel, "retry", limit["safe_retry"], **meta)
+            reasons.append(tb.limit_note(sel.label(), limit))
+            continue
+        outcome = attempt.get("outcome") or ("error" if limit else "ok")
+        job_routes.record(sel, outcome, attempt.get("reason"), **meta)
+        return (sel, result, attempt), reasons
+    tracing.write_action("bridge", "route.exhausted", "refused", "no_eligible_candidate", trace["trace_id"],
+                         kind=candidates[0].kind, task_id=trace.get("task_id"), candidates=len(candidates))
+    return None, reasons
 
 
 def task_choices(task):
@@ -105,13 +148,7 @@ def task_choices(task):
 
 
 def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
-    """A scheduled task fired: fresh conversation, labeled reply. Agent "auto" (or none) is
-    the default agent now, not when the task was created, unless a routing rule for tasks / follow-ups says
-    otherwise (lib/job_routes.py: explicit choices win field by field; a routed run is strict). It runs on the
-    task's account (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
-    hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
-    to tap them; never for a routed run). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
-    conversation is parked in the chat state; a failed run (or a gone chat: lib/chat/chat_delivery.py) emails the owner."""
+    """Resolve a scheduled task or follow-up and park the conversation that answered it."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
     kind = "followup" if task.get("kind") == "followup" else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
@@ -120,7 +157,8 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
              "origin_trace_id": tracing.valid_trace_id(task.get("origin_trace_id"))}
     explicit_agent, explicit_account, inherited = task_choices(task)
     try:
-        sel = job_routes.resolve(kind, tb.default_agent(), explicit_agent, explicit_account, inherited)
+        candidates = job_routes.plan(kind, tb.default_agent(), explicit_agent, explicit_account, inherited)
+        sel = candidates[0]
     except job_routes.RouteError as e:
         agent = explicit_agent or tb.default_agent()
         alerts = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, tb.TIMEZONE, queued,
@@ -129,6 +167,9 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
         return alerts.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
     agent = sel.agent
     alerts = task_alerts.Run(task, kind, agent, sel.account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    if sel.ordered:
+        return run(tb, tg, agents, msg, alerts, label, prompt, agent, sel.account, trace, task, kind, state, lock,
+                   candidates=candidates)
     why = job_routes.problem(sel, agents)
     if why:
         job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=trace["task_id"])

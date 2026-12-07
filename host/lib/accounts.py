@@ -8,6 +8,10 @@ in its provider.sh (three plain lines, the only place that knows the CLI's direc
     ACCOUNT_ENV=CLAUDE_CONFIG_DIR       # env var that moves the CLI's whole config dir
     ACCOUNT_DIR=.claude                 # its default dir under $HOME (= the main account)
     ACCOUNT_CREDENTIALS=.credentials.json   # login file inside it (tg-send refuses it)
+    ACCOUNT_BINDINGS=multi         # the provider allows distinct main and alt logins
+
+Gateway providers use ACCOUNT_BINDINGS=single. Their dedicated directory is for the CLI, and personal
+is only the adapter sentinel.
 
 personal: the default dir, and the env var is REMOVED (not set to the default: CLAUDE_CONFIG_DIR
           also moves ~/.claude.json, so setting it to ~/.claude would lose the personal state);
@@ -38,6 +42,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import host_config  # noqa: E402  (same directory)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_ROOTLIB = str(RA_ROOT / "rootlib")
+if _ROOTLIB not in sys.path:
+    sys.path.append(_ROOTLIB)
+from ra_common import destinations  # noqa: E402
+
 ACCOUNTS = ("main", "alt")
 DEFAULT = "main"
 SPEC_RE = re.compile(r"^(ACCOUNT_ENV|ACCOUNT_DIR|ACCOUNT_CREDENTIALS)=([A-Za-z0-9_.-]+)\s*$", re.M)
@@ -68,9 +77,18 @@ def check(account):
     return account
 
 
+def binding_kind(provider, root=RA_ROOT):
+    """A config directory can exist independently of selectable logins."""
+    return destinations.binding_kind(provider_text(provider, root))
+
+
+def single_binding(provider, root=RA_ROOT):
+    return binding_kind(provider, root) == "single"
+
+
 def accounts_of(provider, root=RA_ROOT):
-    """Accounts a provider supports: both with a spec, else only personal."""
-    return ACCOUNTS if spec(provider, root) else (DEFAULT,)
+    """Adapter bindings supported by this provider."""
+    return ACCOUNTS if binding_kind(provider, root) == "multi" and spec(provider, root) else (DEFAULT,)
 
 
 def config_dir(provider, account, home=None, root=RA_ROOT):
@@ -85,6 +103,10 @@ def config_dir(provider, account, home=None, root=RA_ROOT):
 def env(provider, account, base=None, home=None, root=RA_ROOT):
     """A copy of base (default os.environ) set up for (provider, account)."""
     check(account)
+    if account not in accounts_of(provider, root):
+        if single_binding(provider, root):
+            raise ValueError(f"{provider} has no selectable account")
+        raise ValueError(f"{provider} has only the main account")
     out = dict(os.environ if base is None else base)
     out["RA_ACCOUNT"] = account
     s = spec(provider, root)
@@ -147,6 +169,8 @@ def service_account(cfg=None):
 
 
 def label(provider, account):
+    if single_binding(provider) and account in (None, DEFAULT):
+        return provider
     return f"{provider} ({account or DEFAULT})"
 
 
@@ -192,14 +216,21 @@ def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
     return p
 
 
-def logged_in(provider, account, root=RA_ROOT, timeout=30):
-    """provider_status exits 0 for this account. A alt account whose dir doesn't exist isn't."""
+def logged_in(provider, account, root=RA_ROOT, timeout=30, *, model=None, require_ready=False):
+    """Check provider_status. Ordered dev routing also asks gateway providers to verify alias readiness."""
     d = config_dir(provider, account, root=root)
     if account != DEFAULT and (d is None or not d.is_dir()):
         return False
     try:
+        environ = env(provider, account, root=root)
+        environ.pop("RA_MODEL", None)
+        environ.pop("RA_REQUIRE_READY", None)
+        if model:
+            environ["RA_MODEL"] = model
+        if require_ready:
+            environ["RA_REQUIRE_READY"] = "1"
         return subprocess.run(["bash", "-c", provider_script(provider, "provider_status", root)], capture_output=True, timeout=timeout,
-                              env=env(provider, account, root=root)).returncode == 0
+                              env=environ).returncode == 0
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
 
@@ -221,7 +252,8 @@ def main(argv):
         elif len(argv) == 1 and argv[0] == "service":
             print(service_account())
         elif len(argv) == 3 and argv[0] == "dir":
-            print(config_dir(argv[1], check(argv[2])) or "")
+            provider, account = argv[1], check(argv[2])
+            print(config_dir(provider, account) if account in accounts_of(provider) and spec(provider) else "")
         else:
             print(main.__doc__, file=sys.stderr)
             return 2

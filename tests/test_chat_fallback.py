@@ -77,6 +77,14 @@ class ClaudeLimitTest(unittest.TestCase):
         self.assertEqual((r["error"], r["text"]), (None, "You hit your limit, said the user"))
         self.assertNotIn("limited", r)
 
+    def test_ordered_quota_replay_requires_no_tool_or_task_events(self):
+        init = {"type": "system", "subtype": "init"}
+        limited = {"type": "result", "is_error": True, "result": "You've hit your 5-hour limit"}
+        tool = {"type": "assistant", "message": {"content": [{"type": "tool_use"}]}}
+        for events, expected in (((init, limited), "quota"), ((init, tool, limited), None)):
+            parsed = provider_call("claude", "claude_chat_json", jsonl(*events), {"RA_ORDERED_ROUTE": "1"})
+            self.assertEqual(parsed.get("safe_retry"), expected)
+
     def test_bridge_detects_limit_in_raw_stderr(self):
         _, reply, limit = tb.parse_reply("claude", 1, "", "You've hit your weekly limit · resets Mon 9pm (UTC)")
         self.assertIn("weekly limit", reply)
@@ -105,6 +113,34 @@ class CodexParserTest(unittest.TestCase):
                              {"type": "item.completed", "item": {"type": "agent_message", "text": "ok!"}},
                              {"type": "turn.completed", "usage": {"input_tokens": 1}}))
         self.assertEqual(without_metrics(r), {"session_id": "t-1", "text": "ok!", "error": None})
+
+    def test_ordered_retry_requires_a_terminal_provider_rejection(self):
+        def failure(message):
+            return {"type": "turn.failed", "error": {"message": message}}
+
+        init = {"type": "thread.started", "thread_id": "t-1"}
+        unavailable = failure("unexpected status 503 Service Unavailable: model gateway unavailable")
+        tool = {"type": "item.started", "item": {"type": "command_execution"}}
+        generic = {"type": "error", "message": unavailable["error"]["message"]}
+        for events, rc, stderr, expected in (
+            (jsonl(init, generic, unavailable), 1, "", "capacity"),
+            (jsonl(init, failure("exceeded retry limit, last status: 429 Too Many Requests")), 1, "", "quota"),
+            (jsonl(init, failure("You’ve hit your usage limit. Try again at 9:05 PM.")), 1, "", "quota"),
+            (jsonl(init, tool, unavailable), 1, "", None),
+            (jsonl(init, unavailable), 124, "", None),
+            ("invalid stream\n" + jsonl(init, unavailable), 1, "", None),
+            (jsonl(init, failure("worker 429 could not open record 503")), 1, "", None),
+            (jsonl(init, failure("unexpected status 400 Bad Request: upstream diagnostic 503")), 1, "", None),
+            (jsonl(init, generic), 1, "", None),
+            (jsonl(init, generic, failure("turn failed")), 1, "", None),
+            (jsonl(init, {"type": "turn.failed", "error": {}}), 1, generic["message"], None),
+            ("", 1, generic["message"], None),
+        ):
+            with self.subTest(events=events, rc=rc, stderr=stderr):
+                parsed = provider_call("codex", f"codex_parse '' {rc} '{stderr}'", events, {"RA_ORDERED_ROUTE": "1"})
+                self.assertEqual(parsed.get("safe_retry"), expected)
+                limit = tb.parse_reply("codex", rc, json.dumps(parsed), "")[2]
+                self.assertEqual((limit or {}).get("safe_retry"), expected)
 
     def test_turn_failed_usage_limit(self):
         msg = "You've hit your usage limit. Upgrade to Plus to continue, or try again at 9:05 PM."
