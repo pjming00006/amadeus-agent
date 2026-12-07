@@ -194,12 +194,19 @@ def parse_features(text, known=FEATURES):
     return {w for w in words if w in known}
 
 
-def provider_features(ra_root, agent, known=FEATURES):
+def provider_features(ra_root, agent, known=FEATURES, model=None):
     """Runs provider_features from providers/<agent>/provider.sh -> set (empty if missing/failing). known: the
-    words to keep (default: /agent's FEATURES; lib/chat/gpu_wake.py asks for its own)."""
+    words to keep (default: /agent's FEATURES; lib/chat/gpu_wake.py asks for its own). model: the conversation's
+    model (RA_MODEL, lib/chat/chat_selection.py model_env; None: the provider's default, never inherited)."""
     script = accounts.provider_script(agent, "provider_features", ra_root, cd_home=False, optional=True)
+    env = None  # ours, unless RA_MODEL has to be set or dropped
+    if model or "RA_MODEL" in os.environ:
+        env = {k: v for k, v in os.environ.items() if k != "RA_MODEL"}
+        if model:
+            env["RA_MODEL"] = model
     try:
-        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=pathlib.Path.home())
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=10, cwd=pathlib.Path.home(),
+                           env=env)
     except (OSError, subprocess.TimeoutExpired):
         return set()
     return parse_features(r.stdout, known) if r.returncode == 0 else set()
@@ -223,6 +230,13 @@ def unsupported_reply(agent, feature, path, others):
     hint = (f"Send /new {can[0]} to switch to an agent that can, then ask it about the file."
             if can else "No other agent here can either.")
     return f"📎 File saved, not read\nSaved to: {path}\nAgent: {agent} can't read {what}.\n{hint}"
+
+
+def send_unsupported(tg, msg, agent, feature, paths, agents, features_of):
+    """Report saved files the destination cannot read."""
+    others = {a: features_of(a) for a in agents if a != agent}
+    for path in paths:
+        tg.send(msg["chat_id"], unsupported_reply(agent, feature, path, others), reply_to=msg.get("message_id"))
 
 
 # --- Bridge entry point ------------------------------------------------------
@@ -253,8 +267,7 @@ def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
         if agent in agents:
             have = features_of(agent) if have is None else have
             if need not in have:
-                others = {a: features_of(a) for a in agents if a != agent}
-                tg.send(chat_id, unsupported_reply(agent, need, path, others), reply_to=msg.get("message_id"))
+                send_unsupported(tg, msg, agent, need, [path], agents, features_of)
                 continue
         saved.append((path, file))
         if need == "images":

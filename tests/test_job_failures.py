@@ -181,7 +181,7 @@ class BridgeBase(Isolated):
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None, images=(), conv_id=None):
+                   task_kind=None, images=(), conv_id=None, model=None):
         self.calls.append({"agent": agent, "session": session, "text": text, "chat": chat_id, "account": account,
                            "trace": dict(trace or {}), "task_kind": task_kind, "conv_id": conv_id})
         sid, reply, outcome = self.replies.pop(0) if self.replies else (f"{agent}-new", "The worker restarted "

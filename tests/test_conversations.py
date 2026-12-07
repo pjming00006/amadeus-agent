@@ -169,7 +169,8 @@ class SwitchTest(ConversationTestBase):
         notice, answer = self.tg.sent[n], self.tg.sent[n + 1]
         self.assertTrue(notice["text"].startswith("↩️ Switched conversation\nConversation: \"topic A: gardening\"\n"),
                         notice["text"])
-        self.assertIn("\nAgent: claude (was codex)\n", notice["text"], "agent change is mentioned")
+        self.assertIn("\nAgent: claude (main) (was codex (main))\n", notice["text"],
+                      "agent change is mentioned")
         self.assertIn("Your previous conversation \"topic B: taxes\" is kept", notice["text"])
         self.assertEqual(notice["buttons"][0][0], "Stay in Previous")
         self.assertRegex(notice["buttons"][0][1], r"^chat:stay:[0-9a-f]{1,16}$")

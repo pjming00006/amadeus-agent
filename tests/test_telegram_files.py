@@ -243,7 +243,7 @@ class BridgeFileTest(unittest.TestCase):
             "chat_agents": lambda: ["claude", "codex"],
             "default_agent": lambda: "claude",
             "fallback_agents": lambda: ["codex"],
-            "agent_features": lambda a: self.features.get(a, set()),
+            "agent_features": lambda a, model=None: self.features.get(a, set()),
             "run_agent": self.fake_agent,
         }
         for k, v in patches.items():

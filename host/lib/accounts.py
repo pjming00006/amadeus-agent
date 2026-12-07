@@ -43,15 +43,19 @@ DEFAULT = "main"
 SPEC_RE = re.compile(r"^(ACCOUNT_ENV|ACCOUNT_DIR|ACCOUNT_CREDENTIALS)=([A-Za-z0-9_.-]+)\s*$", re.M)
 
 
+def provider_text(provider, root=RA_ROOT):
+    """Read provider.sh for metadata without sourcing it."""
+    if not re.fullmatch(r"[a-z0-9_-]+", provider or ""):
+        return ""
+    try:
+        return (root / "providers" / provider / "provider.sh").read_text()
+    except OSError:
+        return ""
+
+
 def spec(provider, root=RA_ROOT):
     """{"env", "dir", "credentials"} from providers/<name>/provider.sh, or None (no accounts)."""
-    if not re.fullmatch(r"[a-z0-9_-]+", provider or ""):
-        return None
-    try:
-        text = (root / "providers" / provider / "provider.sh").read_text()
-    except OSError:
-        return None
-    found = dict(SPEC_RE.findall(text))
+    found = dict(SPEC_RE.findall(provider_text(provider, root)))
     if not found.get("ACCOUNT_ENV") or not found.get("ACCOUNT_DIR"):
         return None
     return {"env": found["ACCOUNT_ENV"], "dir": found["ACCOUNT_DIR"],

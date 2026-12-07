@@ -169,7 +169,7 @@ class BridgeReplyTest(unittest.TestCase):
             "STATE_FILE": self.tmp / "chats.json",
             "chat_agents": lambda: ["claude"],
             "default_agent": lambda: "claude",
-            "agent_features": lambda a: {"images", "documents"},
+            "agent_features": lambda a, model=None: {"images", "documents"},
             "run_agent": lambda agent, session, text, *a, **k: (self.calls.append(text), ("s1", "ok", None))[1],
         }
         for k, v in patches.items():
