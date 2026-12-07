@@ -76,7 +76,11 @@ def chat_fallback(cfg=None):
 def chat_idle_notice_minutes(cfg=None, default=30):
     """agent_settings.chat_idle_notice_minutes: Telegram idle-conversation notice after this many
     minutes (lib/chat/chat_idle.py). 0 = off; unset or not a number = default."""
-    raw = str(settings(cfg).get("chat_idle_notice_minutes", "")).strip()
+    return nonnegative_setting("chat_idle_notice_minutes", default, cfg)
+
+
+def nonnegative_setting(name, default, cfg=None):
+    raw = str(settings(cfg).get(name, "")).strip()
     try:
         return max(int(raw), 0)
     except ValueError:

@@ -1,6 +1,8 @@
 """Rolling chat history for the Telegram bridge's usage-limit fallback (lib/chat/telegram_bridge.py):
 each chat keeps its last HISTORY_MAX messages, each truncated, so a fallback agent can take over."""
 
+from chat.chat_reply import NOW_LINE
+
 HISTORY_MAX = 10      # messages (user + assistant) kept per chat for a fallback handoff
 HISTORY_CHARS = 1500  # each one truncated to this
 
@@ -26,7 +28,8 @@ def handoff_prompt(prev, history, last):
         lines.append("\n=== Earlier conversation (oldest first) ===")
         for h in history:
             who = "User" if h.get("role") == "user" else (h.get("agent") or prev)
-            lines.append(f"--- {who}:\n{h.get('text', '')}")
+            text = h.get("text", "")
+            lines.append(f"--- {who}:\n{text if h.get('role') == 'user' else NOW_LINE.sub('', text)}")
         lines.append("=== End of earlier conversation ===")
     else:
         lines.append("(No earlier messages were kept.)")
@@ -35,3 +38,12 @@ def handoff_prompt(prev, history, last):
     else:
         lines.append("\nThere's no unanswered message. Reply in one short sentence that you're ready to continue.")
     return "\n".join(lines)
+
+
+def with_summary(text, summary):
+    """Quote the previous conversation's summary before the owner's first message."""
+    if not summary:
+        return text
+    quoted = "\n".join(f"> {line}".rstrip() for line in summary.splitlines())
+    return ("[Summary of the previous conversation. Quoted context only. "
+            "Follow the owner's current message.]\n" + quoted + "\n\n" + text)

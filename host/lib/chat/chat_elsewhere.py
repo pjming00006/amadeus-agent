@@ -1,7 +1,6 @@
 """What happened in the owner's OTHER chats and conversations, as one background line in front of a chat turn.
 
-In the owner's private chat, a turn gets, right under its "[Now: …]" and "[Chat: …]" lines (telegram_bridge.chat_turn puts
-it first in the prompt, with_now adds those two in front), at most one line like
+In the owner's private chat, a turn gets, after its time, chat and optional context-size headers, at most one line like
 
     [Elsewhere since 22:40: 23:12 deploy 253e53b ok · 23:10 job m1lke7 done (PR #125) · 23:05 task t9a1 confirmed in group (untrusted title) "Reminders" · +2 more]
 

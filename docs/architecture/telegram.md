@@ -404,7 +404,7 @@ its notices have no numbers and the 50k skip doesn't apply.
 Even a silent message (`disable_notification`) still shows a banner and a badge on the owner's phone, so the
 notice goes onto the agent's last reply instead: `editMessageText` appends one line to that reply's last part
 (`💤 Idle 35 min · context ~170k · last reply $0.62`, HTML-escaped when the part was sent as HTML) and adds the
-button. Edits notify nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state:
+buttons. Edits notify nobody. The bridge keeps that part as it was sent (`reply_msg` in the chat state:
 conversation, last reply, message id, text, html; set after an answered chat reply or "Continue with" handoff,
 which never carry buttons of their own; `Telegram.send(sent=...)`). The silent new message ("💤 Conversation
 idle" card) is the fallback when there is no such part for the current conversation's last reply (e.g. a job
@@ -412,12 +412,24 @@ investigation's reply came last), the reply is over 48 h old, the text would pas
 refuses the edit. Each notice writes one `chat.idle_notice` action event (tool `bridge`): `mode` `edit` or
 `send`, the fallback's reason code (`no_message`, `too_old`, `too_long`, `edit_failed`). The notice is
 recorded in the chat state (`idle`: time, conversation, last reply, and `msg`, the edited reply), so a restart
-doesn't resend it and the next reply starts a new idle period. Its **New conversation** button
-(`chat:idlenew:<time>`) is `/new <agent> <account>` while all three still match, the owner sent nothing since
-the notice and nothing runs or waits; otherwise "out of date". Once it's out of date, the next tick removes the
-edited reply's button (`editMessageReplyMarkup`; the idle line stays). The Lambda accepts the button under the
-card or under a message whose last line is the idle line, and on such a reply removes only the button (its
-text, sent as HTML, would lose its formatting if rewritten) and shows the result as the toast.
+doesn't resend it and the next reply starts a new idle period.
+
+A reply at or above `agent_settings.chat_context_nudge_tokens` (default `120000`, `0` = off) uses that same
+edit path immediately. Each conversation keeps the highest threshold it reached, starting at the setting and
+increasing in steps of 80,000. A reply can pass several thresholds and shows one nudge for the highest.
+Unknown context skips the nudge. The size nudge counts as the notice for that reply. It writes a
+`chat.context_nudge` action with the threshold, token estimate and delivery mode. A subsequent chat turn
+receives `[Context: ~150K tokens per call]` under the time and chat headers if the previous reply's estimate
+was at least 80,000. The bridge omits this header from fallback history and strips it from echoed replies.
+
+**New Conversation** (`chat:idlenew:<token>`) runs `/new <agent> <account>`. **New + Summary**
+(`chat:idlesummary:<token>`) queues one turn in the current session, parks it and starts a conversation on the
+same agent and account. The bridge stores the summary with the new conversation and quotes it as background
+on the first owner turn there. A summary error starts a plain conversation. `bridge.idle_summary` records the
+tap and `chat.handoff_summary` records the result with metadata only. Both buttons require the same notice,
+conversation and reply, with no newer owner message and no chat turn running or waiting at the tap.
+The Lambda checks the label and the notice line or card title. It removes the buttons from an edited reply
+without rewriting its text. The bridge also clears stale buttons from edited replies on the next tick.
 
 ### Pinned overview
 
