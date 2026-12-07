@@ -19,8 +19,8 @@ only what that turn may ask for (ra_common/signed.py).
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
-  sudo ra-turn park job          the dev-job worker saves the digest of a parked job it already started
-  sudo ra-turn resume job        the dev-job worker verifies and consumes that checkpoint digest
+  sudo ra-turn continue job      sign a continuation of an already checked job (dev-job worker main process only)
+  sudo ra-turn migrate job       verify a legacy checkpoint digest or remove the retired digests after migration
 
 The record (/run/remote-agent/turns/<pid>-<start>.json, root:root 0644) lasts exactly as long as that
 process: there is no verb to end or change it. Only the chat bridge records (begin: the sudo caller is
@@ -40,6 +40,7 @@ kind and action only); a refused one also an activity event (journal: `journalct
 
 import json
 import os
+import shutil
 import stat
 import sys
 import time
@@ -223,27 +224,57 @@ def cmd_check_job(stdin, now):
     return 0
 
 
-def cmd_job_checkpoint(action, stdin):
-    trace.trace(f"turn.{action}_job")
-    if turn.sudo_caller() != turn.unit_main_pid(JOBS_UNIT):
-        raise Refused("only the dev-job worker can park or resume a job")
-    request = read_stdin(stdin)
-    jid, digest = job_id_of(request), request.get("digest")
+def require_job_worker():
+    main_pid = turn.unit_main_pid(JOBS_UNIT)
+    if not main_pid or turn.sudo_caller() != main_pid:
+        raise Refused("only the dev-job worker can run this command")
+
+
+def cmd_migrate_job(stdin):
+    """One-time migration of existing root-authorized checkpoints."""
+    trace.trace("turn.migrate_job")
+    require_job_worker()
+    req = read_stdin(stdin)
+    directory = os.path.join(SECRETS_DIR, "dev-jobs-parked")
+    if not req:
+        trace.trace(stage="cleanup")
+        if os.path.lexists(directory):
+            shutil.rmtree(directory)
+        return 0
+    jid, digest = job_id_of(req), req.get("digest")
     trace.trace(job=jid)
     if jid == "other" or not isinstance(digest, str) or not signed.HEX64(digest):
-        raise Refused("invalid job checkpoint")
-    directory = os.path.join(SECRETS_DIR, "dev-jobs-parked")
+        raise Refused("invalid legacy job checkpoint")
     path = os.path.join(directory, jid)
+    if (jid not in checked_jobs() or not os.path.lexists(path)
+            or files.read_private(path, directory, text=True) != digest):
+        raise Refused("the legacy job checkpoint is missing or changed")
+    return 0
+
+
+def cmd_continue_job(stdin, now):
+    trace.trace("turn.continue_job")
+    require_job_worker()
+    child = read_stdin(stdin)
+    trace.trace(job=job_id_of(child))
+    jid = child.get("continuation_of")
+    if not isinstance(jid, str) or not signed.JOB_ID(jid):
+        raise Refused("the continuation needs an original job")
     with approval.Lock(CHECKED_LOCK):
-        if jid not in checked_jobs():
-            raise Refused("the job was never checked")
-        if action == "park":
-            files.ensure_dir(directory)
-            files.write_private(path, digest)
-        else:
-            if not os.path.lexists(path) or files.read_private(path, directory, text=True) != digest:
-                raise Refused("the paused job checkpoint is missing or changed")
-            os.unlink(path)
+        seen = checked_jobs()
+        if jid not in seen:
+            raise Refused("the original job was never checked")
+        path = os.path.join(KEPT_DIR, f"{jid}.json")
+        try:
+            source = json.loads(files.read_private(path, KEPT_DIR, text=True))["job"]
+        except (Failed, OSError, ValueError, KeyError, TypeError):
+            raise Refused("root has no signed copy of the original job") from None
+        signed.check_continuation(source, child)
+        if job_id_of(child) in seen:
+            raise Refused("this job already ran (a signature runs once)")
+        out = signed.sign_job(load_key(), child, None, now)
+        keep_job(child, out["iat"])
+    print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
@@ -261,7 +292,7 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"])) or \
-        (cmd in ("check", "verify", "park", "resume") and args == ["job"])
+        (cmd in ("check", "verify", "continue", "migrate") and args == ["job"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -275,8 +306,10 @@ def run(argv, stdin=None, now=None):
         return cmd_check_job(stdin, now)
     if cmd == "verify":
         return cmd_verify_job(stdin, now)
-    if cmd in ("park", "resume"):
-        return cmd_job_checkpoint(cmd, stdin)
+    if cmd == "continue":
+        return cmd_continue_job(stdin, now)
+    if cmd == "migrate":
+        return cmd_migrate_job(stdin)
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
@@ -289,7 +322,7 @@ def run(argv, stdin=None, now=None):
 # A refusal -> one activity event (source, action) for the owner's log: an attempt the turn wasn't allowed.
 REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "queue"),
                   "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
-                  "turn.park_job": ("job", "run"), "turn.resume_job": ("job", "run"),
+                  "turn.continue_job": ("job", "queue"), "turn.migrate_job": ("job", "run"),
                   "turn.begin": ("chat", "turn")}
 REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked
 

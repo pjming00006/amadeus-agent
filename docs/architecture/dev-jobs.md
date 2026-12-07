@@ -117,12 +117,16 @@ two jobs plus two chat turns, hence the memory gate below.
   before the PR reopened. Scans check history before recording a merge or clearing a cached closure.
   A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
-  (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. A job that reaches a
-  held PR's files saves its worktree, next step and the execution time it had left when it began waiting,
-  then removes its active marker.
-  A continuation or sync for that PR can use its slot. Once the hold clears and a slot is free, the
-  worker resumes the saved step, including after a restart. Only the worker can ask `ra-turn` to
-  record or consume the digest of a checkpoint for a job that already passed its root check.
+  (`ensure_synced`, `final_check`, `run_sync_job`), use `git diff --name-only <base>...HEAD`. When a running
+  job reaches files held by an unresolved PR, it waits for any running holders, pushes its branch and ends.
+  An existing PR keeps its own lease and Release action. Files borrowed for that push stay with their holders.
+  The worker saves a branch with no PR as-is.
+  The worker queues a fresh signed continuation with the same task, account, agent and scope and an
+  `--after` dependency on the holder. The notice names the PR and the new job ID. The continuation can start
+  after the holder's PR merges, or shows `Blocked` if the PR closes unmerged or the owner releases its lease.
+  This also applies if the holder finishes unresolved during an in-memory wait. A normal continuation reviews
+  the saved branch from round one. A Sync continuation reviews a prepared merge against the base it merged.
+  The final check syncs and reviews again if the current default branch conflicts. `/stopjob ID` cancels it.
   A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
   (job log + event). Outside and held by another running job: the job pauses after the current step
@@ -133,11 +137,8 @@ two jobs plus two chat turns, hence the memory gate below.
   for it (directly or through others): it takes the files and the paused one syncs when it resumes. The wait
   (`job["waiting"]`) is saved inside the same locked step as that cycle check, so two jobs that each hold the
   other's files can't both decide to wait.
-- **Early check** (`early_conflicts`, every 10 min while two or more jobs run): `git merge-tree` of each pair of
-  running same-repo branches; a real textual conflict asks the younger job to pause at its next check
-  (in-process `PAUSES`). A job parked for a PR is skipped, including when the runner handles an earlier pause request.
 - **Plumbing.** One marker per running job, `jobs/active/<id>` (written by `claim`, removed when `run_job` ends;
-  or parks for a PR; the startup sweep clears stale markers): agentctl's idle check and deploy, `ra-sleep` (names only, never the contents)
+  the startup sweep clears stale markers). The agentctl idle check and deploy, `ra-sleep`
   and `/host` count any of them, plus the single `jobs/ACTIVE` of a worker from before this change, so a deploy
   during such a worker's job doesn't restart it mid-job. After a deploy the worker starts no new job and exits
   once no job runs (`code_hash`). Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already
@@ -149,10 +150,9 @@ two jobs plus two chat turns, hence the memory gate below.
   or `Waits: N jobs running (limit N)`. PR gates show `Waits: #193 not merged (held lease)`,
   `Waits: after io3858 (#193 not merged)` or `Blocked: io3858 cancelled`. `agent-dev start` prints the same reason. `/host` marks paused jobs.
 - **Trace events** (`dev_job.lease`, metadata only: counts, job ids, reason codes, never globs or file names):
-  `grant` (job starts: `globs`, `whole`), `widen` (`files`, `globs`, `stage` push/sync), `pause` (`holder`, `cause`
-  held/early_conflict), `resume` (`holder`, `waited_ms`), `overlap` (took files held by a job that waits for it),
-  `early_conflict` (the early check asked a job to pause: `holder`, `files` count), `hold` and `release`
-  (PR number and release trigger). The wake bot records Release taps in the activity log.
+  `grant` (job starts), `widen`, `pause` (waiting for a running holder), `resume`, `overlap` (took files held by
+  a job that waits for it), `hold` and `release`. The branch push records the `defer` stage. The queue and
+  job end record the `pr_wait` reason. The wake bot records Release taps in the activity log.
 
 Queue order (`dev_jobs.queue_order`) is sync jobs, continuations, then new jobs, oldest first within each group.
 A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off and hold back the
@@ -481,14 +481,19 @@ record:
     root's copy of the failed job, when the record's task, repo, title, agent, account, chat, origin and
     `continues` and `after` are still what root signed; else refused (trace reason `unsigned`). Check only: the job's
     run-once id isn't touched.
-  Every begin/sign/check/verify writes a root action event (`ra-turn`,
-  `turn.begin|sign_task|sign_job|check_job|verify_job`, kind, the action and the job id only when they are a
+  - `sudo ra-turn continue job` accepts only the worker's `MainPID`. Root checks that the original job ran,
+    verifies that the continuation preserves the signed task, checkout and settings, and issues a fresh stamp.
+  - On startup the worker converts legacy checkpoints only when root verifies the record's digest
+    (`sudo ra-turn migrate job`) and the checkout matches the saved branch and head. Root clears the retired
+    digests after the migration pass.
+  Every begin/sign/check/verify/continue/migrate writes a root action event (`ra-turn`,
+  `turn.begin|sign_task|sign_job|check_job|verify_job|continue_job|migrate_job`, kind, the action and the job id only when they are a
   signed action / a job id, else `other`); a refusal also an activity event (`task sign`, `job queue`,
   `job run`, `job retry` (actor owner), `chat turn`). The runner traces a job root wouldn't run as
   `dev_job.root_check` (`refused`/`root_refused` or `error`/`root_unavailable`, the job's trace id).
   `queue_job` gives every new job its trace id (`trace_id`) and the queuing turn's (`origin_trace_id`:
   `RA_TRACE_ID`, or the tap's own id) before root signs it, and passes `RA_TRACE_ID` through sudo, so root's
-  `turn.sign_job` / `turn.check_job` / `turn.verify_job` events share the job's or the queuing trace.
+  `turn.sign_job` / `turn.check_job` / `turn.verify_job` / `turn.continue_job` events share the job's or the queuing trace.
   The Lambda's own refusals (unsigned, expired, replayed) are its usual `refused` activity events.
 - **Follow-ups** use the same record for "no follow-up from a follow-up": root won't sign their followup or
   move requests, and the Lambda refuses a signed `origin_kind: followup`. They keep every other tool. Another

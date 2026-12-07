@@ -39,7 +39,8 @@ def github_status(pr):
 
 def unresolved(job):
     return (job.get("status") == "failed" or
-            (job.get("status") == "done" and job.get("verdict") in ("changes", "needs attention")))
+            (job.get("status") == "done" and
+             (bool(job.get("continuation_id")) or job.get("verdict") in ("changes", "needs attention"))))
 
 
 def full_approval(job):
@@ -77,6 +78,8 @@ def dependency_wait(job, by_id, state):
         status = pr_status(state, key)
         if status == "closed":
             return "Blocked", f"{jid} (#{key[1]} closed without merging)"
+        if key and job.get("continuation_of") and state.get("released_leases", {}).get(jid) == "owner":
+            return "Blocked", f"{jid} (#{key[1]} lease released)"
         if status != "merged" and waiting is None:
             waiting = ("Waits", f"after {jid} (#{key[1]} not merged)" if key else f"after {jid} (waiting for a PR)")
     return waiting
@@ -207,7 +210,7 @@ def request_release(job_id, kind, trace_id):
                 field, title = "released_dependencies", "✅ Dependencies released"
             else:
                 return result("refused", "nothing_to_release", "ℹ️ Nothing to release")
-            state.setdefault(field, {})[job_id] = True
+            state.setdefault(field, {})[job_id] = "owner" if kind == "lease" else True
             if kind == "after":
                 state.get("closed_dependencies", {}).pop(job_id, None)
             host_config.write_json(_path(), state)
@@ -236,18 +239,6 @@ def running_jobs(jobs):
     return [j for j in jobs if j.get("status") == "running"]
 
 
-def scheduling_jobs(jobs):
-    """A checkpoint claimed for resumption counts as active while the runner restores it."""
-    from devjobs import dev_jobs
-
-    running = running_jobs(jobs)
-    if not any(job.get("checkpoint") for job in running):
-        return running
-    active = set(dev_jobs.active_ids())
-    return [dict(job, checkpoint=None, waiting=None) if job.get("checkpoint") and job["id"] in active else job
-            for job in running]
-
-
 def startable(jobs, mem_mb=None, limit=None):
     """dev_job_leases.schedule() over the job records: (queued jobs that may start now in queue order,
     {job id: why it waits}). mem_mb: MemAvailable now (None: not measured yet)."""
@@ -261,7 +252,7 @@ def startable(jobs, mem_mb=None, limit=None):
             waits[job["id"]] = wait[1] if wait[0] == "Waits" else f"Blocked: {wait[1]}"
         else:
             ready.append(dict(job, lease=inherited_scope(job, held)))
-    start, lease_waits = leases.schedule(ready, scheduling_jobs(jobs), limit or leases.max_parallel(), mem_mb,
+    start, lease_waits = leases.schedule(ready, running_jobs(jobs), limit or leases.max_parallel(), mem_mb,
                                        leases.min_free_mb(), held=held)
     # The worker sends the unchanged, signed queue record to root before claiming it.
     return [by_id[j["id"]] for j in start], {**waits, **lease_waits}
