@@ -292,8 +292,7 @@ def status_lines(state):
         effective = "none" if rule or chain is not None else "legacy"
         fallback = (mode or "default") if chain else routes.fallback_text(effective, mode)
         out.append(f"{routes.LABELS[kind]}: {routes.rule_text(rule)} · Fallback: {fallback}")
-    mode = rules.get(destinations.CHAT, {}).get("mode")
-    fallback = (mode or "down") if chain is not None else routes.fallback_text("legacy", mode, chat=True)
+    fallback = routes.chat_fallback_text(state)
     out.append(f"Telegram chats: selected conversation · Fallback: {fallback}")
     return out
 

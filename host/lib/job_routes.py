@@ -354,9 +354,7 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
         fallback = routes.fallback_text(sel.mode, saved_mode)
         out.append(f"{LABELS[kind]}: {sel.label()}{position} · Fallback: {fallback} · " +
                    (f"⚠️ {why}" if why else "ready"))
-    saved_chat_mode = state["rules"].get(destinations.CHAT, {}).get("mode")
-    chat_fallback = (chat_mode(state) if chain is not None else
-                     routes.fallback_text("legacy", saved_chat_mode, chat=True))
+    chat_fallback = routes.chat_fallback_text(state)
     out.append(f"{LABELS[destinations.CHAT]}: selected conversation · Fallback: {chat_fallback}")
     out.append(f"Global chain: {routes.chain_text(chain, registry)}")
     for id_ in chain or ():

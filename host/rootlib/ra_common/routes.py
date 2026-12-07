@@ -168,8 +168,16 @@ def rule_text(rule, registry=None):
     return label(rule["agent"], rule["account"])
 
 
-def fallback_text(effective, saved_mode, *, chat=False):
+def fallback_text(effective, saved_mode):
     if not saved_mode:
         return effective
-    when = "chain is set" if chat else "chain has destinations"
-    return f"{effective} ({saved_mode} when {when})"
+    return f"{effective} ({saved_mode} when chain has destinations)"
+
+
+def chat_fallback_text(state):
+    """Display the effective chat fallback and any mode waiting for a populated chain."""
+    chain = state.get("chain")
+    mode = state["rules"].get(destinations.CHAT, {}).get("mode")
+    if chain:
+        return mode or "down"
+    return fallback_text("legacy" if chain is None else "none", mode)

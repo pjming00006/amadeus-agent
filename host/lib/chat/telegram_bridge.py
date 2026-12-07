@@ -456,32 +456,27 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
             else:
                 unavailable = job_routes.problem(selected, agents)
         options["ordered"] = True
+
+    def features_of(a):
+        return agent_features(a, model) if a == agent else agent_features(a)
+
     # Ordered intake saves the files before preflight. Only a ready primary can reject them.
     needs = {need} if need else set()
     if saved_files:
-        have = None if unavailable else agent_features(agent, model)
-        accepted = []
-        for path, file in saved_files:
-            required = telegram_files.needed_feature(file)
-            if have is not None and required not in have:
-                telegram_files.send_unsupported(tg, msg, agent, required, [path], agents, agent_features)
-                continue
-            accepted.append((pathlib.Path(path), file))
-            needs.add(required)
-        if not accepted:
+        message, images, needs = telegram_files.prepare_saved(
+            tg, msg, saved_files, message, agent, agents, features_of, check_features=not unavailable)
+        if message is None:
             if selected:
                 job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
             return "refused", "unsupported_attachment"
-        images = [str(path) for path, file in accepted if telegram_files.is_image(file)]
-        message = telegram_files.prompt_many(accepted, message)
         text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
     else:
         # Legacy intake already checked features unless the conversation changed after download.
-        paths = saved_paths or (images if not images_checked else ())
-        if not unavailable and need and paths and need not in agent_features(agent, model):
+        required, paths = ("images", images) if images and not images_checked else (need, saved_paths)
+        if not unavailable and required and paths and required not in features_of(agent):
             if selected:
                 job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
-            telegram_files.send_unsupported(tg, msg, agent, need, paths, agents, agent_features)
+            telegram_files.send_unsupported(tg, msg, agent, required, paths, agents, features_of)
             return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions

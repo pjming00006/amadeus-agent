@@ -286,6 +286,9 @@ class CodexChatFlagsTest(unittest.TestCase):
 
 
 class BridgeFallbackTest(unittest.TestCase):
+    PDF = {"kind": "document", "file_id": "pdf", "name": "report.pdf", "mime": "application/pdf"}
+    JPEG = {"kind": "document", "file_id": "jpeg", "name": "scan.jpg", "mime": "image/jpeg"}
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -525,10 +528,8 @@ class BridgeFallbackTest(unittest.TestCase):
                         login.assert_called_once()
 
     def test_mixed_document_album_checks_each_saved_file(self):
-        pdf = {"kind": "document", "file_id": "pdf", "name": "report.pdf", "mime": "application/pdf"}
-        jpeg = {"kind": "document", "file_id": "jpeg", "name": "scan.jpg", "mime": "image/jpeg"}
         self.set_chain(["deepseek-pro", "claude-main", "codex-main"])
-        for files in ([pdf, jpeg], [jpeg, pdf]):
+        for files in ([self.PDF, self.JPEG], [self.JPEG, self.PDF]):
             for ready, loses_support in ((True, False), (False, False), (False, True)):
                 with self.subTest(first=files[0]["file_id"], ready=ready, loses_support=loses_support):
                     self.state["1"] = dict(tb.new_chat("deepseek"), model="deepseek-pro")
@@ -573,6 +574,30 @@ class BridgeFallbackTest(unittest.TestCase):
                         self.assertEqual(run.call_args.kwargs["images"], [str(saved_jpeg)])
                         self.assertEqual(skipped, [("deepseek-pro", "provider_preflight"),
                                                    ("claude-main", "unsupported_attachment")])
+
+    def test_legacy_reply_switch_rechecks_images_in_pdf_first_album(self):
+        self.state["1"] = dict(tb.new_chat("claude"), session="parked-session")
+        chat = tb.conversations.ensure(self.state["1"], "claude")
+        tb.conversations.index(chat, [42], chat["conv_id"], text="Earlier reply")
+        tb.conversations.start_new(chat, "codex", "main")
+        chat["session"] = "current-session"
+        self.tg = FakeTelegram(files={"pdf": b"test PDF", "jpeg": b"test JPEG"})
+        saved_dir = pathlib.Path(self.tmp.name) / "legacy-album"
+        features = {"claude": {"documents", "images"}, "codex": {"documents"}}
+        with mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None: features[agent]), \
+                mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                mock.patch.object(tb, "run_agent", return_value=("parked-session", "usage limit",
+                                                                 {"resets": None})) as run:
+            self.say("read this", files=[self.PDF, self.JPEG],
+                     reply_to={"message_id": 42, "from": "bot", "text": "Earlier reply"})
+
+        saved_jpeg, = saved_dir.glob("*/scan.jpg")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[:2], ("claude", "parked-session"))
+        self.assertEqual(run.call_args.kwargs["images"], [str(saved_jpeg)])
+        self.assertEqual((chat["agent"], chat["session"]), ("codex", "current-session"))
+        self.assertIn(f"Saved to: {saved_jpeg}", self.tg.last()[0])
+        self.assertIn("codex can't read images", self.tg.last()[0])
 
     def test_chat_top_skips_original_and_keeps_login_history_private(self):
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
