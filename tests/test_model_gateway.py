@@ -17,6 +17,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import support  # noqa: F401  (host/lib on sys.path, RA_TRACES and the activity dir in temp dirs)
@@ -187,12 +188,15 @@ class Files(unittest.TestCase):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.tmp)])
         for name, value in (("SECRETS", self.tmp / "secrets/model-gateway"), ("CONF_DIR", self.tmp / "etc/ra-gateway"),
-                            ("CLIENT_FILE", self.tmp / "etc/remote-agent/model-gateway.json")):
+                            ("CLIENT_FILE", self.tmp / "etc/remote-agent/model-gateway.json"),
+                            ("SYSTEMD", self.tmp / "systemd"), ("TRACE_DIR", self.tmp / "models"),
+                            ("HOME", self.tmp / "opt")):
             p = mock.patch.object(mg, name, value)
             p.start()
             self.addCleanup(p.stop)
         (self.tmp / "etc/remote-agent").mkdir(parents=True)
         (self.tmp / "secrets").mkdir(mode=0o700)
+        mg.SYSTEMD.mkdir()
 
     def test_permissions_and_no_key_leaks(self):
         mg.SECRETS.mkdir(mode=0o700)
@@ -225,11 +229,10 @@ class Files(unittest.TestCase):
 
     def test_new_key_rewrites_the_dropin(self):
         from mcp_host import mcp_runtime
-        systemd, home = self.tmp / "systemd", self.tmp / "opt"
+        systemd, home = mg.SYSTEMD, self.tmp / "opt"
         build = home / mg.build_hash(ROOT / "host")
         (build).mkdir(parents=True)
         (build / mcp_runtime.COMPLETE).write_text("")
-        systemd.mkdir()
         (systemd / mg.UNIT).write_text("[Unit]\n")
         dropin = systemd / f"{mg.UNIT}.d" / "50-gateway.conf"
         mg.SECRETS.mkdir(mode=0o700)
@@ -255,6 +258,70 @@ class Files(unittest.TestCase):
         self.assertEqual((mg.SECRETS / "openai_api_key").read_text(), "sk-proj-abc123456\n")
         self.assertEqual(mode(mg.SECRETS / "openai_api_key"), 0o600)
         self.assertFalse((mg.SECRETS / mg.TRANSFER).exists())  # one transfer key per upload
+
+    def test_secret_upload_activates_egress_before_gateway(self):
+        for unit in (mg.EGRESS_UNIT, mg.UNIT):
+            (mg.SYSTEMD / unit).touch()
+        mg.write_runtime(SETTINGS_ON)
+        config = mg.CONF_DIR / "egress.json"
+        self.assertEqual(egress.load(config)[1], [])
+
+        def systemctl(action, unit):
+            self.assertEqual(action, "restart")
+            self.assertEqual(egress.load(config)[1], ["api.deepseek.com"])
+            return subprocess.CompletedProcess([], 0)
+
+        with mock.patch.object(mg, "need_root"), mock.patch.object(mg, "store_secret") as store, \
+                mock.patch.object(mg.host_config, "settings", return_value=SETTINGS_ON), \
+                mock.patch.object(mg, "systemctl", side_effect=systemctl) as sc, \
+                mock.patch("builtins.print"):
+            store.side_effect = lambda name, *_: mg.write_secret(name, "d" * 40)
+            for _ in range(2):  # retry also activates an allowlist already on disk
+                self.assertEqual(mg.cmd_secret("deepseek_api_key", "peer", "blob"), 0)
+                self.assertEqual(sc.call_args_list, [mock.call("restart", mg.EGRESS_UNIT),
+                                                     mock.call("restart", mg.UNIT)])
+                sc.reset_mock()
+
+    def test_deploy_activates_a_changed_egress_allowlist(self):
+        config = mg.CONF_DIR / "egress.json"
+        loaded = []
+
+        def systemctl(*args):
+            if args == ("restart", mg.EGRESS_UNIT):
+                loaded.append(egress.load(config)[1])
+            return subprocess.CompletedProcess(args, 0)
+
+        with mock.patch.object(mg, "need_root"), mock.patch.object(mg, "ensure_users"), \
+                mock.patch.object(mg, "ensure_build", return_value=(self.tmp / "build", False)), \
+                mock.patch.object(mg, "gc"), mock.patch.object(mg, "systemctl", side_effect=systemctl), \
+                mock.patch.object(mg.host_config, "settings", return_value=SETTINGS_ON), \
+                mock.patch.object(mg, "log"), mock.patch.object(mg, "deploy_note"):
+            self.assertEqual(mg.cmd_install(), 0)
+            daily = mg.TRACE_DIR / "2026-12-06.jsonl"
+            daily.write_text("{}\n")
+            daily.chmod(0o644)
+            mg.write_secret("deepseek_api_key", "d" * 40)
+            self.assertEqual(mg.cmd_install(), 0)
+            self.assertEqual(mode(daily), 0o664)
+            self.assertEqual(mg.cmd_install(), 0)
+            (mg.SECRETS / "deepseek_api_key").unlink()
+            self.assertEqual(mg.cmd_install(), 0)
+        self.assertEqual(loaded, [[], ["api.deepseek.com"], []])
+
+    def test_repair_only_changes_regular_daily_trace_files(self):
+        mg.ensure_dir(mg.TRACE_DIR, 0o2775)
+        daily = mg.TRACE_DIR / "2026-12-06.jsonl"
+        other = self.tmp / "other"
+        for path in (daily, other):
+            path.write_text("{}\n")
+            path.chmod(0o644)
+        (mg.TRACE_DIR / "2026-12-05.jsonl").symlink_to(other)
+        os.link(other, mg.TRACE_DIR / "2026-12-04.jsonl")
+
+        mg.repair_trace_files(mg.TRACE_DIR)
+        self.assertEqual(mode(daily), 0o664)
+        self.assertEqual(daily.read_text(), "{}\n")
+        self.assertEqual(mode(other), 0o644)
 
     def test_store_secret_refusals(self):
         peer_private, peer_public = sealed.keypair()
@@ -357,11 +424,24 @@ class Hooks(unittest.TestCase):
                   error_message="Incorrect API key provided: sk-...", normalized_error="401_AUTHENTICATION_FAILED")
         self.assertEqual((ev["outcome"], ev["reason"], ev["status"], ev["trace_id"]),
                          ("error", "backend_auth", 401, None))
+        self.assertEqual(ev["upstream_status"], 401)
         self.assertNotIn("Incorrect", json.dumps(ev))
         self.assertEqual(fail(error_code="500", llm_provider="openai",
                               normalized_error="500_PROVIDER_CONNECTION_ERROR")["reason"], "unreachable")
         self.assertEqual(fail(error_code="", error_class="ValueError", llm_provider="")["reason"], "rejected")
         self.assertEqual(fail(error_code="429", llm_provider="openai")["reason"], "rate_limit")
+
+    def test_payment_required_uses_the_upstream_status_without_error_text(self):
+        for code, exception in (("402", None), ("500", SimpleNamespace(provider_status_code=402))):
+            with self.subTest(code=code):
+                slo = {"model_group": "luna", "error_information": {
+                    "error_code": code, "llm_provider": "openai", "normalized_error": "UPSTREAM_RATE_LIMIT",
+                    "error_message": "private upstream error body",
+                }}
+                event = gateway_hooks.call_event(slo, False, self.ALIASES, error=exception)
+                self.assertEqual((event["status"], event["upstream_status"], event["reason"]),
+                                 (int(code), 402, "payment_required"))
+                self.assertNotIn("private upstream", json.dumps(event))
 
     def test_own_refusals_not_logged_twice(self):
         self.assertTrue(gateway_hooks.ours({"error_class": "HTTPException",
@@ -384,6 +464,28 @@ class Hooks(unittest.TestCase):
         self.assertTrue(egress.tracing.append("models", egress.refusal_event("evil.example", "not_listed")))
         last = json.loads(day.read_text().splitlines()[-1])
         self.assertEqual((last["type"], last["host"], last["reason"]), ("egress", "evil.example", "not_listed"))
+
+    def test_either_writer_creates_a_group_writable_model_trace(self):
+        writers = (
+            lambda: gateway_hooks.write(gateway_hooks.refusal_event("bad_key")),
+            lambda: egress.tracing.append("models", egress.refusal_event("example.org", "not_listed")),
+        )
+        for first, second in (writers, writers[::-1]):
+            day = datetime.datetime(2026, 12, 6, tzinfo=datetime.timezone.utc)
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"RA_TRACES": tmp}), \
+                    mock.patch.object(tracing, "now", return_value=day):
+                umask = os.umask(0o002)
+                try:
+                    self.assertTrue(first())
+                    self.assertTrue(second())
+                    self.assertTrue(tracing.append("turns", {}))
+                finally:
+                    os.umask(umask)
+                daily, = (pathlib.Path(tmp) / "models").glob("*.jsonl")
+                self.assertEqual(mode(daily), 0o664)
+                self.assertEqual(len(daily.read_text().splitlines()), 2)
+                turn, = (pathlib.Path(tmp) / "turns").glob("*.jsonl")
+                self.assertEqual(mode(turn), 0o644)
 
     def test_prune_covers_models(self):
         with tempfile.TemporaryDirectory() as d:
@@ -425,6 +527,15 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             "standard_logging_object": {"prompt_tokens": input_tokens, "completion_tokens": 0},
         }, None, None, None)
 
+    async def fail(self, data, status, **usage_and_cost):
+        await self.logger.async_log_failure_event({
+            "litellm_params": {"litellm_metadata": data["litellm_metadata"]},
+            "standard_logging_object": {
+                "error_information": {"error_code": str(status), "llm_provider": "openai"},
+                **usage_and_cost,
+            },
+        }, None, None, None)
+
     async def test_cap_persists_across_gateway_restarts_and_resets_the_next_day(self):
         data = await self.call(metadata={"ra_budget_id": "spoof", "custom": "value"})
         self.assertEqual(data["metadata"], {"custom": "value"})
@@ -452,6 +563,31 @@ class Budget(unittest.IsolatedAsyncioTestCase):
             await self.call()
         self.assertEqual(self.write.call_args.args[0]["reason"], "budget_busy")
         await self.finish(data, input_tokens=0)
+        with self.assertRaises(RuntimeError):
+            await self.call()
+        self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")
+
+    async def test_unbilled_upstream_errors_keep_the_alias_available(self):
+        for status, usage in ((402, {}), (500, {"prompt_tokens": 0, "completion_tokens": 0, "response_cost": 0})):
+            with self.subTest(status=status):
+                await self.fail(await self.call(), status, **usage)
+                event = self.write.call_args.args[0]
+                self.assertEqual((event["outcome"], event["upstream_status"], event["cost_usd"]),
+                                 ("error", status, 0))
+                state = gateway_budget.read(gateway_budget.STATE_DIR / "luna.json")
+                self.assertEqual(state, {"day": "2026-12-05", "spent": 0})
+        await self.call()
+
+    async def test_failure_preserves_reported_cost_even_without_usage(self):
+        await self.fail(await self.call(), 402, response_cost=0.00005)
+        self.assertEqual(self.write.call_args.args[0]["cost_usd"], 0.00005)
+        state = gateway_budget.read(gateway_budget.STATE_DIR / "luna.json")
+        self.assertEqual(state, {"day": "2026-12-05", "spent": 0.00005})
+        await self.call()
+
+    async def test_failure_with_usage_and_unknown_cost_closes_the_day(self):
+        await self.fail(await self.call(), 429, total_tokens=10, response_cost=0, cost_finalized=False)
+        self.assertIsNone(self.write.call_args.args[0]["cost_usd"])
         with self.assertRaises(RuntimeError):
             await self.call()
         self.assertEqual(self.write.call_args.args[0]["reason"], "daily_budget")
@@ -561,11 +697,13 @@ class Shipping(unittest.TestCase):
         for line in ("User=ra-gateway", "IPAddressDeny=any", "IPAddressAllow=localhost",
                      "EnvironmentFile=/srv/agent/secrets/model-gateway/gateway.env", "LITELLM_TELEMETRY_DISABLED=true",
                      "LITELLM_OFFLINE_MODE=true", "HTTPS_PROXY=http://127.0.0.1:39201", "TemporaryFileSystem=/srv/agent:ro",
-                     "BindPaths=/srv/agent/traces/models", "NoNewPrivileges=yes"):
+                     "BindPaths=/srv/agent/traces/models", "NoNewPrivileges=yes", "UMask=0002"):
             self.assertIn(line, unit)
         self.assertNotIn("ExecStart=", unit)  # the drop-in sets it (the pinned build's path)
         egress_unit = (ROOT / "host/systemd/ra-gateway-egress.service").read_text()
         self.assertIn("User=ra-gateway-egress", egress_unit)
+        self.assertIn("SupplementaryGroups=ra-gateway", egress_unit)
+        self.assertIn("UMask=0002", egress_unit)
         self.assertIn("IPAddressDeny=169.254.169.254/32", egress_unit)
 
     def test_agentctl_installs_it(self):

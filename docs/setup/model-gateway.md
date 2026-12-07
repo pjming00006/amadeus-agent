@@ -46,7 +46,7 @@ A cheaper agent for chats and scheduled tasks: the same Codex harness on DeepSee
 1. Create an API key at platform.deepseek.com (API keys) and top up a small amount (it's prepaid).
 2. Deploy the change that adds it (`/deploy <sha>`): the gateway accepts the key name only once the aliases
    are deployed.
-3. From the laptop: `make gateway-secret NAME=deepseek_api_key` (restarts the gateway; no second deploy).
+3. From the laptop, run `make gateway-secret NAME=deepseek_api_key`. It restarts egress and the gateway.
 4. Check: `make gateway-status` shows `deepseek-flash` and `deepseek-pro` ready.
 5. In a chat: `/new deepseek`. Tasks: `--agent deepseek`.
 
