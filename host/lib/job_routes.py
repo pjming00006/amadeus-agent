@@ -223,6 +223,12 @@ def problem(sel, agents=None, check_login=True, root=None):
     if agents is not None and sel.agent not in agents:
         return f"{sel.agent} isn't available on this host"
     model = sel.settings.effective_alias
+    if sel.ordered and sel.kind == "dev":
+        if model:
+            return "model aliases aren't supported for dev jobs"
+        if check_login and not accounts.logged_in(sel.agent, sel.account, root or RA_ROOT, require_ready=True):
+            return "login or gateway isn't ready"
+        return None
     exact = {"model": model} if model and (sel.ordered or "ref" in (sel.rule or {})) else {}
     if check_login and not accounts.logged_in(sel.agent, sel.account, root or RA_ROOT, **exact):
         return f"{sel.label()} isn't logged in or ready"
@@ -241,6 +247,8 @@ def skip_code(sel, agents=None, root=None):
         return "unsupported"
     if agents is not None and sel.agent not in agents:
         return "provider_unavailable"
+    if sel.ordered and sel.kind == "dev" and sel.settings.effective_alias:
+        return "unsupported_alias"
     return "not_ready"
 
 

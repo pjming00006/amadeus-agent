@@ -68,12 +68,8 @@ def next_dev_route(candidates):
     """Dev jobs may switch only before the job is signed and queued."""
     skipped = []
     for position, sel in enumerate(candidates, 1):
-        why = job_routes.problem(sel, check_login=False, root=dj.RA_ROOT)
+        why = job_routes.problem(sel, root=dj.RA_ROOT)
         reason = job_routes.skip_code(sel, root=dj.RA_ROOT) if why else None
-        if not why and sel.settings.effective_alias:
-            why, reason = "model aliases aren't supported for dev jobs", "unsupported_alias"
-        if not why and not accounts.logged_in(sel.agent, sel.account, dj.RA_ROOT, require_ready=True):
-            why, reason = "login or gateway isn't ready", "not_ready"
         if not why and usage_limits.live_limit(sel.agent, sel.account, dj.RA_ROOT):
             why, reason = "usage limit reached", "quota"
         if not why:

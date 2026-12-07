@@ -276,7 +276,9 @@ class RaRoutesBase(unittest.TestCase):
 
     def run_it(self, *argv, stdin=None):
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(sys, "stdin", io.StringIO(stdin or "")):
+        # Each CLI call normally has its own process-local trace context.
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(sys, "stdin", io.StringIO(stdin or "")), \
+                mock.patch.dict(ra_common.trace.TRACE, clear=True):
             code = self.rt.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 

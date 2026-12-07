@@ -805,7 +805,11 @@ class DevJobAccountTest(TempHome):
                                                   "aliases": aliases, "self_hosted": ["luna"]}))
                     with mock.patch.dict(os.environ, env):
                         self.assertTrue(self.real_logged_in("local", "main"))
+                        tg = FakeTelegram()
+                        tb.email_relay.run_routes_status(tg, {"chat_id": 42}, agents=["local", "codex"])
                         job, _ = self.start_plain()
+                    readiness = "ready" if expected == "local" else "⚠️ login or gateway isn't ready"
+                    self.assertIn(f"New dev jobs: local · rank 1 · {readiness}", tg.texts()[-1].splitlines())
                     self.assertEqual(job["agent"], expected)
                     if expected == "codex":
                         skipped, queued = support.agent_actions("route.resolve")[-2:]
