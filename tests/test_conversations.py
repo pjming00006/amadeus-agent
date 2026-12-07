@@ -345,12 +345,20 @@ class BridgeControlsTest(ConversationTestBase):
             self.dispatch({"text": "/here", "trace_id": tid}, 901)
             self.dispatch({"command": "go", "token": "a1b2c3d4", "trace_id": tid}, 902)
             self.dispatch({"text": "/chats 15", "trace_id": tid}, 903)
-            self.dispatch({"text": "/stopjob", "trace_id": tid}, 904)
         self.assertEqual([call.args[1:5] for call in trace.call_args_list],
                          [("bridge.new", "ok", None, tid), ("bridge.here", "noop", "usage", tid),
-                          ("bridge.go", "refused", "busy", tid), ("bridge.chats", "refused", "not_found", tid),
-                          ("bridge.stopjob", "noop", "usage", tid)])
+                          ("bridge.go", "refused", "busy", tid), ("bridge.chats", "refused", "not_found", tid)])
         self.assertNotIn("private first message", repr(trace.call_args_list))
+
+    def test_stopjob_without_id_traces_cancellation_refusal_and_bridge_usage(self):
+        tid = "t_0123456789abcdef"
+        with mock.patch.object(tb.tracing, "write_action") as trace:
+            self.dispatch({"text": "/stopjob", "trace_id": tid}, 904)
+        self.assertEqual(trace.call_count, 2)
+        cancel, bridge = trace.call_args_list
+        self.assertIsNotNone(tb.tracing.valid_trace_id(cancel.args[-1]))
+        self.assertEqual(cancel, mock.call("dev_job", "dev_job.cancel", "refused", "missing_id", cancel.args[-1]))
+        self.assertEqual(bridge, mock.call("bridge", "bridge.stopjob", "noop", "usage", tid))
 
     def test_queued_here_superseded_by_new(self):
         tid = "t_0123456789abcdef"
