@@ -46,18 +46,18 @@ replays Codex's earlier `reasoning` items, or a one-space placeholder when there
 those as `text_only`). The bridge then says the agent can't take images, instead of LiteLLM silently dropping
 them (it turns image parts into text for a model without vision).
 
-**Cost.** `cost_per_mtok` is DeepSeek's peak-hour cache-miss price (official pricing, read 2026-12-06), so the
-trace events' `cost_usd` and the gateway's daily budget are an upper bound:
+**Cost.** Peak rates are in USD per million tokens. [DeepSeek pricing, read 2026-12-07](https://api-docs.deepseek.com/quick_start/pricing/).
 
-- flash: input 0.30, output 1.20 USD per million tokens (off-peak 0.15 / 0.60; cache hit 0.003 to 0.006).
-- pro: input 1.32, output 3.96 (off-peak 0.66 / 1.98; cache hit 0.022 to 0.044).
+- Flash (`deepseek-flash`) charges $0.006 for cached input, $0.30 for uncached input and $1.20 for output.
+- Pro (`deepseek-v4-pro`) charges $0.044 for cached input, $1.32 for uncached input and $3.96 for output.
 
-Peak is 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri. Codex resends the whole conversation on every model call, so
-most input tokens are cache hits and the real bill is much lower than the estimate. The default daily budget
-($2 per alias) is reached early because of this: raise `model_gateway_daily_usd_deepseek-flash` (or `-pro`)
-if it gets in the way. Also set a spending limit on the DeepSeek account (top up small amounts).
+Peak rates apply Monday through Friday from 01:00 up to 04:00 and from 06:00 up to 10:00 UTC.
+All three rates are half price at other times, including weekends. DeepSeek charges off-peak rates all day
+on Chinese public holidays. The gateway treats holidays as ordinary weekdays, so it overestimates during those
+weekday peak windows.
 
-The budget stays on these flat rates. Telegram `/usage` shows a closer estimate (next section).
+The gateway prices each successful call using its cache-hit count and start time. It records the same cost
+in the trace and the daily budget ledger. A missing cache-hit count uses the cache-miss rate for all input.
 
 #### Monthly spend in /usage
 
@@ -69,9 +69,8 @@ DeepSeek's API has no spend history: `GET /user/balance` returns the current bal
   caller of the host's gateway (chats, tasks, any harness), not only the `deepseek` provider.
 - From the 1st of the month, 00:00 in the owner's time zone (the chat config's `timezone`).
 - Per call, with `usage.cache_hit_tokens`: hits at the cache-hit rate, the rest of the input at the cache-miss
-  rate, output at the output rate, each at the peak or off-peak rate by the call's UTC time. The rates are in
-  `PEAK_PER_MTOK` (a test keeps the miss and output rates equal to `cost_per_mtok`). Chinese public holidays are
-  off-peak at DeepSeek but priced as peak here.
+  rate, output at the output rate, each at the peak or off-peak rate using the trace timestamp. The report uses
+  the same pricing schedule as the gateway and computes its estimate from token counts in historical traces.
 - Calls without the cache count (events from before the gateway recorded it, or the backend didn't say) price
   all input as cache misses. A shared note gives the number of calls that use this estimate.
 - A finished call without token counts, or a trace file that can't be read, is listed under `Not counted:`, so
@@ -87,16 +86,13 @@ DeepSeek Pro
 Estimated spend this month: $0.64 · 12 calls
 ```
 
-Not covered: calls the gateway didn't trace (a failed trace write), DeepSeek's non-model charges (search, OCR),
-and any price change after 2026-12-07. Unverified until run live: that a streamed Responses call through
-LiteLLM 1.112.1 carries DeepSeek's cache count into the event (checked offline: LiteLLM maps
-`prompt_cache_hit_tokens` to `prompt_tokens_details.cached_tokens`, and a Responses usage back to chat usage).
+The estimate covers traced model calls at the published rates as of 2026-12-07.
 
 **Context window: 262,144 tokens** (256K) for both, though DeepSeek serves 1M. Codex compacts at 2/3 of it
 (174,762). Why not more:
 
-- Every model call resends the whole prompt. At 175K tokens a call costs up to $0.05 (flash) or $0.23 (pro) at
-  the budget's rates. A longer window means fewer, larger calls against the $2 daily budget.
+- Every model call resends the whole prompt. At peak, 175K uncached input tokens cost about $0.05 for Flash or
+  $0.23 for Pro. A longer window means fewer, larger calls against the daily budget.
 - 256K is about Codex's own default window (a live `local` session logged 258,400), so it compacts where it
   would for OpenAI's models. Long-context quality is unverified at either size.
 

@@ -204,7 +204,8 @@ host/gateway/               the model gateway (docs/architecture/model-gateway.m
 host/lib/gateway/           model_gateway.py (root: install from agentctl, config from agent_settings, root-only keys
                             via `make gateway-secret`, status/brief, client file for harnesses), gateway_hooks.py
                             (inside LiteLLM: client-key auth + routes, alias refusals, model_call trace events in
-                            traces/models/), gateway_budget.py (private hosted-model spend ledger), egress.py
+                            traces/models/), gateway_budget.py (private hosted-model spend ledger),
+                            gateway_pricing.py (schedules shared with the DeepSeek spend report), egress.py
                             (ra-gateway-egress: the hostname-allowlist proxy, sandbox_net);
                             units systemd/ra-gateway.service + ra-gateway-egress.service; off unless model_gateway=on
 host/skills/<name>/         agent skills (SKILL.md + scripts/); lib/skills.py copies them into every provider with

@@ -18,6 +18,8 @@ Spend is "unavailable" when the trace dir can't be read, and $0.00 only when it 
 import datetime
 import json
 
+from gateway.gateway_pricing import deepseek_offpeak_factor
+
 NAME = "DeepSeek"
 
 # USD per million tokens at peak: cache hit, cache miss, output (api-docs.deepseek.com/quick_start/pricing,
@@ -27,19 +29,12 @@ PEAK_PER_MTOK = {
     "deepseek-flash": (0.006, 0.30, 1.20),
     "deepseek-pro": (0.044, 1.32, 3.96),
 }
-OFF_PEAK_FACTOR = 0.5
-# Peak: Mon-Fri 01:00-04:00 and 06:00-10:00 UTC.
-PEAK_HOURS_UTC = frozenset(range(1, 4)) | frozenset(range(6, 10))
-
-
-def peak(t):
-    t = t.astimezone(datetime.timezone.utc)
-    return t.weekday() < 5 and t.hour in PEAK_HOURS_UTC
 
 
 def price(alias, t, tokens_in, tokens_out, hits):
     """(USD, exact) for one call. exact False: no cache data, all input priced as cache misses."""
-    hit, miss, out = (r * (1 if peak(t) else OFF_PEAK_FACTOR) for r in PEAK_PER_MTOK[alias])
+    factor = deepseek_offpeak_factor(t)
+    hit, miss, out = (r * factor for r in PEAK_PER_MTOK[alias])
     exact = hits is not None
     hits = hits if exact else 0
     return (hits * hit + (tokens_in - hits) * miss + tokens_out * out) / 1_000_000, exact
