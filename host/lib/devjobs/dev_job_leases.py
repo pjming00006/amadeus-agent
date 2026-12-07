@@ -505,19 +505,20 @@ class LeaseSteps:
         self.update(waiting=waiting)
         return True
 
-    def park_if_needed(self, resync):
+    def park_if_needed(self, resync, remaining):
         """The production runner overrides this to hand a durable PR wait back to the worker."""
 
     def wait_for(self, holder, cause, why, *, resync):
         """Pause until the running holder and any PR holds clear. Stop the deadline while parked."""
         started = time.monotonic()
+        remaining = max(0, self.deadline - started)
         self.lease_event("pause", holder=holder, cause=cause)
         self.tell("paused", ("Reason", why), "It continues when the files are free.", emoji="⏸️")
         try:
             changed = self.changed_files()
             while True:
                 self.check_cancel()
-                self.park_if_needed(resync)
+                self.park_if_needed(resync, remaining)
                 with LOCK:
                     if self._can_resume(holder, changed):
                         self.job.pop("waiting", None)

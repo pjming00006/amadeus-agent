@@ -112,29 +112,29 @@ def record_pr_states(repo, statuses, observed, trace_id, *, webhook_close=None, 
         for number, status in statuses.items():
             key = str(number)
             if prs.get(key) == "merged" or (status != "merged" and seen.get(key, 0) > observed):
-                if webhook_close == number and number in held:
-                    job = held[number]
-                    finished = parse_time(job.get("finished"))
-                    if finished and finished.timestamp() <= observed:
-                        state.setdefault("released_leases", {})[job["id"]] = True
-                        releases.append((job, status))
                 continue
             if status == "closed" or prs.get(key) == "closed":
                 closed.add((repo, number))
             prs[key], seen[key] = status, observed
-            if status in ("closed", "merged") and number in held:
-                job = held[number]
+            if status in ("closed", "merged") and number in held and number != webhook_close:
+                job = held.pop(number)
                 state.setdefault("released_leases", {})[job["id"]] = True
                 releases.append((job, status))
-        if webhook_close is not None:
-            # A later scan may already have seen a reopened or merged PR. Keep the historical closure.
-            remember_closed_dependencies(jobs, state, {(repo, webhook_close)}, queued_by=observed)
-        elif closed:
+        if closed and webhook_close is None:
             remember_closed_dependencies(jobs, state, closed)
+        closure_times = {webhook_close: observed} if webhook_close is not None else {}
         for number, stamps in (closures or {}).items():
             latest = max((at.timestamp() for stamp in stamps if (at := parse_time(stamp))), default=None)
             if latest is not None:
-                remember_closed_dependencies(jobs, state, {(repo, number)}, queued_by=latest)
+                closure_times[number] = latest
+        # A later scan may already have seen the PR reopen. Apply the closure to jobs that existed then.
+        for number, at in closure_times.items():
+            remember_closed_dependencies(jobs, state, {(repo, number)}, queued_by=at)
+            holder = held.get(number)
+            finished = parse_time(holder.get("finished")) if holder else None
+            if finished and finished.timestamp() <= at:
+                state.setdefault("released_leases", {})[holder["id"]] = True
+                releases.append((holder, "closed"))
         host_config.write_json(_path(), state)
     if webhook_close is not None:
         tracing.write_action("pr_sync", "pr_sync.job_pr", "ok", "unmerged_close", trace_id, pr=webhook_close)

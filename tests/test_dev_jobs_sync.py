@@ -101,15 +101,21 @@ class MainMoves:
 class SyncInJobTest(MainMoves, GitJobTest):
 
     def test_parked_initial_push_preserves_commits_and_resumes_after_worker_restart(self):
-        from devjobs import dev_job_gates, dev_job_worker
+        from devjobs import dev_job_gates, dev_job_leases, dev_job_worker
         import host_status
 
-        holder = {"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
-                  "pr_number": 193, "lease": ["f.txt"]}
+        holder = {"id": "hold01", "status": "running", "repo": "r", "pr_number": 193, "lease": ["f.txt"]}
         dev_jobs.save_job(holder)
         self.steps = [[edit_f("branch version\n", "the parked commit"), PR_BODY.format(what="x")], REVIEW_APPROVE]
         fake = self.popen()
         checked = {}
+        now = 100
+
+        def wait(_):
+            nonlocal now
+            now += 10
+            if holder["status"] == "running":
+                dev_jobs.finish_job(holder, "done", "ok", verdict="changes")
 
         def authorize(action, job):
             if action == "park":
@@ -117,7 +123,10 @@ class SyncInJobTest(MainMoves, GitJobTest):
             else:
                 self.assertEqual(checked.pop(job["id"]), job)
 
-        with mock.patch.object(dev_jobs.accounts, "start_chat",
+        with mock.patch.object(dev_jobs, "JOB_TIMEOUT", 3), \
+                mock.patch("time.monotonic", side_effect=lambda: now), \
+                mock.patch.object(dev_job_leases.time, "sleep", side_effect=wait), \
+                mock.patch.object(dev_jobs.accounts, "start_chat",
                                lambda agent, account, session, extra, root: fake([], env=extra)), \
                 mock.patch.object(dev_job_worker, "authorize_checkpoint", side_effect=authorize):
             parked = self.run_job(scope=["docs/**"])
@@ -127,6 +136,7 @@ class SyncInJobTest(MainMoves, GitJobTest):
             self.assertFalse(host_status.jobs_line()[1])
             self.assertEqual(self.sh(self.runner.dev_dir, "log", "-1", "--format=%s"), "the parked commit")
             self.assertEqual(self.sh(self.runner.dev_dir, "rev-parse", "HEAD"), parked["checkpoint"]["head"])
+            self.assertEqual(parked["checkpoint"]["remaining"], 3)
 
             # The boot sweep leaves the parked job alone. Release the PR on the first pass.
             def wake(_):
@@ -408,6 +418,19 @@ class SyncContinueTest(MainMoves, GitJobTest):
         self.assertEqual(job["status"], "done")
         self.assertTrue(self.tg.texts()[-1].startswith("✅ PR #49 merges cleanly"))
         self.assertNotIn("Ready to merge.", self.tg.texts()[-1])
+
+    def test_sync_job_preserves_local_commits_without_publishing_them(self):
+        self.sh(self.clone, "switch", "--quiet", "-c", self.BRANCH, f"origin/{self.BRANCH}")
+        self.sh(self.clone, "commit", "--quiet", "--allow-empty", "-m", "unpublished work")
+        local = self.sh(self.clone, "rev-parse", "HEAD")
+        self.sh(self.clone, "switch", "--quiet", "main")
+        job = self.run_job(continues={"pr": 49, "branch": self.BRANCH}, sync=True)
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("unpublished commits", job["error"])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.origin_log(self.BRANCH)[0], "earlier work")
+        self.assertEqual(self.sh(self.clone, "rev-parse", self.BRANCH), local)
+        self.assert_actions(job, "push")
 
 
 if __name__ == "__main__":

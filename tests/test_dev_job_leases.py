@@ -23,7 +23,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
-from devjobs import dev_job_gates, pr_sync  # noqa: E402
+from devjobs import dev_job_gates, dev_job_worker, pr_sync  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from tracing import turn_record  # noqa: E402
@@ -682,6 +682,48 @@ class PRGateTest(JobsDirTest):
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["later1"])
         self.assertEqual(self.startable()[1]["second"], "Blocked: first1 (#193 closed without merging)")
+
+    def test_startup_recovers_missed_close_of_a_reopened_pr(self):
+        (dev_jobs.WORKSPACE / "ra" / ".git").mkdir(parents=True)
+        holder = job("hold01", "done", pr_number=193, verdict="changes", lease=["src/**"],
+                     finished="2026-12-04T02:00:00Z", trace_id="t_0000000000000193")
+        newer_hold = job("hold02", "done", pr_number=194, verdict="changes", lease=["tests/**"],
+                         finished="2026-12-06T01:00:00Z")
+        for record in (holder, newer_hold, job("second", after=["hold01"]), job("next01", scope=["src/**"]),
+                       job("later1", after=["hold01"], scope=["docs/**"], created="2026-12-06T01:00:00Z")):
+            dev_jobs.save_job(record)
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "open"}
+        gh.unmerged_closure_times.return_value = ["2026-12-05T01:00:00Z"]
+        with mock.patch.object(pr_sync, "_scan", return_value=(None, {}, {})), \
+                mock.patch.object(pr_sync.pr_validate, "request"):
+            pr_sync.scan("ra", support.FakeTelegram(), 42, gh=gh, trigger="start")
+        self.assertEqual(gh.unmerged_closure_times.call_args_list, [mock.call(193), mock.call(194)])
+        self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), ("ra", 193)), "open")
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load()), [newer_hold])
+        starts, waits = self.startable()
+        self.assertEqual(ids(starts), ["next01"])
+        self.assertEqual(waits, {"second": "Blocked: hold01 (#193 closed without merging)",
+                                 "later1": "after hold01 (#193 not merged)"})
+        (event,) = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
+        self.assertEqual((event["reason"], event["meta"]["trigger"]), ("release", "closed"))
+
+    def test_resume_refusal_holds_the_pr_and_keeps_the_worktree(self):
+        item = job("park01", "running", pr_number=193, scope=["src/**"], checkpoint={"step": ["final"]},
+                   waiting={"for": "other1"})
+        with mock.patch.object(dev_job_worker, "authorize_checkpoint", return_value="Checkpoint refused"), \
+                mock.patch.object(dev_jobs, "remove_checkouts") as cleanup, \
+                mock.patch.object(dev_jobs.dev_chat, "send") as send:
+            dev_jobs.run_job(item, support.FakeTelegram(), 42)
+        cleanup.assert_not_called()
+        saved = dev_jobs.load_job("park01")
+        self.assertEqual(saved["status"], "failed")
+        self.assertNotIn("checkpoint", saved)
+        self.assertEqual(dev_jobs.active_ids(), [])
+        self.assertTrue(send.call_args.args[2].startswith("❌ Job park01 failed\n"))
+        self.assertIn("The worktree is still on the host.", send.call_args.args[2])
+        self.assertEqual(send.call_args.kwargs["buttons"], [("Release", "joblease:lease:park01")])
+        self.assertEqual([e["reason"] for e in lease_events() if e["trace_id"] == saved["trace_id"]], ["hold"])
 
     def test_delayed_close_blocks_only_dependencies_queued_at_closure(self):
         from datetime import datetime, timezone

@@ -642,20 +642,21 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
 def run_job(job, tg, default_chat):
     if not claim(job):
         return
+    runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
     resuming = bool(job.get("checkpoint"))
     if resuming and (problem := dev_job_worker.authorize_checkpoint("resume", job)):
         # The record and checkout belong to the agent. Keep the worktree for recovery.
         job.pop("checkpoint", None)
         job.pop("waiting", None)
-        job.update(status="failed", error=problem, finished=now_iso())
-        save_job(job)
-        leases.unmark_active(JOBS_DIR, job["id"])
-        job_action(job, "lease", "error", "resume_refused")
-        if tg:
-            msg = notice(f"❌ Job {job['id']} could not resume", ("Reason", problem), "The worktree is still on the host.")
-            dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"])
+        finish_job(job, "failed", "error", "resume_refused", error=problem)
+        try:
+            runner.tell("failed", ("Reason", problem), "The worktree is still on the host.",
+                        emoji="❌", terminal=True)
+        finally:
+            runner.logf.close()
+            leases.unmark_active(JOBS_DIR, job["id"])
+            leases.drop_pauses(job["id"])
         return
-    runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
     if not resuming:
         runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
     parked = False
