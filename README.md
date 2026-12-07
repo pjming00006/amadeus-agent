@@ -40,6 +40,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [Main and alt accounts](docs/setup/accounts.md#personal-and-alt-accounts)
   - [Job routing (/routes)](docs/setup/routing.md#job-routing-routes)
     - [Smoke test after deploy](docs/setup/routing.md#smoke-test-after-deploy)
+  - [Named agent profiles](docs/setup/agent-profiles.md)
   - [Agent CLI versions](docs/setup/cli-versions.md#agent-cli-versions)
   - [Switching agent provider](docs/setup/switching-provider.md#switching-agent-provider)
   - [Shared agent memory](docs/setup/memory.md#shared-agent-memory)

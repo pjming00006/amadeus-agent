@@ -74,6 +74,7 @@ import sys
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
+import named_profiles
 import accounts  # noqa: E402
 from chat import chat_titles, task_execution  # noqa: E402
 import host_config  # noqa: E402
@@ -274,6 +275,7 @@ def main():
     c.add_argument("--until", help="last day it may run, YYYY-MM-DD (recurring tasks)")
     c.add_argument("--agent", default="auto",
                    help="agent that runs it, only if the owner named one (default: auto = the default agent then)")
+    c.add_argument("--profile", metavar="ID", help="saved profile ID, only if the owner named one")
     c.add_argument("--account", choices=accounts.ACCOUNTS,
                    help="login it runs on, only if the owner named one (default: this chat's account)")
     c.add_argument("--chat", metavar="CHAT",
@@ -337,13 +339,26 @@ def main():
             target, problem = resolve_target(a.chat, cfg, user_id)
             if problem:
                 return refuse(a.action, problem, "unknown_chat")
-        try:
-            account = task_account(a.agent, a.account)
-        except ValueError as e:
-            return refuse(a.action, str(e), "invalid_account")
+        selected, binding = a.agent, None
+        if a.profile:
+            if a.todo or a.agent != "auto" or not named_profiles.is_profile(a.profile):
+                return refuse(a.action, "Choose a saved profile ID for an agent task.", "invalid_profile")
+            try:
+                profile, _ = named_profiles.selected(a.profile)
+            except ValueError as e:
+                return refuse(a.action, str(e), "invalid_profile")
+            if a.account and a.account != profile.account:
+                return refuse(a.action, "This profile cannot use the required login.", "invalid_profile")
+            selected, binding = profile.id, a.account
+        elif named_profiles.is_profile(a.agent):
+            return refuse(a.action, "Use --profile for a saved profile.", "invalid_profile")
+        else:
+            try:
+                binding = task_account(a.agent, a.account)
+            except ValueError as e:
+                return refuse(a.action, str(e), "invalid_account")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
-                   summary=a.summary, until=a.until, agent=a.agent,
-                   account=account,
+                   summary=a.summary, until=a.until, agent=selected, account=binding,
                    account_source="explicit" if a.account else "inherited")
         if a.todo:
             req["kind"] = "todo"  # classified here, at creation; nothing changes it later

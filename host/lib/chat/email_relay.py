@@ -171,15 +171,29 @@ def run_routes_approval(tg, body, runner=subprocess.run):
 def run_routes_status(tg, body, agents=None):
     """/routes: the rules from root's file and whether each can run now (read-only)."""
     import job_routes  # host/lib
+    import named_profiles
+    from ra_common import Failed
+
     trace_id = tracing.new_trace_id()
     try:
         state = job_routes.load()
-        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state)
-        text = notice("🧭 Job routing", *lines, "Set order: /routes set chain ID …",
-                      "Reset order: /routes reset chain")
+        profiles_unreadable = False
+        try:
+            profiles = named_profiles.load()
+        except Failed:
+            profiles = {}
+            profiles_unreadable = True
+        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state,
+                                        registry=named_profiles.registry(profiles))
+        lines += named_profiles.route_status(profiles, state)
+        if profiles_unreadable:
+            lines.append("⚠️ Saved profiles are unreadable.")
+        text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND DESTINATION",
+                      "Set order: /routes set chain ID …", "Reset order: /routes reset chain")
         chain = state.get("chain")
         tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=len(state["rules"]),
-                             chain_configured=chain is not None, candidates=len(chain or ()))
+                             chain_configured=chain is not None, candidates=len(chain or ()),
+                             profiles_unreadable=profiles_unreadable)
     except job_routes.RouteError as e:
         text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)

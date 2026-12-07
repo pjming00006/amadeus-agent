@@ -289,6 +289,10 @@ ensure_rootlib() {
   # host/lib's egress proxy and its in-sandbox relay (stdlib only), for ra-app's "egress" runs: one source
   # in host/lib (ra-sandbox and the browser use the same file), checked and imported like the rest.
   install -m 644 -o root -g root "$RA_ROOT"/lib/sandbox_net.py "$RA_ROOT"/lib/sandbox_relay.py "$new/"
+  # The execution settings rollout supplies the shared stdlib preference validator.
+  if [ -f "$RA_ROOT/lib/task_preferences.py" ]; then
+    install -m 644 -o root -g root "$RA_ROOT/lib/task_preferences.py" "$new/"
+  fi
   if [ -d "$ROOT_LIB/ra_common" ] && [ ! -L "$ROOT_LIB/ra_common" ]; then
     python3 -I - "$new" "$ROOT_LIB/ra_common" <<'EOF'
 import ctypes, os, sys

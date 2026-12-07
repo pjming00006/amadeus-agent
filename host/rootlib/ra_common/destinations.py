@@ -7,12 +7,26 @@ ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 CHAIN = "chain"
 MAX_CHAIN = 24
 BINDINGS = re.compile(r"^ACCOUNT_BINDINGS=(single|multi)\s*$", re.M)
+CHAT_MODELS = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]*)"\s*$', re.M)
+MODEL_WORD = re.compile(r"[a-z0-9]+")
+MODEL_ALIAS = re.compile(r"[a-z0-9_.-]{1,96}")
 
 
 def binding_kind(provider_text):
     """The provider's declared login capability, if any."""
     match = BINDINGS.search(provider_text)
     return match[1] if match else None
+
+
+def chat_models(provider_text):
+    """Map declared chat model words to aliases in order, keeping the first valid declaration."""
+    match = CHAT_MODELS.search(provider_text or "")
+    models = {}
+    for pair in match[1].split() if match else ():
+        word, _, alias = pair.partition("=")
+        if MODEL_WORD.fullmatch(word) and MODEL_ALIAS.fullmatch(alias):
+            models.setdefault(word, alias)
+    return models
 
 
 @dataclass(frozen=True)

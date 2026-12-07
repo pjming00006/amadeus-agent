@@ -17,6 +17,7 @@ from dataclasses import replace
 
 import accounts
 import job_routes
+import named_profiles
 import task_alerts
 from chat import chat_delivery, task_execution
 import task_preferences
@@ -70,9 +71,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             run.fallback_note = "Global chain exhausted."
             return run.not_run(tg, chat_id, label, run.fallback_note, *reasons, trace=trace)
         selected, (session, reply, limit), trace = result
-        agent, account, model = selected.agent, selected.account, selected.settings.effective_alias
-        if task_kind == "task":
-            account = selected.destination.account
+        agent, account, model = selected.agent, selected.destination.account, selected.settings.effective_alias
         if limit is not None:
             return run.not_run(tg, chat_id, label, tb.limit_note(selected.label(), limit),
                                *reasons, "The route stopped after dispatch.", trace=trace)
@@ -81,9 +80,15 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
                 f"Ran on {selected.label()}.")
             note = "\n".join(filter(None, (note, where, *reasons)))
     else:
-        launch = {"model": model} if model else {}
-        if task_kind == "task" and route and route.rule:
-            launch["destination"] = route.destination
+        try:
+            launch = named_profiles.route_launch(route) if route and route.rule else {}
+        except ValueError as e:
+            job_routes.record(route, "refused", "profile_unavailable", trace["trace_id"], task_id=trace.get("task_id"))
+            return run.not_run(tg, chat_id, label, str(e), trace=trace)
+        if (destination := launch.get("destination")) and named_profiles.is_profile(destination.ref.id):
+            account = destination.account
+        if model:
+            launch["model"] = model
         session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
                                              trace=trace, task_kind=task_kind, **launch)
         if model and limit is None and trace.get("outcome") != "error":
@@ -140,6 +145,9 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
     if session and sent.ids and state is not None:
         with lock:
+            id_ = (trace.get("execution") or {}).get("destination_id")
+            if named_profiles.is_profile(id_):
+                task = dict(task, run_profile_id=id_)
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
                                       reply, sent.ids, tb.TIMEZONE, model=model)
             tb.save_state(state)
@@ -155,11 +163,15 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
             job_routes.record(sel, "skipped", job_routes.skip_code(sel, agents), **meta)
             reasons.append(f"Skipped {sel.label()} · {why}")
             continue
+        try:
+            launch = named_profiles.route_launch(sel)
+        except ValueError as e:
+            job_routes.record(sel, "skipped", "profile_unavailable", **meta)
+            reasons.append(f"Skipped {sel.label()} · {e}")
+            continue
         job_routes.record(sel, "started", **meta)
-        scheduled = task_kind == "task"
-        account = sel.destination.account if scheduled else sel.account
+        account = sel.destination.account
         attempt = run.use_fallback(sel.agent, account, trace) if reasons else trace
-        launch = {"destination": sel.destination} if scheduled else {}
         result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=account,
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
@@ -183,6 +195,8 @@ def task_choices(task):
     personal) is kept as it is, as if explicit, since nothing says where it came from."""
     agent = None if task.get("agent") in (None, "", "auto") else task["agent"]
     stored = task.get("account") or accounts.DEFAULT
+    if named_profiles.is_profile(agent) and task.get("account_source") != "explicit":
+        return agent, None, None
     if task.get("account_source") == "inherited":
         return agent, None, stored
     return agent, stored, None
@@ -207,8 +221,8 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
             return alerts.not_run(tg, chat_id, label, "The stored task settings are invalid.", trace=trace)
     explicit_agent, explicit_account, inherited = task_choices(task)
     try:
-        candidates = job_routes.plan(kind, tb.default_agent(), explicit_agent, explicit_account, inherited,
-                                     keep_account=kind == "task")
+        candidates = named_profiles.plan(kind, tb.default_agent(), explicit_agent, explicit_account, inherited,
+                                         keep_account=kind == "task", account_source=task.get("account_source"))
         sel = candidates[0]
     except job_routes.RouteError as e:
         agent = explicit_agent or tb.default_agent()
