@@ -22,13 +22,13 @@ and returning
      "logged_out": True | absent,                    # no login in that dir (work blocks are hidden)
      "error": "..." | None,
      "not_applicable": "<why>" | absent,               # no usage limits at all: "usage: not applicable (why)"
-     "lines": ["Spend this month: $1.20", ...] | absent}  # plain lines after the windows (e.g. pay-as-you-go
+     "lines": ["Spend this month: $1.20", ...] | absent,
+     "by_alias": {alias: [attributed usage lines]} | absent,
+     "shared_lines": [coverage or shared usage lines] | absent}  # plain lines after the windows (e.g. pay-as-you-go
                                                          # spend); with lines, no windows is not worth a line
 
-Each provider gets one block per account: main always, work only when its dir exists and
-it's logged in. With two blocks (or when this chat is on a non-main account) they're
-labelled "Claude · alt". The block of the asking chat's (agent, account) (picked with /new) is
-tagged "current chat agent".
+Reports query each credential binding once and render destinations in routing order. A model alias
+can have its own attributed data. Shared lines are rendered once per binding.
 
 A provider without usage.py shows "usage: not available". usage.py must never put
 tokens, e-mail addresses or account IDs in what it returns, and must not refresh
@@ -48,6 +48,7 @@ from collections import OrderedDict
 from datetime import datetime
 
 import accounts  # same directory
+import job_routes
 from host_config import zone  # noqa: F401  (same directory; one time-zone rule for the bridge, files and /usage)
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -197,8 +198,17 @@ def targets(name, home, root):
     return out
 
 
+def chat_report(chat, agents, fallbacks, tz_name, default):
+    """Report usage for this conversation's resolved destination."""
+    from chat import chat_selection
+
+    agent = chat_selection.chat_agent(chat, default)
+    return report(agents, current=agent, current_account=chat_selection.chat_account(chat, default),
+                  current_model=chat_selection.chat_model(chat, agent), fallbacks=fallbacks, tz_name=tz_name)
+
+
 def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=None,
-           fetcher=fetch, root=RA_ROOT, current_account=None):
+           fetcher=fetch, root=RA_ROOT, current_account=None, current_model=None):
     """The /usage reply. providers: names (chat agents) in display order. current /
     current_account: the asking chat's agent and account (the fallback would use the same
     account where it has one)."""
@@ -206,8 +216,6 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
     home = pathlib.Path.home() if home is None else home
     current_account = current_account or accounts.DEFAULT
 
-    def used(name):  # the account this chat (or its fallback) would use on that provider
-        return accounts.pick(name, current_account, root)
     tz = zone(tz_name)
     mods = {name: load_for_report(name, root) for name in providers}
     results = {}
@@ -226,20 +234,70 @@ def report(providers, current=None, fallbacks=(), tz_name="UTC", home=None, now=
 
     shown = [(name, acct) for name, acct, _ in jobs
              if acct in (None, accounts.DEFAULT) or not (results[(name, acct)] or {}).get("logged_out")]
-    out = []
-    for name, acct in shown:
-        display = getattr(mods[name], "NAME", None) or name.capitalize()
-        is_current = acct is None or used(name) == acct
-        # Labelled by account once the provider has a second login (or the chat uses a non-default one).
-        both = sum(1 for n, _ in shown if n == name) > 1 or used(name) != accounts.DEFAULT
-        out += block(name, display, results[(name, acct)], now, tz, current, fallbacks,
-                     acct if both else None, is_current)
-        out.append("")
-    extra = [a for a in fallbacks if a != current]
-    if extra:
-        out.append(f"Usage-limit fallback (chat_fallback): {', '.join(extra)}")
-    out.append("Switch with /new <agent> <main|alt>.")
-    return "📊 Usage\n" + "\n".join(out).strip()
+    by_binding = {(agent, acct or accounts.DEFAULT): results[(agent, acct)] for agent, acct in shown}
+    chain = job_routes.ui_chain()
+    entries = [d for d in job_routes.ui_destinations(providers, root)
+               if (d.agent, d.binding) in by_binding or d.ref.id in (chain or ())]
+    return destination_report(entries, chain, by_binding, current, current_account,
+                              current_model, fallbacks, now, tz, root)
+
+
+def alias_lines(result, alias):
+    """Attribution first. Legacy aggregate lines are shared only when there's no breakdown."""
+    by_alias = result.get("by_alias")
+    shared = result.get("shared_lines", result.get("lines", []) if by_alias is None else [])
+    return (by_alias or {}).get(alias), shared
+
+
+def destination_report(entries, chain, results, current, account, alias, fallbacks, now, tz, root=RA_ROOT,
+                       scoped=False):
+    """Render live results in private chats and full cache snapshots in authorized groups."""
+    from chat import chat_selection
+
+    model = alias or chat_selection.default_model(current, root)
+    active = job_routes.destination(current, account, model, root)
+    out = ["📊 Usage"]
+    if chain == []:
+        out.append("Global chain: empty")
+    shared = set()
+    for dest, rank in job_routes.ordered(entries, chain):
+        key = dest.agent, dest.binding
+        marks = []
+        if dest.agent in fallbacks and dest.binding == accounts.pick(dest.agent, account, root) and (
+            not dest.alias or dest.alias == chat_selection.default_model(dest.agent, root)
+        ):
+            marks.append("usage-limit fallback")
+        if scoped:
+            snapshot = results.get(key)
+            result = snapshot[0] if snapshot else None
+        else:
+            result = results.get(key)
+        if not scoped and result and result.get("plan"):
+            marks.append(f"{result['plan']} plan")
+        marker = "▶ " if dest.ref == active.ref else ""
+        title = marker + job_routes.display_order(rank, chain) + dest.label
+        out.append(title + (f" ({', '.join(marks)})" if marks else ""))
+        if scoped and key not in results:
+            out.append("Usage: private chat")
+            continue
+        details = None
+        if dest.alias and result:
+            attributed, shared_lines = alias_lines(result, dest.alias)
+            details = attributed or ["Usage: no separate data"]
+            if key not in shared:
+                shared.add(key)
+                if shared_lines:
+                    details = [*details, "Shared: " + " · ".join(shared_lines)]
+                elif result.get("error"):
+                    details = [result["error"]]
+        if scoped:
+            details = account_lines(snapshot, now, tz, detailed=True, extra_lines=details)
+        elif details is None:
+            details = block(dest.agent, dest.label, result, now, tz, None, ())[1:]
+        out.append(" · ".join(details))
+    if fallbacks and not scoped:
+        out.append(f"Chat fallback: {', '.join(fallbacks)}")
+    return "\n".join(out)
 
 
 def load_for_report(name, root):
@@ -247,6 +305,13 @@ def load_for_report(name, root):
         return load_provider(name, root)
     except Exception as e:  # noqa: BLE001
         return types.SimpleNamespace(usage=lambda *a, _e=e: {"error": f"usage.py failed ({describe_error(_e)})"})
+
+
+def live_limit(agent, account, root=RA_ROOT):
+    """Only an explicit current quota refusal can rule out a candidate before dispatch."""
+    directory = accounts.config_dir(agent, account, root=root)
+    result = query(agent, load_for_report(agent, root), directory, time.time(), fetch) if directory else None
+    return bool(result and not result.get("as_of") and not result.get("error") and result.get("limited") is True)
 
 
 class AccountCache:
@@ -288,7 +353,7 @@ class AccountCache:
         return result, observed, failed
 
 
-def account_lines(snapshot, now, tz, detailed=False):
+def account_lines(snapshot, now, tz, detailed=False, alias=None, extra_lines=None):
     """Cached windows for one account, with a coarse countdown for future resets."""
     result, observed, failed = snapshot
     if not result:
@@ -324,7 +389,13 @@ def account_lines(snapshot, now, tz, detailed=False):
     if detailed and result.get("limited"):
         lines.append("Limit reached at last check" if stale else "Limit reached")
     lines.extend(window_line(w, reset) for w in windows[:12 if detailed else 4])
-    extra = [str(line) for line in result.get("lines") or []]
+    if extra_lines is not None:
+        extra = extra_lines
+    elif alias:
+        attributed, shared = alias_lines(result, alias)
+        extra = attributed or (["Shared: " + " · ".join(shared)] if shared else [])
+    else:
+        extra = [str(line) for line in result.get("lines") or []]
     lines.extend(extra if detailed else extra[:1])
     if not windows and not extra:
         lines.append("No usage windows reported.")

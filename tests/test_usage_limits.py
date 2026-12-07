@@ -5,11 +5,10 @@ with canned API responses (a fake fetch), fake credential files in a temp HOME a
 import json
 import os
 import pathlib
-import sys
 import tempfile
 import time
-import types
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 import support
@@ -102,16 +101,12 @@ class UsageTest(unittest.TestCase):
         text = self.report(fetch)
         self.assertEqual(text, "\n".join([
             "📊 Usage",
-            "Claude (max plan, current chat agent)",
-            "5-hour: 65% used, resets 8:29 PM (in 2h 10m)",
-            "7-day: 6% used, resets Tue Dec 1 12:59 PM (in 5d 18h)",
-            "7-day Sonnet: 1% used",
-            "",
-            "Codex (free plan, usage-limit fallback)",
+            "▶ claude (main) (max plan)",
+            "5-hour: 65% used, resets 8:29 PM (in 2h 10m) · 7-day: 6% used, resets Tue Dec 1 12:59 PM (in 5d 18h)"
+            " · 7-day Sonnet: 1% used",
+            "codex (main) (usage-limit fallback, free plan)",
             "30-day: 0% used, resets Dec 24 (in 28d)",
-            "",
-            "Usage-limit fallback (chat_fallback): codex",
-            "Switch with /new <agent> <main|alt>.",
+            "Chat fallback: codex",
         ]))
         claude_headers = dict(fetch.calls[0][1]) if "anthropic" in fetch.calls[0][0] else dict(fetch.calls[1][1])
         self.assertEqual(claude_headers["Authorization"], f"Bearer {SECRET}")
@@ -126,7 +121,7 @@ class UsageTest(unittest.TestCase):
                                                   "reset_at": NOW + 3 * 86400}
         fetch = FakeFetch({"chatgpt.com": (200, data)})
         text = self.report(fetch, current="codex", fallbacks=(), providers=("codex",))
-        self.assertIn("Codex (free plan, current chat agent)\nlimit reached\n30-day: 100% used", text)
+        self.assertIn("▶ codex (main) (free plan)\nlimit reached · 30-day: 100% used", text)
         self.assertIn("7-day: 40% used, resets Sat Nov 28 6:19 PM (in 3d)", text)
         self.assertNotIn("chat_fallback", text)
         headers = fetch.calls[0][1]
@@ -141,7 +136,7 @@ class UsageTest(unittest.TestCase):
                     "reset_at": NOW + 4 * 86400}}}
         text = self.report(FakeFetch({"chatgpt.com": (200, data)}), current="codex", fallbacks=(),
                            providers=("codex",))
-        self.assertIn("Codex (ent26 plan, current chat agent)\n"
+        self.assertIn("▶ codex (main) (ent26 plan)\n"
                       "spend limit ($86.36 of $400.00): 22% used, resets", text)
         self.assertNotIn("live check failed", text)
         self.assertNotIn("no usage windows", text)
@@ -190,8 +185,8 @@ class UsageTest(unittest.TestCase):
         (root / "providers/buggy/usage.py").write_text("def usage(fetch, home, now):\n    return 1 / 0\n")
         text = ul.report(["plain", "buggy"], current="plain", tz_name=TZ, home=self.home, now=NOW,
                          fetcher=FakeFetch({}), root=root)
-        self.assertIn("Plain (current chat agent)\nusage: not available", text)
-        self.assertIn("Buggy\nbuggy: usage check failed (ZeroDivisionError)", text)
+        self.assertIn("▶ plain (main)\nusage: not available", text)
+        self.assertIn("buggy (main)\nbuggy: usage check failed (ZeroDivisionError)", text)
         self.assertFalse(list(root.rglob("__pycache__")))
 
     def test_slow_provider_times_out(self):
@@ -208,6 +203,17 @@ class UsageTest(unittest.TestCase):
             ul.OVERALL_TIMEOUT = old
         self.assertLess(time.monotonic() - start, 0.9)
         self.assertIn("slow: usage check timed out", text)
+
+    def test_dev_live_quota_ignores_cached_or_failed_snapshot(self):
+        with mock.patch.object(ul, "query") as query:
+            for snapshot, limited in (
+                ({"limited": True, "as_of": NOW}, False),
+                ({"limited": True, "error": "unavailable"}, False),
+                ({"limited": True}, True),
+                ({"windows": [{"used_percent": 100}]}, False),
+            ):
+                query.return_value = snapshot
+                self.assertEqual(ul.live_limit("codex", "main"), limited)
 
     def test_formatting_helpers(self):
         self.assertEqual(ul.window_label(18000), "5-hour")
@@ -227,19 +233,15 @@ class BridgeUsageTest(unittest.TestCase):
     def test_fast_reply_passes_chat_agent_and_fallback(self):
         seen = {}
 
-        def fake_report(providers, current=None, current_account=None, fallbacks=(), tz_name="UTC"):
+        def fake_report(providers, current=None, current_account=None, fallbacks=(), tz_name="UTC", current_model=None):
             seen.update(providers=providers, current=current, account=current_account, fallbacks=fallbacks,
                         tz=tz_name)
             return "usage report"
 
-        sys.modules["usage_limits"] = types.SimpleNamespace(report=fake_report)
-        old = (tb.chat_agents, tb.fallback_agents)
-        tb.chat_agents, tb.fallback_agents = (lambda: ["claude", "codex"]), (lambda: ["codex"])
-        try:
+        with mock.patch.object(ul, "report", side_effect=fake_report), \
+                mock.patch.object(tb, "chat_agents", return_value=["claude", "codex"]), \
+                mock.patch.object(tb, "fallback_agents", return_value=["codex"]):
             self.assertEqual(tb.fast_reply("/usage", chat={"agent": "codex", "account": "alt"}), "usage report")
-        finally:
-            tb.chat_agents, tb.fallback_agents = old
-            sys.modules["usage_limits"] = ul
         self.assertEqual(seen["providers"], ["claude", "codex"])
         self.assertEqual((seen["current"], seen["account"], seen["fallbacks"]), ("codex", "alt", ["codex"]))
 

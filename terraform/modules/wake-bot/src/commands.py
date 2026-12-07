@@ -78,9 +78,9 @@ HELP = (
     "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)\n"
     "/laptop on | off | status  let agents use the agent Chrome on your Mac for sites that block the host "
     "(off by default)\n"
-    "/routes  which agent and account runs fresh email turns, tasks, follow-ups and new dev jobs; "
-    "/routes set KIND AGENT [ACCOUNT] routes it there (strict: no fallback), /routes reset KIND|all goes back to the "
-    "default"
+    "/routes  show background routing and destination order\n"
+    "/routes set KIND DESTINATION | reset KIND  choose where that work starts\n"
+    "/routes set chain ID …|empty | reset chain  set or clear the global order"
 )
 
 

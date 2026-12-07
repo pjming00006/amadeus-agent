@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 import zoneinfo
+from dataclasses import replace
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
@@ -26,7 +27,7 @@ for k, v in {"INSTANCE_ID": "i-test", "SECRETS_PREFIX": "/bot/secrets", "ALLOWED
     os.environ.setdefault(k, v)
 support.stub_boto3()
 import ra_common.activity  # noqa: E402
-from ra_common import Failed, routes, turn  # noqa: E402
+from ra_common import Failed, destinations, routes, turn  # noqa: E402
 
 import job_routes  # noqa: E402
 from chat import email_relay  # noqa: E402
@@ -152,9 +153,77 @@ class ResolveTest(unittest.TestCase):
         self.assertIsNone(job_routes.problem(ok, ["claude", "deepseek"], check_login=False))
         self.assertEqual(job_routes.problem(ok, ["claude"], check_login=False), "deepseek isn't available on this host")
         with mock.patch.object(job_routes.accounts, "logged_in", lambda *a, **k: False):
-            self.assertEqual(job_routes.problem(ok, ["deepseek"]), "deepseek (main) isn't logged in or ready")
+            self.assertEqual(job_routes.problem(ok, ["deepseek"]), "DeepSeek Flash isn't logged in or ready")
         self.assertIsNone(job_routes.problem(job_routes.resolve("email", "claude", state=self.state()), []),
                           "unrouted: the caller's own checks and fallback")
+
+
+    def test_ordered_suffix_off_list_empty_and_unset(self):
+        chain = ["claude-alt", "deepseek-pro", "codex-main"]
+        state = self.state()
+        state["chain"] = chain
+        ids = lambda: [s.candidate.id for s in job_routes.plan("email", "claude", state=state)]
+        self.assertEqual(ids(), chain)
+        state["rules"]["email"] = {"ref": "deepseek-pro"}
+        self.assertEqual(ids(), chain[1:])
+        state["rules"]["email"] = {"ref": "codex-main"}
+        self.assertEqual(ids(), chain[2:])
+        state["rules"]["email"] = {"ref": "deepseek-flash"}
+        self.assertEqual(ids(), ["deepseek-flash", *chain])
+        state["chain"] = []
+        self.assertEqual(ids(), ["deepseek-flash"])
+        state["rules"].clear()
+        self.assertTrue(job_routes.plan("email", "claude", state=state)[0].ordered)
+        self.assertEqual(ids(), ["claude-main"])
+        del state["chain"]
+        self.assertFalse(job_routes.plan("email", "claude", state=state)[0].strict)
+
+    def test_profiles_rank_by_id_across_rename_and_shared_tuple(self):
+        builtin = destinations.resolve(destinations.Ref("codex-main"))
+        first, second = destinations.Ref("profile-a"), destinations.Ref("profile-b")
+        registry = {**destinations.BUILTINS, first: replace(builtin, ref=first, name="First"),
+                    second: replace(builtin, ref=second, name="Second")}
+        state = {"chain": [first.id, second.id, "codex-main"], "rules": {"task": {"ref": second.id}}}
+        for name in ("Second", "Renamed"):
+            registry[second] = replace(registry[second], name=name)
+            plan = job_routes.plan("task", "claude", state=state, registry=registry)
+            self.assertEqual([(s.candidate.id, s.label()) for s in plan],
+                             [(second.id, name), ("codex-main", "codex (main)")])
+            ordered = job_routes.ordered([registry[second], registry[first], builtin], state["chain"])
+            self.assertEqual([(d.ref.id, rank) for d, rank in ordered], list(zip(state["chain"], (1, 2, 3))))
+
+    def test_binding_constraints_are_independent_of_inherited_work(self):
+        chain = ["claude-alt", "deepseek-pro", "codex-alt", "codex-main"]
+        state = {"chain": chain, "rules": {}}
+        plan = job_routes.plan("task", "claude", inherited_account="alt", state=state)
+        self.assertEqual([s.destination.account for s in plan], ["alt", None, "alt", "main"])
+        self.assertEqual((plan[1].settings.effective_alias, plan[1].account), ("deepseek-pro", "main"))
+        plan = job_routes.plan("task", "claude", account="alt", state=state)
+        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["claude-alt", "codex-alt"])
+        plan = job_routes.plan("task", "claude", agent="deepseek", account="alt", state=state)
+        self.assertTrue(all(s.blocked for s in plan))
+        self.assertIn("no selectable account", job_routes.problem(plan[0]))
+        plan = job_routes.plan("task", "claude", agent="deepseek", account="main", state=state)
+        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["deepseek-pro"])
+        state["rules"]["task"] = {"ref": "codex-main"}
+        plan = job_routes.plan("task", "claude", agent="codex", account="alt", state=state)
+        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["codex-alt"])
+
+    def test_unqualified_default_uses_configured_alias_for_rank(self):
+        state = self.state(email=("deepseek", "main"))
+        state["chain"] = ["deepseek-flash", "deepseek-pro", "codex-main"]
+        with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-pro"}):
+            plan = job_routes.plan("email", "claude", state=state)
+        self.assertEqual([s.candidate.id for s in plan], ["deepseek-pro", "codex-main"])
+
+    def test_explicit_off_list_deepseek_uses_the_exact_host_alias(self):
+        state = {"chain": ["claude-main", "codex-main"], "rules": {}}
+        with mock.patch("host_config.settings", return_value={"deepseek_model_alias": "deepseek-pro"}):
+            plan = job_routes.plan("task", "claude", agent="deepseek", inherited_account="alt", state=state)
+        self.assertEqual([s.candidate.id for s in plan], ["deepseek-pro", *state["chain"]])
+        self.assertEqual(plan[0].settings.effective_alias, "deepseek-pro")
+        self.assertIsNone(plan[0].destination.account)
+        self.assertTrue(all(s.blocked for s in plan[1:]))
 
 
 class RaRoutesBase(unittest.TestCase):
@@ -207,7 +276,9 @@ class RaRoutesBase(unittest.TestCase):
 
     def run_it(self, *argv, stdin=None):
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(sys, "stdin", io.StringIO(stdin or "")):
+        # Each CLI call normally has its own process-local trace context.
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(sys, "stdin", io.StringIO(stdin or "")), \
+                mock.patch.dict(ra_common.trace.TRACE, clear=True):
             code = self.rt.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
@@ -238,7 +309,7 @@ class OwnerCommandTest(RaRoutesBase):
         code, res = self.apply(body["routes_approval"])
         self.assertEqual(code, 0, res)
         self.assertEqual(res["text"].splitlines()[:3], ["🧭 Routing set", "Work: Fresh email turns",
-                                                        "Runs on: deepseek (main)"])
+                                                        "Runs on: deepseek"])
         st = os.stat(self.rt.ROUTES_FILE)
         self.assertEqual(oct(stat.S_IMODE(st.st_mode)), "0o644")
         self.assertEqual(oct(stat.S_IMODE(os.stat(self.rt.ROUTES_DIR).st_mode)), "0o755")
@@ -263,6 +334,27 @@ class OwnerCommandTest(RaRoutesBase):
         self.assertIn(("reset", "done", "owner"), events)
         self.assertEqual(root_actions()[-1]["action"], "routes.reset")
 
+    def test_chain_and_exact_alias_commands(self):
+        self.assertFalse(self.command("/routes set chain deepseek-pro deepseek-pro")[0])
+        self.assertFalse(self.command("/routes set chain deepseek-pro", user="99")[0])
+        for command in ("/routes set chain claude-alt deepseek-pro codex-main", "/routes set email deepseek pro"):
+            (body,), _ = self.command(command)
+            code, res = self.apply(body["routes_approval"])
+            self.assertEqual(code, 0, res)
+        state = self.rt.load_rules()
+        self.assertEqual(state["chain"], ["claude-alt", "deepseek-pro", "codex-main"])
+        self.assertEqual(state["rules"]["email"]["ref"], "deepseek-pro")
+        self.assertIn("Fresh email turns: DeepSeek Pro · rank 2 · ready",
+                      job_routes.status_lines(state=state, check_login=False))
+        for command, value in (("/routes set chain empty", []), ("/routes reset chain", None)):
+            (body,), _ = self.command(command)
+            self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+            self.assertEqual(self.rt.load_rules().get("chain"), value)
+        (body,), _ = self.command("/routes set task deepseek work")
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual(code, 3)
+        self.assertIn("no selectable account", res["text"])
+
     def test_replay_order_signature_and_support_are_checked(self):
         (old,), _ = self.command("/routes set email deepseek")
         (new,), _ = self.command("/routes set email claude")
@@ -284,7 +376,7 @@ class OwnerCommandTest(RaRoutesBase):
         code, res = self.apply(dev["routes_approval"])
         self.assertEqual(code, 3)
         self.assertIn("deepseek doesn't run dev jobs", res["text"])
-        self.assertEqual(self.rules()["email"]["agent"], "claude")
+        self.assertEqual(self.rules()["email"]["ref"], "claude-main")
         self.assertNotIn("dev", self.rules())
 
     def test_lambda_only_the_owner_and_valid_commands(self):
@@ -341,7 +433,7 @@ class ProposalTest(RaRoutesBase):
         self.assertEqual(self.rules(), {}, "nothing changes before the tap")
         text = self.shown[-1]["text"]
         self.assertTrue(text.startswith("🧭 Change job routing? (request "), text)
-        self.assertIn("Work: Fresh email turns\nNow: default\nNew: deepseek (main) · strict", text)
+        self.assertIn("Work: Fresh email turns\nNow: default\nNew: deepseek", text)
         self.assertTrue(text.endswith("Nothing changes until you tap Approve."))
         self.assertEqual([b["text"] for b in self.shown[-1]["reply_markup"]["inline_keyboard"][0]],
                          ["Approve", "Discard"])
@@ -371,10 +463,31 @@ class ProposalTest(RaRoutesBase):
         os.makedirs(self.rt.ROUTES_DIR, mode=0o755, exist_ok=True)
         self.rt.save_rules({"changed": 1, "rules": {"task": {"agent": "codex", "account": "alt", "changed": 1}}})
         self.run_it("propose", "task", "--reset")
-        self.assertIn("Now: codex (alt) · strict\nNew: default (as before, with its fallback)", self.shown[-1]["text"])
+        self.assertIn("Now: codex (alt)\nNew: default", self.shown[-1]["text"])
         [body] = self.tap()
         self.assertEqual(self.apply(body["routes_approval"])[0], 0)
         self.assertEqual(self.rules(), {})
+
+    def test_chain_preview_approve_and_stale_before_order(self):
+        self.rt.save_rules({"changed": 0, "rules": {}, "chain": ["codex-alt", "claude-main"]})
+        code, _, _ = self.run_it("propose", "chain", "deepseek-pro", "codex-alt")
+        self.assertEqual(code, 0)
+        self.assertIn("Now: 1. codex (alt) → 2. claude (main)\nNew: 1. DeepSeek Pro → 2. codex (alt)",
+                      self.shown[-1]["text"])
+        self.assertEqual(self.rt.load_rules()["chain"], ["codex-alt", "claude-main"])
+        [body] = self.tap()
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rt.load_rules()["chain"], ["deepseek-pro", "codex-alt"])
+
+        self.assertEqual(self.run_it("propose", "chain", "--reset")[0], 0)
+        self.rt.save_rules({"changed": 1, "rules": {}, "chain": []})
+        [body] = self.tap()
+        code, res = self.apply(body["routes_approval"])
+        self.assertEqual(code, 3)
+        self.assertIn("chain changed", res["text"])
+        self.assertEqual(self.rt.load_rules()["chain"], [])
+        self.kind = "mail"
+        self.assertEqual(self.run_it("propose", "chain", "deepseek-pro")[0], 3)
 
     def test_untrusted_turns_cant_even_propose(self):
         for kind in ("mail", "peer_mail", "task", "followup", "jobfail"):
@@ -405,7 +518,8 @@ class ProposalTest(RaRoutesBase):
     def test_list(self):
         code, out, _ = self.run_it("list")
         self.assertEqual(code, 0)
-        self.assertEqual(out.splitlines(), ["🧭 Job routing", "Fresh email turns: default", "Scheduled tasks: default",
+        self.assertEqual(out.splitlines(), ["🧭 Job routing", "Global chain: unset (legacy routing)",
+                                            "Fresh email turns: default", "Scheduled tasks: default",
                                             "Follow-ups: default", "New dev jobs: default"])
 
 
@@ -433,7 +547,7 @@ class RelayTest(unittest.TestCase):
         with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, root=None: agent == "deepseek"):
             email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         lines = tg.texts()[-1].splitlines()
-        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: deepseek (main) · strict · ready",
+        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: DeepSeek Flash · strict · ready",
                                      "Scheduled tasks: default", "Follow-ups: default",
                                      "New dev jobs: codex (alt) · strict · ⚠️ codex isn't available on this host"])
         pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")
