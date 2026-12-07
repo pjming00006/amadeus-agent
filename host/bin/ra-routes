@@ -221,18 +221,14 @@ def routing_registry():
 
 
 def route_target(value):
-    if agent_profiles.PROFILE_ID.fullmatch(value):
-        target = routing_registry().get(profile_ref(value))
-        if target is None:
-            raise Refused("This profile is retired or unknown.")
+    ref = destinations.Ref(value)
+    profile = agent_profiles.PROFILE_ID.fullmatch(value)
+    if profile or value in agent_profiles.LOCAL_DESTINATION_IDS.values():
+        target = destinations.resolve(ref, routing_registry())
+        if not target:
+            raise Refused("This profile is retired or unknown." if profile else "This destination is unavailable.")
         return target
-    return None
-
-
-def profile_ref(value):
-    from ra_common.destinations import Ref
-
-    return Ref(value)
+    return destinations.resolve(ref)
 
 
 def check_change(op, kind, agent, account):
@@ -255,13 +251,16 @@ def check_change(op, kind, agent, account):
         if kind == "dev":
             raise Refused("Saved profiles are unavailable for dev jobs.")
         profile_modules()
-    dest = route_target(agent) or destinations.resolve(destinations.Ref(agent))
+    dest = route_target(agent)
+    if kind == "dev" and dest and dest.agent == "local" and dest.alias:
+        raise Refused("Model aliases aren't supported for dev jobs.")
     if dest and account and not (agent == dest.agent and dest.account is None and account == routes.DEFAULT_ACCOUNT):
         raise Refused("a destination ID includes its own account binding")
     provider, binding = (dest.agent, dest.binding) if dest else (agent, account or routes.DEFAULT_ACCOUNT)
     problem = routes.support_problem(kind, provider, binding, provider_text(provider))
     if problem:
         raise Refused(f"can't route {kind} to {dest.label if dest else routes.label(provider, binding)}: {problem}")
+    return dest
 
 
 def split_chain(argument):
@@ -271,8 +270,8 @@ def split_chain(argument):
         raise Refused(str(e)) from None
 
 
-def new_rule(agent, account):
-    dest = route_target(agent) or destinations.resolve(destinations.Ref(agent))
+def new_rule(agent, account, dest=None):
+    dest = dest or destinations.resolve(destinations.Ref(agent))
     if not dest:
         dest = destinations.find(agent, account or routes.DEFAULT_ACCOUNT)
     return {"ref": dest.ref.id} if dest else {"agent": agent, "account": account or routes.DEFAULT_ACCOUNT}
@@ -285,7 +284,7 @@ def status_lines(state):
 
 def apply_change(op, kind, agent, account, at, by, via):
     """Apply the already authorized change with the lock held."""
-    check_change(op, kind, agent, account)
+    dest = check_change(op, kind, agent, account)
     state = load_rules()
     if kind == destinations.CHAIN:
         if op == "set":
@@ -294,10 +293,9 @@ def apply_change(op, kind, agent, account, at, by, via):
             state.pop("chain", None)
         target = routes.chain_text(state.get("chain"))
     elif op == "set":
-        rule = new_rule(agent, account)
+        rule = new_rule(agent, account, dest)
         state["rules"][kind] = dict(rule, changed=int(at), by=by, via=via)
-        profile = route_target(agent)
-        target = profile.label if profile else routes.rule_text(rule)
+        target = dest.label if dest else routes.rule_text(rule)
     else:
         for k in (routes.KINDS if kind == "all" else (kind,)):
             state["rules"].pop(k, None)
@@ -566,7 +564,9 @@ def render_preview(meta, h):
             if meta["op"] == "set":
                 extra.append("Strict: if it can't run there, it fails visibly; no other agent or account.")
         elif meta["op"] == "set":
-            new = meta.get("profile_route_label") or routes.rule_text(new_rule(meta["agent"], meta["account"]))
+            # Older previews used the built-in labels. New extended destinations freeze their label.
+            new = (meta.get("profile_route_label") or meta.get("route_label")
+                   or routes.rule_text(new_rule(meta["agent"], meta["account"])))
         else:
             new = "default"
     return "\n".join([
@@ -590,8 +590,7 @@ def propose(op, kind, agent, account, now, profile_args=()):
     trace("routes.propose", kind=kind if kind in (*routes.KINDS, "all", destinations.CHAIN, "profile") else None,
           op=op)
     proposal_refusal()
-    if kind != "profile":
-        check_change(op, kind, agent, account)
+    dest = check_change(op, kind, agent, account) if kind != "profile" else None
     if kind == "all":
         raise Refused("propose one kind at a time")
     chat = approval.request_chat()
@@ -611,6 +610,8 @@ def propose(op, kind, agent, account, now, profile_args=()):
                 profile = agent_profiles.active(load_profiles(), agent)
                 login = f" ({profile.agent} · {profile.account})" if profile.account else ""
                 change["profile_route_label"] = f"{profile.name}{login} · {profile.id}"
+            elif dest and dest.ref not in destinations.BUILTINS:
+                change["route_label"] = dest.label
         approval.take_slot(path("proposed.json"), STATE_DIR, now, MAX_PER_DAY, "routing proposals")
         rid = secrets.token_hex(6)
         meta = {"v": 2, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
@@ -806,7 +807,7 @@ def run(argv, stdin=None):
         else:
             raise Refused(USAGE)
         work = routes.LABELS[meta["kind"]]
-        if target := meta.get("profile_route_label"):
+        if target := meta.get("profile_route_label") or meta.get("route_label"):
             work = f"{work} → {target}"
         print(f"NOT changed yet: request {rid} ({work}) waits for Approve in Telegram.")
         return 0

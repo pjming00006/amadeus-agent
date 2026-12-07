@@ -150,8 +150,13 @@ class AgentProfilesTest(routing.RaRoutesBase):
             id_ = self.set_profile("create", "local-deepseek-pro", "Research")
         target = self.rt.load_profiles()[id_]
         self.assertEqual((target.agent, target.account, target.alias), ("local", None, "deepseek-pro"))
-        changed = agent_profiles.builtins(DESTINATIONS, 'CHAT_MODELS="pro=deepseek-pro-v2"')
+        from chat import chat_selection
+
+        provider = 'CHAT_MODELS="pro=not=an-alias pro=deepseek-pro-v2 pro=deepseek-pro-v3"'
+        changed = agent_profiles.builtins(DESTINATIONS, provider)
         self.assertEqual(changed[Ref("local-deepseek-pro")].alias, "deepseek-pro-v2")
+        with mock.patch.object(chat_selection.accounts, "provider_text", return_value=provider):
+            self.assertEqual(chat_selection.models_of("local"), {"pro": "deepseek-pro-v2"})
 
     def test_invalid_names_bindings_and_files(self):
         for ref, name, settings in (("deepseek-alt", "Pro", "{}"), ("deepseek-pro", "New\nName", "{}"),

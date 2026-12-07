@@ -177,14 +177,17 @@ def run_routes_status(tg, body, agents=None):
     trace_id = tracing.new_trace_id()
     try:
         state = job_routes.load()
-        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state)
         profiles_unreadable = False
         try:
             profiles = named_profiles.load()
-            lines += named_profiles.route_status(profiles, state)
         except Failed:
-            lines.append("⚠️ Saved profiles are unreadable.")
+            profiles = {}
             profiles_unreadable = True
+        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state,
+                                        registry=named_profiles.registry(profiles))
+        lines += named_profiles.route_status(profiles, state)
+        if profiles_unreadable:
+            lines.append("⚠️ Saved profiles are unreadable.")
         text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND DESTINATION",
                       "Set order: /routes set chain ID …", "Reset order: /routes reset chain")
         chain = state.get("chain")

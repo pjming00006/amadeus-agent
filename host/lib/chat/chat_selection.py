@@ -35,12 +35,10 @@ import accounts  # same directory
 import host_config  # same directory
 import job_routes
 from chat import capability_card, telegram_files
+from ra_common.destinations import chat_models
 
 NEW_USAGE = "Usage: /new [agent [model]] [main|alt] [message], e.g. /new claude work, /new deepseek pro"
-MODELS_RE = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]*)"\s*$', re.M)
 MODEL_SETTING_RE = re.compile(r"^CHAT_MODEL_SETTING=([A-Za-z0-9_]+)\s*$", re.M)
-WORD_RE = re.compile(r"[a-z0-9]+")
-ALIAS_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 class UnsupportedAccount(ValueError):
@@ -51,13 +49,7 @@ class UnsupportedAccount(ValueError):
 
 def models_of(agent, root=None):
     """{word: alias} the agent offers per conversation (its CHAT_MODELS line, in order; {} without one)."""
-    m = MODELS_RE.search(accounts.provider_text(agent, root or accounts.RA_ROOT))
-    out = {}
-    for pair in (m.group(1).split() if m else ()):
-        word, _, alias = pair.partition("=")
-        if WORD_RE.fullmatch(word) and ALIAS_RE.fullmatch(alias) and word not in out:
-            out[word] = alias
-    return out
+    return chat_models(accounts.provider_text(agent, root or accounts.RA_ROOT))
 
 
 def default_model(agent, root=None, cfg=None):

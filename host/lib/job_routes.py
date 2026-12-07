@@ -302,7 +302,7 @@ def ui_chain():
         return None
 
 
-def status_lines(agents=None, check_login=True, state=None, root=None):
+def status_lines(agents=None, check_login=True, state=None, root=None, registry=None):
     """Report the start of each route and static eligibility of ranked choices."""
     import host_config
 
@@ -310,21 +310,24 @@ def status_lines(agents=None, check_login=True, state=None, root=None):
     chain = state.get("chain")
     out = []
     for kind in KINDS:
-        candidates = plan(kind, host_config.default_agent(), state=state, root=root)
+        candidates = plan(kind, host_config.default_agent(), state=state, root=root, registry=registry)
         sel = candidates[0]
         if chain is None and not sel.rule:
             out.append(f"{LABELS[kind]}: default")
             continue
-        why = problem(sel, agents, check_login, root)
+        if kind == "dev" and sel.destination and sel.destination.ref not in destinations.BUILTINS:
+            why = "destination is unavailable for dev jobs"
+        else:
+            why = problem(sel, agents, check_login, root)
         rank = f" · rank {chain.index(sel.candidate.id) + 1}" if chain and sel.candidate.id in chain else (
             " · off-list" if chain is not None and sel.rule else "")
         mode = " · strict" if chain is None else rank
         out.append(f"{LABELS[kind]}: {sel.label()}{mode} · " + (f"⚠️ {why}" if why else "ready"))
-    out.append(f"Global chain: {routes.chain_text(chain)}")
+    out.append(f"Global chain: {routes.chain_text(chain, registry)}")
     for id_ in chain or ():
-        dest = destinations.resolve(destinations.Ref(id_))
+        dest = destinations.resolve(destinations.Ref(id_), registry)
         if not dest:
             out.append(f"⚠️ {id_}: destination isn't registered")
-        elif not dev_capable(dest.agent, root):
+        elif dest.ref not in destinations.BUILTINS or not dev_capable(dest.agent, root):
             out.append(f"⚠️ {dest.label}: unavailable for dev jobs")
     return out
