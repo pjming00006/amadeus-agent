@@ -532,6 +532,20 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.bridge.marker, {})
         self.assertEqual(self.tg.sent, [])
 
+    def test_unmerged_close_is_saved_before_ack_and_rescan(self):
+        body = {"command": "pr_rescan", "repo": "owner/repo", "trace_id": "t_0000000000000001",
+                "unmerged_close": {"number": 7, "at": 1796605200}}
+        with mock.patch.object(pr_sync, "record_webhook_close", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.dispatch(body)
+        self.assertEqual(self.sqs.deleted, [])
+        with mock.patch.object(pr_sync, "record_webhook_close") as record, \
+                mock.patch.object(pr_sync, "request_rescan") as scan:
+            self.dispatch(body)
+        record.assert_called_once_with(body["repo"], body["unmerged_close"], body["trace_id"])
+        scan.assert_called_once()
+        self.assertEqual(self.sqs.deleted, ["h-m1"])
+
     def test_sync_tap_reaches_the_bridge_and_runs_on_a_thread(self):
         """The bug this fixes: sync_pr wasn't among the bridge's button commands, so the tap was dropped."""
         with mock.patch.object(pr_sync, "tap", lambda token, chat: f"🛠 Sync job queued\n{token} {chat}"):

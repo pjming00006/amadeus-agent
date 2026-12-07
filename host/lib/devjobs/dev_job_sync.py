@@ -215,9 +215,16 @@ class SyncSteps:
     def ensure_synced(self, rnd):
         """Before review round `rnd`: a sync turn when the branch conflicts with the fresh base. -> the
         sync (sync_turn) or None."""
-        self.lease_check("sync")
-        conflicts = self.refresh_conflicts()
+        conflicts = self.sync_conflicts()
         return self.sync_turn(conflicts, rnd) if conflicts else None
+
+    def sync_conflicts(self):
+        # A validated merge awaiting publication must still be reviewed after a restart.
+        pending = getattr(self, "pending_sync", None)
+        if pending and not getattr(self, "resync_on_resume", False):
+            return pending["files"]
+        self.lease_check("sync")
+        return self.refresh_conflicts()
 
     def sync_turn(self, conflicts, rnd):
         """A fresh dev session merges the fresh base in, then the runner's repo check (module docstring). ->
@@ -225,6 +232,16 @@ class SyncSteps:
         merge or the check still fails after the fix turn. Until the check has passed, any way out (NeedsAttention,
         a usage limit or timeout in either turn or check run, a provider error, a cancel) resets the branch to
         before the sync turn, so neither salvage nor a later --continue can push an unchecked merge."""
+        if not getattr(self, "pending_sync", None):
+            self.pending_sync = self.prepare_sync(conflicts, rnd)
+        sync = self.pending_sync
+        self.lease_check("sync", resync=False)
+        self.push_branch(self.dev_dir, self.branch, "sync")
+        self.pr_comment(self.pr_number, synced_comment(self.job, self.base, sync["files"], sync["merge"]), stage="sync")
+        self.pending_sync = None
+        return sync
+
+    def prepare_sync(self, conflicts, rnd):
         job = self.job
         before = self._git(self.dev_dir, "rev-parse", "HEAD")
         self.tell(f"merging {self.base}", ("Branch", self.branch), ("Conflicts", files_line(conflicts)),
@@ -264,9 +281,6 @@ class SyncSteps:
                 self._git(self.dev_dir, "reset", "--quiet", "--hard", before, check=False)
                 self.note(f"reset {self.branch} to {before[:7]} (before the sync turn): a merge that hasn't passed "
                           "the repo check is never pushed")
-        self.lease_check("sync", resync=False)
-        self.push_branch(self.dev_dir, self.branch, "sync")
-        self.pr_comment(self.pr_number, synced_comment(job, self.base, conflicts, merge), stage="sync")
         return {"merge": merge, "files": conflicts, "reply": reply or "", "check": check}
 
     def merge_left_clean(self, conflicts, who, reply=None):
@@ -381,8 +395,7 @@ class SyncSteps:
     def final_check(self):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module
         docstring). -> True when it had to sync again; NeedsAttention when it can't be made clean."""
-        self.lease_check("sync")
-        conflicts = self.refresh_conflicts()
+        conflicts = self.sync_conflicts()
         if not conflicts:
             return False
         self.note(f"final check: {self.base} moved; conflicts in {', '.join(conflicts)}")
@@ -400,8 +413,7 @@ class SyncSteps:
         """A sync job (module docstring). -> ("approve", review) after a sync, ("clean", None) when the
         branch already merges cleanly."""
         self.update(round=1)
-        self.lease_check("sync")
-        conflicts = self.refresh_conflicts()
+        conflicts = self.sync_conflicts()
         if not conflicts:
             self.note(f"the branch already merges cleanly into {self.base_ref}; nothing to sync")
             return "clean", None
@@ -412,6 +424,10 @@ class SyncSteps:
         if result["verdict"] != "approve":
             raise NeedsAttention("the reviewer has findings on the merge resolution", conflicts,
                                  format_findings(result)[:1500])
+        return self.complete_sync_job(result)
+
+    def complete_sync_job(self, result):
+        self.resume_step = ("sync_final", result)
         self.final_check()
         return "approve", result
 

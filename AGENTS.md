@@ -239,6 +239,7 @@ host/bin/agent-dev          queue background dev ⇄ review jobs (PR per job; --
                             RA_REPLY_TEXTS) or one re-ask (lib/prompts/review-verdict.md), the PR review comment;
                             lib/devjobs/job_queue.py: queue_job (root signs every new job, `ra-turn sign job`) and
                             root_checked (the runner runs only jobs root checks, `ra-turn check job`, once each);
+                            lib/devjobs/dev_job_steps.py: publish and review stages, with checkpoints for PR waits;
                             lib/devjobs/dev_job_worker.py: the worker loop (one thread per job, restart after a
                             deploy once no job runs);
                             lib/devjobs/dev_job_leases.py: parallel jobs (agent_settings.dev_jobs_parallel, default

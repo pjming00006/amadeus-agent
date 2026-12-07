@@ -420,6 +420,8 @@ class Controls:
         """An emoji reaction (kept for the next turn, lib/chat/chat_reactions.py), an owner decision the Lambda
         pushed (lib/chat/chat_decisions.py receive) or a GitHub webhook rescan (lib/devjobs/pr_sync.py): never
         a turn, a reply or owner activity."""
+        if body.get("command") == "pr_rescan" and body.get("unmerged_close"):
+            pr_sync.record_webhook_close(body.get("repo"), body["unmerged_close"], body.get("trace_id"))
         self.delete(receipt)
         if "reaction" in body:
             return chat_reactions.receive(self, body, self.tb.save_state)

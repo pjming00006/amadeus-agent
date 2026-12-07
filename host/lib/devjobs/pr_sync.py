@@ -253,20 +253,25 @@ def refresh_job_prs(repo, gh, trace_id, *, required=None):
     state = dev_job_gates.load()
     keys = (dev_job_gates.tracked_prs(dev_jobs().list_jobs(), state) if required is None
             else {key for key in required if dev_job_gates.pr_status(state, key) != "merged"})
-    statuses = {}
+    statuses, closures = {}, {}
     observed = time.time()
     for name, number in sorted(keys):
         if name != repo:
             continue
         try:
             pr = gh.get_pr(number)
+            status = dev_job_gates.github_status(pr)
+            if status == "merged":
+                # A bridge-start scan can beat a close event still in SQS. Check the PR's history
+                # before a merge can unblock dependents.
+                closures[number] = gh.unmerged_closure_times(number)
         except Exception as e:  # noqa: BLE001
             log(f"job PR check for {repo} #{number}: {e!r}")
             tracing.write_action("pr_sync", "pr_sync.job_pr", "error", "github_error", trace_id, pr=number)
             continue
-        if status := dev_job_gates.github_status(pr):
+        if status:
             statuses[number] = status
-    dev_job_gates.record_pr_states(repo, statuses, observed, trace_id)
+    dev_job_gates.record_pr_states(repo, statuses, observed, trace_id, closures=closures)
 
 
 def refresh_dependencies(ids, trace_id):
@@ -437,6 +442,13 @@ def local_repo(full_name):
         except Exception:  # noqa: BLE001,S112  (not a GitHub clone)
             continue
     return None
+
+
+def record_webhook_close(full_name, closure, trace_id):
+    """Persist the verified event before the bridge acknowledges it or coalesces the rescan."""
+    repo = local_repo(full_name)
+    if repo:
+        dev_job_gates.record_unmerged_close(repo, closure["number"], closure["at"], trace_id)
 
 
 def request_rescan(full_name, tg, chat_id, trace_id=None):

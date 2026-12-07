@@ -149,6 +149,12 @@ def check_job(job, run=None, trace_id=None):
     return (True, None, False) if problem is None else (None, problem, refused)
 
 
+def job_checkpoint(action, job_id, digest, trace_id=None):
+    """Authorize a parked checkpoint or consume that authorization before resuming."""
+    _, problem, _ = _root([action, "job"], {"id": job_id, "digest": digest}, trace_id=trace_id)
+    return problem
+
+
 def verify_job(job, run=None, trace_id=None):
     """Root's own copy of failed job `job` (what it signed) when the record's Retry fields still match it.
     -> (dict, problem, refused)."""

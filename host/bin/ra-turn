@@ -19,6 +19,8 @@ only what that turn may ask for (ra_common/signed.py).
                                  signed, else refused (3). Only checks: the job's run-once id isn't touched
   sudo ra-turn check job         the dev-job runner (remote-agent-jobs.service only), before it runs a job (JSON on
                                  stdin): its stamp is valid and its id never ran; exit 0, else refused (3)
+  sudo ra-turn park job          the dev-job worker saves the digest of a parked job it already started
+  sudo ra-turn resume job        the dev-job worker verifies and consumes that checkpoint digest
 
 The record (/run/remote-agent/turns/<pid>-<start>.json, root:root 0644) lasts exactly as long as that
 process: there is no verb to end or change it. Only the chat bridge records (begin: the sudo caller is
@@ -114,7 +116,8 @@ CHECKED_FILE = os.path.join(SECRETS_DIR, "dev-jobs-checked.json")
 CHECKED_LOCK = os.path.join(SECRETS_DIR, "dev-jobs-checked.lock")
 KEPT_DIR = os.path.join(SECRETS_DIR, "dev-jobs-signed")  # root's copy of every job it signed (verify job)
 KEPT_MAX_AGE = signed.JOB_MAX_AGE + 86400
-JOBS_CGROUP = "/system.slice/remote-agent-jobs.service"  # agentctl's JOBS_UNIT
+JOBS_UNIT = "remote-agent-jobs.service"
+JOBS_CGROUP = f"/system.slice/{JOBS_UNIT}"  # agentctl's JOBS_UNIT
 
 
 def load_key():
@@ -220,6 +223,30 @@ def cmd_check_job(stdin, now):
     return 0
 
 
+def cmd_job_checkpoint(action, stdin):
+    trace.trace(f"turn.{action}_job")
+    if turn.sudo_caller() != turn.unit_main_pid(JOBS_UNIT):
+        raise Refused("only the dev-job worker can park or resume a job")
+    request = read_stdin(stdin)
+    jid, digest = job_id_of(request), request.get("digest")
+    trace.trace(job=jid)
+    if jid == "other" or not isinstance(digest, str) or not signed.HEX64(digest):
+        raise Refused("invalid job checkpoint")
+    directory = os.path.join(SECRETS_DIR, "dev-jobs-parked")
+    path = os.path.join(directory, jid)
+    with approval.Lock(CHECKED_LOCK):
+        if jid not in checked_jobs():
+            raise Refused("the job was never checked")
+        if action == "park":
+            files.ensure_dir(directory)
+            files.write_private(path, digest)
+        else:
+            if not os.path.lexists(path) or files.read_private(path, directory, text=True) != digest:
+                raise Refused("the paused job checkpoint is missing or changed")
+            os.unlink(path)
+    return 0
+
+
 def run(argv, stdin=None, now=None):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(USAGE)
@@ -234,7 +261,7 @@ def run(argv, stdin=None, now=None):
         print(turn.kind_of(pid) or "none")
         return 0
     ok = (cmd == "begin" and len(args) in (2, 3)) or (cmd == "sign" and args in (["task"], ["job"])) or \
-        (cmd in ("check", "verify") and args == ["job"])
+        (cmd in ("check", "verify", "park", "resume") and args == ["job"])
     if not ok:
         print(USAGE, file=sys.stderr)
         return 2
@@ -248,6 +275,8 @@ def run(argv, stdin=None, now=None):
         return cmd_check_job(stdin, now)
     if cmd == "verify":
         return cmd_verify_job(stdin, now)
+    if cmd in ("park", "resume"):
+        return cmd_job_checkpoint(cmd, stdin)
     trace.trace("turn.begin", kind=args[0] if args[0] in turn.KINDS else None)
     ids = files.sudo_ids(whose="whose process this is")
     caller = ids[0] if ids else 0
@@ -260,6 +289,7 @@ def run(argv, stdin=None, now=None):
 # A refusal -> one activity event (source, action) for the owner's log: an attempt the turn wasn't allowed.
 REFUSAL_EVENTS = {"turn.sign_task": ("task", "sign"), "turn.sign_job": ("job", "queue"),
                   "turn.check_job": ("job", "run"), "turn.verify_job": ("job", "retry"),
+                  "turn.park_job": ("job", "run"), "turn.resume_job": ("job", "run"),
                   "turn.begin": ("chat", "turn")}
 REFUSAL_ACTORS = {"run": "system", "retry": "owner"}  # else the agent asked
 

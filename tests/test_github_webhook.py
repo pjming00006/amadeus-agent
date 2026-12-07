@@ -222,6 +222,20 @@ class WebhookTest(unittest.TestCase):
         self.post(push())
         self.assertEqual(len(self.sent), 3)
 
+    def test_unmerged_close_is_delivered_during_coalesced_close_and_reopen(self):
+        self.post(push())
+        closure = pull("closed")
+        closure["pull_request"].update(merged=False, closed_at="2026-12-07T01:00:00Z")
+        self.assertEqual(self.post(closure, event="pull_request")["body"], "queued")
+        self.assertEqual(self.post(pull("reopened"), event="pull_request")["body"], "coalesced")
+        closure["pull_request"]["merged"] = True
+        self.assertEqual(self.post(closure, event="pull_request")["body"], "coalesced")
+        delayed, immediate = self.sent
+        self.assertEqual((delayed["DelaySeconds"], immediate["DelaySeconds"]), (self.gw.DELAY, 0))
+        self.assertEqual(json.loads(immediate["MessageBody"])["unmerged_close"], {"number": 7, "at": 1796605200})
+        self.assertEqual(self.records[-3][2], "started")
+        self.assertEqual(self.started, [])
+
     def test_a_refused_queue_is_failed_and_not_coalesced(self):
         def broken(**kw):
             raise OSError("SQS down")

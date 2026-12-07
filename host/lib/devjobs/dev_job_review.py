@@ -89,8 +89,12 @@ class ReviewSteps:
         else:
             key = gates.pr_key(self.job)
             status = gates.github_status(pr)
-            if key and (status in ("merged", "closed")
-                        or (status == "open" and gates.pr_status(gates.load(), key) == "closed")):
+            if key and status == "merged":
+                # The existing rescan handles merge history before unblocking dependencies.
+                # A PR lookup here only verifies whether the runner can still publish a review.
+                from devjobs import pr_sync
+                pr_sync.refresh_job_prs(key[0], self.gh, self.job["trace_id"], required={key})
+            elif key and (status == "closed" or (status == "open" and gates.pr_status(gates.load(), key) == "closed")):
                 gates.record_pr_states(key[0], {number: status}, observed, self.job["trace_id"])
             if pr.get("state") != "open":
                 reason = "pr_closed"

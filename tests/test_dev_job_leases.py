@@ -517,25 +517,26 @@ class WorkerTest(JobsDirTest):
             self.assertNotIn("waiting", saved)
         self.assertEqual(dev_jobs.active_ids(), [])
 
-    def test_worker_draining_for_deploy_can_start_a_parked_jobs_resolver(self):
+    def test_worker_draining_for_deploy_can_exit_while_a_job_is_parked(self):
         dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"]))
         dev_jobs.save_job(job("park01", scope=["docs/**"]))
-        dev_jobs.save_job(job("end001", repo="other"))
 
         def steps(n, threads):
-            if n == 1:
-                parked = threads["park01"].job
-                parked["waiting"] = {"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}}
-                dev_jobs.save_job(parked)
-                self.finish("end001")
-                dev_jobs.save_job(job("sync01", sync=True, scope=["tests/**"]))
-                dev_jobs.save_job(job("cont01", continues={"pr": 193}))
-            else:
+            if n > 1:
                 raise Stop
+            thread = threads["park01"]
+            thread.job["waiting"] = {"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}}
+            thread.job["checkpoint"] = {"step": ["initial"]}
+            dev_jobs.save_job(thread.job)
+            leases.unmark_active(dev_jobs.JOBS_DIR, "park01")
+            thread.done = True
+            dev_jobs.save_job(job("cont01", continues={"pr": 193}))
 
-        _, threads = self.run_main(steps, hashes=["old", "new"])
-        self.assertIn("cont01", threads)
-        self.assertNotIn("sync01", threads)
+        result, threads = self.run_main(steps, hashes=["old", "new"])
+        self.assertEqual(result, 0)
+        self.assertIn("checkpoint", dev_jobs.load_job("park01"))
+        self.assertNotIn("cont01", threads)
+        self.assertFalse(dev_jobs.active_ids())
 
 
 class RunJobLeaseTest(JobsDirTest):
@@ -591,7 +592,7 @@ class PRGateTest(JobsDirTest):
                 self.assertEqual(ids(self.startable()[0]), ["free01"])
                 self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.jobs_summary())
                 self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.describe(dev_jobs.load_job("next01")))
-                gh = mock.Mock()
+                gh = mock.Mock(unmerged_closure_times=mock.Mock(return_value=[]))
                 gh.get_pr.return_value = {"state": "closed", "merged": merged}
                 pr_sync.refresh_job_prs("ra", gh, "t_12345678")
                 self.assertEqual(set(ids(self.startable()[0])), {"free01", "next01"})
@@ -641,6 +642,62 @@ class PRGateTest(JobsDirTest):
                 self.assertEqual(steps[-1]["pr"]["pr_number"], 193)
                 self.assertEqual(runner.job["lease"], ["docs/**", "src/x.py"])
                 self.assertEqual(runner.told, ["paused", "resumed"])
+
+    def test_widening_into_a_parked_lease_waits_on_its_pr(self):
+        holder = job("hold01", "done", pr_number=193, verdict="changes", lease=["src/**"])
+        parked = job("park01", "running", lease=["docs/**"], checkpoint={"step": ["initial"]},
+                     waiting={"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}})
+        runner = FakeLeaseRunner(job("run001", "running", lease=["tests/**"]),
+                                 {j["id"]: j for j in (holder, parked)}, ["docs/file.md"])
+        waiting_for, _ = runner._decide("push")
+        self.assertEqual(waiting_for, "park01")
+        self.assertEqual(runner.job["waiting"]["pr"]["pr_number"], 193)
+        holder["verdict"] = "approve"
+        self.assertEqual(runner._decide("push"), (None, ""))
+        self.assertEqual(runner.job["lease"], ["tests/**", "docs/file.md"])
+
+    def test_continuation_ignores_conflict_and_stale_pause_from_parked_job(self):
+        holder = job("hold01", "done", pr_number=193, verdict="changes", lease=["src/**"])
+        parked = job("park01", "running", branch="agent/parked", lease=["docs/**"],
+                     waiting={"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}})
+        continuation = job("cont01", "running", branch="agent/continued", continues={"pr": 193}, lease=["src/**"])
+        for record in (holder, parked, continuation):
+            dev_jobs.save_job(record)
+        with mock.patch.object(dev_jobs, "merge_conflicts", return_value=["src/x"]) as conflicts:
+            dev_jobs.early_check()
+        conflicts.assert_not_called()
+        leases.request_pause("cont01", "park01", "early_conflict")
+        runner = FakeLeaseRunner(continuation, {j["id"]: j for j in (holder, parked)}, ["src/x"])
+        with mock.patch.object(leases.time, "sleep", side_effect=AssertionError("continuation cannot wait")):
+            self.assertFalse(runner.lease_check("push"))
+        self.assertIsNone(leases.take_pause("cont01"))
+
+    def test_merge_scan_checks_history_before_unblocking(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-06T01:00:00Z"))
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "closed", "merged": True}
+        gh.unmerged_closure_times.return_value = ["2026-12-05T01:00:00Z"]
+        pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(ids(self.startable()[0]), ["later1"])
+        self.assertEqual(self.startable()[1]["second"], "Blocked: first1 (#193 closed without merging)")
+
+    def test_delayed_close_blocks_only_dependencies_queued_at_closure(self):
+        from datetime import datetime, timezone
+
+        when = datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp()
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-06T01:00:00Z"))
+        dev_job_gates.record_pr_states("ra", {193: "open"}, when + 10, None)
+        with mock.patch.object(pr_sync, "local_repo", return_value="ra"):
+            pr_sync.record_webhook_close("owner/repo", {"number": 193, "at": when}, "t_12345678")
+        self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), ("ra", 193)), "open")
+        dev_job_gates.record_pr_states("ra", {193: "merged"}, when + 20, None)
+        starts, waits = self.startable()
+        self.assertEqual(ids(starts), ["later1"])
+        self.assertEqual(waits["second"], "Blocked: first1 (#193 closed without merging)")
 
     def test_gate_state_is_outside_queue_glob(self):
         dev_job_gates.record_pr_states("ra", {193: "merged"}, 1, "t_12345678")
@@ -696,7 +753,7 @@ class PRGateTest(JobsDirTest):
         dep = job("second", after=["first1", "first2"])
         dev_jobs.save_job(dep)
         self.assertIn("Waits: after first1 (#193 not merged)", dev_jobs.describe(dep))
-        gh = mock.Mock()
+        gh = mock.Mock(unmerged_closure_times=mock.Mock(return_value=[]))
         gh.get_pr.return_value = {"state": "closed", "merged": True}
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
         self.assertEqual(self.startable()[1]["second"], "after first2 (#193 not merged)")
@@ -713,7 +770,7 @@ class PRGateTest(JobsDirTest):
     def test_dependency_starts_after_merge(self):
         dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
         dev_jobs.save_job(job("second", after=["first1"]))
-        gh = mock.Mock()
+        gh = mock.Mock(unmerged_closure_times=mock.Mock(return_value=[]))
         gh.get_pr.return_value = {"state": "closed", "merged": True}
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["second"])
