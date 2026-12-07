@@ -16,6 +16,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 import support
 from support import ROOT, FakeTelegram
@@ -141,6 +142,9 @@ class CodexParserTest(unittest.TestCase):
                 self.assertEqual(parsed.get("safe_retry"), expected)
                 limit = tb.parse_reply("codex", rc, json.dumps(parsed), "")[2]
                 self.assertEqual((limit or {}).get("safe_retry"), expected)
+        for events, expected in ((jsonl(init, unavailable), "capacity"), (jsonl(init, tool, unavailable), None)):
+            parsed = provider_call("codex", "codex_parse 'saved-thread' 1 ''", events, {"RA_ORDERED_ROUTE": "1"})
+            self.assertEqual(parsed.get("safe_retry"), expected)
 
     def test_turn_failed_usage_limit(self):
         msg = "You've hit your usage limit. Upgrade to Plus to continue, or try again at 9:05 PM."
@@ -282,6 +286,9 @@ class CodexChatFlagsTest(unittest.TestCase):
 
 
 class BridgeFallbackTest(unittest.TestCase):
+    PDF = {"kind": "document", "file_id": "pdf", "name": "report.pdf", "mime": "application/pdf"}
+    JPEG = {"kind": "document", "file_id": "jpeg", "name": "scan.jpg", "mime": "image/jpeg"}
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -302,9 +309,10 @@ class BridgeFallbackTest(unittest.TestCase):
             setattr(tb, k, v)
         self.tg = FakeTelegram()
         self.state = {}
+        self.enterContext(mock.patch.object(tb.job_routes, "load", return_value={"rules": {}}))
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None):
+                   task_kind=None, **options):
         self.calls.append((agent, session, text))
         self.kinds.append(task_kind)
         if text in self.replies:
@@ -449,6 +457,278 @@ class BridgeFallbackTest(unittest.TestCase):
                   {"chat_id": 1, "user_id": "999", "text": "", "command": "fallback", "agent": "codex"})
         self.assertEqual((self.tg.sent, self.calls), ([], []))
 
+    def set_chain(self, chain, mode=None, profiles=None):
+        tb.job_routes.load.return_value = {"chain": chain, "rules": {"chat": {"mode": mode}} if mode else {}}
+        self.enterContext(mock.patch.object(tb.named_profiles, "load", return_value=profiles or {}))
+        self.enterContext(mock.patch.object(tb.accounts, "logged_in", return_value=True))
+
+    def test_chat_down_retries_verified_preflight_and_runs_same_account(self):
+        self.set_chain(["claude-alt", "claude-main", "codex-main"])
+        self.say("private history")
+        with mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, *a, **k: agent != "claude"), \
+                mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run, \
+                mock.patch.object(tb.job_routes, "record", wraps=tb.job_routes.record) as record:
+            self.say("answer this")
+        args, kwargs = run.call_args
+        self.assertEqual(args[:2], ("codex", None))
+        self.assertIn("private history", args[2])
+        self.assertEqual(kwargs["destination"].ref.id, "codex-main")
+        self.assertTrue(kwargs["ordered"])
+        self.assertEqual([(call.args[0].candidate.id, call.args[0].mode) for call in record.call_args_list],
+                         [("claude-main", "down"), ("codex-main", "down"), ("codex-main", "down")])
+        self.assertIn("/new claude personal switches back", "\n".join(self.tg.texts()))
+        self.assertEqual(self.state["1"]["agent"], "codex")
+        self.assertEqual(next(iter(self.state["1"]["convs"].values()))["agent"], "claude")
+
+    def test_photo_intake_defers_capability_check_until_ordered_preflight(self):
+        photo = {"kind": "photo", "file_id": "photo", "name": "photo.jpg", "mime": "image/jpeg"}
+        for mode, ready in (("top", False), ("none", False), ("top", True), (None, False)):
+            with self.subTest(mode=mode, ready=ready):
+                self.state["1"] = dict(tb.new_chat("deepseek"), model="deepseek-pro")
+                self.tg = FakeTelegram(files={"photo": b"test photo"})
+                cfg = {"rules": {}}
+                if mode:
+                    cfg = {"chain": ["claude-main", "codex-main", "deepseek-pro"],
+                           "rules": {"chat": {"mode": mode}}}
+                saved_dir = pathlib.Path(self.tmp.name) / f"files-{mode}-{ready}"
+                with mock.patch.object(tb.job_routes, "load", return_value=cfg), \
+                        mock.patch.object(tb.named_profiles, "load", return_value={}), \
+                        mock.patch.object(tb, "chat_agents", return_value=["deepseek", "claude", "codex"]), \
+                        mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, *a, **k:
+                                          ready or agent != "deepseek") as login, \
+                        mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None:
+                                          {"documents", "images"} if agent == "codex" else {"documents"}), \
+                        mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                        mock.patch.object(tb.job_routes, "record") as record, \
+                        mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run:
+                    self.say("read this", file=photo)
+
+                saved, = saved_dir.glob("*/photo.jpg")
+                self.assertEqual(saved.read_bytes(), b"test photo")
+                if mode == "top" and not ready:
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[:2], ("codex", None))
+                    self.assertEqual(run.call_args.kwargs["images"], [str(saved)])
+                    self.assertIn("read this", run.call_args.args[2])
+                    self.assertIn("/new deepseek pro switches back", self.tg.texts()[-2])
+                    skipped = [(c.args[0].candidate.id, c.args[2]) for c in record.call_args_list
+                               if c.args[1] == "skipped"]
+                    self.assertEqual(skipped, [("deepseek-pro", "provider_preflight"),
+                                               ("claude-main", "unsupported_attachment")])
+                else:
+                    run.assert_not_called()
+                    if mode == "none":
+                        self.assertIn("Fallback is off", self.tg.last()[0])
+                    else:
+                        self.assertIn("File saved, not read", self.tg.last()[0])
+                        self.assertIn(str(saved), self.tg.last()[0])
+                    if mode is None:
+                        login.assert_not_called()
+                    else:
+                        login.assert_called_once()
+
+    def test_mixed_document_album_checks_each_saved_file(self):
+        self.set_chain(["deepseek-pro", "claude-main", "codex-main"])
+        for files in ([self.PDF, self.JPEG], [self.JPEG, self.PDF]):
+            for ready, loses_support in ((True, False), (False, False), (False, True)):
+                with self.subTest(first=files[0]["file_id"], ready=ready, loses_support=loses_support):
+                    self.state["1"] = dict(tb.new_chat("deepseek"), model="deepseek-pro")
+                    self.tg = FakeTelegram(files={"pdf": b"test PDF", "jpeg": b"test JPEG"})
+                    saved_dir = pathlib.Path(self.tmp.name) / f"album-{files[0]['file_id']}-{ready}-{loses_support}"
+                    full_support = {"documents", "images"}
+                    fallback_features = iter([full_support, {"images"} if loses_support else full_support])
+                    with mock.patch.object(tb, "chat_agents", return_value=["deepseek", "claude", "codex"]), \
+                            mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, *a, **k:
+                                              ready or agent != "deepseek"), \
+                            mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None:
+                                              next(fallback_features) if agent == "codex" else {"documents"}), \
+                            mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                            mock.patch.object(tb.job_routes, "record") as record, \
+                            mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run:
+                        self.say("read this", files=files)
+
+                    saved_pdf, = saved_dir.glob("*/report.pdf")
+                    saved_jpeg, = saved_dir.glob("*/scan.jpg")
+                    skipped = [(c.args[0].candidate.id, c.args[2]) for c in record.call_args_list
+                               if c.args[1] == "skipped"]
+                    if loses_support:
+                        run.assert_not_called()
+                        self.assertEqual(skipped[-1], ("codex-main", "unsupported_attachment"))
+                        self.assertIn("Global chain exhausted", self.tg.last()[0])
+                        continue
+                    run.assert_called_once()
+                    prompt = run.call_args.args[2]
+                    self.assertIn("read this", prompt)
+                    self.assertIn(str(saved_pdf), prompt)
+                    if ready:
+                        self.assertEqual(run.call_args.args[0], "deepseek")
+                        self.assertNotIn(str(saved_jpeg), prompt)
+                        self.assertFalse(run.call_args.kwargs.get("images"))
+                        notices = [text for text in self.tg.texts() if "File saved, not read" in text]
+                        self.assertEqual(len(notices), 1)
+                        self.assertIn(str(saved_jpeg), notices[0])
+                        self.assertNotIn(str(saved_pdf), notices[0])
+                    else:
+                        self.assertEqual(run.call_args.args[0], "codex")
+                        self.assertIn(str(saved_jpeg), prompt)
+                        self.assertEqual(run.call_args.kwargs["images"], [str(saved_jpeg)])
+                        self.assertEqual(skipped, [("deepseek-pro", "provider_preflight"),
+                                                   ("claude-main", "unsupported_attachment")])
+
+    def test_legacy_reply_switch_rechecks_images_in_pdf_first_album(self):
+        self.state["1"] = dict(tb.new_chat("claude"), session="parked-session")
+        chat = tb.conversations.ensure(self.state["1"], "claude")
+        tb.conversations.index(chat, [42], chat["conv_id"], text="Earlier reply")
+        tb.conversations.start_new(chat, "codex", "main")
+        chat["session"] = "current-session"
+        self.tg = FakeTelegram(files={"pdf": b"test PDF", "jpeg": b"test JPEG"})
+        saved_dir = pathlib.Path(self.tmp.name) / "legacy-album"
+        features = {"claude": {"documents", "images"}, "codex": {"documents"}}
+        with mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None: features[agent]), \
+                mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                mock.patch.object(tb, "run_agent", return_value=("parked-session", "usage limit",
+                                                                 {"resets": None})) as run:
+            self.say("read this", files=[self.PDF, self.JPEG],
+                     reply_to={"message_id": 42, "from": "bot", "text": "Earlier reply"})
+
+        saved_jpeg, = saved_dir.glob("*/scan.jpg")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[:2], ("claude", "parked-session"))
+        self.assertEqual(run.call_args.kwargs["images"], [str(saved_jpeg)])
+        self.assertEqual((chat["agent"], chat["session"]), ("codex", "current-session"))
+        self.assertIn(f"Saved to: {saved_jpeg}", self.tg.last()[0])
+        self.assertIn("codex can't read images", self.tg.last()[0])
+
+    def test_chat_top_skips_original_and_keeps_login_history_private(self):
+        self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
+        self.tg = FakeTelegram(ids=True)
+        self.replies["personal history"] = "Earlier assistant excerpt"
+        self.say("personal history")
+        chat = self.state["1"]
+        chat["previous_summary"] = "personal summary"
+        message_id, = self.tg.sent[-1]["ids"]
+        self.assertIsNotNone(tb.chat_reactions.note(chat, {"message_id": message_id, "emoji": ["👍"]}))
+        first = ("old-s", "at capacity", {"unavailable": "at capacity", "safe_retry": "capacity"})
+        second = (None, "at capacity", {"unavailable": "at capacity", "safe_retry": "capacity"})
+        with mock.patch.object(tb, "run_agent", side_effect=[first, second, ("new-s", "done", None)]) as run:
+            self.say("answer this", reply_to={"message_id": message_id, "from": "bot", "text": "Quoted personal reply"})
+        self.assertEqual([(c.args[0], c.kwargs["account"]) for c in run.call_args_list],
+                         [("claude", "main"), ("codex", "alt"), ("codex", "main")])
+        original = run.call_args_list[0].args[2]
+        self.assertIn("reacted 👍", original)
+        self.assertIn("Earlier assistant excerpt", original)
+        self.assertIn("Quoted personal reply", original)
+        for handoff in run.call_args_list[1:]:
+            prompt = handoff.args[2]
+            self.assertIn("answer this", prompt)
+            for private in ("personal history", "personal summary", "Earlier assistant excerpt",
+                            "Quoted personal reply"):
+                self.assertNotIn(private, prompt)
+        self.assertEqual(self.state["1"]["history"][-2]["text"], "answer this")
+        switched = self.tg.texts()[-2]
+        self.assertTrue(switched.startswith("🔀 Switched agent\nAgent: codex (main)\nReason: "))
+        self.assertIn("/new claude personal switches back", switched)
+
+    def park_work_conversation(self):
+        self.state["1"] = dict(tb.new_chat("claude", "alt"), session="work-session")
+        chat = tb.conversations.ensure(self.state["1"], "claude")
+        original = chat["conv_id"]
+        tb.conversations.index(chat, [42], original, text="Private work reply")
+        tb.conversations.start_new(chat, "codex", "main")
+        chat["session"] = "open-session"
+        return original
+
+    def test_reply_to_unavailable_parked_destination_obeys_chat_mode(self):
+        reply = {"message_id": 42, "from": "bot", "text": "Private work reply"}
+        for mode in ("none", "top"):
+            for missing in ("provider", "work directory"):
+                with self.subTest(mode=mode, missing=missing):
+                    self.state.clear()
+                    self.tg = FakeTelegram()
+                    original = self.park_work_conversation()
+                    agents = ["codex"] if missing == "provider" else ["claude", "codex"]
+                    cfg = {"chain": ["codex-main", "claude-alt"], "rules": {"chat": {"mode": mode}}}
+                    logged_in = tb.accounts.logged_in
+                    with mock.patch.object(tb.job_routes, "load", return_value=cfg), \
+                            mock.patch.object(tb, "chat_agents", return_value=agents), \
+                            mock.patch.object(tb.accounts, "config_dir", return_value=pathlib.Path(self.tmp.name) / "missing"), \
+                            mock.patch.object(tb.accounts, "logged_in",
+                                              side_effect=lambda agent, account, *a, **kw:
+                                              account != "alt" or logged_in(agent, account, *a, **kw)), \
+                            mock.patch.object(tb.job_routes, "record") as record, \
+                            mock.patch.object(tb, "run_agent", return_value=("fallback-session", "done", None)) as run:
+                        self.say("answer this", reply_to=reply)
+                    first = record.call_args_list[0].args
+                    self.assertEqual((first[0].candidate.id, first[0].mode, first[1]), ("claude-alt", mode, "skipped"))
+                    if mode == "none":
+                        run.assert_not_called()
+                        self.assertIn("Fallback is off", self.tg.last()[0])
+                        self.assertEqual(self.state["1"]["conv_id"], original)
+                    else:
+                        run.assert_called_once()
+                        self.assertEqual(run.call_args.args[:2], ("codex", None))
+                        self.assertIn("answer this", run.call_args.args[2])
+                        self.assertNotIn("Private work reply", run.call_args.args[2])
+                        self.assertEqual(self.state["1"]["convs"][original]["session"], "work-session")
+                        self.assertIn("/new claude work switches back", self.tg.texts()[-2])
+
+    def test_reply_to_unavailable_parked_destination_with_legacy_routing(self):
+        self.park_work_conversation()
+        with mock.patch.object(tb, "chat_agents", return_value=["codex"]):
+            self.say("answer this", reply_to={"message_id": 42, "from": "bot", "text": "Previous reply"})
+        self.assertEqual(self.calls[-1][:2], ("codex", "open-session"))
+
+    def test_chat_return_command_uses_registered_model(self):
+        for model, id_, back in ((None, "local", "/new local"), ("local-qwen", "local-qwen", "/new local qwen")):
+            with self.subTest(model=model):
+                selected, route = tb.plan_route({"chain": [id_, "codex-main"], "rules": {}},
+                                                "local", "main", model, None, None)
+                self.assertEqual(selected.candidate.id, id_)
+                self.assertEqual(route["remaining"], ["codex-main"])
+                self.assertEqual(route["back"], back)
+
+    def test_chat_quota_offer_checks_message_and_launches_the_selected_profile(self):
+        from ra_common import agent_profiles, destinations
+
+        original = agent_profiles.new_profile(
+            "Main", destinations.resolve(destinations.Ref("claude-main")), {}, {})
+        fallback = agent_profiles.new_profile(
+            "Alternate", destinations.resolve(destinations.Ref("codex-main")), {"turn_timeout_seconds": 90}, {})
+        self.set_chain([original.id, fallback.id], profiles={original.id: original, fallback.id: fallback})
+        self.state["1"] = dict(tb.new_chat("claude"), profile_id=original.id, session="old-session")
+        failure = ("old-session", "usage limit", {"resets": None, "safe_retry": "quota"})
+        with mock.patch.object(tb, "run_agent", side_effect=[failure, failure, ("new-session", "done", None)]) as run:
+            self.say("first message")
+            old_offer = self.tg.last()[1][0][1].split(":")[-1]
+            self.say("second message")
+            offer = self.tg.last()[1][0][1].split(":")[-1]
+            self.say("", command="fallback", agent=fallback.id, route_offer=old_offer)
+            self.assertEqual(run.call_count, 2)
+            self.say("", command="fallback", agent=fallback.id, route_offer=offer)
+        self.assertIn("second message", run.call_args.args[2])
+        self.assertEqual(run.call_args.kwargs["execution_defaults"], {"turn_timeout_seconds": 90})
+        self.assertEqual(self.state["1"]["profile_id"], fallback.id)
+        self.assertIn(f"/new {original.id} switches back", self.tg.texts()[-2])
+
+    def test_chat_stops_at_none_or_exhaustion_and_after_unsafe_errors(self):
+        for mode, safe, note in (
+            ("none", True, "Fallback is off"),
+            ("down", True, "Global chain exhausted"),
+            ("top", False, "did not confirm a safe retry"),
+        ):
+            with self.subTest(mode=mode), \
+                    mock.patch.object(tb.job_routes, "load", return_value={
+                        "chain": ["codex-main", "claude-main"], "rules": {"chat": {"mode": mode}}}), \
+                    mock.patch.object(tb.accounts, "logged_in", return_value=True):
+                limit = {"unavailable": "at capacity"}
+                if safe:
+                    limit["safe_retry"] = "capacity"
+                with mock.patch.object(tb, "run_agent", return_value=(None, "error", limit)) as run:
+                    self.say("answer this")
+                run.assert_called_once()
+                self.assertIn(note, self.tg.last()[0])
+                self.assertIsNone(self.tg.last()[1])
+
     # --- Scheduled tasks: agent picked at fire time, automatic fallback ---
 
     def fire(self, agent):
@@ -575,6 +855,12 @@ class LambdaCallbackTest(unittest.TestCase):
         self.assertEqual(body["method"], "editMessageText")
         self.assertIn("Continuing with codex", body["text"])
         self.assertEqual(self.api[0][0], "answerCallbackQuery")
+
+    def test_continue_preserves_the_routed_offer(self):
+        self.tap("chat:fallback:codex-alt:deadbeef", label="Continue with codex-alt")
+        delivery, = self.queued
+        self.assertEqual((delivery["command"], delivery["agent"], delivery["route_offer"]),
+                         ("fallback", "codex-alt", "deadbeef"))
 
     def test_wait_and_bad_input(self):
         self.tap("chat:wait")

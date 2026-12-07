@@ -982,7 +982,7 @@ def msg_button(cq):
 
 def handle_chat_callback(cq):
     """Buttons the bridge puts under its messages:
-    chat:fallback:<agent>  ("<agent> hit its usage limit") queue a command to continue with <agent>
+    chat:fallback:<agent>[:<offer>]  queue a command to continue with the offered agent or destination
     chat:wait              just acknowledge; the user sends the message again later
     chat:stay:<id>         (reply-switch notice) queue {"command": "stay"}: back to the previous conversation
     chat:idlenew:<token>   (conversation notice) queue {"command": "idle_new"}: start fresh, same agent + account
@@ -996,8 +996,10 @@ def handle_chat_callback(cq):
     if (cq.get("data") or "").startswith(("chat:sync:", "chat:syncignore:")):
         return handle_sync_callback(cq)
     user_id, msg, chat_id = callback_parts(cq)
+    data = cq.get("data") or ""
+    routed = re.fullmatch(r"(chat:fallback:[a-z0-9_-]{1,32}):([0-9a-f]{8})", data)
     m = re.fullmatch(r"chat:(?:(fallback):([a-z0-9_-]{1,32})|(wait)|(stay|idlenew|idlesummary|go):([0-9a-f]{1,16})|"
-                     r"(retry):([a-z0-9]{6}))", cq.get("data") or "")
+                     r"(retry):([a-z0-9]{6}))", routed[1] if routed else data)
     if user_id not in ALLOWED_USER_IDS or not m or not chat_id:
         activity.record("chat", "tap", "refused", actor=who(user_id), subject="Not allowed")
         return answer_ok(cq, "Not allowed.")
@@ -1027,6 +1029,8 @@ def handle_chat_callback(cq):
                                    "retry": "retry_job"}.get(verb, verb)) if verb else
                 chat_body(chat_id, user_id, msg, "", command="fallback", agent=m[2]))
         body["trace_id"] = trace_id
+        if routed:
+            body["route_offer"] = routed[2]
         try:
             note = queue_for_bridge(body)
         except Exception as e:  # noqa: BLE001 (SQS/EC2 trouble: say so, and record it as failed)

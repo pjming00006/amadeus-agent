@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import re
 import secrets
 import time
 
@@ -14,10 +13,9 @@ from tgfmt import notice
 
 COMMAND_DOMAIN = "ra-routes-command/v1"
 KINDS = ("email", "task", "followup", "dev")
-ACCOUNTS = ("main", "alt")
-AGENT_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
-USAGE = ("/routes, /routes set KIND DESTINATION, /routes reset KIND|all, "
-         "/routes set chain ID …|empty, /routes reset chain")
+RULE_KINDS = (*KINDS, destinations.CHAT)
+USAGE = ("/routes, /routes set KIND DESTINATION [down|top|none], /routes set chat down|top|none, "
+         "/routes reset KIND|chat|all, /routes set chain ID …|empty, /routes reset chain")
 CHAIN_LINE = "IDs: claude-alt, codex-alt, claude-main, deepseek-flash, deepseek-pro, codex-main, local."
 KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev jobs)."
 
@@ -25,7 +23,7 @@ KINDS_LINE = "Kinds: email (fresh email turns), task, followup, dev (new dev job
 def signing_input(t):
     """Same as command_signing_input() in host/bin/ra-routes."""
     return "\n".join([COMMAND_DOMAIN, t["act"], t["op"], t["kind"], t["agent"], t["account"], t["n"], str(t["iat"]),
-                      str(t["exp"]), t["u"]]).encode()
+                      str(t["exp"]), t["u"], *([t["mode"]] if "mode" in t else [])]).encode()
 
 
 def sign(key, token):
@@ -33,24 +31,22 @@ def sign(key, token):
 
 
 def parse(text):
-    """'/routes ...' -> (op, kind, agent, account) or None when it isn't a valid command. op: status | set | reset."""
+    """Return (operation, kind, destination, account, mode) for a valid command."""
     words = text.lower().split()[1:]
     if not words or words == ["status"]:
-        return "status", "", "", ""
-    if words[:2] == ["set", destinations.CHAIN] and len(words) > 2:
-        try:
-            return "set", destinations.CHAIN, destinations.chain_argument(words[2:]), ""
-        except ValueError:
-            return None
-    if len(words) == 4 and words[0] == "set" and words[1] in KINDS and words[2] == "deepseek":
-        alias = {"flash": "deepseek-flash", "pro": "deepseek-pro"}.get(words[3])
-        if alias:
-            return "set", words[1], alias, ""
-    if words[0] == "set" and len(words) in (3, 4) and words[1] in KINDS and AGENT_RE.fullmatch(words[2]) \
-            and (len(words) == 3 or words[3] in ACCOUNTS):
-        return "set", words[1], words[2], words[3] if len(words) == 4 else ""
-    if words[0] == "reset" and len(words) == 2 and words[1] in (*KINDS, "all", destinations.CHAIN):
-        return "reset", words[1], "", ""
+        return "status", "", "", "", ""
+    if words[0] == "reset" and len(words) == 2 and words[1] in (*RULE_KINDS, "all", destinations.CHAIN):
+        return "reset", words[1], "", "", ""
+    if words[0] != "set" or len(words) < 3:
+        return None
+    kind, args = words[1], words[2:]
+    try:
+        if kind == destinations.CHAIN:
+            return "set", kind, destinations.chain_argument(args), "", ""
+        if kind in RULE_KINDS:
+            return "set", kind, *destinations.route_argument(kind, args)
+    except ValueError:
+        pass
     return None
 
 
@@ -58,10 +54,12 @@ def cmd_routes(text, chat_id, user_id):
     parsed = parse(text)
     if parsed is None:
         return h.telegram_reply(chat_id, notice("❓ Unknown /routes option", ("Usage", USAGE), KINDS_LINE, CHAIN_LINE))
-    op, kind, agent, account = parsed
-    said = f"/routes {op} {kind} {agent} {account if agent else ''}".strip()
+    op, kind, agent, account, mode = parsed
+    said = " ".join(filter(None, ("/routes", op, kind, agent, account, mode)))
     details = ({"kind": kind, "chain": agent.split(",") if agent else []} if kind == destinations.CHAIN
                else {"kind": kind or None, "agent": agent or None, "account": account or None})
+    if mode:
+        details["mode"] = mode
     if not h.CHAT_QUEUE_URL:
         if op != "status":
             activity.record("routes", op, "failed", None, h.who(user_id), said,
@@ -86,6 +84,8 @@ def cmd_routes(text, chat_id, user_id):
     now = int(time.time())
     token = {"v": 1, "act": "routes", "op": op, "kind": kind, "agent": agent, "account": account if agent else "",
              "n": secrets.token_hex(16), "iat": now, "exp": now + APPROVAL_TTL, "u": str(user_id)}
+    if mode:
+        token["mode"] = mode
     token["sig"] = sign(key, token)
     activity.record("routes", op, "approved", None, h.who(user_id), said, details)
     print(f"routes {op} {kind} by {user_id}")

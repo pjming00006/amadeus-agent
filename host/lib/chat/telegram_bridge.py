@@ -105,6 +105,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
+from chat.chat_turn import continue_route, keep_for_stay, load_route_state, next_route, plan_route, run_with_typing
 from chat.chat_turn import switch_agent as switch_chat_agent
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
@@ -258,6 +259,8 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
                                 legacy_gateway_resume=legacy_resume, errors="replace")
     except (ValueError, OSError) as e:
+        if ordered and not task_kind:
+            return unavailable_before_dispatch(agent, "the provider couldn't start", ordered), "error", "unavailable", ""
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
         turn.started(p)
@@ -315,46 +318,67 @@ def handle(tg, allowed, state, msg, turn=None):
     if msg.get("command") == "fallback":
         switch_agent(tg, state, key, msg, agents, turn)
         return
+    trace_id = tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
+    route_state = load_route_state(trace_id)
+    ordered = route_state is not None and route_state.get("chain") is not None
+    # Only a verified unset chain enables legacy reply routing.
+    preserve_route = route_state is None or ordered
     if msg.get("command") == "stay":  # lib/chat/bridge_controls.py went back; run the same text here
         r = msg.get("rerun") or {}
         with turn.lock:
             if turn.aborted or older_than_new(state, key, turn):
                 return
-            sel = current_selection(state, key)
+            sel = current_selection(state, key, preserve_route=preserve_route)
         images = r.get("images") or []
+        saved_files = r.get("saved_files") or ()
+        if saved_files:
+            msg = dict(msg, reply_to=r.get("reply_to"))
         return chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
-                         r.get("need"), attachments=len(images))
+                         r.get("need"), attachments=len(saved_files or r.get("saved_paths") or images),
+                         message=r.get("message"), saved_files=saved_files, saved_paths=r.get("saved_paths") or (),
+                         route_state=route_state, trace_id=trace_id)
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
-    file = files[0] if files else None
-    if not text and not file:
+    if not text and not files:
         return "noop", "empty_message"
 
     with turn.lock:
         if turn.aborted or older_than_new(state, key, turn):
             return "refused", "stopping" if turn.aborted and turn.abort_reason == "stopping" else "superseded"
-        sw, note = route_reply(state, key, msg, turn, agents)
-        agent, session, account = current_selection(state, key)
+        sw, note = route_reply(state, key, msg, turn, agents, preserve_route=preserve_route)
+        agent, session, account = current_selection(state, key, preserve_route=preserve_route)
         model = chat_selection.chat_model(state.get(key), agent)
     if note:  # the switch notice goes out before anything runs
         tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
-    # An album is photos or documents only (Telegram doesn't mix them), so one feature covers it.
-    images, need = [], (telegram_files.needed_feature(file) if file else None)
-    if file:
+    images, saved_files, need = [], [], None
+    tb = sys.modules[__name__]
+    if files:
         now = telegram_files.local_now(TIMEZONE)
-        text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents,
-                                                   lambda a: agent_features(a, model if a == agent else None), now)
+        if ordered:
+            saved_files = [(str(path), item) for path, item in telegram_files.save_many(tg, msg, files, now)]
+            images = [path for path, item in saved_files if telegram_files.is_image(item)]
+            if not saved_files:
+                text = None
+        else:
+            need = telegram_files.needed_feature(files[0])
+            text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents,
+                                                       lambda a: agent_features(a, model if a == agent else None), now)
         if text is None:
-            return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
-    text, brief = telegram_reply.prompt_and_brief(text, msg.get("reply_to"), agents)  # context, never a command
-    back = sw and keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need)
+            return sw and keep_for_stay(tb, tg, state, key, msg, turn, sw, None, None, (), None)
+    message = text  # Context-free text. Ordered attachments are added after preflight.
+    if saved_files:
+        brief = None
+    else:
+        text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
+    back = sw and keep_for_stay(tb, tg, state, key, msg, turn, sw, text, brief, images, need, message,
+                               preserve_route=preserve_route, saved_files=saved_files)
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
-    if agent not in agents:
-        tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), f"Use /new with one of: {', '.join(agents)}"))
-        return "refused", "agent_unavailable"
+        trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
     return chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need,
-                     sw, len(files), images_checked=not back)
+                     sw, len(saved_files) if ordered else len(files), images_checked=not back, message=message,
+                     saved_files=saved_files,
+                     route_state=route_state, trace_id=trace_id)
 
 
 def turn_kind(body):
@@ -362,79 +386,118 @@ def turn_kind(body):
     return "task" if any(body.get(k) for k in ("task", "mail", "jobfail", chat_decisions.KIND)) else "chat"
 
 
-def current_selection(state, key):
+def current_selection(state, key, *, preserve_route=False):
     """(agent, session, account) of the chat's current conversation (made one if new). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    return chat["agent"], chat["session"], chat_selection.resume_account(chat)
+    account = chat.get("account") if preserve_route else None
+    return chat["agent"], chat["session"], account or chat_selection.resume_account(chat)
 
 
-def route_reply(state, key, msg, turn, agents):
+def route_reply(state, key, msg, turn, agents, *, preserve_route=False):
     """An owner message replying to another conversation's message switches to it (lib/chat/conversations.py).
     -> (switch id or None, (notice, buttons) or None). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, chat_selection.check_resume)
+    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, chat_selection.check_resume,
+                                              defer_preflight=preserve_route)
     save_state(state)  # a switch, or a bare /new or /here's carried quote this message took
     if sw:
         log(f"chat {key}: a reply switched to conversation {chat.get('conv_id')}")
     return sw, note
 
 
-def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need):
-    """Keep the switched turn's prompt for its stay button. -> the (agent, session, account) to run
-    in when a stay tap came first (while the file downloaded): it went back now and said so."""
-    with turn.lock:
-        chat = state.get(key) or {}
-        switch = chat.get("switch") or {}
-        stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
-        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need)
-        sel = current_selection(state, key) if back else None
-        save_state(state)
-    if stay_trace_id:
-        tracing.write_action("bridge", "bridge.stay_apply", "ok" if back else "refused",
-                             None if back else "superseded", stay_trace_id)
-    if back:
-        if stay_trace_id:
-            msg["trace_id"] = stay_trace_id
-        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None and not images))
-    return sel
-
-
 def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0, *,
-              images_checked=False):
+              images_checked=False, message=None, saved_files=(), saved_paths=(), route_state, trace_id):
     """One chat turn in the chat's current conversation sel = (agent, session, account): run, save,
-    reply, index the messages. sw: this turn switched conversations (reply-switch); if the session
-    there can't be resumed or is at its usage limit, it goes back and runs in the previous one."""
+    reply, index the messages. sw is the reply-switch record. With legacy routing, a failed resume
+    or usage limit after a reply-switch returns to the previous conversation."""
     agent, session, account = sel
-    trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(),
-             "entry": "telegram", "attachments": attachments}
+    trace = {"trace_id": trace_id, "entry": "telegram", "attachments": attachments}
+    ordered = route_state is not None and route_state.get("chain") is not None
     with turn.lock:
         if turn.aborted:
             return "refused", "superseded"
         chat = state.get(key) or {}
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
-        model = chat_selection.chat_model(chat, agent) if chat.get("agent") == agent else None  # /new deepseek pro
+        model = None
+        if chat.get("agent") == agent:
+            model = chat.get("model") if ordered else chat_selection.chat_model(chat, agent)
         profile_id = chat.get("profile_id")
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
+    agents = chat_agents()
     options = {}
+    unavailable = None
+    if agent not in agents:
+        if not ordered:
+            tg.send(msg["chat_id"], notice("❌ Agent unavailable", ("Agent", agent),
+                                          f"Use /new with one of: {', '.join(agents)}"))
+            return "refused", "agent_unavailable"
+        unavailable = f"{agent} isn't available on this host"
     if profile_id:
         try:
             options = named_profiles.launch_options(profile_id, agent)
         except ValueError as e:
-            tg.send(msg["chat_id"], notice("❌ Profile unavailable", ("Profile", profile_id), ("Reason", str(e))))
-            return "refused", "profile_unavailable"
-        model, account = options["destination"].alias, options["destination"].account
-    # A reply-switch can change destination after the download. Recheck the saved paths
-    # for a Stay rerun or automatic return before passing the prompt or images to the agent.
-    if images and not images_checked and "images" not in agent_features(agent, model):
-        telegram_files.send_unsupported(tg, msg, agent, "images", images, chat_agents(), agent_features)
-        return "refused", "unsupported_attachment"
+            if not ordered:
+                tg.send(msg["chat_id"], notice("❌ Profile unavailable", ("Profile", profile_id), ("Reason", str(e))))
+                return "refused", "profile_unavailable"
+            unavailable = str(e)
+        if options:
+            model, account = options["destination"].alias, options["destination"].account
+    route, selected = None, None
+    if ordered:
+        selected, route = plan_route(route_state, agent, account, model, profile_id, options.get("destination"))
+        # Old saved gateway Work sessions still resume through their original CLI config.
+        if not unavailable:
+            if accounts.saved_gateway_work(agent, account, session, RA_ROOT):
+                try:
+                    chat_selection.check_work_dir(agent, account, RA_ROOT)
+                except ValueError as e:
+                    unavailable = str(e)
+            else:
+                unavailable = job_routes.problem(selected, agents)
+        options["ordered"] = True
+
+    def features_of(a):
+        return agent_features(a, model) if a == agent else agent_features(a)
+
+    # Ordered intake saves the files before preflight. Only a ready primary can reject them.
+    needs = {need} if need else set()
+    if saved_files:
+        message, images, needs = telegram_files.prepare_saved(
+            tg, msg, saved_files, message, agent, agents, features_of, check_features=not unavailable)
+        if message is None:
+            if selected:
+                job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
+            return "refused", "unsupported_attachment"
+        text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
+    else:
+        # Legacy intake already checked features unless the conversation changed after download.
+        required, paths = ("images", images) if images and not images_checked else (need, saved_paths)
+        if not unavailable and required and paths and required not in features_of(agent):
+            if selected:
+                job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
+            telegram_files.send_unsupported(tg, msg, agent, required, paths, agents, features_of)
+            return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
-    session, reply, limit = run_with_typing(tg, agent, session, context + with_summary(prompt, summary),
-                                            msg, turn, images, account, trace, model, **options)
-    if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
+    if turn.aborted:
+        return "refused", "superseded"
+    if unavailable:
+        _, reply, limit = unavailable_before_dispatch(agent, unavailable, ordered)
+        job_routes.record(selected, "skipped", "provider_preflight", trace["trace_id"])
+    else:
+        if selected:
+            job_routes.record(selected, "started", trace_id=trace["trace_id"])
+        session, reply, limit = run_with_typing(run_agent, tg, agent, session, context + with_summary(prompt, summary),
+                                                msg, turn, images, account, trace, model, **options)
+        if selected:
+            retry = (limit or {}).get("safe_retry")
+            job_routes.record(selected, "retry" if retry else trace.get("outcome") or ("error" if limit else "ok"),
+                              retry or trace.get("reason"), trace["trace_id"])
+    if sw and route_state is not None and not ordered and not turn.aborted and (
+        limit is not None or conversations.resume_failed(agent, reply)
+    ):
         with turn.lock:
             back = None if turn.aborted else conversations.go_back(state.get(key) or {}, sw)
             if back:
@@ -443,10 +506,19 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         if back:
             why = limit_note(agent, limit) if limit is not None else f"the {agent} session can't be resumed"
             tg.send(msg["chat_id"], conversations.went_back_notice(back[0], back[1], why, rerun=not images))
-            return chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachments=attachments)
+            return chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachments=attachments,
+                             route_state=route_state, trace_id=trace_id)
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
-    fb = pick_fallback(agent, chat_agents(), account) if limit is not None and not turn.aborted else (None, None)
+    fb, fallback_note = (None, None), None
+    if limit is not None and not turn.aborted:
+        if route is not None:
+            route["reason"] = limit_note(selected.label(), limit)
+            fallback_note = next_route(sys.modules[__name__], route, limit, needs, agents, trace["trace_id"])
+        elif route_state is not None:
+            fb = pick_fallback(agent, agents, account)
+        else:
+            fallback_note = "The routing rules are unreadable."
     conv = None
 
     def update(chat):
@@ -454,6 +526,13 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": prompt, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need, "brief": brief, "trace_id": trace["trace_id"]}
+            if saved_files or route is not None:
+                chat["stalled"]["needs"] = sorted(needs)
+            if route is not None:
+                chat["stalled"]["route"] = route
+                chat["stalled"]["message"] = message
+            elif route_state is None:
+                chat["stalled"]["route"] = {}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             if trace.get("outcome") != "error":
@@ -467,8 +546,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     parts = []  # an answered reply's sent parts: its last one carries the idle notice (lib/chat/chat_idle.py)
     auto = limit is not None and limit.get("unavailable") and fb[0]  # its model is down: fall back at once
     if limit is not None:
-        if not auto:
-            offer_fallback(tg, msg, agent, limit, fb, account)
+        if not auto and route is None:
+            offer_fallback(tg, msg, agent, limit, fb, account, note=fallback_note)
         ids = []
     else:
         ids = tg.send(msg["chat_id"], labeled(agent, reply, account), reply_to=msg.get("message_id"), markdown=True,
@@ -480,31 +559,14 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     if auto:
         switch_agent(tg, state, key, dict(msg, command="fallback", agent=fb[0]), chat_agents(), turn,
                      why=limit_note(agent, limit), trace_id=trace["trace_id"])
+    elif route is not None and limit is not None:
+        return continue_route(sys.modules[__name__], tg, state, key, msg, agents, turn, route, agent, account,
+                              limit, fallback_note, trace["trace_id"])
 
 
 def commit_turn(state, key, turn, agent, account, session, what, update):
     return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, account, what, update,
                                      save_state)
-
-
-def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
-                    model=None, **options):
-    """run_agent with a typing indicator. model: the conversation's (chat_selection.chat_model)."""
-    stop = threading.Event()
-    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
-    try:
-        extra = dict(options)
-        if images:
-            extra["images"] = images
-        if account:
-            extra["account"] = account
-        if trace:
-            extra["trace"] = trace
-        if model:
-            extra["model"] = model
-        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
-    finally:
-        stop.set()
 
 
 def no_fallback_reason(agent):
@@ -513,7 +575,7 @@ def no_fallback_reason(agent):
             "No fallback agent is set up (agent_settings.chat_fallback).")
 
 
-def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
+def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT, *, routed=None, note=None):
     """The agent hit its usage limit (the unanswered message is already kept as "stalled"):
     offer to continue with fb (pick_fallback's (agent, account), or (None, None)). The button
     carries only the agent (the tap re-picks the account from the chat's when it's handled);
@@ -522,6 +584,12 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
         head = notice("⚠️ Agent unavailable", ("Agent", agent), ("Reason", limit["unavailable"]))
     else:
         head = notice("⏳ Usage limit reached", ("Agent", agent), ("Resets", (limit or {}).get("resets")))
+    if routed and routed.get("target"):
+        id_ = routed["target"]
+        text = continue_button(id_)
+        tg.send(msg["chat_id"], notice(head, ("Destination", routed["label"])), reply_to=msg.get("message_id"),
+                buttons=[(text, f"chat:fallback:{id_}:{routed['offer']}"), (BUTTON["wait"], "chat:wait")])
+        return
     fb, fb_account = fb
     if fb:
         target = named_profiles.chat_fallback(fb, fb_account)
@@ -531,7 +599,7 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
         tg.send(msg["chat_id"], head, reply_to=msg.get("message_id"),
                 buttons=[(text, f"chat:fallback:{fb}"), (BUTTON["wait"], "chat:wait")])
         return
-    tg.send(msg["chat_id"], notice(head, no_fallback_reason(agent)), reply_to=msg.get("message_id"))
+    tg.send(msg["chat_id"], notice(head, note or no_fallback_reason(agent)), reply_to=msg.get("message_id"))
 
 
 def switch_agent(*args, **kwargs):

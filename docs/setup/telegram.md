@@ -155,6 +155,9 @@ every saved path, with the album's caption.
 
 #### When Claude hits its usage limit: continue with Codex
 
+With a global chain configured, [Telegram chat fallback](routing.md#telegram-chat-fallback) uses that
+chain. The setup below controls fallback when the chain is unset.
+
 Set `chat_fallback = "codex"` in `agent_settings` (comma-separated for several) and `make deploy`: the host
 installs the Codex CLI next to Claude. Then log it in once with your ChatGPT account (no API key):
 

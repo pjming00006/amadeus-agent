@@ -513,6 +513,9 @@ Telegram-facing module.
 
 ### Usage-limit fallback
 
+With a configured chain, the bridge uses [ordered chat fallback](routing.md#resolution-and-dispatch)
+after a verified rejection. The flow below applies when the chain is unset.
+
 ```mermaid
 sequenceDiagram
   autonumber

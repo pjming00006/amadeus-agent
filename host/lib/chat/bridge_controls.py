@@ -55,6 +55,7 @@ from chat import chat_titles
 from chat import conversations
 from chat import dev_chat
 from chat import group_cards
+from chat.chat_turn import run_with_typing
 from chat import overview
 from devjobs import job_failures
 from devjobs import pr_sync
@@ -488,7 +489,9 @@ class Controls:
                     cur = self.running.get(key)
                     if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
                         cur.abort()  # what /new does to a running turn: nothing from it is sent or saved
-                    rerun = None if sw.get("no_turn") else {k: sw.get(k) for k in ("prompt", "brief", "images", "need")}
+                    rerun = None if sw.get("no_turn") else {
+                        k: sw.get(k) for k in (
+                            "prompt", "brief", "images", "need", "message", "saved_paths", "saved_files", "reply_to")}
                     back = conversations.go_back(chat, sw["id"])
                     if rerun:
                         self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "body": {
@@ -564,8 +567,9 @@ class Controls:
             return
         summary, reason = "", "provider_error"
         try:
-            resumed, reply, limit = tb.run_with_typing(self.tg, agent, session, SUMMARY_PROMPT.read_text(), body,
-                                                        turn, account=launch_account, trace=trace, model=model, **options)
+            resumed, reply, limit = run_with_typing(tb.run_agent, self.tg, agent, session, SUMMARY_PROMPT.read_text(),
+                                                   body, turn, account=launch_account, trace=trace, model=model,
+                                                   **options)
             if limit is not None:
                 reason = "limited"
             elif trace.get("outcome") == "ok":
