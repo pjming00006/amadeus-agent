@@ -112,7 +112,9 @@ remote-agent`, `Waits: memory (900 MB free, needs 1200 MB)`, `Waits: 2 jobs runn
 
 **Unresolved PRs.** A job that ends with findings, needs attention, or fails with a PR keeps its lease until
 the PR merges or closes. A job continuing that PR can use the held files. You can also tap **Release** on
-the result notice or under `/job ID` to let overlapping jobs start.
+the result notice or under `/job ID` to let overlapping jobs start. If a running job reaches files
+held by another PR, it saves its work and pauses. The host can go idle, and the job resumes when the host
+is up and the files are free.
 
 **Wait for another job.** Add `--after io3858` to `agent-dev start`. Repeat it for each prerequisite job.
 The new job waits until each PR merges, even if the review is already approved. `/jobs` and `agent-dev show ID`

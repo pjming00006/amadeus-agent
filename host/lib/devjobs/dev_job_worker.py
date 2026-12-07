@@ -11,11 +11,13 @@ Everything goes through the dev_jobs module (dj.*), so tests patch one place.
 """
 
 import hashlib
+import json
 import sys
 import threading
 import time
 
 from devjobs.job_queue import job_claim_lock
+from tracing import turn_record
 
 
 def _dj():
@@ -47,9 +49,34 @@ def code_hash():
     return h.hexdigest()
 
 
+def authorize_checkpoint(action, job):
+    # Root only needs the digest. The worktree and checkpoint stay on the persistent volume.
+    data = json.dumps(job, sort_keys=True, ensure_ascii=False).encode()
+    return turn_record.job_checkpoint(action, job["id"], hashlib.sha256(data).hexdigest(), job.get("trace_id"))
+
+
+def resumable(jobs, threads, mem_mb):
+    dj = _dj()
+    running = dj.running_jobs(jobs)
+    active = [j for j in dj.dev_job_gates.scheduling_jobs(jobs) if not dj.leases.parked(j)]
+    held = dj.dev_job_gates.held_leases(jobs, dj.dev_job_gates.load())
+    for job in running:
+        waiting_for = dj.leases.parked(job)
+        if not job.get("checkpoint") or not waiting_for or job["id"] in threads:
+            continue
+        if dj.cancelled(job["id"]):
+            return job
+        if any(dj.leases.same_pr(waiting_for, holder) for holder in held):
+            continue
+        if not dj.leases.blocked(job, active, dj.leases.max_parallel(), mem_mb, dj.leases.min_free_mb()):
+            return job
+    return None
+
+
 def recover_interrupted(job, tg, default_chat, reason, error):
     dj = _dj()
     job.pop("waiting", None)
+    job.pop("checkpoint", None)
     dj.finish_job(job, "failed", "error", reason, error=error)
     if reason == "worker_restart":
         dj.remove_checkouts(job)  # run_job's finally already cleans up when its thread unwinds
@@ -107,10 +134,9 @@ def main():
     started_with = dj.code_hash()
     tg, default_chat = dj.telegram()
     rejected = set()
-    # A restart mid-job (reboot, crash, a deploy's needrestart) leaves it "running": mark it failed and say so;
-    # its checkouts get removed.
+    # Preserve parked checkpoints. Other "running" records were interrupted and cannot resume.
     for j in dj.list_jobs(rejected=rejected):
-        if j["status"] == "running":
+        if j["status"] == "running" and not (j.get("checkpoint") and dj.leases.parked(j)):
             recover_interrupted(j, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
     dj.leases.clear_active(dj.JOBS_DIR)
     dj.log(f"dev job worker up (up to {dj.leases.max_parallel()} job(s) at once)")
@@ -126,18 +152,15 @@ def main():
             dj.log("new code deployed; exiting so systemd restarts the worker")
             return 0
         settled = time.monotonic() - last_start >= dj.leases.START_GAP
+        mem_mb = dj.leases.mem_available_mb() if settled else None
         with dj.leases.LOCK, job_claim_lock():
             jobs = dj.list_jobs(rejected=rejected)
-            only = None
-            if restart:
-                # Parked jobs need their PR resolver even when the worker is draining for a deploy.
-                running = dj.running_jobs(jobs)
-                only = {j["id"] for j in dj.queue_order(jobs)
-                        if any(dj.leases.resolves_wait(j, other) for other in running)}
-            start, _ = dj.startable(jobs, dj.leases.mem_available_mb() if settled else None, only=only)
-            job = start[0] if start else None  # one start per pass: the next one sees its lease and memory
-            if job and not dj.root_checked(job, tg, default_chat, True):
-                continue
+            job = resumable(jobs, threads, mem_mb) if not restart else None
+            if not job:
+                start, _ = dj.startable(jobs, mem_mb) if not restart else ([], {})
+                job = start[0] if start else None
+                if job and not dj.root_checked(job, tg, default_chat, True):
+                    continue
             claimed = job and dj.claim(job, locked=True)
         if claimed:
             threads[job["id"]] = dj.spawn(job, tg, default_chat)

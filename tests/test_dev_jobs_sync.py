@@ -100,6 +100,90 @@ class MainMoves:
 @unittest.skipUnless(shutil.which("git"), "needs git")
 class SyncInJobTest(MainMoves, GitJobTest):
 
+    def test_parked_initial_push_preserves_commits_and_resumes_after_worker_restart(self):
+        from devjobs import dev_job_gates, dev_job_worker
+        import host_status
+
+        holder = {"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
+                  "pr_number": 193, "lease": ["f.txt"]}
+        dev_jobs.save_job(holder)
+        self.steps = [[edit_f("branch version\n", "the parked commit"), PR_BODY.format(what="x")], REVIEW_APPROVE]
+        fake = self.popen()
+        checked = {}
+
+        def authorize(action, job):
+            if action == "park":
+                checked[job["id"]] = json.loads(json.dumps(job))
+            else:
+                self.assertEqual(checked.pop(job["id"]), job)
+
+        with mock.patch.object(dev_jobs.accounts, "start_chat",
+                               lambda agent, account, session, extra, root: fake([], env=extra)), \
+                mock.patch.object(dev_job_worker, "authorize_checkpoint", side_effect=authorize):
+            parked = self.run_job(scope=["docs/**"])
+            self.assertEqual((parked["status"], parked["waiting"]["for"]), ("running", "hold01"))
+            self.assertEqual(self.roles(), ["dev"])
+            self.assertFalse(dev_jobs.active_ids())
+            self.assertFalse(host_status.jobs_line()[1])
+            self.assertEqual(self.sh(self.runner.dev_dir, "log", "-1", "--format=%s"), "the parked commit")
+            self.assertEqual(self.sh(self.runner.dev_dir, "rev-parse", "HEAD"), parked["checkpoint"]["head"])
+
+            # The boot sweep leaves the parked job alone. Release the PR on the first pass.
+            def wake(_):
+                dev_job_gates.record_pr_states("r", {193: "merged"}, 1, None)
+                if dev_jobs.load_job("abcdef")["status"] == "done":
+                    raise StopIteration
+
+            def spawn(job, tg, chat):
+                self.assertEqual(dev_jobs.active_ids(), ["abcdef"])
+                dev_jobs.run_job(job, self.tg, chat)
+                return mock.Mock(is_alive=lambda: False)
+
+            clock = mock.Mock(wraps=dev_job_worker.time)
+            clock.sleep.side_effect = wake
+            with mock.patch.object(dev_jobs, "telegram", return_value=(self.tg, 1)), \
+                    mock.patch.object(dev_jobs, "spawn", side_effect=spawn), \
+                    mock.patch.object(dev_job_worker, "time", clock), \
+                    mock.patch.object(dev_jobs, "root_checked", side_effect=AssertionError("already checked")), \
+                    self.assertRaises(StopIteration):
+                dev_jobs.main()
+
+        saved = dev_jobs.load_job("abcdef")
+        self.assertEqual((saved["status"], saved["verdict"]), ("done", "approve"))
+        self.assertEqual(self.roles(), ["dev", "review"])
+        self.assertEqual(self.origin_log(saved["branch"])[0], "the parked commit")
+        self.assertNotIn("checkpoint", saved)
+        self.assertFalse(dev_jobs.active_ids())
+
+    def test_parked_validated_sync_still_gets_reviewed(self):
+        from devjobs import dev_job_gates, dev_job_worker
+
+        def resolve_and_hold(cwd):
+            merge_main()(cwd)
+            dev_jobs.save_job({"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
+                               "pr_number": 193, "lease": ["f.txt"]})
+
+        self.steps = [
+            [edit_f("branch version\n", "the change"), self.moves_main(), PR_BODY.format(what="x")],
+            [resolve_and_hold, "Resolved the conflict."],
+            REVIEW_APPROVE,
+        ]
+        with mock.patch.object(dev_job_worker, "authorize_checkpoint", return_value=None):
+            parked = self.run_job()
+        self.assertEqual(self.roles(), ["dev", "dev"])
+        self.assertEqual(parked["checkpoint"]["pending_sync"]["files"], ["f.txt"])
+        self.assertFalse(dev_jobs.active_ids())
+        dev_job_gates.record_pr_states("r", {193: "closed"}, 1, None)
+        FakeGitHub.prs.update(self.gh.created_prs)
+        fake = self.popen()
+        with mock.patch.object(dev_jobs.accounts, "start_chat",
+                               lambda agent, account, session, extra, root: fake([], env=extra)), \
+                mock.patch.object(dev_job_worker, "authorize_checkpoint", return_value=None):
+            dev_jobs.run_job(parked, self.tg, None)
+        self.assertEqual(self.roles(), ["dev", "dev", "review"])
+        self.assertEqual(dev_jobs.load_job("abcdef")["verdict"], "approve")
+        self.assertIn("the runner merged origin/main into the branch", self.calls[-1][0])
+
     def test_stale_base_is_detected_before_review_and_synced(self):
         # main moves while the dev agent works: the job started from the old main.
         self.steps = [[edit_f("branch version\n", "the change"), self.moves_main(), PR_BODY.format(what="x")],

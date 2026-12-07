@@ -77,7 +77,7 @@ from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: 
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
 from devjobs.dev_job_cards import RECENT_FINISHED, job_account, job_card, local_tz_name  # noqa: F401  (agent-dev: local_tz_name)
-from chat.telegram_format import notice, shorten
+from chat.telegram_format import notice
 # PR bodies + review verdicts; re-exported for the bridge and tests (dev_jobs.pr_body, parse_review, ...).
 from devjobs.dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_findings,  # noqa: F401
                         has_pr_sections, parse_review, pr_body)
@@ -85,7 +85,7 @@ from devjobs.dev_job_pr import (PR_FOOTER, PR_SECTIONS, extract_pr_body, format_
 from devjobs.dev_job_review import ReviewSteps, format_review  # noqa: F401
 # Salvage/continue helpers; re-exported for bin/agent-dev and tests (dev_jobs.parse_continue_ref, ...).
 from devjobs.dev_job_recovery import (JOB_BRANCH_PREFIX, ContinueSteps, SalvageSteps,  # noqa: F401
-                              check_job_branch, continue_hint, continued_comment, continued_review_prompt,
+                              check_job_branch, continue_hint,
                               continues_label, find_earlier_job, merge_conflicts, new_job,
                               origin_from_env, parse_continue_ref, salvage_comment, uncommitted_files)
 # Keeping the branch mergeable with the fresh default branch (sync turns, final check, sync jobs).
@@ -93,6 +93,7 @@ from devjobs.dev_job_sync import NeedsAttention, SyncSteps, files_line, set_work
 from devjobs import job_failures
 from devjobs import dev_job_leases as leases
 from devjobs.dev_job_leases import LeaseSteps
+from devjobs.dev_job_steps import JobSteps
 from devjobs import dev_job_worker
 
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -345,7 +346,7 @@ def load_rules(path, **values):
     return text
 
 
-class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
+class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
     def __init__(self, job, tg, chat_id, owner=None):  # owner: the owner's chat; updates: lib/chat/dev_chat.py
         self.job, self.tg, self.chat_id, self.owner = job, tg, chat_id, owner
         self.deadline = time.monotonic() + JOB_TIMEOUT
@@ -356,6 +357,8 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
         self.dev_rules = self.review_rules = self.review_session = None
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
+        self.resume_step = self.pending_sync = None
+        self.resync_on_resume = self.resyncing = False
 
     def _git(self, cwd, *args, check=True):
         return git(cwd, *args, check=check)
@@ -371,9 +374,6 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
 
     def _list_jobs(self):  # for LeaseSteps (lib/devjobs/dev_job_leases.py)
         return list_jobs()
-
-    def _load_job(self, job_id):
-        return load_job(job_id)
 
     def load(self, name, **values):
         return load_rules(PROMPT_FILES[name], **values)
@@ -497,17 +497,25 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         auth = GitHubAuth(gh_repo, self.note)
         gh = GitHub(auth, gh_repo) if auth.mode else None
         cont, pr = job.get("continues"), None
-        if cont:
+        checkpoint = job.get("checkpoint")
+        if checkpoint:
+            branch, base = job["branch"], job["base"]
+            base_ref = f"origin/{base}"
+            if git(dev_dir, "rev-parse", "HEAD") != checkpoint["head"] or git(
+                    dev_dir, "symbolic-ref", "--short", "HEAD") != branch:
+                self.fail("the parked worktree's branch or commit changed")
+        elif cont:
             branch, pr = self.checkout_continued(repo_dir, gh, base, dev_dir)
         else:
             branch = f"agent/{slugify(job.get('title') or job['task'])}-{job['id']}"
             git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), base_ref)
-        share_venv(repo_dir, dev_dir)
-        self.merge_settings(repo_dir, dev_dir)  # zdiff3 + rerere (lib/devjobs/dev_job_sync.py)
-        self.update(branch=branch, base=base, base_sha=git(repo_dir, "rev-parse", base_ref))
+        if not checkpoint:
+            share_venv(repo_dir, dev_dir)
+            self.merge_settings(repo_dir, dev_dir)  # zdiff3 + rerere (lib/devjobs/dev_job_sync.py)
+            self.update(branch=branch, base=base, base_sha=git(repo_dir, "rev-parse", base_ref))
         self.dev_dir, self.base_ref, self.gh = dev_dir, base_ref, gh
         self.repo_dir, self.review_dir, self.base, self.branch = repo_dir, review_dir, base, branch
-        identity = auth.git_identity()
+        identity = auth.git_identity() if not checkpoint else None
         if identity:
             try:
                 set_git_identity(repo_dir, dev_dir, identity)
@@ -515,8 +523,9 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
                 self.note(f"commits as {identity[0]}")
             except JobError as e:
                 self.note(f"couldn't set the commit identity ({e}); commits keep the default identity")
-        self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
-                  ("Continues", continues_label(cont) if cont else None))
+        if not checkpoint:
+            self.tell("started", ("Repo", job["repo"]), ("Branch", branch),
+                      ("Continues", continues_label(cont) if cont else None))
 
         dev_rules = load_rules(DEV_RULES_FILE, branch=branch, repo=gh_repo)
         try:
@@ -526,95 +535,18 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
             self.note(f"shared memory section skipped: {e}")
         self.dev_rules = dev_rules
         self.review_rules = load_rules(REVIEW_RULES_FILE, branch=branch, repo=gh_repo, base_ref=base_ref)
-        last_comment = None
+        if checkpoint:
+            return self.resume(checkpoint)
         if cont:
-            # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
-            if self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD"):
-                self.lease_check("push", resync=False)
-                self.push_branch(dev_dir, branch, "continue")
-                self.note(f"pushed the commits local branch {branch} had that origin didn't")
-            created = False
-            if pr is None:
-                pr, created = self.continued_pr()
-            if pr:
-                self.record_pr(pr)
-                self.verify_pr("continue", pr)
-                summary = pr.get("body") or ""
-                if not job.get("sync") and not created:
-                    last_comment = self.pr_last_comment(gh, self.pr_number)
-                    self.pr_comment(self.pr_number, continued_comment(job, base, merge_conflicts(dev_dir, base_ref)),
-                                    stage="continue")
-            else:
-                summary = ""
-            self.summary = summary
-        else:
-            self.phase = ("dev", 0)
-            dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, dev_rules)
-            # dev_session: the first round's; dev_sessions: one per dev turn (round 0, then each fix round).
-            self.update(dev_session=dev_session, dev_sessions=[dev_session])
-            self.note(f"dev:\n{summary}")
-            self.summary = summary
-            if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
-                raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
-
-            self.lease_check("push")  # the changed files inside the lease, or wait (lib/devjobs/dev_job_leases.py)
-            self.push_branch(dev_dir, branch, "initial", upstream=True)
-            if gh:
-                if extract_pr_body(summary) is None:
-                    self.note("dev reply lacks the PR body headings; wrapping it under ## What")
-                try:
-                    pr = gh.open_pr(branch, base, job.get("title") or shorten(job["task"], 70), pr_body(summary, job))
-                except Exception:  # noqa: BLE001  (HTTP, transport or token refresh)
-                    job_action(job, "open_pr", "error", "github_error")
-                    raise
-                job_action(job, "open_pr", "ok", pr=pr["number"])
-                self.record_pr(pr)
-            else:
-                job_action(job, "open_pr", "refused", "no_github_identity")
-                self.update(compare_url=f"https://github.com/{gh_repo}/compare/{base}...{branch}")
-        if job.get("sync"):
-            return self.run_sync_job()
-        self.tell("in review", ("Link", job.get("pr_url") or job.get("compare_url")))
-
-        verdict = None
-        for rnd in range(1, MAX_ROUNDS + 1):
-            self.update(round=rnd)
-            # The fresh default branch: a sync turn first when the branch conflicts with it (lib/devjobs/dev_job_sync.py).
-            sync = self.ensure_synced(rnd)
-            self.review_checkout()
-            if rnd == 1 and cont:
-                ask = continued_review_prompt(job, branch, base_ref, self.pr_number, summary, last_comment, MAX_ROUNDS)
-            elif rnd == 1:
-                ask = (f"Task the change is for:\n{job['task']}\n\nReview round {rnd} of {MAX_ROUNDS}.\n\n"
-                       f"PR description by the dev agent:\n{summary}")
-            else:
-                ask = (f"Review round {rnd} of {MAX_ROUNDS}: the dev agent pushed fixes for your findings. "
-                       f"Review the whole change again (git diff {base_ref}...HEAD). Dev agent says:\n{summary}")
-            ask += (f"\n\n{self.merge_note(sync)}" if sync else "") + f"\n\nMerge check: {self.merge_check()}"
-            result = self.review_turn(rnd, ask)  # JobError when there's no verdict, even after the re-ask
-            verdict = result["verdict"]
-            self.update(verdict=verdict)
-            if verdict == "approve":
-                self.tell(f"review {rnd} approved", emoji="✅")
-                break
-            if rnd == MAX_ROUNDS:
-                self.tell(f"review {rnd} has findings", f"Stopping after {MAX_ROUNDS} rounds.", emoji="⚠️")
-                break
-            self.tell(f"review {rnd} has findings", ("Findings", len(result["findings"])), "The dev agent is fixing them.",
-                      emoji="🔁")
-            head = git(dev_dir, "rev-parse", "HEAD")
-            # A fresh dev session per fix round (module docstring, step 5): the prompt carries everything.
-            ask = self.fix_prompt(rnd, dev_dir, base_ref, branch, summary, result)
-            self.phase = ("fix", rnd)
-            fix_session, summary = self.agent_turn(None, ask, dev_dir, dev_rules)
-            self.update(dev_sessions=(job.get("dev_sessions") or []) + [fix_session])
-            self.note(f"dev fix {rnd}:\n{summary}")
-            self.publish_fix(dev_dir, branch, head, gh, self.pr_number, summary)
-            self.summary = summary
-        if verdict == "approve":
-            self.final_check()  # the default branch may have moved since the last round (lib/devjobs/dev_job_sync.py)
-        self.phase = None
-        return verdict, result
+            return self.begin_continuation(pr)
+        self.phase = ("dev", 0)
+        dev_session, summary = self.agent_turn(None, f"Task:\n{job['task']}", dev_dir, dev_rules)
+        self.update(dev_session=dev_session, dev_sessions=[dev_session])
+        self.note(f"dev:\n{summary}")
+        self.summary = summary
+        if not git(dev_dir, "rev-list", f"{base_ref}..HEAD"):
+            raise JobError(f"the dev agent made no commits. It said:\n{summary[:1500]}")
+        return self.publish_initial(summary)
 
     def review_checkout(self):
         """A fresh checkout of the branch tip for the reviewer, so it can't see or keep dev leftovers."""
@@ -710,15 +642,34 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
 def run_job(job, tg, default_chat):
     if not claim(job):
         return
+    resuming = bool(job.get("checkpoint"))
+    if resuming and (problem := dev_job_worker.authorize_checkpoint("resume", job)):
+        # The record and checkout belong to the agent. Keep the worktree for recovery.
+        job.pop("checkpoint", None)
+        job.pop("waiting", None)
+        job.update(status="failed", error=problem, finished=now_iso())
+        save_job(job)
+        leases.unmark_active(JOBS_DIR, job["id"])
+        job_action(job, "lease", "error", "resume_refused")
+        if tg:
+            msg = notice(f"❌ Job {job['id']} could not resume", ("Reason", problem), "The worktree is still on the host.")
+            dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"])
+        return
     runner = Runner(job, tg, job.get("chat_id") or default_chat, default_chat)
-    runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
+    if not resuming:
+        runner.lease_event("grant", globs=len(job["lease"]), whole=leases.WHOLE_REPO in job["lease"])
+    parked = False
     try:
+        if resuming:
+            runner.check_cancel()
         verdict, result = runner.run()
         target = job.get("pr_url") or job.get("compare_url")
         published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
                               and job.get("review_published"))
         if published_approval:
             runner.verify_pr("final")
+    except leases.Parked:
+        parked = True
     except NeedsAttention as e:
         # Done, but not mergeable without the owner (lib/devjobs/dev_job_sync.py): never "Merge, then /deploy".
         finish_job(job, "done", "error", "needs_attention", verdict="needs attention", attention=str(e),
@@ -775,11 +726,18 @@ def run_job(job, tg, default_chat):
                         ("Link", target), None if job.get("review_published") else review_note,
                         format_findings(result)[:2500], emoji="⚠️", terminal=True)
     finally:
-        trace_job_timing(job)
-        runner.cleanup()
+        if parked:
+            runner.logf.close()
+        else:
+            if job.get("checkpoint") or job.get("waiting"):
+                job.pop("checkpoint", None)
+                job.pop("waiting", None)
+                save_job(job)
+            trace_job_timing(job)
+            runner.cleanup()
+            (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
         leases.unmark_active(JOBS_DIR, job["id"])
         leases.drop_pauses(job["id"])
-        (JOBS_DIR / f"{job['id']}.cancel").unlink(missing_ok=True)
 
 
 # The worker loop (threads, scheduling, early check, restart after a deploy): lib/devjobs/dev_job_worker.py.

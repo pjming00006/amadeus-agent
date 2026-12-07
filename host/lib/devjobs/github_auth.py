@@ -177,6 +177,22 @@ class GitHub:
         return [e.get("created_at") or "" for e in self.call("GET", f"/issues/{int(number)}/events?per_page=100") or []
                 if isinstance(e, dict) and e.get("event") == "ready_for_review"]
 
+    def unmerged_closure_times(self, number):
+        """A closure followed by a reopening was unmerged, even if the PR has since merged."""
+        closed, reopened_closures = None, []
+        page = 1
+        while True:
+            events = self.call("GET", f"/issues/{int(number)}/events?per_page=100&page={page}")
+            for event in events:
+                if event.get("event") == "closed":
+                    closed = event["created_at"]
+                elif event.get("event") == "reopened" and closed:
+                    reopened_closures.append(closed)
+                    closed = None
+            if len(events) < 100:
+                return reopened_closures
+            page += 1
+
     def last_comment(self, number):
         """Body of the newest non-empty review or conversation comment on PR `number`, or None.
         The newest 100 of each (GitHub lists them oldest first; the last page is enough for a job's PR)."""

@@ -110,10 +110,15 @@ two jobs plus two chat turns, hence the memory gate below.
   in effect.
 - **PR state.** The existing GitHub webhook and bridge-start rescans look up the PRs needed by the queue.
   Queuing with `--after` also checks PRs that could have already merged or closed. Observed PR status and owner
-  releases are stored separately from the signed job records. A failed GitHub lookup leaves the gate in place.
+  releases are stored separately from the signed job records. The bridge records each verified unmerged closure
+  before acknowledging its queue message. A scan checks PR event history before recording a merge so it can
+  catch a closure followed by a reopening while the bridge was off. A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
   (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. A job that reaches a
-  held PR's files keeps its worktree and pauses. A continuation or sync for that PR can use its slot.
+  held PR's files saves its worktree, next step and remaining deadline, then removes its active marker.
+  A continuation or sync for that PR can use its slot. Once the hold clears and a slot is free, the
+  worker resumes the saved step, including after a restart. Only the worker can ask `ra-turn` to
+  record or consume the digest of a checkpoint for a job that already passed its root check.
   A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
   (job log + event). Outside and held by another running job: the job pauses after the current step
@@ -126,9 +131,9 @@ two jobs plus two chat turns, hence the memory gate below.
   other's files can't both decide to wait.
 - **Early check** (`early_conflicts`, every 10 min while two or more jobs run): `git merge-tree` of each pair of
   running same-repo branches; a real textual conflict asks the younger job to pause at its next check
-  (in-process `PAUSES`), until the older one ends.
+  (in-process `PAUSES`). A job parked for a PR is skipped, including when the runner handles an earlier pause request.
 - **Plumbing.** One marker per running job, `jobs/active/<id>` (written by `claim`, removed when `run_job` ends;
-  the startup sweep clears them): agentctl's idle check and deploy, `ra-sleep` (names only, never the contents)
+  or parks for a PR; the startup sweep clears stale markers): agentctl's idle check and deploy, `ra-sleep` (names only, never the contents)
   and `/host` count any of them, plus the single `jobs/ACTIVE` of a worker from before this change, so a deploy
   during such a worker's job doesn't restart it mid-job. After a deploy the worker starts no new job and exits
   once no job runs (`code_hash`). Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already
@@ -271,7 +276,8 @@ flowchart LR
   `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a same-repo `agent/*` branch; `ping`
   answers `pong`; the rest gets 202 and is dropped. The rescan goes on the chat queue with `DelaySeconds=20`, and
   the same repo's next events within 20 s are dropped as `coalesced` (the delayed message hasn't been read, so its
-  scan sees them). `send_to_bridge`, never `queue_for_bridge`: the host isn't woken; a message waits in SQS up to
+  scan sees them). A verified unmerged closure goes straight to the queue with its PR number and closure time.
+  The host isn't woken. A message waits in SQS up to
   a day. Every request is one `github webhook` [activity](activity-log.md#activity-log) event; refusals carry a fixed reason
   code and are capped at 20 records an hour per execution environment (the rest only in CloudWatch). Only
   allowlisted repo names, known event names and the delivery GUID are recorded.

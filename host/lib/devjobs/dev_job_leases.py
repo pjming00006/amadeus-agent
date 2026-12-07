@@ -70,6 +70,10 @@ LOCK = threading.Lock()  # lease check + widen, so two jobs never take the same 
 PAUSES = {}  # job id -> {"for": job id, "cause": "early_conflict"}: asked to pause at its next check
 
 
+class Parked(Exception):
+    """A job saved its worktree and can give its worker slot back."""
+
+
 # --- Globs ------------------------------------------------------------------------------------------------
 
 def normalize(pattern):
@@ -237,7 +241,8 @@ def resolves_wait(job, other):
 def blocked(job, running, limit, mem_mb, min_mb):
     """Why queued `job` can't start next to `running` now (a "waits: …" text), or None."""
     active = [other for other in running if not parked(other)]
-    count = len(active) if any(resolves_wait(job, other) for other in running) else len(running)
+    count = (len(active) if any(resolves_wait(job, other) for other in running)
+             else sum(not other.get("checkpoint") for other in running))
     if count >= limit:
         return "a job is running" if limit == 1 else f"{count} jobs running (limit {limit})"
     for other in running:
@@ -376,7 +381,7 @@ def early_conflicts(running, repo_dir_of, conflicts_of):
     out = []
     by_repo = {}
     for j in running:
-        if j.get("branch"):
+        if j.get("branch") and not parked(j):
             by_repo.setdefault(j.get("repo"), []).append(j)
     for repo, jobs in by_repo.items():
         jobs.sort(key=lambda j: (j.get("started") or "", j.get("id")))
@@ -393,8 +398,7 @@ def early_conflicts(running, repo_dir_of, conflicts_of):
 
 class LeaseSteps:
     """Needs from the Runner: job, dev_dir, base_ref, _git(), note(), tell(), update(), check_cancel(),
-    refresh_conflicts(), sync_turn(), deadline; and these hooks from lib/devjobs/dev_jobs.py: _list_jobs(),
-    _load_job()."""
+    refresh_conflicts(), sync_turn(), deadline, and _list_jobs() from lib/devjobs/dev_jobs.py."""
 
     def lease_event(self, reason, **meta):
         tracing.write_action("dev_job", "dev_job.lease", "ok", reason, self.job.get("trace_id"),
@@ -410,16 +414,23 @@ class LeaseSteps:
         A wait is recorded (job["waiting"]) under LOCK in the same step that checked for a cycle, so two
         jobs that each hold files the other needs never both wait: the second one sees the first's wait."""
         waited = False
+        if getattr(self, "resync_on_resume", False):
+            self.resync_on_resume = False
+            self.resync()
+            waited = True
         while True:
             self.check_cancel()
             pause = take_pause(self.job["id"])
-            if pause and self._still_running(pause["for"]):
+            if pause:
                 why = f"its branch conflicts with {pause['for']}'s; waiting for that job to end"
                 with LOCK:
-                    recorded = (not waits_on(self.job["id"], pause["for"], self._list_jobs())
+                    jobs = self._list_jobs()
+                    other = next((j for j in jobs if j["id"] == pause["for"] and j["status"] == "running"), None)
+                    recorded = (other and not parked(other)
+                                and not waits_on(self.job["id"], pause["for"], jobs)
                                 and self._record_wait(pause["for"], why))
                 if recorded:
-                    self.wait_for(pause["for"], pause["cause"], why)
+                    self.wait_for(pause["for"], pause["cause"], why, resync=resync)
                     waited = True
                     if resync:
                         self.resync()
@@ -427,20 +438,23 @@ class LeaseSteps:
             holder, why = self._decide(stage)
             if not holder:
                 return waited
-            self.wait_for(holder, "held", why)
+            self.wait_for(holder, "held", why, resync=resync)
             waited = True
             if resync:
                 self.resync()
 
-    def _held_pr(self, jobs, changed):
+    def _held_pr(self, jobs, changed, *, through=None):
         from devjobs import dev_job_gates as gates
 
         return next((other for other in gates.held_leases(jobs, gates.load())
                      if other["repo"] == self.job["repo"] and not same_pr(self.job, other)
-                     and any(covers(lease_of(other), path) for path in changed)), None)
+                     and (same_pr(through, other) if through else any(covers(lease_of(other), path) for path in changed))),
+                    None)
 
     def _decide(self, stage, *, record_wait=True):
         """Under LOCK, widen to unheld files or return the holder's ID and the reason for waiting."""
+        from devjobs import dev_job_gates as gates
+
         job = self.job
         changed = self.changed_files()
         with LOCK:
@@ -455,7 +469,7 @@ class LeaseSteps:
             outside = [f for f in changed if not covers(lease, f)]
             if not outside:
                 return None, ""
-            others = [j for j in jobs if j.get("status") == "running" and j.get("id") != job["id"]
+            others = [j for j in gates.scheduling_jobs(jobs) if j.get("id") != job["id"]
                       and j.get("repo") == job.get("repo")]
             for other in others:
                 held = [f for f in outside if covers(lease_of(other), f)]
@@ -466,10 +480,16 @@ class LeaseSteps:
                               "for this job; taking them (it syncs when it resumes)")
                     self.lease_event("overlap", holder=other["id"], files=len(held), stage=stage)
                     continue
+                pr = None
+                if other.get("checkpoint"):
+                    pr = self._held_pr(jobs, changed, through=parked(other))
+                    if not pr:
+                        # This holder can resume and recheck its branch once this job frees the slot.
+                        continue
                 why = (f"{len(held)} changed file(s) are in {other['id']}'s lease: "
                        + ", ".join(held[:SHOWN]) + ("…" if len(held) > SHOWN else ""))
                 if record_wait:
-                    self._record_wait(other["id"], why)
+                    self._record_wait(other["id"], why, pr=pr)
                 return other["id"], why
             self.update(lease=lease + [literal(f) for f in outside])
         self.note(f"lease widened by {len(outside)} file(s) ({stage}): {', '.join(outside[:20])}")
@@ -485,13 +505,10 @@ class LeaseSteps:
         self.update(waiting=waiting)
         return True
 
-    def _still_running(self, job_id):
-        try:
-            return self._load_job(job_id).get("status") == "running"
-        except (OSError, ValueError):
-            return False
+    def park_if_needed(self, resync):
+        """The production runner overrides this to hand a durable PR wait back to the worker."""
 
-    def wait_for(self, holder, cause, why):
+    def wait_for(self, holder, cause, why, *, resync):
         """Pause until the running holder and any PR holds clear. Stop the deadline while parked."""
         started = time.monotonic()
         self.lease_event("pause", holder=holder, cause=cause)
@@ -500,6 +517,7 @@ class LeaseSteps:
             changed = self.changed_files()
             while True:
                 self.check_cancel()
+                self.park_if_needed(resync)
                 with LOCK:
                     if self._can_resume(holder, changed):
                         self.job.pop("waiting", None)
@@ -509,7 +527,7 @@ class LeaseSteps:
         finally:
             waited = time.monotonic() - started
             self.deadline += waited
-            if self.job.get("waiting"):
+            if self.job.get("waiting") and not self.job.get("checkpoint"):
                 with LOCK:
                     self.job.pop("waiting", None)
                     self.update()
@@ -520,7 +538,7 @@ class LeaseSteps:
         """Caller holds LOCK so a resumed job and a new claim cannot take the same slot."""
         jobs = self._list_jobs()
         running = [j for j in jobs if j.get("status") == "running" and j["id"] != self.job["id"]]
-        if any(j["id"] == holder for j in running):
+        if any(j["id"] == holder and not parked(j) for j in running):
             return False
         pr = self._held_pr(jobs, changed)
         if pr:
@@ -534,7 +552,12 @@ class LeaseSteps:
 
     def resync(self):
         """After a pause: sync with the fresh default branch when the branch conflicts with it."""
-        conflicts = self.refresh_conflicts()
-        if conflicts:
-            self.sync_turn(conflicts, self.job.get("round") or 0)
+        self.resyncing = True
+        try:
+            pending = getattr(self, "pending_sync", None)
+            conflicts = pending["files"] if pending else self.refresh_conflicts()
+            if conflicts:
+                self.sync_turn(conflicts, self.job.get("round") or 0)
+        finally:
+            self.resyncing = False
 

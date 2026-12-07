@@ -4,6 +4,7 @@ import json
 
 from chat.telegram_format import BUTTON, notice
 from devjobs import dev_job_leases as leases
+from devjobs.dev_job_cards import parse_time
 from devjobs.job_queue import job_action, job_claim_lock
 import host_config
 from tracing import tracing
@@ -91,7 +92,11 @@ def tracked_prs(jobs, state):
     return {key for job in tracked if (key := pr_key(job)) and pr_status(state, key) != "merged"}
 
 
-def record_pr_states(repo, statuses, observed, trace_id):
+def record_unmerged_close(repo, number, closed_at, trace_id):
+    record_pr_states(repo, {number: "closed"}, closed_at, trace_id, webhook_close=number)
+
+
+def record_pr_states(repo, statuses, observed, trace_id, *, webhook_close=None, closures=None):
     """Apply verified GitHub states atomically with owner releases, discarding older observations."""
     if not statuses:
         return
@@ -107,6 +112,12 @@ def record_pr_states(repo, statuses, observed, trace_id):
         for number, status in statuses.items():
             key = str(number)
             if prs.get(key) == "merged" or (status != "merged" and seen.get(key, 0) > observed):
+                if webhook_close == number and number in held:
+                    job = held[number]
+                    finished = parse_time(job.get("finished"))
+                    if finished and finished.timestamp() <= observed:
+                        state.setdefault("released_leases", {})[job["id"]] = True
+                        releases.append((job, status))
                 continue
             if status == "closed" or prs.get(key) == "closed":
                 closed.add((repo, number))
@@ -115,16 +126,28 @@ def record_pr_states(repo, statuses, observed, trace_id):
                 job = held[number]
                 state.setdefault("released_leases", {})[job["id"]] = True
                 releases.append((job, status))
-        if closed:
+        if webhook_close is not None:
+            # A later scan may already have seen a reopened or merged PR. Keep the historical closure.
+            remember_closed_dependencies(jobs, state, {(repo, webhook_close)}, queued_by=observed)
+        elif closed:
             remember_closed_dependencies(jobs, state, closed)
+        for number, stamps in (closures or {}).items():
+            latest = max((at.timestamp() for stamp in stamps if (at := parse_time(stamp))), default=None)
+            if latest is not None:
+                remember_closed_dependencies(jobs, state, {(repo, number)}, queued_by=latest)
         host_config.write_json(_path(), state)
+    if webhook_close is not None:
+        tracing.write_action("pr_sync", "pr_sync.job_pr", "ok", "unmerged_close", trace_id, pr=webhook_close)
     for job, status in releases:
         job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger=status, origin_trace_id=trace_id)
 
 
-def remember_closed_dependencies(jobs, state, closed):
+def remember_closed_dependencies(jobs, state, closed, *, queued_by=None):
     by_id = {job["id"]: job for job in jobs}
     for job in queue_order(jobs):
+        created = parse_time(job.get("created"))
+        if queued_by is not None and created is not None and created.timestamp() > queued_by:
+            continue
         if job["id"] in state.get("released_dependencies", {}):
             continue
         for jid in job.get("after", ()):
@@ -212,7 +235,19 @@ def running_jobs(jobs):
     return [j for j in jobs if j.get("status") == "running"]
 
 
-def startable(jobs, mem_mb=None, limit=None, *, only=None):
+def scheduling_jobs(jobs):
+    """A checkpoint claimed for resumption counts as active while the runner restores it."""
+    from devjobs import dev_jobs
+
+    running = running_jobs(jobs)
+    if not any(job.get("checkpoint") for job in running):
+        return running
+    active = set(dev_jobs.active_ids())
+    return [dict(job, checkpoint=None, waiting=None) if job.get("checkpoint") and job["id"] in active else job
+            for job in running]
+
+
+def startable(jobs, mem_mb=None, limit=None):
     """dev_job_leases.schedule() over the job records: (queued jobs that may start now in queue order,
     {job id: why it waits}). mem_mb: MemAvailable now (None: not measured yet)."""
     state = load()
@@ -220,14 +255,12 @@ def startable(jobs, mem_mb=None, limit=None, *, only=None):
     by_id = {j["id"]: j for j in jobs}
     ready, waits = [], {}
     for job in queue_order(jobs):
-        if only is not None and job["id"] not in only:
-            continue
         wait = dependency_wait(job, by_id, state)
         if wait:
             waits[job["id"]] = wait[1] if wait[0] == "Waits" else f"Blocked: {wait[1]}"
         else:
             ready.append(dict(job, lease=inherited_scope(job, held)))
-    start, lease_waits = leases.schedule(ready, running_jobs(jobs), limit or leases.max_parallel(), mem_mb,
+    start, lease_waits = leases.schedule(ready, scheduling_jobs(jobs), limit or leases.max_parallel(), mem_mb,
                                        leases.min_free_mb(), held=held)
     # The worker sends the unchanged, signed queue record to root before claiming it.
     return [by_id[j["id"]] for j in start], {**waits, **lease_waits}
