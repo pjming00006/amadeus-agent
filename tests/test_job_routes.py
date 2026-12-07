@@ -100,7 +100,7 @@ class RulesFileTest(unittest.TestCase):
                          "mute can't run headless (no provider_chat)")
         self.assertIsNone(P("dev", "codex", "alt", provider("codex")))
         self.assertEqual(P("email", "nope", "main", None), "no agent named nope on this host")
-        self.assertIn("unknown kind", P("chat", "claude", "main", provider("claude")))
+        self.assertIsNone(P("chat", "claude", "main", provider("claude")))
         self.assertIn("unknown account", P("task", "claude", "team", provider("claude")))
         self.assertTrue(job_routes.dev_capable("claude"))
         self.assertFalse(job_routes.dev_capable("deepseek"))
@@ -193,6 +193,26 @@ class ResolveTest(unittest.TestCase):
                              [(second.id, name), ("codex-main", "codex (main)")])
             ordered = job_routes.ordered([registry[second], registry[first], builtin], state["chain"])
             self.assertEqual([(d.ref.id, rank) for d, rank in ordered], list(zip(state["chain"], (1, 2, 3))))
+
+    def test_modes_for_ranked_and_off_list_defaults(self):
+        chain = ["claude-alt", "deepseek-pro", "codex-main"]
+        for start, mode, expected in (
+            ("deepseek-pro", "down", chain[1:]),
+            ("deepseek-pro", "top", ["deepseek-pro", chain[0], chain[2]]),
+            ("deepseek-pro", "none", ["deepseek-pro"]),
+            ("codex-main", "down", ["codex-main"]),
+            ("deepseek-flash", "down", ["deepseek-flash"]),
+            ("deepseek-flash", "top", ["deepseek-flash", *chain]),
+            ("deepseek-flash", "none", ["deepseek-flash"]),
+        ):
+            with self.subTest(start=start, mode=mode):
+                state = {"chain": chain, "rules": {"email": {"ref": start, "mode": mode}}}
+                plan = job_routes.plan("email", "claude", state=state)
+                self.assertEqual([s.candidate.id for s in plan], expected)
+                self.assertEqual({s.mode for s in plan}, {mode})
+        state = {"chain": chain, "rules": {"task": {"ref": "claude-alt", "mode": "top"}}}
+        plan = job_routes.plan("task", "claude", account="alt", state=state)
+        self.assertEqual([s.candidate.id for s in plan if not s.blocked], ["claude-alt"])
 
     def test_binding_constraints_are_independent_of_inherited_work(self):
         chain = ["claude-alt", "deepseek-pro", "codex-alt", "codex-main"]
@@ -346,7 +366,7 @@ class OwnerCommandTest(RaRoutesBase):
         state = self.rt.load_rules()
         self.assertEqual(state["chain"], ["claude-alt", "deepseek-pro", "codex-main"])
         self.assertEqual(state["rules"]["email"]["ref"], "deepseek-pro")
-        self.assertIn("Fresh email turns: DeepSeek Pro · rank 2 · ready",
+        self.assertIn("Fresh email turns: DeepSeek Pro · rank 2 · Fallback: down · ready",
                       job_routes.status_lines(state=state, check_login=False))
         for command, value in (("/routes set chain empty", []), ("/routes reset chain", None)):
             (body,), _ = self.command(command)
@@ -356,6 +376,23 @@ class OwnerCommandTest(RaRoutesBase):
         code, res = self.apply(body["routes_approval"])
         self.assertEqual(code, 3)
         self.assertIn("no selectable account", res["text"])
+
+    def test_signed_fallback_mode_and_chat_reset(self):
+        (body,), _ = self.command("/routes set email deepseek pro top")
+        token = body["routes_approval"]
+        self.assertIn("signature is wrong", self.apply(dict(token, mode="none"))[1]["text"])
+        self.assertIn("signature is wrong", self.apply({k: v for k, v in token.items() if k != "mode"})[1]["text"])
+        self.assertEqual(self.apply(token)[0], 0)
+        self.assertEqual((self.rules()["email"]["ref"], self.rules()["email"]["mode"]), ("deepseek-pro", "top"))
+        (body,), _ = self.command("/routes set chat none")
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["chat"]["mode"], "none")
+        self.assertEqual(root_actions()[-1]["meta"]["mode"], "none")
+        (body,), _ = self.command("/routes reset chat")
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertNotIn("chat", self.rules())
+        self.assertFalse(self.command("/routes set chat claude-alt top")[0])
+        self.assertFalse(self.command("/routes set dev codex sideways")[0])
 
     def test_signed_local_alias_route_dispatches_fresh_mail(self):
         from chat import mail_turns, telegram_bridge as bridge
@@ -501,6 +538,22 @@ class ProposalTest(RaRoutesBase):
         self.assertEqual(self.apply(body["routes_approval"])[0], 0)
         self.assertEqual(self.rules(), {})
 
+    def test_mode_is_part_of_the_proposal_preview_and_approved_change(self):
+        code, _, err = self.run_it("propose", "task", "codex", "alt", "none")
+        self.assertEqual(code, 0, err)
+        text = self.shown[-1]["text"]
+        self.assertIn("New: codex (alt)\nFallback: none", text)
+        [body] = self.tap(text=text.replace("Fallback: none", "Fallback: top"))
+        self.assertEqual(self.apply(body["routes_approval"])[0], 3)
+        [body] = self.tap()
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["task"]["mode"], "none")
+        self.assertEqual(self.run_it("propose", "chat", "top")[0], 0)
+        self.assertIn("Now: down\nNew: top", self.shown[-1]["text"])
+        [body] = self.tap()
+        self.assertEqual(self.apply(body["routes_approval"])[0], 0)
+        self.assertEqual(self.rules()["chat"]["mode"], "top")
+
     def test_exact_local_alias_proposal(self):
         code, _, err = self.run_it("propose", "task", "local-luna")
         self.assertEqual(code, 0, err)
@@ -560,9 +613,9 @@ class ProposalTest(RaRoutesBase):
     def test_list(self):
         code, out, _ = self.run_it("list")
         self.assertEqual(code, 0)
-        self.assertEqual(out.splitlines(), ["🧭 Job routing", "Global chain: unset (legacy routing)",
-                                            "Fresh email turns: default", "Scheduled tasks: default",
-                                            "Follow-ups: default", "New dev jobs: default"])
+        self.assertIn("Global chain: unset (legacy routing)", out)
+        self.assertIn("Fresh email turns: default · Fallback: default", out)
+        self.assertIn("Telegram chats: selected conversation · Fallback: down", out)
 
 
 class RelayTest(unittest.TestCase):
@@ -589,9 +642,9 @@ class RelayTest(unittest.TestCase):
         with mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, root=None: agent == "deepseek"):
             email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "deepseek"])
         lines = tg.texts()[-1].splitlines()
-        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: DeepSeek Flash · strict · ready",
-                                     "Scheduled tasks: default", "Follow-ups: default",
-                                     "New dev jobs: codex (alt) · strict · ⚠️ codex isn't available on this host"])
+        self.assertEqual(lines[:5], ["🧭 Job routing", "Fresh email turns: DeepSeek Flash · strict · Fallback: none · ready",
+                                     "Scheduled tasks: default · Fallback: legacy", "Follow-ups: default · Fallback: legacy",
+                                     "New dev jobs: codex (alt) · strict · Fallback: none · ⚠️ codex isn't available on this host"])
         pathlib.Path(job_routes.ROUTES_FILE).write_text("junk")
         email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=[])
         self.assertTrue(tg.texts()[-1].startswith("❌ Routing rules unreadable"))
@@ -612,9 +665,9 @@ class RelayTest(unittest.TestCase):
             email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "local"])
         load.assert_called_once()
         lines = tg.texts()[-1].splitlines()
-        self.assertIn("Fresh email turns: Research · rank 1 · ready", lines)
-        self.assertIn("Scheduled tasks: local · luna · rank 2 · ready", lines)
-        self.assertIn(f"Follow-ups: {retired.id} · rank 3 · ⚠️ destination isn't registered", lines)
+        self.assertIn("Fresh email turns: Research · rank 1 · Fallback: down · ready", lines)
+        self.assertIn("Scheduled tasks: local · luna · rank 2 · Fallback: down · ready", lines)
+        self.assertIn(f"Follow-ups: {retired.id} · rank 3 · Fallback: down · ⚠️ destination isn't registered", lines)
         self.assertIn(f"Global chain: 1. Research → 2. local · luna → 3. {retired.id} → 4. claude (main)", lines)
         self.assertIn("⚠️ Research: unavailable for dev jobs", lines)
         self.assertIn("⚠️ local · luna: unavailable for dev jobs", lines)

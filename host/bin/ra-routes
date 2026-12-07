@@ -2,9 +2,9 @@
 """ra-routes: job routing rules, root side (docs/architecture/routing.md, docs/setup/routing.md).
 
   sudo ra-routes list                       the rules: which provider and account runs each kind of background work
-  sudo ra-routes propose KIND AGENT [ACCOUNT]
-                                            ask the owner to route KIND to AGENT (ACCOUNT, default main): an
-                                            Approve / Discard card in Telegram; nothing changes until the tap
+  sudo ra-routes propose KIND DESTINATION [down|top|none]
+                                            ask the owner to set a destination and fallback mode in Telegram
+  sudo ra-routes propose chat down|top|none
   sudo ra-routes propose KIND --reset       ask the owner to drop KIND's rule (back to the default behaviour)
   ra-routes --approval < TOKEN              a signed Telegram command (/routes set|reset) or Approve / Discard tap
                                             under a proposal (the chat bridge runs this)
@@ -126,7 +126,7 @@ MAX_PER_DAY = 10
 NONCE = re.compile(r"[0-9a-f]{32}")
 KIND_WORDS = {"mail": "an email", "peer_mail": "a correspondent's email", "task": "a scheduled task",
               "followup": "a follow-up", "jobfail": "a failed job's investigation"}
-USAGE = ("usage: ra-routes list | propose KIND DESTINATION | propose KIND --reset | "
+USAGE = ("usage: ra-routes list | propose KIND DESTINATION [down|top|none] | propose chat down|top|none | propose KIND --reset | "
          "propose chain ID …|empty|--reset | --approval < TOKEN | "
          f"profiles [propose …] (KIND: {', '.join(routes.KINDS)})")
 PROFILE_USAGE = ("usage: ra-routes profiles [propose create BUILTIN NAME [SETTINGS_JSON] | "
@@ -181,7 +181,7 @@ def log_event(event, **extra):
         subject += f" -> {routes.label(extra['agent'], extra.get('account'))}"
     activity.from_audit("routes", event, dict(extra, action=extra.get("action") or "set"), extra.get("request"),
                         subject, {"kind": extra.get("kind"), "agent": extra.get("agent"),
-                                  "account": extra.get("account"), "chain": extra.get("chain"),
+                                  "account": extra.get("account"), "mode": extra.get("mode"), "chain": extra.get("chain"),
                                   "profile_id": extra.get("profile_id")}, "ra-routes", EVENTS)
 
 
@@ -231,12 +231,14 @@ def route_target(value):
     return destinations.resolve(ref)
 
 
-def check_change(op, kind, agent, account):
+def check_change(op, kind, agent, account, mode=""):
     """Refused unless op/kind/agent/account make a change root may apply."""
     if op not in OPS:
         raise Refused(f"unknown change {op!r}")
+    if mode and (mode not in destinations.FALLBACK_MODES or op != "set" or kind == destinations.CHAIN):
+        raise Refused("invalid fallback mode for this change")
     if op == "reset":
-        if kind not in (*routes.KINDS, "all", destinations.CHAIN):
+        if kind not in (*routes.RULE_KINDS, "all", destinations.CHAIN):
             raise Refused(f"unknown kind {kind!r} (use {', '.join(routes.KINDS)}, chain or all)")
         return
     if kind == destinations.CHAIN:
@@ -246,6 +248,10 @@ def check_change(op, kind, agent, account):
             registry = routing_registry()
         if account or any(ref not in registry for ref in refs):
             raise Refused("use known destination IDs in the chain")
+        return
+    if kind == destinations.CHAT:
+        if agent or account or not mode:
+            raise Refused("chat routing takes a fallback mode only")
         return
     if agent_profiles.PROFILE_ID.fullmatch(agent):
         if kind == "dev":
@@ -279,12 +285,15 @@ def new_rule(agent, account, dest=None):
 
 def status_lines(state):
     return [f"Global chain: {routes.chain_text(state.get('chain'))}",
-            *(f"{routes.LABELS[k]}: {routes.rule_text(state['rules'].get(k))}" for k in routes.KINDS)]
+            *(f"{routes.LABELS[k]}: {routes.rule_text(state['rules'].get(k))} · Fallback: "
+              f"{state['rules'].get(k, {}).get('mode', 'default')}" for k in routes.KINDS),
+            f"Telegram chats: selected conversation · Fallback: "
+            f"{state['rules'].get(destinations.CHAT, {}).get('mode', 'down')}"]
 
 
-def apply_change(op, kind, agent, account, at, by, via):
+def apply_change(op, kind, agent, account, at, by, via, mode=""):
     """Apply the already authorized change with the lock held."""
-    dest = check_change(op, kind, agent, account)
+    dest = check_change(op, kind, agent, account, mode)
     state = load_rules()
     if kind == destinations.CHAIN:
         if op == "set":
@@ -293,17 +302,20 @@ def apply_change(op, kind, agent, account, at, by, via):
             state.pop("chain", None)
         target = routes.chain_text(state.get("chain"))
     elif op == "set":
-        rule = new_rule(agent, account, dest)
+        rule = {} if kind == destinations.CHAT else new_rule(agent, account, dest)
+        if mode:
+            rule["mode"] = mode
         state["rules"][kind] = dict(rule, changed=int(at), by=by, via=via)
-        target = dest.label if dest else routes.rule_text(rule)
+        target = "selected conversation" if kind == destinations.CHAT else (
+            dest.label if dest else routes.rule_text(rule))
     else:
-        for k in (routes.KINDS if kind == "all" else (kind,)):
+        for k in (routes.RULE_KINDS if kind == "all" else (kind,)):
             state["rules"].pop(k, None)
         target = "default"
     state["changed"] = max(state["changed"], int(at))
     save_rules(state)
     metadata = ({"chain": state.get("chain")} if kind == destinations.CHAIN
-                else {"agent": agent or None, "account": account or None})
+                else {"agent": agent or None, "account": account or None, "mode": mode or None})
     trace(f"routes.{op}", kind=kind, via=via.split(":")[0], **metadata)
     log_event("changed", action=op, kind=kind, **metadata,
               request=via.split(":")[1] if via.startswith("proposal:") else None, by_telegram=by.split(":")[1])
@@ -311,7 +323,10 @@ def apply_change(op, kind, agent, account, at, by, via):
         return f"🧭 Routing {'set' if op == 'set' else 'reset'}\nGlobal chain: {target}"
     what = routes.LABELS.get(kind, "All work")
     title = "🧭 Routing set" if op == "set" else "🧭 Routing reset"
-    return f"{title}\nWork: {what}\nRuns on: {target}"
+    if kind == destinations.CHAT:
+        return f"{title}\nWork: {what}\nFallback: {mode or 'down'}"
+    suffix = f"\nFallback: {mode}" if mode else ""
+    return f"{title}\nWork: {what}\nRuns on: {target}{suffix}"
 
 
 # ---- proposals (an agent asks, the owner taps) -------------------------------------------------------------
@@ -553,6 +568,8 @@ def render_preview(meta, h):
     if meta["kind"] == destinations.CHAIN:
         previous = routes.chain_text(meta["before_chain"])
         new = routes.chain_text(split_chain(meta["agent"]) if meta["op"] == "set" else None)
+    elif meta["kind"] == destinations.CHAT:
+        previous, new = meta["was"], meta.get("mode") or "down"
     else:
         previous = meta["was"]
         if meta["v"] == 1:  # pending previews issued by earlier host bundles
@@ -569,6 +586,8 @@ def render_preview(meta, h):
                    or routes.rule_text(new_rule(meta["agent"], meta["account"])))
         else:
             new = "default"
+    if "mode" in meta and meta["kind"] != destinations.CHAT:
+        extra.append(f"Fallback: {meta['mode'] or 'default (down if ranked, top if off-list)'}")
     return "\n".join([
         f"🧭 Change job routing? (request {meta['id']})",
         f"Work: {routes.LABELS[meta['kind']]}",
@@ -585,12 +604,12 @@ def invoke_bot(payload):
     return approval.invoke_bot(payload, ENV_FILE)
 
 
-def propose(op, kind, agent, account, now, profile_args=()):
+def propose(op, kind, agent, account, now, profile_args=(), mode=""):
     """Freeze a proposal and show it to the owner in Telegram. -> the request id."""
-    trace("routes.propose", kind=kind if kind in (*routes.KINDS, "all", destinations.CHAIN, "profile") else None,
+    trace("routes.propose", kind=kind if kind in (*routes.RULE_KINDS, "all", destinations.CHAIN, "profile") else None,
           op=op)
     proposal_refusal()
-    dest = check_change(op, kind, agent, account) if kind != "profile" else None
+    dest = check_change(op, kind, agent, account, mode) if kind != "profile" else None
     if kind == "all":
         raise Refused("propose one kind at a time")
     chat = approval.request_chat()
@@ -602,8 +621,11 @@ def propose(op, kind, agent, account, now, profile_args=()):
             change = profile_change(op, profile_args)
         else:
             state = load_rules()
-            change = {"agent": agent if op == "set" else "", "account": account if op == "set" else "",
-                      "was": routes.rule_text(state["rules"].get(kind))}
+            current = state["rules"].get(kind)
+            was = (current or {}).get("mode", "down") if kind == destinations.CHAT else routes.rule_text(current)
+            change = {"agent": agent if op == "set" else "", "account": account if op == "set" else "", "was": was}
+            if kind in routes.RULE_KINDS and op == "set":
+                change["mode"] = mode
             if kind == destinations.CHAIN:
                 change["before_chain"] = state.get("chain")
             elif op == "set" and agent_profiles.PROFILE_ID.fullmatch(agent):
@@ -643,7 +665,7 @@ def propose(op, kind, agent, account, now, profile_args=()):
 def change_metadata(meta):
     if meta["kind"] == destinations.CHAIN:
         return {"chain": split_chain(meta["agent"]) if meta["op"] == "set" else None}
-    return {"agent": meta["agent"] or None, "account": meta["account"] or None}
+    return {"agent": meta["agent"] or None, "account": meta["account"] or None, "mode": meta.get("mode") or None}
 
 
 def take_request(token, now):
@@ -688,7 +710,7 @@ def apply_tap(token, now, verified=None):
         log_event("approved", request=meta["id"], kind=meta["kind"], action=meta["op"], by_telegram=token["u"],
                   **change_metadata(meta))
         return apply_change(meta["op"], meta["kind"], meta["agent"], meta["account"], now,
-                            f"telegram:{token['u']}", f"proposal:{meta['id']}")
+                            f"telegram:{token['u']}", f"proposal:{meta['id']}", meta.get("mode", ""))
 
 
 # ---- the owner's /routes set|reset ----------------------------------------------------------------------------
@@ -696,22 +718,25 @@ def apply_tap(token, now, verified=None):
 def command_signing_input(t):
     """Same as signing_input() in the wake bot's routes.py."""
     return "\n".join([COMMAND_DOMAIN, t["act"], t["op"], t["kind"], t["agent"], t["account"], t["n"], str(t["iat"]),
-                      str(t["exp"]), t["u"]]).encode()
+                      str(t["exp"]), t["u"], *([t["mode"]] if "mode" in t else [])]).encode()
 
 
 COMMAND_SHAPE = {"v": lambda v: v == 1, "act": "routes".__eq__, "op": OPS.__contains__,
-                 "kind": (*routes.KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: len(v) <= 800 and all(routes.AGENT.fullmatch(x) for x in v.split(",") if x),
+                 "kind": (*routes.RULE_KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: len(v) <= 800 and all(routes.AGENT.fullmatch(x) for x in v.split(",") if x),
                  "account": lambda v: v in ("", *routes.ACCOUNTS), "n": NONCE.fullmatch,
                  "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
                  "sig": approval.HEX64}
 
 
 def apply_command(token, now):
+    shape = COMMAND_SHAPE
+    if isinstance(token, dict) and "mode" in token:
+        shape = {**shape, "mode": destinations.FALLBACK_MODES.__contains__}
     token = approval.check_signed_command(token, approval.load_approval_key(KEY_FILE, SECRETS_DIR), now,
-                                          COMMAND_SHAPE, command_signing_input, "/routes", "/routes command")
+                                          shape, command_signing_input, "/routes", "/routes command")
     op, kind = token["op"], token["kind"]
     agent, account = (token["agent"], token["account"]) if op == "set" else ("", "")
-    if op == "set" and ((not agent and kind != destinations.CHAIN) or kind == "all"):
+    if op == "set" and ((not agent and kind not in (destinations.CHAIN, destinations.CHAT)) or kind == "all"):
         raise Refused("/routes set needs one kind and an agent")
     with lock():
         used = read_json(path("nonces.json"), [])
@@ -721,7 +746,7 @@ def apply_command(token, now):
         if token["iat"] < load_rules()["changed"]:
             raise Refused("a newer routing change was made since this command; send /routes again")
         files.write_private(path("nonces.json"), json.dumps((used + [token["n"]])[-200:]))
-        return apply_change(op, kind, agent, account, token["iat"], f"telegram:{token['u']}", "command")
+        return apply_change(op, kind, agent, account, token["iat"], f"telegram:{token['u']}", "command", token.get("mode", ""))
 
 
 def cmd_approval(stdin):
@@ -799,11 +824,12 @@ def run(argv, stdin=None):
             except ValueError as e:
                 raise Refused(str(e)) from None
             rid, meta = propose("set", kind, chain, "", now)
-        elif len(words) <= 2:
-            agent, *binding = words
-            if agent == "deepseek" and binding and binding[0] in ("flash", "pro"):
-                agent, binding = f"deepseek-{binding[0]}", []
-            rid, meta = propose("set", kind, agent, binding[0] if binding else "", now)
+        elif kind in routes.RULE_KINDS:
+            try:
+                agent, account, mode = destinations.route_argument(kind, words)
+            except ValueError as e:
+                raise Refused(str(e)) from None
+            rid, meta = propose("set", kind, agent, account, now, mode=mode)
         else:
             raise Refused(USAGE)
         work = routes.LABELS[meta["kind"]]
