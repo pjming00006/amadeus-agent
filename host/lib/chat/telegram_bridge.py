@@ -105,7 +105,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
-from chat.chat_turn import continue_route, load_route_state, next_route, plan_route
+from chat.chat_turn import continue_route, load_route_state, next_route, plan_route, run_with_typing
 from chat.chat_turn import switch_agent as switch_chat_agent
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
@@ -320,8 +320,9 @@ def handle(tg, allowed, state, msg, turn=None):
         return
     trace_id = tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
     route_state = load_route_state(trace_id)
+    ordered = route_state is not None and route_state.get("chain") is not None
     # Only a verified unset chain enables legacy reply routing.
-    preserve_route = route_state is None or route_state.get("chain") is not None
+    preserve_route = route_state is None or ordered
     if msg.get("command") == "stay":  # lib/chat/bridge_controls.py went back; run the same text here
         r = msg.get("rerun") or {}
         with turn.lock:
@@ -330,7 +331,8 @@ def handle(tg, allowed, state, msg, turn=None):
             sel = current_selection(state, key, preserve_route=preserve_route)
         images = r.get("images") or []
         return chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
-                         r.get("need"), attachments=len(images), message=r.get("message"),
+                         r.get("need"), attachments=len(r.get("saved_paths") or images), message=r.get("message"),
+                         saved_paths=r.get("saved_paths") or (),
                          route_state=route_state, trace_id=trace_id)
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
@@ -347,22 +349,28 @@ def handle(tg, allowed, state, msg, turn=None):
     if note:  # the switch notice goes out before anything runs
         tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
     # An album is photos or documents only (Telegram doesn't mix them), so one feature covers it.
-    images, need = [], (telegram_files.needed_feature(file) if file else None)
+    images, saved_paths, need = [], [], (telegram_files.needed_feature(file) if file else None)
     if file:
         now = telegram_files.local_now(TIMEZONE)
-        text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents,
-                                                   lambda a: agent_features(a, model if a == agent else None), now)
+        if ordered:
+            saved = list(telegram_files.save_many(tg, msg, files, now))
+            saved_paths = [str(path) for path, _ in saved]
+            images = [str(path) for path, item in saved if telegram_files.is_image(item)]
+            text = telegram_files.prompt_many(saved, text) if saved else None
+        else:
+            text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents,
+                                                       lambda a: agent_features(a, model if a == agent else None), now)
         if text is None:
             return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
     message = text  # The owner's text and new attachments, before adding any conversation context.
     text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
     back = sw and keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need, message,
-                               preserve_route=preserve_route)
+                               preserve_route=preserve_route, saved_paths=saved_paths)
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
     return chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need,
-                     sw, len(files), images_checked=not back, message=message,
+                     sw, len(files), images_checked=not back, message=message, saved_paths=saved_paths,
                      route_state=route_state, trace_id=trace_id)
 
 
@@ -390,14 +398,16 @@ def route_reply(state, key, msg, turn, agents, *, preserve_route=False):
     return sw, note
 
 
-def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need, message=None, *, preserve_route=False):
+def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need, message=None, *, preserve_route=False,
+                  saved_paths=()):
     """Keep the switched turn's prompt for its stay button. -> the (agent, session, account) to run
     in when a stay tap came first (while the file downloaded): it went back now and said so."""
     with turn.lock:
         chat = state.get(key) or {}
         switch = chat.get("switch") or {}
         stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
-        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need, message)
+        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need, message,
+                                                                  saved_paths=saved_paths)
         sel = current_selection(state, key, preserve_route=preserve_route) if back else None
         save_state(state)
     if stay_trace_id:
@@ -411,7 +421,7 @@ def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need, mess
 
 
 def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0, *,
-              images_checked=False, message=None, route_state, trace_id):
+              images_checked=False, message=None, saved_paths=(), route_state, trace_id):
     """One chat turn in the chat's current conversation sel = (agent, session, account): run, save,
     reply, index the messages. sw is the reply-switch record. With legacy routing, a failed resume
     or usage limit after a reply-switch returns to the previous conversation."""
@@ -461,10 +471,13 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
             else:
                 unavailable = job_routes.problem(selected, agents)
         options["ordered"] = True
-    # A reply-switch can change destination after the download. Recheck the saved paths
-    # for a Stay rerun or automatic return before passing the prompt or images to the agent.
-    if not unavailable and images and not images_checked and "images" not in agent_features(agent, model):
-        telegram_files.send_unsupported(tg, msg, agent, "images", images, chat_agents(), agent_features)
+    # Ordered intake saves the files before preflight. Only a ready primary can reject them.
+    # Legacy intake already checked features unless the conversation changed after download.
+    paths = saved_paths or (images if not images_checked else ())
+    if not unavailable and need and paths and need not in agent_features(agent, model):
+        if selected:
+            job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
+        telegram_files.send_unsupported(tg, msg, agent, need, paths, agents, agent_features)
         return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
@@ -477,7 +490,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     else:
         if selected:
             job_routes.record(selected, "started", trace_id=trace["trace_id"])
-        session, reply, limit = run_with_typing(tg, agent, session, context + with_summary(prompt, summary),
+        session, reply, limit = run_with_typing(run_agent, tg, agent, session, context + with_summary(prompt, summary),
                                                 msg, turn, images, account, trace, model, **options)
         if selected:
             retry = (limit or {}).get("safe_retry")
@@ -553,26 +566,6 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
 def commit_turn(state, key, turn, agent, account, session, what, update):
     return conversations.commit_turn(state, key, turn, new_chat(agent, account), session, account, what, update,
                                      save_state)
-
-
-def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
-                    model=None, **options):
-    """run_agent with a typing indicator. model: the conversation's (chat_selection.chat_model)."""
-    stop = threading.Event()
-    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
-    try:
-        extra = dict(options)
-        if images:
-            extra["images"] = images
-        if account:
-            extra["account"] = account
-        if trace:
-            extra["trace"] = trace
-        if model:
-            extra["model"] = model
-        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
-    finally:
-        stop.set()
 
 
 def no_fallback_reason(agent):

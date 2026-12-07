@@ -97,12 +97,12 @@ def binding(agent, account, root=None):
     return None if accounts.single_binding(agent, root or RA_ROOT) and account in (None, accounts.DEFAULT) else account
 
 
-def destination(agent, account, alias=None, root=None):
+def destination(agent, account, alias=None, root=None, *, registry=None):
     """Canonical identity for a resolved runtime tuple; also used by Telegram."""
     account = binding(agent, account, root)
-    builtin = destinations.find(agent, account, alias)
-    if builtin:
-        return builtin
+    matched = destinations.find(agent, account, alias, registry=registry)
+    if matched:
+        return matched
     id_ = "legacy:" + ":".join(filter(None, (agent, account, alias)))
     return destinations.Destination(destinations.Ref(id_), agent, account, alias, f"{agent} · {alias}" if alias else None)
 

@@ -135,6 +135,26 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
             return "", "", timed_out
 
 
+def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
+                    model=None, **options):
+    """Run the provider turn while showing a typing indicator."""
+    stop = threading.Event()
+    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
+    try:
+        extra = dict(options)
+        if images:
+            extra["images"] = images
+        if account:
+            extra["account"] = account
+        if trace:
+            extra["trace"] = trace
+        if model:
+            extra["model"] = model
+        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
+    finally:
+        stop.set()
+
+
 def load_route_state(trace_id):
     """Read one routing snapshot for reply selection and dispatch."""
     try:
@@ -149,10 +169,7 @@ def plan_route(state, agent, account, model, profile_id, target):
     mode = job_routes.chat_mode(state)
     alias = model or chat_selection.default_model(agent)
     if target is None:
-        identity = job_routes.destination(agent, account, alias)
-        target = next((dest for dest in named_profiles.registry({}).values()
-                       if (dest.agent, dest.account, dest.alias) ==
-                       (identity.agent, identity.account, identity.alias)), identity)
+        target = job_routes.destination(agent, account, alias, registry=named_profiles.registry({}))
     ref = destinations.Ref(profile_id) if profile_id else target.ref
     ids, _ = job_routes.fallback_order(state["chain"], ref.id, mode)
     back = (f"/new {profile_id}" if profile_id else
@@ -331,7 +348,8 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         job_routes.record(selected, "started", trace_id=trace_id)
     elif target and (target.account is None or old_profile):
         options = {"destination": target, "model": model}
-    session, reply, limit = tb.run_with_typing(tg, agent, None, prompt, msg, turn, images, account, trace, **options)
+    session, reply, limit = run_with_typing(tb.run_agent, tg, agent, None, prompt, msg, turn, images, account,
+                                            trace, **options)
     note = None
     if selected and not turn.aborted:
         retry = (limit or {}).get("safe_retry")

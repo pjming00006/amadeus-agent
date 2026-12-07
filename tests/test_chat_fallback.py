@@ -477,6 +477,53 @@ class BridgeFallbackTest(unittest.TestCase):
         self.assertEqual(self.state["1"]["agent"], "codex")
         self.assertEqual(next(iter(self.state["1"]["convs"].values()))["agent"], "claude")
 
+    def test_photo_intake_defers_capability_check_until_ordered_preflight(self):
+        photo = {"kind": "photo", "file_id": "photo", "name": "photo.jpg", "mime": "image/jpeg"}
+        for mode, ready in (("top", False), ("none", False), ("top", True), (None, False)):
+            with self.subTest(mode=mode, ready=ready):
+                self.state["1"] = dict(tb.new_chat("deepseek"), model="deepseek-pro")
+                self.tg = FakeTelegram(files={"photo": b"test photo"})
+                cfg = {"rules": {}}
+                if mode:
+                    cfg = {"chain": ["claude-main", "codex-main", "deepseek-pro"],
+                           "rules": {"chat": {"mode": mode}}}
+                saved_dir = pathlib.Path(self.tmp.name) / f"files-{mode}-{ready}"
+                with mock.patch.object(tb.job_routes, "load", return_value=cfg), \
+                        mock.patch.object(tb.named_profiles, "load", return_value={}), \
+                        mock.patch.object(tb, "chat_agents", return_value=["deepseek", "claude", "codex"]), \
+                        mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, *a, **k:
+                                          ready or agent != "deepseek") as login, \
+                        mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None:
+                                          {"documents", "images"} if agent == "codex" else {"documents"}), \
+                        mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                        mock.patch.object(tb.job_routes, "record") as record, \
+                        mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run:
+                    self.say("read this", file=photo)
+
+                saved, = saved_dir.glob("*/photo.jpg")
+                self.assertEqual(saved.read_bytes(), b"test photo")
+                if mode == "top" and not ready:
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[:2], ("codex", None))
+                    self.assertEqual(run.call_args.kwargs["images"], [str(saved)])
+                    self.assertIn("read this", run.call_args.args[2])
+                    self.assertIn("/new deepseek pro switches back", self.tg.texts()[-2])
+                    skipped = [(c.args[0].candidate.id, c.args[2]) for c in record.call_args_list
+                               if c.args[1] == "skipped"]
+                    self.assertEqual(skipped, [("deepseek-pro", "provider_preflight"),
+                                               ("claude-main", "unsupported_attachment")])
+                else:
+                    run.assert_not_called()
+                    if mode == "none":
+                        self.assertIn("Fallback is off", self.tg.last()[0])
+                    else:
+                        self.assertIn("File saved, not read", self.tg.last()[0])
+                        self.assertIn(str(saved), self.tg.last()[0])
+                    if mode is None:
+                        login.assert_not_called()
+                    else:
+                        login.assert_called_once()
+
     def test_chat_top_skips_original_and_keeps_login_history_private(self):
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
         self.tg = FakeTelegram(ids=True)
