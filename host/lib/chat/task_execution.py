@@ -8,6 +8,7 @@ import subprocess
 import accounts
 import execution_settings
 import host_config
+import job_routes
 from gateway.model_gateway import GatewayError, load_models
 from tracing import tracing
 
@@ -133,6 +134,8 @@ def task_attempts(task_id, runs=3):
 
 def begin(trace, caller, agent, account, model, timeout, destination, defaults, root):
     """Record a capability refusal or prepare the metadata for the launch."""
+    if destination is None:
+        destination = job_routes.destination(agent, account or accounts.DEFAULT, model, root)
     resolved, config = prepare(agent, account, model, trace.get("preferences", {}), timeout,
                                destination, defaults, root=root)
     if resolved.missing:
