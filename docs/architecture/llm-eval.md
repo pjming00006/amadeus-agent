@@ -152,8 +152,8 @@ python3 scripts/llm-eval/run.py run --track coding --agents claude --cases calen
 ```
 
 **Cases** (`scripts/llm-eval/coding_cases.json`, `"version": 1`): each has the PR number, `parent` (the merge
-commit's first parent: main just before the merge), `merge`, the task (a paraphrase of the PR's description that
-names the interface the tests use, never the solution), `hidden` (every `tests/` file the PR added or changed)
+commit's first parent: main just before the merge), `merge`, the task (a paraphrase of the PR's description: the
+symptom plus the names, messages and output formats the hidden tests check), `hidden` (every `tests/` file the PR added or changed)
 and `regression` (existing test modules for the touched code). Five, picked from merged `agent/*` PRs with
 under ~70 changed code lines each:
 
@@ -165,7 +165,12 @@ under ~70 changed code lines each:
 
 `verify` checks each one against this clone's history: hidden is exactly the PR's `tests/` changes, the hidden
 tests fail on the parent's tree with them put in and pass on the merge's tree, and the regression modules pass on
-both. #191 (rollback commit validation) was a candidate but isn't merged yet, so it isn't a case.
+both. #191 (rollback commit validation) wasn't merged yet when the cases were picked, so it isn't one.
+
+How much the task gives away differs: `calendar-token-form` and `drive-upload-session-url` state the symptom and
+only the names the tests call; `codex-usage-spend-limit`, `stale-continue-button` and `job-list-times` spell out
+the exact output the tests compare (labels, messages, card lines), so they are close to a spec of the output,
+though not of the fix. Read a pass on those as "can implement a precise spec", not "can find the problem".
 
 **One turn** is a dev job's first turn: the real `lib/prompts/dev-job-rules.md` (branch `eval/coding`) plus
 `scripts/llm-eval/coding-rules.md` (no remote or network, run the Python tests instead of `make validate`, the
@@ -179,18 +184,30 @@ long plus 2 min, and the local provider's own limit (`local_turn_timeout_minutes
   no other refs, no alternates. Before each turn the runner checks that the merge commit, the PR head, the parent
   and every hidden test blob are unreachable in it, and that no hidden file has its merged content; a case that
   fails this is skipped. `.venv` links to the runner's venv.
-- **A bwrap jail** around `provider_chat` (`evalbox.jail`): the owner's home (clones, worktrees, logins, memory),
-  `/srv/agent` (mail, secrets, activity), other homes, `/tmp` and the runner's clone are empty there. Bound back:
-  the turn's sandbox, the trace dir, the venv (read-only), the real CLI binaries, the eval's Claude login (claude
-  only) and a provider runtime: just the `host/` files `provider_chat` needs (`coding.RUNTIME_FILES`). The
-  runner's `host/` isn't bound: its current code is the answer to most cases. A case whose PR changed one of
-  those files is refused.
+- **A bwrap jail** around `provider_chat` (`evalbox.jail`): empty there are the owner's home (clones,
+  worktrees, logins, memory), `/srv/agent` (mail, secrets, activity, traces), other homes, every
+  directory in `/opt` and `/usr/local`'s `bin`, `sbin` and `lib/remote-agent` (the deployed bundle, its
+  rollbacks, the installed `ra-*` tools and their shared code: today's code is the answer to every case; each is
+  emptied in place, so tests that check whether those paths exist behave as on the host), `/etc/remote-agent` (gateway key, tokens), `/run/user` (a user bus would
+  run commands outside the jail), `/tmp`, `/var/tmp` and the runner's clone (`coding.hidden_dirs`). Bound back:
+  the turn's sandbox, the trace dir's `turns/` and `tools/` (not `models/`, where the cost figures come from),
+  the venv (read-only), the real CLI binaries, the eval's Claude login (claude only), the gateway client file
+  (gateway agents only) and a provider runtime: just the `host/` files `provider_chat` needs
+  (`coding.RUNTIME_FILES`), which is also where Claude's tool trace hook runs from. A case whose PR changed one
+  of those files is refused. Before a run, `check` and `run` build a real jail and refuse to go on if any of
+  `coding.MUST_HIDE`, the owner's home or the clone still shows content.
 - **Network:** Codex's own sandbox runs the agent's commands with network off (a wrapper turns
   `sandbox_workspace_write.network_access` off); Codex itself reaches the gateway on 127.0.0.1. Claude Code needs
   `api.anthropic.com` from the same process tree, so its shell keeps the network; WebFetch, WebSearch and
-  `git push` are denied, and there's no remote or credential to push with.
-- **Scoring** runs on a copy of the agent's tree in a jail with no network at all; the diff is counted in Python,
-  so no git runs in the agent's repo outside a jail.
+  `git push` are denied, and there's no remote or credential to push with. Known gap: Claude's shell can still
+  reach the instance metadata address (169.254.169.254) and so the host role's temporary credentials, and any
+  public site with curl. Closing it needs a network namespace with a proxy that lets only Anthropic's API
+  through; until then, read Claude's coding turns as trusted-baseline runs, not as isolation tests.
+- **Scoring** runs on a copy of the agent's tree (in the run dir's `score/`, outside the sandbox the agent can
+  write) in a jail with no network at all; the hidden tests are written in without following any symlink the
+  agent left; the diff is counted in Python, so no git runs in the agent's repo outside a jail. A case whose
+  scoring breaks is recorded as an error, and `results.jsonl` is rewritten after every case, so a crash keeps
+  the turns already paid for.
 
 **What's checked:** the hidden tests (`python -m unittest` of their `test_*.py` modules, from the repo root with
 `tests/` on `PYTHONPATH`, as `make test`) on the agent's tree with the merged hidden files put in; the regression

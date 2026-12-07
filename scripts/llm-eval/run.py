@@ -483,11 +483,14 @@ def gpu_done(meta, a, woke, stop):
                            "cost_usd": round(minutes / 60 * GPU_PRICE_PER_HOUR, 3)}
 
 
-def write_run(run_dir, meta, rows):
+def write_run(run_dir, meta, rows, partial=False):
+    """results.jsonl + report.md. partial: results.jsonl only, after each coding case (a crash keeps the turns)."""
     with (run_dir / "results.jsonl").open("w") as f:
         f.write(json.dumps({"meta": meta}) + "\n")
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    if partial:
+        return
     (run_dir / "report.md").write_text(coding_report(meta, rows) if meta.get("track") == "coding"
                                        else report(meta, rows))
     print(f"Report: {run_dir / 'report.md'}")
@@ -542,8 +545,16 @@ def run_coding_case(a, case, run_dir, runtime, minutes, run_turn=coding.run_turn
         return dict(base, outcome="skipped", error="isolation check failed: " + "; ".join(problems))
     trace_id = tracing.new_trace_id()
     result = run_turn(box, trace_id, minutes * 60 + 120)
-    base_tree = coding.export_tree(coding.REPO, case["parent"], root / "score" / "base")
-    checks, details = coding.score(coding.REPO, case, box.copy, base_tree, root / "score", result, venv, run_tests)
+    # Outside the sandbox root: the agent could write there during its turn.
+    work = run_dir / "score" / a.dirname / case["id"]
+    try:
+        base_tree = coding.export_tree(coding.REPO, case["parent"], work / "base")
+        checks, details = coding.score(coding.REPO, case, box.copy, base_tree, work, result, venv, run_tests)
+    except Exception as e:  # noqa: BLE001 (one case's broken tree must not lose the run's other turns)
+        why = f"scoring failed ({type(e).__name__})"
+        checks = [{"kind": "rule", "name": "scored", "ok": False, "required": True, "detail": why}]
+        details = {"diff": {"files": 0, "lines": 0, "code_lines": 0, "test_lines": 0, "paths": []}}
+        result = dict(result, error=result.get("error") or why)
     outcome = "error" if result.get("error") else "pass" if scoring.passed(checks) else "fail"
     tracing.write_turn(trace_id, "eval", a.provider, "error" if result.get("error") else "ok", result.get("metrics"),
                        wall_ms=result["wall_ms"], reason="unavailable" if result.get("unavailable") else
@@ -588,6 +599,7 @@ def cmd_run_coding(args):
                                          template=CODING_JUDGE_PROMPT)
                 print(row["outcome"], flush=True)
             rows.append(row)
+            write_run(run_dir, meta, rows, partial=True)
         gpu_done(meta, a, woke, args.stop_gpu)
     finish_costs(rows, agents, gateway_usage([r["trace_id"] for r in rows if r.get("trace_id")], args.gateway_traces))
     write_run(run_dir, meta, rows)
