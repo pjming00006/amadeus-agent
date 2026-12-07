@@ -78,7 +78,8 @@ host/lib/host_config.py     shared Python helpers: config.json (default agent, s
 host/lib/shared-memory.sh   one ~/agent-memory + INSTRUCTIONS.md for all agents (agentctl install; contents stay private)
 host/lib/agent_memory.py    memory rules (agent-memory.md) for providers without provider_native_memory
 host/lib/prompt_profile.py  full | lean prompt per provider (PROMPT_PROFILE in provider.sh, agent_settings.<agent>_prompt_profile):
-                            lean = prompts/agent-tasks-lean.md + agent-memory-lean.md (local: small context window)
+                            lean = prompts/agent-tasks-lean.md + agent-memory-lean.md (local: small context window);
+                            both load only the core: each tool's rules are prompts/host-tools/<name>.md, read on demand
 host/lib/git-hooks/         pre-push: the guard that refuses pushes to main/master in the owner's clones (agent/* +
                             PRs instead; a guardrail, not a security boundary; a refusal is traced, git.push_refused,
                             via `tracing.py action`); install-pre-push.sh puts it in a clone

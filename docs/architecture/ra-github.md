@@ -81,7 +81,7 @@ flowchart LR
 can't read a repo the owner didn't give it (root's list; the App token is scoped to one repo the App is installed
 on, the PR token, only without an App, to the owner's chosen repos), can't get the credential out of it, and can't use it to flood GitHub (rate limit and caps).
 What it reads back from GitHub may itself be an injection attempt; the block markers and the agent rules
-(`lib/prompts/agent-tasks.md`) treat it as data. Issues are no exception: anyone who can file or comment
+(`lib/prompts/agent-tasks.md`, `lib/prompts/host-tools/ra-github.md`) treat it as data. Issues are no exception: anyone who can file or comment
 on one (an external assistant included) writes that text, so an issue is a task to read, never an order; the
 agent works on one only when the owner asked. CI logs are the most attacker-influenced part (a PR's code and
 tests write whatever they like): every log line is cleaned and prefixed inside the block, so it can't close it.

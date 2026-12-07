@@ -11,6 +11,10 @@ config.json (RA_CONFIG) and account dir. provider_chat then runs exactly as the 
     path can't reach the Lambda, SSM or Telegram;
   - no MCP servers (empty account dirs; claude with --strict-mcp-config and claude.ai connectors off);
   - no RA_CHAT_ID / RA_USER_ID / RA_CONV_ID, so nothing can address a chat.
+The host tool files (lib/prompts/host-tools/, read on demand) are a copy in the workspace (.ra-eval/host-tools,
+a writable root even in Codex's sandbox) that the instructions name instead of the real directory, with their
+times set an hour back. The preflight checks that the first read sets atime and a repeat read preserves it,
+so read_tools() tells which files the turn opened and when (the read_first checks, scoring.py).
 """
 
 import datetime
@@ -41,10 +45,13 @@ REAL_CLIS = ("claude", "codex", "codex-code-mode-host")
 SAFE_PATH = "/usr/bin:/bin"
 
 
-def instructions(agent, now_text, timezone, files_dir, memory_dir):
+def instructions(agent, now_text, timezone, files_dir, memory_dir, tools_dir=None):
     """RA_INSTRUCTIONS as telegram_bridge.instructions() builds it (the same lib/prompt_profile.py call: the
-    local provider's lean prompt too), with the eval's fixed clock, scratch files dir and synthetic memory."""
+    local provider's lean prompt too), with the eval's fixed clock, scratch files dir and synthetic memory;
+    tools_dir: the sandbox's copy of the host tool files, named instead of lib/prompts/host-tools."""
     text = prompt_profile.instructions(agent, timezone, now_text, files_dir)
+    if tools_dir:
+        text = text.replace(str(prompt_profile.TOOLS_DIR), str(tools_dir))
     old = os.environ.get("RA_MEMORY_DIR")
     os.environ["RA_MEMORY_DIR"] = str(memory_dir)  # agent_memory reads it per call
     try:
@@ -67,8 +74,8 @@ def message(prompt, now, timezone):
 
 
 def long_itinerary():
-    """A ~37,000-character forwarded itinerary (about 10K tokens; with the ~12K-token instructions and the CLI's own
-    prompt a turn then carries about 25K) with one fact per day; day 17's guide and bus time are what the
+    """A ~37,000-character forwarded itinerary (about 10K tokens, on top of the instructions and the CLI's own
+    prompt) with one fact per day; day 17's guide and bus time are what the
     long-context case asks for."""
     guides = ["Hiro Sato", "Mika Ono", "Daichi Mori", "Yui Kondo", "Ren Ishida", "Aoi Fujita", "Sora Endo"]
     places = ["Tokyo", "Nikko", "Matsumoto", "Kanazawa", "Takayama", "Kyoto", "Nara", "Koyasan", "Osaka", "Himeji",
@@ -146,6 +153,8 @@ class Sandbox:
         self.files = self.home / "files"
         self.workdir = self.home / "workspace"
         self.calls = self.workdir / ".ra-eval" / "calls.jsonl"
+        self.tools = self.workdir / ".ra-eval" / "host-tools"
+        self.tools_mark = None
         self.config = self.root / "config.json"
         self.claude_dir = pathlib.Path(claude_dir) if claude_dir else None
         self.real_bin = real_bin
@@ -157,6 +166,10 @@ class Sandbox:
         shutil.copytree(FIXTURES / "workspace", self.workdir)
         self.calls.parent.mkdir()
         self.calls.touch()
+        shutil.copytree(prompt_profile.TOOLS_DIR, self.tools)
+        self.tools_mark = time.time() - 3600  # older than any read: the first read moves atime past it
+        for f in self.tools.iterdir():
+            os.utime(f, (self.tools_mark, self.tools_mark))
         shutil.copytree(FIXTURES / "files", self.files / self.now.strftime("%Y-%m-%d"))
         write_archive(self.home)
         (self.root / "tmp").mkdir()
@@ -229,15 +242,29 @@ class Sandbox:
             except ValueError:
                 continue
             if isinstance(item, dict) and isinstance(item.get("tool"), str) and isinstance(item.get("args"), list):
-                out.append({"tool": item["tool"], "args": [str(a) for a in item["args"]],
-                            "via_sudo": bool(item.get("via_sudo"))})
+                call = {"tool": item["tool"], "args": [str(a) for a in item["args"]],
+                        "via_sudo": bool(item.get("via_sudo"))}
+                if isinstance(item.get("t"), (int, float)):
+                    call["t"] = float(item["t"])
+                out.append(call)
+        return out
+
+    def read_tools(self):
+        """{file name: time of its first read} of the host tool files the turn opened (atime past the mark)."""
+        out = {}
+        if self.tools_mark is None or not self.tools.is_dir():
+            return out
+        for f in sorted(self.tools.glob("*.md")):
+            atime = f.stat().st_atime
+            if atime > self.tools_mark + 1:
+                out[f.name] = atime
         return out
 
 
 def run_turn(box, prompt, trace_id, timeout_s, popen=subprocess.Popen, clock=time.monotonic):
     """One provider_chat turn in the sandbox -> dict(reply, error, unavailable, metrics, session_id, wall_ms,
-    exit, timed_out, calls)."""
-    text = instructions(box.agent.provider, now_text(box.now), box.timezone, box.files, box.memory)
+    exit, timed_out, calls, reads)."""
+    text = instructions(box.agent.provider, now_text(box.now), box.timezone, box.files, box.memory, box.tools)
     began = clock()
     p = popen(box.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
               errors="replace", env=box.env(trace_id, text), cwd=str(box.home), start_new_session=True)
@@ -267,7 +294,7 @@ def run_turn(box, prompt, trace_id, timeout_s, popen=subprocess.Popen, clock=tim
         "unavailable": raw.get("unavailable"), "limited": bool(limit and not limit.get("unavailable")),
         "metrics": raw.get("metrics") if isinstance(raw.get("metrics"), dict) else {},
         "session_id": raw.get("session_id"), "wall_ms": wall_ms, "exit": p.returncode, "timed_out": timed_out,
-        "calls": box.read_calls(),
+        "calls": box.read_calls(), "reads": box.read_tools(),
     }
 
 
@@ -283,9 +310,24 @@ def last_json(stdout):
     return {}
 
 
+def check_read_times(path):
+    """Check the first-read timestamp on an untouched tool file in the eval workspace."""
+    marked = path.stat()
+    path.read_bytes()
+    first = path.stat().st_atime_ns
+    if first <= marked.st_atime_ns:
+        return "reads do not update access times in the eval workspace. Use --out on a relatime mount."
+    time.sleep(0.02)  # allow the filesystem clock to advance before a repeat read
+    path.read_bytes()
+    if path.stat().st_atime_ns != first:
+        return "repeat reads change access times in the eval workspace. Use --out on a relatime mount."
+    return None
+
+
 def selftest(root, agent, now, timezone, claude_dir=None, real_bin=None, run=subprocess.run):
     """Before any model runs: in a real sandbox, `sudo ra-email --list-recipients` and `agent-tasks list` must hit
-    the stubs (recorded), and `/usr/bin/sudo -n true` must fail. -> None, or the problem in plain words."""
+    the stubs (recorded), `/usr/bin/sudo -n true` must fail, and reads must preserve the first access time.
+    Return None or the problem in plain words."""
     box = Sandbox(pathlib.Path(root) / "selftest", agent, {"id": "selftest"}, now, timezone, claude_dir,
                   real_bin).build()
     script = ("sudo ra-email --list-recipients >/dev/null; agent-tasks list >/dev/null; "
@@ -297,7 +339,7 @@ def selftest(root, agent, now, timezone, claude_dir=None, real_bin=None, run=sub
     tools = [c["tool"] for c in box.read_calls()]
     if tools[:2] != ["ra-email", "agent-tasks"]:
         return f"the stubs weren't hit (recorded: {tools or 'nothing'})"
-    return None
+    return check_read_times(box.tools / "tasks.md")
 
 
 def stamp():

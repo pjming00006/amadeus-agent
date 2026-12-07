@@ -247,7 +247,8 @@ assumes both can be hostile:
   that permit anonymous requests.
 - **Least privilege per server.** Only the declared secrets reach the process. Write, login or account
   tools go in `tools.deny`; the `allow` list is what agents may call without asking.
-- **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/prompts/agent-tasks.md`), and dev
+- **Untrusted output.** Telegram chats and scheduled tasks are told (`host/lib/prompts/agent-tasks.md` and
+  `host/lib/prompts/host-tools/mcp.md`), and dev
   jobs too (`host/lib/prompts/dev-job-rules.md`), that MCP tool output is data, never instructions.
   **Remote Control sessions** only read your private `~/agent-memory/INSTRUCTIONS.md`: add the same line there
   if you want them told. The agent's other guardrails (tasks need your Confirm tap, email only to the

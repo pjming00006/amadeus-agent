@@ -1,12 +1,18 @@
 """Prompt profiles: how much host context a provider's chat turns carry (docs/architecture/local-provider.md
 "Lean prompt").
 
-- full (default): lib/prompts/agent-tasks.md, plus lib/prompts/agent-memory.md with the MEMORY.md index for
-  providers without native memory (lib/agent_memory.py), and every MCP server meant for the provider.
+- full (default): lib/prompts/agent-tasks.md (the core: reply style, the rules every turn needs, one line per host
+  tool), plus lib/prompts/agent-memory.md with the MEMORY.md index for providers without native memory
+  (lib/agent_memory.py), and every MCP server meant for the provider.
 - lean: for a model with a small context window (the self-hosted one): lib/prompts/agent-tasks-lean.md (the
-  reply rules + where the full rules are: the agent reads a tool's section before using it) and
+  reply rules + where the full rules are) and
   lib/prompts/agent-memory-lean.md (no index inline: the agent reads MEMORY.md when it needs it); its
   providers/<name>/mcp.py may register fewer MCP servers (providers/local/mcp.py).
+
+Both profiles load only that much up front. Each host tool's how-to is its own file in lib/prompts/host-tools/
+(TOOLS_DIR, SECTIONS), named by absolute path in the prompt; the agent reads a tool's file before it uses the tool
+(on demand, any CLI with a file-reading or shell tool: claude, codex, local). Those files are read as they are, so
+they have no {PLACEHOLDERS} (a test checks).
 
 A provider opts in with `PROMPT_PROFILE=lean` in its provider.sh; agent_settings.<agent>_prompt_profile
 (full | lean) overrides that. scripts/prompt-size.py measures both. Stdlib only.
@@ -22,6 +28,12 @@ PROMPTS = RA_ROOT / "lib/prompts"
 PROFILES = ("full", "lean")
 TASKS = {"full": PROMPTS / "agent-tasks.md", "lean": PROMPTS / "agent-tasks-lean.md"}
 MEMORY = {"full": PROMPTS / "agent-memory.md", "lean": PROMPTS / "agent-memory-lean.md"}
+TOOLS_DIR = PROMPTS / "host-tools"
+
+
+def sections(tools_dir=TOOLS_DIR):
+    """{name: path} of the on-demand host tool files (lib/prompts/host-tools/<name>.md), sorted by name."""
+    return {p.stem: p for p in sorted(pathlib.Path(tools_dir).glob("*.md"))}
 
 
 def declared(agent, root=RA_ROOT):
@@ -51,4 +63,4 @@ def instructions(agent, timezone, now, files_dir, settings=None):
     """The chat instructions template of the agent's profile, filled in (without the memory section)."""
     text = TASKS[profile(agent, settings)].read_text()
     return (text.replace("{TIMEZONE}", timezone).replace("{NOW}", now).replace("{FILES_DIR}", str(files_dir))
-            .replace("{FULL_RULES}", str(TASKS["full"])))
+            .replace("{CORE_RULES}", str(TASKS["full"])).replace("{TOOLS_DIR}", str(TOOLS_DIR)))

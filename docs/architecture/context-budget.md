@@ -22,6 +22,12 @@ One item per kind of turn or shared part, each with `chars`, estimated `tokens` 
     MCP rows are an upper bound: Claude Code may defer tool schemas behind its tool search.
 - `chat.lean.<agent>`: the same for each agent whose prompt profile is lean (`local`;
   [Lean prompt](local-provider.md#lean-prompt)).
+- `host_instructions.full` / `host_instructions.lean`: the host instructions alone, the always-loaded core
+  (`agent-tasks.md`) or the lean file, filled in; also a part of each chat item
+  ([host-instructions.md](host-instructions.md#host-instructions-core--on-demand-tool-files)).
+- `host_tools`: the host tool files the agent reads on demand (`lib/prompts/host-tools/*.md`), one part per file
+  ("on demand"). Not loaded up front, so in no chat item's total; `largest` names the biggest file.
+  `scripts/prompt-size.py` lists them after its total as "not loaded".
 - `dev_job` / `review_job`: a job turn's fixed repo context, `AGENTS.md` + `host/lib/prompts/dev-job-rules.md`
   or `review-rules.md`. The CLI's own prompt, memory and MCP schemas come on top (see the chat items).
 - `agents_md`: `AGENTS.md` alone; `memory_index`: `~/agent-memory/MEMORY.md`.
@@ -44,13 +50,17 @@ comes from the trace-derived token analytics in [Tracing](tracing.md#tracing), n
 - **Lean chat** (`chat.lean.*`): green up to 15K, red above. Also capped at a third of the `local-qwen`
   `context_window` in `host/gateway/models.json` (45,056 today), so the lean prompt leaves at least 2/3 of the
   local model's window for the conversation.
-- **Full chat** (`chat.full.*`): green up to 40K, yellow to 50K. Every chat turn pays it, and it drains the
-  hosted models' usage limits.
+- **Full chat** (`chat.full.*`): green up to 38K, yellow to 45K (40K / 50K before the host instructions split,
+  budgets version 2). Every chat turn pays it, and it drains the hosted models' usage limits. About 35K today for
+  Codex, most of it MCP tool schemas that both CLIs actually defer (the MCP rows are an upper bound).
+- **Host instructions** (`host_instructions.*`): green up to 3.5K, yellow to 5K. The core every chat turn loads;
+  a tool's detail belongs in its own tool file.
 - **AGENTS.md** (`agents_md`): green up to 10K, yellow to 14K. Every dev and review job turn reads it whole.
 - **One MCP server** (`mcp.*`): green up to 5K, yellow to 8K. Its schemas go into every turn of every agent
   that registers it.
 - **Memory index** (`memory_index`): green up to 2.5K, yellow to 4K. It grows with each memory.
-- Dev and review job totals have no budget yet ("no budget"); `agents_md` covers their main part.
+- Dev and review job totals and the on-demand tool files have no budget ("no budget"); `agents_md` covers the
+  jobs' main part.
 
 Trend: each item is compared with the earlier snapshot nearest 7 days back (the only earlier one, if there's
 just one); an item that grew more than `growth_warn` (10%) gets `grew: true`.
@@ -68,7 +78,8 @@ It exits 0 even on red unless `--check` is given. The summary is bold label → 
 `scripts/prompt-size.py --agent <name>` still prints one agent's parts side by side for both profiles.
 
 `make validate` (`tests/test_context_budget.py`) checks the static parts offline: the lean profile's
-repo-file parts (lean instructions + lean memory rules + Codex tools estimate) stay under the lean budget, and
+repo-file parts (lean instructions + lean memory rules + Codex tools estimate) stay under the lean budget, the
+host instructions core (both profiles) stays under its green budget, and
 `AGENTS.md` stays under its red threshold (14K). `AGENTS.md` is in the yellow band today (about 12K), so the
 check fails only on red.
 
@@ -95,8 +106,12 @@ yellow items and anything in `grew`. Not wired yet: the owner adds it to the tas
 
 #### Improvement levers
 
-- **Split the host instructions** (`agent-tasks.md`, about 12.5K tokens) into on-demand sections the agent
-  reads before using a tool, as the lean profile already does.
+- **Split the host instructions**: done. `agent-tasks.md` was about 12.8K tokens in every full chat turn; it is
+  now a 2.5K core plus 18 tool files (11.5K in all) the agent reads on demand
+  ([host-instructions.md](host-instructions.md#host-instructions-core--on-demand-tool-files)). Codex's full chat
+  went from 45.4K to 35.1K, Claude's measured part from 36.0K to 25.8K. Next in that direction: keep new rules out
+  of the core unless every turn needs them, and split the biggest tool files (`tasks.md`, `email.md`, `mcp.md`)
+  if a common turn reads them often.
 - **Per-agent MCP selection**: register only the servers an agent needs (`local_mcp_servers` does this for
   `local`); trim or split the biggest schemas (`seats-aero` is red today).
 - **Per-directory AGENTS.md**: keep the root file to the rules every change needs and move area detail (the
