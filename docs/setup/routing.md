@@ -29,8 +29,9 @@ requirement. DeepSeek uses the gateway's own binding. Dev jobs skip DeepSeek bef
 
 ### Telegram chat fallback
 
-`/routes set chat top`, `/routes set chat down` and `/routes set chat none` set the fallback for the conversation
-you selected with `/new`. `/routes reset chat` restores `down`. With the chain unset, chats use
+`/routes set chat top`, `/routes set chat down` and `/routes set chat none` set the fallback mode for all
+Telegram chats on this host. Each conversation starts with its selected destination.
+`/routes reset chat` restores `down`. With the chain unset, chats use
 `agent_settings.chat_fallback` as before. An empty chain supplies zero fallback destinations.
 
 The bot offers Continue and Wait on a verified usage limit. It switches automatically after a verified

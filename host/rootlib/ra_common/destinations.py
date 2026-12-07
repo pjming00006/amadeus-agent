@@ -77,8 +77,9 @@ def resolve(ref, registry=None):
     return (BUILTINS if registry is None else registry).get(ref)
 
 
-def find(agent, account, alias=None):
-    return next((d for d in BUILTINS.values() if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
+def find(agent, account, alias=None, *, registry=None):
+    return next((d for d in (BUILTINS if registry is None else registry).values()
+                 if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
 
 
 def chain_ids(value):
