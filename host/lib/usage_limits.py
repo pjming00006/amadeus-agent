@@ -69,15 +69,7 @@ def fetch(url, headers, timeout=TIMEOUT):
 
 
 def load_provider(name, root=RA_ROOT):
-    """providers/<name>/usage.py as a module, or None. exec'd from source so nothing
-    (no __pycache__) is written next to the deployed code."""
-    path = root / "providers" / name / "usage.py"
-    if not path.is_file():
-        return None
-    mod = types.ModuleType(f"ra_usage_{name}")
-    mod.__file__ = str(path)
-    exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)  # noqa: S102 (our own code)
-    return mod
+    return accounts.load_provider_module(name, "usage", root)
 
 
 def query(name, mod, config_dir, now, fetcher, tz=None):

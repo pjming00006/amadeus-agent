@@ -181,6 +181,8 @@ runner, PR sync/validate, the pre-push guard):
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
+  `capabilities.read` (tool `agent-capabilities`) and `bridge.capabilities` record only built-in IDs
+  and fixed outcome codes. Telegram links the read to the button tap with the same trace ID.
   `sandbox.fetch`, `sandbox.review`, `sandbox.run` carry the caller's trace ID and fixed outcome codes.
   `memory_backup.commit` and `memory_backup.push` share a trace ID within each backup run.
   Job routing ([routing](routing.md)): `route.resolve` (tool `bridge` for fresh email turns, tasks and follow-ups,
@@ -411,13 +413,12 @@ carry no email subject, body or address.
 
 #### Scheduled execution attempts
 
-The scheduled bridge resolves task preferences after destination selection. It uses the destination or
-profile defaults first, then task overrides, then the provider controls and host bounds. The resolver in
-`host/lib/execution_settings.py` takes defaults, overrides and policy as inputs. The routing dispatcher can
-supply a trusted routing destination and defaults via `run_agent`. Each fallback resolves from the
-original overrides. The bridge can skip a candidate that lacks a required control before it starts a provider.
-A skipped candidate records `bridge.task_settings`. A terminal refusal records `bridge.scheduled` with the
-task ID, so the warehouse retains the run even when no provider starts.
+The scheduled bridge resolves task preferences after destination selection. It uses destination defaults,
+task overrides, and the provider controls and host bounds from the shared capability report. Each fallback
+resolves from the original overrides. A candidate that lacks a required control records
+`bridge.task_settings` before any provider starts. Ordered dispatch also records each candidate's skip
+or retry. If the chain runs out of candidates, one `bridge.scheduled` refusal records the logical task
+outcome whether or not an earlier provider ran.
 
 The trace retains the logical task ID and trace ID across attempts. Each invocation has its own `attempt_id`.
 The turn event carries a metadata-only snapshot of the selected destination, requested settings, sources
@@ -430,19 +431,11 @@ label, exact model alias where available, and allowlisted effective values. Thes
 deadlines, gateway context and compaction values, and the CLI reasoning override. The applied model-side
 reasoning remains null when the provider does not confirm it. Accountless gateways use null for the login.
 Display names, requested values, setting sources, attempt IDs, prompts, and credentials do not affect the hash.
-An unavailable stable ID leaves the configuration ID null. The read-only capability projection supplies built-in
-IDs on legacy dispatch once installed. The ordered dispatcher should supply its registry ID explicitly, including
-for named profiles.
+An unavailable stable ID leaves the configuration ID null. Ordered dispatch uses the selected registry ID
+and exact alias. Legacy dispatch resolves the same built-in identity using the shared routing registry.
 
 `marts.dim_execution_configs` has one snapshot per configuration ID. `marts.fct_execution_attempts` aggregates
 tools and gateway model calls before joining to the turn. Gateway Codex sends an attempt header for the
 invocation. The gateway records it alongside the existing trace header. Only model events that match both IDs
 and the alias contribute gateway usage, cost or model latency to an attempt. Gateway CLI usage is excluded
 from those totals. Historical model calls and clients without the attempt header remain at trace grain.
-
-Rollout order is ordered fallback (job `5pa9p3`), the read-only capability job (`wm80zv`), then integrate
-scheduled attempts with both contracts. Pass each candidate's resolved routing destination to `run_agent`. Reconcile the local family's exact alias IDs with the routing
-registry. Keep the gateway's legacy personal sentinel at the launch boundary. In the joint check, switch from
-Claude Work to unqualified DeepSeek Pro and exercise the analogous fallback with an inherited account, then
-repeat with a saved Work requirement. Check the launched alias, Telegram label, logical task ID, distinct
-configuration IDs and the fact join.

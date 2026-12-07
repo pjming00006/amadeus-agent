@@ -110,10 +110,12 @@ setting changes.
 - `providers/deepseek/provider.sh` lists them: `CHAT_MODELS="flash=deepseek-flash pro=deepseek-pro"` (word=alias,
   the first is the default) and `CHAT_MODEL_SETTING=deepseek_model_alias`. `lib/chat/chat_selection.py` reads
   both lines (`models_of`, `default_model`); any provider can offer models the same way.
-- `/new` parsing: the model word must come right after the agent (`/new deepseek pro hi`); anything else
-  starts the message. The alias is stored as the conversation's `model` (chat state, `conversations.CONV_KEYS`),
-  so it's parked and restored with the conversation (reply-switch, `/chats`, stay). `/new deepseek` stores none:
-  the setting's default. A bare `/new` (or `/new work`) keeps the chat's model; naming the agent resets it.
+- Put the model word right after the agent (`/new deepseek pro hi`). New DeepSeek chats
+  use the shared gateway credential, including when switching from Claude Work.
+  The legacy `/new deepseek pro personal` spelling still works.
+- The alias is stored as the conversation's `model` and restored on reply-to-switch, `/chats`,
+  or Stay in Previous. `/new deepseek` uses the configured default. A bare `/new` keeps the
+  current alias. Saved Work sessions keep their original directory when resumed.
 - Each turn in the conversation passes `RA_MODEL=<alias>` to `provider_chat` (and to `provider_features` for
   the file check: Pro gets the usual "can't read images" reply). `local_alias` takes `RA_MODEL` only when it is
   one of `LOCAL_ALIASES`. Turns that resume the conversation unattended (owner decisions, peer mail, a failed

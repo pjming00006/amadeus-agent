@@ -101,8 +101,9 @@ import agent_memory  # same directory
 import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
-from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit, unavailable_before_dispatch  # noqa: F401
-from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
+from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
+from chat.chat_reply import unavailable_before_dispatch
+from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
@@ -122,7 +123,6 @@ from chat.telegram_api import TG_LIMIT, Telegram  # noqa: F401  (dev_jobs uses t
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
-RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 
@@ -206,8 +206,6 @@ def with_now(text, chat_id=None):
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
               task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False):
     """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace."""
-    account, model = task_execution.launch_target(agent, account, model, destination, task_kind == "task",
-                                                  chat_selection, RA_ROOT)
     caller, trace = trace, dict(trace or {}, provider=agent,
                                 account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
                                 message_chars=len(text or ""))
@@ -218,9 +216,12 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     started = time.monotonic()
     trace.pop("execution", None)
     if task_kind == "task":
-        if refused := task_execution.begin(trace, caller, agent, account, model, RUN_TIMEOUT,
-                                           destination, execution_defaults, RA_ROOT):
+        account, model, refused = task_execution.begin(trace, caller, agent, account, model, destination,
+                                                       RUN_TIMEOUT, execution_defaults, RA_ROOT)
+        if refused:
             return refused
+    else:
+        model = chat_selection.model_env(agent, model)
     launch = {"execution": trace["execution"]} if "execution" in trace else {}
     if ordered:
         launch["ordered"] = True
@@ -244,17 +245,16 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
                  RA_ORDERED_ROUTE="1" if ordered else None)  # None: unset
-    effective = execution["effective"] if execution else {}
-    extra.update(RA_ATTEMPT_ID=execution["attempt_id"] if execution else None,
-                 RA_REASONING_EFFORT=effective.get("launch_reasoning_effort"))
-    timeout = effective.get("bridge_timeout_seconds", RUN_TIMEOUT)
+    timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
         if execution:
             execution.clear()
         return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
     try:
-        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
+        legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
+                                legacy_gateway_resume=legacy_resume, errors="replace")
     except (ValueError, OSError) as e:
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
@@ -363,15 +363,14 @@ def turn_kind(body):
 def current_selection(state, key):
     """(agent, session, account) of the chat's current conversation (made one if new). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    return chat["agent"], chat["session"], chat_account(chat)
+    return chat["agent"], chat["session"], chat_selection.resume_account(chat)
 
 
 def route_reply(state, key, msg, turn, agents):
     """An owner message replying to another conversation's message switches to it (lib/chat/conversations.py).
     -> (switch id or None, (notice, buttons) or None). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, lambda a, acct: (
-        chat_selection.choose(None, agents, a, acct if acct != accounts.DEFAULT else None, default_agent())))
+    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, chat_selection.check_resume)
     save_state(state)  # a switch, or a bare /new or /here's carried quote this message took
     if sw:
         log(f"chat {key}: a reply switched to conversation {chat.get('conv_id')}")
@@ -540,7 +539,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
             return
         old = state.get(key) or {}
         stalled, current = old.get("stalled"), old.get("agent") or default_agent()
-        old_account = chat_account(old)
+        old_account = chat_selection.resume_account(old, default_agent())
         old_model = chat_selection.chat_model(old, current)
         account = accounts.pick(agent, old_account)
         need = (stalled or {}).get("need")
