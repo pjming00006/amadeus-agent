@@ -65,7 +65,7 @@ DeepSeek has no usage limits, so `/usage` shows its spend this month instead (`p
 DeepSeek's API has no spend history: `GET /user/balance` returns the current balance only (API docs, read
 2026-12-07). So it is a gateway estimate:
 
-- Summed from the gateway's `model_call` events (`/srv/agent/traces/models/`) for both aliases. That covers every
+- Estimated per alias from the gateway's `model_call` events (`/srv/agent/traces/models/`). That covers every
   caller of the host's gateway (chats, tasks, any harness), not only the `deepseek` provider.
 - From the 1st of the month, 00:00 in the owner's time zone (the chat config's `timezone`).
 - Per call, with `usage.cache_hit_tokens`: hits at the cache-hit rate, the rest of the input at the cache-miss
@@ -73,22 +73,18 @@ DeepSeek's API has no spend history: `GET /user/balance` returns the current bal
   `PEAK_PER_MTOK` (a test keeps the miss and output rates equal to `cost_per_mtok`). Chinese public holidays are
   off-peak at DeepSeek but priced as peak here.
 - Calls without the cache count (events from before the gateway recorded it, or the backend didn't say) price
-  all input as cache misses. `Upper bound:` shows how much of the total that is.
+  all input as cache misses. A shared note gives the number of calls that use this estimate.
 - A finished call without token counts, or a trace file that can't be read, is listed under `Not counted:`, so
   the total is too low. A refused call, or a failed one without tokens, costs nothing.
-- `unavailable` when the trace dir can't be read; `$0.00` with "No DeepSeek calls this month." only when it was
-  read and had none.
+- A shared availability note appears when the trace directory cannot be read.
 
 Example:
 
 ```
-DeepSeek (current chat agent)
-Spend this month: $1.84 (gateway estimate)
-Since: Dec 1 00:00 PST
-deepseek-flash: $1.20 · 410 calls
-deepseek-pro: $0.64 · 12 calls
-Upper bound: $0.60 of it, 190 calls without cache data
-Not DeepSeek's bill: check platform.deepseek.com for that.
+▶ DeepSeek Flash
+Estimated spend this month: $1.20 · 410 calls · Shared: Since: Dec 1 00:00 PST · Cache-miss rate assumed for 190 calls
+DeepSeek Pro
+Estimated spend this month: $0.64 · 12 calls
 ```
 
 Not covered: calls the gateway didn't trace (a failed trace write), DeepSeek's non-model charges (search, OCR),
@@ -114,20 +110,21 @@ setting changes.
 - `providers/deepseek/provider.sh` lists them: `CHAT_MODELS="flash=deepseek-flash pro=deepseek-pro"` (word=alias,
   the first is the default) and `CHAT_MODEL_SETTING=deepseek_model_alias`. `lib/chat/chat_selection.py` reads
   both lines (`models_of`, `default_model`); any provider can offer models the same way.
-- `/new` parsing: the model word must come right after the agent (`/new deepseek pro work hi`); anything else
+- `/new` parsing: the model word must come right after the agent (`/new deepseek pro hi`); anything else
   starts the message. The alias is stored as the conversation's `model` (chat state, `conversations.CONV_KEYS`),
   so it's parked and restored with the conversation (reply-switch, `/chats`, stay). `/new deepseek` stores none:
   the setting's default. A bare `/new` (or `/new work`) keeps the chat's model; naming the agent resets it.
 - Each turn in the conversation passes `RA_MODEL=<alias>` to `provider_chat` (and to `provider_features` for
   the file check: Pro gets the usual "can't read images" reply). `local_alias` takes `RA_MODEL` only when it is
   one of `LOCAL_ALIASES`. Turns that resume the conversation unattended (owner decisions, peer mail, a failed
-  job's check) use it too. Scheduled tasks and the fallback start fresh, so they use the default.
+  job's check) use it too. Background routing can pick either exact alias for a fresh attempt
+  ([job routing](routing.md)). DeepSeek has a single gateway credential binding.
 - Shown as `Model: deepseek-pro` (or `deepseek-flash (default)`) in the 🆕 notice and `/agent`.
 
 #### Settings (`agent_settings`)
 
 - `deepseek_model_alias`: `deepseek-flash` (default) or `deepseek-pro`, for conversations without their own
-  model and for scheduled tasks. Anything else falls back, saying the alias isn't valid (it never uses
+  model and for unqualified background routes. An invalid setting is reported as unavailable (it never uses
   `local-qwen` or `luna`).
 - `deepseek_chat_sandbox`, `deepseek_turn_timeout_minutes`: as `local_*` (defaults `workspace-write`, 15).
 - `deepseek_mcp_servers`: `all` (default), `none`, or names (`providers/deepseek/mcp.py`).

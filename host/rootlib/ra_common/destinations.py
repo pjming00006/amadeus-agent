@@ -1,0 +1,80 @@
+"""Stable routing references shared by the host and the wake bot. No runtime settings or credentials."""
+
+from dataclasses import dataclass
+import re
+
+ID = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+CHAIN = "chain"
+MAX_CHAIN = 24
+BINDINGS = re.compile(r"^ACCOUNT_BINDINGS=(single|multi)\s*$", re.M)
+
+
+def binding_kind(provider_text):
+    """The provider's declared login capability, if any."""
+    match = BINDINGS.search(provider_text)
+    return match[1] if match else None
+
+
+@dataclass(frozen=True)
+class Ref:
+    id: str
+
+
+@dataclass(frozen=True)
+class Destination:
+    ref: Ref
+    agent: str
+    account: str | None
+    alias: str | None = None
+    name: str | None = None
+
+    @property
+    def label(self):
+        return self.name or (f"{self.agent} ({self.account})" if self.account else self.agent)
+
+    @property
+    def binding(self):
+        """Adapter compatibility for providers with a single credential binding."""
+        return self.account or "main"
+
+
+def builtin(id_, agent, account=None, alias=None, name=None):
+    return Destination(Ref(id_), agent, account, alias, name)
+
+
+# IDs are persisted. Display names, login bindings and aliases may evolve independently.
+BUILTINS = {
+    d.ref: d for d in (
+        builtin("claude-main", "claude", "main"),
+        builtin("claude-alt", "claude", "alt"),
+        builtin("codex-main", "codex", "main"),
+        builtin("codex-alt", "codex", "alt"),
+        builtin("deepseek-flash", "deepseek", alias="deepseek-flash", name="DeepSeek Flash"),
+        builtin("deepseek-pro", "deepseek", alias="deepseek-pro", name="DeepSeek Pro"),
+        builtin("local", "local"),
+    )
+}
+
+
+def resolve(ref, registry=None):
+    """Registry entries supplied by the caller must come from trusted configuration."""
+    return (BUILTINS if registry is None else registry).get(ref)
+
+
+def find(agent, account, alias=None):
+    return next((d for d in BUILTINS.values() if (d.agent, d.account, d.alias) == (agent, account, alias)), None)
+
+
+def chain_ids(value):
+    """Validate persisted and signed identity lists without requiring the registry to be available."""
+    if not isinstance(value, list) or len(value) > MAX_CHAIN or any(
+        not isinstance(id_, str) or not ID.fullmatch(id_) for id_ in value
+    ) or len(set(value)) != len(value):
+        raise ValueError("use distinct destination IDs")
+    return value
+
+
+def chain_argument(words):
+    if list(words) == ["empty"]:
+        return ""
+    return ",".join(chain_ids(list(words)))
