@@ -2,13 +2,13 @@
   Action families (the part of `action` before the first dot) that stg_actions takes from turns/, the
   agent-writable directory. Each is written by the agent user (lib/tracing/tracing.py write_action, or
   `tracing.py action` from shell): tg-send, agent-tasks, the chat bridge, the dev-job runner, PR sync and
-  validate, the pre-push guard, site-ladder. A family not listed is dropped from turns/, above all the root tools' own
-  (email, mail, drive, calendar, app, repo, turn, homeline, github): those count only from the root-owned
+  validate, the pre-push guard, site-ladder, ra-sandbox, memory backup and job routing (route.*). A family not listed is dropped from turns/, above all the root tools' own
+  (email, mail, drive, calendar, app, repo, turn, homeline, github, routes): those count only from the root-owned
   actions/. tests/test_trace_analytics.py checks this list against the code's write_action calls.
 #}
 {% macro agent_action_families() %}
   {{ return(['tg', 'tasks', 'chats', 'devchat', 'mailchat', 'peer', 'overview', 'group_card', 'chat', 'bridge', 'elsewhere', 'decision',
-             'dev_job', 'pr_validate', 'pr_sync', 'git', 'site_ladder']) }}
+             'dev_job', 'pr_validate', 'pr_sync', 'git', 'site_ladder', 'sandbox', 'memory_backup', 'route']) }}
 {% endmacro %}
 
 {#
@@ -18,5 +18,5 @@
   or side effect, never a request of their own.
 #}
 {% macro agent_request_families() %}
-  {{ return(['tg', 'tasks']) }}
+  {{ return(['tg', 'tasks', 'sandbox']) }}
 {% endmacro %}

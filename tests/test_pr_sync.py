@@ -394,6 +394,9 @@ class TapTest(GitCase):
         self.assertEqual((job["task"], job["agent"], job["account"], job["chat_id"]),
                          ("The original task.", "codex", "alt", 1))
         self.assertEqual(job["title"], "Sync #76 with main")
+        (sync_event,) = trace_events("pr_sync.sync")
+        self.assertEqual(job["origin_trace_id"], sync_event["trace_id"])
+        self.assertNotEqual(job["trace_id"], job["origin_trace_id"])
         self.assertIn("Sync jobs run next, ahead of other queued jobs; /jobs lists them.", out)
         again = self.tap(f"{card}:76")  # a second tap: no second job
         self.assertEqual(again.splitlines()[:2], ["⚠️ Card out of date",
@@ -614,8 +617,11 @@ class LambdaTapTest(unittest.TestCase):
         self.assertEqual(len(self.started), 1)  # a sync job needs the host
         self.assertIn("🛠 Queuing a sync job for #76…", edit["text"])
         self.assertNotIn("reply_markup", edit)
-        self.assertEqual(self.records, [("job", "sync", "started", "abcd1234", "owner", "sync #76",
-                                         {"card": "abcd1234", "pr": "76"})])
+        wake, sync = self.records
+        self.assertEqual(wake[:3], ("power", "wake", "started"))
+        self.assertEqual(wake[4], "system")
+        self.assertEqual(sync, ("job", "sync", "started", "abcd1234", "owner", "sync #76",
+                                {"card": "abcd1234", "pr": "76"}))
 
     def test_ignore_tells_the_host_without_waking_it(self):
         edit = self.tap("chat:syncignore:abcd1234")

@@ -663,7 +663,7 @@ if __name__ == "__main__":
 MACROS = ROOT / "host/analytics/macros/action_families.sql"
 # The root tools' families: they reach the warehouse only from the root-owned actions/.
 ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github",
-                 "browser", "laptop_browser", "gpu", "gateway"}
+                 "browser", "laptop_browser", "gpu", "gateway", "power", "routes"}
 
 
 def macro_list(name):
@@ -677,8 +677,9 @@ class ActionFamiliesTest(unittest.TestCase):
     def written_families(self):
         found = {}
         call = re.compile(r"write_action\(\s*\"[^\"]+\",\s*f?\"([a-z_]+)\.")
-        shell = re.compile(r"tracing\.py\"? action \S+ ([a-z_]+)\.")
-        for p in [*ROOT.glob("host/lib/**/*.py"), *ROOT.glob("host/bin/*"), *ROOT.glob("host/lib/git-hooks/*")]:
+        shell = re.compile(r"(?:tracing\.py\"? action \S+|backup_action) ([a-z_]+)\.")
+        for p in [*ROOT.glob("host/lib/**/*.py"), *ROOT.glob("host/bin/*"), *ROOT.glob("host/lib/git-hooks/*"),
+                  ROOT / "host/lib/memory-backup.sh"]:
             if p.is_file() and "rootlib" not in p.parts:
                 text = p.read_text(errors="replace")
                 for fam in call.findall(text) + shell.findall(text):
@@ -697,3 +698,15 @@ class ActionFamiliesTest(unittest.TestCase):
         doc = (ROOT / "docs/architecture/tracing.md").read_text()
         for fam in sorted(macro_list("agent_action_families") | ROOT_FAMILIES):
             self.assertIn(f"`{fam}.", doc, fam)
+
+
+class GatewayProvidersTest(unittest.TestCase):
+    """macros/gateway_providers.sql names every provider that runs on the model gateway (USES_MODEL_GATEWAY=1):
+    their usage comes from the gateway's model_call events (fct_usage)."""
+
+    def test_macro_matches_the_providers(self):
+        text = (ROOT / "host/analytics/macros/gateway_providers.sql").read_text()
+        listed = set(re.findall(r"'([a-z0-9_-]+)'", text.split("{% macro", 1)[1]))
+        declared = {p.parent.name for p in (ROOT / "host/providers").glob("*/provider.sh")
+                    if re.search(r"^USES_MODEL_GATEWAY=1$", p.read_text(), re.M)}
+        self.assertEqual(listed, declared)

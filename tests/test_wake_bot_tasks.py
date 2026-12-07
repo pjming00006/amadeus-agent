@@ -768,7 +768,7 @@ class TasksTest(unittest.TestCase):
         self.addCleanup(setattr, h, "sqs", h.sqs)
         self.addCleanup(setattr, h, "ensure_running", h.ensure_running)
         h.sqs = types.SimpleNamespace(send_message=lambda **kw: sent.append(json.loads(kw["MessageBody"])))
-        h.ensure_running = lambda: None
+        h.ensure_running = lambda origin=None: None
         tasks.activity.RECORDED.clear()
         self.addCleanup(tasks._migrated.clear)
         return sent
@@ -778,6 +778,29 @@ class TasksTest(unittest.TestCase):
 
     def stored(self, task_id):
         return json.loads(self.sched.schedules[task_id]["Target"]["Input"])["scheduled_task"]
+
+    def test_account_source_is_stored_and_fired_for_routing(self):
+        # Job routing (lib/job_routes.py): the host must tell an explicit account from an inherited one.
+        sent = self.fire_setup()
+        explicit = self.create(at="2026-11-24 20:30", summary="A", account="alt", account_source="explicit")
+        self.confirm(explicit["id"], self.confirmation(explicit))
+        inherited = self.create(at="2026-11-24 20:31", summary="B", account_source="inherited")
+        self.confirm(inherited["id"], self.confirmation(inherited))
+        odd = self.create(at="2026-11-24 20:32", summary="C", account_source="root")
+        self.assertEqual((self.stored(explicit["id"])["account"], self.stored(explicit["id"])["account_source"]),
+                         ("alt", "explicit"))
+        self.assertEqual(self.stored(inherited["id"])["account_source"], "inherited")
+        self.assertNotIn("account_source", self.stored(odd["id"]), "only the two known values are kept")
+        tasks.handle_command("at", "/at in 2h: water the plants", 7, "42")
+        typed = [t for t in (self.stored(n) for n in self.sched.schedules) if t["prompt"] == "water the plants"]
+        self.assertEqual(typed[0]["account_source"], "inherited", "/at names no account")
+        self.now = datetime(2026, 11, 24, 20, 30, 2, tzinfo=LA)
+        h.handle_scheduled({"id": explicit["id"]})
+        self.now = datetime(2026, 11, 24, 20, 31, 2, tzinfo=LA)
+        h.handle_scheduled({"id": inherited["id"]})
+        fired = self.queued(sent)
+        self.assertEqual([(m["task"].get("account"), m["task"]["account_source"]) for m in fired],
+                         [("alt", "explicit"), (None, "inherited")])
 
     def test_signed_proposal_confirm_and_fire_keep_the_origin(self):
         sent = self.fire_setup()

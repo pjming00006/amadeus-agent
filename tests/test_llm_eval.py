@@ -258,7 +258,7 @@ class TestIsolation(unittest.TestCase):
             "'{session_id: null, text: ($m + \"\\n---\\n\" + $h + \"\\n---\\n\" + $i), error: null}'\n}\n")
         res = evalbox.run_turn(box, "hello there", "t_" + "3" * 16, 60)
         msg, home, instr = res["reply"].split("\n---\n", 2)
-        self.assertEqual(msg, "[Chat: private]\nhello there")  # parse_reply drops the [Now: …] line
+        self.assertEqual(msg, "hello there")  # parse_reply drops the echoed chat metadata
         self.assertEqual(home, str(box.home))
         self.assertIn("Friday 2026-12-04 10:15", instr)
         self.assertIn("Hotel Alma trip", instr)  # the synthetic MEMORY.md, not the owner's

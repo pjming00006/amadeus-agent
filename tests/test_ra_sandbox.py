@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from support import ROOT, load_tool
 
@@ -37,6 +38,26 @@ def bwrap_works():
 
 
 BWRAP = bwrap_works()
+
+
+class SandboxTraceTest(unittest.TestCase):
+    def test_fetch_review_and_run_are_traced_without_arguments(self):
+        sandbox = load_tool("ra-sandbox")
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_12345678"}), \
+                mock.patch.object(sandbox.tracing, "append") as append, \
+                mock.patch.object(sandbox, "cmd_review", return_value=0), \
+                mock.patch.object(sandbox, "cmd_run", return_value=17), \
+                mock.patch.object(sandbox, "die", side_effect=SystemExit(2)):
+            with self.assertRaises(SystemExit):
+                sandbox.main(["fetch", "refused.example/private"])
+            self.assertEqual(sandbox.main(["review", "/private/review"]), 0)
+            self.assertEqual(sandbox.main(["run", "/private/run", "--", "private-command"]), 17)
+        events = [call.args[1] for call in append.call_args_list]
+        self.assertEqual([(e["action"], e["outcome"], e["reason"]) for e in events],
+                         [("sandbox.fetch", "refused", "policy_refused"), ("sandbox.review", "ok", None),
+                          ("sandbox.run", "error", "command_failed")])
+        self.assertTrue(all(e["trace_id"] == "t_12345678" and e["meta"] == {} for e in events))
+        self.assertNotIn("private", json.dumps(events))
 
 
 class AddressPolicyTest(unittest.TestCase):

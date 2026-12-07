@@ -3,7 +3,8 @@ follow-up (telegram_bridge.run_task), a forwarded-email turn (lib/chat/mail_turn
 investigation in a fresh conversation (lib/devjobs/job_failures.py).
 
 run() takes it from the first provider_chat call: a usage limit (or an unavailable model) goes to the fallback on the same account
-(never another one: a work task stays on alt logins), else "❌ Not run"; a NO_UPDATE reply sends nothing;
+(never another one: a work task stays on alt logins; none at all for a run a routing rule chose, lib/job_routes.py),
+else "❌ Not run"; a NO_UPDATE reply sends nothing;
 otherwise the labeled reply goes out and its conversation is parked in the chat state (the owner replies
 to it to go on). `run` is the caller's bookkeeping: task_alerts.Run (failure emails), mail_turns.Run or
 job_failures.Run. buttons: under the reply (job_failures: Retry).
@@ -14,6 +15,7 @@ The bridge's functions are reached through `tb` (the bridge module), so tests th
 """
 
 import accounts
+import job_routes
 import task_alerts
 from chat import chat_delivery
 from chat.telegram_format import md_escape
@@ -46,12 +48,19 @@ def park_resumed(tb, state, lock, key, cid, sent, task, agent, account, session,
 
 
 def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, task_kind=None, state=None,
-        lock=None, buttons=None, chat_note=None):
-    """chat_note: a line under the label saying why it's in this chat (lib/chat/dev_chat.py away_note)."""
+        lock=None, buttons=None, chat_note=None, route=None):
+    """chat_note: a line under the label saying why it's in this chat (lib/chat/dev_chat.py away_note).
+    route: lib/job_routes.py's Selection; a strict one (a routing rule chose the agent or account) gets no
+    fallback: a usage limit or an unavailable model is a visible "Not run"."""
     chat_id = msg["chat_id"]
     session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
                                          trace=trace, task_kind=task_kind)
     note = chat_note or ""
+    if limit is not None and route is not None and route.strict:
+        run.fallback_note = why = "No fallback: a routing rule picked this agent and account."
+        tracing.write_action("bridge", "route.fallback", "refused", "strict_route", trace.get("trace_id"),
+                             kind=route.kind, agent=agent, account=account)
+        return run.not_run(tg, chat_id, label, tb.limit_note(agent, limit), why, route.note(), trace=trace)
     if limit is not None:
         hit = tb.limit_note(agent, limit)
         ran_why = hit if limit.get("unavailable") else f"{agent} hit its usage limit"
@@ -83,26 +92,53 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             tb.save_state(state)
 
 
+def task_choices(task):
+    """(explicit agent, explicit account, inherited account) of a stored task. "auto" (or none): no explicit agent.
+    account_source (agent-tasks, the Lambda's create()): "explicit" = the owner named it, "inherited" = the creating
+    chat's (a routing rule may replace it). Older tasks have no account_source: their stored account (absent =
+    personal) is kept as it is, as if explicit, since nothing says where it came from."""
+    agent = None if task.get("agent") in (None, "", "auto") else task["agent"]
+    stored = task.get("account") or accounts.DEFAULT
+    if task.get("account_source") == "inherited":
+        return agent, None, stored
+    return agent, stored, None
+
+
 def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
     """A scheduled task fired: fresh conversation, labeled reply. Agent "auto" (or none) is
-    the default agent now, not when the task was created. It runs on the task's account
-    (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
+    the default agent now, not when the task was created, unless a routing rule for tasks / follow-ups says
+    otherwise (lib/job_routes.py: explicit choices win field by field; a routed run is strict). It runs on the
+    task's account (agent-tasks: the creating chat's; personal when unset or the agent lacks it). If the agent
     hits its usage limit, the configured fallback runs it instead (no buttons: nobody is there
-    to tap them). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
+    to tap them; never for a routed run). Follow-up runs get RA_TASK_KIND=followup; a NO_UPDATE reply sends nothing. The result's
     conversation is parked in the chat state; a failed run (or a gone chat: lib/chat/chat_delivery.py) emails the owner."""
     chat_id, prompt = msg["chat_id"], msg.get("text") or ""
     kind = "followup" if task.get("kind") == "followup" else "task"
     label = f"⏰ {task.get('id')} · {task.get('summary') or ''}".strip(" ·")
-    agent = tb.default_agent() if task.get("agent") in (None, "", "auto") else task["agent"]
-    alerts = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, tb.TIMEZONE, queued, owner=msg.get("user_id"))
     trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(), "entry": "scheduled",
              "task_id": str(task.get("id") or ""), "attachments": 0,
              "origin_trace_id": tracing.valid_trace_id(task.get("origin_trace_id"))}
+    explicit_agent, explicit_account, inherited = task_choices(task)
+    try:
+        sel = job_routes.resolve(kind, tb.default_agent(), explicit_agent, explicit_account, inherited)
+    except job_routes.RouteError as e:
+        agent = explicit_agent or tb.default_agent()
+        alerts = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, tb.TIMEZONE, queued,
+                                 owner=msg.get("user_id"))
+        job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=trace["task_id"])
+        return alerts.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
+    agent = sel.agent
+    alerts = task_alerts.Run(task, kind, agent, sel.account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    why = job_routes.problem(sel, agents)
+    if why:
+        job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=trace["task_id"])
+        return alerts.not_run(tg, chat_id, label, f"{sel.label()} can't run it: {why}", sel.note(), trace=trace)
     if agent not in agents:
         tracing.write_action("bridge", "bridge.scheduled", "refused", "agent_unavailable", trace["trace_id"],
                              task_id=trace["task_id"], origin_trace_id=trace["origin_trace_id"])
         return alerts.not_run(tg, chat_id, label, f"agent {agent} isn't available here",
                            ("Chat agents", ", ".join(agents)), trace=trace)
-    account = alerts.account = accounts.pick(agent, task.get("account"))
-    log(f"running task {task.get('id')} with {accounts.label(agent, account)}")
-    return run(tb, tg, agents, msg, alerts, label, prompt, agent, account, trace, task, kind, state, lock)
+    account = alerts.account = sel.account
+    job_routes.record(sel, "ok", None, trace["trace_id"], task_id=trace["task_id"])
+    log(f"running task {task.get('id')} with {accounts.label(agent, account)}" + (" (routing rule)" if sel.strict else ""))
+    return run(tb, tg, agents, msg, alerts, label, prompt, agent, account, trace, task, kind, state, lock, route=sel)

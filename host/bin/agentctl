@@ -249,8 +249,9 @@ EOF
 #   secrets, from owner-approved commits only; apply steps only after the owner taps Approve),
 #   /usr/local/bin/ra-github (read-only PR status of the owner's clones; root reads the GitHub
 #   credential, the agent never sees it), /usr/local/bin/ra-gpu (status/start/stop of the GPU model box: root signs
-#   the request the wake-bot Lambda needs) and /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
-#   change it; ra_common/turn.py) as root, and nothing else. Those are
+#   the request the wake-bot Lambda needs), /usr/local/bin/ra-turn (the chat bridge records a read-only or follow-up turn where the agent can't
+#   change it; ra_common/turn.py) and /usr/local/bin/ra-routes (job routing rules: the agent may list them and
+#   propose a change; only the owner's signed /routes or Approve tap changes them) as root, and nothing else. Those are
 #   root-owned copies, not links into the bundle, so the rule only ever covers code this
 #   script installed;
 # - for exactly those tools, sudo keeps RA_TRACE_ID (env_keep; sudo resets everything else): the
@@ -267,7 +268,7 @@ EOF
 SUDOERS=/etc/sudoers.d/remote-agent
 # Codex runs these outside its sandbox via an exec-policy rule: keep CODEX_RULES in
 # host/providers/codex/provider.sh (and tests/test_chat_fallback.py checks) in sync.
-ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-github ra-homeline ra-gpu ra-turn)
+ROOT_TOOLS=(ra-sleep ra-email ra-mail ra-drive ra-calendar ra-repo ra-app ra-github ra-homeline ra-gpu ra-turn ra-routes)
 # ra-email's, ra-mail's, ra-drive's and ra-calendar's OAuth tokens (separate files), allowlist, rate-limit and seen
 # state, logs, approval key, drafts, share requests and ra-repo's waiting requests: root only, so the agent can't read a token or the approval key, or edit the
 # allowlist or a draft (on the data volume, so it survives rebuilds).
@@ -325,7 +326,7 @@ ensure_sudoers() {
     mv "$tmp" "$SUDOERS"
   else
     rm -f "$tmp"
-    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-gpu/ra-turn won't work)"
+    log "warning: new sudoers rules failed visudo -c; kept the old $SUDOERS (sudo ra-sleep/ra-email/ra-mail/ra-drive/ra-calendar/ra-repo/ra-app/ra-github/ra-homeline/ra-gpu/ra-turn/ra-routes won't work)"
   fi
 }
 
@@ -1127,6 +1128,39 @@ cmd_serve() {
 idle_minutes() { jq -r '.idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
 task_idle_minutes() { jq -r '.task_idle_stop_minutes // 0' "$CONFIG" 2>/dev/null || echo 0; }
 
+idle_stop_event() {
+  python3 -I - "$@" <<'PY' || true
+import sys
+sys.path.insert(0, "/usr/local/lib/remote-agent")
+from ra_common import activity, trace
+
+trace_id, reason, phase = sys.argv[1:]
+failed = phase == "failed"
+details = {"reason": reason, "phase": phase, "trace_id": trace_id}
+if failed:
+    details["reason"] = "poweroff_failed"
+    details["trigger"] = reason
+activity.record("power", "sleep", "failed" if failed else "started", trace_id, "system",
+                details=details, tool="agentctl")
+trace.trace_write("agentctl", action="power.idle_stop", outcome="error" if failed else "ok",
+                  reason=details["reason"], meta={"phase": phase, "trigger": reason}, trace_id=trace_id)
+PY
+}
+
+idle_poweroff() {
+  local trigger=$1 uuid rc
+  read -r uuid </proc/sys/kernel/random/uuid || uuid=
+  local trace_id=${uuid:+t_${uuid//-/}}
+  idle_stop_event "$trace_id" "$trigger" requested
+  if systemctl poweroff; then
+    idle_stop_event "$trace_id" "$trigger" accepted
+  else
+    rc=$?
+    idle_stop_event "$trace_id" "$trigger" failed
+    return "$rc"
+  fi
+}
+
 cmd_idle_check() {
   need_root idle-check
   # Before the auto-stop check: deferred restarts must also run when auto-stop is off.
@@ -1171,7 +1205,7 @@ cmd_idle_check() {
   local idle=$(( (now - last) / 60 ))
   if [ "$idle" -ge "$minutes" ]; then
     log "idle for ${idle} min (limit ${minutes}); stopping the instance"
-    systemctl poweroff
+    idle_poweroff idle_timeout
     return
   fi
   local task_minutes verdict
@@ -1181,7 +1215,7 @@ cmd_idle_check() {
     if verdict=$(python3 -I "$RA_ROOT/lib/idle_stop.py" check --marker "$LAST_TURN" --now "$now" \
       --boot "$boot" --activity "$provider" --busy "$busy" --idle-minutes "$minutes" --task-minutes "$task_minutes"); then
       log "idle ${idle}/${minutes} min; $verdict; stopping the instance"
-      systemctl poweroff
+      idle_poweroff task_idle_timeout
       return
     fi
     log "idle ${idle}/${minutes} min; ${verdict:-task clock: error}"

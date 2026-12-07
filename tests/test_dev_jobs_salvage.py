@@ -154,6 +154,47 @@ class GitJobTest(unittest.TestCase):
         (msg,) = [m for m in self.tg.texts() if "failed" in m.splitlines()[0]]
         return msg
 
+    def assert_actions(self, job, action, *expected):
+        actual = [(ev["outcome"], ev["reason"], ev["meta"]) for ev in support.agent_actions(f"dev_job.{action}")
+                  if ev["trace_id"] == job["trace_id"]]
+        self.assertEqual(actual, [(outcome, reason, dict(meta, job_id="abcdef")) for outcome, reason, meta in expected])
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class LifecycleTraceTest(GitJobTest):
+    def test_new_job_links_origin_start_push_pr_review_and_completion(self):
+        self.steps = [[self.commit("private commit text"), PR_BODY.format(what="private PR text")], REVIEW_APPROVE]
+        with mock.patch.dict(os.environ, {"RA_TRACE_ID": "t_abcdef0123456789"}):
+            job = self.run_job(sign=True)
+        self.assert_actions(job, "start", ("ok", None, {"origin_trace_id": "t_abcdef0123456789"}))
+        self.assert_actions(job, "push", ("ok", None, {"stage": "initial"}))
+        self.assert_actions(job, "open_pr", ("ok", None, {"pr": 7}))
+        self.assert_actions(job, "publish_review", ("ok", None, {"pr": 7, "round": "1"}))
+        self.assert_actions(job, "comment")
+        self.assert_actions(job, "state", ("ok", None, {"status": "done"}))
+        self.assert_actions(job, "delete_local_branch", ("ok", None, {}))
+
+    def test_failed_push_keeps_the_local_branch(self):
+        self.steps = [[self.commit("private text"), PR_BODY.format(what="x")]]
+        hook = self.origin / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\necho private output >&2\nexit 1\n")
+        hook.chmod(0o755)
+        job = self.run_job()
+        self.assertEqual(job["status"], "failed")
+        self.assert_actions(job, "push", ("error", "git_error", {"stage": "initial"}))
+        self.assert_actions(job, "open_pr")
+        self.assert_actions(job, "state", ("error", "job_failed", {"status": "failed"}))
+        self.assert_actions(job, "delete_local_branch", ("refused", "unpushed_commits", {}))
+
+    def test_failed_pr_open_is_recorded_after_a_successful_push(self):
+        self.steps = [[self.commit("the change"), PR_BODY.format(what="x")]]
+        with mock.patch.object(FakeGitHub, "open_pr", side_effect=RuntimeError("private GitHub error")):
+            job = self.run_job()
+        self.assertEqual(job["status"], "failed")
+        self.assert_actions(job, "push", ("ok", None, {"stage": "initial"}))
+        self.assert_actions(job, "open_pr", ("error", "github_error", {}))
+        self.assert_actions(job, "state", ("error", "job_failed", {"status": "failed"}))
+
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
 class SalvageTest(GitJobTest):
@@ -183,6 +224,10 @@ class SalvageTest(GitJobTest):
             self.assertIn(text, msg)
         # Everything is on origin, so cleanup drops the local branch.
         self.assertNotIn(branch, self.sh(self.clone, "branch", "--format=%(refname:short)").split())
+        self.assert_actions(job, "push", ("ok", None, {"stage": "initial"}), ("ok", None, {"stage": "salvage"}))
+        self.assert_actions(job, "comment", ("ok", None, {"stage": "salvage", "pr": 7}))
+        self.assert_actions(job, "update_pr_body", ("ok", None, {"stage": "salvage", "pr": 7}))
+        self.assert_actions(job, "state", ("error", "timeout", {"status": "failed"}))
 
     def test_timeout_with_nothing_new_says_so(self):
         self.steps = [[self.commit("first try"), PR_BODY.format(what="x")], REVIEW_CHANGES, [TIMEOUT]]
@@ -294,6 +339,10 @@ class ContinueTest(GitJobTest):
         self.assertIn("Continues: #49", self.tg.texts()[0])
         self.assertIn("· continues #49", dev_jobs.describe(job))
         self.assertIn("continues #49", dev_jobs.jobs_summary())
+        self.assert_actions(job, "open_pr")
+        self.assert_actions(job, "open_continued_pr")
+        self.assert_actions(job, "comment", ("ok", None, {"stage": "continue", "pr": 49}))
+        self.assert_actions(job, "publish_review", ("ok", None, {"pr": 49, "round": "1"}))
 
     def test_fix_rounds_push_to_the_continued_branch(self):
         self.steps = [REVIEW_CHANGES, [self.commit("fix it"), "Fixed.\n\n" + PR_BODY.format(what="fixed")],
@@ -305,6 +354,8 @@ class ContinueTest(GitJobTest):
         self.assertEqual(number, 49)
         self.assertEqual(body.count("Opened by the remote-agent"), 1)
         self.assertEqual(self.sh(self.origin, "branch", "--format=%(refname:short)").split(), [self.BRANCH, "main"])
+        self.assert_actions(job, "push", ("ok", None, {"stage": "fix"}))
+        self.assert_actions(job, "update_pr_body", ("ok", None, {"stage": "fix", "pr": 49}))
 
     def test_continue_a_branch_finds_its_open_pr(self):
         FakeGitHub.by_head = {self.BRANCH: self.pr}
@@ -514,6 +565,7 @@ class ContinueTest(GitJobTest):
         self.assertIn(job["compare_url"], msg)
         self.assertIn("The review was not published.", msg)
         self.assertNotIn("Merge, then /deploy.", msg)
+        self.assert_actions(job, "open_continued_pr", ("refused", "no_github_identity", {}))
 
     def test_a_local_branch_ahead_of_origin_is_kept_and_pushed(self):
         self.sh(self.clone, "branch", self.BRANCH, f"origin/{self.BRANCH}")
@@ -522,8 +574,9 @@ class ContinueTest(GitJobTest):
         self.sh(wt, "commit", "--quiet", "--allow-empty", "-m", "never pushed")
         self.sh(self.clone, "worktree", "remove", str(wt))
         self.steps = [REVIEW_APPROVE]
-        self.run_job(continues={"pr": 49})
+        job = self.run_job(continues={"pr": 49})
         self.assertEqual(self.origin_log(self.BRANCH)[0], "never pushed")
+        self.assert_actions(job, "push", ("ok", None, {"stage": "continue"}))
 
     def refused(self, cont, error):
         self.steps = []

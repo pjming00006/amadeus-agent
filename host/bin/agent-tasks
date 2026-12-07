@@ -55,7 +55,9 @@ Times are the owner's local time (the time zone in the /<name>/chat config), nev
 UTC. The create reply includes "next_run" in plain local time to check against.
 --agent defaults to "auto": the default agent at the time the task runs.
 --account defaults to the account of the Telegram chat that creates the task (RA_ACCOUNT),
-else personal; a provider without that account runs it on main.
+else personal; a provider without that account runs it on main. The task records which it was
+(account_source: "explicit" for --account, else "inherited"): a routing rule for tasks or follow-ups
+(`sudo ra-routes list`, lib/job_routes.py) may replace an inherited account, never an explicit one.
 
 Prints JSON. Chat and user come from RA_CHAT_ID / RA_USER_ID (set by the bridge),
 falling back to the first allowlisted Telegram user.
@@ -285,7 +287,8 @@ def main():
                 return refuse(a.action, problem, "unknown_chat")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
                    summary=a.summary, until=a.until, agent=a.agent,
-                   account=task_account(a.agent, a.account))
+                   account=task_account(a.agent, a.account),
+                   account_source="explicit" if a.account else "inherited")
         if a.todo:
             req["kind"] = "todo"  # classified here, at creation; nothing changes it later
         if target and target["chat_id"] != str(chat_id):
@@ -297,7 +300,7 @@ def main():
         if not chat_id:
             sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
-                   account=task_account("auto"), **{"in": a.in_})
+                   account=task_account("auto"), account_source="inherited", **{"in": a.in_})
     elif a.action == "cancel":
         req["id"] = a.id
     elif a.action == "move":

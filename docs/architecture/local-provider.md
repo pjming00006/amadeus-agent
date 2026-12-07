@@ -7,6 +7,8 @@ the gateway, so the model behind it (the self-hosted `local-qwen` or OpenAI's `l
 `host/providers/local/` reuses the codex provider for everything but the model: it sources
 `providers/codex/provider.sh` and wraps it. Same pinned `codex` binary, bubblewrap sandbox, exec-policy rule for
 `sudo ra-*`, MCP servers, images, tool trace events, session resume and `provider_chat` JSON contract.
+The `deepseek` provider is this one under another name, with hosted DeepSeek aliases
+([deepseek-provider.md](deepseek-provider.md#how-the-two-providers-share-code)).
 
 ```mermaid
 flowchart LR

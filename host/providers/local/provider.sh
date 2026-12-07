@@ -16,6 +16,8 @@
 #                               /usr/local/bin/ra-gpu exists and RA_GPU_READY isn't 1, i.e. outside the
 #                               bridge's own wake) before falling back (default 10)
 #   tool_trace                  on | off, as for codex
+# A provider that sources this file (providers/deepseek) reads the same settings under its own name
+# (LOCAL_AGENT below: deepseek_model_alias, ...).
 #
 # Not available -> fallback: when the gateway is off or not answering, the alias isn't set up (or the gateway
 # answers 5xx, e.g. its 503), the GPU box doesn't become healthy, or the turn times out, provider_chat prints
@@ -62,6 +64,14 @@ CLI_COMMAND=codex
 # shellcheck disable=SC2034 # read by lib/prompt_profile.py
 PROMPT_PROFILE=lean
 
+# Who this is: another gateway provider (providers/deepseek) sources this file and sets these after it.
+#   LOCAL_AGENT          the provider's name: messages, tool trace events, settings <name>_model_alias,
+#                        <name>_chat_sandbox, <name>_turn_timeout_minutes, <name>_wake_timeout_minutes
+#   LOCAL_ALIAS_DEFAULT  the alias when <name>_model_alias isn't set
+#   LOCAL_ALIASES        the aliases <name>_model_alias may name (space-separated; empty: any)
+LOCAL_AGENT=local
+LOCAL_ALIAS_DEFAULT=local-qwen
+LOCAL_ALIASES=""
 LOCAL_DIR="$(dirname "${BASH_SOURCE[0]}")"
 LOCAL_GATEWAY_CLIENT=${RA_GATEWAY_CLIENT_FILE:-/etc/remote-agent/model-gateway.json}
 LOCAL_RA_GPU=${RA_GPU_TOOL:-/usr/local/bin/ra-gpu} # PR 4's wake tool; optional
@@ -74,10 +84,13 @@ local_home() {
   export CODEX_HOME="$dir"
 }
 
-# The alias setting, checked (a plain name: it goes into -m and a jq lookup).
+# The alias setting, checked (a plain name: it goes into -m and a jq lookup; one of LOCAL_ALIASES if set).
 local_alias() {
-  local a; a=$(setting local_model_alias local-qwen)
+  local a; a=$(setting "${LOCAL_AGENT}_model_alias" "$LOCAL_ALIAS_DEFAULT")
   [[ "$a" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  if [ -n "$LOCAL_ALIASES" ]; then
+    case " $LOCAL_ALIASES " in *" $a "*) ;; *) return 1 ;; esac
+  fi
   printf '%s' "$a"
 }
 
@@ -91,6 +104,12 @@ local_minutes() {
 # local_client FIELD: a field of the gateway's client file ("" when missing).
 local_client() {
   jq -r --arg f "$1" '.[$f] // empty | strings' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null
+}
+
+# local_text_only ALIAS: exit 0 when the alias's model can't read images (the client file's text_only, from
+# "vision": false in host/gateway/models.json).
+local_text_only() {
+  jq -e --arg a "$1" '(.text_only // []) | index($a) != null' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1
 }
 
 # local_self_hosted ALIAS: exit 0 when the gateway serves ALIAS from the GPU box (the client file's self_hosted).
@@ -117,7 +136,7 @@ local_ready() {
     return 1
   fi
   if ! jq -e --arg a "$alias" '.aliases | has($a)' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1; then
-    echo "the model gateway has no alias $alias (agent_settings.local_model_alias)"
+    echo "the model gateway has no alias $alias (agent_settings.${LOCAL_AGENT}_model_alias)"
     return 1
   fi
   problem=$(jq -r --arg a "$alias" '.aliases[$a] // empty | strings' "$LOCAL_GATEWAY_CLIENT" 2>/dev/null)
@@ -128,7 +147,7 @@ local_ready() {
   # RA_GPU_READY=1: the chat bridge already checked or woke the box, with the owner's warming-up notice
   # (lib/chat/gpu_wake.py); don't wake it twice.
   if [ "${RA_GPU_READY:-}" != 1 ] && local_self_hosted "$alias" && [ -x "$LOCAL_RA_GPU" ]; then
-    local wake rc=0; wake=$(local_minutes local_wake_timeout_minutes 10)
+    local wake rc=0; wake=$(local_minutes "${LOCAL_AGENT}_wake_timeout_minutes" 10)
     timeout --foreground -k 10 "$((wake * 60))" sudo -n ra-gpu start --wait >&2 </dev/null || rc=$?
     # Same wording as the bridge's wake (gpu_wake.unavailable), so the fallback line reads the same.
     if [ "$rc" = 124 ] || [ "$rc" = 137 ]; then
@@ -157,8 +176,8 @@ local_write_config() {
 # local_unavailable SESSION WHY: the provider_chat line of a turn that didn't run on the model.
 local_unavailable() {
   jq -nc --arg s "$1" --arg w "$2" \
-    '{session_id: (if $s == "" then null else $s end), text: "", error: "local isn'"'"'t available: \($w)",
-      unavailable: $w}'
+    --arg a "$LOCAL_AGENT" '{session_id: (if $s == "" then null else $s end), text: "",
+      error: "\($a) isn'"'"'t available: \($w)", unavailable: $w}'
 }
 
 # local_finish RC TIMEOUT_MIN: codex_chat's JSON line (stdin) -> the local provider's. No usage limits
@@ -211,12 +230,12 @@ provider_install() {
   if [ -r "$LOCAL_GATEWAY_CLIENT" ]; then
     local_write_config || echo "warning: couldn't write the gateway provider into $(account_dir)/config.toml" >&2
   else
-    echo "local: the model gateway is off (agent_settings.model_gateway); chats on it fall back"
+    echo "$LOCAL_AGENT: the model gateway is off (agent_settings.model_gateway); chats on it fall back"
   fi
 }
 
 provider_login() {
-  echo "local needs no login: it uses the model gateway's key. Turn the gateway on"
+  echo "$LOCAL_AGENT needs no login: it uses the model gateway's key. Turn the gateway on"
   echo "(agent_settings.model_gateway = \"on\", then deploy) and set the alias's key (make gateway-secret)."
 }
 
@@ -224,18 +243,18 @@ provider_login() {
 # set up still counts: its turns fall back, saying why.
 provider_status() {
   local alias problem
-  alias=$(local_alias) || { echo "local: agent_settings.local_model_alias isn't a valid alias"; return 1; }
-  command -v codex >/dev/null 2>&1 || { echo "local: codex isn't installed (sudo agentctl install)"; return 1; }
+  alias=$(local_alias) || { echo "$LOCAL_AGENT: agent_settings.${LOCAL_AGENT}_model_alias isn't a valid alias${LOCAL_ALIASES:+ (one of: $LOCAL_ALIASES)}"; return 1; }
+  command -v codex >/dev/null 2>&1 || { echo "$LOCAL_AGENT: codex isn't installed (sudo agentctl install)"; return 1; }
   if [ ! -r "$LOCAL_GATEWAY_CLIENT" ]; then
-    echo "local: the model gateway is off (agent_settings.model_gateway)"
+    echo "$LOCAL_AGENT: the model gateway is off (agent_settings.model_gateway)"
     return 1
   fi
   if ! jq -e --arg a "$alias" '.aliases | has($a)' "$LOCAL_GATEWAY_CLIENT" >/dev/null 2>&1; then
-    echo "local ($alias): the model gateway has no such alias"
+    echo "$LOCAL_AGENT ($alias): the model gateway has no such alias"
   elif problem=$(jq -r --arg a "$alias" '.aliases[$a] // empty | strings' "$LOCAL_GATEWAY_CLIENT") && [ -n "$problem" ]; then
-    echo "local ($alias): not set up: $problem"
+    echo "$LOCAL_AGENT ($alias): not set up: $problem"
   else
-    echo "local ($alias): ready (no login needed)"
+    echo "$LOCAL_AGENT ($alias): ready (no login needed)"
   fi
 }
 
@@ -253,16 +272,19 @@ provider_serve() {
   RA_GATEWAY_API_KEY=$(local_client api_key) codex -c "model_provider=\"$LOCAL_PROVIDER_ID\"" "${window_args[@]}" -m "$alias"
 }
 
-# Images: attached with --image like codex's (whether the model reads them depends on the alias's model).
+# Images: attached with --image like codex's, advertised unless the alias's model is text-only (the client
+# file's text_only, e.g. deepseek-pro); the bridge then says it can't take images instead of sending them.
 # No "usage": there are no plan limits (usage.py says so in /usage). "local-model" while the alias is
 # self-hosted (local-qwen, not luna): the bridge then wakes the GPU box before each turn, with the owner's
 # warming-up notice, and passes RA_GPU_READY=1 (lib/chat/gpu_wake.py).
 provider_features() {
-  local alias
-  if alias=$(local_alias) && local_self_hosted "$alias"; then
-    echo "images documents local-model"
+  local alias images="images "
+  alias=$(local_alias) || alias=""
+  [ -n "$alias" ] && local_text_only "$alias" && images=""
+  if [ -n "$alias" ] && local_self_hosted "$alias"; then
+    echo "${images}documents local-model"
   else
-    echo "images documents"
+    echo "${images}documents"
   fi
 }
 
@@ -276,7 +298,7 @@ provider_chat() {
     return 0
   fi
   if ! alias=$(local_alias); then
-    local_unavailable "$session" "agent_settings.local_model_alias isn't a valid alias"
+    local_unavailable "$session" "agent_settings.${LOCAL_AGENT}_model_alias isn't a valid alias"
     return 0
   fi
   if ! why=$(local_ready "$alias"); then
@@ -288,12 +310,12 @@ provider_chat() {
     return 0
   fi
   local minutes tmp window_args
-  minutes=$(local_minutes local_turn_timeout_minutes 15)
+  minutes=$(local_minutes "${LOCAL_AGENT}_turn_timeout_minutes" 15)
   mapfile -t window_args < <(local_context_args "$alias")
   tmp=$(mktemp)
   RA_GATEWAY_API_KEY=$(local_client api_key)
-  export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=local
-  codex_chat "$(setting local_chat_sandbox workspace-write)" "$alias" "$session" \
+  export RA_GATEWAY_API_KEY CODEX_TIMEOUT=$((minutes * 60)) CODEX_TRACE_PROVIDER=$LOCAL_AGENT
+  codex_chat "$(setting "${LOCAL_AGENT}_chat_sandbox" workspace-write)" "$alias" "$session" \
     -c "model_provider=\"$LOCAL_PROVIDER_ID\"" \
     -c 'shell_environment_policy.exclude=["RA_GATEWAY_API_KEY"]' "${window_args[@]}" <<<"$msg" >"$tmp"
   local out state

@@ -121,6 +121,8 @@ class SyncInJobTest(MainMoves, GitJobTest):
         self.assertEqual(self.sh(self.origin, "rev-list", "--merges", "--count", f"main..{job['branch']}"), "1")
         self.assertTrue(any("merged `main` into this branch" in c for c in self.gh.comments()))
         self.assertIn("Merge, then /deploy.", self.tg.texts()[-1])
+        self.assert_actions(job, "push", ("ok", None, {"stage": "initial"}), ("ok", None, {"stage": "sync"}))
+        self.assert_actions(job, "comment", ("ok", None, {"stage": "sync", "pr": 7}))
 
     def test_job_worktree_gets_zdiff3_and_rerere_and_the_runner_starts_the_merge(self):
         seen_dev, seen_sync = {}, {}

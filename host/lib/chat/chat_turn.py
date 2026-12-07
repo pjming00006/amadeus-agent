@@ -52,6 +52,7 @@ class Turn:
         self.aborted = False    # /new threw it away: send nothing, save nothing
         self.abort_reason = "new"  # the turn event's reason: "new" (/new, stay) or "stopping" (Bridge.drain)
         self.committed = False  # its result is already saved: too late to abort
+        self.nudge_token = None  # size notice this turn is publishing after committing its reply
         self.proc = None
         self.metrics = {}       # the provider's metrics for this turn (run_agent; lib/chat/chat_idle.py)
         self.conv_id = None     # the conversation it runs in: RA_CONV_ID (agent-dev's job origin)

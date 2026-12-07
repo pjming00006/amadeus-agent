@@ -113,9 +113,10 @@ runner, PR sync/validate, the pre-push guard):
   `chat_titles`: the host recorded a group's supergroup migration, meta `old` and `new` chat ids, once per pair); `devchat.set`,
   `devchat.off` (tool `bridge`, its own new trace id; refused: `private_chat`), `devchat.migrated` (tool `bridge`: the
   dev chat's group became a supergroup; meta `old`, `new`: the chat ids); `overview.refresh` (tool `bridge`,
-  the pinned overview: meta `mode` `create` / `edit` / `recreate` / `unchanged` and `waiting`, `running`, `queued`,
-  `due` counts; reason `partial` when a source failed, `error` with `edit_failed`, `send_failed` or the exception's
-  class), `overview.on`, `overview.off` (reason `unpin_failed`), `overview.set` (refused: `bad_option`);
+  the pinned overview: meta `mode` `create` / `edit` / `recreate` / `repin` / `unchanged` and `waiting`,
+  `running`, `queued`, `due` counts. Unchanged successful refreshes are quiet, including safety edits that only
+  move the Updated line. Failures keep fixed reason codes), `overview.on`, `overview.off`
+  (reason `unpin_failed`), `overview.set` (refused: `bad_option`);
   `group_card.membership`, `group_card.observe`, `group_card.migration`, `group_card.command`,
   `group_card.tap`, `group_card.usage`, `group_card.refresh` (tool `bridge`, fixed outcome and reason
   codes. A queued lifecycle update or tap uses the webhook's trace ID); `group_card.todo_fire`,
@@ -159,6 +160,12 @@ runner, PR sync/validate, the pre-push guard):
   `result` healthy / starting / timeout / stopped, `waited_s`), `gpu.stop`, `gpu.refresh` (ra-gpu; the bridge's
   own wait is the agent action `bridge.gpu_wake`). `mail.archive` (root's 2-minute timer) is written only
   for a run that did something, like its `mail.log` line.
+  `power.idle_stop` records the host's idle shutdown request and whether systemd accepted it.
+  `power.sleep` and `power.cancel` use the ra-sleep caller's trace ID.
+  The wake-bot records automatic host wakes as system activity, including failures. The asynchronous wait
+  and EC2 start share a trace ID. Accepted requests do not assert that the host reached its target state.
+  `gpu.refresh` links to a system activity event when a tracked run is observed stopped. EC2 can identify a
+  guest shutdown, but the observer uses `unknown` without that signal and does not infer idle or cap timing.
   More agent actions (`turns/`): `decision.push` (the Lambda pushed an owner decision: meta `source`, `lines`;
   refused `off` / `bad_event`), `decision.reconcile` (a delayed move proposal links to the original push trace
   through `origin_trace_id`, `request_id` and `card_id`), and `decision.catch_up` (the read of the activity log before a chat turn; `error`
@@ -174,6 +181,15 @@ runner, PR sync/validate, the pre-push guard):
   `site_ladder.get`, `site_ladder.record`, `site_ladder.list`, `site_ladder.forget`, `site_ladder.usage` (tool
   `site-ladder`: the web ladder's per-site memory; meta `domain`, `level`, `result`, `start`; refused
   `bad_argument` / `usage`; never URLs).
+  `sandbox.fetch`, `sandbox.review`, `sandbox.run` carry the caller's trace ID and fixed outcome codes.
+  `memory_backup.commit` and `memory_backup.push` share a trace ID within each backup run.
+  Job routing ([routing](routing.md)): `route.resolve` (tool `bridge` for fresh email turns, tasks and follow-ups,
+  `agent-dev` for new dev jobs: meta `kind`, `agent`, `account`, `agent_source` / `account_source` explicit / route /
+  default, `strict`, `task_id`; refused `route_unavailable` / `not_logged_in`, error `rules_unreadable`),
+  `route.fallback` (refused `strict_route`: a routed run hit a usage limit or an unavailable model, no fallback),
+  `route.status` (tool `bridge`: /routes). Root's `routes.list`, `routes.propose`, `routes.command`, `routes.approve`,
+  `routes.set`, `routes.reset`, `routes.discard` (ra-routes: meta `kind`, `agent`, `account`, `op`, `via`, `request_id`;
+  refused `untrusted_turn` for a proposal from an email, scheduled, follow-up or jobfail turn).
 - `outcome`: `ok`, `pending_approval` (waits for a tap), `refused` (exit 3), `error` or `failed`
   (exit 1), `noop` (no change) or `skipped` (an inapplicable step). `reason` holds a coarse code
   (`recipient`, `rate_limit`, `blocked_file`, `approval`, `not_setup`,

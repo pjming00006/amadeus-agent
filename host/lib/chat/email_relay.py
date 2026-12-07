@@ -18,6 +18,9 @@ Home-line taps and /homeline on|off ({"homeline_approval": {...}}, signed by the
 `sudo -n ra-homeline --approval`, which replies through the bridge (/laptop on|off too: "act": "laptop");
 {"homeline_status": true} (/homeline status, host running) to `sudo -n ra-homeline --status`, display only;
 with "laptop": true (/laptop status) to `--laptop-status`.
+Job routing ({"routes_approval": {...}}: the owner's /routes set|reset, signed by the Lambda, or an Approve / Discard
+tap under an agent's proposal) goes to `sudo -n ra-routes --approval`; {"routes_status": true} (/routes, host
+running) is answered here from root's rules file (lib/job_routes.py), display only.
 """
 
 import json
@@ -36,7 +39,9 @@ RA_REPO = "/usr/local/bin/ra-repo"
 RA_APP = "/usr/local/bin/ra-app"
 RA_CALENDAR = "/usr/local/bin/ra-calendar"
 RA_HOMELINE = "/usr/local/bin/ra-homeline"
-TRACED_APPROVALS = ("email_approval", "drive_approval", "calendar_approval", "app_approval", "repo_created")
+RA_ROUTES = "/usr/local/bin/ra-routes"
+TRACED_APPROVALS = ("email_approval", "drive_approval", "calendar_approval", "app_approval", "repo_created",
+                    "routes_approval")
 
 
 def stderr_tail(p, chars):
@@ -158,6 +163,26 @@ def run_homeline_status(tg, body, runner=subprocess.run):
         tg.send(chat_id, text)
 
 
+def run_routes_approval(tg, body, runner=subprocess.run):
+    """Pass a signed /routes set|reset or a routing proposal's tap to root-run ra-routes."""
+    run_email_approval(tg, body, runner, RA_ROUTES, "routes_approval", "❌ Routing not changed")
+
+
+def run_routes_status(tg, body, agents=None):
+    """/routes: the rules from root's file and whether each can run now (read-only)."""
+    import job_routes  # host/lib
+    trace_id = tracing.new_trace_id()
+    try:
+        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents)
+        text = notice("🧭 Job routing", *lines, "Change: /routes set KIND AGENT [ACCOUNT], /routes reset KIND|all.")
+        tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=sum("strict" in x for x in lines))
+    except job_routes.RouteError as e:
+        text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
+        tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)
+    if body.get("chat_id"):
+        tg.send(body["chat_id"], text)
+
+
 def run_repo_created(tg, body, runner=subprocess.run):
     """The owner tapped Create and the Lambda made the repo: root-run ra-repo clones it."""
     run_email_approval(tg, body, runner, RA_REPO, "repo_created", "❌ Cloning the new repo failed", "--created")
@@ -168,6 +193,7 @@ def wanted(body):
     return isinstance(body, dict) and ("email_approval" in body or "drive_approval" in body
                                        or "app_approval" in body or "calendar_approval" in body
                                        or "repo_created" in body or "homeline_approval" in body
+                                       or "routes_approval" in body or bool(body.get("routes_status"))
                                        or "peer_approval" in body or bool(body.get("peer_status"))
                                        or bool(body.get("sendas_status")) or bool(body.get("homeline_status")))
 
@@ -198,5 +224,9 @@ def relay(tg, body):
         run_homeline_approval(tg, body)
     elif body.get("homeline_status"):
         run_homeline_status(tg, body)
+    elif "routes_approval" in body:
+        run_routes_approval(tg, body)
+    elif body.get("routes_status"):
+        run_routes_status(tg, body)
     else:
         run_sendas_status(tg, body)
