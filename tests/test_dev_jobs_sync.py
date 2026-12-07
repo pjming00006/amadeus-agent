@@ -32,6 +32,7 @@ from support import FakeGitHub
 
 support.stub_boto3()
 from devjobs import dev_job_gates, dev_job_leases, dev_job_worker, dev_jobs, pr_sync  # noqa: E402
+from devjobs.dev_job_recovery import merge_conflicts  # noqa: E402
 from tracing import turn_record  # noqa: E402
 from test_dev_jobs_salvage import GitJobTest  # noqa: E402
 from test_dev_jobs_sessions import PR_BODY, REVIEW_APPROVE, REVIEW_CHANGES  # noqa: E402
@@ -179,6 +180,36 @@ class SyncInJobTest(MainMoves, GitJobTest):
 
     def test_deferred_push_still_waits_for_a_running_holder(self):
         self.defer_to_holder(mixed=True)
+
+    def test_pr_deferred_during_fix_keeps_its_own_lease_and_release(self):
+        holder = {"id": "hold01", "status": "done", "verdict": "changes", "repo": "r",
+                  "pr_number": 193, "lease": ["f.txt"]}
+        dev_jobs.save_job(holder)
+        self.steps = [[self.commit("initial"), PR_BODY.format(what="x")], REVIEW_CHANGES,
+                      [edit_f("borrowed change\n", "the waiting fix"), self.commit("another fix file"),
+                       PR_BODY.format(what="fix")]]
+        with mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)) as sign, \
+                mock.patch.object(pr_sync, "refresh_dependencies"):
+            ended = self.run_job(scope=["c0-0.txt"])
+        self.assertEqual((ended["verdict"], ended["pr_number"], ended["lease"]),
+                         ("waiting for #193", 7, ["c0-0.txt", "c1-0.txt"]))
+        self.assertEqual(self.origin_log(ended["branch"])[:2], ["another fix file", "the waiting fix"])
+        (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
+        self.assertEqual((child["continues"], child["after"], child["id"]),
+                         ({"branch": ended["branch"], "pr": 7}, ["hold01"], ended["continuation_id"]))
+        sign.assert_called_once()
+        self.assertIn("Lease: held by PR #7", self.tg.texts()[-1])
+        self.assertEqual(self.tg.sent[-1]["buttons"], [("Release", "joblease:lease:abcdef")])
+
+        next_jobs = [*dev_jobs.list_jobs(),
+                     {"id": "fix193", "status": "queued", "repo": "r", "continues": {"pr": 193}, "scope": ["f.txt"]},
+                     {"id": "newjob", "status": "queued", "repo": "r", "scope": ["c1-0.txt"]}]
+        start, waits = dev_jobs.startable(next_jobs)
+        self.assertEqual([job["id"] for job in start], ["fix193"])
+        self.assertEqual(waits, {child["id"]: "after hold01 (#193 not merged)", "newjob": "#7 not merged (held lease)"})
+        self.assertIsNotNone(dev_job_gates.release_card(ended["id"]))
+        dev_job_gates.request_release(ended["id"], "lease", None)
+        self.assertIsNone(dev_job_gates.release_card(ended["id"]))
 
     def legacy_wait(self):
         branch = "agent/legacy-abcdef"
@@ -433,11 +464,11 @@ class SyncContinueTest(MainMoves, GitJobTest):
     def test_deferred_sync_reviews_only_the_resolution_before_or_after_preparing_merge(self):
         for prepared in (False, True):
             with self.subTest(prepared=prepared):
-                self.move_main(f"main version {prepared}\n")
+                original_base = self.move_main(f"main version {prepared}\n")
                 number = 193 + int(prepared)
                 holder_id = f"hold0{int(prepared)}"
 
-                def hold(_cwd=None):
+                def hold(_cwd=None, holder_id=holder_id, number=number):
                     dev_jobs.save_job({"id": holder_id, "status": "done", "verdict": "changes",
                                        "repo": "r", "pr_number": number, "lease": ["f.txt"]})
 
@@ -447,10 +478,10 @@ class SyncContinueTest(MainMoves, GitJobTest):
                 if not prepared:
                     hold()
                 dev_jobs.save_job({"id": "ownpr1", "status": "done", "verdict": "changes", "repo": "r",
-                                   "pr_number": 49, "lease": ["f.txt"]})
+                                   "pr_number": 49, "lease": ["docs/**"]})
                 with mock.patch.object(turn_record, "sign_continuation", return_value=({"v": 2}, None, False)), \
                         mock.patch.object(pr_sync, "refresh_dependencies"):
-                    ended = self.run_job(continues={"pr": 49, "branch": self.BRANCH}, sync=True)
+                    ended = self.run_job(continues={"pr": 49, "branch": self.BRANCH}, sync=True, scope=["docs/**"])
                 self.assertEqual(ended["verdict"], f"waiting for #{number}")
                 (child,) = dev_jobs.queue_order(dev_jobs.list_jobs())
                 self.assertEqual((child["sync"], child["after"], child["continues"]),
@@ -458,18 +489,39 @@ class SyncContinueTest(MainMoves, GitJobTest):
                 self.assertEqual("merge_review" in child, prepared)
                 self.assertEqual(self.roles(), ["dev"] if prepared else [])
                 if prepared:
-                    self.assertEqual(child["merge_review"]["head"], self.sh(self.origin, "rev-parse", self.BRANCH))
+                    saved_head = self.sh(self.origin, "rev-parse", self.BRANCH)
+                    self.assertEqual(child["merge_review"]["head"], saved_head)
+                    new_base = self.move_main("the holder's conflicting change\n")
+
+                    def check_saved_review(cwd, saved_head=saved_head, new_base=new_base):
+                        self.assertEqual(self.sh(cwd, "rev-parse", "HEAD"), saved_head)
+                        self.assertEqual(self.sh(cwd, "rev-parse", "origin/main"), new_base)
+                        self.assertEqual(merge_conflicts(cwd, "origin/main"), ["f.txt"])
+
+                    self.steps[1] = [check_saved_review, REVIEW_APPROVE]
+                    self.steps += [[merge_main("branch + holder\n"), "merged the holder's change"], REVIEW_APPROVE]
                 dev_job_gates.record_pr_states("r", {number: "merged"}, 1, None)
                 self.assertEqual(dev_jobs.startable(dev_jobs.list_jobs()), ([child], {}))
                 fake = self.popen()
                 with mock.patch.object(dev_jobs.accounts, "start_chat",
-                                       lambda agent, account, session, extra, root: fake([], env=extra)):
+                                       lambda agent, account, session, extra, root, fake=fake: fake([], env=extra)):
                     dev_jobs.run_job(child, self.tg, None)
-                self.assertEqual(self.roles(), ["dev", "review"])
+                self.assertEqual(self.roles(), ["dev", "review"] * (2 if prepared else 1))
                 self.assertIn("Review of a merge resolution only", self.calls[-1][0])
                 self.assertEqual(dev_jobs.load_job(child["id"])["verdict"], "approve")
+                if prepared:
+                    saved_ask, saved_env = self.calls[1]
+                    self.assertIn(f"merges cleanly into {original_base}", saved_ask)
+                    self.assertIn(f"conflicts with `{original_base}` is a blocker", saved_env["RA_INSTRUCTIONS"])
+                    self.assertNotIn("origin/main", saved_ask + saved_env["RA_INSTRUCTIONS"])
+                    self.assertIn(f"merges cleanly into origin/main ({new_base[:7]})", self.calls[-1][0])
+                    final_head = self.sh(self.origin, "rev-parse", self.BRANCH)
+                    self.assertEqual(self.sh(self.origin, "rev-parse", f"{final_head}^2"), new_base)
+                    self.assertEqual([c[3] for c in FakeGitHub.last.calls
+                                      if c[0] == "comment" and "merge resolution: ✅ Approve" in c[2]],
+                                     [saved_head, final_head])
                 self.assertEqual([j["id"] for j in dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load())],
-                                 ["ownpr1"])
+                                 [ended["id"]])
 
     def test_a_conflict_resolved_once_is_resolved_by_rerere_next_time(self):
         start = self.sh(self.clone, "rev-parse", "main")  # where both branches start

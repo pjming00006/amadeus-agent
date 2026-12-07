@@ -39,7 +39,8 @@ def github_status(pr):
 
 def unresolved(job):
     return (job.get("status") == "failed" or
-            (job.get("status") == "done" and job.get("verdict") in ("changes", "needs attention")))
+            (job.get("status") == "done" and
+             (bool(job.get("continuation_id")) or job.get("verdict") in ("changes", "needs attention"))))
 
 
 def full_approval(job):

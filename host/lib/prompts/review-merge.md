@@ -1,5 +1,4 @@
-Review of a merge resolution only, not of the whole change. Before this, the runner fetched `{BASE_REF}`;
-branch `{BRANCH}` conflicted with it in:
+Review of a merge resolution only. Branch `{BRANCH}` conflicted with `{BASE_REF}` in:
 {FILES}
 
 A sync turn merged `{BASE_REF}` into the branch: merge commit `{MERGE}`{LATER}. Check only that merge:
