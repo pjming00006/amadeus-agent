@@ -41,9 +41,9 @@ def unavailable(why):
     return f"the GPU box didn't start: {why}"
 
 
-def needs_gpu(ra_root, agent):
-    """The agent's provider_features names FEATURE."""
-    return FEATURE in telegram_files.provider_features(ra_root, agent, known=(FEATURE,))
+def needs_gpu(ra_root, agent, model=None):
+    """The agent's provider_features names FEATURE (for the turn's model, RA_MODEL)."""
+    return FEATURE in telegram_files.provider_features(ra_root, agent, known=(FEATURE,), model=model)
 
 
 def ra_gpu(args, trace_id, timeout, run=subprocess.run):
@@ -93,7 +93,7 @@ def before_turn(ra_root, agent, tg, chat_id, trace_id, extra):
     """The bridge's hook before each provider_chat call: for an agent with FEATURE, ensure_ready() (the notice
     goes to chat_id through tg) and RA_GPU_READY in extra (None: unset). -> None, or the "unavailable" reason."""
     extra["RA_GPU_READY"] = None
-    if not needs_gpu(ra_root, agent):
+    if not needs_gpu(ra_root, agent, extra.get("RA_MODEL")):
         return None
     ready, why = ensure_ready((lambda text: tg.send(chat_id, text)) if tg is not None and chat_id else None, trace_id)
     if why:

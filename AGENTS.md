@@ -60,7 +60,8 @@ host/lib/job_routes.py      job routing, the host's side: resolve() picks (provi
                             follow-ups and new dev jobs from root's rules (ra_common/routes.py) + the job's explicit
                             choices (each field on its own; a routed run is strict: no fallback, visible failure);
                             route.resolve trace events; /routes status lines. docs/architecture/routing.md
-host/lib/chat/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
+host/lib/chat/chat_selection.py  each chat's (agent, account, model): /new [agent [model]] [account] parsing + checks,
+                            /agent report; models from provider.sh CHAT_MODELS (deepseek flash|pro), RA_MODEL
 host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
                             (getChat, cached); known() groups for `agent-tasks chats`
 host/lib/chat/dev_chat.py        /devchat here|off: the one group for every dev-job message (job notices, PR sync cards,

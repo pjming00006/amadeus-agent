@@ -84,9 +84,16 @@ local_home() {
   export CODEX_HOME="$dir"
 }
 
-# The alias setting, checked (a plain name: it goes into -m and a jq lookup; one of LOCAL_ALIASES if set).
+# The alias, checked (a plain name: it goes into -m and a jq lookup; one of LOCAL_ALIASES if set): the chat's
+# own pick (RA_MODEL: the bridge sets it from the conversation's /new <agent> <model>, only for a provider with
+# CHAT_MODELS, and only to one of those; always one of LOCAL_ALIASES here), else the setting, else the default.
 local_alias() {
-  local a; a=$(setting "${LOCAL_AGENT}_model_alias" "$LOCAL_ALIAS_DEFAULT")
+  local a=${RA_MODEL:-}
+  if [ -n "$a" ]; then
+    [ -n "$LOCAL_ALIASES" ] || return 1 # a chat pick needs a fixed alias list
+  else
+    a=$(setting "${LOCAL_AGENT}_model_alias" "$LOCAL_ALIAS_DEFAULT")
+  fi
   [[ "$a" =~ ^[A-Za-z0-9._-]+$ ]] || return 1
   if [ -n "$LOCAL_ALIASES" ]; then
     case " $LOCAL_ALIASES " in *" $a "*) ;; *) return 1 ;; esac
@@ -274,6 +281,7 @@ provider_serve() {
 
 # Images: attached with --image like codex's, advertised unless the alias's model is text-only (the client
 # file's text_only, e.g. deepseek-pro); the bridge then says it can't take images instead of sending them.
+# The alias is the chat's (RA_MODEL, which the bridge passes here too) or the setting's, as for provider_chat.
 # No "usage": there are no plan limits (usage.py says so in /usage). "local-model" while the alias is
 # self-hosted (local-qwen, not luna): the bridge then wakes the GPU box before each turn, with the owner's
 # warming-up notice, and passes RA_GPU_READY=1 (lib/chat/gpu_wake.py).
@@ -298,7 +306,11 @@ provider_chat() {
     return 0
   fi
   if ! alias=$(local_alias); then
-    local_unavailable "$session" "agent_settings.${LOCAL_AGENT}_model_alias isn't a valid alias"
+    if [ -n "${RA_MODEL:-}" ]; then
+      local_unavailable "$session" "this chat's model isn't a valid alias"
+    else
+      local_unavailable "$session" "agent_settings.${LOCAL_AGENT}_model_alias isn't a valid alias"
+    fi
     return 0
   fi
   if ! why=$(local_ready "$alias"); then

@@ -286,18 +286,18 @@ class Controls:
         self.add_pending(mid, receipt, sent, dict(body, text=rest, here=True, queued_here=True))
 
     def cmd_new(self, body, text, mid, receipt, sent):
-        """/new [agent] [account] [message]: a new conversation, made current, so this throws away
+        """/new [agent [model]] [account] [message]: a new conversation, made current, so this throws away
         whatever is unfinished right now: the chat's running turn and its waiting messages
         (sent before this /new). The old conversation is parked: replying to its messages goes
         back to it. Scheduled task runs and dev jobs aren't touched. Other chats
-        aren't either: each has its own agent and account. An account that can't be used is
+        aren't either: each has its own agent, model and account. An account that can't be used is
         refused before anything is thrown away. Sent as a reply, the quote is context for the new
         conversation: its message runs there with "here" (never switching back to the quoted
         message's conversation); a bare /new keeps the quote for the next message."""
         tb = self.tb
         chat_id = body["chat_id"]
         key, agents, dropped, stopped = str(chat_id), tb.chat_agents(), [], False
-        w_agent, w_account, rest = tb.parse_new(text, agents)
+        w_agent, w_account, w_model, rest = chat_selection.parse_selection(text, agents)
         carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
         with self.lock:
             new_at = (self.state.get(key) or {}).get("new_at") or 0
@@ -315,6 +315,7 @@ class Controls:
                 return "noop", "already_applied" if sent == new_at else "superseded"
             try:  # before anything is stopped or dropped: a refused /new changes nothing
                 picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
+                model = chat_selection.choose_model(self.state.get(key), picked[0], w_agent, w_model)
             except ValueError as e:
                 self.delete(receipt)
                 self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
@@ -337,7 +338,8 @@ class Controls:
                         self.done.append(other)
                         dropped.append(item)
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
-            want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked)
+            want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked, model=model)
+            model = chat_selection.model_label(want, chat_selection.chat_model(self.state[key], want))
             if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
                 conversations.carry(self.state[key], carry, sent)
                 tb.save_state(self.state)
@@ -353,12 +355,13 @@ class Controls:
                 self.delete(h)
         if not rest:
             self.delete(receipt)
-        reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)),
+        reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)), ("Model", model),
                        carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
                        stopped and "Stopped the unfinished reply.",
                        dropped and f"Dropped {len(dropped)} waiting message{'s' if len(dropped) > 1 else ''}.")
-        log(f"chat {key}: /new with {accounts.label(want, account)}{', stopped a turn' if stopped else ''}"
+        log(f"chat {key}: /new with {accounts.label(want, account)}{f' {model}' if model else ''}"
+            f"{', stopped a turn' if stopped else ''}"
             f"{f', dropped {len(dropped)}' if dropped else ''}")
         self.tg.send(chat_id, reply)
         return "ok", None
@@ -470,6 +473,7 @@ class Controls:
                 busy = self.waiting(key, notice_token=token)
                 ok = chat_idle.tap_current(chat, token, busy)
             agent, account = chat.get("agent"), chat_selection.chat_account(chat, self.tb.default_agent())
+            again = chat_selection.new_text(agent, account, chat_selection.chat_model(chat, agent))  # same model
             ok = ok and agent in self.tb.chat_agents()
             if ok and with_summary:
                 self.add_pending(mid, receipt, sent, body)
@@ -479,7 +483,7 @@ class Controls:
                 self.delete(receipt)
             self.tg.send(body["chat_id"], OUT_OF_DATE)
             return "refused", "out_of_date"
-        return self.cmd_new(body, f"/new {agent} {account}", mid, None, sent)
+        return self.cmd_new(body, again, mid, None, sent)
 
     def run_idle_summary(self, body, turn):
         """Run in the tapped session within the chat's worker lane, then switch atomically."""
@@ -493,6 +497,7 @@ class Controls:
             chat = self.state.get(key) or {}
             agents = tb.chat_agents()
             agent, session, account = chat.get("agent"), chat.get("session"), tb.chat_account(chat)
+            model = chat_selection.chat_model(chat, agent)  # the new conversation keeps it
             current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
                        and chat_idle.tap_current(chat, body.get("token"), False) and session and agent in agents)
             turn.conv_id = chat.get("conv_id")
@@ -505,7 +510,7 @@ class Controls:
         summary, reason = "", "provider_error"
         try:
             resumed, reply, limit = tb.run_with_typing(self.tg, agent, session, SUMMARY_PROMPT.read_text(), body,
-                                                        turn, account=account, trace=trace)
+                                                        turn, account=account, trace=trace, model=model)
             if limit is not None:
                 reason = "limited"
             elif trace.get("outcome") == "ok":
@@ -525,9 +530,10 @@ class Controls:
             if summary and resumed:
                 chat["session"] = resumed
             tb.new_conversation(self.state, key, f"/new {agent} {account}", agents, turn.sent, (agent, account),
-                                previous_summary=summary)
+                                previous_summary=summary, model=model)
         record("ok" if summary else "error", None if summary else reason)
         self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", accounts.label(agent, account)),
+                                    ("Model", chat_selection.model_label(agent, model)),
                                     ("Your next message gets the previous conversation's summary." if summary else
                                      "The summary failed. This conversation starts fresh."),
                                     "Reply to an old message to go back to it."))
