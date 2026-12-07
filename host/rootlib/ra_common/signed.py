@@ -126,8 +126,9 @@ def job_branch(job):
 
 def check_continuation(source, child):
     """A worker may continue the same task and checkout after one other job."""
-    fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection")
-    extra = ("id", "status", "created", "continues", "after", "continuation_of", "trace_id", "origin_trace_id")
+    fields = ("repo", "task", "title", "agent", "account", "scope", "chat_id", "origin", "selection", "sync")
+    extra = ("id", "status", "created", "continues", "after", "continuation_of", "trace_id", "origin_trace_id",
+             "merge_review")
     if (child.keys() - set(fields + extra) or any(source.get(field) != child.get(field) for field in fields)
             or child.get("id") == source["id"] or child.get("continuation_of") != source["id"]):
         raise Refused("the continuation changed the original job")
@@ -145,6 +146,14 @@ def check_continuation(source, child):
             or (original.get("branch") and branch != original["branch"])
             or (original.get("pr") and pr != original["pr"])):
         raise Refused("the continuation changed the original checkout")
+    if "merge_review" in child:
+        review = child["merge_review"]
+        if (source.get("sync") is not True or not isinstance(review, dict)
+                or review.keys() != {"head", "merge", "files", "check", "reply"}
+                or any(not isinstance(review[k], str) for k in ("head", "merge", "check", "reply"))
+                or any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", review[k]) for k in ("head", "merge"))
+                or not isinstance(review["files"], list) or any(not isinstance(f, str) for f in review["files"])):
+            raise Refused("the continuation has an invalid merge review")
 
 
 def job_text(job, iat):

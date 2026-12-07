@@ -379,6 +379,7 @@ class WorkerTest(JobsDirTest):
         with mock.patch.object(dev_jobs, "spawn", spawn), mock.patch.object(dev_jobs, "telegram", lambda: (None, None)), \
                 mock.patch.object(dev_jobs, "code_hash", code), \
                 mock.patch.object(dev_jobs, "root_checked", lambda *a: True), \
+                mock.patch("devjobs.dev_job_worker.turn_record.migrate_job", return_value=None), \
                 mock.patch.object(leases, "max_parallel", lambda cfg=None: parallel), \
                 mock.patch.object(leases, "mem_available_mb", lambda path=None: mem), \
                 mock.patch.object(leases, "START_GAP", 0), \

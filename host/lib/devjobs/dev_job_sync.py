@@ -230,6 +230,9 @@ class SyncSteps:
         a usage limit or timeout in either turn or check run, a provider error, a cancel) resets the branch to
         before the sync turn, so neither salvage nor a later --continue can push an unchecked merge."""
         sync = self.prepare_sync(conflicts, rnd)
+        if self.job.get("sync"):
+            self.pending_merge_review = dict(sync, head=self._git(self.dev_dir, "rev-parse", "HEAD"),
+                                             reply=sync["reply"][:REPLY_CHARS])
         self.lease_check("sync", resync=False)
         self.push_branch(self.dev_dir, self.branch, "sync")
         self.pr_comment(self.pr_number, synced_comment(self.job, self.base, sync["files"], sync["merge"]), stage="sync")
@@ -376,7 +379,9 @@ class SyncSteps:
         """A review of only the merge resolution (lib/prompts/review-merge.md), resuming the reviewer's session
         when there is one. -> the parsed review."""
         self.review_checkout()
-        head = self._git(self.dev_dir, "rev-parse", "HEAD")
+        head = self._git(self.review_dir, "rev-parse", "HEAD")
+        if sync.get("head") and head != sync["head"]:
+            self.fail("The saved merge head changed. Review the PR's latest commit.", reason="pr_head_changed")
         later = "" if head == sync["merge"] else f", followed by commits up to `{head[:7]}` (validate fixes)"
         reply = sync["reply"].strip()
         if len(reply) > REPLY_CHARS:
@@ -398,6 +403,7 @@ class SyncSteps:
         if result["verdict"] != "approve":
             raise NeedsAttention("the reviewer has findings on the merge resolution", conflicts,
                                  format_findings(result)[:1500])
+        self.pending_merge_review = None
         left = self.refresh_conflicts()
         if left:
             raise NeedsAttention(f"{self.base} moved again during the sync", left)
@@ -407,17 +413,26 @@ class SyncSteps:
         """A sync job (module docstring). -> ("approve", review) after a sync, ("clean", None) when the
         branch already merges cleanly."""
         self.update(round=1)
-        conflicts = self.sync_conflicts()
-        if not conflicts:
-            self.note(f"the branch already merges cleanly into {self.base_ref}; nothing to sync")
-            return "clean", None
-        sync = self.sync_turn(conflicts, 1)
+        sync = self.job.get("merge_review")
+        if sync:
+            if self._git(self.dev_dir, "rev-parse", "HEAD") != sync["head"]:
+                self.fail("The saved merge head changed. Review the PR's latest commit.", reason="pr_head_changed")
+            self.pending_merge_review = sync
+            self.lease_check("sync", resync=False)
+            conflicts = sync["files"]
+        else:
+            conflicts = self.sync_conflicts()
+            if not conflicts:
+                self.note(f"the branch already merges cleanly into {self.base_ref}; nothing to sync")
+                return "clean", None
+            sync = self.sync_turn(conflicts, 1)
         result = self.merge_review(sync)
         self.result = result
         self.update(verdict=result["verdict"])
         if result["verdict"] != "approve":
             raise NeedsAttention("the reviewer has findings on the merge resolution", conflicts,
                                  format_findings(result)[:1500])
+        self.pending_merge_review = None
         self.final_check()
         return "approve", result
 

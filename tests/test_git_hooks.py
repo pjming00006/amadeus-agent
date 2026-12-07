@@ -330,7 +330,9 @@ class DevJobPushTest(unittest.TestCase):
         self.assertEqual([name for name, _ in pushes], ["dev_jobs.py"])
         for name, call in pushes:
             with self.subTest(file=name, call=call):
-                self.assertRegex(call, r'"origin", (self\.)?branch\)')
+                self.assertRegex(call, r'"origin", ref\)')
+        self.assertIn('ref = f"{head}:refs/heads/{branch}" if head else branch',
+                      (ROOT / "host/lib/devjobs/dev_jobs.py").read_text())
 
 
 if __name__ == "__main__":

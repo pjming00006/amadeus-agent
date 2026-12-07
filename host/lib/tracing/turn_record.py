@@ -154,6 +154,12 @@ def sign_continuation(job, trace_id=None):
     return _json_answer(*_root(["continue", "job"], job, trace_id=trace_id))
 
 
+def migrate_job(checkpoint, trace_id=None):
+    """Verify an old checkpoint digest, or clear the digests after worker startup recovery."""
+    _, problem, _ = _root(["migrate", "job"], checkpoint, trace_id=trace_id)
+    return problem
+
+
 def verify_job(job, run=None, trace_id=None):
     """Root's own copy of failed job `job` (what it signed) when the record's Retry fields still match it.
     -> (dict, problem, refused)."""

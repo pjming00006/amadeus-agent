@@ -10,11 +10,13 @@ Everything goes through the dev_jobs module (dj.*), so tests patch one place.
 """
 
 import hashlib
+import json
 import sys
 import threading
 import time
 
 from devjobs.job_queue import job_claim_lock
+from tracing import turn_record
 
 
 def _dj():
@@ -86,21 +88,44 @@ def spawn(job, tg, default_chat):
 
 
 def recover_jobs(jobs, tg, default_chat):
-    """Convert legacy PR waits before starting any queued jobs."""
+    """Convert authenticated legacy PR waits before starting any queued jobs."""
     dj = _dj()
     for job in dj.running_jobs(jobs):
+        checkpoint = job.get("checkpoint")
         waiting = job.get("waiting")
         target = waiting.get("pr") if isinstance(waiting, dict) else None
         pr = dj.dev_job_gates.pr_key(target) if isinstance(target, dict) else None
-        if pr and pr[0] == job["repo"]:
+        if pr and pr[0] == job["repo"] and isinstance(checkpoint, dict):
             holders = [other for other in jobs if dj.dev_job_gates.pr_key(other) == pr
                        and dj.dev_job_gates.unresolved(other)]
             holder = next((other for other in holders if other["id"] == waiting.get("for")),
                           holders[-1] if holders else None)
-            if holder:
+            if holder and not legacy_checkpoint_problem(job):
                 dj.run_job(job, tg, default_chat, legacy_holder=holder)
                 continue
+        if "checkpoint" in job or target:
+            recover_interrupted(job, tg, default_chat, "migration_refused",
+                                "the legacy job wait could not be verified. Its worktree was kept.")
+            continue
         recover_interrupted(job, tg, default_chat, "worker_restart", "the job worker restarted mid-job")
+    if problem := turn_record.migrate_job({}):
+        dj.log(f"could not remove the legacy job digests: {problem}")
+
+
+def legacy_checkpoint_problem(job):
+    dj = _dj()
+    # Match the legacy worker's serialization of the entire parked record.
+    digest = hashlib.sha256(json.dumps(job, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    if problem := turn_record.migrate_job({"id": job["id"], "digest": digest}, trace_id=job.get("trace_id")):
+        return problem
+    cwd = dj.WORKTREES / job["id"] / "dev"
+    try:
+        if (dj.git(cwd, "rev-parse", "HEAD") == job["checkpoint"]["head"]
+                and dj.git(cwd, "symbolic-ref", "--short", "HEAD") == job["branch"]):
+            return None
+    except (OSError, dj.JobError, KeyError):
+        pass
+    return "the legacy worktree head or branch changed"
 
 
 def main():

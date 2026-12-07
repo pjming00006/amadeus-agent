@@ -118,12 +118,14 @@ two jobs plus two chat turns, hence the memory gate below.
   A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
   (`ensure_synced`, `final_check`, `run_sync_job`), use `git diff --name-only <base>...HEAD`. When a running
-  job reaches files held by an unresolved PR, it pushes its branch and ends without opening a PR.
+  job reaches files held by an unresolved PR, it waits for any running holders, pushes its branch and ends
+  without opening a PR.
   The worker queues a fresh signed continuation with the same task, account, agent and scope and an
   `--after` dependency on the holder. The notice names the PR and the new job ID. The continuation can start
   after the holder's PR merges, or shows `Blocked` if the PR closes unmerged or the owner releases its lease.
-  This also applies if the holder finishes unresolved during an in-memory wait. The continuation reviews
-  the saved branch from round one. `/stopjob ID` cancels it.
+  This also applies if the holder finishes unresolved during an in-memory wait. A normal continuation reviews
+  the saved branch from round one. A Sync continuation keeps its merge-only scope and reviews any prepared
+  merge at the saved head. `/stopjob ID` cancels it.
   A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
   (job log + event). Outside and held by another running job: the job pauses after the current step
@@ -480,8 +482,11 @@ record:
     run-once id isn't touched.
   - `sudo ra-turn continue job` accepts only the worker's `MainPID`. Root checks that the original job ran,
     verifies that the continuation preserves the signed task, checkout and settings, and issues a fresh stamp.
-  Every begin/sign/check/verify/continue writes a root action event (`ra-turn`,
-  `turn.begin|sign_task|sign_job|check_job|verify_job|continue_job`, kind, the action and the job id only when they are a
+  - On startup the worker converts legacy checkpoints only when root verifies the record's digest
+    (`sudo ra-turn migrate job`) and the checkout matches the saved branch and head. Root clears the retired
+    digests after the migration pass.
+  Every begin/sign/check/verify/continue/migrate writes a root action event (`ra-turn`,
+  `turn.begin|sign_task|sign_job|check_job|verify_job|continue_job|migrate_job`, kind, the action and the job id only when they are a
   signed action / a job id, else `other`); a refusal also an activity event (`task sign`, `job queue`,
   `job run`, `job retry` (actor owner), `chat turn`). The runner traces a job root wouldn't run as
   `dev_job.root_check` (`refused`/`root_refused` or `error`/`root_unavailable`, the job's trace id).

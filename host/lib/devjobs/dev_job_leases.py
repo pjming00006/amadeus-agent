@@ -357,7 +357,7 @@ class LeaseSteps:
         out = self._git(self.dev_dir, "diff", "--name-only", f"{self.base_ref}...HEAD", check=False)
         return sorted({ln.strip() for ln in (out or "").splitlines() if ln.strip()})
 
-    def lease_check(self, stage, *, resync=True):
+    def lease_check(self, stage, *, resync=True, ignore_pr_holds=False):
         """Before a push or a sync (module docstring): widen the lease, or pause until the job holding the
         files ends (then sync with the fresh default branch and check again). -> True when it waited.
         A wait is recorded (job["waiting"]) under LOCK in the same step that checked for a cycle, so two
@@ -365,10 +365,10 @@ class LeaseSteps:
         waited = False
         while True:
             self.check_cancel()
-            holder, why = self._decide(stage)
+            holder, why = self._decide(stage, ignore_pr_holds=ignore_pr_holds)
             if not holder:
                 return waited
-            self.wait_for(holder, why)
+            self.wait_for(holder, why, ignore_pr_holds=ignore_pr_holds)
             waited = True
             if resync:
                 self.resync()
@@ -380,7 +380,7 @@ class LeaseSteps:
                      if other["repo"] == self.job["repo"] and not same_pr(self.job, other)
                      and any(covers(lease_of(other), path) for path in changed)), None)
 
-    def _decide(self, stage, *, record_wait=True):
+    def _decide(self, stage, *, record_wait=True, ignore_pr_holds=False):
         """Under LOCK, widen to unheld files or return the holder's ID and the reason for waiting."""
         from devjobs import dev_job_gates as gates
 
@@ -388,7 +388,7 @@ class LeaseSteps:
         changed = self.changed_files()
         with LOCK:
             jobs = self._list_jobs()
-            holder = self._held_pr(jobs, changed)
+            holder = None if ignore_pr_holds else self._held_pr(jobs, changed)
             if holder:
                 if record_wait:
                     raise PRHeld(holder)
@@ -423,19 +423,19 @@ class LeaseSteps:
         since = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.update(waiting={"for": holder, "reason": why, "since": since})
 
-    def wait_for(self, holder, why):
+    def wait_for(self, holder, why, *, ignore_pr_holds=False):
         """Pause until the running holder ends. Stop the deadline while waiting."""
         started = time.monotonic()
         self.lease_event("pause", holder=holder, cause="held")
         self.tell("paused", ("Reason", why), "It continues when the files are free.", emoji="⏸️")
         try:
-            changed = self.changed_files()
+            changed = [] if ignore_pr_holds else self.changed_files()
             while True:
                 self.check_cancel()
                 with LOCK:
                     jobs = self._list_jobs()
                     if not any(j["id"] == holder and j["status"] == "running" for j in jobs):
-                        if pr := self._held_pr(jobs, changed):
+                        if changed and (pr := self._held_pr(jobs, changed)):
                             raise PRHeld(pr)
                         break
                 time.sleep(WAIT_POLL)
