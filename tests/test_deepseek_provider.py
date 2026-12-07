@@ -7,11 +7,13 @@ Nothing talks to DeepSeek, the real gateway, AWS or Telegram: fake codex and gat
 """
 
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -193,6 +195,44 @@ class DeepSeekChatTest(GatewayChatHarness):
             out = self.chat(RA_MODEL=alias)
             self.assertEqual(out["unavailable"], "this chat's model isn't a valid alias", alias)
             self.assertFalse((self.tmp / "args").exists(), "codex never ran")
+
+    def test_concurrent_aliases_and_context_options_share_only_the_gateway_config(self):
+        self.client(READY, windows={"deepseek-flash": 8192, "deepseek-pro": 16384})
+        self.fake("codex", '''alias=
+for ((i=1; i<=$#; i++)); do
+  if [ "${!i}" = -m ]; then j=$((i+1)); alias=${!j}; break; fi
+done
+case "$alias" in deepseek-pro|deepseek-flash) ;; *) exit 2 ;; esac
+printf '%s\n' "$@" >"$HOME/$alias.args"
+cat >/dev/null
+touch "$HOME/$alias.started"
+for i in {1..200}; do
+  if [ -e "$HOME/deepseek-flash.started" ] && [ -e "$HOME/deepseek-pro.started" ]; then
+    cat "$HOME/events"
+    exit 0
+  fi
+  sleep .05
+done
+exit 3
+''')
+        # The first fake CLI waits for the second while both share the same Codex home.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.chat, RA_MODEL="deepseek-pro")
+            for _ in range(100):
+                if (self.tmp / "deepseek-pro.started").exists() or first.done():
+                    break
+                time.sleep(.05)
+            second = pool.submit(self.chat, RA_MODEL="deepseek-flash")
+            self.assertIsNone(first.result()["error"])
+            self.assertIsNone(second.result()["error"])
+        for alias, window, other in (("deepseek-pro", 16384, 8192), ("deepseek-flash", 8192, 16384)):
+            args = (self.tmp / f"{alias}.args").read_text().splitlines()
+            self.assertEqual(args[args.index("-m") + 1], alias)
+            self.assertIn(f"model_context_window={window}", args)
+            self.assertNotIn(f"model_context_window={other}", args)
+        text = (self.tmp / self.ACCOUNT_DIR / "config.toml").read_text()
+        for value in ("deepseek-flash", "deepseek-pro", "model_context_window", "client-key-1"):
+            self.assertNotIn(value, text)
 
     def test_features_per_chat_model(self):
         def features(**env):

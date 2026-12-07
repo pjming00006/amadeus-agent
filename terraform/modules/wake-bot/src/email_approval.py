@@ -503,8 +503,8 @@ KINDS = {
                  "not_preview": "This message can't approve a home-line page."},
     "routes": {"re": ROUTES_CALLBACK_RE, "actions": ROUTES_ACTIONS, "sign": sign_routes, "queue": "routes_approval",
                "buttons": [[("a", BUTTON["approve"]), ("d", BUTTON["discard"])]],
-               "results": {"approve": "Approved: changing the routing…", "discard": "Discarding…"},
-               "not_preview": "This message can't approve a routing change."},
+               "results": {"approve": "Approved: applying the change…", "discard": "Discarding…"},
+               "not_preview": "This message can't approve a route or profile change."},
 }
 
 for _k in KINDS.values():
