@@ -88,7 +88,10 @@ class Turn:
             kill_group(proc)
 
 
-def collect(p, text, turn=None, timeout=30 * 60, kill_wait=10):
+RUN_TIMEOUT = 30 * 60
+
+
+def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
     """p.communicate(text) that also gives up on a killed turn: after `timeout` s (kills the
     group) or turn.abort(), it waits at most `kill_wait` s for the output pipes to close. A
     descendant that left the process group (setsid) could otherwise hold them open and stall

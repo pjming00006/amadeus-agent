@@ -59,6 +59,10 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
 host/lib/job_routes.py      plans background attempts from stable destination IDs and explicit job selections;
                             preflight checks, route traces and shared Telegram ordering (docs/architecture/routing.md)
 host/rootlib/ra_common/destinations.py   built-in destination registry and ID validation, bundled with the wake bot
+host/bin/agent-capabilities read-only JSON reports by built-in destination ID, also shown under /agent
+host/lib/model_capabilities.py shared typed settings vocabulary and read-only provider adapters
+host/providers/<name>/capabilities.py capability facts and observed launch settings
+host/lib/chat/capability_card.py Telegram capability card backed by the same reports
 host/lib/chat/chat_selection.py  each chat's (agent, account, model): /new [agent [model]] [account] parsing + checks,
                             /agent report; models from provider.sh CHAT_MODELS (deepseek flash|pro), RA_MODEL
 host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
