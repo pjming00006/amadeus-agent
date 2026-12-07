@@ -134,7 +134,8 @@ Hosted APIs go through `HTTPS_PROXY=127.0.0.1:39201`, `ra-gateway-egress.service
 anywhere else. The proxy runs as its own user `ra-gateway-egress` (in the `ra-gateway` group, to read
 `egress.json` and write the trace dir). The proxy reads the allowlist at startup. A deploy restarts it
 when the runtime config changes. An interrupted update leaves a marker so the next deploy retries
-activation even when the config on disk already matches. A key upload also retries activation.
+activation even when the config on disk already matches. Deploy and key upload share a lock through
+config writes, service restarts and marker cleanup. A key upload also retries activation.
 
 Other hardening: `ProtectSystem=strict`, `/srv/agent` replaced by an empty read-only tmpfs except its own trace
 dir, `/etc/remote-agent` hidden, no capabilities, `NoNewPrivileges`, `@system-service` syscalls.
