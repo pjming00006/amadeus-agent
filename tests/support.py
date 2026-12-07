@@ -344,18 +344,24 @@ def _isolate_job_routes():
     job_routes.OWNER_UID = os.getuid()
 
 
-def write_routes(rules, changed=1):
-    """Routing rules for lib/job_routes.py ({kind: (agent, account)}; {} removes the file)."""
+def write_routes(rules, changed=1, *, chain=None):
+    """Isolated defaults and optional chain for the background router."""
+
     import job_routes
     from ra_common import routes
 
     p = pathlib.Path(job_routes.ROUTES_FILE)
-    if not rules:
+    if not rules and chain is None:
         p.unlink(missing_ok=True)
         return
     p.parent.mkdir(mode=0o755, exist_ok=True)
-    p.write_text(routes.dump({"changed": changed, "rules": {k: {"agent": a, "account": c, "changed": changed}
-                                                            for k, (a, c) in rules.items()}}))
+    state = {"changed": changed, "rules": {
+        k: dict(r, changed=changed) if isinstance(r, dict) else {"agent": r[0], "account": r[1], "changed": changed}
+        for k, r in rules.items()
+    }}
+    if chain is not None:
+        state["chain"] = chain
+    p.write_text(routes.dump(state))
     p.chmod(0o644)
 
 
@@ -402,6 +408,8 @@ LAMBDA_ACTIVITY = []  # events the wake-bot Lambda's activity.record() stored (n
 
 def add_wake_bot_src():
     """Put the wake-bot Lambda's src/ first on sys.path; its activity log goes to LAMBDA_ACTIVITY."""
+    from ra_common import destinations
+    sys.modules.setdefault("destinations", destinations)  # Terraform includes this source in the zip
     if str(WAKE_BOT_SRC) not in sys.path[:1]:
         sys.path.insert(0, str(WAKE_BOT_SRC))
     import activity  # the Lambda's (src/activity.py)

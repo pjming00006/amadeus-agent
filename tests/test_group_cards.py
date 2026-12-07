@@ -350,6 +350,24 @@ class GroupCardTest(unittest.TestCase):
         self.assertEqual(self.bridge.state[str(FIRST)]["conv_id"], "bbbbbb")
         self.assertIn("Recent conversations", self.message()["text"])
 
+    def test_group_usage_button_and_command_share_rank_and_scope(self):
+        self.patch(tb, "chat_agents", lambda: ["claude", "codex", "deepseek"])
+        self.query.return_value = None
+        self.query.side_effect = lambda *a: {"lines": ["Spend this month: $2.10"]}
+        support.write_routes({}, chain=["deepseek-pro", "codex-alt", "deepseek-flash"])
+        self.addCleanup(support.write_routes, {})
+        self.bridge.state[str(FIRST)] = dict(conv("aaaaaa", "First current", "deepseek"), model="deepseek-flash")
+        self.promote()
+        self.dispatch({"chat_id": FIRST, "user_id": OWNER, "text": "/usage", "date": 3})
+        report = self.tg.sent[-1]["text"]
+        self.tap("usage")
+        self.assertEqual(self.message()["text"], report)
+        self.assertLess(report.index("1. DeepSeek Pro"), report.index("2. codex (alt)"))
+        self.assertIn("3. DeepSeek Flash (current chat agent)", report)
+        self.assertIn("Unranked · claude (main)", report)
+        self.assertEqual(report.count("$2.10"), 1)
+        self.assertTrue(all(call.args[0] == "deepseek" for call in self.query.call_args_list))
+
     def test_scope_usage_command_and_retry_a_menu_edit(self):
         self.bridge.state[str(FIRST)] = conv("aaaaaa", "First current", "codex")
         self.bridge.state[str(SECOND)] = conv("bbbbbb", "Other current", "claude")

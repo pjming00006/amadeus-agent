@@ -166,4 +166,18 @@ def models_dir():
 def usage(fetch, config_dir, now, tz=None):
     tz = owner_zone(tz)
     start = month_start(now, tz)
-    return {"lines": lines(spend(models_dir(), start, datetime.datetime.fromtimestamp(now, tz)), start)}
+    result = spend(models_dir(), start, datetime.datetime.fromtimestamp(now, tz))
+    report = {"lines": lines(result, start)}
+    if result is not None:
+        aliases = result["aliases"]
+        report["by_alias"] = {
+            alias: [f"Estimated spend this month: {usd(entry['usd'])} · {calls(entry['calls'])}"]
+            for alias, entry in aliases.items() if entry["calls"] or not (result["unpriced"] or result["unreadable"])
+        }
+        report["shared_lines"] = [line for line in report["lines"] if line.startswith(
+            ("Since:", "Not counted:"))]
+        if result["upper"]["calls"]:
+            report["shared_lines"].append(f"Cache-miss rate assumed for {calls(result['upper']['calls'])}")
+    else:
+        report["shared_lines"] = report["lines"]
+    return report

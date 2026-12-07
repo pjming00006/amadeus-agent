@@ -409,6 +409,55 @@ class BridgeAccountTest(TempHome):
             tb.run_task(self.tg, list(agents), {"chat_id": 1, "user_id": "42", "text": "go"}, task)
         return self.calls
 
+    def test_ordered_followup_advances_only_on_safe_failures(self):
+        support.write_routes({"followup": {"ref": "claude-alt"}},
+                             chain=["codex-main", "claude-alt", "deepseek-pro", "codex-alt"])
+        self.addCleanup(support.write_routes, {})
+        task = {"id": "f239", "kind": "followup", "account_source": "inherited", "account": "alt"}
+        called = []
+
+        def run(agent, session, text, *args, **kwargs):
+            called.append((agent, kwargs["account"], kwargs["model"], kwargs["task_kind"]))
+            if agent == "claude":
+                return None, "", {"resets": "5pm", "safe_retry": "quota"}
+            return "pro-session", "Done.", None
+
+        with mock.patch.object(accounts, "logged_in", return_value=True), mock.patch.object(tb, "run_agent", run):
+            self.run_tasks(task, agents=("claude", "codex", "deepseek"))
+        self.assertEqual(called, [("claude", "alt", None, "followup"),
+                                  ("deepseek", "main", "deepseek-pro", "followup")])
+        self.assertIn("Ran on DeepSeek Pro", self.tg.texts()[-1])
+        events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("task_id") == "f239"]
+        self.assertEqual([(e["outcome"], e["meta"]["candidate"]) for e in events],
+                         [("started", "claude-alt"), ("retry", "claude-alt"),
+                          ("started", "deepseek-pro"), ("ok", "deepseek-pro")])
+        self.assertIsNone(events[-1]["meta"]["account"])
+        self.assertEqual(events[-1]["meta"]["requested_alias"], "deepseek-pro")
+
+    def test_ordered_task_legacy_work_skips_gateway_and_exhausts_suffix(self):
+        support.write_routes({"task": {"ref": "deepseek-pro"}},
+                             chain=["claude-alt", "deepseek-pro", "codex-main"])
+        self.addCleanup(support.write_routes, {})
+        with mock.patch.object(accounts, "logged_in", return_value=True):
+            self.run_tasks({"id": "t239", "agent": "auto", "account": "alt"}, agents=("claude", "codex", "deepseek"))
+        self.assertFalse(self.calls)
+        text = self.tg.texts()[-1]
+        self.assertIn("Global chain exhausted", text)
+        self.assertIn("Skipped DeepSeek Pro · requires the alt account", text)
+        self.assertNotIn("claude (alt)", text)
+        self.assertEqual(support.agent_actions("route.exhausted")[-1]["meta"]["task_id"], "t239")
+
+    def test_ordered_task_stops_on_uncertain_failure_or_refusal(self):
+        support.write_routes({}, chain=["claude-main", "codex-main"])
+        self.addCleanup(support.write_routes, {})
+        for reply in ((None, "", {"unavailable": "timed out"}),
+                      (None, "The task failed", None), ("s", "I can't do that", None)):
+            with mock.patch.object(accounts, "logged_in", return_value=True), \
+                    mock.patch.object(tb, "run_agent", return_value=reply) as run:
+                self.run_tasks({"id": "t240", "account_source": "inherited"})
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0], "claude")
+
     def test_task_rule_precedence_and_old_records(self):
         self.routed({"task": ("codex", "alt")})
         self.run_tasks(
@@ -596,16 +645,16 @@ class UsageLabelTest(TempHome):
     def creds(self, d):
         self.login(f"{d}/.credentials.json", {"claudeAiOauth": {"accessToken": "SECRET", "subscriptionType": "max"}})
 
-    def test_single_account_is_unlabelled(self):
+    def test_single_account_has_a_canonical_label(self):
         self.creds(".claude")
-        self.assertTrue(self.report().startswith("📊 Usage\nClaude (max plan, current chat agent)\n"))
+        self.assertTrue(self.report().startswith("📊 Usage\nclaude (main) (current chat agent, max plan)\n"))
 
     def test_both_accounts_labelled_active_tagged(self):
         self.creds(".claude")
         self.creds(".claude-alt")
         text = self.report("alt")
-        self.assertIn("Claude · main (max plan)\n5-hour: 10% used", text)
-        self.assertIn("Claude · alt (max plan, current chat agent)\n5-hour: 10% used", text)
+        self.assertIn("claude (main) (max plan)\n5-hour: 10% used", text)
+        self.assertIn("claude (alt) (current chat agent, max plan)\n5-hour: 10% used", text)
         self.assertNotIn("SECRET", text)
 
     def test_work_dir_without_login_is_hidden(self):
@@ -690,6 +739,29 @@ class DevJobAccountTest(TempHome):
         self.assertIn("agentctl login codex --account alt", str(cm.exception.code))
         self.assertIn("no other account is tried", str(cm.exception.code))
         self.assertEqual(dev_jobs.list_jobs(), [])
+
+    def test_dev_order_only_switches_before_queue(self):
+        support.write_routes({}, chain=["deepseek-pro", "codex-alt", "claude-main"])
+        self.addCleanup(support.write_routes, {})
+        with mock.patch.object(ul, "live_limit", return_value=False):
+            job, _ = self.start_plain()
+        self.assertEqual((job["agent"], job["account"]), ("claude", "main"))
+        events = [e for e in support.agent_actions("route.resolve") if e.get("tool") == "agent-dev"][-3:]
+        self.assertEqual([(e["meta"]["candidate"], e["reason"]) for e in events],
+                         [("deepseek-pro", "unsupported"), ("codex-alt", "not_ready"), ("claude-main", None)])
+        with self.assertRaisesRegex(SystemExit, "Global chain exhausted"):
+            self.start_plain("--account", "alt")
+        self.assertEqual(len(dev_jobs.list_jobs()), 1)
+
+    def test_dev_live_quota_skips_before_signing(self):
+        self.logins.add(("codex", "main"))
+        support.write_routes({}, chain=["codex-main", "claude-main"])
+        self.addCleanup(support.write_routes, {})
+        with mock.patch.object(ul, "live_limit", side_effect=lambda agent, *a: agent == "codex"):
+            job, _ = self.start_plain()
+        self.assertEqual(job["agent"], "claude")
+        self.assertEqual(len(dev_jobs.list_jobs()), 1)
+        self.assertEqual(support.agent_actions("route.resolve")[-2]["reason"], "quota")
 
     def test_deepseek_never_runs_dev_jobs(self):
         with self.assertRaises(SystemExit) as cm:

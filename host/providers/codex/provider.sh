@@ -21,6 +21,8 @@
 # the sqlite state/history and logs. The dir must exist: codex refuses to start otherwise.
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_ENV=CODEX_HOME
+# shellcheck disable=SC2034 # routing and accounts read this capability
+ACCOUNT_BINDINGS=multi
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_DIR=.codex
 ACCOUNT_CREDENTIALS=auth.json
@@ -292,7 +294,8 @@ print("\n".join(n for n in (s if isinstance(s, dict) else {}) if re.fullmatch(r"
 # Args: resumed session id (or ""), codex exit code, stderr tail, model (codex_model, or "" = unknown).
 codex_parse() {
   jq -Rnc --arg resume "$1" --arg rc "$2" --arg stderr "$3" --arg model "${4:-}" '
-    [inputs | fromjson? | objects] as $ev
+    [inputs | try fromjson catch null] as $stream
+    | [$stream[] | objects] as $ev
     | ([$ev[] | select(.type == "thread.started") | .thread_id] | first) as $sid
     | ([$ev[] | select(.type == "item.completed" and .item.type == "agent_message") | .item.text] | last) as $text
     | (if any($ev[]; .type == "turn.completed") then null
@@ -314,5 +317,14 @@ codex_parse() {
     | if ($error // "" | test("usage limit|hit your .*limit"; "i")) then
         . + {limited: true,
              resets: ([$error | capture("try again (?<r>(at|in) [^\\n]+?)\\.?$"; "i") | .r] | first)}
+      else . end
+    | if $ENV.RA_ORDERED_ROUTE == "1" and $resume == "" and $rc != "124" and $rc != "137" and $error != null and
+         any($ev[]; .type == "turn.failed" or .type == "error") and
+         all($stream[]; if type != "object" then false else
+             (.type == "thread.started" or .type == "turn.started" or .type == "turn.failed" or .type == "error") end)
+      then
+        if .limited or ($error | test("\\b429\\b|daily model budget reached"; "i")) then . + {safe_retry: "quota", limited: true}
+        elif ($error | test("\\b503\\b|service unavailable"; "i")) then . + {safe_retry: "capacity", unavailable: "the model is at capacity"}
+        else . end
       else . end'
 }

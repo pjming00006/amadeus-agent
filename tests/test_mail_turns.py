@@ -142,9 +142,9 @@ class BridgeTest(Base):
                                 activity=lambda: 0, owner=OWNER)
 
     def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, account=None, trace=None,
-                   task_kind=None, images=(), conv_id=None, model=None):
+                   task_kind=None, images=(), conv_id=None, model=None, ordered=False):
         self.calls.append({"agent": agent, "text": text, "chat": chat_id, "account": account, "trace": dict(trace),
-                           "task_kind": task_kind, "session": session, "conv_id": conv_id})
+                           "task_kind": task_kind, "session": session, "conv_id": conv_id, "model": model})
         if trace is not None:
             trace.update(trace_id=trace.get("trace_id"), outcome="ok")
         if agent in self.limited:
@@ -476,6 +476,19 @@ class BridgeTest(Base):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_ordered_email_uses_exact_alias_and_parks_it(self):
+        self.route_email()
+        support.write_routes({"email": {"ref": "deepseek-pro"}}, chain=["claude-alt", "deepseek-pro", "deepseek-flash"])
+        spool_file([fwd()])
+        with mock.patch.object(job_routes.accounts, "logged_in", return_value=True):
+            mail_turns.tick(self.bridge, NOW)
+            self.work_once()
+        call, = self.calls
+        self.assertEqual((call["agent"], call["model"]), ("deepseek", "deepseek-pro"))
+        parked, = self.bridge.state[OWNER]["convs"].values()
+        self.assertEqual(parked["model"], "deepseek-pro")
+        self.assertIn("Ran on DeepSeek Pro", self.tg.texts()[-1])
+
     def test_every_fresh_email_path_runs_on_the_email_rule(self):
         self.route_email()
         spool_file([dict(fwd("d1", "Pay it"), kind="direct")], hexid="00000001")
@@ -506,7 +519,7 @@ class BridgeTest(Base):
         text = self.tg.sent[-1]["text"]
         self.assertTrue(text.startswith("📨 Forwarded email\n❌ Not run\nReason: deepseek hit its usage limit"), text)
         self.assertIn("No fallback: a routing rule picked this agent and account.", text)
-        self.assertIn("Routing rule: Fresh email turns -> deepseek (main)", text)
+        self.assertIn("Routing rule: Fresh email turns -> deepseek", text)
         self.assertEqual(support.agent_actions("route.fallback")[-1]["reason"], "strict_route")
 
     def test_a_routed_email_turn_that_cant_run_says_so_and_runs_nothing(self):

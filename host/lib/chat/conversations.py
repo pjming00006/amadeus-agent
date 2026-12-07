@@ -46,6 +46,7 @@ from datetime import datetime
 
 import accounts  # same directory
 import host_config  # same directory
+from chat import chat_selection
 from chat.telegram_format import BUTTON, notice
 
 CONV_KEYS = ("conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
@@ -210,14 +211,15 @@ def label(conv, default_agent=None):
     return agent if not account or account == "main" else f"{agent}/{account}"
 
 
-def _who(conv):
-    return conv.get("agent") or "?", conv.get("account") or accounts.DEFAULT
-
-
 def _agent_line(target, prev):
-    who = _who(target)
-    name = accounts.label(*who)
-    return name + f" (was {accounts.label(*_who(prev))})" if prev and _who(prev) != who else name
+    name = destination_label(target)
+    before = destination_label(prev) if prev else name
+    return name + f" (was {before})" if before != name else name
+
+
+def destination_label(conv, default_agent=None):
+    agent = conv.get("agent") or default_agent or "?"
+    return chat_selection.destination_label(agent, conv.get("account") or accounts.DEFAULT, conv.get("model"))
 
 
 def title(conv):
@@ -311,7 +313,7 @@ def quoted(text):
 
 def where_report(chat, tz=None, default_agent=None):
     conv = current(chat)
-    agent = accounts.label(conv.get("agent") or default_agent or "?", conv.get("account"))
+    agent = destination_label(conv, default_agent)
     lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Agent: {agent}",
              *([f"Model: {conv['model']}"] if conv.get("model") else []),
              f"Started: {stamp(conv.get('created'), tz)}" if conv.get("created") else "Started: -",
@@ -445,12 +447,14 @@ def commit_turn(state, key, turn, initial_chat, session, account, what, update, 
     return True
 
 
-def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None):
+def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None, model=None):
     """A scheduled run's result: a parked conversation (current only once the owner replies to it)."""
     from chat.chat_history import remember
     t = t or now()
     conv = {"conv_id": new_id(), "agent": agent, "account": account, "session": session,
             "title": task_title(task, t, tz), "created": t, "last_active": t, "last_reply": t}
+    if model:
+        conv["model"] = model
     remember(conv, "user", prompt)
     remember(conv, "assistant", reply, agent)
     chat.setdefault("convs", {})[conv["conv_id"]] = conv
