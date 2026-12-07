@@ -18,6 +18,7 @@ import host_config
 import model_capabilities as caps
 from chat import telegram_bridge as tb
 from gateway import model_gateway
+from tracing import tracing
 
 SENSITIVE = "private-example-do-not-print"
 TAP = "chat:capabilities"
@@ -87,7 +88,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         reports = {d["destination"]["id"]: d for d in json.loads(text)}
         self.assertEqual(set(reports), {"claude-main", "claude-alt", "codex-main", "codex-alt",
-                                        "deepseek-flash", "deepseek-pro", "local"})
+                                        "deepseek-flash", "deepseek-pro", "local", "local-qwen", "local-luna",
+                                        "local-deepseek-flash", "local-deepseek-pro"})
         self.assertEqual(reports["codex-alt"]["alias_source"], "cli_managed")
         work = reports["claude-alt"]
         self.assertEqual(work["destination"]["account"], "alt")
@@ -197,6 +199,7 @@ class TelegramTest(BridgeBase):
         check.assert_any_call("deepseek", "main", model="deepseek-flash")
         check.assert_any_call("deepseek", "main", model="deepseek-pro")
         check.assert_any_call("local", "main")
+        check.assert_any_call("local", "main", model="local-qwen")
         text = self.tg.texts()[-1]
         self.assertIn("claude: ▶ main (logged in)", text)
         self.assertIn("deepseek: configured\n  DeepSeek Flash · unavailable\n  DeepSeek Pro · ready", text)
@@ -296,7 +299,7 @@ class TelegramTest(BridgeBase):
             env = tb.accounts.env(agent, account)
             self.assertEqual(env["RA_ACCOUNT"], "main")  # adapter sentinel
             self.assertNotIn("CODEX_HOME", env)
-            self.assertIsNone(extra["RA_MODEL"])  # provider.sh resolves the configured Pro default
+            self.assertEqual(extra["RA_MODEL"], "deepseek-pro")
             return SimpleNamespace(returncode=0)
 
         reply = json.dumps({"session_id": "pro-1", "text": "Pro reply", "error": None, "metrics": {"model": "deepseek-pro"}})
@@ -313,6 +316,10 @@ class TelegramTest(BridgeBase):
         event, = [json.loads(line) for path in (self.tmp / "traces/turns").glob("*.jsonl")
                   for line in path.read_text().splitlines() if json.loads(line).get("type") == "turn"]
         self.assertEqual((event["provider"], event["model"], event["fallback"]), ("deepseek", "deepseek-pro", True))
+        attempt_id = launch.call_args.args[3]["RA_ATTEMPT_ID"]
+        self.assertTrue(tracing.valid_trace_id(attempt_id))
+        self.assertEqual((event["destination_id"], event["account"], event["attempt_id"]),
+                         ("deepseek-pro", None, attempt_id))
         self.assert_read(self.tap(self.agent_card()), "deepseek-pro")
         self.assertIn("Account: Gateway binding", self.tg.texts()[-1])
 

@@ -73,6 +73,9 @@ PROMPT_PROFILE=lean
 #   LOCAL_ALIASES        the aliases <name>_model_alias may name (space-separated; empty: any)
 LOCAL_AGENT=local
 LOCAL_ALIAS_DEFAULT=local-qwen
+# Read by chat_selection and the root-owned profile catalog.
+# shellcheck disable=SC2034
+CHAT_MODELS="qwen=local-qwen luna=luna flash=deepseek-flash pro=deepseek-pro"
 LOCAL_ALIASES=""
 LOCAL_DIR="$(dirname "${BASH_SOURCE[0]}")"
 LOCAL_GATEWAY_CLIENT=${RA_GATEWAY_CLIENT_FILE:-/etc/remote-agent/model-gateway.json}
@@ -86,13 +89,15 @@ local_home() {
   export CODEX_HOME="$dir"
 }
 
-# The alias, checked (a plain name: it goes into -m and a jq lookup; one of LOCAL_ALIASES if set): the chat's
-# own pick (RA_MODEL: the bridge sets it from the conversation's /new <agent> <model>, only for a provider with
-# CHAT_MODELS, and only to one of those; always one of LOCAL_ALIASES here), else the setting, else the default.
+# A conversation or profile may select a declared alias in RA_MODEL. An unqualified
+# launch still reads the host setting, with the provider's usual validation.
 local_alias() {
   local a=${RA_MODEL:-}
   if [ -n "$a" ]; then
-    [ -n "$LOCAL_ALIASES" ] || [ "${RA_TASK_KIND:-}" = task ] || return 1
+    case " $CHAT_MODELS " in
+      *"=$a "*) ;;
+      *) [ -z "$LOCAL_ALIASES" ] && [ "${RA_TASK_KIND:-}" = task ] || return 1 ;;
+    esac
   else
     a=$(setting "${LOCAL_AGENT}_model_alias" "$LOCAL_ALIAS_DEFAULT")
   fi

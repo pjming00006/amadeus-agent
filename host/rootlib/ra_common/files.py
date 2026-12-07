@@ -10,6 +10,7 @@ readable by others first.
 """
 
 import datetime
+import errno
 import json
 import os
 import pwd
@@ -22,12 +23,15 @@ def is_root():
     return os.geteuid() == 0
 
 
-def check_private(p, kind, owners=None, private=False):
+def check_private(p, kind, owners=None, private=False, *, exact_owner=None):
     """p is a `kind` ("dir" or "file") owned by root (our euid) or one of `owners`, not a symlink, not
     group/other-writable (private: not group/other-accessible at all). Failed otherwise."""
-    st = os.lstat(p)
+    _check_private_stat(p, os.lstat(p), kind, owners, private, exact_owner)
+
+
+def _check_private_stat(p, st, kind, owners, private, exact_owner):
     ok_type = stat.S_ISDIR(st.st_mode) if kind == "dir" else stat.S_ISREG(st.st_mode)
-    allowed = {os.geteuid()} | set(owners or ())
+    allowed = {os.geteuid()} | set(owners or ()) if exact_owner is None else {exact_owner}
     if not ok_type or st.st_uid not in allowed or st.st_mode & (0o077 if private else 0o022):
         if private:
             raise Failed(f"{p}: must be a private {kind} (0600/0700) owned by root or the app user; not using it")
@@ -68,20 +72,30 @@ def write_private(p, data, mode=0o600, owner=None):
     os.replace(tmp, p)
 
 
-def read_private(p, parent=None, owners=None, limit=None, private=False, text=False):
-    """p's contents after check_private (and of its `parent` dir first, when given): bytes, or str with
-    text=True (UTF-8). limit: Failed when p is larger than that many bytes."""
-    if parent is not None:
-        check_private(parent, "dir", None, private)
-    check_private(p, "file", owners, private)
-    if text:
-        with open(p, encoding="utf-8") as f:
-            return f.read()
-    with open(p, "rb") as f:
-        data = f.read() if limit is None else f.read(limit + 1)
+def read_private(p, parent=None, owners=None, limit=None, private=False, text=False, *, exact_owner=None):
+    """Read a checked file descriptor. With a parent, open the file relative to that checked directory.
+    exact_owner replaces the usual allowed UID set for both descriptors. limit counts bytes."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent_fd = None
+    try:
+        if parent is not None:
+            parent_fd = os.open(parent, flags | os.O_DIRECTORY)
+            _check_private_stat(parent, os.fstat(parent_fd), "dir", None, private, exact_owner)
+        name = os.path.basename(p) if parent_fd is not None and os.path.dirname(p) == os.fspath(parent) else p
+        fd = os.open(name, flags, dir_fd=parent_fd)
+        with os.fdopen(fd, "rb") as f:
+            _check_private_stat(p, os.fstat(f.fileno()), "file", owners, private, exact_owner)
+            data = f.read() if limit is None else f.read(limit + 1)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise Failed(f"{p}: must be a regular file in a trusted directory; not using it") from None
+        raise
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
     if limit is not None and len(data) > limit:
         raise Failed(f"{p}: larger than {limit} bytes")
-    return data
+    return data.decode("utf-8") if text else data
 
 
 # ---- the user who ran sudo ----------------------------------------------------------------------------

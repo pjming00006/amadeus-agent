@@ -6,6 +6,7 @@ from typing import Generic, Literal, Protocol, TypeVar
 
 import accounts
 import host_config
+import named_profiles
 from chat import chat_selection, chat_turn
 from ra_common import destinations
 
@@ -113,7 +114,7 @@ def selectable_logins(provider: str) -> tuple[str, ...]:
 
 
 def all_destinations() -> list[Destination]:
-    return [Destination(d.ref.id, d.agent, d.account, d.alias) for d in destinations.BUILTINS.values()]
+    return [Destination(d.ref.id, d.agent, d.account, d.alias) for d in named_profiles.registry({}).values()]
 
 
 def host_model(cfg: dict, key: str) -> tuple[object, bool]:

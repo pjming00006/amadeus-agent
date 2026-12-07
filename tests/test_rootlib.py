@@ -218,9 +218,9 @@ class EnsureRootlibTest(unittest.TestCase):
             p = self.run_ensure(lib)
             self.assertEqual(p.returncode, 0, p.stderr)
             pkg = lib / "ra_common"
-            # + host/lib's egress proxy and relay (ra-app's "egress"), one source in host/lib
+            # Include the shared copies installed from host/lib.
             want = sorted([f.name for f in (ROOT / "host/rootlib/ra_common").glob("*.py")]
-                          + ["sandbox_net.py", "sandbox_relay.py"])
+                          + ["sandbox_net.py", "sandbox_relay.py", "task_preferences.py"])
             self.assertEqual(sorted(os.listdir(pkg)), want)
             self.assertEqual([oct(d.stat().st_mode & 0o777) for d in (lib, pkg)], ["0o755", "0o755"])
             self.assertEqual({oct((pkg / f).stat().st_mode & 0o777) for f in want}, {"0o644"})

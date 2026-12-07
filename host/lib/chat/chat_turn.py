@@ -9,6 +9,12 @@ import subprocess
 import threading
 import time
 
+import accounts
+import named_profiles
+from chat import chat_idle, chat_selection, conversations
+from chat.chat_history import handoff_prompt, remember, with_summary
+from chat.telegram_format import notice
+from tracing import tracing
 from host_config import log  # same directory
 
 
@@ -123,3 +129,114 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
                 pass
             log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
             return "", "", timed_out
+
+
+def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=None):
+    """'Continue with <agent>' was tapped: new conversation with it, history as context,
+    then the message the previous agent couldn't answer. A stale button (the stalled message
+    was answered since, or /new reset the chat) changes nothing. why: chat_turn's automatic
+    handoff (the agent's model unavailable): one plain line with the reason instead of the notice."""
+    turn = turn or Turn(key)
+    trace_id = trace_id or tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
+
+    def record(outcome, reason=None):
+        tracing.write_action("bridge", "bridge.fallback", outcome, reason, trace_id, automatic=bool(why))
+
+    chat_id, agent = msg["chat_id"], msg.get("agent") or ""
+    if agent not in agents:
+        record("refused", "agent_unavailable")
+        tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), ("Chat agents", ", ".join(agents))))
+        return
+    with turn.lock:
+        if turn.aborted or tb.older_than_new(state, key, turn):
+            record("refused", "superseded")
+            return
+        old = state.get(key) or {}
+        stalled, current = old.get("stalled"), old.get("agent") or tb.default_agent()
+        trace_id = tracing.valid_trace_id((stalled or {}).get("trace_id")) or trace_id
+        old_account = tb.chat_account(old)
+        old_model = chat_selection.chat_model(old, current)
+        old_profile = old.get("profile_id")
+        account = accounts.pick(agent, old_account)
+        target = named_profiles.chat_fallback(agent, account)
+        model = target.alias if target else None
+        if target:
+            account = target.account
+        need = (stalled or {}).get("need")
+        features = (tb.agent_features(agent, model) if model else tb.agent_features(agent)) if need else ()
+        refused = need if need and need not in features else None
+        if stalled and not refused:
+            prev = stalled.get("agent") or old.get("agent") or tb.default_agent()
+            # History goes only to the same kind of account it was written on (main vs alt).
+            previous = named_profiles.chat_fallback(current, old_account, old_model)
+            same = account == (previous.account if previous else old_account)
+            history = list(old.get("history") or []) if same else []
+            summary = old.get("previous_summary") if same else None
+            last = stalled.get("text")
+            # The limited conversation is parked (reachable by reply); the new one keeps its title.
+            conversations.start_new(state.setdefault(key, {}), agent, account, title=old.get("title"),
+                                    history=list(history), **({"model": model} if model else {}),
+                                    **({"previous_summary": summary} if summary else {}))
+            tb.save_state(state)
+    if refused:
+        record("refused", "unsupported_attachment")
+        tg.send(chat_id, notice("❌ Not switched", ("Agent", agent),
+                                f"{agent} can't read {refused}, so it can't answer that file.",
+                                f"Still chatting with {current}; the file stays in ~/files."))
+        return
+    if not stalled:
+        record("refused", "nothing_waiting")
+        tg.send(chat_id, notice("⚠️ Button out of date", "Nothing is waiting for an answer.",
+                                f"Still chatting with {current}; /new <agent> switches."))
+        return
+    resets = stalled.get("resets")
+    back = f"{prev} resets {resets}. " if resets else ""
+    # The chat now runs on `account`, so going back names the old one too (else /new prev
+    # would keep the fallback's account).
+    back_cmd = (f"/new {old_profile}" if old_profile else
+                chat_selection.new_text(prev, old_account if old_account != account else None, old_model))
+    moved = None
+    if not same and old_account != account:
+        moved = (f"{agent} uses its gateway binding." if target and account is None else
+                 f"{agent} has no {old_account} account, so this runs on {account}.")
+    label = target.label if target else accounts.label(agent, account)
+    if turn.aborted:  # a /new came in since: don't announce a switch it already undid
+        record("refused", "superseded")
+        return
+    record("ok")
+    if why:
+        tg.send(chat_id, " ".join(filter(None, (f"{why}, so {agent} answers this.", moved,
+                                                f"{back_cmd} switches back."))))
+    else:
+        tg.send(chat_id, notice("🔀 Switched agent", ("Agent", label),
+                                ("Context", f"the last {len(history)} messages"), moved,
+                                f"{back}{back_cmd} switches back."))
+    images = stalled.get("images") or []
+    trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
+             "attachments": 1 if stalled.get("need") or images else 0}
+    turn.conv_id = (state.get(key) or {}).get("conv_id")
+    prompt = with_summary(handoff_prompt(prev, history, last), summary)
+    options = {"destination": target, "model": model} if target and (target.account is None or old_profile) else {}
+    session, reply, limit = tb.run_with_typing(tg, agent, None, prompt, msg, turn, images, account, trace, **options)
+    conv = None
+
+    def update(chat):
+        nonlocal conv
+        if limit is not None:
+            if last:
+                chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
+        else:
+            if trace.get("outcome") != "error":
+                chat.pop("previous_summary", None)
+            if last:
+                remember(chat, "user", stalled.get("brief") or last)
+            remember(chat, "assistant", reply, agent)
+        conv = conversations.record(chat, tb.default_agent(), last, chat_idle.context_of(turn.metrics)
+                                    if limit is None else None)
+    if not tb.commit_turn(state, key, turn, agent, account, session, "handoff", update):
+        return
+    parts = []
+    ids = tg.send(chat_id, tb.labeled(agent, reply, account), markdown=True, sent=parts)
+    conversations.save_reply(state, key, turn.lock, tb.save_state, conv, ids or [], reply, parts if limit is None else None)
+    if limit is None and trace.get("outcome") != "error":
+        chat_idle.nudge(tg, state, key, turn, tb.save_state, chat_id, conv, trace["trace_id"])

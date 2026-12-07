@@ -30,7 +30,9 @@ import ra_common.activity  # noqa: E402
 from ra_common import Failed, destinations, routes, turn  # noqa: E402
 
 import job_routes  # noqa: E402
+import named_profiles  # noqa: E402
 from chat import email_relay  # noqa: E402
+from ra_common import agent_profiles  # noqa: E402
 
 KEY = support.SIGN_KEY
 TZ = zoneinfo.ZoneInfo("America/Los_Angeles")
@@ -355,6 +357,37 @@ class OwnerCommandTest(RaRoutesBase):
         self.assertEqual(code, 3)
         self.assertIn("no selectable account", res["text"])
 
+    def test_signed_local_alias_route_dispatches_fresh_mail(self):
+        from chat import mail_turns, telegram_bridge as bridge
+        from tracing import tracing
+
+        for command in ("/routes set chain claude-alt local-luna", "/routes set email local-luna"):
+            (body,), _ = self.command(command)
+            code, result = self.apply(body["routes_approval"])
+            self.assertEqual(code, 0, result)
+        self.assertIn("Runs on: local · luna", result["text"])
+        self.assertEqual(self.rules()["email"]["ref"], "local-luna")
+
+        events = []
+        batch = {"id": "mail-1", "forwards": [{"id": "m1", "kind": "direct", "subject": "Notes", "note": "test"}]}
+        with mock.patch.object(job_routes, "ROUTES_FILE", self.rt.ROUTES_FILE), \
+                mock.patch.object(job_routes, "OWNER_UID", os.getuid()), \
+                mock.patch.object(mail_turns, "prompt", return_value="Handle the email"), \
+                mock.patch.object(bridge.accounts, "logged_in", return_value=True), \
+                mock.patch.object(bridge.accounts, "start_chat", return_value=mock.Mock(returncode=0)) as start, \
+                mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(bridge, "collect", return_value=('{"text":"NO_UPDATE","error":null}', "", False)), \
+                mock.patch.object(bridge, "instructions", return_value=""), \
+                mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
+            mail_turns.run(bridge, support.FakeTelegram(), ["local", "claude"],
+                           {"chat_id": 42, "user_id": 42, "mail": batch})
+        start.assert_called_once()
+        agent, binding, _, env, _ = start.call_args.args
+        self.assertEqual((agent, binding, env["RA_MODEL"]), ("local", "main", "luna"))
+        attempt, = [e for e in events if e["type"] == "turn"]
+        self.assertEqual((attempt["destination_id"], attempt["account"]), ("local-luna", None))
+        self.assertEqual(attempt["attempt_id"], env["RA_ATTEMPT_ID"])
+
     def test_replay_order_signature_and_support_are_checked(self):
         (old,), _ = self.command("/routes set email deepseek")
         (new,), _ = self.command("/routes set email claude")
@@ -468,6 +501,15 @@ class ProposalTest(RaRoutesBase):
         self.assertEqual(self.apply(body["routes_approval"])[0], 0)
         self.assertEqual(self.rules(), {})
 
+    def test_exact_local_alias_proposal(self):
+        code, _, err = self.run_it("propose", "task", "local-luna")
+        self.assertEqual(code, 0, err)
+        self.assertIn("New: local · luna", self.shown[-1]["text"])
+        [body] = self.tap()
+        code, result = self.apply(body["routes_approval"])
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.rules()["task"]["ref"], "local-luna")
+
     def test_chain_preview_approve_and_stale_before_order(self):
         self.rt.save_rules({"changed": 0, "rules": {}, "chain": ["codex-alt", "claude-main"]})
         code, _, _ = self.run_it("propose", "chain", "deepseek-pro", "codex-alt")
@@ -554,6 +596,29 @@ class RelayTest(unittest.TestCase):
         email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=[])
         self.assertTrue(tg.texts()[-1].startswith("❌ Routing rules unreadable"))
         self.assertEqual(support.agent_actions("route.status")[-1]["reason"], "unreadable")
+
+    def test_status_resolves_active_profiles_and_local_aliases_and_shows_retired_references(self):
+        target = destinations.BUILTINS[destinations.Ref("claude-main")]
+        active = agent_profiles.new_profile("Research", target, {}, {})
+        retired = replace(agent_profiles.new_profile("Old", target, {}, {active.id: active}), retired=True)
+        profiles = {p.id: p for p in (active, retired)}
+        state = {"rules": {"email": {"ref": active.id}, "task": {"ref": "local-luna"},
+                           "followup": {"ref": retired.id}},
+                 "chain": [active.id, "local-luna", retired.id, "claude-main"]}
+        tg = support.FakeTelegram()
+        with mock.patch.object(job_routes, "load", return_value=state), \
+                mock.patch.object(named_profiles, "load", return_value=profiles) as load, \
+                mock.patch.object(job_routes.accounts, "logged_in", return_value=True):
+            email_relay.run_routes_status(tg, {"routes_status": True, "chat_id": 42}, agents=["claude", "local"])
+        load.assert_called_once()
+        lines = tg.texts()[-1].splitlines()
+        self.assertIn("Fresh email turns: Research · rank 1 · ready", lines)
+        self.assertIn("Scheduled tasks: local · luna · rank 2 · ready", lines)
+        self.assertIn(f"Follow-ups: {retired.id} · rank 3 · ⚠️ destination isn't registered", lines)
+        self.assertIn(f"Global chain: 1. Research → 2. local · luna → 3. {retired.id} → 4. claude (main)", lines)
+        self.assertIn("⚠️ Research: unavailable for dev jobs", lines)
+        self.assertIn("⚠️ local · luna: unavailable for dev jobs", lines)
+        self.assertIn(f"⚠️ Retired profile {retired.id}: Follow-ups, Global chain rank 3", lines)
 
 
 class TurnKindTest(unittest.TestCase):

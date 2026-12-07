@@ -96,6 +96,7 @@ import time
 import boto3
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))  # host/lib (run as a script from its package dir)
+import named_profiles
 import accounts  # same directory
 import agent_memory  # same directory
 import prompt_profile
@@ -104,6 +105,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
+from chat.chat_turn import switch_agent as switch_chat_agent
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
@@ -215,7 +217,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace["resumed"] = bool(session)
     started = time.monotonic()
     trace.pop("execution", None)
-    if task_kind == "task":
+    if task_kind == "task" or destination is not None:
         account, model, refused = task_execution.begin(trace, caller, agent, account, model, destination,
                                                        RUN_TIMEOUT, execution_defaults, RA_ROOT)
         if refused:
@@ -283,8 +285,8 @@ UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 
 
 def chat_account(chat):
-    """The chat's account (lib/chat/chat_selection.py), with this module's default agent."""
-    return chat_selection.chat_account(chat, default_agent())
+    """The account of the current session, including saved gateway Work sessions."""
+    return chat_selection.resume_account(chat or {}, default_agent())
 
 
 def new_chat(agent=None, account=accounts.DEFAULT):
@@ -411,8 +413,17 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         chat = state.get(key) or {}
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
         model = chat_selection.chat_model(chat, agent) if chat.get("agent") == agent else None  # /new deepseek pro
+        profile_id = chat.get("profile_id")
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
+    options = {}
+    if profile_id:
+        try:
+            options = named_profiles.launch_options(profile_id, agent)
+        except ValueError as e:
+            tg.send(msg["chat_id"], notice("❌ Profile unavailable", ("Profile", profile_id), ("Reason", str(e))))
+            return "refused", "profile_unavailable"
+        model, account = options["destination"].alias, options["destination"].account
     # A reply-switch can change destination after the download. Recheck the saved paths
     # for a Stay rerun or automatic return before passing the prompt or images to the agent.
     if images and not images_checked and "images" not in agent_features(agent, model):
@@ -422,7 +433,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
     session, reply, limit = run_with_typing(tg, agent, session, context + with_summary(prompt, summary),
-                                            msg, turn, images, account, trace, model)
+                                            msg, turn, images, account, trace, model, **options)
     if sw and not turn.aborted and (limit is not None or conversations.resume_failed(agent, reply)):
         with turn.lock:
             back = None if turn.aborted else conversations.go_back(state.get(key) or {}, sw)
@@ -442,7 +453,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         nonlocal conv
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": prompt, "agent": agent, "resets": limit.get("resets"), "images": images,
-                               "need": need, "brief": brief}
+                               "need": need, "brief": brief, "trace_id": trace["trace_id"]}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             if trace.get("outcome") != "error":
@@ -476,12 +487,15 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
                                      save_state)
 
 
-def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None, model=None):
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
+                    model=None, **options):
     """run_agent with a typing indicator. model: the conversation's (chat_selection.chat_model)."""
     stop = threading.Event()
     threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
     try:
-        extra = {"images": images} if images else {}
+        extra = dict(options)
+        if images:
+            extra["images"] = images
         if account:
             extra["account"] = account
         if trace:
@@ -510,107 +524,18 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
         head = notice("⏳ Usage limit reached", ("Agent", agent), ("Resets", (limit or {}).get("resets")))
     fb, fb_account = fb
     if fb:
-        text = continue_button(fb if fb_account == account else accounts.label(fb, fb_account))
+        target = named_profiles.chat_fallback(fb, fb_account)
+        if target:
+            fb_account = target.account
+        text = continue_button(fb if fb_account in (None, account) else accounts.label(fb, fb_account))
         tg.send(msg["chat_id"], head, reply_to=msg.get("message_id"),
                 buttons=[(text, f"chat:fallback:{fb}"), (BUTTON["wait"], "chat:wait")])
         return
     tg.send(msg["chat_id"], notice(head, no_fallback_reason(agent)), reply_to=msg.get("message_id"))
 
 
-def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None):
-    """'Continue with <agent>' was tapped: new conversation with it, history as context,
-    then the message the previous agent couldn't answer. A stale button (the stalled message
-    was answered since, or /new reset the chat) changes nothing. why: chat_turn's automatic
-    handoff (the agent's model unavailable): one plain line with the reason instead of the notice."""
-    turn = turn or Turn(key)
-    trace_id = trace_id or tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
-
-    def record(outcome, reason=None):
-        tracing.write_action("bridge", "bridge.fallback", outcome, reason, trace_id, automatic=bool(why))
-
-    chat_id, agent = msg["chat_id"], msg.get("agent") or ""
-    if agent not in agents:
-        record("refused", "agent_unavailable")
-        tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), ("Chat agents", ", ".join(agents))))
-        return
-    with turn.lock:
-        if turn.aborted or older_than_new(state, key, turn):
-            record("refused", "superseded")
-            return
-        old = state.get(key) or {}
-        stalled, current = old.get("stalled"), old.get("agent") or default_agent()
-        old_account = chat_selection.resume_account(old, default_agent())
-        old_model = chat_selection.chat_model(old, current)
-        account = accounts.pick(agent, old_account)
-        need = (stalled or {}).get("need")
-        refused = need if need and need not in agent_features(agent) else None  # its file is unreadable there
-        if stalled and not refused:
-            prev = stalled.get("agent") or old.get("agent") or default_agent()
-            # History goes only to the same kind of account it was written on (main vs alt).
-            same = account == old_account
-            history = list(old.get("history") or []) if same else []
-            summary = old.get("previous_summary") if same else None
-            last = stalled.get("text")
-            # The limited conversation is parked (reachable by reply); the new one keeps its title.
-            conversations.start_new(state.setdefault(key, {}), agent, account, title=old.get("title"),
-                                    history=list(history), **({"previous_summary": summary} if summary else {}))
-            save_state(state)
-    if refused:
-        record("refused", "unsupported_attachment")
-        tg.send(chat_id, notice("❌ Not switched", ("Agent", agent),
-                                f"{agent} can't read {refused}, so it can't answer that file.",
-                                f"Still chatting with {current}; the file stays in ~/files."))
-        return
-    if not stalled:
-        record("refused", "nothing_waiting")
-        tg.send(chat_id, notice("⚠️ Button out of date", "Nothing is waiting for an answer.",
-                                f"Still chatting with {current}; /new <agent> switches."))
-        return
-    resets = stalled.get("resets")
-    back = f"{prev} resets {resets}. " if resets else ""
-    # The chat now runs on `account`, so going back names the old one too (else /new prev
-    # would keep the fallback's account).
-    back_cmd = chat_selection.new_text(prev, old_account if old_account != account else None, old_model)
-    moved = None if same else f"{agent} has no {old_account} account, so this runs on {account}."
-    if turn.aborted:  # a /new came in since: don't announce a switch it already undid
-        record("refused", "superseded")
-        return
-    record("ok")
-    if why:
-        tg.send(chat_id, " ".join(filter(None, (f"{why}, so {agent} answers this.", moved,
-                                                f"{back_cmd} switches back."))))
-    else:
-        tg.send(chat_id, notice("🔀 Switched agent", ("Agent", accounts.label(agent, account)),
-                                ("Context", f"the last {len(history)} messages"), moved,
-                                f"{back}{back_cmd} switches back."))
-    images = stalled.get("images") or []
-    trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
-             "attachments": 1 if stalled.get("need") or images else 0}
-    turn.conv_id = (state.get(key) or {}).get("conv_id")
-    prompt = with_summary(handoff_prompt(prev, history, last), summary)
-    session, reply, limit = run_with_typing(tg, agent, None, prompt, msg, turn, images, account, trace)
-    conv = None
-
-    def update(chat):
-        nonlocal conv
-        if limit is not None:
-            if last:
-                chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
-        else:
-            if trace.get("outcome") != "error":
-                chat.pop("previous_summary", None)
-            if last:
-                remember(chat, "user", stalled.get("brief") or last)
-            remember(chat, "assistant", reply, agent)
-        conv = conversations.record(chat, default_agent(), last, chat_idle.context_of(turn.metrics)
-                                    if limit is None else None)
-    if not commit_turn(state, key, turn, agent, account, session, "handoff", update):
-        return
-    parts = []
-    ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True, sent=parts)
-    conversations.save_reply(state, key, turn.lock, save_state, conv, ids or [], reply, parts if limit is None else None)
-    if limit is None and trace.get("outcome") != "error":
-        chat_idle.nudge(tg, state, key, turn, save_state, chat_id, conv, trace["trace_id"])
+def switch_agent(*args, **kwargs):
+    return switch_chat_agent(sys.modules[__name__], *args, **kwargs)
 
 
 def older_than_new(state, key, turn):
@@ -628,7 +553,7 @@ def parse_new(text, agents):
     return chat_selection.parse_new(text, agents)
 
 
-def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_summary="", model=None):
+def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_summary="", model=None, profile_id=None):
     """/new [agent [model]] [account] [message]: resets the chat (new conversation, no history, nothing
     stalled) on the (agent, account, model) chat_selection.pick_new picks. Returns (agent, account,
     message or ""); raises ValueError, changing nothing, when that account or model can't be used.
@@ -637,7 +562,8 @@ def new_conversation(state, key, text, agents, sent=0, picked=None, *, previous_
     which validates before it stops anything; with its model). previous_summary is quoted on the first owner
     turn. The caller holds the state lock."""
     agent, account, model, rest = chat_selection.pick_new(state.get(key), agents, text, default_agent(), picked, model)
-    conversations.start_new(state.setdefault(key, {}), agent, account, **({"model": model} if model else {}))
+    fields = {k: v for k, v in (("model", model), ("profile_id", profile_id)) if v}
+    conversations.start_new(state.setdefault(key, {}), agent, account, **fields)
     if previous_summary:
         state[key]["previous_summary"] = previous_summary
     if sent:
@@ -651,7 +577,8 @@ def agent_report(chat, agents, features=None, checker=None):
     ({agent: set}; default: ask provider.sh, with the chat's model). Checks logins (seconds): on a thread."""
     features = features if features is not None else {
         a: agent_features(a, chat_selection.chat_model(chat, a)) for a in agents}
-    return chat_selection.agent_report(chat, agents, fallback_agents(), features, checker, default_agent())
+    report = chat_selection.agent_report(chat, agents, fallback_agents(), features, checker, default_agent())
+    return "\n".join([report, *named_profiles.chat_options(chat, agents)])
 
 
 # Slash commands the bridge answers (name -> Bridge.cmd_<value>). The main loop answers all

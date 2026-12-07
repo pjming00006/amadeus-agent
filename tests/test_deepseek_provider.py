@@ -7,11 +7,13 @@ Nothing talks to DeepSeek, the real gateway, AWS or Telegram: fake codex and gat
 """
 
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -194,6 +196,104 @@ class DeepSeekChatTest(GatewayChatHarness):
             self.assertEqual(out["unavailable"], "this chat's model isn't a valid alias", alias)
             self.assertFalse((self.tmp / "args").exists(), "codex never ran")
 
+    def test_concurrent_aliases_and_context_options_share_only_the_gateway_config(self):
+        self.client(READY, windows={"deepseek-flash": 8192, "deepseek-pro": 16384})
+        self.fake("codex", '''alias=
+for ((i=1; i<=$#; i++)); do
+  if [ "${!i}" = -m ]; then j=$((i+1)); alias=${!j}; break; fi
+done
+case "$alias" in deepseek-pro|deepseek-flash) ;; *) exit 2 ;; esac
+printf '%s\n' "$@" >"$HOME/$alias.args"
+cat >/dev/null
+touch "$HOME/$alias.started"
+for i in {1..200}; do
+  if [ -e "$HOME/deepseek-flash.started" ] && [ -e "$HOME/deepseek-pro.started" ]; then
+    cat "$HOME/events"
+    exit 0
+  fi
+  sleep .05
+done
+exit 3
+''')
+        # The first fake CLI waits for the second while both share the same Codex home.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.chat, RA_MODEL="deepseek-pro")
+            for _ in range(100):
+                if (self.tmp / "deepseek-pro.started").exists() or first.done():
+                    break
+                time.sleep(.05)
+            second = pool.submit(self.chat, RA_MODEL="deepseek-flash")
+            self.assertIsNone(first.result()["error"])
+            self.assertIsNone(second.result()["error"])
+        for alias, window, other in (("deepseek-pro", 16384, 8192), ("deepseek-flash", 8192, 16384)):
+            args = (self.tmp / f"{alias}.args").read_text().splitlines()
+            self.assertEqual(args[args.index("-m") + 1], alias)
+            self.assertIn(f"model_context_window={window}", args)
+            self.assertNotIn(f"model_context_window={other}", args)
+        text = (self.tmp / self.ACCOUNT_DIR / "config.toml").read_text()
+        for value in ("deepseek-flash", "deepseek-pro", "model_context_window", "client-key-1"):
+            self.assertNotIn(value, text)
+
+    def test_saved_profiles_launch_concurrently_through_deepseek_provider(self):
+        from test_profile_execution_contract import HAS_PREDECESSORS
+
+        if not HAS_PREDECESSORS:
+            self.skipTest("requires ordered routing, capabilities and execution settings")
+        import job_routes
+        import named_profiles
+        from ra_common import agent_profiles, destinations
+        from tracing import tracing
+
+        pro = destinations.BUILTINS[destinations.Ref("deepseek-pro")]
+        long = agent_profiles.new_profile("Long", pro, {"turn_timeout_seconds": 90}, {})
+        standard = agent_profiles.new_profile("Standard", pro, {"turn_timeout_seconds": 60}, {long.id: long})
+        catalog = {p.id: p for p in (long, standard)}
+        cfg = self.tmp / "config.json"
+        cfg.write_text(json.dumps({"settings": {"tool_trace": "off"}}))
+        self.fake("codex", r'''printf '%s\n' "$@" >"$HOME/args-$RA_ATTEMPT_ID"
+cat >/dev/null
+for i in {1..200}; do
+  args=("$HOME"/args-t_*)
+  if [ "${#args[@]}" -eq 2 ]; then cat "$HOME/events"; exit 0; fi
+  sleep .05
+done
+exit 3
+''')
+        env = {
+            "HOME": str(self.tmp), "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
+            "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.work), "RA_GATEWAY_CLIENT_FILE": str(self.tmp / "client.json"),
+            "RA_GPU_TOOL": str(self.gpu), "RA_TRACES": str(self.tmp / "traces"),
+        }
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(job_routes, "load", return_value={"rules": {}, "chain": [long.id, standard.id]}), \
+                mock.patch.object(named_profiles, "load", return_value=catalog), \
+                mock.patch.object(accounts, "logged_in", return_value=True), \
+                mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(tb, "with_now", side_effect=lambda text, _: text), \
+                mock.patch.object(tb, "instructions", return_value=""), \
+                mock.patch.object(tb.turn_record, "kill_strays"), ThreadPoolExecutor(max_workers=2) as pool:
+            def run(profile):
+                msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": tracing.new_trace_id()}
+                tb.run_task(support.FakeTelegram(), ["deepseek"], msg,
+                            {"id": "t1234", "agent": profile.id, "account_source": "inherited"})
+
+            list(pool.map(run, catalog.values()))
+
+        events = [json.loads(line) for file in (self.tmp / "traces/turns").glob("*.jsonl")
+                  for line in file.read_text().splitlines()]
+        turns = {e["destination_id"]: e for e in events if e.get("type") == "turn"}
+        for profile, timeout in ((long, 90), (standard, 60)):
+            turn = turns[profile.id]
+            self.assertEqual(turn["outcome"], "ok")
+            self.assertEqual(turn["execution"]["effective"]["bridge_timeout_seconds"], timeout)
+            args = (self.tmp / f"args-{turn['attempt_id']}").read_text().splitlines()
+            self.assertEqual(args[args.index("-m") + 1], "deepseek-pro")
+            self.assertIn(f"model_context_window={WINDOWS['deepseek-pro']}", args)
+        self.assertEqual(len(list(self.tmp.glob("args-t_*"))), 2)
+        config = (self.tmp / self.ACCOUNT_DIR / "config.toml").read_text()
+        for local_value in ("client-key-1", "deepseek-pro", "model_context_window", long.id, standard.id):
+            self.assertNotIn(local_value, config)
+
     def test_features_per_chat_model(self):
         def features(**env):
             p = self.run_fn("provider_features", **env)
@@ -223,10 +323,11 @@ class LocalUnchangedTest(unittest.TestCase):
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg)))
             self.assertEqual(p.stdout.split(), ["local", "local-qwen"])
-            # local has no CHAT_MODELS: a stray RA_MODEL is refused, never used as its alias.
-            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
-                               env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg), RA_MODEL="luna"))
-            self.assertEqual(p.stdout.split(), ["local"])
+            # Only a declared conversation or profile alias can override the local default.
+            for alias, expected in (("luna", ["local", "luna"]), ("unknown", ["local"])):
+                p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                                   env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg), RA_MODEL=alias))
+                self.assertEqual(p.stdout.split(), expected)
 
 
 if __name__ == "__main__":
