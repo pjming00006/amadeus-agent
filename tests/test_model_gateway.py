@@ -325,13 +325,29 @@ class Hooks(unittest.TestCase):
         ev = gateway_hooks.call_event(slo, True, self.ALIASES, "t_0123456789abcdef")
         self.assertEqual(ev["alias"], "luna")
         self.assertEqual(ev["backend"], "openai")
-        self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200})
+        self.assertEqual(ev["usage"], {"input_tokens": 1000, "output_tokens": 200, "cache_hit_tokens": None})
         self.assertEqual((ev["latency_ms"], ev["ttft_ms"]), (1500, 250))
         self.assertAlmostEqual(ev["cost_usd"], (1000 * 0.1 + 200 * 0.5) / 1e6)
         self.assertEqual((ev["outcome"], ev["status"], ev["trace_id"]), ("ok", 200, "t_0123456789abcdef"))
         text = json.dumps(ev)
         for leak in ("PROMPT-TEXT", "COMPLETION-TEXT", "api.openai.com", "HASH"):
             self.assertNotIn(leak, text)
+
+    def test_cache_hit_tokens_from_litellms_usage_object(self):
+        def hits(usage_object, tokens_in=1000):
+            slo = {"model_group": "luna", "prompt_tokens": tokens_in, "completion_tokens": 10,
+                   "metadata": {"usage_object": usage_object}}
+            return gateway_hooks.call_event(slo, True, self.ALIASES)["usage"]["cache_hit_tokens"]
+        # chat usage, and a Responses call's usage after LiteLLM maps it to chat usage (checked in 1.112.1)
+        self.assertEqual(hits({"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 900}}), 900)
+        self.assertEqual(hits({"prompt_cache_hit_tokens": 640, "prompt_cache_miss_tokens": 360}), 640)
+        self.assertEqual(hits({"input_tokens_details": {"cached_tokens": 12}}), 12)
+        self.assertEqual(hits({"prompt_tokens_details": {"cached_tokens": 0}}), 0)
+        for unknown in ({}, None, {"prompt_tokens_details": None}, {"prompt_tokens_details": {"cached_tokens": -1}},
+                        {"prompt_tokens_details": {"cached_tokens": 1001}}):
+            self.assertIsNone(hits(unknown), unknown)
+        self.assertIsNone(hits({"prompt_cache_hit_tokens": 5}, tokens_in=None))
+        self.assertIsNone(gateway_hooks.refusal_event("route")["usage"]["cache_hit_tokens"])
 
     def test_failure_event_reason_codes(self):
         def fail(**err):

@@ -57,8 +57,44 @@ most input tokens are cache hits and the real bill is much lower than the estima
 ($2 per alias) is reached early because of this: raise `model_gateway_daily_usd_deepseek-flash` (or `-pro`)
 if it gets in the way. Also set a spending limit on the DeepSeek account (top up small amounts).
 
-Follow-up, not done: peak/off-peak and cache-hit aware cost (the gateway would need the backend's cached-token
-count per call and the time of day).
+The budget stays on these flat rates. Telegram `/usage` shows a closer estimate (next section).
+
+#### Monthly spend in /usage
+
+DeepSeek has no usage limits, so `/usage` shows its spend this month instead (`providers/deepseek/usage.py`).
+DeepSeek's API has no spend history: `GET /user/balance` returns the current balance only (API docs, read
+2026-12-07). So it is a gateway estimate:
+
+- Summed from the gateway's `model_call` events (`/srv/agent/traces/models/`) for both aliases. That covers every
+  caller of the host's gateway (chats, tasks, any harness), not only the `deepseek` provider.
+- From the 1st of the month, 00:00 in the owner's time zone (the chat config's `timezone`).
+- Per call, with `usage.cache_hit_tokens`: hits at the cache-hit rate, the rest of the input at the cache-miss
+  rate, output at the output rate, each at the peak or off-peak rate by the call's UTC time. The rates are in
+  `PEAK_PER_MTOK` (a test keeps the miss and output rates equal to `cost_per_mtok`). Chinese public holidays are
+  off-peak at DeepSeek but priced as peak here.
+- Calls without the cache count (events from before the gateway recorded it, or the backend didn't say) price
+  all input as cache misses. `Upper bound:` shows how much of the total that is.
+- A finished call without token counts, or a trace file that can't be read, is listed under `Not counted:`, so
+  the total is too low. A refused call, or a failed one without tokens, costs nothing.
+- `unavailable` when the trace dir can't be read; `$0.00` with "No DeepSeek calls this month." only when it was
+  read and had none.
+
+Example:
+
+```
+DeepSeek (current chat agent)
+Spend this month: $1.84 (gateway estimate)
+Since: Dec 1 00:00 PST
+deepseek-flash: $1.20 · 410 calls
+deepseek-pro: $0.64 · 12 calls
+Upper bound: $0.60 of it, 190 calls without cache data
+Not DeepSeek's bill: check platform.deepseek.com for that.
+```
+
+Not covered: calls the gateway didn't trace (a failed trace write), DeepSeek's non-model charges (search, OCR),
+and any price change after 2026-12-07. Unverified until run live: that a streamed Responses call through
+LiteLLM 1.112.1 carries DeepSeek's cache count into the event (checked offline: LiteLLM maps
+`prompt_cache_hit_tokens` to `prompt_tokens_details.cached_tokens`, and a Responses usage back to chat usage).
 
 **Context window: 262,144 tokens** (256K) for both, though DeepSeek serves 1M. Codex compacts at 2/3 of it
 (174,762). Why not more:
