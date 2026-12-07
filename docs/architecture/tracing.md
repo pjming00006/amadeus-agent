@@ -410,3 +410,32 @@ turn and `peer.fallback` (refused, with a fixed reason and `at`: `card` or `disp
 that couldn't take it.
 Email send traces include the peer count and round-trip count when applicable. These events
 carry no email subject, body or address.
+
+#### Scheduled execution attempts
+
+The scheduled bridge resolves task preferences after destination selection. It uses destination defaults,
+task overrides, and the provider controls and host bounds from the shared capability report. Each fallback
+resolves from the original overrides. A candidate that lacks a required control records
+`bridge.task_settings` before any provider starts. Ordered dispatch also records each candidate's skip
+or retry. If the chain runs out of candidates, one `bridge.scheduled` refusal records the logical task
+outcome whether or not an earlier provider ran.
+
+The trace retains the logical task ID and trace ID across attempts. Each invocation has its own `attempt_id`.
+The turn event carries a metadata-only snapshot of the selected destination, requested settings, sources
+and reasons, and effective launch settings. Local CLI tools carry the attempt ID. Claude's persisted tool
+start markers also carry it so that deferred verdicts keep their association.
+
+The version 1 configuration ID is `v1_` followed by SHA-256 over the domain `execution-config/v1`, a newline,
+and compact, ASCII JSON with sorted keys. The input is the stable destination ID, provider, optional login
+label, exact model alias where available, and allowlisted effective values. These include host and provider
+deadlines, gateway context and compaction values, and the CLI reasoning override. The applied model-side
+reasoning remains null when the provider does not confirm it. Accountless gateways use null for the login.
+Display names, requested values, setting sources, attempt IDs, prompts, and credentials do not affect the hash.
+An unavailable stable ID leaves the configuration ID null. Ordered dispatch uses the selected registry ID
+and exact alias. Legacy dispatch resolves the same built-in identity using the shared routing registry.
+
+`marts.dim_execution_configs` has one snapshot per configuration ID. `marts.fct_execution_attempts` aggregates
+tools and gateway model calls before joining to the turn. Gateway Codex sends an attempt header for the
+invocation. The gateway records it alongside the existing trace header. Only model events that match both IDs
+and the alias contribute gateway usage, cost or model latency to an attempt. Gateway CLI usage is excluded
+from those totals. Historical model calls and clients without the attempt header remain at trace grain.

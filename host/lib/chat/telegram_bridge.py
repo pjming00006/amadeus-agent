@@ -114,7 +114,7 @@ from devjobs import job_failures, pr_sync
 from chat import mail_turns
 from chat import telegram_files, telegram_reply
 from tracing import tracing, turn_record
-from chat import unattended_turn
+from chat import task_execution, unattended_turn
 from chat.telegram_format import BUTTON, continue_button, notice
 from chat.bridge_controls import Controls
 from chat.bridge_workers import DRAIN_SECONDS, MAX_TURNS, TASK_TURNS, Workers, exclusive, lane  # noqa: F401
@@ -153,18 +153,9 @@ def logged_in(agent, account=accounts.DEFAULT):
     return accounts.logged_in(agent, account)
 
 
-def pick_fallback(current, agents, account=accounts.DEFAULT, same_account=False):
-    """First configured fallback that isn't the current agent, can chat and is logged in on
-    account (or main, when it has only that; never with same_account, for unattended
-    task runs). -> (agent, account) or (None, None)."""
-    for a in fallback_agents():
-        if a != current and a in agents:
-            acct = accounts.pick(a, account)
-            if same_account and acct != account:
-                continue
-            if logged_in(a, acct):
-                return a, acct
-    return None, None
+def pick_fallback(current, agents, account=accounts.DEFAULT, same_account=False, task_account_source=None):
+    return task_execution.fallback(current, agents, fallback_agents(), logged_in, account, same_account,
+                                   task_account_source, RA_ROOT)
 
 
 def chat_agents():
@@ -213,45 +204,52 @@ def with_now(text, chat_id=None):
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
-              task_kind=None, conv_id=None, model=None, ordered=False):
-    """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
-    {"resets": "<text>"|None} when the provider reported its usage limit.
-    provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
-    account: lib/accounts.py account (default main).
-    trace: {"trace_id", "entry" (telegram | scheduled), "fallback", "attachments", "task_id"}; the
-    trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written.
-    task_kind: RA_TASK_KIND (task | followup | jobfail); conv_id (else turn.conv_id): RA_CONV_ID. model: RA_MODEL. The caller's
-    trace dict gets "trace_id", "outcome", "reason" and "error" (the reply, on outcome "error")."""
+              task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False):
+    """Run one provider turn. Return (session_id, reply, limit) and update the caller's trace."""
     caller, trace = trace, dict(trace or {}, provider=agent,
-                                account=job_routes.binding(agent, account or accounts.DEFAULT),
+                                account=job_routes.binding(agent, account or accounts.DEFAULT, RA_ROOT),
                                 message_chars=len(text or ""))
     trace.update(Turn.queue_of(turn or current_turn()))  # queue_ms, slot_wait_ms, concurrency (Bridge.next_message)
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
     started = time.monotonic()
-    model = chat_selection.model_env(agent, model)  # the turn event's metrics.model names the alias it ran on
+    trace.pop("execution", None)
+    if task_kind == "task":
+        account, model, refused = task_execution.begin(trace, caller, agent, account, model, destination,
+                                                       RUN_TIMEOUT, execution_defaults, RA_ROOT)
+        if refused:
+            return refused
+    else:
+        model = chat_selection.model_env(agent, model)
+    launch = {"execution": trace["execution"]} if "execution" in trace else {}
+    if ordered:
+        launch["ordered"] = True
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
-                                              model, ordered)
+                                              model, **launch)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
-                                                        error=result[1] if outcome == "error" else None)
+                                                        error=result[1] if outcome == "error" else None,
+                                                        execution=trace.get("execution") or None)
     if turn is not None:
         turn.metrics = tracing.metrics_from_reply(out)  # context size for the idle notice (lib/chat/chat_idle.py)
     return result
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None, ordered=False):
+               model=None, execution=None, ordered=False):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
                  RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
                  RA_ORDERED_ROUTE="1" if ordered else None)  # None: unset
+    timeout = task_execution.launch_options(execution, extra, RUN_TIMEOUT)
     down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
+        if execution:
+            execution.clear()
         return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
     try:
         legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
@@ -261,11 +259,12 @@ def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, tr
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
         turn.started(p)
-    out, err, timed_out = collect(p, with_now(text, chat_id), turn, RUN_TIMEOUT, KILL_WAIT)
+    out, err, timed_out = collect(p, with_now(text, chat_id), turn, timeout, KILL_WAIT)
     if turn and turn.aborted:
         return (None, "", None), "aborted", turn.abort_reason, out
     if timed_out:
-        return (None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None), "error", \
+        duration = f"{timeout // 60} min" if timeout >= 60 and timeout % 60 == 0 else f"{timeout:g} s"
+        return (None, f"{agent} took longer than {duration} and was stopped.", None), "error", \
             "timeout", out
     result = parse_reply(agent, p.returncode, out, err)
     return (result, *tracing.reply_outcome(out, result[2] is not None), out)

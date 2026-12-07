@@ -36,7 +36,7 @@ class AttemptSettings:
 class Selection:
     kind: str
     agent: str
-    account: str
+    account: str | None
     agent_source: str    # explicit | route | default
     account_source: str  # explicit | route | default
     rule: dict = None    # the rule that was applied, or None
@@ -217,7 +217,9 @@ def problem(sel, agents=None, check_login=True, root=None):
         return sel.blocked
     if not sel.strict:
         return None
-    why = routes.support_problem(sel.kind, sel.agent, sel.account, provider_text(sel.agent, root))
+    # The legacy provider checks use personal for a single gateway credential.
+    login = sel.account or accounts.DEFAULT
+    why = routes.support_problem(sel.kind, sel.agent, login, provider_text(sel.agent, root))
     if why:
         return why
     if agents is not None and sel.agent not in agents:
@@ -226,11 +228,11 @@ def problem(sel, agents=None, check_login=True, root=None):
     if sel.ordered and sel.kind == "dev":
         if model:
             return "model aliases aren't supported for dev jobs"
-        if check_login and not accounts.logged_in(sel.agent, sel.account, root or RA_ROOT, require_ready=True):
+        if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, require_ready=True):
             return "login or gateway isn't ready"
         return None
     exact = {"model": model} if model and (sel.ordered or "ref" in (sel.rule or {})) else {}
-    if check_login and not accounts.logged_in(sel.agent, sel.account, root or RA_ROOT, **exact):
+    if check_login and not accounts.logged_in(sel.agent, login, root or RA_ROOT, **exact):
         return f"{sel.label()} isn't logged in or ready"
     return None
 

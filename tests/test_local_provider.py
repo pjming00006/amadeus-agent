@@ -347,6 +347,14 @@ class LocalChatTest(GatewayChatHarness):
         self.assertFalse((self.tmp / ".codex").exists(), "never the codex provider's dir")
         self.assertEqual(out["metrics"]["model"], "local-qwen")
 
+    def test_attempt_header_is_configured_for_one_invocation(self):
+        self.chat(RA_ATTEMPT_ID="t_1234432112344321")
+        override, = [arg for arg in self.args() if ".env_http_headers=" in arg]
+        parsed = tomllib.loads(override)["model_providers"]["ra-gateway"]["env_http_headers"]
+        self.assertEqual(parsed, {"x-ra-trace-id": "RA_TRACE_ID", "x-ra-attempt-id": "RA_ATTEMPT_ID"})
+        self.chat()
+        self.assertFalse(any(".env_http_headers=" in arg for arg in self.args()))
+
     def test_codex_gets_the_real_context_window_and_compacts_at_two_thirds(self):
         self.chat()
         args = self.args()

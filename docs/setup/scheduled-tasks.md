@@ -84,3 +84,19 @@ if the host was stopped) `remote-agent-task-report.timer` emails *Scheduled task
 It's plain Python over the trace files and `agent-tasks list` (no agent turn). Preview it any time:
 `python3 /opt/remote-agent/lib/tracing/task_report.py --dry-run --no-wait` (as the agent user), or send it now with
 `sudo systemctl start remote-agent-task-report.service`. Logs: `journalctl -u remote-agent-task-report`.
+
+#### Execution settings
+
+Ask the agent to set a preferred reasoning effort or a shorter timeout when creating a scheduled task.
+To update an active task, ask for the change by task ID. The bot sends a card to your private chat
+with the current and proposed values. Tap **Confirm** to apply them to future firings.
+The task keeps its schedule and delivery chat.
+
+- **Reasoning effort** → low, medium or high on Claude Code and native Codex. The result shows the CLI
+  override. A model's internal reasoning effort may be unknown. The gateway currently skips this preference.
+- **Timeout** → seconds. The bridge enforces the requested timeout up to the lower of its own
+  limit and the provider's known limit.
+- **Require reasoning control** → eligible destinations must expose a per-invocation reasoning effort control.
+
+Use `/tasks` to see saved preferences. Ask the agent for the task's recent execution settings and outcomes,
+including silent runs. On the host, use `agent-tasks results ID`.

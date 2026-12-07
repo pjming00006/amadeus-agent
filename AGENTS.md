@@ -157,6 +157,9 @@ host/analytics/             dbt project over the trace JSONL: staging (stg_turns
                             fct_traces -> mart_daily_agent_metrics; hash-locked requirements.txt;
                             warehouse in /srv/agent/traces/warehouse/ (ARCHITECTURE "Tracing" > "Analytics")
 host/lib/idle_stop.py       bridge's last-turn marker: owner activity for idle-check + task_idle_stop_minutes clock
+host/lib/task_preferences.py  scheduled task settings schema and display, shared with the wake-bot zip
+host/lib/execution_settings.py  pure per-attempt resolver and versioned execution configuration fingerprint
+host/lib/chat/task_execution.py  scheduled launch policy, capability identity and result notes
 host/lib/task_alerts.py     scheduled-task failure emails (run_task's Run: Telegram notice first, then `sudo ra-email`
                             on a thread; 1/task/hour, 5/day) + the tasks-seen registry and failure records
 host/lib/chat/unattended_turn.py one unattended bridge turn (scheduled task or forwarded-email note): provider_chat, usage-limit
@@ -313,7 +316,7 @@ host/bin/ra-turn            root-owned copy in /usr/local/bin: `begin KIND PID` 
                             that process; no end verb), `status`; ra_common/turn.py matches callers by /proc
                             ancestry + service cgroup. During a jobfail turn ra-email/ra-drive/ra-calendar/ra-repo/
                             ra-app refuse side effects. `sign task|job` / `check job` (ra_common/signed.py): root
-                            signs agent-tasks create/followup/move (the Lambda requires it, origin_kind from root)
+                            signs agent-tasks create/followup/move/edit (the Lambda requires it, origin_kind from root)
                             and new dev jobs only for turns that may ask, never for a process detached from its
                             turn; keeps its own copy of each signed job for `verify job` (the bridge's Retry
                             rebuilds from it); the bridge kills a turn's detached leftovers at its end
@@ -373,6 +376,7 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             restarts.py: the /deploy overview's restart forecast from the changed files;
+                            task_settings.py: owner-approved preference edits in the bot-only task-settings S3 prefix;
                             routes.py: /routes (status from the bridge; set|reset signed for `ra-routes --approval`);
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             github_webhook.py: POST /github (HMAC with a Lambda-only secret, allowlisted repos)

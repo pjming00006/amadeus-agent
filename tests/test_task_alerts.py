@@ -136,6 +136,16 @@ class AlertTest(unittest.TestCase):
         f = self.assert_one_email("provider_error: codex error: not logged in")
         self.assertEqual(f["Fallback"], "tried codex (main): error")
 
+    def test_gateway_fallback_error_omits_the_compatibility_account(self):
+        tb.chat_agents = lambda: ["claude", "deepseek"]
+        tb.fallback_agents = lambda: ["deepseek"]
+        self.limited = {"claude"}
+        self.errors = {"deepseek": ("provider_error", "deepseek error: gateway unavailable")}
+        self.task(agent="claude", account="alt", account_source="inherited")
+        f = self.assert_one_email("provider_error: deepseek error: gateway unavailable")
+        self.assertEqual(f["Account"], "alt")
+        self.assertEqual(f["Fallback"], "tried deepseek: error")
+
     # --- the task's chat is gone (lib/chat/chat_delivery.py) ---
 
     KICKED = "Forbidden: bot was kicked from the group chat"

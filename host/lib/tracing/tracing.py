@@ -58,6 +58,10 @@ def current_trace_id(environ=None):
     return valid_trace_id((os.environ if environ is None else environ).get("RA_TRACE_ID"))
 
 
+def current_attempt_id():
+    return valid_trace_id(os.environ.get("RA_ATTEMPT_ID"))
+
+
 def base_dir():
     return pathlib.Path(os.environ.get("RA_TRACES") or BASE)
 
@@ -149,7 +153,8 @@ def metrics_from_reply(stdout):
 
 def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None, session_id=None, account=None, fallback=False,
                message_chars=None, attachments=0, wall_ms=None, reason=None, role=None, round=None, task_id=None,
-               job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None, origin_trace_id=None):
+               job_id=None, queue_ms=None, slot_wait_ms=None, concurrency=None, t=None, origin_trace_id=None,
+               execution=None):
     """The turn event (schema v1). metrics: metrics_from_reply(); unknown values stay null. queue_ms,
     slot_wait_ms, concurrency: the chat bridge's scheduling (Bridge.next_message); null for dev jobs."""
     m = metrics if isinstance(metrics, dict) else {}
@@ -167,6 +172,9 @@ def turn_event(trace_id, entry, provider, outcome, metrics=None, *, resumed=None
         "fallback": bool(fallback), "message_chars": _int(message_chars), "attachments": _int(attachments) or 0,
         "queue_ms": _int(queue_ms), "slot_wait_ms": _int(slot_wait_ms), "concurrency": _int(concurrency),
     }
+    if execution:
+        event.update(execution=execution, attempt_id=execution["attempt_id"],
+                     execution_config_id=execution["execution_config_id"], destination_id=execution["destination_id"])
     if origin := valid_trace_id(origin_trace_id):
         event["origin_trace_id"] = origin
     return event
@@ -213,7 +221,7 @@ def write_bridge_turn(trace, session_id, outcome, reason, stdout, started):
                       attachments=trace.get("attachments") or 0, reason=reason, task_id=trace.get("task_id"),
                       queue_ms=trace.get("queue_ms"), slot_wait_ms=trace.get("slot_wait_ms"),
                       concurrency=trace.get("concurrency"), wall_ms=int((time.monotonic() - started) * 1000),
-                      origin_trace_id=trace.get("origin_trace_id"))
+                      origin_trace_id=trace.get("origin_trace_id"), execution=trace.get("execution"))
 
 
 def write_turn(*args, **kwargs):
@@ -638,11 +646,13 @@ def mcp_parts(tool_name):
 
 
 def tool_event(provider, tool_name, kind, outcome, *, session_id=None, tool_use_id=None, duration_ms=None,
-               reason=None, input_chars=None, response_chars=None, meta=None, trace_id=None, t=None):
+               reason=None, input_chars=None, response_chars=None, meta=None, trace_id=None, t=None, attempt_id=None):
     """The tool event (schema v1), written once a tool call has finished, was denied or was given up on
     (outcome: TOOL_OUTCOMES). meta holds names, counts and sizes only (see shell_programs, path_meta);
     unknown values stay null."""
+    attempt = valid_trace_id(attempt_id) if attempt_id is not None else current_attempt_id()
     return {
+        **({"attempt_id": attempt} if attempt else {}),
         "v": V, "ts": stamp(t), "trace_id": valid_trace_id(trace_id if trace_id is not None else current_trace_id()),
         "type": "tool", "provider": provider, "session_id": _str(session_id),
         "tool_use_id": safe_name(tool_use_id, TOOL_USE_ID), "tool_name": safe_name(tool_name, TOOL_NAME) or "(other)",

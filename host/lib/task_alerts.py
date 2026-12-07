@@ -119,6 +119,8 @@ def remember(tasks, now=None, path=None):
         for t in tasks:
             e = reg.setdefault(str(t["id"]), {"first_seen": stamp(now)})
             e.update({k: t[k] for k in REGISTRY_KEYS if t.get(k) not in (None, "")})
+            if "account" in t and t["account"] is None:
+                e["account"] = None
             e["last_seen"] = stamp(now)
         cutoff = now - datetime.timedelta(days=REGISTRY_DAYS)
         reg = {k: v for k, v in reg.items() if (parse_ts(v.get("last_seen")) or now) >= cutoff}
@@ -198,7 +200,8 @@ class Run:
         self.sender, self.lister = sender or send_email, lister or list_tasks
         try:
             remember([{"id": self.task_id, "kind": kind, "summary": self.task.get("summary"),
-                       "agent": self.task.get("agent") or "auto", "account": self.task.get("account")}])
+                       "agent": self.task.get("agent") or "auto",
+                       **({"account": self.task["account"]} if "account" in self.task else {})}])
         except Exception as e:  # noqa: BLE001
             log(f"task registry: {e!r}")
 
@@ -296,7 +299,8 @@ class Run:
         agent = self.agent if pinned not in (None, "", "auto") else f"{self.agent} (auto: the default agent)"
         if self.fallback:
             fb, fb_account, fb_trace = self.fallback
-            fallback = f"tried {fb} ({fb_account}): {fb_trace.get('outcome') or 'unknown'}"
+            target = f"{fb} ({fb_account})" if fb_account else (fb_trace.get("execution") or {}).get("model_alias") or fb
+            fallback = f"tried {target}: {fb_trace.get('outcome') or 'unknown'}"
         else:
             fallback = f"not tried ({self.fallback_note or 'only after a usage limit'})"
         chat = fields.get("chat")
@@ -306,7 +310,7 @@ class Run:
                                "Until then its results come to your private chat.")] if chat else []
         lines = [("Task", self.task_id), ("Summary", one_line(summary, 200) or "-"), ("Kind", self.kind),
                  ("Schedule", schedule), ("Scheduled for", scheduled_for), ("Started", shown(self.started, self.tz)),
-                 ("Agent", agent), ("Account", self.account or "main"), ("Fallback", fallback),
+                 ("Agent", agent), *([("Account", self.account)] if self.account else []), ("Fallback", fallback),
                  ("Reason", fields["reason"]), *gone, ("Next run", next_run),
                  ("Trace ID", fields.get("trace_id") or "none (the agent didn't start)"),
                  ("Host", f"{host_config.ra_name()} ({socket.gethostname()})")]
