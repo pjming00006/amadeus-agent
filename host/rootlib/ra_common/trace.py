@@ -25,6 +25,7 @@ TRACE = {}  # this run's action: {"action", "outcome", "reason", "meta"}; main()
 # and addresses are blanked (so a file or address can't steer the code); first match wins.
 TRACE_REASONS = (("read_only_turn", r"investigates a failed dev job"),  # ra_common.turn
                  ("followup_chain", r"no chains"),  # ra_common.signed
+                 ("untrusted_turn", r"can't be proposed from a turn"),  # ra-routes
                  ("not_bridge", r"only the chat bridge|only the dev-job runner"),  # ra-turn
                  ("detached", r"detached from its chat turn"),  # ra-turn
                  ("daily_cap", r"daily cap"), ("box_stopping", r"still stopping"),  # ra-gpu

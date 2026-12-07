@@ -20,6 +20,10 @@ verb that removes a live one. Only the chat bridge itself can make one (begin():
 the bridge unit's MainPID and the turn is its own child), so a turn can't record a sibling, a detached process
 or itself as read-only and with it, through the cgroup rule, the whole service.
 
+Email and scheduled turns ("mail": the owner's own, forwarded or Bcc'd email; "task": a scheduled task) are recorded
+too, only so root can tell where a turn came from: ra-routes refuses routing proposals from them. They change
+nothing else (signed.py signs for them as before).
+
 Read-only kinds (READ_ONLY: a failed dev job's investigation, lib/devjobs/job_failures.py): the root tools refuse
 anything with a side effect (refuse_side_effect()), and root won't sign an agent-tasks request or a dev job
 (ra_common/signed.py, `ra-turn sign`), which the wake-bot Lambda and the dev-job runner require. Follow-up
@@ -54,7 +58,10 @@ PROC = "/proc"
 BRIDGE_UNIT = "remote-agent-chat.service"  # agentctl's CHAT_UNIT
 BRIDGE_CGROUP = f"/system.slice/{BRIDGE_UNIT}"
 ROOT_UID = 0
-KINDS = ("jobfail", "followup", "peer_mail")
+KINDS = ("jobfail", "followup", "peer_mail", "mail", "task")
+# Recorded only so root can tell them apart (ra-routes: no routing proposals from email or scheduled turns); they
+# restrict nothing else, so a match on one of the original kinds always wins over them (kind_of()).
+PLAIN_KINDS = ("mail", "task")
 ORIGIN_KINDS = ("peer_mail",)  # kinds whose record may carry the turn's conversation (begin's origin)
 ORIGIN = re.compile(r"(-?[0-9]{1,20})/([0-9a-f]{8})/([a-z][a-z0-9_-]{0,31})/([a-z][a-z0-9_-]{0,31})")
 READ_ONLY = ("jobfail",)
@@ -251,6 +258,7 @@ def kind_of(pid=None, turns_dir=None, proc=None):
     wins when two match. Failed when the records can't be trusted."""
     under, detached_ = _matching(pid, turns_dir, proc)
     found = [r["kind"] for r in under + detached_]
+    found = [k for k in found if k not in PLAIN_KINDS] or found
     for k in READ_ONLY:
         if k in found:
             return k

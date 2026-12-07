@@ -663,7 +663,7 @@ if __name__ == "__main__":
 MACROS = ROOT / "host/analytics/macros/action_families.sql"
 # The root tools' families: they reach the warehouse only from the root-owned actions/.
 ROOT_FAMILIES = {"email", "mail", "drive", "calendar", "app", "repo", "turn", "homeline", "github",
-                 "browser", "laptop_browser", "gpu", "gateway", "power"}
+                 "browser", "laptop_browser", "gpu", "gateway", "power", "routes"}
 
 
 def macro_list(name):

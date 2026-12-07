@@ -36,6 +36,10 @@ SKILLS_DIR=skills
 USES_MODEL_GATEWAY=1
 # shellcheck disable=SC2034 # read by lib/cli_guard.py
 CLI_COMMAND=codex
+# No dev jobs on it (docs/architecture/deepseek-provider.md): agent-dev and job routing read this line
+# (ra_common/routes.py).
+# shellcheck disable=SC2034 # read by ra_common/routes.py
+DEV_JOBS=no
 # Not lean: local's PROMPT_PROFILE is a shell variable only; lib/prompt_profile.py reads this file's own line.
 unset PROMPT_PROFILE
 
