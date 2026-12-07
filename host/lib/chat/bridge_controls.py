@@ -43,6 +43,9 @@ import time
 from pathlib import Path
 
 import accounts  # same directory
+import host_config
+import model_capabilities
+from chat import capability_card
 from chat import chat_decisions
 from chat import chat_idle
 from chat import chat_reactions
@@ -56,7 +59,7 @@ from devjobs import job_failures
 from devjobs import pr_sync
 from tracing import tracing
 from host_config import log  # same directory
-from chat.telegram_format import notice
+from chat.telegram_format import BUTTON, notice
 
 IDLE_EVERY = 30  # s between idle checks
 OUT_OF_DATE = notice("⚠️ Button out of date", "Something happened in this chat since; nothing changed.")
@@ -71,7 +74,7 @@ def record_queued_here(body, outcome, reason):
 
 class Controls:
     tb = None  # the bridge module (set by Bridge)
-    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore")
+    BUTTONS = ("stay", "idle_new", "idle_summary", "go", "retry_job", "sync_pr", "sync_ignore", "capabilities")
 
     def chat_copy(self, chat_id):
         with self.lock:
@@ -92,10 +95,22 @@ class Controls:
         chat = self.chat_copy(chat_id)  # now, so it's right straight after a /new
 
         def run():
-            sent = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()))
+            sent = self.tg.send(chat_id, self.tb.agent_report(chat, self.tb.chat_agents()),
+                                buttons=[(BUTTON["capabilities"], "chat:capabilities")])
             return ("ok", None) if sent else ("error", "send_failed")
 
         threading.Thread(target=self.control, args=(body, "agent", run), daemon=True).start()
+
+    def show_capabilities(self, body):
+        chat_id = body["chat_id"]
+        chat = self.chat_copy(chat_id)
+        cfg = host_config.load()
+        provider = chat_selection.chat_agent(chat, self.tb.default_agent())
+        report = model_capabilities.selected(provider, chat.get("account"), chat.get("model"), cfg)
+        sent = self.tg.send(chat_id, capability_card.render(report))
+        tracing.write_action("bridge", "bridge.capabilities", "ok" if sent else "error",
+                             None if sent else "send_failed", body["trace_id"],
+                             destination=report.destination.id)
 
     def answer(self, chat_id, name, fn, *args):
         try:
@@ -401,7 +416,9 @@ class Controls:
             tracing.write_action("bridge", f"bridge.{action}", "refused", "not_allowed", trace_id)
             log(f"ignored a button from user {body.get('user_id')}")
             return
-        if action == "stay":
+        if action == "capabilities":
+            self.control(body, action, self.show_capabilities, body)
+        elif action == "stay":
             self.control(body, action, self.tap_stay, body, mid, sent)
         elif action == "go":
             self.control(body, action, self.switch_to, body["chat_id"], str(body.get("token") or ""))

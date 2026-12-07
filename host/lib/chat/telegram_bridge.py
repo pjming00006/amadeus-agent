@@ -102,7 +102,7 @@ import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
-from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
+from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
 from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
@@ -122,7 +122,6 @@ from chat.telegram_api import TG_LIMIT, Telegram  # noqa: F401  (dev_jobs uses t
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
-RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 

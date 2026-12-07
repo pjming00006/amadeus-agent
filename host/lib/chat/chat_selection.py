@@ -198,20 +198,29 @@ def logged_in_checker(agent, account):
 def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
     """/agent. features: {agent: set}. checker(agent, account) -> logged in (seconds each:
     run in parallel, and the bridge answers /agent on its own thread)."""
+    # Capability adapters declare selectable logins. Account directories are an implementation detail.
+    from model_capabilities import selectable_logins
+
     checker = checker or logged_in_checker
     agent, account = chat_agent(chat, default), chat_account(chat, default)
-    pairs = [(a, acct) for a in agents for acct in accounts.accounts_of(a)]
+    logins = {a: selectable_logins(a) for a in agents}
+    pairs = [(a, acct) for a in agents for acct in (logins[a] or (accounts.DEFAULT,))]
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
         state = dict(zip(pairs, pool.map(lambda pa: checker(*pa), pairs)))
     model = model_label(agent, chat_model(chat, agent))
-    lines = ["🤖 Agents", f"Agent: {accounts.label(agent, account)}", *([f"Model: {model}"] if model else []),
+    label = accounts.label(agent, account) if selectable_logins(agent) else agent
+    lines = ["🤖 Agents", f"Agent: {label}", *([f"Model: {model}"] if model else []),
              f"Conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
              f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)", "",
-             "Accounts (▶ = this chat):"]
+             "Availability (▶ = this chat):"]
     for a in agents:
+        if not logins[a]:
+            marker = "▶ " if a == agent else ""
+            lines.append(f"{a}: {marker}{'ready' if state[(a, accounts.DEFAULT)] else 'unavailable'}")
+            continue
         parts = [f"{'▶ ' if (a, acct) == (agent, account) else ''}{acct} "
                  f"({'logged in' if state[(a, acct)] else 'not logged in'})"
-                 for acct in accounts.accounts_of(a)]
+                 for acct in logins[a]]
         lines.append(f"{a}: " + " · ".join(parts))
     lines += ["", telegram_files.feature_table(agents, agent, features), "",
               "Switch: /new <agent> <main|alt> (either, or both)."]
