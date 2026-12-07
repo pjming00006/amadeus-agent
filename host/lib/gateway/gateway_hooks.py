@@ -173,9 +173,10 @@ def http_status(value):
 
 def failure_status(error, status, reason):
     """Use an original provider status when LiteLLM exposes it, then its provider error code."""
-    explicit = http_status(getattr(error, "provider_status_code", None))
-    if explicit is not None:
-        return explicit
+    for name in ("litellm_provider_origin_status", "provider_status_code"):
+        explicit = http_status(getattr(error, name, None))
+        if explicit is not None:
+            return explicit
     response_status = http_status(getattr(getattr(error, "response", None), "status_code", None))
     if reason in ("unreachable", "timeout"):
         # LiteLLM can synthesize a 500 or a timeout when no HTTP response arrived.

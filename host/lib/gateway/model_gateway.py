@@ -65,6 +65,7 @@ EGRESS_PORT = 39201  # the egress proxy on 127.0.0.1
 BASE_URL = f"http://127.0.0.1:{PORT}/v1"
 UNSET_BASE = "http://127.0.0.1:9/v1"  # an alias that isn't set up: never reached (gateway_hooks refuses first)
 TRANSFER = "transfer.json"
+INSTALL_PENDING = ".install-pending"
 SEAL_DOMAIN = b"ra-gateway-secret/v1"
 MASTER = "master_key"  # LiteLLM's admin key: generated, never leaves SECRETS (custom auth refuses it anyway)
 CLIENT = "client_key"  # the harnesses' key: generated, published in CLIENT_FILE
@@ -526,9 +527,14 @@ def cmd_install(root=RA_ROOT):
     if not enabled(settings):
         disable()
         return 0
+    pending = SECRETS / INSTALL_PENDING
     try:
         ensure_users()
         ensure_dir(TRACE_DIR, 0o2775, "root", USER)
+        ensure_dir(SECRETS, 0o700)
+        interrupted = pending.exists()
+        # Record the attempt before any writes that can leave disk ahead of the running units.
+        write_file(pending, "pending\n", 0o600)
         resolved, changed = write_runtime(settings, root)
         build, built = ensure_build(root)
         units_changed = write_file(SYSTEMD / UNIT, unit_text(UNIT, root), 0o644)
@@ -538,15 +544,16 @@ def cmd_install(root=RA_ROOT):
         egress_changed |= write_file(SYSTEMD / f"{EGRESS_UNIT}.d" / "50-gateway.conf",
                                      "# Written by host/lib/gateway/model_gateway.py install.\n[Service]\n"
                                      f"Environment=RA_GATEWAY_CODE={code_hash(EGRESS_CODE, root)}\n", 0o644)
+        if systemctl("daemon-reload").returncode:
+            raise GatewayError("couldn't reload systemd")
     except (GatewayError, OSError, KeyError, subprocess.CalledProcessError) as e:
         log(f"error: model gateway install failed: {e}")
         return 1
-    systemctl("daemon-reload")
     failed = False
     for u, restart in ((EGRESS_UNIT, egress_changed or changed), (UNIT, built or units_changed or changed)):
         systemctl("enable", u)
         was = active(u)
-        if restart or not was:
+        if interrupted or restart or not was:
             r = systemctl("restart", u)
             log(f"{'re' if was else ''}started {u}" + (f": {r.stderr.strip()}" if r.returncode else ""))
             if r.returncode:
@@ -565,6 +572,8 @@ def cmd_install(root=RA_ROOT):
     for alias, a in resolved.items():
         if a["error"]:
             log(f"alias {alias} not usable yet: {a['error']}")
+    if not failed:
+        pending.unlink()
     return 1 if failed else 0
 
 
@@ -616,13 +625,15 @@ def store_secret(name, peer, blob, root=None, base=None):
 
 def refresh(settings, root=None, home=None):
     """After a new key: the runtime files and, when install already built the gateway, its drop-in (the key can
-    make an alias usable whose address the last install didn't know yet). Never builds; daemon-reload on change."""
+    make an alias usable whose address the last install didn't know yet). Reload systemd even on retry."""
     from mcp_host import mcp_runtime
     root, home = root or RA_ROOT, home or HOME
     resolved, _ = write_runtime(settings, root)
     build = home / build_hash(root)
-    if (SYSTEMD / UNIT).exists() and mcp_runtime.complete(build) and write_dropin(build, resolved, root):
-        systemctl("daemon-reload")
+    if (SYSTEMD / UNIT).exists() and mcp_runtime.complete(build):
+        write_dropin(build, resolved, root)
+        if systemctl("daemon-reload").returncode:
+            raise GatewayError("couldn't reload systemd")
     return resolved
 
 
@@ -646,19 +657,21 @@ def cmd_secret(name, peer, blob):
         settings = host_config.settings()
         if enabled(settings):
             try:
+                pending = SECRETS / INSTALL_PENDING
+                interrupted = pending.exists()
+                write_file(pending, "pending\n", 0o600)
                 refresh(settings)
-            except (GatewayError, OSError, KeyError) as e:
-                print(f"warning: couldn't refresh the gateway config: {e}", file=sys.stderr)
-            else:
                 # The proxy reads the allowlist only at startup. Restart even if the file already matches,
                 # so retrying a key upload also retries activation of a previously written allowlist.
                 for unit in (EGRESS_UNIT, UNIT):
-                    if (SYSTEMD / unit).exists() or active(unit):
-                        r = systemctl("restart", unit)
-                        if r.returncode:
-                            print(f"warning: couldn't restart {unit}: {r.stderr.strip()}", file=sys.stderr)
-                            break
-                        print(f"restarted {unit}")
+                    if systemctl("restart", unit).returncode:
+                        raise GatewayError(f"couldn't restart {unit}")
+                    print(f"restarted {unit}")
+                if not interrupted:
+                    pending.unlink()
+            except (GatewayError, OSError, KeyError) as e:
+                code, err = 1, e
+                print(f"agentctl gateway secret: key stored but activation failed ({e})", file=sys.stderr)
         else:
             print("the gateway is off (agent_settings.model_gateway); the key is used once it's on")
     trace.trace_write("model-gateway", code, err)
