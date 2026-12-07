@@ -98,19 +98,23 @@ two jobs plus two chat turns, hence the memory gate below.
   One job starts per pass. A waiting job keeps its place while eligible jobs behind it can start.
 - **Hold.** If a job ends with findings left, needs attention, or fails with a PR, its PR holds the full
   lease, including any files added while the job ran. Held leases use no running slot. A continuation or
-  sync of that PR inherits the lease when it starts, and review approval releases it. A cancelled continuation
+  sync of that PR inherits the lease when it starts. Full-review approval releases it. A merge-only approval
+  leaves the hold in place. A cancelled continuation
   leaves the previous hold in place. Merge and close also release the lease. The owner can tap **Release**
   on the result notice or under `/job ID`.
 - **Dependencies.** Repeat `--after JOB_ID` for jobs whose PRs must merge. IDs are checked when queued and
   stored in the root-signed record. An approved but open PR still blocks. If a prerequisite is cancelled or
-  its PR closes without merging, the job stays queued and shows `Blocked`. The owner can cancel it or tap
+  its PR closes without merging, the job stays queued and shows `Blocked`, even if the PR later merges.
+  The owner can cancel it or tap
   **Release** under `/job ID` to waive its dependencies. Releasing a PR's lease leaves merge dependencies
   in effect.
 - **PR state.** The existing GitHub webhook and bridge-start rescans look up the PRs needed by the queue.
   Queuing with `--after` also checks PRs that could have already merged or closed. Observed PR status and owner
   releases are stored separately from the signed job records. A failed GitHub lookup leaves the gate in place.
-- **Enforce** (`LeaseSteps.lease_check`, in the Runner): before the first push, before every fix round's push and at
-  every sync (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. Files inside the
+- **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
+  (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. A job that reaches a
+  held PR's files keeps its worktree and pauses. A continuation or sync for that PR can use its slot.
+  A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
   (job log + event). Outside and held by another running job: the job pauses after the current step
   (`job["waiting"]` = {for, reason, since}; status stays `running`, the card shows ⏸️ and "Paused: …"; the worktree
@@ -456,16 +460,16 @@ record:
     (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
     task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
   - `sudo ra-turn sign job` (`dev_jobs.queue_job`: `agent-dev start`, the bridge's Retry and Sync taps):
-    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v1`). Before the runner
+    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v2`). Before the runner
     starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
-    valid stamp, unchanged record (except `status`), at most 14 days old, and an id root hasn't checked before
-    (root-only `/srv/agent/secrets/dev-jobs-checked.json`), so a finished job set back to `queued` doesn't run
-    again. A job that fails the check is marked failed with `not run: …` and the owner is told; no
-    investigation turn. `sign job` also keeps root's own copy of the signed record
-    (`/srv/agent/secrets/dev-jobs-signed/<id>.json`, root 0600, pruned after 15 days) for Retry.
+    valid stamp, unchanged record (except `status`), and an ID root hasn't checked before. New stamps remain
+    valid through long queue waits. Legacy v1 stamps still expire after 14 days. Root keeps checked IDs in
+    `/srv/agent/secrets/dev-jobs-checked.json` so each job runs once. A job that fails the check is marked
+    failed with `not run: …` and the owner is told. `sign job` and `check job` keep root's own copy of the
+    signed record for Retry (`/srv/agent/secrets/dev-jobs-signed/<id>.json`, root 0600, pruned after 15 days).
   - `sudo ra-turn verify job` (the bridge's Retry tap only: the sudo caller must be the bridge's `MainPID`):
     root's copy of the failed job, when the record's task, repo, title, agent, account, chat, origin and
-    `continues` are still what root signed; else refused (trace reason `unsigned`). Check only: the job's
+    `continues` and `after` are still what root signed; else refused (trace reason `unsigned`). Check only: the job's
     run-once id isn't touched.
   Every begin/sign/check/verify writes a root action event (`ra-turn`,
   `turn.begin|sign_task|sign_job|check_job|verify_job`, kind, the action and the job id only when they are a

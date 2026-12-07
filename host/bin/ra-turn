@@ -131,8 +131,8 @@ def job_id_of(obj):
     return jid if isinstance(jid, str) and signed.JOB_ID(jid) else "other"
 
 
-def keep_job(job, iat, now):
-    """Root's copy of a job it just signed (KEPT_DIR/<id>.json, root 0600); copies older than KEPT_MAX_AGE go."""
+def prune_kept_jobs(now):
+    """Remove expired Retry copies. A durable stamp remains usable without its copy."""
     files.ensure_dir(SECRETS_DIR)
     files.ensure_dir(KEPT_DIR)
     for name in os.listdir(KEPT_DIR):
@@ -142,6 +142,11 @@ def keep_job(job, iat, now):
                 os.unlink(p)
         except OSError:
             pass
+
+
+def keep_job(job, iat):
+    files.ensure_dir(SECRETS_DIR)
+    files.ensure_dir(KEPT_DIR)
     files.write_private(os.path.join(KEPT_DIR, f"{job['id']}.json"),
                         json.dumps(signed.kept_copy(job, iat), ensure_ascii=False, sort_keys=True))
 
@@ -159,7 +164,8 @@ def cmd_sign(what, stdin, now):
     else:
         trace.trace(job=job_id_of(req))
         out = signed.sign_job(load_key(), req, kind, now)
-        keep_job(req, out["iat"], now)
+        prune_kept_jobs(now)
+        keep_job(req, out["iat"])
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
@@ -184,15 +190,16 @@ def cmd_verify_job(stdin, now):
     return 0
 
 
-def checked_jobs(now):
+def checked_jobs():
+    """Keep the run-once ledger for durable stamps and fail closed if it cannot be read."""
     try:
         data = json.loads(files.read_private(CHECKED_FILE, SECRETS_DIR, text=True)) \
             if os.path.lexists(CHECKED_FILE) else {}
     except ValueError:
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    return {k: v for k, v in data.items() if isinstance(v, int) and now - v < signed.JOB_MAX_AGE + 86400}
+        raise Failed("the dev-job run history is invalid") from None
+    if not isinstance(data, dict) or any(not signed.JOB_ID(k) or type(v) is not int for k, v in data.items()):
+        raise Failed("the dev-job run history is invalid")
+    return data
 
 
 def cmd_check_job(stdin, now):
@@ -205,8 +212,9 @@ def cmd_check_job(stdin, now):
     key = load_key()
     files.ensure_dir(SECRETS_DIR)
     with approval.Lock(CHECKED_LOCK):
-        seen = checked_jobs(now)
+        seen = checked_jobs()
         jid = signed.check_job(key, job, now, seen)
+        keep_job(job, job["signed"]["iat"])  # restore an expired Retry copy from the verified record
         files.write_private(CHECKED_FILE, json.dumps(dict(seen, **{jid: int(now)}), sort_keys=True))
     print(f"ok: job {jid} may run")
     return 0

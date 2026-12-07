@@ -117,7 +117,8 @@ the result notice or under `/job ID` to let overlapping jobs start.
 **Wait for another job.** Add `--after io3858` to `agent-dev start`. Repeat it for each prerequisite job.
 The new job waits until each PR merges, even if the review is already approved. `/jobs` and `agent-dev show ID`
 tell you why it is waiting. If a prerequisite is cancelled or its PR closes without merging, the job shows
-`Blocked`. Use `/stopjob ID` to cancel it or tap **Release** under `/job ID` to waive the dependencies.
+`Blocked` even if the PR later merges. Use `/stopjob ID` to cancel it or tap **Release** under `/job ID` to
+waive the dependencies.
 
 Settings (`agent_settings` in `terraform.tfvars`, then `make deploy`): `dev_jobs_parallel` (default `2`; `1` = one
 job at a time, as before) and `dev_jobs_min_free_mb` (default `1200`). The 1.2 GB default isn't measured yet on

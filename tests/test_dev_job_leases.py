@@ -517,6 +517,26 @@ class WorkerTest(JobsDirTest):
             self.assertNotIn("waiting", saved)
         self.assertEqual(dev_jobs.active_ids(), [])
 
+    def test_worker_draining_for_deploy_can_start_a_parked_jobs_resolver(self):
+        dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"]))
+        dev_jobs.save_job(job("park01", scope=["docs/**"]))
+        dev_jobs.save_job(job("end001", repo="other"))
+
+        def steps(n, threads):
+            if n == 1:
+                parked = threads["park01"].job
+                parked["waiting"] = {"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}}
+                dev_jobs.save_job(parked)
+                self.finish("end001")
+                dev_jobs.save_job(job("sync01", sync=True, scope=["tests/**"]))
+                dev_jobs.save_job(job("cont01", continues={"pr": 193}))
+            else:
+                raise Stop
+
+        _, threads = self.run_main(steps, hashes=["old", "new"])
+        self.assertIn("cont01", threads)
+        self.assertNotIn("sync01", threads)
+
 
 class RunJobLeaseTest(JobsDirTest):
     def test_claim_sets_lease_marker_and_grant_event(self):
@@ -579,8 +599,54 @@ class PRGateTest(JobsDirTest):
                 self.assertEqual([e["reason"] for e in events], ["grant", "hold", "release"])
                 self.assertEqual(events[-1]["meta"]["trigger"], reason)
                 # Use a fresh PR status store for the independent close case.
-                (dev_jobs.JOBS_DIR / ".pr-gates.json").unlink()
+                dev_job_gates._path().unlink()
                 dev_jobs.job_path(holder["id"]).unlink()
+
+    def test_merge_only_approval_keeps_full_review_hold(self):
+        holder = self.findings_left()
+        sync = job("sync01", "running", sync=True, pr_number=193, lease=["src/**"])
+        dev_jobs.finish_job(sync, "done", "ok", verdict="approve")
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        self.assertEqual(self.startable()[1]["next01"], "#193 not merged (held lease)")
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load()), [holder])
+        self.assertFalse(any(e["reason"] == "release" and e["trace_id"] == holder["trace_id"] for e in lease_events()))
+
+    def test_held_pr_blocks_widening_and_its_continuation_can_take_the_slot(self):
+        for initially_running in (False, True):
+            with self.subTest(initially_running=initially_running):
+                holder = job("hold01", "running" if initially_running else "done", pr_number=193,
+                             verdict="changes", lease=["src/**"])
+                resolver = job("cont01", continues={"pr": 193})
+                other = job("next01", repo="other")
+                store = {holder["id"]: holder}
+                runner = FakeLeaseRunner(job("run001", "running", lease=["docs/**"]), store, ["src/x.py"])
+                steps = []
+
+                def sleep(_):
+                    steps.append(runner.job["waiting"].copy())
+                    self.assertEqual(runner.job["lease"], ["docs/**"])
+                    if holder["status"] == "running":
+                        holder["status"] = "done"
+                    elif resolver["id"] in store:
+                        self.assertEqual(store[resolver["id"]]["status"], "running")
+                        store[resolver["id"]]["status"] = "done"
+                    else:
+                        start, _ = dev_jobs.startable([*store.values(), other, resolver], mem_mb=4000, limit=1)
+                        self.assertEqual(ids(start), ["cont01"])
+                        store[resolver["id"]] = dict(resolver, status="running")
+                        holder["verdict"] = "approve"
+
+                with mock.patch.object(leases.time, "sleep", sleep):
+                    self.assertTrue(runner.lease_check("push"))
+                self.assertEqual(steps[-1]["pr"]["pr_number"], 193)
+                self.assertEqual(runner.job["lease"], ["docs/**", "src/x.py"])
+                self.assertEqual(runner.told, ["paused", "resumed"])
+
+    def test_gate_state_is_outside_queue_glob(self):
+        dev_job_gates.record_pr_states("ra", {193: "merged"}, 1, "t_12345678")
+        rejected = set()
+        self.assertEqual(dev_jobs.list_jobs(rejected=rejected), [])
+        self.assertEqual(rejected, set())
 
     def test_owner_release_does_not_satisfy_explicit_dependency(self):
         holder = self.findings_left()
@@ -650,6 +716,23 @@ class PRGateTest(JobsDirTest):
         gh = mock.Mock()
         gh.get_pr.return_value = {"state": "closed", "merged": True}
         pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(ids(self.startable()[0]), ["second"])
+
+    def test_reopening_and_merging_a_closed_pr_does_not_clear_the_block(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        for observed, status in enumerate(("closed", "open", "merged"), 1):
+            dev_job_gates.record_pr_states("ra", {193: status}, observed, "t_12345678")
+            start, waits = self.startable()
+            self.assertEqual(start, [])
+            self.assertEqual(waits["second"], "Blocked: first1 (#193 closed without merging)")
+            if status == "closed":
+                dev_jobs.save_job(job("later1", after=["first1"]))
+            elif status == "open":
+                self.assertEqual(self.startable()[1]["later1"], "Blocked: first1 (#193 closed without merging)")
+                dev_job_gates.request_release("later1", "after", "t_12345678")
+                dev_jobs.job_path("later1").unlink()
+        dev_job_gates.request_release("second", "after", "t_12345678")
         self.assertEqual(ids(self.startable()[0]), ["second"])
 
 

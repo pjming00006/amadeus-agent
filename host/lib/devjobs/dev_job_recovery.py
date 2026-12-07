@@ -239,9 +239,6 @@ class ContinueSteps:
             elif not is_ancestor(repo_dir, remote, local):
                 self.fail(f"local branch {branch} and origin/{branch} have diverged; sort it out by hand first")
             self._git(repo_dir, "worktree", "add", "--quiet", str(dev_dir), branch)
-            if self._git(repo_dir, "rev-parse", local) != self._git(repo_dir, "rev-parse", remote):
-                self.push_branch(dev_dir, branch, "continue")  # ahead: the review and PR should see it
-                self.note(f"pushed the commits local branch {branch} had that origin didn't")
         else:
             self._git(repo_dir, "worktree", "add", "--quiet", "-b", branch, str(dev_dir), remote)
         self.note(f"continuing {branch}" + (f" (PR #{pr['number']})" if pr else ""))
@@ -370,5 +367,8 @@ class SalvageSteps:
         since = remote if self._git(self.dev_dir, "rev-parse", "--verify", "--quiet", remote, check=False) else self.base_ref
         count = int(self._git(self.dev_dir, "rev-list", "--count", f"{since}..refs/heads/{branch}") or 0)
         if count:
+            holder, why = self._decide("salvage", record_wait=False)
+            if holder:
+                self.fail(why)
             self.push_branch(self.dev_dir, branch, "salvage", upstream=True)
         return count
