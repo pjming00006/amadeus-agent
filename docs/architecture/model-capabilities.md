@@ -73,12 +73,14 @@ destination including its opaque ID, provider, optional account and exact alias.
 reader does not start the provider or replace the routing and authorization checks.
 
 With the ordered chain from PR #185, `/agent` shows destination ranks and readiness.
-Without a chain, it shows gateway setup and a readiness row for each DeepSeek alias.
+Without a chain, it shows gateway setup, Local readiness, and a readiness row for each DeepSeek alias.
 The status check reads the installed CLI and gateway setup without a model call.
 
 New DeepSeek chats use the shared gateway binding. The legacy `personal` spelling selects
 the same binding. A saved gateway Work session resumes from its existing provider Work
-directory, including when selected with `/chats` or by reply. Its capability card shows the
+directory, including when selected with `/chats` or by reply. Chat fallback uses the saved
+Alt binding for readiness and launch selection, and only carries history and summaries to a
+fallback on the same account. Its capability card shows the
 saved directory binding without a selectable destination ID. An explicit Work request for
 a new gateway chat returns a copyable command for the requested alias.
 

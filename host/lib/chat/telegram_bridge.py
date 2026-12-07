@@ -540,7 +540,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
             return
         old = state.get(key) or {}
         stalled, current = old.get("stalled"), old.get("agent") or default_agent()
-        old_account = chat_account(old)
+        old_account = chat_selection.resume_account(old, default_agent())
         old_model = chat_selection.chat_model(old, current)
         account = accounts.pick(agent, old_account)
         need = (stalled or {}).get("need")

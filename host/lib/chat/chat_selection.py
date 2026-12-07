@@ -282,12 +282,18 @@ def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
                 setup = capability_card.setup_value(gateway).lower()
                 if gateway.binding in ("saved_gateway", "unsupported"):
                     setup = f"{setup} · {capability_card.gateway_binding(gateway)}"
-                lines.append(f"{a}: {marker}{setup}")
+                rows = []
                 for dest in entries:
-                    if dest.agent == a and dest.alias:
+                    if dest.agent != a:
+                        continue
+                    status = "ready" if state[dest.ref] else "unavailable"
+                    if dest.alias:
                         mark = "▶ " if dest == current else ""
-                        status = "ready" if state[dest.ref] else "unavailable"
-                        lines.append(f"  {mark}{dest.label} · {status}")
+                        rows.append(f"  {mark}{dest.label} · {status}")
+                    else:
+                        setup = f"{setup} · {status}"
+                lines.append(f"{a}: {marker}{setup}")
+                lines.extend(rows)
                 continue
             parts = [f"{'▶ ' if dest == current else ''}{dest.account or dest.binding} "
                      f"({'logged in' if state[dest.ref] else 'not logged in'})"

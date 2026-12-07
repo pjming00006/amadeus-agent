@@ -18,17 +18,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", nargs="?", help="Built-in destination ID. Omit to list all.")
     args = parser.parse_args()
-    destinations = caps.all_destinations()
-    if args.destination:
-        destinations = [d for d in destinations if d.id == args.destination]
-        if not destinations:
-            tracing.write_action("agent-capabilities", "capabilities.read", "refused", "unknown_destination")
-            parser.error("unknown destination")
-    cfg = host_config.load()
-    reports = [asdict(caps.describe(d, cfg)) for d in destinations]
+    try:
+        destinations = caps.all_destinations()
+        if args.destination:
+            destinations = [d for d in destinations if d.id == args.destination]
+            if not destinations:
+                tracing.write_action("agent-capabilities", "capabilities.read", "refused", "unknown_destination")
+                parser.error("unknown destination")
+        cfg = host_config.load()
+        reports = [asdict(caps.describe(d, cfg)) for d in destinations]
+        print(json.dumps(reports[0] if args.destination else reports, indent=1))
+    except Exception:  # noqa: BLE001 - report failures may contain private configuration
+        tracing.write_action("agent-capabilities", "capabilities.read", "error", "report_failed")
+        print("agent-capabilities: could not generate the report", file=sys.stderr)
+        return 1
     tracing.write_action("agent-capabilities", "capabilities.read", "ok",
                          destinations=[d.id for d in destinations])
-    print(json.dumps(reports[0] if args.destination else reports, indent=1))
     return 0
 
 
