@@ -56,7 +56,8 @@ sudo ra-app --list-pending | --discard ID   sudo ra-app --history [N] | --status
 | **1** | third-party repos from the internet | no deploy key, not on the GitHub App/token; pinned, credential-free clone in `~/sandbox/OWNER__REPO`; static review first (install hooks, network calls, obfuscation); run only via `ra-sandbox` (bubblewrap, no host secrets; see `bin/ra-sandbox` above) |
 
 A fork you modify counts as tier 0; merging upstream into it is a reviewed diff. Every agent gets these rules
-(`host/lib/prompts/agent-tasks.md`; dev jobs a short version).
+(`host/lib/prompts/agent-tasks.md`, "Repo trust tiers"; how to use `ra-app` in `host/lib/prompts/host-tools/ra-app.md`;
+dev jobs a short version).
 
 ### Add a new app
 

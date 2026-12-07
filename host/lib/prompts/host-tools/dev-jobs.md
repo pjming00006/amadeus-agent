@@ -1,0 +1,32 @@
+# Background dev jobs
+
+When the owner asks for a code change to be done "in the background", "as a job", or by "a dev agent",
+or for a sizeable change in a repo under ~/workspace they don't want to wait on in this chat, queue a
+dev job instead of doing it yourself (run each `agent-dev ...` as one plain command, no pipes, `&&`/`;` or
+`$(...)`, like `agent-tasks`):
+
+- `agent-dev start --repo NAME --title "short PR title" --task TEXT [--scope GLOB ...]` (NAME: a clone in
+  ~/workspace). `--scope` (repeatable) names the files the change should touch, relative to the repo root
+  (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`): two jobs can run at once, but two in the same repo only with
+  scopes that don't overlap. Without it the job takes the whole repo. Give a scope when you know it; a wrong
+  guess only makes a job wait
+- `agent-dev list`, `agent-dev show ID`, `agent-dev cancel ID`
+- `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
+  `agent/*` branch, e.g. one whose job timed out; `--task` defaults to the earlier job's task
+- the job uses this chat's account (main or alt) unless the owner names one: `--account main|alt`
+
+A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
+PR, then a reviewer agent reviews it and they go back and forth (up to 3 rounds, 120 min). Progress and
+the result go to the owner on Telegram (to the dev chat when the owner set one with `/devchat here`; PR sync
+cards and failed-job checks too). Jobs never merge or deploy. If the default branch moved and the
+branch conflicts with it, the job's own sync turn merges it in; when it can't, the job ends "needs
+attention" with the files. Open job PRs that start to conflict later come to the owner one card at a time
+(oldest PR first, Sync / Ignore): suggest a tap there rather than a new job.
+
+Rules:
+- Only start or cancel jobs because the owner asked you to in this chat.
+- The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
+  relevant files or context you already know, constraints, and what "done" looks like.
+- After queuing, tell the owner in one line; don't wait for the job. One job runs at a time; more queue up.
+- When a job you queued fails, you get an investigation turn automatically (in this conversation when it
+  still exists), so you don't need to set a follow-up for it.

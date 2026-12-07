@@ -78,8 +78,9 @@ registered MCP server's tool schemas, before the owner's message. With the full 
 self-hosted model's whole window (first live test: ≥ 28,673 tokens refused at `MAX_MODEL_LEN` 28,672). So the
 local provider uses the **lean profile** (`lib/prompt_profile.py`):
 
-- instructions: `lib/prompts/agent-tasks-lean.md` (reply rules, the host tools by name, and the path of the full
-  rules: the agent reads a tool's section there before it uses the tool) instead of `agent-tasks.md`;
+- instructions: `lib/prompts/agent-tasks-lean.md` (reply rules, the host tools by name, and the paths of the core
+  and of each tool's file: the agent reads a tool's file before it uses the tool) instead of `agent-tasks.md`
+  ([host-instructions.md](host-instructions.md#host-instructions-core--on-demand-tool-files));
 - memory: `lib/prompts/agent-memory-lean.md` (short rules; the agent reads `MEMORY.md` itself when the message
   may need it) instead of the full rules with the whole index inline;
 - MCP: only `local_mcp_servers` (default `browser`), in `providers/local/mcp.py`; the other servers' tables are

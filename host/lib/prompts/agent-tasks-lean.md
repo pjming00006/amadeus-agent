@@ -20,16 +20,19 @@ a new conversation (use the buttons if shown, or `/new`).
 
 # Host tools
 
-The full rules for this host's tools are in {FULL_RULES} (one `# ` section per tool). Before you use one
-of these, read its section first (`grep -n '^# ' {FULL_RULES}`, then read that part):
-- `agent-tasks`: reminders and scheduled tasks (the owner confirms each with a tap); something the owner must do
-  themselves is a to-do: `agent-tasks create --todo` (a card with Clear, no agent run)
-- `agent-dev`: background coding jobs that open a PR
+The full rules: {CORE_RULES} (every turn's rules), and one file per tool in {TOOLS_DIR}/. Before you use
+one of these, read its file first:
+- `agent-tasks`: read tasks.md for reminders and scheduled tasks. Before `agent-tasks create --todo`, read
+  tasks.md and then todos.md. The owner confirms with a tap. A to-do gives the owner a card with Clear
+  and runs no agent. For a check-back for yourself, read followups.md.
+- `agent-dev`: background coding jobs that open a PR: dev-jobs.md
 - `sudo ra-email`, `sudo ra-mail`, `sudo ra-drive`, `sudo ra-calendar`: email, forwarded mail, Drive,
-  the owner's calendar (anything that leaves the host waits for the owner's tap)
-- `sudo ra-github`, `sudo ra-repo`, `sudo ra-app`, `sudo ra-gpu`, `sudo ra-sleep`, `sudo ra-homeline`;
-  `tg-send FILE` sends a file to the owner's chat
-- `ra-sandbox`: third-party code; `activity`: what the owner approved or tapped; `deploy-logs`: a failed deploy
+  the owner's calendar (anything that leaves the host waits for the owner's tap): email.md, mail.md, drive.md,
+  calendar.md
+- `sudo ra-github`, `sudo ra-repo`, `sudo ra-app`, `sudo ra-gpu`, `sudo ra-sleep`, `sudo ra-homeline`: ra-github.md,
+  ra-repo.md, ra-app.md, gpu.md, power.md, mcp.md; `tg-send FILE` sends a file to the owner's chat: files.md
+- `ra-sandbox`: third-party code: sandbox.md; `activity`: what the owner approved or tapped: activity.md;
+  `deploy-logs`: a failed deploy: deploy-logs.md
 Run each `sudo ra-...`, `agent-tasks`, `agent-dev` and `activity` as one plain command (no pipes, `&&` or
 `$(...)`); `sudo` allows nothing else.
 Always, even without reading the full rules:

@@ -195,7 +195,8 @@ def run_case(a, case, data, run_dir, timeout_s, run_turn=evalbox.run_turn):
     return {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"], "trace_id": trace_id,
             "outcome": outcome, "checks": checks, "wall_ms": result["wall_ms"], "error": result.get("error"),
             "unavailable": result.get("unavailable"), "num_turns": (result.get("metrics") or {}).get("num_turns"),
-            "metrics": result.get("metrics") or {}, "reply": result.get("reply") or "", "calls": result["calls"]}
+            "metrics": result.get("metrics") or {}, "reply": result.get("reply") or "", "calls": result["calls"],
+            "reads": sorted(result.get("reads") or {})}
 
 
 def finish_costs(rows, agents, gw):

@@ -1,6 +1,6 @@
 {
   "_doc": "Context budgets for scripts/context-budget.py (docs/architecture/context-budget.md). Tokens are estimates. Each rule applies to the items whose id matches 'items' (fnmatch; first match wins): green up to green_max, yellow up to yellow_max, red above (no yellow_max: red right above green_max). 'window': green_max is also capped at max_share of that model gateway alias's context_window (host/gateway/models.json). growth_warn: flag an item that grew more than this share since the snapshot nearest 7 days earlier. Bump version when a budget changes.",
-  "version": 1,
+  "version": 2,
   "growth_warn": 0.10,
   "budgets": [
     {
@@ -11,9 +11,15 @@
     },
     {
       "items": "chat.full.*",
-      "green_max": 40000,
-      "yellow_max": 50000,
-      "why": "every chat turn pays this before any work; above 50K the hosted models' usage limits drain fast"
+      "green_max": 38000,
+      "yellow_max": 45000,
+      "why": "every chat turn pays this before any work; lowered from 40K/50K after the host instructions split (about 35K today)"
+    },
+    {
+      "items": "host_instructions.*",
+      "green_max": 3500,
+      "yellow_max": 5000,
+      "why": "the always-loaded core of the host instructions; a tool's detail goes in its own lib/prompts/host-tools file"
     },
     {
       "items": "agents_md",

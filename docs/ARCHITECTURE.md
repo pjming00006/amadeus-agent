@@ -38,6 +38,7 @@ unrelated changes don't edit the same file.
   - [Local model provider (`local`: Codex on the model gateway)](architecture/local-provider.md#local-model-provider-local-codex-on-the-model-gateway)
   - [DeepSeek provider (`deepseek`: Codex on the model gateway, DeepSeek's API)](architecture/deepseek-provider.md#deepseek-provider-deepseek-codex-on-the-model-gateway-deepseeks-api)
   - [Context budget](architecture/context-budget.md#context-budget)
+  - [Host instructions (core + on-demand tool files)](architecture/host-instructions.md#host-instructions-core--on-demand-tool-files)
   - [Job routing (which provider and account runs background work)](architecture/routing.md#job-routing-which-provider-and-account-runs-background-work)
 - [3. Telegram message routing](architecture/telegram.md#3-telegram-message-routing)
   - [Files (photos and documents)](architecture/telegram.md#files-photos-and-documents)
