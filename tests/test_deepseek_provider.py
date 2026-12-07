@@ -323,10 +323,11 @@ class LocalUnchangedTest(unittest.TestCase):
             p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg)))
             self.assertEqual(p.stdout.split(), ["local", "local-qwen"])
-            # local has no CHAT_MODELS: a stray RA_MODEL is refused, never used as its alias.
-            p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
-                               env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg), RA_MODEL="luna"))
-            self.assertEqual(p.stdout.split(), ["local"])
+            # Only a declared conversation or profile alias can override the local default.
+            for alias, expected in (("luna", ["local", "luna"]), ("unknown", ["local"])):
+                p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30,
+                                   env=dict(os.environ, HOME=d, RA_CONFIG=str(cfg), RA_MODEL=alias))
+                self.assertEqual(p.stdout.split(), expected)
 
 
 if __name__ == "__main__":

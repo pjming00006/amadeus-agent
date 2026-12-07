@@ -129,7 +129,7 @@ KIND_WORDS = {"mail": "an email", "peer_mail": "a correspondent's email", "task"
 USAGE = ("usage: ra-routes list | propose KIND AGENT [ACCOUNT] | propose KIND --reset | --approval < TOKEN "
          f"(KIND: {', '.join(routes.KINDS)}) | profiles [propose …]")
 PROFILE_USAGE = ("usage: ra-routes profiles [propose create BUILTIN NAME [SETTINGS_JSON] | "
-                 "propose rename ID NAME | propose settings ID SETTINGS_JSON | propose retire ID]")
+                 "references ID | propose rename ID NAME | propose settings ID SETTINGS_JSON | propose retire ID]")
 # The audit-log events that become activity (activity.from_audit): None for action = the line's own "action"
 # (set / reset).
 EVENTS = {"proposed": ("request", "proposed", "agent"), "approved": (None, "approved", "owner"),
@@ -216,7 +216,7 @@ def save_rules(state):
 def routing_registry():
     from ra_common import destinations
 
-    return agent_profiles.registry(load_profiles(), destinations)
+    return agent_profiles.registry(load_profiles(), destinations, provider_text("local"))
 
 
 def route_target(value):
@@ -354,6 +354,15 @@ def retirement_references(id_):
     return agent_profiles.route_references(load_rules(), id_) + saved_profile_references(id_)
 
 
+def reference_summary(id_, count, preview):
+    lines = [f"References: {count}"]
+    if preview:
+        lines.append("Used by: " + ", ".join(preview))
+    if count > len(preview):
+        lines.append(f"Full list: sudo ra-routes profiles references {id_}")
+    return lines
+
+
 def profile_list():
     trace("routes.profiles.list")
     profiles = load_profiles()
@@ -376,7 +385,7 @@ def profile_change(op, args):
     try:
         if op == "create":
             ref, name, *value = args
-            target = destinations.BUILTINS.get(destinations.Ref(ref))
+            target = agent_profiles.builtins(destinations, provider_text("local")).get(destinations.Ref(ref))
             if target is None:
                 raise Refused("Use a built-in destination ID.")
             if target.account is None and target.alias is None:
@@ -395,10 +404,12 @@ def profile_change(op, args):
             after = agent_profiles.prepare_edit(before, **changes)
     except ValueError as e:
         raise Refused(str(e)) from None
+    refs = retirement_references(after.id) if after.retired else []
     return {"profile_id": after.id, "profile_before": asdict(before) if before else None,
             "profile_after": asdict(after), "profile_was": profile_card(before) if before else "No profile",
             "profile_new": "Retired" if after.retired else profile_card(after),
-            "profile_refs": retirement_references(after.id) if after.retired else []}
+            "profile_refs": refs[:12], "profile_ref_count": len(refs),
+            "profile_ref_hash": approval.request_hash(refs)}
 
 
 def parse_profile_defaults(value, preferences):
@@ -412,12 +423,18 @@ def parse_profile_defaults(value, preferences):
 
 
 def profile_preview(meta, h):
+    refs = meta["profile_refs"]
+    # Pending approvals without a count must still match their original preview.
+    if meta["op"] == "retire" and "profile_ref_count" in meta:
+        references = reference_summary(meta["profile_id"], meta["profile_ref_count"], refs)
+    else:
+        references = ["Used by: " + ", ".join(refs)] if refs else []
     return "\n".join([
         f"🤖 Change agent profile? (request {meta['id']})",
         f"Profile: {meta['profile_id']}",
         f"Now: {meta['profile_was']}",
         f"New: {meta['profile_new']}",
-        *(["Used by: " + ", ".join(meta["profile_refs"])] if meta["profile_refs"] else []),
+        *references,
         *(["Saved references keep this ID. The retired profile cannot run."] if meta["op"] == "retire" else []),
         f"Expires: {moment(meta['expires'])}  ·  hash {h}",
         "Nothing changes until you tap Approve."])
@@ -438,15 +455,18 @@ def apply_profile_tap(meta, token):
     after = agent_profiles.decode(meta["profile_after"], preferences.validate)
     profiles = agent_profiles.apply_edit(load_profiles(), before, after)
     refs = retirement_references(after.id) if after.retired else []
-    if after.retired and refs != meta["profile_refs"]:
-        raise Refused("Profile references changed after this proposal. Ask for a new preview.")
+    if after.retired:
+        unchanged = (approval.request_hash(refs) == meta["profile_ref_hash"] if "profile_ref_hash" in meta
+                     else refs == meta["profile_refs"])
+        if not unchanged:
+            raise Refused("Profile references changed after this proposal. Ask for a new preview.")
     log_event("approved", **fields)
     agent_profiles.save(ROUTES_DIR, profiles)
     trace("routes.profile.change", profile_id=profile_id, op=op)
     log_event("changed", **fields)
     if after.retired:
         return "\n".join([f"✅ Profile retired\nProfile: {profile_id}",
-                          *(["Used by: " + ", ".join(refs)] if refs else [])])
+                          *reference_summary(profile_id, len(refs), refs[:12])])
     return f"✅ Profile saved\nProfile: {profile_id} · {profile_card(after)}"
 
 def proposal_refusal():
@@ -505,8 +525,9 @@ def render_preview(meta, h):
     """The Telegram message for a proposal: deterministic (--approval renders it again and compares)."""
     if meta["kind"] == "profile":
         return profile_preview(meta, h)
-    target = meta["agent"] if agent_profiles.PROFILE_ID.fullmatch(meta["agent"]) else (
-        routes.label(meta["agent"], meta["account"]))
+    target = meta.get("profile_route_label") or (
+        meta["agent"] if agent_profiles.PROFILE_ID.fullmatch(meta["agent"])
+        else routes.label(meta["agent"], meta["account"]))
     new = (target + " · strict") if meta["op"] == "set" \
         else "default (as before, with its fallback)"
     return "\n".join([
@@ -542,6 +563,10 @@ def propose(op, kind, agent, account, now, profile_args=()):
         change = profile_change(op, profile_args) if kind == "profile" else {
             "agent": agent if op == "set" else "", "account": account if op == "set" else "",
             "was": rule_text(load_rules()["rules"].get(kind))}
+        if op == "set" and agent_profiles.PROFILE_ID.fullmatch(agent):
+            profile = agent_profiles.active(load_profiles(), agent)
+            login = f" ({profile.agent} · {profile.account})" if profile.account else ""
+            change["profile_route_label"] = f"{profile.name}{login} · {profile.id}"
         approval.take_slot(path("proposed.json"), STATE_DIR, now, MAX_PER_DAY, "routing proposals")
         rid = secrets.token_hex(6)
         meta = {"v": 1, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
@@ -703,6 +728,14 @@ def run(argv, stdin=None):
         if not args:
             print(profile_list())
             return 0
+        if len(args) == 2 and args[0] == "references":
+            id_ = args[1]
+            if id_ not in load_profiles():
+                raise Refused("This profile ID is unknown.")
+            trace("routes.profile.references", profile_id=id_)
+            refs = retirement_references(id_)
+            print("\n".join([f"Profile: {id_}", f"References: {len(refs)}", *refs]))
+            return 0
         counts = {"create": (2, 3), "rename": (2,), "settings": (2,), "retire": (1,)}
         if len(args) < 2 or args[0] != "propose" or len(args[2:]) not in counts.get(args[1], ()):
             raise Refused(PROFILE_USAGE)
@@ -716,7 +749,8 @@ def run(argv, stdin=None):
         else:
             default_binding = "" if agent_profiles.PROFILE_ID.fullmatch(args[1]) else routes.DEFAULT_ACCOUNT
             rid, meta = propose("set", args[0], args[1], args[2] if len(args) == 3 else default_binding, now)
-        new = routes.label(meta["agent"], meta["account"]) if meta["op"] == "set" else "default"
+        new = ("default" if meta["op"] == "reset" else
+               meta.get("profile_route_label") or routes.label(meta["agent"], meta["account"]))
         print(f"NOT changed yet: request {rid} ({routes.LABELS[meta['kind']]} -> {new}) waits for the owner's "
               "Approve in Telegram.")
         return 0

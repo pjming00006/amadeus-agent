@@ -45,6 +45,12 @@ class ProfileContractTest(unittest.TestCase):
         self.assertEqual(gateway.selectable_logins, ())
         self.assertEqual(gateway.observed_model_alias, "deepseek-pro")
 
+        with mock.patch.object(named_profiles, "load", return_value=self.catalog), \
+                mock.patch.object(job_routes, "load", return_value=state):
+            lines = named_profiles.chat_options({"profile_id": self.first.id}, ["deepseek"])
+        self.assertIn(f"▶ 2. Pro Max · deepseek · /new {self.first.id}", lines)
+        self.assertIn(f"3. Ordinary Pro · deepseek · /new {self.second.id}", lines)
+
         state["rules"]["task"]["ref"] = self.second.id
         state["chain"] = ["claude-alt", self.first.id]
         plan = job_routes.plan("task", "claude", inherited_account="alt", state=state, registry=self.registry)
@@ -163,6 +169,99 @@ class ProfileContractTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_PREDECESSORS, "requires ordered routing, capabilities and execution settings")
 class ProfileDispatchTest(unittest.TestCase):
+    def test_local_profile_in_fresh_mail_uses_exact_alias_and_ordered_suffix(self):
+        from types import SimpleNamespace
+
+        support.stub_boto3()
+        import model_capabilities
+        from chat import mail_turns, telegram_bridge as bridge
+        from ra_common import destinations
+        from tracing import tracing
+
+        target = named_profiles.registry({})[destinations.Ref("local-luna")]
+        declared = {(d.id, d.alias) for d in model_capabilities.all_destinations() if d.provider == "local"}
+        self.assertIn((target.ref.id, target.alias), declared)
+        self.assertIn(destinations.Ref("local"), named_profiles.registry({}))
+        first = agent_profiles.new_profile("Research", target, {"turn_timeout_seconds": 90}, {})
+        second = agent_profiles.new_profile("Review", target, {"turn_timeout_seconds": 60}, {first.id: first})
+        catalog = {p.id: p for p in (first, second)}
+        state = {"rules": {"email": {"ref": first.id}}, "chain": ["claude-alt", first.id, second.id]}
+        launches, events = [], []
+
+        def start(agent, account, session, env, *args, **kwargs):
+            launches.append((agent, account, env["RA_MODEL"]))
+            return SimpleNamespace(returncode=0)
+
+        def collect(_proc, _text, _turn, timeout, _kill_wait):
+            self.assertEqual(timeout, 90 if len(launches) == 1 else 60)
+            if len(launches) == 1:
+                return '{"limited":true,"error":"quota","safe_retry":"quota"}', "", False
+            return '{"session_id":"s","text":"NO_UPDATE","error":null}', "", False
+
+        batch = {"id": "mail-1", "forwards": [{"id": "m1", "kind": "direct", "subject": "Notes", "note": "test"}]}
+        with mock.patch.object(job_routes, "load", return_value=state), \
+                mock.patch.object(named_profiles, "load", return_value=catalog), \
+                mock.patch.object(mail_turns, "prompt", return_value="Handle the email"), \
+                mock.patch.object(bridge.accounts, "logged_in", return_value=True), \
+                mock.patch.object(bridge.accounts, "start_chat", side_effect=start), \
+                mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(bridge, "collect", side_effect=collect), \
+                mock.patch.object(bridge, "instructions", return_value=""), \
+                mock.patch.object(bridge.turn_record, "kill_strays"), \
+                mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
+            mail_turns.run(bridge, support.FakeTelegram(), ["local", "claude"],
+                           {"chat_id": 42, "user_id": 42, "mail": batch})
+
+        self.assertEqual(launches, [("local", "main", "luna")] * 2)
+        attempts = [e for e in events if e["type"] == "turn"]
+        self.assertEqual([(e["destination_id"], e["account"]) for e in attempts],
+                         [(first.id, None), (second.id, None)])
+        self.assertEqual(attempts[0]["trace_id"], attempts[1]["trace_id"])
+
+    def test_work_profile_handoff_uses_gateway_alias_and_preserves_return_id(self):
+        from types import SimpleNamespace
+
+        support.stub_boto3()
+        from chat import telegram_bridge as bridge
+        from ra_common import destinations
+        from tracing import tracing
+
+        target = destinations.BUILTINS[destinations.Ref("claude-alt")]
+        profile = agent_profiles.new_profile("Work Research", target, {}, {})
+        trace_id = tracing.new_trace_id()
+        state, launches, events = {"42": {}}, [], []
+        bridge.conversations.start_new(state["42"], "claude", "alt", profile_id=profile.id,
+                                       history=[{"role": "user", "text": "past work context"}])
+        state["42"]["stalled"] = {"text": "question", "trace_id": trace_id, "agent": "claude"}
+        tg = support.FakeTelegram()
+
+        def start(agent, account, session, env, *args, **kwargs):
+            launches.append((agent, account, env["RA_MODEL"]))
+            return SimpleNamespace(returncode=0)
+
+        def collect(_proc, prompt, _turn, _timeout, _kill_wait):
+            self.assertNotIn("past work context", prompt)
+            return '{"session_id":"s","text":"Reply","error":null}', "", False
+
+        with mock.patch.object(host_config, "load", return_value={"settings": {"deepseek_model_alias": "deepseek-pro"}}), \
+                mock.patch.object(bridge, "save_state"), \
+                mock.patch.object(bridge.accounts, "start_chat", side_effect=start), \
+                mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(bridge, "collect", side_effect=collect), \
+                mock.patch.object(bridge, "instructions", return_value=""), \
+                mock.patch.object(bridge.turn_record, "kill_strays"), \
+                mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)):
+            bridge.switch_agent(tg, state, "42", {"chat_id": 42, "user_id": 42, "agent": "deepseek"}, ["deepseek"])
+
+        self.assertIn(f"/new {profile.id} switches back.", tg.texts()[0])
+        self.assertNotIn("main", tg.texts()[0])
+        self.assertEqual(launches, [("deepseek", "main", "deepseek-pro")])
+        attempt, = [e for e in events if e["type"] == "turn"]
+        self.assertEqual((attempt["trace_id"], attempt["destination_id"], attempt["account"]),
+                         (trace_id, "deepseek-pro", None))
+        self.assertTrue(attempt["fallback"])
+        self.assertEqual(state["42"]["model"], "deepseek-pro")
+
     def test_saved_profiles_dispatch_concurrently_with_one_alias(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

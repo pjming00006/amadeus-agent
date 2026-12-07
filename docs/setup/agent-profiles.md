@@ -17,21 +17,25 @@ sudo ra-routes profiles propose create deepseek-pro 'DeepSeek Pro'
 sudo ra-routes profiles propose rename PROFILE_ID 'DeepSeek Pro Long'
 sudo ra-routes profiles propose settings PROFILE_ID '{"turn_timeout_seconds":90}'
 sudo ra-routes profiles propose retire PROFILE_ID
+sudo ra-routes profiles references PROFILE_ID
 ```
 
-The create command accepts a built-in ID. For a gateway provider, choose an ID with an exact alias.
+The create command accepts a built-in ID. For a gateway provider, choose an ID with an exact alias,
+such as `deepseek-pro` or `local-luna`. The legacy `local` route still follows the host's configured alias.
 Pick a different profile name freely. A name such as
 DeepSeek Pro Max has no effect on model or reasoning effort. Use `{}` with the settings command
 to clear the saved defaults. The platform applies its limits on each attempt.
 
-Retiring a profile preserves its ID for saved references and history. The CLI shows the profile and
-any route or chain entry that still refers to it. `/routes` shows active names and IDs, plus retired IDs
-that routes still use.
+Retiring a profile preserves its ID for saved references and history. The approval shows the reference
+count and a short list. Use `sudo ra-routes profiles references PROFILE_ID` for every route, task and
+conversation that still refers to it. `/routes` shows active names and IDs, plus retired IDs that routes still use.
 
 ## Select a profile
 
 After all stages ship, use `/agent` to find the profile's ID. Use `/new PROFILE_ID` to start a
-conversation with it. Parked conversations keep their selection across a rename. A retired profile
+conversation with it. A bare `/new` keeps your profile. Choosing another destination replaces it.
+A chat fallback uses its own binding and offers the original profile ID as the return command.
+Parked conversations keep their selection across a rename. A retired profile
 stays visible by ID and refuses new attempts.
 
 - **Scheduled task:** pass `--profile PROFILE_ID` to `agent-tasks create`. The Confirm card shows the
@@ -56,18 +60,20 @@ approval functions. Preserve the following integration when resolving overlaps.
 
 - **Signed routing:** keep the ordered branch's token and route formats, including pending v1
   route previews and chain commands. Use `routing_registry()` in the ordered branch's
-  `check_change` and `new_rule` for ID lookup. Keep the profile request metadata, preview and
-  replay checks in `ra-routes`. Use the registry for host status and show retired IDs in
+  `check_change` and `new_rule` for ID lookup. Keep the profile request metadata, frozen route
+  label, preview and replay checks in `ra-routes`. Use the registry for host status and show retired IDs in
   `named_profiles.route_status`.
-- **Dispatch:** call `named_profiles.plan` for scheduled work and fresh mail. Keep ordered
-  `dispatch` and pass `named_profiles.route_launch(selection)` to `run_agent` for each selected
-  candidate, including the strict path without a chain. For built-in ordered tasks, pass the
-  authorized destination so the settings stage uses its stable ID. Use each destination's own
-  binding. Keep the prepared task preferences on the trace copied to each retry.
-- **Attempts:** keep the settings stage's producer for tasks and invoke it for any named
-  destination, including restored conversations, mail, decision turns and summaries. Use
-  `task_kind == "task" or destination is not None` for target and settings resolution. Preserve
-  the ordered retry flag and the settings stage's attempt ID, provider flags and deadline.
+- **Dispatch:** use `named_profiles.plan` in the scheduled and fresh-mail entry points. Keep the
+  ordered stage's `run(..., candidates=...)` and `dispatch`. Pass `**named_profiles.route_launch(selection)`
+  to `run_agent` after preflight for each ordered candidate and on the strict route path. Handle a profile
+  retired between planning and launch as unavailable. Keep the settings stage's validated task preferences
+  on the trace copied to each retry. Use the destination's optional account for displays and failure notices.
+  Park the actual destination and model returned by dispatch.
+- **Attempts:** use the settings stage's `run_agent` and `_run_agent` in the bridge. Extend its target
+  resolution and attempt gate to `task_kind == "task" or destination is not None`. Carry the ordered
+  stage's `ordered` flag through `_run_agent` and preserve `unavailable_before_dispatch` on failed
+  preflight. Keep the local adapter's exact-alias validation, gateway readiness check and per-attempt headers.
+  Use the same producer for named conversations, mail, decision turns, summaries and chat fallback.
 - **Capabilities:** use `named_profiles.report` for a selected profile in the capability card.
   Render its name separately from provider and account. Legacy DeepSeek `personal` records
   continue to resolve to the accountless gateway binding.

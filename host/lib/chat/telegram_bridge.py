@@ -104,10 +104,10 @@ from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
-from chat.chat_turn import execute_provider, run_with_typing as run_typing
+from chat.chat_turn import switch_agent as switch_chat_agent
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
-from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake  # noqa: F401
+from chat import email_relay, gateway_budget_notice, gpu_idle_notice, gpu_wake
 import host_config  # same directory
 import idle_stop
 import job_routes
@@ -215,7 +215,7 @@ def with_now(text, chat_id=None):
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
-              task_kind=None, conv_id=None, model=None, destination=None, execution_defaults=None, ordered=False):
+              task_kind=None, conv_id=None, model=None):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
@@ -230,33 +230,43 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace.setdefault("attachments", len(images or ()))
     trace["resumed"] = bool(session)
     started = time.monotonic()
-    options = {"ordered": True} if ordered else {}
-    trace.pop("execution", None)
-    if destination is not None:
-        from chat import task_execution
-
-        account, model = task_execution.launch_target(agent, account, model, destination, True, chat_selection, RA_ROOT)
-        if refused := task_execution.begin(trace, caller, agent, account, model, RUN_TIMEOUT, destination,
-                                           execution_defaults, RA_ROOT):
-            return refused
-        options["execution"] = trace["execution"]
-    else:
-        model = chat_selection.model_env(agent, model)
+    model = chat_selection.model_env(agent, model)  # the turn event's metrics.model names the alias it ran on
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
-                                              model, **options)
+                                              model)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
-                                                        error=result[1] if outcome == "error" else None,
-                                                        execution=trace.get("execution") or None)
+                                                        error=result[1] if outcome == "error" else None)
     if turn is not None:
         turn.metrics = tracing.metrics_from_reply(out)  # context size for the idle notice (lib/chat/chat_idle.py)
     return result
 
 
-def _run_agent(*args, **kwargs):
-    return execute_provider(sys.modules[__name__], *args, **kwargs)
+def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
+               model=None):
+    """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
+    extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
+                 RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None)  # None: unset
+    down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
+    if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
+        return (None, f"{agent} error: {agent} isn't available: {down}", {"resets": None, "unavailable": down}), \
+            "error", "unavailable", ""
+    try:
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
+    except (ValueError, OSError) as e:
+        return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
+    if turn:
+        turn.started(p)
+    out, err, timed_out = collect(p, with_now(text, chat_id), turn, RUN_TIMEOUT, KILL_WAIT)
+    if turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, out
+    if timed_out:
+        return (None, f"{agent} took longer than {RUN_TIMEOUT // 60} min and was stopped.", None), "error", \
+            "timeout", out
+    result = parse_reply(agent, p.returncode, out, err)
+    return (result, *tracing.reply_outcome(out, result[2] is not None), out)
 
 
 def labeled(agent, reply, account=None):
@@ -441,7 +451,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         nonlocal conv
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": prompt, "agent": agent, "resets": limit.get("resets"), "images": images,
-                               "need": need, "brief": brief}
+                               "need": need, "brief": brief, "trace_id": trace["trace_id"]}
         else:
             chat.pop("stalled", None)  # answered: an old "Continue with" button is now stale
             if trace.get("outcome") != "error":
@@ -475,8 +485,24 @@ def commit_turn(state, key, turn, agent, account, session, what, update):
                                      save_state)
 
 
-def run_with_typing(*args, **kwargs):
-    return run_typing(run_agent, *args, **kwargs)
+def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None,
+                    model=None, **options):
+    """run_agent with a typing indicator. model: the conversation's (chat_selection.chat_model)."""
+    stop = threading.Event()
+    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
+    try:
+        extra = dict(options)
+        if images:
+            extra["images"] = images
+        if account:
+            extra["account"] = account
+        if trace:
+            extra["trace"] = trace
+        if model:
+            extra["model"] = model
+        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
+    finally:
+        stop.set()
 
 
 def no_fallback_reason(agent):
@@ -496,107 +522,18 @@ def offer_fallback(tg, msg, agent, limit, fb, account=accounts.DEFAULT):
         head = notice("⏳ Usage limit reached", ("Agent", agent), ("Resets", (limit or {}).get("resets")))
     fb, fb_account = fb
     if fb:
-        text = continue_button(fb if fb_account == account else accounts.label(fb, fb_account))
+        target = named_profiles.chat_fallback(fb, fb_account)
+        if target:
+            fb_account = target.account
+        text = continue_button(fb if fb_account in (None, account) else accounts.label(fb, fb_account))
         tg.send(msg["chat_id"], head, reply_to=msg.get("message_id"),
                 buttons=[(text, f"chat:fallback:{fb}"), (BUTTON["wait"], "chat:wait")])
         return
     tg.send(msg["chat_id"], notice(head, no_fallback_reason(agent)), reply_to=msg.get("message_id"))
 
 
-def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None):
-    """'Continue with <agent>' was tapped: new conversation with it, history as context,
-    then the message the previous agent couldn't answer. A stale button (the stalled message
-    was answered since, or /new reset the chat) changes nothing. why: chat_turn's automatic
-    handoff (the agent's model unavailable): one plain line with the reason instead of the notice."""
-    turn = turn or Turn(key)
-    trace_id = trace_id or tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id()
-
-    def record(outcome, reason=None):
-        tracing.write_action("bridge", "bridge.fallback", outcome, reason, trace_id, automatic=bool(why))
-
-    chat_id, agent = msg["chat_id"], msg.get("agent") or ""
-    if agent not in agents:
-        record("refused", "agent_unavailable")
-        tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), ("Chat agents", ", ".join(agents))))
-        return
-    with turn.lock:
-        if turn.aborted or older_than_new(state, key, turn):
-            record("refused", "superseded")
-            return
-        old = state.get(key) or {}
-        stalled, current = old.get("stalled"), old.get("agent") or default_agent()
-        old_account = chat_account(old)
-        old_model = chat_selection.chat_model(old, current)
-        account = accounts.pick(agent, old_account)
-        need = (stalled or {}).get("need")
-        refused = need if need and need not in agent_features(agent) else None  # its file is unreadable there
-        if stalled and not refused:
-            prev = stalled.get("agent") or old.get("agent") or default_agent()
-            # History goes only to the same kind of account it was written on (main vs alt).
-            same = account == old_account
-            history = list(old.get("history") or []) if same else []
-            summary = old.get("previous_summary") if same else None
-            last = stalled.get("text")
-            # The limited conversation is parked (reachable by reply); the new one keeps its title.
-            conversations.start_new(state.setdefault(key, {}), agent, account, title=old.get("title"),
-                                    history=list(history), **({"previous_summary": summary} if summary else {}))
-            save_state(state)
-    if refused:
-        record("refused", "unsupported_attachment")
-        tg.send(chat_id, notice("❌ Not switched", ("Agent", agent),
-                                f"{agent} can't read {refused}, so it can't answer that file.",
-                                f"Still chatting with {current}; the file stays in ~/files."))
-        return
-    if not stalled:
-        record("refused", "nothing_waiting")
-        tg.send(chat_id, notice("⚠️ Button out of date", "Nothing is waiting for an answer.",
-                                f"Still chatting with {current}; /new <agent> switches."))
-        return
-    resets = stalled.get("resets")
-    back = f"{prev} resets {resets}. " if resets else ""
-    # The chat now runs on `account`, so going back names the old one too (else /new prev
-    # would keep the fallback's account).
-    back_cmd = chat_selection.new_text(prev, old_account if old_account != account else None, old_model)
-    moved = None if same else f"{agent} has no {old_account} account, so this runs on {account}."
-    if turn.aborted:  # a /new came in since: don't announce a switch it already undid
-        record("refused", "superseded")
-        return
-    record("ok")
-    if why:
-        tg.send(chat_id, " ".join(filter(None, (f"{why}, so {agent} answers this.", moved,
-                                                f"{back_cmd} switches back."))))
-    else:
-        tg.send(chat_id, notice("🔀 Switched agent", ("Agent", accounts.label(agent, account)),
-                                ("Context", f"the last {len(history)} messages"), moved,
-                                f"{back}{back_cmd} switches back."))
-    images = stalled.get("images") or []
-    trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
-             "attachments": 1 if stalled.get("need") or images else 0}
-    turn.conv_id = (state.get(key) or {}).get("conv_id")
-    prompt = with_summary(handoff_prompt(prev, history, last), summary)
-    session, reply, limit = run_with_typing(tg, agent, None, prompt, msg, turn, images, account, trace)
-    conv = None
-
-    def update(chat):
-        nonlocal conv
-        if limit is not None:
-            if last:
-                chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
-        else:
-            if trace.get("outcome") != "error":
-                chat.pop("previous_summary", None)
-            if last:
-                remember(chat, "user", stalled.get("brief") or last)
-            remember(chat, "assistant", reply, agent)
-        conv = conversations.record(chat, default_agent(), last, chat_idle.context_of(turn.metrics)
-                                    if limit is None else None)
-    if not commit_turn(state, key, turn, agent, account, session, "handoff", update):
-        return
-    parts = []
-    ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True, sent=parts)
-    conversations.save_reply(state, key, turn.lock, save_state, conv, ids or [], reply, parts if limit is None else None)
-    if limit is None and trace.get("outcome") != "error":
-        chat_idle.nudge(tg, state, key, turn, save_state, chat_id, conv, trace["trace_id"])
+def switch_agent(*args, **kwargs):
+    return switch_chat_agent(sys.modules[__name__], *args, **kwargs)
 
 
 def older_than_new(state, key, turn):

@@ -568,6 +568,9 @@ def run(tb, tg, agents, msg, state=None, lock=None):
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})")
     agent, account = sel.agent, sel.account
+    if getattr(sel, "ordered", False):
+        return unattended_turn.run(tb, tg, agents, msg, r, label(batch), prompt(batch), agent, account, trace, t,
+                                   kind, state, lock, candidates=candidates)
     why = job_routes.problem(sel, agents)
     if why:
         job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=t["id"])

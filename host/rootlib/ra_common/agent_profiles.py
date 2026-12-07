@@ -11,6 +11,10 @@ from ra_common.text import hidden_char
 
 PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
 ALIAS = re.compile(r"[A-Za-z0-9_.-]{1,96}")
+LOCAL_CHAT_MODELS = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]+)"[ 	]*$', re.M)
+# IDs are shared with the capability catalog. The adapter owns the alias for each model word.
+LOCAL_DESTINATION_IDS = {"qwen": "local-qwen", "luna": "local-luna",
+                         "flash": "local-deepseek-flash", "pro": "local-deepseek-pro"}
 FILENAME = "profiles.json"
 MAX_PROFILES = 256  # Includes retired IDs, which must never be recycled.
 MAX_FILE = 256 * 1024
@@ -118,9 +122,21 @@ def save(directory, profiles):
     files.write_private(os.path.join(directory, FILENAME), json.dumps(data, ensure_ascii=False), mode=0o644)
 
 
-def registry(profiles, destinations):
-    """Extend the routing registry without changing built-in tuple matching."""
+def builtins(destinations, local_provider):
+    """Extend the shared catalog with the local adapter's declared exact aliases."""
     result = dict(destinations.BUILTINS)
+    models = LOCAL_CHAT_MODELS.search(local_provider or "")
+    for word in models[1].split() if models else ():
+        model, sep, alias = word.partition("=")
+        if sep and model in LOCAL_DESTINATION_IDS and ALIAS.fullmatch(alias):
+            ref = destinations.Ref(LOCAL_DESTINATION_IDS[model])
+            result.setdefault(ref, destinations.Destination(ref, "local", None, alias, f"local · {alias}"))
+    return result
+
+
+def registry(profiles, destinations, local_provider=None):
+    """Extend the routing registry without changing built-in tuple matching."""
+    result = builtins(destinations, local_provider)
     for profile in profiles.values():
         if not profile.retired:
             ref = destinations.Ref(profile.id)

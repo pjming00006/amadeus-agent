@@ -54,7 +54,8 @@ class SelectionTest(ConfigMixin, unittest.TestCase):
 
     def test_models_come_from_provider_sh(self):
         self.assertEqual(cs.models_of("deepseek"), {"flash": FLASH, "pro": PRO})
-        for agent in ("claude", "codex", "local", "nope", "../x"):
+        self.assertEqual(cs.models_of("local"), {"qwen": "local-qwen", "luna": "luna", "flash": FLASH, "pro": PRO})
+        for agent in ("claude", "codex", "nope", "../x"):
             self.assertEqual(cs.models_of(agent), {}, agent)
 
     def test_deepseek_declarations_match_its_aliases(self):
@@ -88,6 +89,7 @@ class SelectionTest(ConfigMixin, unittest.TestCase):
         self.assertEqual(cs.default_model("deepseek", cfg={"settings": {"deepseek_model_alias": PRO}}), PRO)
         self.assertEqual(cs.default_model("deepseek", cfg={"settings": {"deepseek_model_alias": "luna"}}), "luna")
         self.assertIsNone(cs.default_model("claude", cfg={}))
+        self.assertIsNone(cs.default_model("local", cfg={"settings": {"local_model_alias": "luna"}}))
 
     def test_choose_model(self):
         chat = {"agent": "deepseek", "model": PRO}
@@ -215,6 +217,25 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new")
         self.assertEqual(self.state["1"]["model"], PRO)
         self.assertIn("Model: deepseek-pro", self.notices()[-1])
+
+    def test_new_keeps_profile_until_an_explicit_destination(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        self.bridge.owner = USER
+        profile_id = "p-" + "1" * 24
+        profile = SimpleNamespace(id=profile_id, name="Research")
+        target = SimpleNamespace(agent="deepseek", account=None, binding="main", alias=PRO)
+        with mock.patch.object(tb.named_profiles, "selected", return_value=(profile, target)), \
+                mock.patch.object(tb.accounts, "logged_in", return_value=True):
+            self.dispatch(f"/new {profile_id}")
+            self.dispatch("/new")
+            self.assertEqual(self.state["1"]["profile_id"], profile_id)
+            self.assertIn("Profile: Research", self.notices()[-1])
+            self.assertNotIn("main", self.notices()[-1])
+            self.dispatch("/new deepseek pro")
+        self.assertNotIn("profile_id", self.state["1"])
+        self.assertEqual(self.state["1"]["model"], PRO)
 
     def test_two_chats_use_two_models_at_once(self):
         self.dispatch("/new deepseek pro", chat=1)

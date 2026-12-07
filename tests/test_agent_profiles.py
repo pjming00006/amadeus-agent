@@ -1,6 +1,7 @@
 """Exercise named profiles through the existing signed routing approval path."""
 
 from collections import namedtuple
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -110,6 +111,47 @@ class AgentProfilesTest(routing.RaRoutesBase):
             self.assertIn("Profile not changed", out["text"])
             self.assertIn("Ask for a new preview", out["text"])
             self.assertFalse(self.rt.load_profiles()[id_].retired)
+
+    def test_large_retirement_preview_shows_count_and_rechecks_hidden_references(self):
+        id_ = self.set_profile("create", "deepseek-pro", "🤖" * 60)
+        refs = [f"Conversation {i:08x}" for i in range(800)]
+        with mock.patch.object(self.rt, "saved_profile_references", return_value=refs):
+            self.assertEqual(self.run_it("profiles", "propose", "retire", id_)[0], 0)
+            preview = self.shown[-1]["text"]
+            self.assertLessEqual(len(preview.encode("utf-16-le")) // 2, 4096)
+            self.assertIn("References: 800", preview)
+            self.assertNotIn(refs[-1], preview)
+            self.assertIn(refs[-1], self.run_it("profiles", "references", id_)[1])
+            [tap] = self.tap()
+            refs[-1] = "Conversation ffffffff"
+            self.assertEqual(self.apply(tap["routes_approval"])[0], 3)
+            self.assertFalse(self.rt.load_profiles()[id_].retired)
+            self.assertEqual(self.set_profile("retire", id_), id_)
+
+    def test_route_proposal_acknowledges_the_profile_and_its_binding(self):
+        if find_spec("ra_common.destinations"):
+            from ra_common import destinations
+        else:
+            destinations = DESTINATIONS
+        for builtin, expected in (("deepseek-pro", "Research · "), ("claude-alt", "Research (claude · alt) · ")):
+            id_ = self.set_profile("create", builtin, "Research")
+            with mock.patch.object(self.rt, "routing_registry",
+                                   side_effect=lambda: agent_profiles.registry(self.rt.load_profiles(), destinations)):
+                code, out, err = self.run_it("propose", "task", id_)
+                self.assertEqual(code, 0, err)
+                self.assertIn(expected + id_, out)
+                self.assertIn(expected + id_, self.shown[-1]["text"])
+                self.assertNotIn("main", out)
+                [tap] = self.tap("d")
+                self.assertEqual(self.apply(tap["routes_approval"])[0], 0)
+
+    def test_profile_creation_supports_declared_local_aliases(self):
+        with mock.patch.object(self.rt, "provider_text", return_value='CHAT_MODELS="qwen=local-qwen pro=deepseek-pro"'):
+            id_ = self.set_profile("create", "local-deepseek-pro", "Research")
+        target = self.rt.load_profiles()[id_]
+        self.assertEqual((target.agent, target.account, target.alias), ("local", None, "deepseek-pro"))
+        changed = agent_profiles.builtins(DESTINATIONS, 'CHAT_MODELS="pro=deepseek-pro-v2"')
+        self.assertEqual(changed[Ref("local-deepseek-pro")].alias, "deepseek-pro-v2")
 
     def test_invalid_names_bindings_and_files(self):
         for ref, name, settings in (("deepseek-alt", "Pro", "{}"), ("deepseek-pro", "New\nName", "{}"),
