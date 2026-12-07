@@ -85,22 +85,45 @@ two jobs plus two chat turns, hence the memory gate below.
 
 - **Declare.** `agent-dev start --scope GLOB` (repeatable) -> `job["scope"]`, a list of globs relative to the
   repo root, signed by root with the rest of the record (`ra-turn sign job` signs every field but `status`).
-  No `--scope` = `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
+  A continuation with no `--scope` uses its PR's held lease. An explicit scope adds to the held files.
+  Without a declared or held scope, the job uses `**`, the whole repo. Sync jobs (`pr_sync.queue_sync`) get the PR's changed files
   (`git diff --name-only origin/<base>...origin/<branch>`, with `*`, `?`, `[` escaped so each name matches
   only itself, as in a widened lease; none known = the whole repo). Leases are keyed by
   repo: jobs in different repos never overlap.
 - **Globs.** `*`, `?`, `[...]` within a segment, `**` for any number of segments; a plain path also covers what's
   under it. Overlap (`globs_overlap`) is conservative: two wildcard segments overlap unless their literal
   prefixes or suffixes differ, so "unsure" counts as overlap. A wrong guess costs waiting, never a conflict.
-- **Schedule** (`schedule`, every 5 s in `main()`). Queue order stays: sync jobs first, then oldest first. A queued
-  job may start when (a) fewer than the limit run, (b) no running job of the same repo has a lease overlapping its
-  scope, (c) if another job already runs, MemAvailable is at least `agent_settings.dev_jobs_min_free_mb` (default
-  1200 MB; UNVERIFIED, measure two real jobs and adjust), read at least 60 s after the last start so the first job's
-  sessions show in it. One start per pass. A job that can't start doesn't block a later one that can, and keeps
-  its place: it is the first one tried on every pass. The worker marks a started job `running` with
-  `job["lease"]` (its scope) before its thread starts, so the next pass already sees the lease.
-- **Enforce** (`LeaseSteps.lease_check`, in the Runner): before the first push, before every fix round's push and at
-  every sync (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. Files inside the
+- **Schedule** (`schedule`, every 5 s in `main()`). A queued job needs a slot, a scope free of overlapping
+  running or held leases, and merged PRs for its `--after` dependencies. A second running job also needs
+  `agent_settings.dev_jobs_min_free_mb` free (default 1200 MB), measured at least 60 s after the last start.
+  One job starts per pass. A waiting job keeps its place while eligible jobs behind it can start.
+- **Hold.** If a job ends with findings left, needs attention, or fails with a PR, its PR holds the full
+  lease, including any files added while the job ran. Held leases use no running slot. A continuation or
+  sync of that PR inherits the lease when it starts. Full-review approval releases it. A merge-only approval
+  leaves the hold in place. A cancelled continuation
+  leaves the previous hold in place. Merge and close also release the lease. The owner can tap **Release**
+  on the result notice or under `/job ID`.
+- **Dependencies.** Repeat `--after JOB_ID` for jobs whose PRs must merge. IDs are checked when queued and
+  stored in the root-signed record. An approved but open PR still blocks. If a prerequisite is cancelled or
+  its PR closes without merging, the job stays queued and shows `Blocked`, even if the PR later merges.
+  The owner can cancel it or tap
+  **Release** under `/job ID` to waive its dependencies. Releasing a PR's lease leaves merge dependencies
+  in effect.
+- **PR state.** The existing GitHub webhook and bridge-start rescans look up the PRs needed by the queue.
+  Queuing with `--after` also checks PRs that could have already merged or closed. Observed PR status and owner
+  releases are stored separately from the signed job records. The bridge records each verified unmerged closure
+  before acknowledging its queue message. Startup scans also check open PRs for closures missed while the
+  bridge was offline. A recovered closure releases leases held at closure and blocks dependents queued
+  before the PR reopened. Scans check history before recording a merge or clearing a cached closure.
+  A failed lookup leaves the gate in place.
+- **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
+  (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. A job that reaches a
+  held PR's files saves its worktree, next step and the execution time it had left when it began waiting,
+  then removes its active marker.
+  A continuation or sync for that PR can use its slot. Once the hold clears and a slot is free, the
+  worker resumes the saved step, including after a restart. Only the worker can ask `ra-turn` to
+  record or consume the digest of a checkpoint for a job that already passed its root check.
+  A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
   (job log + event). Outside and held by another running job: the job pauses after the current step
   (`job["waiting"]` = {for, reason, since}; status stays `running`, the card shows ⏸️ and "Paused: …"; the worktree
@@ -112,27 +135,27 @@ two jobs plus two chat turns, hence the memory gate below.
   other's files can't both decide to wait.
 - **Early check** (`early_conflicts`, every 10 min while two or more jobs run): `git merge-tree` of each pair of
   running same-repo branches; a real textual conflict asks the younger job to pause at its next check
-  (in-process `PAUSES`), until the older one ends.
+  (in-process `PAUSES`). A job parked for a PR is skipped, including when the runner handles an earlier pause request.
 - **Plumbing.** One marker per running job, `jobs/active/<id>` (written by `claim`, removed when `run_job` ends;
-  the startup sweep clears them): agentctl's idle check and deploy, `ra-sleep` (names only, never the contents)
+  or parks for a PR; the startup sweep clears stale markers): agentctl's idle check and deploy, `ra-sleep` (names only, never the contents)
   and `/host` count any of them, plus the single `jobs/ACTIVE` of a worker from before this change, so a deploy
   during such a worker's job doesn't restart it mid-job. After a deploy the worker starts no new job and exits
   once no job runs (`code_hash`). Cancel (`<id>.cancel`), salvage, failure investigation and cleanup were already
   per job. Git commands that write a clone's shared `.git` (`fetch`, `worktree`, `branch`, `push`, `gc`, `prune`,
   `pack-refs`) run under `flock /tmp/ra-git-<repo>.lock`, the lock chat agents take too, so two jobs never race
   on the same `.git`.
-- **Visibility.** `agent-dev list` / `/jobs`: running jobs with `Lease: …` (short) and `Paused: waits for <id>: …`;
+- **Visibility.** `agent-dev list`, `agent-dev show`, `/jobs` and `/job` show running jobs with `Lease: …` (short) and `Paused: waits for <id>: …`;
   queued jobs with `Scope: …` (when declared) and `Waits: lease overlap with <id> in <repo>`, `Waits: memory (…)`
-  or `Waits: N jobs running (limit N)`, recomputed from the job records and `/proc/meminfo` (a queued record is
-  never edited: its signature covers it). `agent-dev start` prints the same reason. `/host` marks paused jobs.
+  or `Waits: N jobs running (limit N)`. PR gates show `Waits: #193 not merged (held lease)`,
+  `Waits: after io3858 (#193 not merged)` or `Blocked: io3858 cancelled`. `agent-dev start` prints the same reason. `/host` marks paused jobs.
 - **Trace events** (`dev_job.lease`, metadata only: counts, job ids, reason codes, never globs or file names):
   `grant` (job starts: `globs`, `whole`), `widen` (`files`, `globs`, `stage` push/sync), `pause` (`holder`, `cause`
   held/early_conflict), `resume` (`holder`, `waited_ms`), `overlap` (took files held by a job that waits for it),
-  `early_conflict` (the early check asked a job to pause: `holder`, `files` count).
+  `early_conflict` (the early check asked a job to pause: `holder`, `files` count), `hold` and `release`
+  (PR number and release trigger). The wake bot records Release taps in the activity log.
 
-Queue order (`dev_jobs.queue_order`): sync jobs (`job["sync"]`, from the conflicts card's Sync tap) before every other
-queued job, then the rest; oldest first within each. A running job is never interrupted. `/jobs` lists the queue in
-that order and marks queued sync jobs `priority`. The per-job markers keep idle auto-stop off and hold back the
+Queue order (`dev_jobs.queue_order`) is sync jobs, continuations, then new jobs, oldest first within each group.
+A running job is never interrupted. `/jobs` lists the queue in that order and marks syncs and continuations `priority`. The per-job markers keep idle auto-stop off and hold back the
 worker's restart on deploy ([what restarts](shipping.md#6-shipping-changes)).
 
 GitHub identity per job: if the App secrets are in SSM, the worker signs an RS256 JWT with the App key
@@ -257,7 +280,8 @@ flowchart LR
   `ready_for_review`, `closed`, `synchronize` or `converted_to_draft` on a same-repo `agent/*` branch; `ping`
   answers `pong`; the rest gets 202 and is dropped. The rescan goes on the chat queue with `DelaySeconds=20`, and
   the same repo's next events within 20 s are dropped as `coalesced` (the delayed message hasn't been read, so its
-  scan sees them). `send_to_bridge`, never `queue_for_bridge`: the host isn't woken; a message waits in SQS up to
+  scan sees them). A verified unmerged closure goes straight to the queue with its PR number and closure time.
+  The host isn't woken. A message waits in SQS up to
   a day. Every request is one `github webhook` [activity](activity-log.md#activity-log) event; refusals carry a fixed reason
   code and are capped at 20 records an hour per execution environment (the rest only in CloudWatch). Only
   allowlisted repo names, known event names and the delivery GUID are recorded.
@@ -446,16 +470,16 @@ record:
     (`tasks.verify_signed`) acts on create/followup/move only with a valid, unexpired signature whose nonce no
     task carries yet, and takes the origin from it. `list`, `chats`, `cancel` and `chat_gone` stay unsigned.
   - `sudo ra-turn sign job` (`dev_jobs.queue_job`: `agent-dev start`, the bridge's Retry and Sync taps):
-    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v1`). Before the runner
+    refused in a `jobfail` turn; a stamp over the whole new job record (`ra-dev-job/v2`). Before the runner
     starts a job it runs `sudo ra-turn check job`, accepted only from `remote-agent-jobs.service`'s cgroup: a
-    valid stamp, unchanged record (except `status`), at most 14 days old, and an id root hasn't checked before
-    (root-only `/srv/agent/secrets/dev-jobs-checked.json`), so a finished job set back to `queued` doesn't run
-    again. A job that fails the check is marked failed with `not run: …` and the owner is told; no
-    investigation turn. `sign job` also keeps root's own copy of the signed record
-    (`/srv/agent/secrets/dev-jobs-signed/<id>.json`, root 0600, pruned after 15 days) for Retry.
+    valid stamp, unchanged record (except `status`), and an ID root hasn't checked before. New stamps remain
+    valid through long queue waits. Legacy v1 stamps still expire after 14 days. Root keeps checked IDs in
+    `/srv/agent/secrets/dev-jobs-checked.json` so each job runs once. A job that fails the check is marked
+    failed with `not run: …` and the owner is told. `sign job` and `check job` keep root's own copy of the
+    signed record for Retry (`/srv/agent/secrets/dev-jobs-signed/<id>.json`, root 0600, pruned after 15 days).
   - `sudo ra-turn verify job` (the bridge's Retry tap only: the sudo caller must be the bridge's `MainPID`):
     root's copy of the failed job, when the record's task, repo, title, agent, account, chat, origin and
-    `continues` are still what root signed; else refused (trace reason `unsigned`). Check only: the job's
+    `continues` and `after` are still what root signed; else refused (trace reason `unsigned`). Check only: the job's
     run-once id isn't touched.
   Every begin/sign/check/verify writes a root action event (`ra-turn`,
   `turn.begin|sign_task|sign_job|check_job|verify_job`, kind, the action and the job id only when they are a

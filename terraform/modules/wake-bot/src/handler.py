@@ -340,6 +340,7 @@ def callback_handler(module, name, with_headers=True):
 # it records its own activity events.
 CALLBACKS = {
     "chat": (callback_handler(None, "handle_chat_callback", False), "chat"),
+    "joblease": (callback_handler(None, "handle_job_release_callback", False), "job"),
     "gcard": (callback_handler(None, "handle_group_card_callback", False), "chat"),
     "todo": (callback_handler(None, "handle_todo_callback", False), "chat"),
     "deploy": (callback_handler("deploy", "handle_callback", False), "deploy"),
@@ -1133,6 +1134,45 @@ def chat_button_ok(msg, data, verb, arg):
                 "idlesummary": BUTTON["new_summary"],
                 "capabilities": BUTTON["capabilities"], "retry": BUTTON["retry"], "syncignore": BUTTON["ignore"]}[verb].__eq__
     return title_ok and all(isinstance(x, str) and want(x) for x in labels)
+
+
+JOB_RELEASE_DATA = re.compile(r"joblease:(lease|after):([a-z0-9]{6})")
+
+
+def handle_job_release_callback(cq):
+    user_id, msg, chat_id = callback_parts(cq)
+    data = cq.get("data") or ""
+    match = JOB_RELEASE_DATA.fullmatch(data)
+    kind, jid = match.groups() if match else (None, None)
+    action = "release_dependencies" if kind == "after" else "release_lease"
+    actor = who(user_id)
+    subject = "Release job dependencies" if kind == "after" else "Release PR lease"
+    if user_id not in ALLOWED_USER_IDS or not match or not chat_id:
+        activity.record("job", action, "refused", jid, actor, subject, {"reason": "not_allowed"})
+        return answer_ok(cq, "Not allowed.")
+    import email_approval
+    labels = email_approval.tapped_labels(msg, data)
+    first = (msg.get("text") or "").split("\n", 1)[0]
+    titles = ({f"🛠 Job {jid} dependencies"} if kind == "after" else
+              {f"⚠️ Job {jid} {status}" for status in ("done with findings", "needs attention")}
+              | {f"❌ Job {jid} failed", f"🛠 Job {jid} lease"})
+    if first not in titles or not labels or any(label != BUTTON["release"] for label in labels):
+        activity.record("job", action, "refused", jid, actor, subject, {"reason": "wrong_card"})
+        return answer_ok(cq, NOT_OWN_CARD)
+    trace_id = activity.new_trace_id()
+    details = {"trace_id": trace_id}
+    if not CHAT_QUEUE_URL:
+        activity.record("job", action, "failed", jid, actor, subject, dict(details, reason="not_setup"))
+        return answer_ok(cq, "Telegram chat isn't set up.")
+    try:
+        note = queue_for_bridge(chat_body(chat_id, user_id, msg, "", command="release_job",
+                                         token=jid, release_kind=kind, trace_id=trace_id))
+    except Exception:  # noqa: BLE001
+        activity.record("job", action, "failed", jid, actor, subject, dict(details, reason="dispatch_failed"))
+        return answer_ok(cq, "❌ Release request failed. Try again.")
+    activity.record("job", action, "started", jid, actor, subject, details)
+    answer_callback(cq, "Release requested")
+    return append_result(chat_id, msg, "⏳ Release requested" + (f"\n{note}" if note else ""))
 
 
 SYNC_DATA = re.compile(r"chat:sync:([0-9a-f]{8}):([0-9]{1,6}|all)|chat:syncignore:([0-9a-f]{8})")

@@ -17,7 +17,8 @@ docs/ARCHITECTURE.md "Read-only turns".
 """
 
 import fcntl
-from contextlib import ExitStack, contextmanager
+import time
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from chat import dev_chat
 from chat.telegram_format import notice
@@ -33,8 +34,10 @@ def _dj():
 
 @contextmanager
 def job_claim_lock():
-    """Serialize queue cancellation with the worker's claim across processes."""
-    with (_dj().JOBS_DIR / ".claim.lock").open("a") as lock:
+    """Serialize worker claims, queue cancellation and PR gate changes across processes."""
+    directory = _dj().JOBS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".claim.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -54,11 +57,26 @@ def ensure_job_trace(job):
 
 
 def finish_job(job, status, outcome, reason=None, **updates):
+    from devjobs import dev_job_gates as gates
     ensure_job_trace(job)
     dj = _dj()
     job.update(status=status, finished=dj.now_iso(), **updates)
-    dj.save_job(job)
-    job_action(job, "state", outcome, reason, status=status)
+    key = gates.pr_key(job)
+    changes_lease = key and (gates.unresolved(job) or gates.full_approval(job))
+    with job_claim_lock() if changes_lease else nullcontext():
+        state, previous = {}, None
+        if changes_lease:
+            job["lease_decided_at"] = time.time_ns()
+            state = gates.load()
+            previous = next((holder for holder in gates.held_leases(dj.list_jobs(), state)
+                             if gates.pr_key(holder) == key), None)
+        dj.save_job(job)
+        job_action(job, "state", outcome, reason, status=status)
+        if changes_lease and gates.unresolved(job) and gates.pr_status(state, key) not in ("closed", "merged"):
+            job_action(job, "lease", "ok", "hold", pr=key[1], globs=len(dj.leases.lease_of(job)))
+        elif previous and gates.full_approval(job):
+            job_action(previous, "lease", "ok", "release", pr=key[1], trigger="approved",
+                       origin_trace_id=job["trace_id"])
 
 
 def _elapsed_ms(job, start, end):
@@ -131,11 +149,11 @@ def _cancel_job(job):
     return f"🚫 Job {job_id} stopping\nIt stops after the current step.", "ok", "stop_requested"
 
 
-def claim(job):
+def claim(job, locked=False):
     """Mark a job running with its lease (its scope) and marker; main() does it before the job's thread starts,
     so the next scheduling pass already sees the lease. Idempotent."""
     dj = _dj()
-    with job_claim_lock():
+    with nullcontext() if locked else job_claim_lock():
         starting = job.get("status") != "running"
         if starting:
             try:
@@ -144,7 +162,9 @@ def claim(job):
                 saved = job
             if saved["status"] == "cancelled":
                 return False  # cancellation already wrote the terminal event
-            job.update(status="running", started=dj.now_iso())
+            from devjobs import dev_job_gates as gates
+            held = gates.held_leases(dj.list_jobs(), gates.load())
+            job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
         ensure_job_trace(job)
         job.setdefault("lease", dj.leases.scope_of(job))
         dj.save_job(job)
@@ -168,13 +188,14 @@ def queue_job(job, trace_id=None):
         raise ValueError(f"the job wasn't queued: root didn't sign it ({problem})")
     job["signed"] = stamp
     try:
-        _dj().save_job(job)
+        with job_claim_lock() if job.get("after") else nullcontext():
+            _dj().save_job(job)
     except OSError:
         job_action(job, "queue", "error", "queue_write_failed", origin_trace_id=origin)
         raise
 
 
-def root_checked(job, tg, default_chat):
+def root_checked(job, tg, default_chat, locked=False):
     """True when root let the job run. On failure, mark a still-queued job failed and tell the owner.
     No investigation turn runs for a job that never started."""
     tid = tracing.valid_trace_id(job.get("trace_id"))
@@ -187,7 +208,7 @@ def root_checked(job, tg, default_chat):
                          "root_refused" if refused else "root_unavailable", tid, job_id=jid)
     if jid == "other":
         return False
-    with job_claim_lock():
+    with nullcontext() if locked else job_claim_lock():
         try:
             saved = dj.load_job(jid)
         except FileNotFoundError:

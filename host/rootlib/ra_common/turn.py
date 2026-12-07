@@ -174,9 +174,13 @@ def sudo_caller(pid=None, proc=None):
 
 def bridge_main_pid(run=None):
     """The chat bridge unit's MainPID from systemd (0 when it isn't running or systemd can't say)."""
+    return unit_main_pid(BRIDGE_UNIT, run)
+
+
+def unit_main_pid(unit, run=None):
     import subprocess
     try:
-        out = (run or subprocess.run)(["systemctl", "show", "-p", "MainPID", "--value", BRIDGE_UNIT],
+        out = (run or subprocess.run)(["systemctl", "show", "-p", "MainPID", "--value", unit],
                                       capture_output=True, text=True, timeout=10).stdout
         return int(out.strip() or 0)
     except (OSError, ValueError, subprocess.SubprocessError):

@@ -23,6 +23,7 @@ from unittest import mock
 import support
 
 support.stub_boto3()
+from devjobs import dev_job_cards, dev_job_gates, dev_job_worker, pr_sync  # noqa: E402
 from devjobs import dev_job_leases as leases  # noqa: E402
 from devjobs import dev_jobs  # noqa: E402
 from tracing import turn_record  # noqa: E402
@@ -516,6 +517,27 @@ class WorkerTest(JobsDirTest):
             self.assertNotIn("waiting", saved)
         self.assertEqual(dev_jobs.active_ids(), [])
 
+    def test_worker_draining_for_deploy_can_exit_while_a_job_is_parked(self):
+        dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"]))
+        dev_jobs.save_job(job("park01", scope=["docs/**"]))
+
+        def steps(n, threads):
+            if n > 1:
+                raise Stop
+            thread = threads["park01"]
+            thread.job["waiting"] = {"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}}
+            thread.job["checkpoint"] = {"step": ["initial"]}
+            dev_jobs.save_job(thread.job)
+            leases.unmark_active(dev_jobs.JOBS_DIR, "park01")
+            thread.done = True
+            dev_jobs.save_job(job("cont01", continues={"pr": 193}))
+
+        result, threads = self.run_main(steps, hashes=["old", "new"])
+        self.assertEqual(result, 0)
+        self.assertIn("checkpoint", dev_jobs.load_job("park01"))
+        self.assertNotIn("cont01", threads)
+        self.assertFalse(dev_jobs.active_ids())
+
 
 class RunJobLeaseTest(JobsDirTest):
     def test_claim_sets_lease_marker_and_grant_event(self):
@@ -547,6 +569,270 @@ class RunJobLeaseTest(JobsDirTest):
         self.assertTrue(done.is_set())
 
 
+class PRGateTest(JobsDirTest):
+    def startable(self):
+        return dev_jobs.startable(dev_jobs.list_jobs(), mem_mb=4000, limit=3)
+
+    def findings_left(self, jid="hold01"):
+        holder = job(jid, pr_number=193, branch="agent/change", scope=["src/**"], round=3)
+        tg = support.FakeTelegram()
+        review = {"summary": "Findings remain.", "findings": []}
+        with mock.patch.object(dev_jobs.Runner, "run", return_value=("changes", review)), \
+                mock.patch.object(dev_jobs, "remove_checkouts"), mock.patch.object(dev_jobs.dev_chat, "send") as send:
+            dev_jobs.run_job(holder, tg, 42)
+        self.assertEqual(send.call_args.kwargs["buttons"], [("Release", f"joblease:lease:{jid}")])
+        return dev_jobs.load_job(jid)
+
+    def test_findings_hold_until_github_merge_or_close(self):
+        for index, (merged, reason) in enumerate(((True, "merged"), (False, "closed")), 1):
+            with self.subTest(reason=reason):
+                holder = self.findings_left(f"hold0{index}")
+                dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+                dev_jobs.save_job(job("free01", scope=["docs/**"]))
+                self.assertEqual(ids(self.startable()[0]), ["free01"])
+                self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.jobs_summary())
+                self.assertIn("Waits: #193 not merged (held lease)", dev_jobs.describe(dev_jobs.load_job("next01")))
+                gh = mock.Mock(unmerged_closure_windows=mock.Mock(return_value=[]))
+                gh.get_pr.return_value = {"state": "closed", "merged": merged}
+                pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+                self.assertEqual(set(ids(self.startable()[0])), {"free01", "next01"})
+                events = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
+                self.assertEqual([e["reason"] for e in events], ["grant", "hold", "release"])
+                self.assertEqual(events[-1]["meta"]["trigger"], reason)
+                # Use a fresh PR status store for the independent close case.
+                dev_job_gates._path().unlink()
+                dev_jobs.job_path(holder["id"]).unlink()
+
+    def test_merge_only_approval_keeps_full_review_hold(self):
+        holder = self.findings_left()
+        sync = job("sync01", "running", sync=True, pr_number=193, lease=["src/**"])
+        dev_jobs.finish_job(sync, "done", "ok", verdict="approve")
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        self.assertEqual(self.startable()[1]["next01"], "#193 not merged (held lease)")
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load()), [holder])
+        self.assertFalse(any(e["reason"] == "release" and e["trace_id"] == holder["trace_id"] for e in lease_events()))
+
+    def test_held_pr_blocks_widening_and_its_continuation_can_take_the_slot(self):
+        for initially_running in (False, True):
+            with self.subTest(initially_running=initially_running):
+                holder = job("hold01", "running" if initially_running else "done", pr_number=193,
+                             verdict="changes", lease=["src/**"])
+                resolver = job("cont01", continues={"pr": 193})
+                other = job("next01", repo="other")
+                store = {holder["id"]: holder}
+                runner = FakeLeaseRunner(job("run001", "running", lease=["docs/**"]), store, ["src/x.py"])
+                steps = []
+
+                def sleep(_):
+                    steps.append(runner.job["waiting"].copy())
+                    self.assertEqual(runner.job["lease"], ["docs/**"])
+                    if holder["status"] == "running":
+                        holder["status"] = "done"
+                    elif resolver["id"] in store:
+                        self.assertEqual(store[resolver["id"]]["status"], "running")
+                        store[resolver["id"]]["status"] = "done"
+                    else:
+                        start, _ = dev_jobs.startable([*store.values(), other, resolver], mem_mb=4000, limit=1)
+                        self.assertEqual(ids(start), ["cont01"])
+                        store[resolver["id"]] = dict(resolver, status="running")
+                        holder["verdict"] = "approve"
+
+                with mock.patch.object(leases.time, "sleep", sleep):
+                    self.assertTrue(runner.lease_check("push"))
+                self.assertEqual(steps[-1]["pr"]["pr_number"], 193)
+                self.assertEqual(runner.job["lease"], ["docs/**", "src/x.py"])
+                self.assertEqual(runner.told, ["paused", "resumed"])
+
+    def test_widening_into_a_parked_lease_waits_on_its_pr(self):
+        holder = job("hold01", "done", pr_number=193, verdict="changes", lease=["src/**"])
+        parked = job("park01", "running", lease=["docs/**"], checkpoint={"step": ["initial"]},
+                     waiting={"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}})
+        runner = FakeLeaseRunner(job("run001", "running", lease=["tests/**"]),
+                                 {j["id"]: j for j in (holder, parked)}, ["docs/file.md"])
+        waiting_for, _ = runner._decide("push")
+        self.assertEqual(waiting_for, "park01")
+        self.assertEqual(runner.job["waiting"]["pr"]["pr_number"], 193)
+        holder["verdict"] = "approve"
+        self.assertEqual(runner._decide("push"), (None, ""))
+        self.assertEqual(runner.job["lease"], ["tests/**", "docs/file.md"])
+
+    def test_continuation_ignores_conflict_and_stale_pause_from_parked_job(self):
+        holder = job("hold01", "done", pr_number=193, verdict="changes", lease=["src/**"])
+        parked = job("park01", "running", branch="agent/parked", lease=["docs/**"],
+                     waiting={"for": "hold01", "pr": {"repo": "ra", "pr_number": 193}})
+        continuation = job("cont01", "running", branch="agent/continued", continues={"pr": 193}, lease=["src/**"])
+        for record in (holder, parked, continuation):
+            dev_jobs.save_job(record)
+        with mock.patch.object(dev_jobs, "merge_conflicts", return_value=["src/x"]) as conflicts:
+            dev_jobs.early_check()
+        conflicts.assert_not_called()
+        leases.request_pause("cont01", "park01", "early_conflict")
+        runner = FakeLeaseRunner(continuation, {j["id"]: j for j in (holder, parked)}, ["src/x"])
+        with mock.patch.object(leases.time, "sleep", side_effect=AssertionError("continuation cannot wait")):
+            self.assertFalse(runner.lease_check("push"))
+        self.assertIsNone(leases.take_pause("cont01"))
+
+    def test_merge_scan_checks_history_before_unblocking(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-06T01:00:00Z"))
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "closed", "merged": True}
+        gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
+        pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(ids(self.startable()[0]), ["later1"])
+        self.assertEqual(self.startable()[1]["second"], "Blocked: first1 (#193 closed without merging)")
+
+    def test_startup_recovers_missed_close_of_a_reopened_pr(self):
+        (dev_jobs.WORKSPACE / "ra" / ".git").mkdir(parents=True)
+        holder = job("hold01", "done", pr_number=193, verdict="changes", lease=["src/**"],
+                     finished="2026-12-04T02:00:00Z", trace_id="t_0000000000000193")
+        newer_hold = job("hold02", "done", pr_number=194, verdict="changes", lease=["tests/**"],
+                         finished="2026-12-06T01:00:00Z")
+        for record in (holder, newer_hold, job("second", after=["hold01"]), job("next01", scope=["src/**"]),
+                       job("later1", after=["hold01"], scope=["docs/**"], created="2026-12-06T01:00:00Z")):
+            dev_jobs.save_job(record)
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "open"}
+        gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
+        with mock.patch.object(pr_sync, "_scan", return_value=(None, {}, {})), \
+                mock.patch.object(pr_sync.pr_validate, "request"):
+            pr_sync.scan("ra", support.FakeTelegram(), 42, gh=gh, trigger="start")
+        self.assertEqual(gh.unmerged_closure_windows.call_args_list, [mock.call(193), mock.call(194)])
+        self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), ("ra", 193)), "open")
+        self.assertEqual(dev_job_gates.held_leases(dev_jobs.list_jobs(), dev_job_gates.load()), [newer_hold])
+        starts, waits = self.startable()
+        self.assertEqual(ids(starts), ["next01"])
+        self.assertEqual(waits, {"second": "Blocked: hold01 (#193 closed without merging)",
+                                 "later1": "after hold01 (#193 not merged)"})
+        (event,) = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
+        self.assertEqual((event["reason"], event["meta"]["trigger"]), ("release", "closed"))
+
+    def test_resume_refusal_holds_the_pr_and_keeps_the_worktree(self):
+        item = job("park01", "running", pr_number=193, scope=["src/**"], checkpoint={"step": ["final"]},
+                   waiting={"for": "other1"})
+        with mock.patch.object(dev_job_worker, "authorize_checkpoint", return_value="Checkpoint refused"), \
+                mock.patch.object(dev_jobs, "remove_checkouts") as cleanup, \
+                mock.patch.object(dev_jobs.dev_chat, "send") as send:
+            dev_jobs.run_job(item, support.FakeTelegram(), 42)
+        cleanup.assert_not_called()
+        saved = dev_jobs.load_job("park01")
+        self.assertEqual(saved["status"], "failed")
+        self.assertNotIn("checkpoint", saved)
+        self.assertEqual(dev_jobs.active_ids(), [])
+        self.assertTrue(send.call_args.args[2].startswith("❌ Job park01 failed\n"))
+        self.assertIn("The worktree is still on the host.", send.call_args.args[2])
+        self.assertEqual(send.call_args.kwargs["buttons"], [("Release", "joblease:lease:park01")])
+        self.assertEqual([e["reason"] for e in lease_events() if e["trace_id"] == saved["trace_id"]], ["hold"])
+
+    def test_delayed_close_blocks_only_dependencies_queued_at_closure(self):
+        from datetime import datetime, timezone
+
+        when = datetime(2026, 12, 5, tzinfo=timezone.utc).timestamp()
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-06T01:00:00Z"))
+        dev_job_gates.record_pr_states("ra", {193: "open"}, when + 10, None)
+        with mock.patch.object(pr_sync, "local_repo", return_value="ra"):
+            pr_sync.record_webhook_close("owner/repo", {"number": 193, "at": when}, "t_12345678")
+        self.assertEqual(dev_job_gates.pr_status(dev_job_gates.load(), ("ra", 193)), "open")
+        dev_job_gates.record_pr_states("ra", {193: "merged"}, when + 20, None)
+        starts, waits = self.startable()
+        self.assertEqual(ids(starts), ["later1"])
+        self.assertEqual(waits["second"], "Blocked: first1 (#193 closed without merging)")
+
+    def test_gate_state_is_outside_queue_glob(self):
+        dev_job_gates.record_pr_states("ra", {193: "merged"}, 1, "t_12345678")
+        rejected = set()
+        self.assertEqual(dev_jobs.list_jobs(rejected=rejected), [])
+        self.assertEqual(rejected, set())
+
+    def test_owner_release_does_not_satisfy_explicit_dependency(self):
+        holder = self.findings_left()
+        dev_jobs.save_job(job("next01", scope=["src/x.py"]))
+        dev_jobs.save_job(job("dep001", scope=["docs/**"], after=[holder["id"]]))
+        response = dev_job_gates.request_release(holder["id"], "lease", "t_12345678")
+        self.assertIn("Lease released", response)
+        self.assertEqual(ids(self.startable()[0]), ["next01"])
+        self.assertEqual(self.startable()[1]["dep001"], "after hold01 (#193 not merged)")
+        self.assertIn("Nothing to release", dev_job_gates.request_release(holder["id"], "lease", "t_12345678"))
+        events = [e for e in lease_events() if e["trace_id"] == holder["trace_id"]]
+        self.assertEqual(events[-1]["meta"]["trigger"], "owner")
+
+    def test_continuation_takes_over_and_approval_releases(self):
+        holder = self.findings_left()
+        new = job("next01", scope=["src/x.py"])
+        continuation = job("cont01", continues={"pr": 193}, scope=["docs/**"])
+        dev_jobs.save_job(new)
+        dev_jobs.save_job(continuation)
+        self.assertEqual(ids(self.startable()[0]), ["cont01"])
+        dev_jobs.claim(continuation)
+        self.assertEqual(continuation["lease"], ["docs/**", "src/**"])
+        self.assertEqual(self.startable()[0], [])
+        continuation["pr_number"] = holder["pr_number"]
+        dev_jobs.finish_job(continuation, "done", "ok", verdict="approve")
+        self.assertEqual(ids(self.startable()[0]), ["next01"])
+
+    def test_continue_by_branch_inherits_its_held_scope(self):
+        self.findings_left()
+        dev_jobs.save_job(job("hold02", "done", verdict="changes", pr_number=194, scope=["docs/**"]))
+        dev_jobs.save_job(job("cont01", continues={"branch": "agent/change"}, scope=["tests/**"]))
+        (continuation,) = self.startable()[0]
+        dev_jobs.claim(continuation)
+        self.assertEqual(continuation["lease"], ["tests/**", "src/**"])
+
+    def test_failed_pr_and_needs_attention_hold_but_approved_pr_does_not(self):
+        for status, verdict, waits in (("failed", "approve", True), ("done", "needs attention", True),
+                                       ("done", "approve", False)):
+            with self.subTest(status=status, verdict=verdict):
+                dev_jobs.save_job(job("first1", status, pr_number=193, verdict=verdict))
+                dev_jobs.save_job(job("second"))
+                self.assertEqual(bool(self.startable()[1]), waits)
+
+    def test_dependencies_require_all_merges_and_block_on_close_or_cancel(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("first2", "done", repo="other", pr_number=193, verdict="approve"))
+        dep = job("second", after=["first1", "first2"])
+        dev_jobs.save_job(dep)
+        self.assertIn("Waits: after first1 (#193 not merged)", dev_jobs.describe(dep))
+        gh = mock.Mock(unmerged_closure_windows=mock.Mock(return_value=[]))
+        gh.get_pr.return_value = {"state": "closed", "merged": True}
+        pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(self.startable()[1]["second"], "after first2 (#193 not merged)")
+        gh.get_pr.return_value = {"state": "closed", "merged": False}
+        pr_sync.refresh_job_prs("other", gh, "t_12345678")
+        self.assertIn("Blocked: first2 (#193 closed without merging)", dev_jobs.jobs_summary())
+        self.assertEqual(self.startable()[0], [])
+        dev_jobs.save_job(job("first2", "cancelled", repo="other"))
+        self.assertIn("Blocked: first2 cancelled", dev_jobs.describe(dep))
+        self.assertIn("Dependencies released", dev_job_gates.request_release("second", "after", "t_12345678"))
+        self.assertEqual(ids(self.startable()[0]), ["second"])
+        self.assertEqual(dev_jobs.load_job("second"), dep)
+
+    def test_dependency_starts_after_merge(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        gh = mock.Mock(unmerged_closure_windows=mock.Mock(return_value=[]))
+        gh.get_pr.return_value = {"state": "closed", "merged": True}
+        pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        self.assertEqual(ids(self.startable()[0]), ["second"])
+
+    def test_reopening_and_merging_a_closed_pr_does_not_clear_the_block(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        dev_jobs.save_job(job("second", after=["first1"]))
+        observed = dev_job_cards.parse_time("2026-12-05T01:30:00Z").timestamp()
+        dev_job_gates.record_pr_states("ra", {193: "closed"}, observed, "t_12345678")
+        dev_jobs.save_job(job("later1", after=["first1"], created="2026-12-05T01:45:00Z"))
+        windows = {193: [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]}
+        dev_job_gates.record_pr_states("ra", {193: "open"}, observed + 3600, "t_12345678", closures=windows)
+        dev_job_gates.record_pr_states("ra", {193: "merged"}, observed + 7200, "t_12345678", closures=windows)
+        start, waits = self.startable()
+        self.assertEqual(start, [])
+        self.assertEqual(waits, {jid: "Blocked: first1 (#193 closed without merging)" for jid in ("second", "later1")})
+        dev_job_gates.request_release("second", "after", "t_12345678")
+        self.assertEqual(ids(self.startable()[0]), ["second"])
+
+
 class AgentDevScopeTest(JobsDirTest):
     def start(self, *extra):
         (self.tmp / "workspace/ra/.git").mkdir(parents=True, exist_ok=True)
@@ -567,10 +853,66 @@ class AgentDevScopeTest(JobsDirTest):
         ok, problem, _ = turn_record.check_job(changed)
         self.assertFalse(ok)
 
+    def test_after_is_repeatable_and_signed(self):
+        dev_jobs.save_job(job("first1", "done"))
+        dev_jobs.save_job(job("first2", "cancelled"))
+        line, queued = self.start("--after", "first1", "--after", "first2")
+        self.assertEqual(queued["after"], ["first1", "first2"])
+        self.assertIn("Blocked: first2 cancelled", line)
+        edited = dict(queued, after=["first1"])
+        self.assertFalse(turn_record.check_job(edited)[0])
+        self.assertTrue(turn_record.check_job(queued)[0])
+
+    def test_unknown_after_is_refused(self):
+        with self.assertRaises(SystemExit) as err:
+            self.start("--after", "absent")
+        self.assertIn("unknown job ID for --after: absent", str(err.exception))
+        self.assertEqual(dev_jobs.list_jobs(), [])
+
     def test_no_scope_is_the_whole_repo(self):
         _, j = self.start()
         self.assertNotIn("scope", j)
         self.assertEqual(leases.scope_of(j), ["**"])
+
+    def test_plain_continuation_uses_held_lease_and_explicit_whole_repo_waits(self):
+        dev_jobs.save_job(job("hold01", "done", verdict="changes", pr_number=193, scope=["src/**"]))
+        dev_jobs.save_job(job("hold02", "done", verdict="changes", pr_number=194, scope=["docs/**"]))
+        line, continuation = self.start("--continue", "193")
+        self.assertIn("starts within seconds", line)
+        self.assertNotIn("scope", continuation)
+        dev_jobs.claim(continuation)
+        self.assertEqual(continuation["lease"], ["src/**"])
+        dev_jobs.job_path(continuation["id"]).unlink()
+        line, explicit = self.start("--continue", "193", "--scope", "**")
+        self.assertEqual(explicit["scope"], ["**"])
+        self.assertIn("#194 not merged (held lease)", line)
+
+    def test_after_queued_after_reopen_can_start_after_merge(self):
+        dev_jobs.save_job(job("first1", "done", pr_number=193, verdict="approve"))
+        observed = dev_job_cards.parse_time("2026-12-05T01:30:00Z").timestamp()
+        dev_job_gates.record_pr_states("ra", {193: "closed"}, observed, "t_12345678")
+        gh = mock.Mock()
+        gh.get_pr.return_value = {"state": "open"}
+        gh.unmerged_closure_windows.return_value = [("2026-12-05T01:00:00Z", "2026-12-05T02:00:00Z")]
+        new_job = dev_jobs.new_job
+
+        def make_job(*args, **kwargs):
+            return dict(new_job(*args, **kwargs), created="2026-12-05T03:00:00Z")
+
+        with mock.patch.object(dev_jobs, "new_job", side_effect=make_job), \
+                mock.patch.object(dev_jobs, "github_repo", return_value="owner/repo"), \
+                mock.patch.object(dev_jobs, "GitHubAuth"), mock.patch.object(dev_jobs, "GitHub", return_value=gh), \
+                mock.patch.object(pr_sync, "time") as clock:
+            clock.time.return_value = observed + 7200
+            line, queued = self.start("--after", "first1")
+            self.assertIn("after first1 (#193 not merged)", line)
+            gh.unmerged_closure_windows.assert_called_once_with(193)
+            gh.get_pr.return_value = {"state": "closed", "merged": True}
+            clock.time.return_value += 3600
+            pr_sync.refresh_job_prs("ra", gh, "t_12345678")
+        start, waits = dev_jobs.startable(dev_jobs.list_jobs())
+        self.assertEqual(ids(start), [queued["id"]])
+        self.assertEqual(waits, {})
 
     def test_start_line_says_why_it_waits(self):
         dev_jobs.save_job(job("run001", "running", lease=["host/**"]))

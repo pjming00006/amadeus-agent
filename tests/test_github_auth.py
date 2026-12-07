@@ -89,6 +89,20 @@ class GitHubPrLookupTest(unittest.TestCase):
         self.assertEqual(gh.last_comment(49), "newer note")
         self.assertIsNone(self.gh({}).last_comment(49))
 
+    def test_unmerged_closure_history_pairs_close_and_reopen_across_pages(self):
+        gh = self.gh({})
+        closed = {"event": "closed", "created_at": "2026-12-05T01:00:00Z"}
+        reopened = {"event": "reopened", "created_at": "2026-12-06T01:00:00Z"}
+        pages = [[{"event": "labeled"}] * 99 + [closed],
+                 [reopened, {"event": "merged"},
+                  {"event": "closed", "created_at": "2026-12-07T01:00:00Z"}]]
+        with mock.patch.object(gh, "call", side_effect=pages) as call:
+            self.assertEqual(gh.unmerged_closure_windows(49), [(closed["created_at"], reopened["created_at"])])
+        self.assertEqual(call.call_args_list, [
+            mock.call("GET", "/issues/49/events?per_page=100&page=1"),
+            mock.call("GET", "/issues/49/events?per_page=100&page=2"),
+        ])
+
     def test_review_post_includes_the_reviewed_commit(self):
         gh = self.gh({})
         with mock.patch.object(github_auth, "github_request") as request:
