@@ -16,6 +16,8 @@ gets an FYI with a Cancel button.
   agent-tasks followup --in 2d --reason 'Hotel late check-in reply' --prompt 'Check ~/mail for ...'
   agent-tasks followup --at '2026-12-02 09:00' --reason '...' --prompt '...'
   agent-tasks list
+  agent-tasks edit t1a2b --effort low --timeout-seconds 120
+  agent-tasks results t1a2b
   agent-tasks cancel t1a2b
   agent-tasks chats
   agent-tasks move t1a2b
@@ -30,8 +32,8 @@ and the owner gets an FYI with a Cancel button. Bounded by the Lambda: 15 min..7
 ahead, at most 5 waiting and 10 per day. Not from a run a follow-up started
 (RA_TASK_KIND=followup): no chains. A failed dev job's investigation turn (RA_TASK_KIND=jobfail)
 may only list. Both checks read root's record of the turn (lib/tracing/turn_record.py, `ra-turn`), so unsetting
-RA_TASK_KIND doesn't get around them, and calling the Lambda directly doesn't either: create, followup and
-move go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
+RA_TASK_KIND doesn't get around them, and calling the Lambda directly doesn't either: create, followup,
+move and edit go through `sudo ra-turn sign task`, which signs only what this turn may ask for (with root's origin
 kind), and the Lambda acts only on a valid signature (ra_common/signed.py).
 
 create --chat CHAT: the task delivers to another chat the bot knows, and its Confirm/Cancel card goes THERE
@@ -67,14 +69,16 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import sys
 
 # host/lib (this file is linked into /usr/local/bin, so resolve the link first).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "lib"))
 import named_profiles
 import accounts  # noqa: E402
-from chat import chat_titles  # noqa: E402
+from chat import chat_titles, task_execution  # noqa: E402
 import host_config  # noqa: E402
+import task_preferences  # noqa: E402
 from tracing import tracing  # noqa: E402
 from tracing import turn_record  # noqa: E402
 
@@ -87,6 +91,10 @@ def task_account(agent, wanted=None, environ=None):
     if agent == "auto":
         acct = wanted or environ.get("RA_ACCOUNT")
         return acct if acct in accounts.ACCOUNTS else accounts.DEFAULT
+    if accounts.single_binding(agent):
+        if wanted is not None:
+            raise ValueError(f"{agent} uses a gateway credential and has no selectable login.")
+        return None
     if wanted:
         if wanted not in accounts.accounts_of(agent):
             sys.exit(f"error: {agent} has only the main account")
@@ -99,7 +107,7 @@ NO_JOBFAIL = ("This turn investigates a failed dev job: it only reads and report
 NO_CHAIN = ("This run was started by a follow-up, and follow-ups can't set more follow-ups (no chains). "
             "Tell the owner instead, or use `agent-tasks create` if they asked for a task (they confirm it).")
 NO_MOVE_IN_FOLLOWUP = "This run was started by a follow-up: it can't move tasks. Suggest it to the owner instead."
-SIGNED = ("create", "followup", "move")  # ra_common.signed.SIGNED_ACTIONS
+SIGNED = ("create", "followup", "move", "edit")  # ra_common.signed.SIGNED_ACTIONS
 NO_CHAT = ("No current Telegram chat (RA_CHAT_ID): `agent-tasks move` moves a task to the chat you're talking in, "
            "so it only works in a Telegram turn.")
 
@@ -226,12 +234,35 @@ def trace(action, out, refused=None, to_chat=None, kind=None):
     tracing.write_action("agent-tasks", f"tasks.{action}", outcome, refused or (None if ok else "lambda"), **meta)
 
 
+def preference_arguments(parser):
+    parser.add_argument("--effort", choices=task_preferences.EFFORTS, help="preferred reasoning effort")
+    parser.add_argument("--timeout-seconds", type=int, help="preferred runtime limit in seconds")
+    parser.add_argument("--require-reasoning-control", action="store_true",
+                        help="require a destination with a reasoning effort control")
+
+
+def preferences_of(args):
+    value = {}
+    if args.effort:
+        value["reasoning_effort"] = args.effort
+    if args.timeout_seconds is not None:
+        value["turn_timeout_seconds"] = args.timeout_seconds
+    if args.require_reasoning_control:
+        value["requires"] = [task_preferences.REASONING_CONTROL]
+    return task_preferences.validate(value)
+
+
 def main():
     # Sessions outside the bridge (e.g. Remote Control) don't inherit RA_NAME/AWS_REGION.
     host_config.env_file_defaults()
     p = argparse.ArgumentParser(prog="agent-tasks", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="action", required=True)
     c = sub.add_parser("create", help="schedule a task (the user confirms in Telegram)")
+    preference_arguments(c)
+    edit = sub.add_parser("edit", help="replace execution settings for a task (the owner confirms in Telegram)")
+    edit.add_argument("id")
+    edit.add_argument("--clear", action="store_true", help="restore destination defaults")
+    preference_arguments(edit)
     when = c.add_mutually_exclusive_group(required=True)
     when.add_argument("--at", help="one time, 'YYYY-MM-DD HH:MM' in the owner's local time zone (not UTC)")
     when.add_argument("--schedule",
@@ -259,6 +290,8 @@ def main():
     sub.add_parser("list", help="list tasks")
     x = sub.add_parser("cancel", help="delete a task")
     x.add_argument("id")
+    results = sub.add_parser("results", help="show recent execution settings and outcomes for a scheduled task")
+    results.add_argument("id")
     sub.add_parser("chats", help="chats the bot knows, with titles and how many tasks deliver to each")
     mv = sub.add_parser("move", help="ask to move a task so it delivers to THIS chat (the owner confirms here)")
     mv.add_argument("id")
@@ -266,12 +299,22 @@ def main():
     # Root's record of this turn (lib/tracing/turn_record.py) first: the agent can unset RA_TASK_KIND, not that.
     kind = turn_record.current()
     if (kind in ("unknown", *turn_record.READ_ONLY) or os.environ.get("RA_TASK_KIND") == "jobfail") \
-            and a.action not in ("list", "chats"):
+            and a.action not in ("list", "chats", "results"):
         if kind == "unknown" and turn_record.sandboxed():
             return refuse(a.action, turn_record.SANDBOXED.format(cmd="agent-tasks"), "sandboxed")
         return refuse(a.action, NO_JOBFAIL, "read_only")
+    if a.action == "edit" and (kind in ("followup", "peer_mail") or os.environ.get("RA_TASK_KIND") == "followup"):
+        return refuse(a.action, "This turn cannot propose a task settings edit.", "turn_kind")
     if a.action == "move" and (kind == "followup" or os.environ.get("RA_TASK_KIND") == "followup"):
         return refuse(a.action, NO_MOVE_IN_FOLLOWUP, "followup")
+
+    if a.action == "results":
+        if not re.fullmatch(r"t[0-9a-f]{4}", a.id):
+            return refuse(a.action, "Use a scheduled task ID.", "invalid_task_id")
+        out = {"ok": True, "id": a.id, "attempts": task_execution.task_attempts(a.id)}
+        trace(a.action, out)
+        print(json.dumps(out, indent=1))
+        return 0
 
     cfg = host_config.chat_config()
     users = host_config.chat_users(cfg)
@@ -279,6 +322,15 @@ def main():
     user_id = os.environ.get("RA_USER_ID") or (users[0] if users else "")
 
     req = {"action": a.action}
+    if a.action in ("create", "edit"):
+        try:
+            preferences = preferences_of(a)
+        except ValueError as e:
+            return refuse(a.action, str(e), "invalid_preferences")
+        if a.action == "edit" and bool(preferences) == a.clear:
+            return refuse(a.action, "Specify execution settings or use --clear.", "invalid_preferences")
+        if preferences or a.action == "edit":
+            req["preferences"] = preferences
     if a.action == "create":
         if not chat_id:
             sys.exit("no Telegram chat to confirm in (telegram_user_ids is empty)")
@@ -301,10 +353,12 @@ def main():
         elif named_profiles.is_profile(a.agent):
             return refuse(a.action, "Use --profile for a saved profile.", "invalid_profile")
         else:
-            binding = task_account(a.agent, a.account)
+            try:
+                binding = task_account(a.agent, a.account)
+            except ValueError as e:
+                return refuse(a.action, str(e), "invalid_account")
         req.update(chat_id=chat_id, user_id=user_id, schedule=a.schedule, at=a.at, prompt=a.prompt,
-                   summary=a.summary, until=a.until, agent=selected,
-                   account=binding,
+                   summary=a.summary, until=a.until, agent=selected, account=binding,
                    account_source="explicit" if a.account else "inherited")
         if a.todo:
             req["kind"] = "todo"  # classified here, at creation; nothing changes it later
@@ -318,6 +372,8 @@ def main():
             sys.exit("no Telegram chat to tell (telegram_user_ids is empty)")
         req.update(chat_id=chat_id, user_id=user_id, prompt=a.prompt, reason=a.reason, at=a.at,
                    account=task_account("auto"), account_source="inherited", **{"in": a.in_})
+    elif a.action == "edit":
+        req.update(id=a.id, chat_id=chat_id, user_id=user_id)
     elif a.action == "cancel":
         req["id"] = a.id
     elif a.action == "move":
@@ -327,7 +383,7 @@ def main():
         req.update(id=a.id, chat_id=here, user_id=user_id)
     elif a.action == "chats":
         req["known"] = known_chats()
-    if a.action in ("create", "followup", "move") and os.environ.get("RA_CONV_ID"):
+    if a.action in SIGNED and os.environ.get("RA_CONV_ID"):
         req["conv_id"] = os.environ["RA_CONV_ID"]  # the owner's Confirm/Cancel reaches this conversation
 
     if a.action in SIGNED:

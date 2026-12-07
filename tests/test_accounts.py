@@ -319,7 +319,8 @@ class BridgeAccountTest(TempHome):
             setattr(tb, k, v)
         self.tg, self.state = FakeTelegram(), {}
 
-    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None, task_kind=None):
+    def fake_agent(self, agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None,
+                   trace=None, task_kind=None, *, model=None, destination=None, ordered=False):
         self.calls.append((agent, session, account))
         return session or f"{agent}-{account}-s", f"hi from {account}", None
 
@@ -559,6 +560,10 @@ class BridgeAccountTest(TempHome):
         self.assertEqual(agent_tasks.task_account("auto", None, {"RA_ACCOUNT": "bogus"}), "main")
         self.assertEqual(agent_tasks.task_account("codex", None, work), "alt")
         self.assertEqual(agent_tasks.task_account("claude", "main", work), "main")
+        self.assertIsNone(agent_tasks.task_account("deepseek", None, work))
+        for login in ("main", "alt"):
+            with self.assertRaisesRegex(ValueError, "no selectable login"):
+                agent_tasks.task_account("deepseek", login, work)
         with self.codex_personal_only():
             self.assertEqual(agent_tasks.task_account("codex", None, work), "main",
                              "inherited: what the task will really use")

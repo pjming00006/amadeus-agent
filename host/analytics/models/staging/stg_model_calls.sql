@@ -1,7 +1,7 @@
 -- One row per model_call in models/. Egress action events use a different grain.
 {% set cols = trace_base_columns() -%}
 {%- do cols.update({
-  'alias': 'VARCHAR', 'backend': 'VARCHAR', 'call_type': 'VARCHAR', 'stream': 'BOOLEAN',
+  'attempt_id': 'VARCHAR', 'alias': 'VARCHAR', 'backend': 'VARCHAR', 'call_type': 'VARCHAR', 'stream': 'BOOLEAN',
   'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'status': 'INTEGER',
   'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT)',
   'latency_ms': 'BIGINT', 'ttft_ms': 'BIGINT', 'cost_usd': 'DOUBLE'
@@ -9,6 +9,7 @@
 
 select
   case when regexp_full_match(trace_id, 't_[0-9a-f]{8,32}') then trace_id end as trace_id,
+  case when regexp_full_match(attempt_id, 't_[0-9a-f]{8,32}') then attempt_id end as attempt_id,
   {{ event_at() }} as event_at,
   {{ event_date() }} as event_date,
   v as schema_version,

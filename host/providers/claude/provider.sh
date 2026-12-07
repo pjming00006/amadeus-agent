@@ -151,6 +151,7 @@ provider_last_activity() {
 # job runner's trace id) is inherited by claude and its Bash tool, so `sudo ra-*` can log it.
 # RA_WORKDIR overrides the directory (a dev job's worktree); RA_READONLY=1 takes
 # away the file-editing tools (the job reviewer).
+
 provider_chat() {
   cd "${RA_WORKDIR:-$(workdir)}" || return
   local msg; msg=$(cat)
@@ -172,10 +173,19 @@ provider_chat() {
     [ "$model" != default ] && args+=(--model "$model")
   else
     args+=(--permission-mode "$(setting chat_permission_mode auto)")
+    if [ "${RA_TASK_KIND:-}" = task ] && [ -n "${RA_MODEL:-}" ]; then
+      args+=(--model "$RA_MODEL")
+    fi
     # Telegram files (lib/chat/telegram_files.py): read what the owner sent, delete on request.
     local files; files=$(files_dir)
     [ -d "$files" ] && args+=(--add-dir "$files")
   fi
+  if [ "${RA_READONLY:-}" != 1 ]; then
+    case "${RA_REASONING_EFFORT:-}" in
+      low|medium|high) args+=(--effort "$RA_REASONING_EFFORT") ;;
+    esac
+  fi
+  unset RA_REASONING_EFFORT
   local deny=()
   mapfile -t deny < <(claude_guard_rules)
   [ ${#deny[@]} -gt 0 ] && args+=(--disallowedTools "${deny[@]}")
