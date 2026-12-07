@@ -264,6 +264,7 @@ class SyncSteps:
                 self._git(self.dev_dir, "reset", "--quiet", "--hard", before, check=False)
                 self.note(f"reset {self.branch} to {before[:7]} (before the sync turn): a merge that hasn't passed "
                           "the repo check is never pushed")
+        self.lease_check("sync", resync=False)
         self.push_branch(self.dev_dir, self.branch, "sync")
         self.pr_comment(self.pr_number, synced_comment(job, self.base, conflicts, merge), stage="sync")
         return {"merge": merge, "files": conflicts, "reply": reply or "", "check": check}

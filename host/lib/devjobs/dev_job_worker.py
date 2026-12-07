@@ -15,6 +15,8 @@ import sys
 import threading
 import time
 
+from devjobs.job_queue import job_claim_lock
+
 
 def _dj():
     from devjobs import dev_jobs  # lazily: dev_jobs imports this module
@@ -120,20 +122,27 @@ def main():
                 del threads[jid]
                 # A deploy doesn't restart this worker mid-job; pick up new code once NO job runs.
                 restart = restart or dj.code_hash() != started_with
-        if restart:
-            if not threads:
-                dj.log("new code deployed; exiting so systemd restarts the worker")
-                return 0
-        else:
-            settled = time.monotonic() - last_start >= dj.leases.START_GAP
-            start, _ = dj.startable(dj.list_jobs(rejected=rejected), dj.leases.mem_available_mb() if settled else None)
+        if restart and not threads:
+            dj.log("new code deployed; exiting so systemd restarts the worker")
+            return 0
+        settled = time.monotonic() - last_start >= dj.leases.START_GAP
+        with dj.leases.LOCK, job_claim_lock():
+            jobs = dj.list_jobs(rejected=rejected)
+            only = None
+            if restart:
+                # Parked jobs need their PR resolver even when the worker is draining for a deploy.
+                running = dj.running_jobs(jobs)
+                only = {j["id"] for j in dj.queue_order(jobs)
+                        if any(dj.leases.resolves_wait(j, other) for other in running)}
+            start, _ = dj.startable(jobs, dj.leases.mem_available_mb() if settled else None, only=only)
             job = start[0] if start else None  # one start per pass: the next one sees its lease and memory
-            if job and not dj.root_checked(job, tg, default_chat):
+            if job and not dj.root_checked(job, tg, default_chat, True):
                 continue
-            if job and dj.claim(job):
-                threads[job["id"]] = dj.spawn(job, tg, default_chat)
-                last_start = time.monotonic()
-                continue
+            claimed = job and dj.claim(job, locked=True)
+        if claimed:
+            threads[job["id"]] = dj.spawn(job, tg, default_chat)
+            last_start = time.monotonic()
+            continue
         if len(threads) > 1 and time.monotonic() - last_early >= dj.leases.EARLY_CHECK:
             last_early = time.monotonic()
             try:

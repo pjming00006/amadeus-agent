@@ -11,7 +11,7 @@ from tracing import tracing
 
 def _path():
     from devjobs import dev_jobs
-    return dev_jobs.JOBS_DIR / ".pr-gates.json"
+    return dev_jobs.JOBS_DIR / "gates" / "prs.json"
 
 
 def load():
@@ -41,6 +41,10 @@ def unresolved(job):
             (job.get("status") == "done" and job.get("verdict") in ("changes", "needs attention")))
 
 
+def full_approval(job):
+    return not job.get("sync") and job.get("status") == "done" and job.get("verdict") == "approve"
+
+
 def held_leases(jobs, state):
     """The most recent resolution decision for each PR. Old records already have the required fields."""
     decisions = {}
@@ -48,7 +52,7 @@ def held_leases(jobs, state):
                                           j.get("started") or "", j.get("created") or "", j["id"]))
     for job in finished:
         key = pr_key(job)
-        if key and (unresolved(job) or (job.get("status") == "done" and job.get("verdict") == "approve")):
+        if key and (unresolved(job) or full_approval(job)):
             decisions[key] = job
     released = state.get("released_leases", {})
     return [job for key, job in decisions.items()
@@ -58,6 +62,7 @@ def held_leases(jobs, state):
 def dependency_wait(job, by_id, state):
     if job["id"] in state.get("released_dependencies", {}):
         return None
+    closed = state.get("closed_dependencies", {}).get(job["id"], {})
     waiting = None
     for jid in job.get("after", ()):
         dep = by_id.get(jid)
@@ -65,6 +70,8 @@ def dependency_wait(job, by_id, state):
             return "Blocked", f"{jid} is missing"
         if dep.get("status") == "cancelled":
             return "Blocked", f"{jid} cancelled"
+        if jid in closed:
+            return "Blocked", f"{jid} (#{closed[jid]} closed without merging)"
         key = pr_key(dep)
         status = pr_status(state, key)
         if status == "closed":
@@ -92,22 +99,38 @@ def record_pr_states(repo, statuses, observed, trace_id):
 
     with job_claim_lock():
         state = load()
-        held = {job["pr_number"]: job for job in held_leases(dev_jobs.list_jobs(), state) if job["repo"] == repo}
+        jobs = dev_jobs.list_jobs()
+        held = {job["pr_number"]: job for job in held_leases(jobs, state) if job["repo"] == repo}
         prs = state.setdefault("prs", {}).setdefault(repo, {})
         seen = state.setdefault("observed", {}).setdefault(repo, {})
-        releases = []
+        releases, closed = [], set()
         for number, status in statuses.items():
             key = str(number)
             if prs.get(key) == "merged" or (status != "merged" and seen.get(key, 0) > observed):
                 continue
+            if status == "closed" or prs.get(key) == "closed":
+                closed.add((repo, number))
             prs[key], seen[key] = status, observed
             if status in ("closed", "merged") and number in held:
                 job = held[number]
                 state.setdefault("released_leases", {})[job["id"]] = True
                 releases.append((job, status))
+        if closed:
+            remember_closed_dependencies(jobs, state, closed)
         host_config.write_json(_path(), state)
     for job, status in releases:
         job_action(job, "lease", "ok", "release", pr=job["pr_number"], trigger=status, origin_trace_id=trace_id)
+
+
+def remember_closed_dependencies(jobs, state, closed):
+    by_id = {job["id"]: job for job in jobs}
+    for job in queue_order(jobs):
+        if job["id"] in state.get("released_dependencies", {}):
+            continue
+        for jid in job.get("after", ()):
+            key = pr_key(by_id.get(jid, {}))
+            if key in closed:
+                state.setdefault("closed_dependencies", {}).setdefault(job["id"], {})[jid] = key[1]
 
 
 def hold_notice(job):
@@ -161,6 +184,8 @@ def request_release(job_id, kind, trace_id):
             else:
                 return result("refused", "nothing_to_release", "ℹ️ Nothing to release")
             state.setdefault(field, {})[job_id] = True
+            if kind == "after":
+                state.get("closed_dependencies", {}).pop(job_id, None)
             host_config.write_json(_path(), state)
     except (OSError, ValueError):
         return result("error", "state_write_failed", "❌ Release failed")
@@ -187,7 +212,7 @@ def running_jobs(jobs):
     return [j for j in jobs if j.get("status") == "running"]
 
 
-def startable(jobs, mem_mb=None, limit=None):
+def startable(jobs, mem_mb=None, limit=None, *, only=None):
     """dev_job_leases.schedule() over the job records: (queued jobs that may start now in queue order,
     {job id: why it waits}). mem_mb: MemAvailable now (None: not measured yet)."""
     state = load()
@@ -195,6 +220,8 @@ def startable(jobs, mem_mb=None, limit=None):
     by_id = {j["id"]: j for j in jobs}
     ready, waits = [], {}
     for job in queue_order(jobs):
+        if only is not None and job["id"] not in only:
+            continue
         wait = dependency_wait(job, by_id, state)
         if wait:
             waits[job["id"]] = wait[1] if wait[0] == "Waits" else f"Blocked: {wait[1]}"

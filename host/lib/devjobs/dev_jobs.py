@@ -529,6 +529,10 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         last_comment = None
         if cont:
             # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
+            if self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD"):
+                self.lease_check("push", resync=False)
+                self.push_branch(dev_dir, branch, "continue")
+                self.note(f"pushed the commits local branch {branch} had that origin didn't")
             created = False
             if pr is None:
                 pr, created = self.continued_pr()

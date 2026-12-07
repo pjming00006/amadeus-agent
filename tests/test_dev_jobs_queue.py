@@ -239,9 +239,9 @@ class QueueTraceTest(unittest.TestCase):
         support.ROOT_CALLS.clear()
         root_checked = dev_jobs.root_checked
 
-        def check(record, tg, chat):
+        def check(record, tg, chat, locked):
             self.assertEqual(record["id"], valid["id"])
-            return root_checked(record, tg, chat)
+            return root_checked(record, tg, chat, locked)
 
         with (
             mock.patch.object(dev_jobs, "telegram", return_value=(None, None)),

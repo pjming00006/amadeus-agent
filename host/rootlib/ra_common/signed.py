@@ -33,11 +33,12 @@ from ra_common import Refused, turn
 
 TASK_DOMAIN = "ra-tasks-request/v1"
 JOB_DOMAIN = "ra-dev-job/v1"
+DURABLE_JOB_DOMAIN = "ra-dev-job/v2"
 GPU_DOMAIN = "ra-gpu-request/v1"
 GPU_TTL = 300  # the Lambda checks the same bound (gpu.REQUEST_TTL)
 GPU_ACTIONS = ("status", "start", "stop")
 TASK_TTL = 300  # the Lambda checks the same bound (tasks.REQUEST_TTL)
-JOB_MAX_AGE = 14 * 86400  # a queued job's stamp is good this long; checked ids are kept as long
+JOB_MAX_AGE = 14 * 86400  # legacy v1 stamps only
 SIGNED_ACTIONS = ("create", "followup", "move", "edit")
 NO_CHAIN_ACTIONS = ("followup", "move", "edit")
 MAX_REQUEST = 256 * 1024
@@ -129,12 +130,11 @@ def sign_job(key, job, kind, now):
     if not JOB_ID(str(job.get("id") or "")) or job.get("status") != "queued":
         raise Refused("only a new queued job with a proper id is signed")
     iat = int(now)
-    return {"v": 1, "iat": iat, "sig": mac(key, JOB_DOMAIN, job_text(job, iat))}
+    return {"v": 2, "iat": iat, "sig": mac(key, DURABLE_JOB_DOMAIN, job_text(job, iat))}
 
 
 def check_job(key, job, now, checked):
-    """Refused unless job carries a valid stamp that isn't too old and whose id root hasn't checked before
-    (checked: {job id: when}). -> the job id (the caller records it)."""
+    """Refuse invalid stamps and previously checked IDs. Only legacy stamps expire."""
     stamp = job.get("signed")
     jid = str(job.get("id") or "")
     if not JOB_ID(jid):
@@ -142,9 +142,11 @@ def check_job(key, job, now, checked):
     if not (isinstance(stamp, dict) and type(stamp.get("iat")) is int and isinstance(stamp.get("sig"), str)
             and HEX64(stamp["sig"])):
         raise Refused("the job has no root signature (not queued through agent-dev)")
-    if not hmac.compare_digest(stamp["sig"], mac(key, JOB_DOMAIN, job_text(job, stamp["iat"]))):
+    version = stamp.get("v")
+    domain = DURABLE_JOB_DOMAIN if version == 2 else JOB_DOMAIN
+    if version not in (1, 2) or not hmac.compare_digest(stamp["sig"], mac(key, domain, job_text(job, stamp["iat"]))):
         raise Refused("the job's signature doesn't match (changed after it was queued)")
-    if not now - JOB_MAX_AGE < stamp["iat"] <= now + 60:
+    if stamp["iat"] > now + 60 or (version == 1 and stamp["iat"] <= now - JOB_MAX_AGE):
         raise Refused("the job's signature expired")
     if jid in checked:
         raise Refused("this job already ran (a signature runs once)")
