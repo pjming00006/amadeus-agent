@@ -488,7 +488,8 @@ class Controls:
                     cur = self.running.get(key)
                     if cur and cur.kind == "chat" and cur.sent == sw["sent"] and not cur.committed:
                         cur.abort()  # what /new does to a running turn: nothing from it is sent or saved
-                    rerun = None if sw.get("no_turn") else {k: sw.get(k) for k in ("prompt", "brief", "images", "need")}
+                    rerun = None if sw.get("no_turn") else {
+                        k: sw.get(k) for k in ("prompt", "brief", "images", "need", "message")}
                     back = conversations.go_back(chat, sw["id"])
                     if rerun:
                         self.enqueue(f"stay-{mid}", {"handle": None, "sent": sent, "body": {

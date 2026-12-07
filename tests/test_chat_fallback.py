@@ -479,19 +479,91 @@ class BridgeFallbackTest(unittest.TestCase):
 
     def test_chat_top_skips_original_and_keeps_login_history_private(self):
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
+        self.tg = FakeTelegram(ids=True)
+        self.replies["personal history"] = "Earlier assistant excerpt"
         self.say("personal history")
         chat = self.state["1"]
         chat["previous_summary"] = "personal summary"
+        message_id, = self.tg.sent[-1]["ids"]
+        self.assertIsNotNone(tb.chat_reactions.note(chat, {"message_id": message_id, "emoji": ["👍"]}))
         first = ("old-s", "at capacity", {"unavailable": "at capacity", "safe_retry": "capacity"})
         second = (None, "at capacity", {"unavailable": "at capacity", "safe_retry": "capacity"})
         with mock.patch.object(tb, "run_agent", side_effect=[first, second, ("new-s", "done", None)]) as run:
-            self.say("answer this")
+            self.say("answer this", reply_to={"message_id": message_id, "from": "bot", "text": "Quoted personal reply"})
         self.assertEqual([(c.args[0], c.kwargs["account"]) for c in run.call_args_list],
                          [("claude", "main"), ("codex", "alt"), ("codex", "main")])
+        original = run.call_args_list[0].args[2]
+        self.assertIn("reacted 👍", original)
+        self.assertIn("Earlier assistant excerpt", original)
+        self.assertIn("Quoted personal reply", original)
         for handoff in run.call_args_list[1:]:
-            self.assertNotIn("personal history", handoff.args[2])
-            self.assertNotIn("personal summary", handoff.args[2])
-        self.assertIn("/new claude personal switches back", self.tg.texts()[-2])
+            prompt = handoff.args[2]
+            self.assertIn("answer this", prompt)
+            for private in ("personal history", "personal summary", "Earlier assistant excerpt",
+                            "Quoted personal reply"):
+                self.assertNotIn(private, prompt)
+        self.assertEqual(self.state["1"]["history"][-2]["text"], "answer this")
+        switched = self.tg.texts()[-2]
+        self.assertTrue(switched.startswith("🔀 Switched agent\nAgent: codex (main)\nReason: "))
+        self.assertIn("/new claude personal switches back", switched)
+
+    def park_work_conversation(self):
+        self.state["1"] = dict(tb.new_chat("claude", "alt"), session="work-session")
+        chat = tb.conversations.ensure(self.state["1"], "claude")
+        original = chat["conv_id"]
+        tb.conversations.index(chat, [42], original, text="Private work reply")
+        tb.conversations.start_new(chat, "codex", "main")
+        chat["session"] = "open-session"
+        return original
+
+    def test_reply_to_unavailable_parked_destination_obeys_chat_mode(self):
+        reply = {"message_id": 42, "from": "bot", "text": "Private work reply"}
+        for mode in ("none", "top"):
+            for missing in ("provider", "work directory"):
+                with self.subTest(mode=mode, missing=missing):
+                    self.state.clear()
+                    self.tg = FakeTelegram()
+                    original = self.park_work_conversation()
+                    agents = ["codex"] if missing == "provider" else ["claude", "codex"]
+                    cfg = {"chain": ["codex-main", "claude-alt"], "rules": {"chat": {"mode": mode}}}
+                    logged_in = tb.accounts.logged_in
+                    with mock.patch.object(tb.job_routes, "load", return_value=cfg), \
+                            mock.patch.object(tb, "chat_agents", return_value=agents), \
+                            mock.patch.object(tb.accounts, "config_dir", return_value=pathlib.Path(self.tmp.name) / "missing"), \
+                            mock.patch.object(tb.accounts, "logged_in",
+                                              side_effect=lambda agent, account, *a, **kw:
+                                              account != "alt" or logged_in(agent, account, *a, **kw)), \
+                            mock.patch.object(tb.job_routes, "record") as record, \
+                            mock.patch.object(tb, "run_agent", return_value=("fallback-session", "done", None)) as run:
+                        self.say("answer this", reply_to=reply)
+                    first = record.call_args_list[0].args
+                    self.assertEqual((first[0].candidate.id, first[0].mode, first[1]), ("claude-alt", mode, "skipped"))
+                    if mode == "none":
+                        run.assert_not_called()
+                        self.assertIn("Fallback is off", self.tg.last()[0])
+                        self.assertEqual(self.state["1"]["conv_id"], original)
+                    else:
+                        run.assert_called_once()
+                        self.assertEqual(run.call_args.args[:2], ("codex", None))
+                        self.assertIn("answer this", run.call_args.args[2])
+                        self.assertNotIn("Private work reply", run.call_args.args[2])
+                        self.assertEqual(self.state["1"]["convs"][original]["session"], "work-session")
+                        self.assertIn("/new claude work switches back", self.tg.texts()[-2])
+
+    def test_reply_to_unavailable_parked_destination_with_legacy_routing(self):
+        self.park_work_conversation()
+        with mock.patch.object(tb, "chat_agents", return_value=["codex"]):
+            self.say("answer this", reply_to={"message_id": 42, "from": "bot", "text": "Previous reply"})
+        self.assertEqual(self.calls[-1][:2], ("codex", "open-session"))
+
+    def test_chat_return_command_uses_registered_model(self):
+        for model, id_, back in ((None, "local", "/new local"), ("local-qwen", "local-qwen", "/new local qwen")):
+            with self.subTest(model=model):
+                selected, route = tb.plan_route({"chain": [id_, "codex-main"], "rules": {}},
+                                                "local", "main", model, None, None)
+                self.assertEqual(selected.candidate.id, id_)
+                self.assertEqual(route["remaining"], ["codex-main"])
+                self.assertEqual(route["back"], back)
 
     def test_chat_quota_offer_checks_message_and_launches_the_selected_profile(self):
         from ra_common import agent_profiles, destinations

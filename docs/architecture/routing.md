@@ -107,8 +107,10 @@ Telegram starts each message on the selected conversation's route, including for
 configured chain, it uses the same fallback order and safe retry signals, with `down` as the default mode.
 Preflight failures and verified capacity rejections advance automatically. Quota rejections offer a
 Continue button bound to the stalled message and exact destination ID. The remaining IDs are consumed in
-order across attempts. Each switch parks the previous conversation and starts a new session. History and
-summaries only travel between matching account bindings. The return command names the original selection.
+order across attempts. Replying to a parked conversation checks its saved destination before applying the
+chat fallback mode. Each fallback switch parks the previous conversation and starts a new session. History,
+summaries, reply quotes and reaction excerpts only travel between matching account bindings. A switch to
+another binding receives the owner's new message and attachments. The return command names the original selection.
 When the chain is unset, the bridge uses its legacy `agent_settings.chat_fallback` handoff.
 
 `route.resolve` records mode, candidate ID, provider, optional account, requested and effective alias, position,
