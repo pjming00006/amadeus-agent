@@ -151,6 +151,10 @@ class CommitCheckTest(unittest.TestCase):
     # --- rollback, redeploy, first deploy, rewritten main ---
 
     def test_rollback_checks_the_target_itself(self):
+        # Put enough history after the matches in rev-list output to expose an early pipe close.
+        commit = "commit refs/heads/main\ncommitter a <a@example.com> 0 +0000\ndata 0\n\n"
+        subprocess.run(["git", "fast-import", "--quiet"], cwd=self.repo, input=commit * 32768,
+                       text=True, capture_output=True, check=True)
         good = self.web_commit("good")
         bad = self.pushed("pushed")
         last = self.web_commit("merge")
