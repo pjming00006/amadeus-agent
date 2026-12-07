@@ -56,6 +56,10 @@ host/lib/accounts.py        main/alt accounts: the one (provider, account) -> en
                             No host-wide "active" account: each Telegram chat picks its own (chat_selection.py)
                             Every caller uses it; never hard-code ~/.claude or ~/.codex (a test greps for it).
                             provider_script/start_chat: the one way Python calls provider.sh functions
+host/lib/job_routes.py      job routing, the host's side: resolve() picks (provider, account) for fresh email turns, tasks,
+                            follow-ups and new dev jobs from root's rules (ra_common/routes.py) + the job's explicit
+                            choices (each field on its own; a routed run is strict: no fallback, visible failure);
+                            route.resolve trace events; /routes status lines. docs/architecture/routing.md
 host/lib/chat/chat_selection.py  each chat's (agent, account): /new [agent] [account] parsing + checks, /agent report
 host/lib/chat/chat_titles.py     which chat a turn is in: "[Chat: private]" / '[Chat: group "<title>"]' under "[Now: …]"
                             (getChat, cached); known() groups for `agent-tasks chats`
@@ -282,7 +286,8 @@ host/rootlib/ra_common/     the root ra-* tools' only shared code (stdlib): trac
                             HTTP without redirects: ra-calendar, ra-github, the older tools still have their own), history.py
                             (read-only --history/--status of approval requests from a tool's audit log), owner_tz.py
                             (the owner's zone: chat config "timezone", ra-mail), delegations.py (peer reply
-                            mappings: ra-email, ra-mail); + sandbox_net.py/sandbox_relay.py,
+                            mappings: ra-email, ra-mail), routes.py (job routing rules: ra-routes writes,
+                            lib/job_routes.py reads); + sandbox_net.py/sandbox_relay.py,
                             copied from host/lib by agentctl install (ra-app egress), signed.py (root-signed agent-tasks
                             requests and dev jobs: ra-turn sign/check), sent_ids.py
                             (Gmail ids of ra-email's sends: ra-mail skips the bot's own copy by id), turn.py (root's turn records:
@@ -313,6 +318,11 @@ host/bin/ra-gpu             root-owned copy in /usr/local/bin: agent may sudo it
                             sign_gpu; no start from a read-only turn; runs ledger for today's hours; `stop
                             --host-shutdown` from systemd/remote-agent-gpu-stop.service at power-off, `refresh` from
                             idle-check; docs/architecture/gpu-model.md "Wake and stop")
+host/bin/ra-routes          root-owned copy in /usr/local/bin: agent may sudo it (job routing rules in
+                            /srv/agent/routing/routes.json, ra_common/routes.py: list; propose a change -> Approve /
+                            Discard card, refused from email, scheduled, follow-up and jobfail turns (turn.py records
+                            "mail" and "task" too); changed only by the owner's Lambda-signed /routes set|reset
+                            (wake-bot routes.py) or Approve tap (email_approval KINDS "routes"))
 host/bin/ra-homeline        root-owned copy in /usr/local/bin: the browser's home line (docs/MCP.md "Home line"):
                             --status/--off for the agent; /homeline on|off and over-budget page approvals only via
                             Lambda-signed taps (wake-bot homeline.py + email_approval KINDS); --spool (root,
@@ -358,6 +368,7 @@ terraform/modules/wake-bot/src/  Lambda: handler.py owns Telegram calls (telegra
                             callback_parts, webhook_call), the chat queue (send_to_bridge) and SSM (ssm_value,
                             secret); commands.py is the one Telegram menu source; tasks/deploy/bill/email_approval/homeline;
                             restarts.py: the /deploy overview's restart forecast from the changed files;
+                            routes.py: /routes (status from the bridge; set|reset signed for `ra-routes --approval`);
                             repo_create (new private repos: the only GitHub admin calls, on the owner's tap);
                             github_webhook.py: POST /github (HMAC with a Lambda-only secret, allowlisted repos)
                             -> one coalesced, delayed "pr_rescan" on the chat queue (no wake), lib/devjobs/pr_sync.py;

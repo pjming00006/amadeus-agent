@@ -4,6 +4,7 @@ usage limits, and the idle marker (a task, never owner activity). Fake Telegram,
 """
 
 import json
+import pathlib
 import re
 import shutil
 import threading
@@ -16,6 +17,7 @@ import support
 
 support.stub_boto3()
 import idle_stop  # noqa: E402
+import job_routes  # noqa: E402
 from chat import mail_turns  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
 from support import FakeTelegram  # noqa: E402
@@ -193,7 +195,8 @@ class BridgeTest(Base):
             self.assertIn("untrusted@example.com (unverified)", self.tg.sent[-1]["text"])
             self.assertNotIn("ignored", self.tg.sent[-1]["text"])
             self.assertIn("Mail chat off", mail_turns.command(self.tg, OWNER, -123, "/mailchat off"))
-            self.assertEqual([c.args[1] for c in traces.call_args_list], ["mailchat.set", "mailchat.off"])
+            self.assertEqual([c.args[1] for c in traces.call_args_list if c.args[1] != "route.resolve"],
+                             ["mailchat.set", "mailchat.off"])
 
     def test_mailchat_here_with_a_slow_membership_check_never_overrides_a_later_off(self):
         checking, release = threading.Event(), threading.Event()
@@ -270,7 +273,7 @@ class BridgeTest(Base):
         self.assertEqual(len(self.calls), 1)
         call = self.calls[0]
         self.assertEqual((call["agent"], call["account"], call["chat"], call["task_kind"]),
-                         ("claude", "main", OWNER, None))
+                         ("claude", "main", OWNER, "mail"))  # root records it: no routing proposals
         self.assertEqual(call["trace"]["entry"], "mail")
         self.assertIn("Email m1", call["text"])
         self.assertIn("Pay it", call["text"])
@@ -460,6 +463,76 @@ class BridgeTest(Base):
         mail_turns.tick(self.bridge, NOW)
         self.work_once()
         self.assertEqual(self.tg.sent, [])
+
+    # ---- job routing (lib/job_routes.py): the "email" rule, strict ----
+
+    def route_email(self, agent="deepseek", account="main", logged_in=True):
+        support.write_routes({"email": (agent, account)})
+        self.addCleanup(support.write_routes, {})
+        for k, v in {"chat_agents": lambda: ["claude", "codex", "deepseek"]}.items():
+            self.addCleanup(setattr, tb, k, getattr(tb, k))
+            setattr(tb, k, v)
+        p = mock.patch.object(job_routes.accounts, "logged_in", lambda agent, account, root=None: logged_in)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_every_fresh_email_path_runs_on_the_email_rule(self):
+        self.route_email()
+        spool_file([dict(fwd("d1", "Pay it"), kind="direct")], hexid="00000001")
+        spool_file([fwd("f1")], hexid="00000002")
+        spool_file([dict(fwd("b1", "file it"), kind="bcc")], hexid="00000003")
+        mail_turns.SPOOL.mkdir(parents=True, exist_ok=True)
+        (mail_turns.SPOOL / f"{NOW}-{'a' * 12}.peer.json").write_text(json.dumps(  # a correspondent, New Conversation
+            {"v": 1, "peer": {"id": "m1", "request": "a" * 12, "name": "muse", "path": fwd()["path"]}}))
+        mail_turns.tick(self.bridge, NOW)
+        for _ in range(4):
+            self.work_once()
+        self.assertEqual([(c["agent"], c["account"], c["task_kind"]) for c in self.calls],
+                         [("deepseek", "main", "mail")] * 3 + [("deepseek", "main", "peer_mail")])
+        self.assertTrue(all(m["text"].split("\n\n", 1)[1].startswith("[deepseek] ") for m in self.tg.sent))
+        events = [e for e in support.agent_actions("route.resolve") if e["meta"].get("task_id", "").startswith("mail-")]
+        self.assertEqual([(e["outcome"], e["meta"]["kind"], e["meta"]["agent"], e["meta"]["strict"],
+                           e["meta"]["agent_source"]) for e in events[-4:]], [("ok", "email", "deepseek", True, "route")] * 4)
+        self.assertNotIn("Pay it", json.dumps(events), "metadata only")
+
+    def test_a_routed_email_turn_never_falls_back(self):
+        self.route_email()
+        self.limited.add("deepseek")
+        tb.fallback_agents = lambda: ["claude"]
+        spool_file([fwd()])
+        mail_turns.tick(self.bridge, NOW)
+        self.work_once()
+        self.assertEqual([c["agent"] for c in self.calls], ["deepseek"], "no other agent ran it")
+        text = self.tg.sent[-1]["text"]
+        self.assertTrue(text.startswith("📨 Forwarded email\n❌ Not run\nReason: deepseek hit its usage limit"), text)
+        self.assertIn("No fallback: a routing rule picked this agent and account.", text)
+        self.assertIn("Routing rule: Fresh email turns -> deepseek (main)", text)
+        self.assertEqual(support.agent_actions("route.fallback")[-1]["reason"], "strict_route")
+
+    def test_a_routed_email_turn_that_cant_run_says_so_and_runs_nothing(self):
+        self.route_email("codex", "alt", logged_in=False)
+        spool_file([fwd()])
+        mail_turns.tick(self.bridge, NOW)
+        self.work_once()
+        self.assertEqual(self.calls, [])
+        text = self.tg.sent[-1]["text"]
+        self.assertIn("Reason: codex (alt) can't run it: codex (alt) isn't logged in or ready", text)
+        self.assertIn("Routing rule: Fresh email turns -> codex (alt)", text)
+        self.assertEqual(support.agent_actions("route.resolve")[-1]["reason"], "route_unavailable")
+
+    def test_unreadable_rules_stop_the_turn_visibly(self):
+        support.write_routes({"email": ("deepseek", "main")})
+        self.addCleanup(support.write_routes, {})
+        pathlib.Path(job_routes.ROUTES_FILE).write_text("{not json")
+        spool_file([fwd()])
+        mail_turns.tick(self.bridge, NOW)
+        self.work_once()
+        self.assertEqual(self.calls, [])
+        self.assertIn("Reason: the routing rules can't be read", self.tg.sent[-1]["text"])
+
+    def test_a_resumed_correspondent_conversation_ignores_the_email_rule(self):
+        self.route_email("codex", "alt")
+        self.test_resume_runs_in_the_original_conversation_with_the_reply_as_untrusted_data()  # claude, personal
 
     def test_run_loop_ticks(self):
         spool_file([fwd()], t=int(time.time()))

@@ -35,6 +35,7 @@ MENU = [
     ("sendas", "External email From: Bot or Me"),
     ("homeline", "Browser home line: /homeline on | off | status"),
     ("laptop", "Laptop browser for agents: /laptop on | off | status"),
+    ("routes", "Job routing: /routes, /routes set | reset"),
 ]
 
 HELP = (
@@ -74,7 +75,10 @@ HELP = (
     "/sendas  send external email as the bot or as you (your registered alias)\n"
     "/homeline on | off | status  let the browser retry a blocked page once through your Mac (off by default)\n"
     "/laptop on | off | status  let agents use the agent Chrome on your Mac for sites that block the host "
-    "(off by default)"
+    "(off by default)\n"
+    "/routes  which agent and account runs fresh email turns, tasks, follow-ups and new dev jobs; "
+    "/routes set KIND AGENT [ACCOUNT] routes it there (strict: no fallback), /routes reset KIND|all goes back to the "
+    "default"
 )
 
 

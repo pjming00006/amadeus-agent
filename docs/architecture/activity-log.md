@@ -18,7 +18,7 @@ flowchart LR
 
 - **Schema** (`activity_event.py`, the same file in `host/rootlib/ra_common/` and the Lambda's `src/`; a test keeps
   them identical): `ts` (UTC, `Z`), `source` (email, drive, app, calendar, repo, task, followup, deploy, power,
-  sendas, chat, job, homeline, mail, github, gateway, gpu, peer), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
+  sendas, chat, job, homeline, mail, github, gateway, gpu, peer, routes), `action`, `request_id` (or null), `outcome` (proposed, approved, confirmed, discarded, cancelled,
   expired, started, sent, done, failed, refused, noop), `actor` (owner, agent, system), `subject` (one clean line,
   at most 160 characters) and a few small `details`. Never tokens, keys, signatures, hashes, bodies or file
   contents: detail keys that sound like one are dropped, and writers pass only names, ids and counts.

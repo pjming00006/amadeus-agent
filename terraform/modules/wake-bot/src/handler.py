@@ -26,6 +26,7 @@ dev job's Retry: the bridge's);
 "app:..." -> email_approval.handle_app_callback (Approve/Discard for an app's new commit or apply step, ra-app);
 "calendar:..." -> email_approval.handle_calendar_callback (Approve/Discard for a Google Calendar change, ra-calendar).
 "homeline:..." -> email_approval.handle_homeline_callback (Approve/Discard for a page via the home line, ra-homeline).
+"routes:..." -> email_approval.handle_routes_callback (Approve/Discard for an agent's job routing proposal, ra-routes).
 "repo:..." -> repo_create.handle_callback (Create/Discard for a new private GitHub repo, ra-repo).
 
 Emoji reactions (message_reaction): the owner's (ALLOWED_USER_IDS), in their private chat with the bot or in a
@@ -59,13 +60,14 @@ Direct invocations (no URL):
   {"calendar_proposal": ...} host's ra-calendar: show an event change for approval (email_approval.py)
   {"calendar_notice": ...}  host's ra-calendar: the outcome of an approved change
   {"homeline_proposal": ...} host's ra-homeline: show an over-budget home-line page open for approval
+  {"routes_proposal": ...}  host's ra-routes: show an agent's job routing proposal for approval
   {"repo_proposal": ...}    host's ra-repo: show a new-repo request for approval (repo_create.py)
   {"repo_discard": ...}     host's ra-repo: drop a waiting new-repo request
   {"gpu_request": ...}      host's ra-gpu: status/start/stop of the GPU model box, root-signed (gpu.py)
 The host role may invoke this function, so nothing in a direct invocation is trusted as the owner.
 
 Activity log (activity.py): every button tap (CALLBACKS) and every command that changes something (/wake,
-/sleep, /deploy, /sendas, /homeline, /laptop, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
+/sleep, /deploy, /sendas, /homeline, /laptop, /routes, /cancel, /at, /every; the Shortcut's wake/sleep too; the bridge's /new,
 /stopjob, /here, /chats <n>, /devchat here|off, /overview on|off and /agent once queued: forward_command) records one event in the activity bucket,
 which the host can read but not write. One way to write: activity.record(..., who(user_id), ...).
 The host's repo_discard (the agent dropping its own request) is recorded too (repo_create.handle_discard).
@@ -348,6 +350,7 @@ CALLBACKS = {
     "app": (callback_handler("email_approval", "handle_app_callback"), "app"),
     "calendar": (callback_handler("email_approval", "handle_calendar_callback"), "calendar"),
     "homeline": (callback_handler("email_approval", "handle_homeline_callback"), "homeline"),
+    "routes": (callback_handler("email_approval", "handle_routes_callback"), "routes"),
     "repo": (callback_handler("repo_create", "handle_callback"), "repo"),
     "task": (callback_handler("tasks", "handle_callback", False), "task"),
 }
@@ -676,6 +679,11 @@ def cmd_laptop(text, chat_id, user_id):
     return homeline.cmd_laptop(text, chat_id, user_id)
 
 
+def cmd_routes(text, chat_id, user_id):
+    import routes
+    return routes.cmd_routes(text, chat_id, user_id)
+
+
 def cmd_reply(fn):
     return lambda text, chat_id, user_id: telegram_reply(chat_id, fn())
 
@@ -701,6 +709,7 @@ COMMANDS = {
     "peer": (LAMBDA, cmd_peer),
     "homeline": (LAMBDA, cmd_homeline),
     "laptop": (LAMBDA, cmd_laptop),
+    "routes": (LAMBDA, cmd_routes),
     **dict.fromkeys(("tasks", "cancel", "at", "every"), (LAMBDA, cmd_task)),
     **dict.fromkeys(("new", "agent", "jobs", "job", "stopjob", "here", "where", "chats", "devchat", "mailchat", "overview"),
                     (BRIDGE, None)),
@@ -1234,6 +1243,7 @@ def handle_scheduled(event_task):
         send_to_bridge({
             "chat_id": task["chat_id"], "user_id": task.get("user_id"), "text": task["prompt"], "trace_id": trace_id,
             "task": {"id": task["id"], "agent": task.get("agent"), "account": task.get("account"),
+                     **({"account_source": task["account_source"]} if task.get("account_source") else {}),
                      "summary": task.get("summary"), "kind": task.get("kind") or "task",
                      **({"origin_trace_id": origin_trace_id} if origin_trace_id else {})},
         })
@@ -1340,6 +1350,9 @@ def handler(event, context):
     if "homeline_proposal" in event:
         import email_approval
         return email_approval.handle_proposal(event["homeline_proposal"], "homeline")
+    if "routes_proposal" in event:
+        import email_approval
+        return email_approval.handle_proposal(event["routes_proposal"], "routes")
     if "repo_proposal" in event:
         import repo_create
         return repo_create.handle_proposal(event["repo_proposal"])
