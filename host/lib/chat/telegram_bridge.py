@@ -103,7 +103,8 @@ import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
-from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
+from chat.chat_reply import unavailable_before_dispatch
+from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_turn import switch_agent as switch_chat_agent
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
@@ -124,7 +125,6 @@ from chat.telegram_api import TG_LIMIT, Telegram  # noqa: F401  (dev_jobs uses t
 RA_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 RA_NAME = host_config.ra_name()
 STATE_FILE = pathlib.Path.home() / ".local/state/remote-agent/telegram-chats.json"
-RUN_TIMEOUT = 30 * 60
 KILL_WAIT = 10  # after killing provider_chat, wait at most this long for its output pipes to close
 TIMEZONE = "UTC"  # replaced from the chat config at startup
 
@@ -215,7 +215,7 @@ def with_now(text, chat_id=None):
 
 
 def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, images=(), account=None, trace=None,
-              task_kind=None, conv_id=None, model=None):
+              task_kind=None, conv_id=None, model=None, ordered=False):
     """One provider_chat turn -> (session_id, reply text, limit). limit is None, or
     {"resets": "<text>"|None} when the provider reported its usage limit.
     provider_chat runs in its own process group, so turn.abort() can stop all of it. images: RA_IMAGES.
@@ -224,7 +224,9 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     trace id goes to the agent as RA_TRACE_ID (a new one when missing) and one turn event is written.
     task_kind: RA_TASK_KIND (task | followup | jobfail); conv_id (else turn.conv_id): RA_CONV_ID. model: RA_MODEL. The caller's
     trace dict gets "trace_id", "outcome", "reason" and "error" (the reply, on outcome "error")."""
-    caller, trace = trace, dict(trace or {}, provider=agent, account=account or accounts.DEFAULT, message_chars=len(text or ""))
+    caller, trace = trace, dict(trace or {}, provider=agent,
+                                account=job_routes.binding(agent, account or accounts.DEFAULT),
+                                message_chars=len(text or ""))
     trace.update(Turn.queue_of(turn or current_turn()))  # queue_ms, slot_wait_ms, concurrency (Bridge.next_message)
     trace["trace_id"] = tracing.valid_trace_id(trace.get("trace_id")) or tracing.new_trace_id()
     trace.setdefault("attachments", len(images or ()))
@@ -233,7 +235,7 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
     model = chat_selection.model_env(agent, model)  # the turn event's metrics.model names the alias it ran on
     result, outcome, reason, out = _run_agent(agent, session, text, chat_id, user_id, turn, images, account,
                                               trace["trace_id"], task_kind, conv_id or getattr(turn, "conv_id", None),
-                                              model)
+                                              model, ordered)
     tracing.write_bridge_turn(trace, result[0], outcome, reason, out, started)
     turn_record.kill_strays(trace["trace_id"])  # nothing the turn started outlives it detached
     (caller if isinstance(caller, dict) else {}).update(trace_id=trace["trace_id"], outcome=outcome, reason=reason,
@@ -244,17 +246,19 @@ def run_agent(agent, session, text, chat_id=None, user_id=None, turn=None, image
 
 
 def _run_agent(agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None, conv_id=None,
-               model=None):
+               model=None, ordered=False):
     """run_agent's work -> ((session_id, reply, limit), outcome, reason, stdout) for the turn event."""
     extra = dict(RA_INSTRUCTIONS=instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
                  RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
-                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None)  # None: unset
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
+                 RA_ORDERED_ROUTE="1" if ordered else None)  # None: unset
     down = gpu_wake.before_turn(RA_ROOT, agent, TG, chat_id, trace_id, extra)  # the GPU box of a local-model agent
     if down:  # as if provider_chat said "unavailable": the same fallback (chat_turn, unattended_turn)
-        return (None, f"{agent} error: {agent} isn't available: {down}", {"resets": None, "unavailable": down}), \
-            "error", "unavailable", ""
+        return unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
     try:
-        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT, errors="replace")
+        legacy_resume = not task_kind and accounts.saved_gateway_work(agent, account, session, RA_ROOT)
+        p = accounts.start_chat(agent, account or accounts.DEFAULT, session, extra, RA_ROOT,
+                                legacy_gateway_resume=legacy_resume, errors="replace")
     except (ValueError, OSError) as e:
         return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
     if turn:
@@ -282,8 +286,8 @@ UNKNOWN = notice("❓ Unknown command", "Send /help for the list.")
 
 
 def chat_account(chat):
-    """The chat's account (lib/chat/chat_selection.py), with this module's default agent."""
-    return chat_selection.chat_account(chat, default_agent())
+    """The account of the current session, including saved gateway Work sessions."""
+    return chat_selection.resume_account(chat or {}, default_agent())
 
 
 def new_chat(agent=None, account=accounts.DEFAULT):
@@ -362,15 +366,14 @@ def turn_kind(body):
 def current_selection(state, key):
     """(agent, session, account) of the chat's current conversation (made one if new). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    return chat["agent"], chat["session"], chat_account(chat)
+    return chat["agent"], chat["session"], chat_selection.resume_account(chat)
 
 
 def route_reply(state, key, msg, turn, agents):
     """An owner message replying to another conversation's message switches to it (lib/chat/conversations.py).
     -> (switch id or None, (notice, buttons) or None). Caller holds the lock."""
     chat = conversations.ensure(state.setdefault(key, new_chat()), default_agent())
-    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, lambda a, acct: (
-        chat_selection.choose(None, agents, a, acct if acct != accounts.DEFAULT else None, default_agent())))
+    sw, note = conversations.switch_for_reply(chat, msg, turn.sent, agents, TIMEZONE, chat_selection.check_resume)
     save_state(state)  # a switch, or a bare /new or /here's carried quote this message took
     if sw:
         log(f"chat {key}: a reply switched to conversation {chat.get('conv_id')}")
@@ -611,9 +614,7 @@ def fast_reply(text, bridge_note=None, chat=None):
         return host_status.report(bridge_note)
     if cmd == "/usage":
         import usage_limits  # same directory; lazy, so a bug there can't break chat
-        return usage_limits.report(chat_agents(), current=chat_selection.chat_agent(chat, default_agent()),
-                                   current_account=chat_account(chat), fallbacks=fallback_agents(),
-                                   tz_name=TIMEZONE)
+        return usage_limits.chat_report(chat, chat_agents(), fallback_agents(), TIMEZONE, default_agent())
     return job_command(text)
 
 

@@ -483,7 +483,7 @@ class FeatureTest(unittest.TestCase):
         self.assertEqual(text, "🤖 Agents\nAgent: claude (main)\nConversation: new\n"
                                "Fallback: codex (same account when it has one)\n"
                                "\n"
-                               "Accounts (▶ = this chat):\n"
+                               "Availability (▶ = this chat):\n"
                                "claude: ▶ main (logged in) · alt (not logged in)\n"
                                "codex: main (logged in) · alt (not logged in)\n"
                                "\n"

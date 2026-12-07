@@ -46,6 +46,7 @@ from datetime import datetime
 
 import accounts  # same directory
 import host_config  # same directory
+from chat import chat_selection
 from chat.telegram_format import BUTTON, notice
 
 CONV_KEYS = ("profile_id", "conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
@@ -210,14 +211,15 @@ def label(conv, default_agent=None):
     return agent if not account or account == "main" else f"{agent}/{account}"
 
 
-def _who(conv):
-    return conv.get("agent") or "?", conv.get("account") or accounts.DEFAULT
-
-
 def _agent_line(target, prev):
-    who = _who(target)
-    name = accounts.label(*who)
-    return name + f" (was {accounts.label(*_who(prev))})" if prev and _who(prev) != who else name
+    name = destination_label(target)
+    before = destination_label(prev) if prev else name
+    return name + f" (was {before})" if before != name else name
+
+
+def destination_label(conv, default_agent=None):
+    agent = conv.get("agent") or default_agent or "?"
+    return chat_selection.destination_label(agent, conv.get("account") or accounts.DEFAULT, conv.get("model"))
 
 
 def title(conv):
@@ -230,7 +232,7 @@ def route(chat, reply, here, agents, check=None):
                                 message is in the current conversation or not indexed)
     ("switch", conv_id, None)   continue the replied-to message's conversation
     ("fallback", conv_id, why)  it's another conversation, but it can't be continued here
-    check(agent, account) raises ValueError when that account can't be used (chat_selection.choose)."""
+    check(target) raises ValueError when the saved launch binding can't be used."""
     mid = reply.get("message_id") if isinstance(reply, dict) else None
     cid = conv_of(chat, mid)
     if here or not cid or cid == chat.get("conv_id") or cid not in (chat.get("convs") or {}):
@@ -243,7 +245,7 @@ def route(chat, reply, here, agents, check=None):
         return "fallback", cid, "it has no session to resume"
     if check:
         try:
-            check(agent, target.get("account"))
+            check(target)
         except ValueError as e:
             return "fallback", cid, f"{label(target)} can't be used now ({e})"
     return "switch", cid, None
@@ -311,7 +313,7 @@ def quoted(text):
 
 def where_report(chat, tz=None, default_agent=None):
     conv = current(chat)
-    agent = accounts.label(conv.get("agent") or default_agent or "?", conv.get("account"))
+    agent = destination_label(conv, default_agent)
     lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Agent: {agent}",
              *([f"Model: {conv['model']}"] if conv.get("model") else []),
              f"Started: {stamp(conv.get('created'), tz)}" if conv.get("created") else "Started: -",
@@ -445,12 +447,14 @@ def commit_turn(state, key, turn, initial_chat, session, account, what, update, 
     return True
 
 
-def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None):
+def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz=None, t=None, model=None):
     """A scheduled run's result: a parked conversation (current only once the owner replies to it)."""
     from chat.chat_history import remember
     t = t or now()
     conv = {"conv_id": new_id(), "agent": agent, "account": account, "session": session,
             "title": task_title(task, t, tz), "created": t, "last_active": t, "last_reply": t}
+    if model:
+        conv["model"] = model
     if task.get("run_profile_id"):
         conv["profile_id"] = task["run_profile_id"]
     remember(conv, "user", prompt)
@@ -531,7 +535,7 @@ def pick_recent(chat, number):
 
 def go_to(chat, conv_id, agents, check=None):
     """Make conversation conv_id current (/chats). The current one is parked (dropped if empty).
-    check(agent, account) raises ValueError when that account can't be used.
+    check(target) raises ValueError when the saved launch binding can't be used.
     -> (target conv, None) when switched or already current, else (target or None, why not)."""
     if conv_id and conv_id == chat.get("conv_id"):
         return current(chat), None
@@ -545,7 +549,7 @@ def go_to(chat, conv_id, agents, check=None):
         return target, "it has no session to resume"
     if check:
         try:
-            check(agent, target.get("account"))
+            check(target)
         except ValueError as e:
             return target, f"{label(target)} can't be used now ({e})"
     chat["convs"].pop(conv_id)

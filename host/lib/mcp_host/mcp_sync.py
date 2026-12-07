@@ -94,14 +94,7 @@ def share(ctx, name):
 
 
 def load_provider(name, root=RA_ROOT):
-    """providers/<name>/mcp.py as a module, or None. exec'd from source (no __pycache__ in the bundle)."""
-    path = pathlib.Path(root) / "providers" / name / "mcp.py"
-    if not path.is_file():
-        return None
-    mod = types.ModuleType(f"ra_mcp_{name}")
-    mod.__file__ = str(path)
-    exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)  # noqa: S102 (our own code)
-    return mod
+    return accounts.load_provider_module(name, "mcp", root)
 
 
 def contexts(provider, home=None, root=RA_ROOT):

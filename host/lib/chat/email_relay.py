@@ -178,7 +178,6 @@ def run_routes_status(tg, body, agents=None):
     try:
         state = job_routes.load()
         lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state)
-        rules = sum("strict" in line for line in lines)
         profiles_unreadable = False
         try:
             profiles = named_profiles.load()
@@ -186,9 +185,12 @@ def run_routes_status(tg, body, agents=None):
         except Failed:
             lines.append("⚠️ Saved profiles are unreadable.")
             profiles_unreadable = True
-        text = notice("🧭 Job routing", *lines, "Change: /routes set KIND AGENT [ACCOUNT], /routes reset KIND|all.")
-        tracing.write_action("bridge", "route.status", "ok", None, trace_id,
-                             rules=rules, profiles_unreadable=profiles_unreadable)
+        text = notice("🧭 Job routing", *lines, "Set route: /routes set KIND DESTINATION",
+                      "Set order: /routes set chain ID …", "Reset order: /routes reset chain")
+        chain = state.get("chain")
+        tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=len(state["rules"]),
+                             chain_configured=chain is not None, candidates=len(chain or ()),
+                             profiles_unreadable=profiles_unreadable)
     except job_routes.RouteError as e:
         text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)

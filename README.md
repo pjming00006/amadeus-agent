@@ -22,6 +22,7 @@ New here? Start with **[docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)**: what it does,
   - [Data volume snapshots](docs/setup/snapshots.md#data-volume-snapshots)
     - [Restore from a snapshot](docs/setup/snapshots.md#restore-from-a-snapshot)
   - [Day to day](docs/setup/day-to-day.md#day-to-day)
+  - [Model capabilities and settings](docs/architecture/model-capabilities.md#model-capabilities-and-settings)
   - [Deploying from Telegram](docs/setup/telegram-deploy.md#deploying-from-telegram)
     - [Deploy or deploy now](docs/setup/telegram-deploy.md#deploy-or-deploy-now)
   - [Waking from your phone](docs/setup/wake.md#waking-from-your-phone)

@@ -33,13 +33,20 @@ import re
 
 import accounts  # same directory
 import host_config  # same directory
-from chat import telegram_files
+import job_routes
+from chat import capability_card, telegram_files
 
 NEW_USAGE = "Usage: /new [agent [model]] [main|alt] [message], e.g. /new claude work, /new deepseek pro"
 MODELS_RE = re.compile(r'^CHAT_MODELS="([a-z0-9=_. -]*)"\s*$', re.M)
 MODEL_SETTING_RE = re.compile(r"^CHAT_MODEL_SETTING=([A-Za-z0-9_]+)\s*$", re.M)
 WORD_RE = re.compile(r"[a-z0-9]+")
 ALIAS_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+class UnsupportedAccount(ValueError):
+    def __init__(self, reason, command):
+        super().__init__(reason)
+        self.command = command
 
 
 def models_of(agent, root=None):
@@ -97,10 +104,15 @@ def model_label(agent, model, root=None, cfg=None):
     return f"Invalid default alias {default[:80]!r}"
 
 
+def destination_label(agent, account, model=None):
+    return job_routes.destination(agent, account, model or default_model(agent)).label
+
+
 def new_text(agent, account, model=None, root=None):
     """The /new command that starts a conversation like this one (agent, its model, account)."""
     word = model_word(agent, model, root) if model else None
-    return " ".join(filter(None, ("/new", agent, word, account)))
+    binding = job_routes.binding(agent, account, root)
+    return " ".join(filter(None, ("/new", agent, word, binding)))
 
 
 def chat_agent(chat, default=None):
@@ -110,6 +122,32 @@ def chat_agent(chat, default=None):
 def chat_account(chat, default=None):
     """The chat's account for its agent (main for chats from before accounts were per chat)."""
     return accounts.pick(chat_agent(chat, default), (chat or {}).get("account"))
+
+
+def resume_account(chat, default=None):
+    agent = chat_agent(chat, default)
+    if accounts.saved_gateway_work(agent, chat.get("account"), chat.get("session")):
+        return "alt"
+    return chat_account(chat, default)
+
+
+def check_work_dir(agent, account, root):
+    d = accounts.config_dir(agent, account, root=root)
+    if d is None or not d.is_dir():
+        hint = ("" if accounts.single_binding(agent, root) else f" {accounts.login_hint(agent, account)}")
+        raise ValueError(f"{accounts.label(agent, account)} isn't set up.{hint}")
+
+
+def check_resume(target):
+    agent = target["agent"]
+    account = target.get("account") or accounts.DEFAULT
+    root = accounts.RA_ROOT
+    if account not in accounts.accounts_of(agent, root) and not accounts.saved_gateway_work(
+        agent, account, target.get("session"), root
+    ):
+        raise ValueError(f"{agent} has only the main account.")
+    if account != accounts.DEFAULT:
+        check_work_dir(agent, account, root)
 
 
 def parse_selection(text, agents, root=None):
@@ -142,7 +180,7 @@ def parse_new(text, agents, root=None):
     return agent, account, rest
 
 
-def choose(chat, agents, want_agent, want_account, default=None, root=None):
+def choose(chat, agents, want_agent, want_account, default=None, root=None, *, want_model=None):
     """The (agent, account) a /new picks, given the chat's current selection. Raises
     ValueError (with what to do) when the account can't be used; never runs provider.sh, so
     it's quick enough for the bridge's main thread (a stale login shows on the first turn)."""
@@ -151,16 +189,16 @@ def choose(chat, agents, want_agent, want_account, default=None, root=None):
     current = chat_agent(chat, default)
     agent = want_agent or (current if current in agents else default)
     if want_account:
+        if accounts.single_binding(agent, root) and want_account != accounts.DEFAULT:
+            model = want_model or choose_model(chat, agent, want_agent, None, root)
+            raise UnsupportedAccount(f"{agent} has no selectable account.", new_text(agent, None, model, root))
         if want_account not in accounts.accounts_of(agent, root):
             raise ValueError(f"{agent} has only the main account.")
         account = want_account
     else:
         account = accounts.pick(agent, (chat or {}).get("account"), root)
     if account != accounts.DEFAULT:
-        d = accounts.config_dir(agent, account, root=root)
-        if d is None or not d.is_dir():
-            raise ValueError(f"{accounts.label(agent, account)} isn't set up. "
-                             f"{accounts.login_hint(agent, account)}")
+        check_work_dir(agent, account, root)
     return agent, account
 
 
@@ -188,33 +226,92 @@ def pick_new(chat, agents, text, default=None, picked=None, model=None, root=Non
     if picked:
         agent, account = picked
     else:
-        agent, account = choose(chat, agents, want, want_account, default, root)
+        agent, account = choose(chat, agents, want, want_account, default, root, want_model=want_model)
         model = choose_model(chat, agent, want, want_model, root)
     return agent, account, model_env(agent, model, root), rest
 
 
-def logged_in_checker(agent, account):
-    return accounts.logged_in(agent, account)
+def logged_in_checker(agent, account, model=None):
+    return accounts.logged_in(agent, account, model=model) if model else accounts.logged_in(agent, account)
 
 
 def agent_report(chat, agents, fallbacks, features, checker=None, default=None):
     """/agent. features: {agent: set}. checker(agent, account) -> logged in (seconds each:
     run in parallel, and the bridge answers /agent on its own thread)."""
-    checker = checker or logged_in_checker
+    from model_capabilities import PROVIDERS, selected
+
     agent, account = chat_agent(chat, default), chat_account(chat, default)
-    pairs = [(a, acct) for a in agents for acct in accounts.accounts_of(a)]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(pairs), 1)) as pool:
-        state = dict(zip(pairs, pool.map(lambda pa: checker(*pa), pairs)))
-    model = model_label(agent, chat_model(chat, agent))
-    lines = ["🤖 Agents", f"Agent: {accounts.label(agent, account)}", *([f"Model: {model}"] if model else []),
+    cfg = host_config.load()
+    chain = job_routes.ui_chain()
+    entries = job_routes.ui_destinations(agents)
+    stored_account = (chat or {}).get("account")
+    session = (chat or {}).get("session")
+    own_model = chat_model(chat, agent)
+    gateways = {a for a in agents if a in PROVIDERS and accounts.single_binding(a)}
+    report = selected(agent, stored_account, own_model, cfg, session=session) if agent in PROVIDERS else None
+    alias = model_env(agent, default_model(agent, cfg=cfg))
+    alias = own_model or alias
+    current = job_routes.destination(agent, account, alias)
+    if report and report.binding in ("saved_gateway", "unsupported"):
+        current = None
+
+    def ready(dest):
+        if checker:
+            return checker(dest.agent, dest.binding)
+        return logged_in_checker(dest.agent, dest.binding, dest.alias)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(entries), 1)) as pool:
+        state = dict(zip((d.ref for d in entries), pool.map(ready, entries)))
+
+    if report and not report.selectable_logins:
+        model = report.observed_model_alias or "Unknown"
+        if report.observed_model_alias and report.alias_source != "conversation":
+            model += " (default)"
+    elif agent == "codex":
+        model = capability_card.model_value(report)
+    else:
+        model = model_label(agent, own_model, cfg=cfg)
+    label = current.label if chain is not None and current else accounts.label(agent, account)
+    lines = ["🤖 Agents", f"Agent: {label}", *([f"Model: {model}"] if model else []),
              f"Conversation: {'ongoing' if (chat or {}).get('session') else 'new'}",
              f"Fallback: {', '.join(fallbacks) or 'none'} (same account when it has one)", "",
-             "Accounts (▶ = this chat):"]
-    for a in agents:
-        parts = [f"{'▶ ' if (a, acct) == (agent, account) else ''}{acct} "
-                 f"({'logged in' if state[(a, acct)] else 'not logged in'})"
-                 for acct in accounts.accounts_of(a)]
-        lines.append(f"{a}: " + " · ".join(parts))
+             "Availability (▶ = this chat):" if chain is None else "Destinations (▶ = this chat):"]
+    if chain is None:
+        for a in agents:
+            if a in gateways:
+                gateway = report if a == agent else selected(a, None, None, cfg)
+                marker = "▶ " if a == agent and not (current and current.alias) else ""
+                setup = capability_card.setup_value(gateway).lower()
+                if gateway.binding in ("saved_gateway", "unsupported"):
+                    setup = f"{setup} · {capability_card.gateway_binding(gateway)}"
+                rows = []
+                for dest in entries:
+                    if dest.agent != a:
+                        continue
+                    status = "ready" if state[dest.ref] else "unavailable"
+                    if dest.alias:
+                        mark = "▶ " if dest == current else ""
+                        rows.append(f"  {mark}{dest.label} · {status}")
+                    else:
+                        setup = f"{setup} · {status}"
+                lines.append(f"{a}: {marker}{setup}")
+                lines.extend(rows)
+                continue
+            parts = [f"{'▶ ' if dest == current else ''}{dest.account or dest.binding} "
+                     f"({'logged in' if state[dest.ref] else 'not logged in'})"
+                     for dest in entries if dest.agent == a]
+            lines.append(f"{a}: " + " · ".join(parts))
+    else:
+        if chain == []:
+            lines.append("Global chain: empty")
+        for dest, rank in job_routes.ordered(entries, chain):
+            mark = "▶ " if current and dest.ref == current.ref else ""
+            ready_label = "ready" if dest.account is None else "logged in"
+            unavailable = "unavailable" if dest.account is None else "not logged in"
+            login = ready_label if state[dest.ref] else unavailable
+            lines.append(f"{mark}{job_routes.display_order(rank, chain)}{dest.label} · {login}")
+        if report and report.binding in ("saved_gateway", "unsupported"):
+            lines.append(f"{agent}: ▶ {capability_card.gateway_binding(report)}")
     lines += ["", telegram_files.feature_table(agents, agent, features), "",
               "Switch: /new <agent> <main|alt> (either, or both)."]
     lines += [f"Models: /new {a} {' | '.join(models_of(a))}" for a in agents if models_of(a)]

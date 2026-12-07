@@ -723,9 +723,9 @@ cmd_skills() {
   esac
 }
 
-# The accounts a provider has (both when provider.sh declares ACCOUNT_ENV, else personal).
+# Login selection is independent of the CLI config directory.
 provider_accounts() {
-  if grep -q '^ACCOUNT_ENV=' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
+  if grep -qx 'ACCOUNT_BINDINGS=multi' "$RA_ROOT/providers/$1/provider.sh" 2>/dev/null; then echo "${ACCOUNTS[@]}"; else echo main; fi
 }
 
 # The alt account's dir if it exists (created by `login --account alt`), else nothing.
@@ -751,7 +751,7 @@ as_agent_cmd() {
 ensure_work_account() {
   local p=$1 d
   d=$(accounts_py dir "$p" alt) || die "$p has no alt account"
-  [ -n "$d" ] || die "$p has no alt account (provider.sh declares no ACCOUNT_ENV)"
+  [ -n "$d" ] || die "$p has no alt account"
   # The agent controls this path: never touch it as root (a symlink to /etc would hand it over),
   # and refuse a symlink outright. mkdir/chmod run as the agent, so they can't reach root's files.
   [ ! -L "$d" ] || die "$d is a symlink; remove it (a alt account dir must be a real directory)"
