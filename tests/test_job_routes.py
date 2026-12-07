@@ -614,8 +614,22 @@ class ProposalTest(RaRoutesBase):
         code, out, _ = self.run_it("list")
         self.assertEqual(code, 0)
         self.assertIn("Global chain: unset (legacy routing)", out)
-        self.assertIn("Fresh email turns: default · Fallback: default", out)
-        self.assertIn("Telegram chats: selected conversation · Fallback: down", out)
+        self.assertIn("Fresh email turns: default · Fallback: legacy", out)
+        self.assertIn("Telegram chats: selected conversation · Fallback: legacy", out)
+
+    def test_saved_modes_show_effective_fallback_when_chain_is_unset(self):
+        state = {"changed": 0, "rules": {"email": {"ref": "claude-main", "mode": "top", "changed": 0},
+                                         "chat": {"mode": "none", "changed": 0}}}
+        self.rt.save_rules(state)
+        code, out, err = self.run_it("list")
+        self.assertEqual(code, 0, err)
+        email = "Fallback: none (top when chain has destinations)"
+        chat = "Fallback: legacy (none when chain is set)"
+        self.assertIn(f"Fresh email turns: claude (main) · {email}", out)
+        self.assertIn(f"Telegram chats: selected conversation · {chat}", out)
+        lines = job_routes.status_lines(state=state, check_login=False)
+        self.assertIn(f"Fresh email turns: claude (main) · strict · {email} · ready", lines)
+        self.assertIn(f"Telegram chats: selected conversation · {chat}", lines)
 
 
 class RelayTest(unittest.TestCase):

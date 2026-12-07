@@ -105,7 +105,7 @@ from chat import chat_idle, chat_selection, chat_titles, conversations, group_ca
 from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_reply import unavailable_before_dispatch
 from chat.chat_turn import RUN_TIMEOUT, Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
-from chat.chat_turn import continue_route, load_route_state, next_route, plan_route, run_with_typing
+from chat.chat_turn import continue_route, keep_for_stay, load_route_state, next_route, plan_route, run_with_typing
 from chat.chat_turn import switch_agent as switch_chat_agent
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
@@ -330,14 +330,16 @@ def handle(tg, allowed, state, msg, turn=None):
                 return
             sel = current_selection(state, key, preserve_route=preserve_route)
         images = r.get("images") or []
+        saved_files = r.get("saved_files") or ()
+        if saved_files:
+            msg = dict(msg, reply_to=r.get("reply_to"))
         return chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
-                         r.get("need"), attachments=len(r.get("saved_paths") or images), message=r.get("message"),
-                         saved_paths=r.get("saved_paths") or (),
+                         r.get("need"), attachments=len(saved_files or r.get("saved_paths") or images),
+                         message=r.get("message"), saved_files=saved_files, saved_paths=r.get("saved_paths") or (),
                          route_state=route_state, trace_id=trace_id)
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
-    file = files[0] if files else None
-    if not text and not file:
+    if not text and not files:
         return "noop", "empty_message"
 
     with turn.lock:
@@ -348,29 +350,34 @@ def handle(tg, allowed, state, msg, turn=None):
         model = chat_selection.chat_model(state.get(key), agent)
     if note:  # the switch notice goes out before anything runs
         tg.send(chat_id, note[0], reply_to=msg.get("message_id"), buttons=note[1])
-    # An album is photos or documents only (Telegram doesn't mix them), so one feature covers it.
-    images, saved_paths, need = [], [], (telegram_files.needed_feature(file) if file else None)
-    if file:
+    images, saved_files, need = [], [], None
+    tb = sys.modules[__name__]
+    if files:
         now = telegram_files.local_now(TIMEZONE)
         if ordered:
-            saved = list(telegram_files.save_many(tg, msg, files, now))
-            saved_paths = [str(path) for path, _ in saved]
-            images = [str(path) for path, item in saved if telegram_files.is_image(item)]
-            text = telegram_files.prompt_many(saved, text) if saved else None
+            saved_files = [(str(path), item) for path, item in telegram_files.save_many(tg, msg, files, now)]
+            images = [path for path, item in saved_files if telegram_files.is_image(item)]
+            if not saved_files:
+                text = None
         else:
+            need = telegram_files.needed_feature(files[0])
             text, images = telegram_files.receive_many(tg, msg, files, text, agent, agents,
                                                        lambda a: agent_features(a, model if a == agent else None), now)
         if text is None:
-            return sw and keep_for_stay(tg, state, key, msg, turn, sw, None, None, (), None)
-    message = text  # The owner's text and new attachments, before adding any conversation context.
-    text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
-    back = sw and keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need, message,
-                               preserve_route=preserve_route, saved_paths=saved_paths)
+            return sw and keep_for_stay(tb, tg, state, key, msg, turn, sw, None, None, (), None)
+    message = text  # Context-free text. Ordered attachments are added after preflight.
+    if saved_files:
+        brief = None
+    else:
+        text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
+    back = sw and keep_for_stay(tb, tg, state, key, msg, turn, sw, text, brief, images, need, message,
+                               preserve_route=preserve_route, saved_files=saved_files)
     if back:  # "stay" was tapped while the file downloaded: run it in the previous conversation
         sw, (agent, session, account) = None, back
         trace_id = tracing.valid_trace_id(msg.get("trace_id")) or trace_id
     return chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need,
-                     sw, len(files), images_checked=not back, message=message, saved_paths=saved_paths,
+                     sw, len(saved_files) if ordered else len(files), images_checked=not back, message=message,
+                     saved_files=saved_files,
                      route_state=route_state, trace_id=trace_id)
 
 
@@ -398,30 +405,8 @@ def route_reply(state, key, msg, turn, agents, *, preserve_route=False):
     return sw, note
 
 
-def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need, message=None, *, preserve_route=False,
-                  saved_paths=()):
-    """Keep the switched turn's prompt for its stay button. -> the (agent, session, account) to run
-    in when a stay tap came first (while the file downloaded): it went back now and said so."""
-    with turn.lock:
-        chat = state.get(key) or {}
-        switch = chat.get("switch") or {}
-        stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
-        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need, message,
-                                                                  saved_paths=saved_paths)
-        sel = current_selection(state, key, preserve_route=preserve_route) if back else None
-        save_state(state)
-    if stay_trace_id:
-        tracing.write_action("bridge", "bridge.stay_apply", "ok" if back else "refused",
-                             None if back else "superseded", stay_trace_id)
-    if back:
-        if stay_trace_id:
-            msg["trace_id"] = stay_trace_id
-        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None and not images))
-    return sel
-
-
 def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0, *,
-              images_checked=False, message=None, saved_paths=(), route_state, trace_id):
+              images_checked=False, message=None, saved_files=(), saved_paths=(), route_state, trace_id):
     """One chat turn in the chat's current conversation sel = (agent, session, account): run, save,
     reply, index the messages. sw is the reply-switch record. With legacy routing, a failed resume
     or usage limit after a reply-switch returns to the previous conversation."""
@@ -472,13 +457,32 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
                 unavailable = job_routes.problem(selected, agents)
         options["ordered"] = True
     # Ordered intake saves the files before preflight. Only a ready primary can reject them.
-    # Legacy intake already checked features unless the conversation changed after download.
-    paths = saved_paths or (images if not images_checked else ())
-    if not unavailable and need and paths and need not in agent_features(agent, model):
-        if selected:
-            job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
-        telegram_files.send_unsupported(tg, msg, agent, need, paths, agents, agent_features)
-        return "refused", "unsupported_attachment"
+    needs = {need} if need else set()
+    if saved_files:
+        have = None if unavailable else agent_features(agent, model)
+        accepted = []
+        for path, file in saved_files:
+            required = telegram_files.needed_feature(file)
+            if have is not None and required not in have:
+                telegram_files.send_unsupported(tg, msg, agent, required, [path], agents, agent_features)
+                continue
+            accepted.append((pathlib.Path(path), file))
+            needs.add(required)
+        if not accepted:
+            if selected:
+                job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
+            return "refused", "unsupported_attachment"
+        images = [str(path) for path, file in accepted if telegram_files.is_image(file)]
+        message = telegram_files.prompt_many(accepted, message)
+        text, brief = telegram_reply.prompt_and_brief(message, msg.get("reply_to"), agents)
+    else:
+        # Legacy intake already checked features unless the conversation changed after download.
+        paths = saved_paths or (images if not images_checked else ())
+        if not unavailable and need and paths and need not in agent_features(agent, model):
+            if selected:
+                job_routes.record(selected, "refused", "unsupported_attachment", trace_id)
+            telegram_files.send_unsupported(tg, msg, agent, need, paths, agents, agent_features)
+            return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
@@ -515,7 +519,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     if limit is not None and not turn.aborted:
         if route is not None:
             route["reason"] = limit_note(selected.label(), limit)
-            fallback_note = next_route(sys.modules[__name__], route, limit, need, agents, trace["trace_id"])
+            fallback_note = next_route(sys.modules[__name__], route, limit, needs, agents, trace["trace_id"])
         elif route_state is not None:
             fb = pick_fallback(agent, agents, account)
         else:
@@ -527,6 +531,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
         if limit is not None:  # keep the unanswered message (and its file) for "Continue with <fallback>"
             chat["stalled"] = {"text": prompt, "agent": agent, "resets": limit.get("resets"), "images": images,
                                "need": need, "brief": brief, "trace_id": trace["trace_id"]}
+            if saved_files or route is not None:
+                chat["stalled"]["needs"] = sorted(needs)
             if route is not None:
                 chat["stalled"]["route"] = route
                 chat["stalled"]["message"] = message
