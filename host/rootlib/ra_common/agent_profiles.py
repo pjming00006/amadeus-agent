@@ -5,7 +5,6 @@ import json
 import os
 import re
 import secrets
-import stat
 
 from ra_common import Failed, Refused, files, routes
 from ra_common.text import hidden_char
@@ -94,21 +93,12 @@ def decode(record, validate_preferences):
 def load(directory, validate_preferences, owner=0):
     path = os.path.join(directory, FILENAME)
     try:
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            check_owner(os.fstat(fd), owner)
-            with os.fdopen(os.open(FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as src:
-                check_owner(os.fstat(src.fileno()), owner, is_file=True)
-                raw = src.read(MAX_FILE + 1)
-        finally:
-            os.close(fd)
+        raw = files.read_private(path, parent=directory, limit=MAX_FILE, exact_owner=owner)
     except FileNotFoundError:
         return {}
     except OSError:
         raise Failed(f"Could not read {path}.") from None
     try:
-        if len(raw) > MAX_FILE:
-            raise ValueError
         data = json.loads(raw)
         if (not isinstance(data, dict) or data.keys() != {"v", "profiles"} or type(data["v"]) is not int
                 or data["v"] != 1 or not isinstance(data["profiles"], list) or len(data["profiles"]) > MAX_PROFILES):
@@ -120,11 +110,6 @@ def load(directory, validate_preferences, owner=0):
         return profiles
     except (ValueError, RecursionError):
         raise Failed(f"{path} contains invalid profiles.") from None
-
-
-def check_owner(st, owner, is_file=False):
-    if st.st_uid != owner or st.st_mode & 0o022 or (is_file and not stat.S_ISREG(st.st_mode)):
-        raise Failed("The profile registry must be owned by root and writable only by root.")
 
 
 def save(directory, profiles):

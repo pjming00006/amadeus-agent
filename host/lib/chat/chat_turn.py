@@ -120,3 +120,59 @@ def collect(p, text, turn=None, timeout=30 * 60, kill_wait=10):
                 pass
             log(f"provider_chat (pid {p.pid}) left output pipes open after being stopped; gave up on them")
             return "", "", timed_out
+
+
+def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=(), account=None, trace=None, model=None, **options):
+    """run_agent with a typing indicator. model: the conversation's (chat_selection.chat_model)."""
+    stop = threading.Event()
+    threading.Thread(target=tg.typing_while, args=(msg["chat_id"], stop), daemon=True).start()
+    try:
+        extra = dict(options)
+        if images:
+            extra["images"] = images
+        if account:
+            extra["account"] = account
+        if trace:
+            extra["trace"] = trace
+        if model:
+            extra["model"] = model
+        return run_agent(agent, session, text, msg["chat_id"], msg.get("user_id"), turn=turn, **extra)
+    finally:
+        stop.set()
+
+
+
+def execute_provider(tb, agent, session, text, chat_id, user_id, turn, images, account, trace_id, task_kind=None,
+                     conv_id=None, model=None, execution=None, ordered=False):
+    """Run one provider process with options scoped to that invocation."""
+    extra = dict(RA_INSTRUCTIONS=tb.instructions(agent), RA_AGENT=agent, RA_TRACE_ID=trace_id,
+                 RA_CHAT_ID=str(chat_id or ""), RA_USER_ID=str(user_id or ""), RA_IMAGES="\n".join(images),
+                 RA_TASK_KIND=task_kind or None, RA_CONV_ID=conv_id or None, RA_MODEL=model or None,
+                 RA_ORDERED_ROUTE="1" if ordered else None)
+    effective = execution["effective"] if execution else {}
+    if execution:
+        extra.update(RA_ATTEMPT_ID=execution["attempt_id"],
+                     RA_REASONING_EFFORT=effective.get("launch_reasoning_effort"))
+    down = tb.gpu_wake.before_turn(tb.RA_ROOT, agent, tb.TG, chat_id, trace_id, extra)
+    if down:
+        if execution:
+            execution.clear()
+        if ordered:
+            return tb.unavailable_before_dispatch(agent, down, ordered), "error", "unavailable", ""
+        return (None, f"{agent} error: {agent} isn't available: {down}", {"resets": None, "unavailable": down}), \
+            "error", "unavailable", ""
+    try:
+        p = tb.accounts.start_chat(agent, account or tb.accounts.DEFAULT, session, extra, tb.RA_ROOT, errors="replace")
+    except (ValueError, OSError) as e:
+        return (None, f"{agent} couldn't start: {e}", None), "error", "start_failed", ""
+    if turn:
+        turn.started(p)
+    timeout = effective.get("bridge_timeout_seconds", tb.RUN_TIMEOUT)
+    out, err, timed_out = tb.collect(p, tb.with_now(text, chat_id), turn, timeout, tb.KILL_WAIT)
+    if turn and turn.aborted:
+        return (None, "", None), "aborted", turn.abort_reason, out
+    if timed_out:
+        duration = f"{timeout // 60} min" if timeout >= 60 and timeout % 60 == 0 else f"{timeout:g} s"
+        return (None, f"{agent} took longer than {duration} and was stopped.", None), "error", "timeout", out
+    result = tb.parse_reply(agent, p.returncode, out, err)
+    return (result, *tb.tracing.reply_outcome(out, result[2] is not None), out)

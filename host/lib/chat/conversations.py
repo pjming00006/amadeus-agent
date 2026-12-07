@@ -48,7 +48,7 @@ import accounts  # same directory
 import host_config  # same directory
 from chat.telegram_format import BUTTON, notice
 
-CONV_KEYS = ("conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
+CONV_KEYS = ("profile_id", "conv_id", "agent", "account", "session", "title", "created", "last_active", "last_reply",
              "history", "stalled", "ctx", "context_nudge", "previous_summary", "model")
 TITLE_CHARS = 40
 MSG_DAYS = 30
@@ -451,6 +451,8 @@ def add_task(chat, task, agent, account, session, prompt, reply, message_ids, tz
     t = t or now()
     conv = {"conv_id": new_id(), "agent": agent, "account": account, "session": session,
             "title": task_title(task, t, tz), "created": t, "last_active": t, "last_reply": t}
+    if task.get("run_profile_id"):
+        conv["profile_id"] = task["run_profile_id"]
     remember(conv, "user", prompt)
     remember(conv, "assistant", reply, agent)
     chat.setdefault("convs", {})[conv["conv_id"]] = conv

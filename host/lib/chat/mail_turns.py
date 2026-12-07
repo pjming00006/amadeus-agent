@@ -36,6 +36,7 @@ import accounts  # same directory
 import host_config  # same directory
 import idle_stop  # same directory
 import job_routes  # same directory
+import named_profiles
 from tracing import tracing
 from chat import chat_delivery, conversations, dev_chat, unattended_turn
 from devjobs.job_failures import untrusted
@@ -523,9 +524,15 @@ def resume(tb, tg, agents, msg, state, lock):
         log(f"correspondent reply {rid}: conversation {r['conv']} can't take it ({why}); fallback card")
         return send_fallback(tg, owner, peer["fallback"], why, what, trace["trace_id"])
     agent, account, session, chat_id = conv["agent"], conv.get("account") or accounts.DEFAULT, conv["session"], r["chat"]
+    try:
+        options = named_profiles.launch_options(conv.get("profile_id"), agent)
+    except ValueError:
+        return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])
+    if options:
+        account = options["destination"].account
     text = prompt(msg["mail"])
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, owner, account=account, trace=trace,
-                                             task_kind="peer_mail", conv_id=r["conv"], model=conv.get("model"))
+                                             task_kind="peer_mail", conv_id=r["conv"], model=conv.get("model"), **options)
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])
@@ -535,7 +542,8 @@ def resume(tb, tg, agents, msg, state, lock):
         return log(f"correspondent reply {rid}: {tb.NO_UPDATE}, nothing sent")
     sent = unattended_turn.send(tb, tg, chat_id, f"{RESUME_LABEL} · {peer['name']}", None, agent, reply, account,
                                 owner=owner, what=what)
-    unattended_turn.park_resumed(tb, state, lock, chat_id, r["conv"], sent, task(msg["mail"]), agent, account,
+    result_task = dict(task(msg["mail"]), run_profile_id=conv.get("profile_id"))
+    unattended_turn.park_resumed(tb, state, lock, chat_id, r["conv"], sent, result_task, agent, account,
                                  new_session, text, reply)
 
 
@@ -554,7 +562,8 @@ def run(tb, tg, agents, msg, state=None, lock=None):
     kind = "peer_mail" if batch.get("peer") else "mail"  # RA_TASK_KIND: root records both (ra_common/turn.py)
     trace = {"trace_id": tracing.new_trace_id(), "entry": kind, "task_id": t["id"], "attachments": 0}
     try:
-        sel = job_routes.resolve("email", tb.default_agent())
+        candidates = named_profiles.plan("email", tb.default_agent())
+        sel = candidates[0]
     except job_routes.RouteError as e:
         job_routes.record(None, "error", "rules_unreadable", trace["trace_id"], task_id=t["id"])
         return r.not_run(tg, msg["chat_id"], label(batch), f"the routing rules can't be read ({e})")

@@ -507,8 +507,15 @@ class ChatContextTest(HostBase):
         self.assertEqual(chat_titles.migrations(), {"-5407": "-1008"})
 
     def test_run_agent_passes_the_chat_line(self):
-        src = (support.LIB / "chat/telegram_bridge.py").read_text()
-        self.assertIn("with_now(text, chat_id)", src[src.index("def _run_agent("):src.index("def labeled(")])
+        chat_titles.set_client(FakeBotAPI({-1001: DEV}))
+        process = types.SimpleNamespace(returncode=0)
+        result = '{"session_id":"s","text":"reply","error":null}'
+        with mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(tb.accounts, "start_chat", return_value=process), \
+                mock.patch.object(tb, "instructions", return_value=""), \
+                mock.patch.object(tb, "collect", return_value=(result, "", False)) as collect:
+            tb._run_agent("claude", None, "hello", "-1001", "42", None, (), "main", "trace")
+        self.assertIn('[Chat: group (untrusted title) "Dev"]\nhello', collect.call_args.args[1])
 
 
 def run_agent_tasks(argv, env, answer=b'{"ok": true}'):

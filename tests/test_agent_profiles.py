@@ -84,7 +84,8 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.set_profile("rename", id_, "New name")
         self.assertEqual(self.apply(old["routes_approval"])[0], 3)
         state = {"rules": {"task": {"ref": id_}}, "chain": ["deepseek-pro", id_]}
-        with mock.patch.object(self.rt, "load_rules", return_value=state):
+        with mock.patch.object(self.rt, "load_rules", return_value=state), \
+                mock.patch.object(self.rt, "saved_profile_references", return_value=["Task tabcd"]):
             self.assertEqual(self.set_profile("retire", id_), id_)
             self.assertIn("Global chain rank 2", self.shown[-1]["text"])
             self.assertIn("Retired", self.run_it("profiles")[1])
@@ -95,6 +96,20 @@ class AgentProfilesTest(routing.RaRoutesBase):
         self.assertEqual(state["rules"]["task"]["ref"], id_)
         with self.assertRaises(Refused):
             named_profiles.launch_args(saved, PRO._replace(ref=Ref(id_)))
+
+    def test_retirement_preview_requires_fresh_references(self):
+        id_ = self.set_profile("create", "deepseek-pro", "Pro")
+        state = {"rules": {}}
+        with mock.patch.object(self.rt, "load_rules", return_value=state), \
+                mock.patch.object(self.rt, "saved_profile_references", return_value=[]):
+            self.assertEqual(self.run_it("profiles", "propose", "retire", id_)[0], 0)
+            [tap] = self.tap()
+            state["chain"] = [id_]
+            code, out = self.apply(tap["routes_approval"])
+            self.assertEqual(code, 3)
+            self.assertIn("Profile not changed", out["text"])
+            self.assertIn("Ask for a new preview", out["text"])
+            self.assertFalse(self.rt.load_profiles()[id_].retired)
 
     def test_invalid_names_bindings_and_files(self):
         for ref, name, settings in (("deepseek-alt", "Pro", "{}"), ("deepseek-pro", "New\nName", "{}"),
