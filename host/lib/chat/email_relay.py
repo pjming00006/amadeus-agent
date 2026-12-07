@@ -171,11 +171,24 @@ def run_routes_approval(tg, body, runner=subprocess.run):
 def run_routes_status(tg, body, agents=None):
     """/routes: the rules from root's file and whether each can run now (read-only)."""
     import job_routes  # host/lib
+    import named_profiles
+    from ra_common import Failed
+
     trace_id = tracing.new_trace_id()
     try:
-        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents)
+        state = job_routes.load()
+        lines = job_routes.status_lines(job_routes.chat_capable() if agents is None else agents, state=state)
+        rules = sum("strict" in line for line in lines)
+        profiles_unreadable = False
+        try:
+            profiles = named_profiles.load()
+            lines += named_profiles.route_status(profiles, state)
+        except Failed:
+            lines.append("⚠️ Saved profiles are unreadable.")
+            profiles_unreadable = True
         text = notice("🧭 Job routing", *lines, "Change: /routes set KIND AGENT [ACCOUNT], /routes reset KIND|all.")
-        tracing.write_action("bridge", "route.status", "ok", None, trace_id, rules=sum("strict" in x for x in lines))
+        tracing.write_action("bridge", "route.status", "ok", None, trace_id,
+                             rules=rules, profiles_unreadable=profiles_unreadable)
     except job_routes.RouteError as e:
         text = notice("❌ Routing rules unreadable", ("Reason", str(e)))
         tracing.write_action("bridge", "route.status", "error", "unreadable", trace_id)

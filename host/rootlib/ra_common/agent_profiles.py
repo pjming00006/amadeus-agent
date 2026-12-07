@@ -1,0 +1,156 @@
+"""Root-owned named destinations. Only approved ra-routes changes write this file."""
+
+from dataclasses import asdict, dataclass, replace
+import json
+import os
+import re
+import secrets
+import stat
+
+from ra_common import Failed, Refused, files, routes
+from ra_common.text import hidden_char
+
+PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
+ALIAS = re.compile(r"[A-Za-z0-9_.-]{1,96}")
+FILENAME = "profiles.json"
+MAX_PROFILES = 256  # Includes retired IDs, which must never be recycled.
+MAX_FILE = 256 * 1024
+
+
+@dataclass(frozen=True)
+class Profile:
+    id: str
+    name: str
+    agent: str
+    account: str | None
+    alias: str | None
+    defaults: dict
+    revision: int = 1
+    retired: bool = False
+
+
+def validate_name(value):
+    if not isinstance(value, str) or not 0 < len(value) <= 60 or value != value.strip() or any(
+        hidden_char(c) for c in value
+    ):
+        raise ValueError("Use a visible profile name of 1 to 60 characters on one line.")
+    return value
+
+
+def validate_defaults(value, validate_preferences):
+    defaults = validate_preferences(value)
+    if "requires" in defaults:
+        raise ValueError("Set capability requirements on the task.")
+    return defaults
+
+
+def new_profile(name, target, defaults, profiles):
+    if len(profiles) >= MAX_PROFILES:
+        raise Refused("The profile registry has reached its limit.")
+    id_ = "p-" + secrets.token_hex(12)
+    while id_ in profiles:
+        id_ = "p-" + secrets.token_hex(12)
+    return Profile(id_, name, target.agent, target.account, target.alias, defaults)
+
+
+def active(profiles, id_):
+    profile = profiles.get(id_)
+    if profile is None:
+        raise Refused("This profile ID is unknown.")
+    if profile.retired:
+        raise Refused("This profile is retired.")
+    return profile
+
+
+def prepare_edit(profile, **changes):
+    return replace(profile, revision=profile.revision + 1, **changes)
+
+
+def apply_edit(profiles, before, after):
+    """Compare the approved revision under the same lock used by route changes."""
+    current = profiles.get(after.id)
+    if current != before:
+        raise Refused("The profile changed after this proposal. Ask for a new preview.")
+    if current is None and len(profiles) >= MAX_PROFILES:
+        raise Refused("The profile registry has reached its limit.")
+    return profiles | {after.id: after}
+
+
+def decode(record, validate_preferences):
+    if not isinstance(record, dict) or record.keys() != Profile.__dataclass_fields__.keys():
+        raise ValueError("Invalid profile record.")
+    p = Profile(**record)
+    if (not isinstance(p.id, str) or not PROFILE_ID.fullmatch(p.id)
+            or not isinstance(p.agent, str) or not routes.AGENT.fullmatch(p.agent)
+            or p.account not in (None, *routes.ACCOUNTS)
+            or (p.alias is not None and (not isinstance(p.alias, str) or not ALIAS.fullmatch(p.alias)))
+            or type(p.revision) is not int or p.revision < 1
+            or type(p.retired) is not bool):
+        raise ValueError("Invalid profile record.")
+    validate_name(p.name)
+    return replace(p, defaults=validate_defaults(p.defaults, validate_preferences))
+
+
+def load(directory, validate_preferences, owner=0):
+    path = os.path.join(directory, FILENAME)
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            check_owner(os.fstat(fd), owner)
+            with os.fdopen(os.open(FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as src:
+                check_owner(os.fstat(src.fileno()), owner, is_file=True)
+                raw = src.read(MAX_FILE + 1)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise Failed(f"Could not read {path}.") from None
+    try:
+        if len(raw) > MAX_FILE:
+            raise ValueError
+        data = json.loads(raw)
+        if (not isinstance(data, dict) or data.keys() != {"v", "profiles"} or type(data["v"]) is not int
+                or data["v"] != 1 or not isinstance(data["profiles"], list) or len(data["profiles"]) > MAX_PROFILES):
+            raise ValueError
+        records = [decode(p, validate_preferences) for p in data["profiles"]]
+        profiles = {p.id: p for p in records}
+        if len(profiles) != len(records):
+            raise ValueError
+        return profiles
+    except (ValueError, RecursionError):
+        raise Failed(f"{path} contains invalid profiles.") from None
+
+
+def check_owner(st, owner, is_file=False):
+    if st.st_uid != owner or st.st_mode & 0o022 or (is_file and not stat.S_ISREG(st.st_mode)):
+        raise Failed("The profile registry must be owned by root and writable only by root.")
+
+
+def save(directory, profiles):
+    files.ensure_dir(directory, mode=0o755)
+    data = {"v": 1, "profiles": [asdict(profiles[key]) for key in sorted(profiles)]}
+    files.write_private(os.path.join(directory, FILENAME), json.dumps(data, ensure_ascii=False), mode=0o644)
+
+
+def registry(profiles, destinations):
+    """Extend the routing registry without changing built-in tuple matching."""
+    result = dict(destinations.BUILTINS)
+    for profile in profiles.values():
+        if not profile.retired:
+            ref = destinations.Ref(profile.id)
+            result[ref] = destinations.Destination(ref, profile.agent, profile.account, profile.alias, profile.name)
+    return result
+
+
+def route_references(state, id_):
+    kinds = [routes.LABELS[kind] for kind, rule in state["rules"].items() if rule.get("ref") == id_]
+    if id_ in (chain := state.get("chain") or ()):
+        kinds.append(f"Global chain rank {chain.index(id_) + 1}")
+    return kinds
+
+
+def describe(profile, summarize_defaults):
+    binding = f" ({profile.account})" if profile.account else ""
+    alias = f" · {profile.alias}" if profile.alias else ""
+    return f"{profile.name} · {profile.agent}{binding}{alias} · {summarize_defaults(profile.defaults)}"
