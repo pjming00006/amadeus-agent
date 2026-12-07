@@ -42,19 +42,9 @@ WORD_RE = re.compile(r"[a-z0-9]+")
 ALIAS_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
-def _provider_text(agent, root=None):
-    root = root or accounts.RA_ROOT
-    if not re.fullmatch(r"[a-z0-9_-]+", agent or ""):
-        return ""
-    try:
-        return (root / "providers" / agent / "provider.sh").read_text()
-    except OSError:
-        return ""
-
-
 def models_of(agent, root=None):
     """{word: alias} the agent offers per conversation (its CHAT_MODELS line, in order; {} without one)."""
-    m = MODELS_RE.search(_provider_text(agent, root))
+    m = MODELS_RE.search(accounts.provider_text(agent, root or accounts.RA_ROOT))
     out = {}
     for pair in (m.group(1).split() if m else ()):
         word, _, alias = pair.partition("=")
@@ -64,14 +54,13 @@ def models_of(agent, root=None):
 
 
 def default_model(agent, root=None, cfg=None):
-    """The alias the agent uses when the conversation has no model: its CHAT_MODEL_SETTING when that names
-    one of its models, else its first one. None for an agent without models."""
+    """The configured alias, even if invalid, or the first declared alias when unset."""
     models = models_of(agent, root)
     if not models:
         return None
-    m = MODEL_SETTING_RE.search(_provider_text(agent, root))
-    configured = str(host_config.settings(cfg).get(m.group(1)) or "").strip() if m else ""
-    return configured if configured in models.values() else next(iter(models.values()))
+    m = MODEL_SETTING_RE.search(accounts.provider_text(agent, root or accounts.RA_ROOT))
+    configured = host_config.settings(cfg).get(m.group(1)) if m else None
+    return str(configured) if configured not in (None, "", False) else next(iter(models.values()))
 
 
 def model_word(agent, alias, root=None):
@@ -84,8 +73,7 @@ def chat_model(chat, agent=None, root=None):
     isn't one of the agent's models (any more) counts as none."""
     chat = chat or {}
     agent = agent or chat.get("agent")
-    alias = chat.get("model")
-    return alias if alias and alias in models_of(agent, root).values() else None
+    return model_env(agent, chat.get("model"), root)
 
 
 def model_env(agent, model, root=None):
@@ -96,10 +84,15 @@ def model_env(agent, model, root=None):
 
 def model_label(agent, model, root=None, cfg=None):
     """"deepseek-pro" or "deepseek-flash (default)" for an agent with models; None for one without."""
-    if not models_of(agent, root):
-        return None
     own = model_env(agent, model, root)
-    return own or f"{default_model(agent, root, cfg)} (default)"
+    if own:
+        return own
+    default = default_model(agent, root, cfg)
+    if default is None:
+        return None
+    if model_env(agent, default, root):
+        return f"{default} (default)"
+    return f"Invalid default alias {default[:80]!r}"
 
 
 def new_text(agent, account, model=None, root=None):

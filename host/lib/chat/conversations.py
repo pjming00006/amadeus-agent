@@ -44,6 +44,7 @@ import secrets
 import time
 from datetime import datetime
 
+import accounts  # same directory
 import host_config  # same directory
 from chat.telegram_format import BUTTON, notice
 
@@ -203,16 +204,20 @@ def prune(chat, t=None):
 
 
 def label(conv, default_agent=None):
-    """"claude", "claude/work" or "deepseek deepseek-pro" (a conversation's own model)."""
+    """Compact agent label."""
     agent = (conv or {}).get("agent") or default_agent or "?"
     account = (conv or {}).get("account")
-    model = (conv or {}).get("model")
-    name = agent if not account or account == "main" else f"{agent}/{account}"
-    return f"{name} {model}" if model else name
+    return agent if not account or account == "main" else f"{agent}/{account}"
 
 
 def _who(conv):
-    return (conv.get("agent"), conv.get("account") or "main", conv.get("model"))
+    return conv.get("agent") or "?", conv.get("account") or accounts.DEFAULT
+
+
+def _agent_line(target, prev):
+    who = _who(target)
+    name = accounts.label(*who)
+    return name + f" (was {accounts.label(*_who(prev))})" if prev and _who(prev) != who else name
 
 
 def title(conv):
@@ -274,9 +279,9 @@ def resume_failed(agent, reply):
 def switch_notice(target, prev, tz=None):
     """The notice sent before a switched turn runs (with the STAY_LABEL button)."""
     when = stamp(target.get("last_active") or target.get("created"), tz)
-    changed = prev and _who(prev) != _who(target)
     return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
-                  ("Agent", label(target) + (f" (was {label(prev)})" if changed else "")),
+                  ("Agent", _agent_line(target, prev)),
+                  ("Model", target.get("model")),
                   prev and nonempty(prev) and (f"Your previous conversation {quoted(title(prev))} is kept: "
                                                "reply to any of its messages to go back."))
 
@@ -294,10 +299,10 @@ def stay_notice(back, rerun=True, later=False):
     return notice("↩️ Back to previous conversation", ("Conversation", quoted(back)), what)
 
 
-def went_back_notice(left, back, why):
+def went_back_notice(left, back, why, rerun=True):
     """The switched-to conversation couldn't take the turn (usage limit, session gone): back in `back`."""
     return notice("↪️ Back to previous conversation", ("Conversation", quoted(back)),
-                  ("Reason", f"{quoted(left)}: {why}"), "Answering your message here.")
+                  ("Reason", f"{quoted(left)}: {why}"), rerun and "Answering your message here.")
 
 
 def quoted(text):
@@ -306,7 +311,9 @@ def quoted(text):
 
 def where_report(chat, tz=None, default_agent=None):
     conv = current(chat)
-    lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Agent: {label(conv, default_agent)}",
+    agent = accounts.label(conv.get("agent") or default_agent or "?", conv.get("account"))
+    lines = ["💬 Current conversation", f"Conversation: {quoted(title(conv))}", f"Agent: {agent}",
+             *([f"Model: {conv['model']}"] if conv.get("model") else []),
              f"Started: {stamp(conv.get('created'), tz)}" if conv.get("created") else "Started: -",
              f"Last active: {stamp(conv.get('last_active'), tz)}" if conv.get("last_active") else "Last active: -"]
     others = len(chat.get("convs") or {})
@@ -505,6 +512,8 @@ def chats_report(chat, tz=None, default_agent=None, *, menu=False):
         fields = [f"{i}. {short_title(c)}", stamp(c.get("last_active") or c.get("created"), tz)]
         if not menu and who != (default_agent or who):
             fields.append(who)
+        if not menu and c.get("model"):
+            fields.append(c["model"])
         lines.append(" · ".join(fields) + (" ← current" if c["conv_id"] == cur else ""))
     buttons = [(str(i), f"chat:go:{c['conv_id']}") for i, c in enumerate(convs, 1)]
     hint = "Tap a number to switch." if menu else "Tap a number (or send /chats 2) to switch."
@@ -546,7 +555,7 @@ def go_to(chat, conv_id, agents, check=None):
 
 def went_notice(target, prev, tz=None):
     when = stamp(target.get("last_active") or target.get("created"), tz)
-    changed = prev and _who(prev) != _who(target)
     return notice("↩️ Switched conversation", ("Conversation", quoted(title(target))), ("Last active", when),
-                  ("Agent", label(target) + (f" (was {label(prev)})" if changed else "")),
+                  ("Agent", _agent_line(target, prev)),
+                  ("Model", target.get("model")),
                   "Your next message continues it. /chats to go back.")

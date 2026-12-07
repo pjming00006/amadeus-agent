@@ -101,7 +101,7 @@ import agent_memory  # same directory
 import prompt_profile
 from chat import chat_album, chat_decisions, chat_elsewhere, chat_reactions
 from chat import chat_idle, chat_selection, chat_titles, conversations, group_cards, overview
-from chat.chat_reply import NO_UPDATE, NOW_LINE, no_update, parse_reply, usage_limit  # noqa: F401
+from chat.chat_reply import NO_UPDATE, NOW_LINE, limit_note, no_update, parse_reply, usage_limit  # noqa: F401
 from chat.chat_turn import Turn, collect, current_turn, kill_group, set_current_turn  # noqa: F401
 from chat.chat_history import HISTORY_CHARS, HISTORY_MAX, handoff_prompt, remember  # noqa: F401
 from chat.chat_history import with_summary
@@ -316,9 +316,9 @@ def handle(tg, allowed, state, msg, turn=None):
             if turn.aborted or older_than_new(state, key, turn):
                 return
             sel = current_selection(state, key)
-        chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), r.get("images") or [],
-                  r.get("need"))
-        return
+        images = r.get("images") or []
+        return chat_turn(tg, state, key, msg, turn, sel, r.get("prompt") or "", r.get("brief"), images,
+                         r.get("need"), attachments=len(images))
     file = msg.get("file") if isinstance(msg.get("file"), dict) else None
     files = [f for f in msg.get("files") or [] if isinstance(f, dict)] or ([file] if file else [])  # album
     file = files[0] if files else None
@@ -348,7 +348,8 @@ def handle(tg, allowed, state, msg, turn=None):
     if agent not in agents:
         tg.send(chat_id, notice("❌ Agent unavailable", ("Agent", agent), f"Use /new with one of: {', '.join(agents)}"))
         return "refused", "agent_unavailable"
-    chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need, sw, len(files))
+    return chat_turn(tg, state, key, msg, turn, (agent, session, account), text, brief, images, need,
+                     sw, len(files), images_checked=not back)
 
 
 def turn_kind(body):
@@ -390,11 +391,12 @@ def keep_for_stay(tg, state, key, msg, turn, sw, text, brief, images, need):
     if back:
         if stay_trace_id:
             msg["trace_id"] = stay_trace_id
-        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None))
+        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None and not images))
     return sel
 
 
-def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0):
+def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None, attachments=0, *,
+              images_checked=False):
     """One chat turn in the chat's current conversation sel = (agent, session, account): run, save,
     reply, index the messages. sw: this turn switched conversations (reply-switch); if the session
     there can't be resumed or is at its usage limit, it goes back and runs in the previous one."""
@@ -402,11 +404,18 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     trace = {"trace_id": tracing.valid_trace_id(msg.get("trace_id")) or tracing.new_trace_id(),
              "entry": "telegram", "attachments": attachments}
     with turn.lock:
+        if turn.aborted:
+            return "refused", "superseded"
         chat = state.get(key) or {}
         turn.conv_id = chat.get("conv_id")  # RA_CONV_ID: agent-dev records it (lib/devjobs/job_failures.py)
         model = chat_selection.chat_model(chat, agent) if chat.get("agent") == agent else None  # /new deepseek pro
         context = chat_idle.context_line(chat.get("ctx"))
         summary = chat.get("previous_summary")
+    # A reply-switch can change destination after the download. Recheck the saved paths
+    # for a Stay rerun or automatic return before passing the prompt or images to the agent.
+    if images and not images_checked and "images" not in agent_features(agent, model):
+        telegram_files.send_unsupported(tg, msg, agent, "images", images, chat_agents(), agent_features)
+        return "refused", "unsupported_attachment"
     chat_decisions.catch_up(state)  # a tap a moment ago: its line in this turn, not the next one
     prompt = chat_reactions.for_turn(state, key, turn, text, TIMEZONE, save_state)  # + the owner's reactions
     prompt = chat_elsewhere.for_turn(state, key, turn, prompt, TIMEZONE, save_state, trace["trace_id"])  # other chats
@@ -420,9 +429,8 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
                 sel = current_selection(state, key)
         if back:
             why = limit_note(agent, limit) if limit is not None else f"the {agent} session can't be resumed"
-            tg.send(msg["chat_id"], conversations.went_back_notice(back[0], back[1], why))
-            chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, None, attachments)
-            return
+            tg.send(msg["chat_id"], conversations.went_back_notice(back[0], back[1], why, rerun=not images))
+            return chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, attachments=attachments)
     # Worked out before committing (logged_in can take seconds), so the offer goes out right
     # after the commit and can't trail a /new that arrives in the meantime.
     fb = pick_fallback(agent, chat_agents(), account) if limit is not None and not turn.aborted else (None, None)
@@ -483,13 +491,6 @@ def run_with_typing(tg, agent, session, text, msg, turn=None, images=(), account
         stop.set()
 
 
-def limit_note(agent, limit):
-    if (limit or {}).get("unavailable"):
-        return f"{agent} isn't available ({limit['unavailable']})"
-    resets = (limit or {}).get("resets")
-    return f"{agent} hit its usage limit{f' (resets {resets})' if resets else ''}"
-
-
 def no_fallback_reason(agent):
     configured = [a for a in fallback_agents() if a != agent]
     return (f"Fallback {', '.join(configured)} isn't available (not logged in?)." if configured else
@@ -537,6 +538,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
         old = state.get(key) or {}
         stalled, current = old.get("stalled"), old.get("agent") or default_agent()
         old_account = chat_account(old)
+        old_model = chat_selection.chat_model(old, current)
         account = accounts.pick(agent, old_account)
         need = (stalled or {}).get("need")
         refused = need if need and need not in agent_features(agent) else None  # its file is unreadable there
@@ -566,7 +568,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
     back = f"{prev} resets {resets}. " if resets else ""
     # The chat now runs on `account`, so going back names the old one too (else /new prev
     # would keep the fallback's account).
-    back_cmd = f"/new {prev}" + (f" {old_account}" if old_account != account else "")
+    back_cmd = chat_selection.new_text(prev, old_account if old_account != account else None, old_model)
     moved = None if same else f"{agent} has no {old_account} account, so this runs on {account}."
     if turn.aborted:  # a /new came in since: don't announce a switch it already undid
         record("refused", "superseded")

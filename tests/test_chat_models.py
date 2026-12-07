@@ -86,7 +86,7 @@ class SelectionTest(ConfigMixin, unittest.TestCase):
     def test_default_model_follows_the_setting(self):
         self.assertEqual(cs.default_model("deepseek", cfg={}), FLASH)
         self.assertEqual(cs.default_model("deepseek", cfg={"settings": {"deepseek_model_alias": PRO}}), PRO)
-        self.assertEqual(cs.default_model("deepseek", cfg={"settings": {"deepseek_model_alias": "luna"}}), FLASH)
+        self.assertEqual(cs.default_model("deepseek", cfg={"settings": {"deepseek_model_alias": "luna"}}), "luna")
         self.assertIsNone(cs.default_model("claude", cfg={}))
 
     def test_choose_model(self):
@@ -199,6 +199,17 @@ class BridgeModelTest(BridgeBase):
         self.assertEqual((self.calls[-1]["agent"], self.calls[-1]["model"]), ("claude", None))
         self.assertTrue(self.calls[-1]["text"].endswith("pro tips"))
 
+    def test_invalid_default_is_reported_in_confirmation_and_status(self):
+        for alias in ("luna", f" {FLASH} "):
+            with self.subTest(alias=alias):
+                self.use_config({"deepseek_model_alias": alias})
+                self.dispatch("/new deepseek")
+                expected = f"Model: Invalid default alias {alias!r}"
+                self.assertIn(expected, self.notices()[-1].splitlines())
+                status = tb.agent_report(self.state["1"], AGENTS, {}, checker=lambda a, acct: True)
+                self.assertIn(expected, status.splitlines())
+                self.assertNotIn("model", self.state["1"])
+
     def test_bare_new_keeps_the_model(self):
         self.dispatch("/new deepseek pro")
         self.dispatch("/new")
@@ -225,7 +236,8 @@ class BridgeModelTest(BridgeBase):
         self.assertEqual(self.calls[-1]["model"], FLASH)
         self.dispatch("back to pro", reply_to={"from": "bot", "name": None, "text": "x", "partial": False,
                                               "media": None, "message_id": pro_reply})
-        self.assertTrue(any(t.startswith("↩️ Switched conversation") for t in self.tg.texts()))
+        switched = next(t for t in self.tg.texts() if t.startswith("↩️ Switched conversation"))
+        self.assertIn("\nAgent: deepseek (main)\nModel: deepseek-pro\n", switched)
         self.assertEqual((self.calls[-1]["session"], self.calls[-1]["model"]), ("deepseek-1", PRO))
         self.assertEqual(self.state["1"]["model"], PRO)
         parked = [c for c in self.state["1"]["convs"].values() if c.get("model") == FLASH]
@@ -237,7 +249,9 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new claude")
         self.dispatch("question for claude")
         self.dispatch("/chats 2")
-        self.assertIn("Agent: deepseek deepseek-pro (was claude)", self.tg.texts()[-1])
+        self.assertIn("Agent: deepseek (main) (was claude (main))\nModel: deepseek-pro", self.tg.texts()[-1])
+        self.dispatch("/where")
+        self.assertIn("Agent: deepseek (main)\nModel: deepseek-pro", self.tg.texts()[-1])
         self.dispatch("more")
         self.assertEqual((self.calls[-1]["agent"], self.calls[-1]["session"], self.calls[-1]["model"]),
                          ("deepseek", "deepseek-1", PRO))
@@ -259,6 +273,17 @@ class BridgeModelTest(BridgeBase):
         chat = self.state["1"]
         self.assertEqual(cs.new_text(chat["agent"], cs.chat_account(chat), cs.chat_model(chat)),
                          "/new deepseek pro personal")
+
+    def test_fallback_notice_returns_to_the_selected_model(self):
+        def unavailable(agent, *args, **kwargs):
+            result = self.fake_agent(agent, *args, **kwargs)
+            return (None, None, {"unavailable": "the gateway is down"}) if agent == "deepseek" else result
+
+        with mock.patch.object(tb, "fallback_agents", return_value=["claude"]), \
+                mock.patch.object(tb, "run_agent", side_effect=unavailable):
+            self.dispatch("/new deepseek pro hello")
+        self.assertEqual([(c["agent"], c["model"]) for c in self.calls], [("deepseek", PRO), ("claude", None)])
+        self.assertTrue(any("/new deepseek pro switches back." in t for t in self.tg.texts()))
 
 
 class RunAgentEnvTest(ConfigMixin, unittest.TestCase):
@@ -311,9 +336,59 @@ class ImagesPerModelTest(BridgeBase):
         self.tg = FakeTelegram({"p": b"\xff\xd8jpeg"}, ids=True)
         self.bridge.tg = self.tg
 
-    def photo(self, chat=1):
+    def photo(self, chat=1, **extra):
         self.dispatch("what is this?", chat=chat, file={"kind": "photo", "file_id": "p", "mime": "image/jpeg",
-                                                        "size": 6})
+                                                        "size": 6}, **extra)
+
+    def previous_flash_reply(self):
+        self.dispatch("/new deepseek flash hello")
+        reply = self.tg.sent[-1]["ids"][-1]
+        self.dispatch("/new deepseek pro hello")
+        self.calls.clear()
+        return {"from": "bot", "text": "hello", "message_id": reply}
+
+    def tap_stay(self):
+        switch = next(s for s in reversed(self.tg.sent) if s["text"].startswith("↩️ Switched conversation"))
+        self.dispatch("", command="stay", token=switch["buttons"][0][1].split(":")[-1])
+
+    def assert_saved_photo_refused_in_pro(self):
+        self.assertEqual(self.state["1"]["model"], PRO)
+        saved, = tf.FILES_DIR.glob("*/*.jpg")
+        reply = self.tg.texts()[-1]
+        self.assertTrue(reply.startswith("📎 File saved, not read\n"), reply)
+        self.assertIn(f"Saved to: {saved}\nAgent: deepseek can't read images.", reply)
+
+    def test_stay_rerun_checks_saved_photo_in_pro(self):
+        self.photo(reply_to=self.previous_flash_reply())
+        self.tap_stay()
+        self.assertEqual([c["model"] for c in self.calls], [FLASH])
+        self.assert_saved_photo_refused_in_pro()
+
+    def test_stay_during_download_checks_saved_photo_in_pro(self):
+        reply = self.previous_flash_reply()
+        download = self.tg.download
+
+        def stay_and_download(*args):
+            self.tap_stay()
+            return download(*args)
+
+        with mock.patch.object(self.tg, "download", side_effect=stay_and_download):
+            self.photo(reply_to=reply)
+        self.assertEqual(self.calls, [])
+        self.assert_saved_photo_refused_in_pro()
+
+    def test_auto_return_after_resume_failure_checks_saved_photo_in_pro(self):
+        reply = self.previous_flash_reply()
+
+        def missing_session(*args, **kwargs):
+            self.fake_agent(*args, **kwargs)
+            return None, "deepseek error: no rollout found", None
+
+        with mock.patch.object(tb, "run_agent", side_effect=missing_session):
+            self.photo(reply_to=reply)
+        self.assertEqual([c["model"] for c in self.calls], [FLASH])
+        self.assertTrue(any(t.startswith("↪️ Back to previous conversation") for t in self.tg.texts()))
+        self.assert_saved_photo_refused_in_pro()
 
     def test_flash_reads_the_photo(self):
         self.dispatch("/new deepseek flash")
