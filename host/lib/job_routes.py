@@ -168,7 +168,7 @@ def plan(kind, default_agent, agent=None, account=None, inherited_account=None, 
     if not chain:
         selected = primary(kind, default_agent, agent, account, inherited_account, rule, root,
                            keep_account or chain == [], configured, ordered=chain == [])
-        return (dataclasses.replace(selected, mode=(mode or "none") if selected.strict else "legacy"),)
+        return (dataclasses.replace(selected, mode="none" if selected.strict else "legacy"),)
 
     candidates = [(destinations.Ref(id_), "chain", None) for id_ in chain]
     if agent and account and not (account == accounts.DEFAULT and accounts.single_binding(agent, root)):
@@ -350,9 +350,13 @@ def status_lines(agents=None, check_login=True, state=None, root=None, registry=
         rank = f" · rank {chain.index(sel.candidate.id) + 1}" if chain and sel.candidate.id in chain else (
             " · off-list" if chain is not None and sel.rule else "")
         position = " · strict" if chain is None else rank
-        out.append(f"{LABELS[kind]}: {sel.label()}{position} · Fallback: {sel.mode} · " +
+        saved_mode = sel.rule.get("mode") if not chain and sel.rule else None
+        fallback = routes.fallback_text(sel.mode, saved_mode)
+        out.append(f"{LABELS[kind]}: {sel.label()}{position} · Fallback: {fallback} · " +
                    (f"⚠️ {why}" if why else "ready"))
-    chat_fallback = chat_mode(state) if chain is not None else f"legacy ({chat_mode(state)} when chain is set)"
+    saved_chat_mode = state["rules"].get(destinations.CHAT, {}).get("mode")
+    chat_fallback = (chat_mode(state) if chain is not None else
+                     routes.fallback_text("legacy", saved_chat_mode, chat=True))
     out.append(f"{LABELS[destinations.CHAT]}: selected conversation · Fallback: {chat_fallback}")
     out.append(f"Global chain: {routes.chain_text(chain, registry)}")
     for id_ in chain or ():

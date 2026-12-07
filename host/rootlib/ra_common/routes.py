@@ -166,3 +166,10 @@ def rule_text(rule, registry=None):
     if "ref" in rule:
         return ref_label(rule["ref"], registry)
     return label(rule["agent"], rule["account"])
+
+
+def fallback_text(effective, saved_mode, *, chat=False):
+    if not saved_mode:
+        return effective
+    when = "chain is set" if chat else "chain has destinations"
+    return f"{effective} ({saved_mode} when {when})"

@@ -524,6 +524,56 @@ class BridgeFallbackTest(unittest.TestCase):
                     else:
                         login.assert_called_once()
 
+    def test_mixed_document_album_checks_each_saved_file(self):
+        pdf = {"kind": "document", "file_id": "pdf", "name": "report.pdf", "mime": "application/pdf"}
+        jpeg = {"kind": "document", "file_id": "jpeg", "name": "scan.jpg", "mime": "image/jpeg"}
+        self.set_chain(["deepseek-pro", "claude-main", "codex-main"])
+        for files in ([pdf, jpeg], [jpeg, pdf]):
+            for ready, loses_support in ((True, False), (False, False), (False, True)):
+                with self.subTest(first=files[0]["file_id"], ready=ready, loses_support=loses_support):
+                    self.state["1"] = dict(tb.new_chat("deepseek"), model="deepseek-pro")
+                    self.tg = FakeTelegram(files={"pdf": b"test PDF", "jpeg": b"test JPEG"})
+                    saved_dir = pathlib.Path(self.tmp.name) / f"album-{files[0]['file_id']}-{ready}-{loses_support}"
+                    full_support = {"documents", "images"}
+                    fallback_features = iter([full_support, {"images"} if loses_support else full_support])
+                    with mock.patch.object(tb, "chat_agents", return_value=["deepseek", "claude", "codex"]), \
+                            mock.patch.object(tb.accounts, "logged_in", side_effect=lambda agent, *a, **k:
+                                              ready or agent != "deepseek"), \
+                            mock.patch.object(tb, "agent_features", side_effect=lambda agent, model=None:
+                                              next(fallback_features) if agent == "codex" else {"documents"}), \
+                            mock.patch.object(tb.telegram_files, "FILES_DIR", saved_dir), \
+                            mock.patch.object(tb.job_routes, "record") as record, \
+                            mock.patch.object(tb, "run_agent", return_value=("s", "done", None)) as run:
+                        self.say("read this", files=files)
+
+                    saved_pdf, = saved_dir.glob("*/report.pdf")
+                    saved_jpeg, = saved_dir.glob("*/scan.jpg")
+                    skipped = [(c.args[0].candidate.id, c.args[2]) for c in record.call_args_list
+                               if c.args[1] == "skipped"]
+                    if loses_support:
+                        run.assert_not_called()
+                        self.assertEqual(skipped[-1], ("codex-main", "unsupported_attachment"))
+                        self.assertIn("Global chain exhausted", self.tg.last()[0])
+                        continue
+                    run.assert_called_once()
+                    prompt = run.call_args.args[2]
+                    self.assertIn("read this", prompt)
+                    self.assertIn(str(saved_pdf), prompt)
+                    if ready:
+                        self.assertEqual(run.call_args.args[0], "deepseek")
+                        self.assertNotIn(str(saved_jpeg), prompt)
+                        self.assertFalse(run.call_args.kwargs.get("images"))
+                        notices = [text for text in self.tg.texts() if "File saved, not read" in text]
+                        self.assertEqual(len(notices), 1)
+                        self.assertIn(str(saved_jpeg), notices[0])
+                        self.assertNotIn(str(saved_pdf), notices[0])
+                    else:
+                        self.assertEqual(run.call_args.args[0], "codex")
+                        self.assertIn(str(saved_jpeg), prompt)
+                        self.assertEqual(run.call_args.kwargs["images"], [str(saved_jpeg)])
+                        self.assertEqual(skipped, [("deepseek-pro", "provider_preflight"),
+                                                   ("claude-main", "unsupported_attachment")])
+
     def test_chat_top_skips_original_and_keeps_login_history_private(self):
         self.set_chain(["codex-alt", "claude-main", "codex-main"], "top")
         self.tg = FakeTelegram(ids=True)

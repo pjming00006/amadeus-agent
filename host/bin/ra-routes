@@ -284,11 +284,18 @@ def new_rule(agent, account, dest=None):
 
 
 def status_lines(state):
-    return [f"Global chain: {routes.chain_text(state.get('chain'))}",
-            *(f"{routes.LABELS[k]}: {routes.rule_text(state['rules'].get(k))} · Fallback: "
-              f"{state['rules'].get(k, {}).get('mode', 'default')}" for k in routes.KINDS),
-            f"Telegram chats: selected conversation · Fallback: "
-            f"{state['rules'].get(destinations.CHAT, {}).get('mode', 'down')}"]
+    chain, rules = state.get("chain"), state["rules"]
+    out = [f"Global chain: {routes.chain_text(chain)}"]
+    for kind in routes.KINDS:
+        rule = rules.get(kind)
+        mode = (rule or {}).get("mode")
+        effective = "none" if rule or chain is not None else "legacy"
+        fallback = (mode or "default") if chain else routes.fallback_text(effective, mode)
+        out.append(f"{routes.LABELS[kind]}: {routes.rule_text(rule)} · Fallback: {fallback}")
+    mode = rules.get(destinations.CHAT, {}).get("mode")
+    fallback = (mode or "down") if chain is not None else routes.fallback_text("legacy", mode, chat=True)
+    out.append(f"Telegram chats: selected conversation · Fallback: {fallback}")
+    return out
 
 
 def apply_change(op, kind, agent, account, at, by, via, mode=""):

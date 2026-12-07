@@ -155,6 +155,28 @@ def run_with_typing(run_agent, tg, agent, session, text, msg, turn=None, images=
         stop.set()
 
 
+def keep_for_stay(tb, tg, state, key, msg, turn, sw, text, brief, images, need, message=None, *,
+                  preserve_route=False, saved_files=()):
+    """Save the switched turn for Stay in Previous. If the owner already tapped while the files
+    were downloading, go back now and return the restored (agent, session, account)."""
+    with turn.lock:
+        chat = state.get(key) or {}
+        switch = chat.get("switch") or {}
+        stay_trace_id = tracing.valid_trace_id(switch.get("stay_trace_id")) if switch.get("id") == sw else None
+        back = None if turn.aborted else conversations.keep_prompt(chat, sw, text, brief, images, need, message,
+                                                                  saved_files=saved_files, reply_to=msg.get("reply_to"))
+        sel = tb.current_selection(state, key, preserve_route=preserve_route) if back else None
+        tb.save_state(state)
+    if stay_trace_id:
+        tracing.write_action("bridge", "bridge.stay_apply", "ok" if back else "refused",
+                             None if back else "superseded", stay_trace_id)
+    if back:
+        if stay_trace_id:
+            msg["trace_id"] = stay_trace_id
+        tg.send(msg["chat_id"], conversations.stay_notice(back[1], rerun=text is not None and not images))
+    return sel
+
+
 def load_route_state(trace_id):
     """Read one routing snapshot for reply selection and dispatch."""
     try:
@@ -178,7 +200,7 @@ def plan_route(state, agent, account, model, profile_id, target):
     return replace(selected, mode=mode), {"mode": mode, "remaining": ids, "back": back}
 
 
-def next_route(tb, plan, limit, need, agents, trace_id):
+def next_route(tb, plan, limit, needs, agents, trace_id):
     """Advance this message's original chain, consuming each checked ID once."""
     plan.pop("target", None)
     if not limit.get("safe_retry"):
@@ -194,7 +216,7 @@ def next_route(tb, plan, limit, need, agents, trace_id):
         id_ = plan["remaining"].pop(0)
         if job_routes.problem(sel, agents):
             job_routes.record(sel, "skipped", job_routes.skip_code(sel, agents), trace_id)
-        elif need and need not in tb.agent_features(sel.agent, sel.settings.effective_alias):
+        elif needs and not needs.issubset(tb.agent_features(sel.agent, sel.settings.effective_alias)):
             job_routes.record(sel, "skipped", "unsupported_attachment", trace_id)
         else:
             plan.update(target=id_, label=sel.label(), offer=conversations.new_id())
@@ -235,20 +257,30 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         old_account = tb.chat_account(old)
         old_model = chat_selection.chat_model(old, current)
         old_profile = old.get("profile_id")
+    attachment_state = stalled or {}
+    needs = set(attachment_state.get("needs") or ())
+    if attachment_state.get("need"):  # stalled messages from older bridges
+        needs.add(attachment_state["need"])
     if route:
+        skip_reason = "preflight"
         try:
             registry = named_profiles.registry(named_profiles.load())
             selected, = job_routes.chat_candidates([agent], registry, route["mode"])
             problem = job_routes.problem(selected, agents)
+            if not problem and needs and not needs.issubset(
+                tb.agent_features(selected.agent, selected.settings.effective_alias)
+            ):
+                problem = "required attachment support is unavailable"
+                skip_reason = "unsupported_attachment"
             if not problem:
                 options = named_profiles.route_launch(selected)
         except (Failed, ValueError) as e:
             problem = str(e)
         if problem:
-            job_routes.record(selected, "skipped", "preflight", trace_id, mode=route["mode"])
+            job_routes.record(selected, "skipped", skip_reason, trace_id, mode=route["mode"])
             limit = {"unavailable": problem, "safe_retry": "provider_preflight", "resets": stalled.get("resets")}
             why = f"{route['label']} isn't available ({problem})"
-            note = next_route(tb, route, limit, stalled.get("need"), agents, trace_id)
+            note = next_route(tb, route, limit, needs, agents, trace_id)
             with turn.lock:
                 if turn.aborted or (state.get(key) or {}).get("stalled") is not stalled:
                     return
@@ -275,9 +307,10 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         model = target.alias if target else None
         if target:
             account = target.account
-        need = (stalled or {}).get("need")
-        features = (tb.agent_features(agent, model) if model else tb.agent_features(agent)) if need else ()
-        refused = need if need and need not in features else None
+        refused = set()
+        if not route and needs:
+            features = tb.agent_features(agent, model) if model else tb.agent_features(agent)
+            refused = needs.difference(features)
         if stalled and not refused:
             prev = stalled.get("agent") or old.get("agent") or tb.default_agent()
             # History goes only to the same kind of account it was written on (main vs alt).
@@ -302,7 +335,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     if refused:
         record("refused", "unsupported_attachment")
         tg.send(chat_id, notice("❌ Not switched", ("Agent", agent),
-                                f"{agent} can't read {refused}, so it can't answer that file.",
+                                f"{agent} can't read {' or '.join(sorted(refused))}, so it can't answer that file.",
                                 f"Still chatting with {current}; the file stays in ~/files."))
         return
     if not stalled:
@@ -340,7 +373,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
                                 f"{back}{back_cmd} switches back."))
     images = stalled.get("images") or []
     trace = {"trace_id": trace_id, "entry": "telegram", "fallback": True,
-             "attachments": 1 if stalled.get("need") or images else 0}
+             "attachments": 1 if needs or images else 0}
     turn.conv_id = (state.get(key) or {}).get("conv_id")
     prompt = with_summary(handoff_prompt(prev, history, last), summary)
     if selected:
@@ -357,7 +390,7 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
                           retry or trace.get("reason"), trace_id)
         if limit is not None:
             route["reason"] = limit_note(label, limit)
-            note = next_route(tb, route, limit, stalled.get("need"), agents, trace_id)
+            note = next_route(tb, route, limit, needs, agents, trace_id)
     conv = None
 
     def update(chat):
