@@ -367,7 +367,10 @@ scripts/prompt-size.py      on the host: a chat turn's prompt size per part (Cod
 scripts/llm-eval/           LLM evaluation on the host (docs/architecture/llm-eval.md): run.py (check/run/report/login),
                             cases.json (versioned test set), evalbox.py (isolated sandbox: scratch HOME, setpriv
                             --no-new-privs, no AWS creds), stub.py (records + fakes every side-effecting tool),
-                            scoring.py (deterministic checks), fixtures/ (synthetic memory, mail, calendar, files)
+                            scoring.py (deterministic checks), fixtures/ (synthetic memory, mail, calendar, files);
+                            coding track (--track coding): coding.py (replayed merged PRs: repo copy without history
+                            or hidden tests, bwrap jail, scoring with the PR's tests), coding_cases.json,
+                            coding-rules.md (the eval's note after dev-job-rules.md)
 scripts/gpu-model/          the GPU model box (Ubuntu 24.04 g6.xlarge, not the host): setup.sh (driver, hash-locked
                             vLLM, sha256-checked weights, API key, systemd), vllm-serve.sh, gpu_idle.py (self-shutdown:
                             idle minutes + daily cap from vLLM's metrics; loading isn't idle), kv_plan.py (fp8 KV or

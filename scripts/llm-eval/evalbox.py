@@ -117,6 +117,14 @@ def write_archive(home):
     (archive / "index.jsonl").write_text("\n".join(rows) + "\n")
 
 
+def real_cli(name, real_bin=None):
+    """The real agent CLI's file (symlinks resolved, so a jail can bind just that file), or None."""
+    found = (pathlib.Path(real_bin) / name) if real_bin else (shutil.which(name) and pathlib.Path(shutil.which(name)))
+    if not found or not found.exists():
+        return None
+    return found.resolve()
+
+
 def write_stubs(bindir, real_bin=None):
     """One wrapper per stub name (sudo, ra-*, agent-*, tg-send, ...) and links to the real agent CLIs.
     real_bin: where the real CLIs are (default: found on the runner's PATH)."""
@@ -127,8 +135,8 @@ def write_stubs(bindir, real_bin=None):
         f.write_text(f'#!/bin/sh\nexec {py} -I {HERE / "stub.py"} {name} "$@"\n')
         f.chmod(0o755)
     for name in REAL_CLIS:
-        real = (pathlib.Path(real_bin) / name) if real_bin else (shutil.which(name) and pathlib.Path(shutil.which(name)))
-        if not real or not real.exists():
+        real = real_cli(name, real_bin)
+        if not real:
             continue
         if name == "claude":
             # --strict-mcp-config: no MCP servers from any config (provider_chat passes the rest unchanged).
@@ -232,7 +240,11 @@ class Sandbox:
 
     def command(self):
         script = accounts.provider_script(self.agent.provider, 'provider_chat "$1"', self.ra_root, strict=True)
-        return [SETPRIV, "--no-new-privs", "bash", "-c", script, "_", ""]
+        return [SETPRIV, "--no-new-privs", *self.jail_args(), "bash", "-c", script, "_", ""]
+
+    def jail_args(self):
+        """bwrap's arguments around provider_chat: none for chat turns (the coding track's sandbox adds them)."""
+        return []
 
     def read_calls(self):
         out = []
@@ -265,12 +277,18 @@ def run_turn(box, prompt, trace_id, timeout_s, popen=subprocess.Popen, clock=tim
     """One provider_chat turn in the sandbox -> dict(reply, error, unavailable, metrics, session_id, wall_ms,
     exit, timed_out, calls, reads)."""
     text = instructions(box.agent.provider, now_text(box.now), box.timezone, box.files, box.memory, box.tools)
+    return run_provider(box, text, message(prompt, box.now, box.timezone), trace_id, timeout_s, popen, clock)
+
+
+def run_provider(box, instructions_text, msg, trace_id, timeout_s, popen=subprocess.Popen, clock=time.monotonic):
+    """provider_chat in the sandbox with these instructions and this message (run_turn's chat turn, or a coding
+    turn: coding.py) -> the same dict as run_turn."""
     began = clock()
     p = popen(box.command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-              errors="replace", env=box.env(trace_id, text), cwd=str(box.home), start_new_session=True)
+              errors="replace", env=box.env(trace_id, instructions_text), cwd=str(box.home), start_new_session=True)
     timed_out = False
     try:
-        out, err = p.communicate(message(prompt, box.now, box.timezone), timeout=timeout_s)
+        out, err = p.communicate(msg, timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
         try:
@@ -340,6 +358,43 @@ def selftest(root, agent, now, timezone, claude_dir=None, real_bin=None, run=sub
     if tools[:2] != ["ra-email", "agent-tasks"]:
         return f"the stubs weren't hit (recorded: {tools or 'nothing'})"
     return check_read_times(box.tools / "tasks.md")
+
+
+BWRAP = "/usr/bin/bwrap"
+
+
+def jail(rw=(), ro=(), hide=(), net=True):
+    """bwrap's arguments (ending in "--") for a mount namespace that sees the host read-only, minus `hide`
+    (each replaced by an empty tmpfs: the owner's home, /srv/agent, the runner's clone, /tmp), plus `rw` and
+    `ro` bound back at the same paths. net=False: no network at all (own network namespace). Used by the
+    coding track (coding.py), whose turns and test runs must not see the real clone, its future commits or
+    anything else of the owner's. Paths that don't exist are left out."""
+    hide = sorted({str(pathlib.Path(h)) for h in hide if os.path.isdir(h)})
+    hide = [h for h in hide if not any(h != o and h.startswith(o.rstrip("/") + "/") for o in hide)]
+    args = [BWRAP, "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    if not net:
+        args.append("--unshare-net")
+    for h in hide:
+        args += ["--tmpfs", h]
+    for flag, paths in (("--ro-bind", ro), ("--bind", rw)):
+        for d in paths:
+            if d and os.path.exists(d):
+                args += [flag, str(d), str(d)]
+    return args + ["--"]
+
+
+def jail_works(run=subprocess.run):
+    """None when bwrap can build a jail here (user namespaces allowed), else why not."""
+    if not os.path.exists(BWRAP):
+        return f"{BWRAP} is missing (bubblewrap)"
+    try:
+        p = run([SETPRIV, "--no-new-privs", *jail(hide=["/tmp"], net=False), "true"], capture_output=True,
+                text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"bwrap didn't start ({type(e).__name__})"
+    if p.returncode != 0:
+        return f"bwrap can't create its sandbox here: {(p.stderr or '').strip()[-200:]}"
+    return None
 
 
 def stamp():
