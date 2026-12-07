@@ -452,7 +452,7 @@ class Controls:
                 self.tb.save_state(self.state)
         if back:
             log(f"chat {key}: stay tapped, back to {back[1]!r}")
-            self.tg.send(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun)))
+            self.tg.send(chat_id, conversations.stay_notice(back[1], rerun=bool(rerun and not rerun.get("images"))))
             return "ok", None
         if later is not None:
             log(f"chat {key}: stay tapped while the message was being prepared")

@@ -232,6 +232,13 @@ def unsupported_reply(agent, feature, path, others):
     return f"📎 File saved, not read\nSaved to: {path}\nAgent: {agent} can't read {what}.\n{hint}"
 
 
+def send_unsupported(tg, msg, agent, feature, paths, agents, features_of):
+    """Report saved files the destination cannot read."""
+    others = {a: features_of(a) for a in agents if a != agent}
+    for path in paths:
+        tg.send(msg["chat_id"], unsupported_reply(agent, feature, path, others), reply_to=msg.get("message_id"))
+
+
 # --- Bridge entry point ------------------------------------------------------
 
 def receive(tg, msg, file, caption, agent, agents, features_of, when):
@@ -260,8 +267,7 @@ def receive_many(tg, msg, files, caption, agent, agents, features_of, when):
         if agent in agents:
             have = features_of(agent) if have is None else have
             if need not in have:
-                others = {a: features_of(a) for a in agents if a != agent}
-                tg.send(chat_id, unsupported_reply(agent, need, path, others), reply_to=msg.get("message_id"))
+                send_unsupported(tg, msg, agent, need, [path], agents, features_of)
                 continue
         saved.append((path, file))
         if need == "images":

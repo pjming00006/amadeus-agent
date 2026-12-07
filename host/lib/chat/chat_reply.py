@@ -60,6 +60,13 @@ def parse_reply(agent, returncode, stdout, stderr):
     return out.get("session_id"), NOW_LINE.sub("", out.get("text") or "", count=1), limit
 
 
+def limit_note(agent, limit):
+    if (limit or {}).get("unavailable"):
+        return f"{agent} isn't available ({limit['unavailable']})"
+    resets = (limit or {}).get("resets")
+    return f"{agent} hit its usage limit{f' (resets {resets})' if resets else ''}"
+
+
 NO_UPDATE = "NO_UPDATE"
 
 
