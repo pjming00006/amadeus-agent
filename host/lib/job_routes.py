@@ -45,7 +45,7 @@ class RouteError(Exception):
 class Selection:
     kind: str
     agent: str
-    account: str
+    account: str | None
     agent_source: str    # explicit | route | default
     account_source: str  # explicit | route | default
     rule: dict = None    # the rule that was applied, or None
@@ -55,12 +55,14 @@ class Selection:
         return self.rule is not None
 
     def label(self):
-        return accounts.label(self.agent, self.account)
+        return accounts.label(self.agent, self.account) if self.account is not None else self.agent
 
     def note(self):
         """One line for a "Not run" notice: which rule chose it."""
-        return f"Routing rule: {LABELS[self.kind]} -> {routes.label(self.rule['agent'], self.rule['account'])}" \
-            if self.rule else None
+        if self.rule is None:
+            return None
+        target = self.rule["agent"] if self.account is None else routes.label(self.rule["agent"], self.rule["account"])
+        return f"Routing rule: {LABELS[self.kind]} -> {target}"
 
 
 def load(path=None, owner=None):
@@ -129,12 +131,14 @@ def problem(sel, agents=None, check_login=True, root=None):
     callers keep their own checks and fallback)."""
     if not sel.strict:
         return None
-    why = routes.support_problem(sel.kind, sel.agent, sel.account, provider_text(sel.agent, root))
+    # The legacy provider checks use personal for a single gateway credential.
+    binding = sel.account or accounts.DEFAULT
+    why = routes.support_problem(sel.kind, sel.agent, binding, provider_text(sel.agent, root))
     if why:
         return why
     if agents is not None and sel.agent not in agents:
         return f"{sel.agent} isn't available on this host"
-    if check_login and not accounts.logged_in(sel.agent, sel.account, root or RA_ROOT):
+    if check_login and not accounts.logged_in(sel.agent, binding, root or RA_ROOT):
         return f"{sel.label()} isn't logged in or ready"
     return None
 

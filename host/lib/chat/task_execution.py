@@ -22,9 +22,11 @@ def launch_target(agent, account, model, destination, scheduled, selector, root)
     if scheduled and destination is not None:
         if destination.agent != agent:
             raise ValueError("The scheduled destination's provider does not match the launch provider.")
-        return destination.binding, destination.alias
+        return destination.account, destination.alias
     if scheduled and not model:
         model = selector.default_model(agent, root=root)
+    if scheduled and gateway_binding(agent, root) and account == accounts.DEFAULT:
+        account = None
     return account, selector.model_env(agent, model, root)
 
 
@@ -38,7 +40,7 @@ def prepare(agent, binding, model, preferences, bridge_timeout, destination=None
     gateway = gateway_binding(agent, root)
     effort = bool(re.search(r"^CHAT_REASONING_CONTROL=1\s*$", provider_text, re.M))
     destination_id, alias = None, model
-    account = None if gateway and binding in (None, accounts.DEFAULT) else binding
+    account = None if gateway and binding in (None, accounts.DEFAULT) else (binding or accounts.DEFAULT)
     gateway_timeout = None
     context_window = compaction_threshold = None
     if destination is not None:
@@ -128,6 +130,7 @@ def task_attempts(task_id, runs=3):
                                                               "reason", "execution")})
     return attempts
 
+
 def begin(trace, caller, agent, account, model, timeout, destination, defaults, root):
     """Record a capability refusal or prepare the metadata for the launch."""
     resolved, config = prepare(agent, account, model, trace.get("preferences", {}), timeout,
@@ -155,9 +158,15 @@ def fallback(current, agents, ordered, logged_in, account, same_account, task_ac
         gateway = task_account_source is not None and gateway_binding(agent, root)
         if gateway and task_account_source == "explicit":
             continue
-        binding = accounts.DEFAULT if gateway else accounts.pick(agent, account)
-        if same_account and binding != account and not (gateway and task_account_source == "inherited"):
-            continue
-        if logged_in(agent, binding):
-            return agent, binding
+        if gateway:
+            if same_account and account not in (None, accounts.DEFAULT) and task_account_source != "inherited":
+                continue
+            if logged_in(agent, accounts.DEFAULT):
+                return agent, None
+        else:
+            binding = accounts.pick(agent, account)
+            if same_account and binding != (account or accounts.DEFAULT):
+                continue
+            if logged_in(agent, binding):
+                return agent, binding
     return None, None

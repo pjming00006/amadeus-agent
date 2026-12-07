@@ -835,11 +835,17 @@ def utf16_len(text):
     return len(text.encode("utf-16-le")) // 2
 
 
+def gateway_accountless(task):
+    """Recognize the legacy spelling for the built-in gateway tasks, without changing the stored record."""
+    return task.get("agent") in ("deepseek", "local") and task.get("account") in (None, "main")
+
+
 def as_dict(s, t, now=None, inspect_settings=False):
     followup = is_followup(s, t)
     prompt = t.get("prompt") or ""
     preferences = (task_settings.effective(s, t) if inspect_settings and is_agent_task(s, t)
                    and s["State"] == "ENABLED" else t.get("preferences", {}))
+    account = None if is_agent_task(s, t) and gateway_accountless(t) else t.get("account") or "main"
     return {
         **({"preferences": preferences} if preferences else {}),
         "id": t["id"], "kind": FOLLOWUP if followup else TODO if is_todo(t) else "task",
@@ -848,7 +854,7 @@ def as_dict(s, t, now=None, inspect_settings=False):
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT,
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
-        "account": t.get("account") or "main", "chat": chat_label(t),
+        "account": account, "chat": chat_label(t),
         "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
         "active_since": active_since(s),
     }
