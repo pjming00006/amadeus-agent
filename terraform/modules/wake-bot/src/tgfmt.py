@@ -13,7 +13,7 @@ BUTTON = {
     # The bridge's own buttons (host lib/chat/telegram_format.py): handler.chat_button_ok checks a tap's label.
     "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
     "new_summary": "New + Summary",
-    "ignore": "Ignore",
+    "ignore": "Ignore", "capabilities": "View Capabilities",
 }
 
 

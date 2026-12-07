@@ -7,6 +7,7 @@ Fake Telegram and agent turns; provider_features runs the real deepseek provider
 file. No network, no AWS, no DeepSeek.
 """
 
+from copy import deepcopy
 import json
 import os
 import pathlib
@@ -207,7 +208,7 @@ class BridgeModelTest(BridgeBase):
                 expected = f"Model: Invalid default alias {alias!r}"
                 self.assertIn(expected, self.notices()[-1].splitlines())
                 status = tb.agent_report(self.state["1"], AGENTS, {}, checker=lambda a, acct: True)
-                self.assertIn(expected, status.splitlines())
+                self.assertIn("Model: Unknown", status.splitlines())
                 self.assertNotIn("model", self.state["1"])
 
     def test_work_to_single_binding_and_legacy_personal(self):
@@ -218,9 +219,17 @@ class BridgeModelTest(BridgeBase):
         self.dispatch("/new deepseek pro")
         self.assertTrue(self.notices()[-1].startswith("🆕 New conversation\nAgent: DeepSeek Pro"))
         self.assertEqual(self.state["1"]["model"], PRO)
-        self.dispatch("/new deepseek flash work")
-        self.assertIn("has no selectable account", self.tg.texts()[-1])
-        self.assertEqual(self.state["1"]["model"], PRO)
+        self.dispatch("hello")
+        before = deepcopy(self.state)
+        for command in ("/new deepseek", "/new deepseek flash", "/new deepseek pro"):
+            with self.subTest(command=command):
+                self.dispatch(command + " work")
+                self.assertEqual(self.tg.texts()[-1].splitlines(), [
+                    "❌ Nothing changed", "Reason: deepseek has no selectable account.",
+                    "Send this command", command,
+                ])
+                self.assertEqual(self.state, before)
+                self.assertEqual(len(self.calls), 1)
         self.dispatch("/new deepseek pro personal")
         self.assertEqual(self.state["1"]["model"], PRO)
 
@@ -315,7 +324,7 @@ class BridgeModelTest(BridgeBase):
     def test_agent_report_shows_the_model(self):
         self.dispatch("/new deepseek pro")
         text = tb.agent_report(self.state["1"], AGENTS, {a: set() for a in AGENTS}, checker=lambda a, acct: True)
-        self.assertTrue(text.startswith("🤖 Agents\nAgent: DeepSeek Pro\nModel: deepseek-pro\n"), text)
+        self.assertTrue(text.startswith("🤖 Agents\nAgent: deepseek\nModel: deepseek-pro\n"), text)
         self.assertIn("Models: /new deepseek flash | pro", text)
         self.dispatch("/new claude")
         text = tb.agent_report(self.state["1"], AGENTS, {a: set() for a in AGENTS}, checker=lambda a, acct: True)
