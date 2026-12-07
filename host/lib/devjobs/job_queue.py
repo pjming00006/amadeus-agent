@@ -17,7 +17,8 @@ docs/ARCHITECTURE.md "Read-only turns".
 """
 
 import fcntl
-from contextlib import ExitStack, contextmanager
+import time
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from chat import dev_chat
 from chat.telegram_format import notice
@@ -54,11 +55,26 @@ def ensure_job_trace(job):
 
 
 def finish_job(job, status, outcome, reason=None, **updates):
+    from devjobs import dev_job_gates as gates
     ensure_job_trace(job)
     dj = _dj()
     job.update(status=status, finished=dj.now_iso(), **updates)
-    dj.save_job(job)
-    job_action(job, "state", outcome, reason, status=status)
+    key = gates.pr_key(job)
+    changes_lease = key and (gates.unresolved(job) or (status == "done" and job.get("verdict") == "approve"))
+    with job_claim_lock() if changes_lease else nullcontext():
+        state, previous = {}, None
+        if changes_lease:
+            job["lease_decided_at"] = time.time_ns()
+            state = gates.load()
+            previous = next((holder for holder in gates.held_leases(dj.list_jobs(), state)
+                             if gates.pr_key(holder) == key), None)
+        dj.save_job(job)
+        job_action(job, "state", outcome, reason, status=status)
+        if changes_lease and gates.unresolved(job) and gates.pr_status(state, key) not in ("closed", "merged"):
+            job_action(job, "lease", "ok", "hold", pr=key[1], globs=len(dj.leases.lease_of(job)))
+        elif previous and status == "done" and job.get("verdict") == "approve":
+            job_action(previous, "lease", "ok", "release", pr=key[1], trigger="approved",
+                       origin_trace_id=job["trace_id"])
 
 
 def _elapsed_ms(job, start, end):
@@ -144,7 +160,9 @@ def claim(job):
                 saved = job
             if saved["status"] == "cancelled":
                 return False  # cancellation already wrote the terminal event
-            job.update(status="running", started=dj.now_iso())
+            from devjobs import dev_job_gates as gates
+            held = gates.held_leases(dj.list_jobs(), gates.load())
+            job.update(status="running", started=dj.now_iso(), lease=gates.inherited_scope(job, held))
         ensure_job_trace(job)
         job.setdefault("lease", dj.leases.scope_of(job))
         dj.save_job(job)

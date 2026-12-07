@@ -52,8 +52,11 @@ def recover_interrupted(job, tg, default_chat, reason, error):
     if reason == "worker_restart":
         dj.remove_checkouts(job)  # run_job's finally already cleans up when its thread unwinds
     dj.job_failures.report(job)
-    msg = "❌ " + dj.notice(f"Job {job['id']} failed", ("Reason", error))
-    tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"])
+    gates = dj.dev_job_gates
+    held = job in gates.held_leases(dj.list_jobs(), gates.load())
+    msg = "❌ " + dj.notice(f"Job {job['id']} failed", ("Reason", error), gates.hold_notice(job) if held else None)
+    buttons = {"buttons": gates.release_buttons(job, "lease")} if held else {}
+    tg and dj.dev_chat.send(tg, job.get("chat_id") or default_chat, msg, default_chat, job["id"], **buttons)
 
 
 def spawn(job, tg, default_chat):

@@ -11,7 +11,7 @@ BUTTON = {
     "confirm": "Confirm", "cancel": "Cancel", "send": "Send", "discard": "Discard", "share": "Share",
     "approve": "Approve",
     # The bridge's own buttons (host lib/chat/telegram_format.py): handler.chat_button_ok checks a tap's label.
-    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry",
+    "wait": "Wait", "stay": "Stay in Previous", "new_conversation": "New Conversation", "retry": "Retry", "release": "Release",
     "new_summary": "New + Summary",
     "ignore": "Ignore", "capabilities": "View Capabilities",
 }

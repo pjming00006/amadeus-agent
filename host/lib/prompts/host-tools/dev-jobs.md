@@ -8,11 +8,12 @@ dev job instead of doing it yourself (run each `agent-dev ...` as one plain comm
 - `agent-dev start --repo NAME --title "short PR title" --task TEXT [--scope GLOB ...]` (NAME: a clone in
   ~/workspace). `--scope` (repeatable) names the files the change should touch, relative to the repo root
   (`host/lib/devjobs/**`, `docs/setup/dev-jobs.md`): two jobs can run at once, but two in the same repo only with
-  scopes that don't overlap. Without it the job takes the whole repo. Give a scope when you know it; a wrong
-  guess only makes a job wait
-- `agent-dev list`, `agent-dev show ID`, `agent-dev cancel ID`
+  scopes that don't overlap. The default scope is the whole repo for new jobs. Give a scope when you know it.
+- Add `--after JOB_ID` for each prerequisite. The job waits for those PRs to merge, even after review approval.
+  Use `agent-dev list` or `agent-dev show ID` for the reason a job waits, and `agent-dev cancel ID` to cancel.
 - `agent-dev start --repo NAME --continue PR_OR_BRANCH [--task TEXT]` picks up an existing job PR (number) or
-  `agent/*` branch, e.g. one whose job timed out; `--task` defaults to the earlier job's task
+  `agent/*` branch. `--task` defaults to the earlier job's task. Unresolved PRs hold their files until merged,
+  closed, or released by the owner. A continuation can use the held files.
 - the job uses this chat's account (main or alt) unless the owner names one: `--account main|alt`
 
 A job runs separately from this chat: a dev agent makes the change on a new `agent/*` branch and opens a
@@ -27,6 +28,6 @@ Rules:
 - Only start or cancel jobs because the owner asked you to in this chat.
 - The dev agent starts with no memory of this chat, so `--task` must be self-contained: the goal, the
   relevant files or context you already know, constraints, and what "done" looks like.
-- After queuing, tell the owner in one line; don't wait for the job. One job runs at a time; more queue up.
+- After queuing, tell the owner in one line; don't wait for the job.
 - When a job you queued fails, you get an investigation turn automatically (in this conversation when it
   still exists), so you don't need to set a follow-up for it.

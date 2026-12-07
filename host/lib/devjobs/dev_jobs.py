@@ -71,7 +71,8 @@ from chat import dev_chat
 from devjobs.github_auth import GitHub, GitHubAuth  # noqa: F401
 import host_config  # same directory
 from tracing import tracing
-from devjobs import dev_job_cards
+from devjobs import dev_job_cards, dev_job_gates
+from devjobs.dev_job_gates import queue_order, running_jobs, startable  # noqa: F401 (CLI and worker)
 # Root-signed jobs: queue_job (agent-dev, Retry, Sync) and root_checked (main(), before a job runs).
 from devjobs.job_queue import (claim, ensure_job_trace, finish_job, job_action, queue_job,  # noqa: F401
                                request_cancel, root_checked, trace_cancel_refusal, trace_job_timing)
@@ -150,24 +151,8 @@ def list_jobs(*, rejected=None):
     return sorted(jobs, key=lambda j: j.get("created", ""))
 
 
-def queue_order(jobs):
-    """Queued jobs in the order main() runs them: sync jobs (lib/devjobs/pr_sync.py) first, oldest first within each."""
-    return sorted((j for j in jobs if j.get("status") == "queued"), key=lambda j: (not j.get("sync"), j.get("created", "")))
-
-
 def next_job(jobs):  # the first job in queue order, or None
     return next(iter(queue_order(jobs)), None)
-
-
-def running_jobs(jobs):
-    return [j for j in jobs if j.get("status") == "running"]
-
-
-def startable(jobs, mem_mb=None, limit=None):
-    """dev_job_leases.schedule() over the job records: (queued jobs that may start now in queue order,
-    {job id: why it waits}). mem_mb: MemAvailable now (None: not measured yet)."""
-    return leases.schedule(queue_order(jobs), running_jobs(jobs), limit or leases.max_parallel(), mem_mb,
-                           leases.min_free_mb())
 
 
 def active_ids():
@@ -188,7 +173,11 @@ def cancelled(job_id):
 
 def describe(job, verbose=False, tz_name=None, now=None):
     """One job's card (lib/devjobs/dev_job_cards.py); verbose (/job <id>, agent-dev show): details + the log's tail."""
-    return dev_job_cards.describe(job, verbose, tz_name, now, JOBS_DIR / f"{job.get('id')}.log")
+    jobs = list_jobs()
+    _, waits = startable(jobs, leases.mem_available_mb()) if job.get("status") == "queued" else ([], {})
+    held = job in dev_job_gates.held_leases(jobs, dev_job_gates.load())
+    return dev_job_cards.describe(job, verbose, tz_name, now, JOBS_DIR / f"{job.get('id')}.log",
+                                  waits=waits.get(job["id"]), held=held)
 
 
 def telegram_command(text, tz_name=None, *, on_outcome=None):
@@ -220,7 +209,7 @@ def jobs_summary(tz_name=None, now=None):
     if not jobs:
         return "🛠 Dev jobs\nNo jobs yet."
     running = running_jobs(jobs)
-    queued = queue_order(jobs)  # the order main() runs them: sync jobs first
+    queued = queue_order(jobs)
     finished = sorted((j for j in jobs if j not in running and j not in queued),
                       key=lambda j: j.get("finished") or j.get("created") or "", reverse=True)[:RECENT_FINISHED]
     try:
@@ -229,7 +218,8 @@ def jobs_summary(tz_name=None, now=None):
         waits = {}
     cards = [job_card(j, now, tz_name) for j in running]
     cards += [job_card(j, now, tz_name, position=n, waits=waits.get(j["id"])) for n, j in enumerate(queued, 1)]
-    cards += [job_card(j, now, tz_name) for j in finished]
+    held_ids = {j["id"] for j in dev_job_gates.held_leases(jobs, dev_job_gates.load())}
+    cards += [job_card(j, now, tz_name, held=j["id"] in held_ids) for j in finished]
     return "🛠 Dev jobs\n\n" + "\n\n".join(cards)
 
 
@@ -393,12 +383,16 @@ class Runner(ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, LeaseSteps):
         self.logf.flush()
         log(f"job {self.job['id']}: {msg.splitlines()[0] if msg else ''}")
 
-    def tell(self, title, *lines, emoji="🛠", head=None):
+    def tell(self, title, *lines, emoji="🛠", head=None, terminal=False):
         """A job update: "<emoji> Job <id> <title>" (or "<emoji> <head>") + "Label: value" lines (telegram_format)."""
+        buttons = {}
+        if terminal and self.job in dev_job_gates.held_leases(list_jobs(), dev_job_gates.load()):
+            lines += (dev_job_gates.hold_notice(self.job),)
+            buttons["buttons"] = dev_job_gates.release_buttons(self.job, "lease")
         msg = notice(head or f"Job {self.job['id']} {title}", *lines)
         self.note(msg)
         if self.tg:
-            dev_chat.send(self.tg, self.chat_id, f"{emoji} {msg}", self.owner, self.job["id"])
+            dev_chat.send(self.tg, self.chat_id, f"{emoji} {msg}", self.owner, self.job["id"], **buttons)
 
     def update(self, **kw):
         self.job.update(kw)
@@ -727,7 +721,7 @@ def run_job(job, tg, default_chat):
                    conflicts=e.files)
         runner.tell("needs attention", ("Reason", str(e)), ("Conflicts", files_line(e.files) if e.files else None),
                     ("Link", job.get("pr_url") or job.get("compare_url")),
-                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️")
+                    e.details, "Not ready to merge: the branch must merge cleanly first.", emoji="⚠️", terminal=True)
     except Cancelled:
         finish_job(job, "cancelled", "ok", "cancelled")
         runner.tell("cancelled", ("Branch", f"{job['branch']} (stays on GitHub)" if job.get("branch") else None),
@@ -747,17 +741,17 @@ def run_job(job, tg, default_chat):
         if salvaged:
             runner.tell("failed", ("Reason", str(e)[:1500]), ("Salvaged", salvaged),
                         ("Link", job.get("pr_url") or job.get("compare_url")),
-                        f"To finish it, ask for a dev job that continues it ({continue_hint(job)}).", emoji="❌")
+                        f"To finish it, ask for a dev job that continues it ({continue_hint(job)}).", emoji="❌", terminal=True)
         elif getattr(e, "reason", None) in ("pr_lookup", "pr_creation", "review_publication"):
             runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url") or job.get("compare_url")),
-                        ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌")
+                        ("Retry", continue_hint(job)), "Check GitHub access before retrying.", emoji="❌", terminal=True)
         elif getattr(e, "reason", None) in ("pr_closed", "pr_head_changed", "pr_base_mismatch"):
             runner.tell("failed", ("Reason", str(e)), ("Link", job.get("pr_url")),
-                        ("Retry", continue_hint(job) if e.reason != "pr_closed" else None), emoji="❌")
+                        ("Retry", continue_hint(job) if e.reason != "pr_closed" else None), emoji="❌", terminal=True)
         else:
-            runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌")
+            runner.tell("failed", ("Reason", str(e)[:1500]), emoji="❌", terminal=True)
     else:
-        finish_job(job, "done", "ok")
+        finish_job(job, "done", "ok", verdict=verdict)
         review_note = ("GitHub PR credentials were unavailable. The review was not published."
                        if not job.get("pr_number") else "The review was not published to GitHub.")
         pr = f"PR #{job['pr_number']}" if job.get("pr_number") else "The branch"
@@ -775,7 +769,7 @@ def run_job(job, tg, default_chat):
         else:
             runner.tell("done with findings", ("Review", f"still has findings after {MAX_ROUNDS} rounds"),
                         ("Link", target), None if job.get("review_published") else review_note,
-                        format_findings(result)[:2500], emoji="⚠️")
+                        format_findings(result)[:2500], emoji="⚠️", terminal=True)
     finally:
         trace_job_timing(job)
         runner.cleanup()

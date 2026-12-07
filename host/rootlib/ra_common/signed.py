@@ -49,7 +49,7 @@ TASK_STAMP = ("v", "origin_kind", "exp", "nonce", "sig", "trace_id")
 JOB_UNSIGNED = ("signed", "status")  # the runner and request_cancel change "status"; nothing else before it runs
 # What a Retry takes over from the failed job (lib/devjobs/job_failures.py retry()): these must still be what root
 # signed, and the new job is built from root's copy of them.
-RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues")
+RETRY_FIELDS = ("id", "repo", "task", "title", "agent", "account", "chat_id", "origin", "continues", "after")
 NO_CHAIN = ("this run was started by a follow-up, and follow-ups can't set more follow-ups or move tasks "
             "(no chains). Suggest it to the owner instead")
 
