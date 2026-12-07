@@ -248,7 +248,7 @@ def out_of_date_reason(card, by_number, conflicts, busy, base, base_sha, target)
     return f"#{target['number']} comes first" if target else "nothing to sync now"
 
 
-def refresh_job_prs(repo, gh, trace_id, *, required=None):
+def refresh_job_prs(repo, gh, trace_id, *, required=None, recover_open_closures=False):
     """Refresh only relevant PRs. A failed lookup leaves the gate in place."""
     state = dev_job_gates.load()
     keys = (dev_job_gates.tracked_prs(dev_jobs().list_jobs(), state) if required is None
@@ -261,9 +261,8 @@ def refresh_job_prs(repo, gh, trace_id, *, required=None):
         try:
             pr = gh.get_pr(number)
             status = dev_job_gates.github_status(pr)
-            if status == "merged":
-                # A bridge-start scan can beat a close event still in SQS. Check the PR's history
-                # before a merge can unblock dependents.
+            if status == "merged" or (status == "open" and recover_open_closures):
+                # Recover closes that happened while the bridge was offline, including before a merge.
                 closures[number] = gh.unmerged_closure_times(number)
         except Exception as e:  # noqa: BLE001
             log(f"job PR check for {repo} #{number}: {e!r}")
@@ -308,7 +307,7 @@ def scan(repo, tg, chat_id, gh=None, trigger="start", trace_id=None, owner=None,
     was_dev = str(chat_id) == str(dev_chat.get())
     with _scan_lock:
         try:
-            refresh_job_prs(repo, gh, trace_id)
+            refresh_job_prs(repo, gh, trace_id, recover_open_closures=trigger == "start")
             sent, meta, snap = _scan(dj, repo, repo_dir, tg, chat_id, gh, owner, note)
         except Exception as e:
             tracing.write_action("pr_sync", "pr_sync.scan", "error", e.__class__.__name__, trace_id, trigger=trigger)

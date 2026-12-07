@@ -18,17 +18,23 @@ class JobSteps:
         job, dev_dir, branch, gh, base = self.job, self.dev_dir, self.branch, self.gh, self.base
         last_comment = None
         self.resume_step = ("continue",)
-        # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
-        if self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD"):
-            self.lease_check("push", resync=False)
-            self.push_branch(dev_dir, branch, "continue")
-            self.note(f"pushed the commits local branch {branch} had that origin didn't")
         created = False
         if pr is None:
             pr, created = self.continued_pr()
         if pr:
             self.record_pr(pr)
             self.verify_pr("continue", pr)
+        if self._git(dev_dir, "rev-list", f"refs/remotes/origin/{branch}..HEAD"):
+            if job.get("sync"):
+                self.fail("The branch has unpublished commits. Continue the PR to review them.")
+            if not pr:
+                self.fail("Verifying the PR is required before publishing recovered commits.", reason="pr_lookup")
+            if self.lease_check("push", resync=False):
+                self.verify_pr("continue")
+            self.push_branch(dev_dir, branch, "continue")
+            self.note(f"pushed the commits local branch {branch} had that origin didn't")
+        # Review the branch as it stands, after a sync turn if it conflicts with the default branch.
+        if pr:
             summary = pr.get("body") or ""
             if not job.get("sync") and not created:
                 last_comment = self.pr_last_comment(gh, self.pr_number)
@@ -115,13 +121,13 @@ class JobSteps:
         self.phase = None
         return verdict, result
 
-    def park_if_needed(self, resync):
+    def park_if_needed(self, resync, remaining):
         waiting = self.job.get("waiting") or {}
         if not waiting.get("pr"):
             return
         checkpoint = dict(step=self.resume_step, phase=self.phase, summary=self.summary, result=self.result,
                           pending_sync=self.pending_sync, resync=resync or self.resyncing,
-                          remaining=max(0, self.deadline - time.monotonic()),
+                          remaining=remaining,
                           head=self._git(self.dev_dir, "rev-parse", "HEAD"))
         saved = dict(self.job, checkpoint=checkpoint)
         problem = dev_job_worker.authorize_checkpoint("park", saved)

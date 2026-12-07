@@ -111,11 +111,13 @@ two jobs plus two chat turns, hence the memory gate below.
 - **PR state.** The existing GitHub webhook and bridge-start rescans look up the PRs needed by the queue.
   Queuing with `--after` also checks PRs that could have already merged or closed. Observed PR status and owner
   releases are stored separately from the signed job records. The bridge records each verified unmerged closure
-  before acknowledging its queue message. A scan checks PR event history before recording a merge so it can
-  catch a closure followed by a reopening while the bridge was off. A failed lookup leaves the gate in place.
+  before acknowledging its queue message. Startup scans also check open PRs for closures missed while the
+  bridge was offline. A recovered closure releases leases and blocks dependents that existed at the time.
+  Scans check history before recording a merge, too. A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
   (`ensure_synced`, `final_check`, `run_sync_job`), `git diff --name-only <base>...HEAD`. A job that reaches a
-  held PR's files saves its worktree, next step and remaining deadline, then removes its active marker.
+  held PR's files saves its worktree, next step and the execution time it had left when it began waiting,
+  then removes its active marker.
   A continuation or sync for that PR can use its slot. Once the hold clears and a slot is free, the
   worker resumes the saved step, including after a restart. Only the worker can ask `ra-turn` to
   record or consume the digest of a checkpoint for a job that already passed its root check.
