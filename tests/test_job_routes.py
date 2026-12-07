@@ -624,12 +624,26 @@ class ProposalTest(RaRoutesBase):
         code, out, err = self.run_it("list")
         self.assertEqual(code, 0, err)
         email = "Fallback: none (top when chain has destinations)"
-        chat = "Fallback: legacy (none when chain is set)"
+        chat = "Fallback: legacy (none when chain has destinations)"
         self.assertIn(f"Fresh email turns: claude (main) · {email}", out)
         self.assertIn(f"Telegram chats: selected conversation · {chat}", out)
         lines = job_routes.status_lines(state=state, check_login=False)
         self.assertIn(f"Fresh email turns: claude (main) · strict · {email} · ready", lines)
         self.assertIn(f"Telegram chats: selected conversation · {chat}", lines)
+
+    def test_empty_chain_disables_chat_fallback_in_both_displays(self):
+        for mode in (None, "top", "down"):
+            with self.subTest(mode=mode):
+                rules = {"chat": {"mode": mode, "changed": 0}} if mode else {}
+                state = {"changed": 0, "chain": [], "rules": rules}
+                self.rt.save_rules(state)
+                code, out, err = self.run_it("list")
+                self.assertEqual(code, 0, err)
+                line = "Telegram chats: selected conversation · Fallback: none"
+                if mode:
+                    line += f" ({mode} when chain has destinations)"
+                self.assertIn(line, out.splitlines())
+                self.assertIn(line, job_routes.status_lines(state=state, check_login=False))
 
 
 class RelayTest(unittest.TestCase):
