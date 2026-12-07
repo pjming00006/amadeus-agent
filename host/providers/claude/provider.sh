@@ -21,6 +21,8 @@
 # inside the dir. That's why the main account runs with the variable unset.
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_ENV=CLAUDE_CONFIG_DIR
+# shellcheck disable=SC2034 # routing and accounts read this capability
+ACCOUNT_BINDINGS=multi
 # shellcheck disable=SC2034 # read by lib/accounts.py
 ACCOUNT_DIR=.claude
 ACCOUNT_CREDENTIALS=.credentials.json
@@ -158,7 +160,9 @@ provider_chat() {
   local args=(-p "$msg" --output-format json)
   # RA_REPLY_TEXTS=1 (dev jobs, lib/devjobs/dev_jobs.py): the line also gets "texts", every assistant message of the
   # turn; only the event stream has the earlier ones (claude_chat_json reads both formats).
-  [ "${RA_REPLY_TEXTS:-}" = 1 ] && args=(-p "$msg" --output-format stream-json --verbose)
+  if [ "${RA_REPLY_TEXTS:-}" = 1 ] || [ "${RA_ORDERED_ROUTE:-}" = 1 ]; then
+    args=(-p "$msg" --output-format stream-json --verbose)
+  fi
   if [ "${RA_READONLY:-}" = 1 ]; then
     # Read-only reviewer: only these tools exist, and dontAsk refuses every Bash command
     # that isn't on the allowlist (no editing via the shell, no commit, no push).
@@ -237,5 +241,10 @@ claude_chat_json() {
     | if $ENV.RA_REPLY_TEXTS == "1" then . + {texts: $texts} else . end
     | if (.error // "" | test("hit your .*limit|usage limit reached"; "i")) then
         . + {limited: true, resets: ([.error | capture("resets? (?<r>.+?)\\.?$"; "i") | .r] | first)}
-      else . end'
+      else . end
+    | if $ENV.RA_ORDERED_ROUTE == "1" and .limited and
+         all($ev[]; (.type == "system" and .subtype == "init") or .type == "result" or
+             (.type == "assistant" and .error == "rate_limit" and
+              all(.message.content[]?; .type == "text")))
+      then . + {safe_retry: "quota"} else . end'
 }

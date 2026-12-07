@@ -339,7 +339,8 @@ class Controls:
                         dropped.append(item)
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
             want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked, model=model)
-            model = chat_selection.model_label(want, chat_selection.chat_model(self.state[key], want))
+            alias = chat_selection.chat_model(self.state[key], want)
+            model = chat_selection.model_label(want, alias)
             if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
                 conversations.carry(self.state[key], carry, sent)
                 tb.save_state(self.state)
@@ -355,7 +356,8 @@ class Controls:
                 self.delete(h)
         if not rest:
             self.delete(receipt)
-        reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)), ("Model", model),
+        reply = notice("🆕 New conversation", ("Agent", chat_selection.destination_label(want, account, alias)),
+                       ("Model", model),
                        carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
                        stopped and "Stopped the unfinished reply.",
@@ -532,7 +534,7 @@ class Controls:
             tb.new_conversation(self.state, key, f"/new {agent} {account}", agents, turn.sent, (agent, account),
                                 previous_summary=summary, model=model)
         record("ok" if summary else "error", None if summary else reason)
-        self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", accounts.label(agent, account)),
+        self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", chat_selection.destination_label(agent, account, model)),
                                     ("Model", chat_selection.model_label(agent, model)),
                                     ("Your next message gets the previous conversation's summary." if summary else
                                      "The summary failed. This conversation starts fresh."),

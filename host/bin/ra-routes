@@ -102,7 +102,7 @@ load_rootlib()
 
 
 from ra_common import Failed, Refused  # noqa: E402
-from ra_common import activity, approval, files, owner_tz, routes, turn  # noqa: E402
+from ra_common import activity, approval, destinations, files, owner_tz, routes, turn  # noqa: E402
 from ra_common.activity_event import valid_trace_id  # noqa: E402
 from ra_common.trace import TRACE, link_request_trace, trace, trace_reason, trace_write  # noqa: E402
 
@@ -124,7 +124,8 @@ MAX_PER_DAY = 10
 NONCE = re.compile(r"[0-9a-f]{32}")
 KIND_WORDS = {"mail": "an email", "peer_mail": "a correspondent's email", "task": "a scheduled task",
               "followup": "a follow-up", "jobfail": "a failed job's investigation"}
-USAGE = ("usage: ra-routes list | propose KIND AGENT [ACCOUNT] | propose KIND --reset | --approval < TOKEN "
+USAGE = ("usage: ra-routes list | propose KIND DESTINATION | propose KIND --reset | "
+         "propose chain ID …|empty|--reset | --approval < TOKEN "
          f"(KIND: {', '.join(routes.KINDS)})")
 # The audit-log events that become activity (activity.from_audit): None for action = the line's own "action"
 # (set / reset).
@@ -172,11 +173,11 @@ def log_event(event, **extra):
     ensure_state()
     files.append_log(path("routes.log"), line)
     subject = f"{extra.get('action') or ''} {extra.get('kind') or ''}".strip()
-    if extra.get("agent"):
+    if extra.get("agent") and extra.get("kind") != destinations.CHAIN:
         subject += f" -> {routes.label(extra['agent'], extra.get('account'))}"
     activity.from_audit("routes", event, dict(extra, action=extra.get("action") or "set"), extra.get("request"),
                         subject, {"kind": extra.get("kind"), "agent": extra.get("agent"),
-                                  "account": extra.get("account")}, "ra-routes", EVENTS)
+                                  "account": extra.get("account"), "chain": extra.get("chain")}, "ra-routes", EVENTS)
 
 
 def outcome(event, **extra):
@@ -213,43 +214,72 @@ def check_change(op, kind, agent, account):
     if op not in OPS:
         raise Refused(f"unknown change {op!r}")
     if op == "reset":
-        if kind not in (*routes.KINDS, "all"):
-            raise Refused(f"unknown kind {kind!r} (use {', '.join(routes.KINDS)} or all)")
+        if kind not in (*routes.KINDS, "all", destinations.CHAIN):
+            raise Refused(f"unknown kind {kind!r} (use {', '.join(routes.KINDS)}, chain or all)")
         return
-    problem = routes.support_problem(kind, agent, account, provider_text(agent))
+    if kind == destinations.CHAIN:
+        ids = split_chain(agent)
+        if account or any(destinations.resolve(destinations.Ref(id_)) is None for id_ in ids):
+            raise Refused("use known destination IDs in the chain")
+        return
+    dest = destinations.resolve(destinations.Ref(agent))
+    if dest and account and not (agent == dest.agent and dest.account is None and account == routes.DEFAULT_ACCOUNT):
+        raise Refused("a destination ID includes its own account binding")
+    provider, binding = (dest.agent, dest.binding) if dest else (agent, account or routes.DEFAULT_ACCOUNT)
+    problem = routes.support_problem(kind, provider, binding, provider_text(provider))
     if problem:
-        raise Refused(f"can't route {kind} to {routes.label(agent, account)}: {problem}")
+        raise Refused(f"can't route {kind} to {dest.label if dest else routes.label(provider, binding)}: {problem}")
 
 
-def rule_text(rule):
-    return f"{routes.label(rule['agent'], rule['account'])} · strict" if rule else "default"
+def split_chain(argument):
+    try:
+        return destinations.chain_ids(argument.split(",") if argument else [])
+    except ValueError as e:
+        raise Refused(str(e)) from None
+
+
+def new_rule(agent, account):
+    dest = destinations.resolve(destinations.Ref(agent))
+    if not dest:
+        dest = destinations.find(agent, account or routes.DEFAULT_ACCOUNT)
+    return {"ref": dest.ref.id} if dest else {"agent": agent, "account": account or routes.DEFAULT_ACCOUNT}
 
 
 def status_lines(state):
-    return [f"{routes.LABELS[k]}: {rule_text(state['rules'].get(k))}" for k in routes.KINDS]
+    return [f"Global chain: {routes.chain_text(state.get('chain'))}",
+            *(f"{routes.LABELS[k]}: {routes.rule_text(state['rules'].get(k))}" for k in routes.KINDS)]
 
 
 def apply_change(op, kind, agent, account, at, by, via):
-    """Set or reset a rule (call with the lock held). -> the owner's notice text."""
+    """Apply the already authorized change with the lock held."""
     check_change(op, kind, agent, account)
     state = load_rules()
-    if op == "set":
-        state["rules"][kind] = {"agent": agent, "account": account, "changed": int(at), "by": by, "via": via}
+    if kind == destinations.CHAIN:
+        if op == "set":
+            state["chain"] = split_chain(agent)
+        else:
+            state.pop("chain", None)
+        target = routes.chain_text(state.get("chain"))
+    elif op == "set":
+        rule = new_rule(agent, account)
+        state["rules"][kind] = dict(rule, changed=int(at), by=by, via=via)
+        target = routes.rule_text(rule)
     else:
         for k in (routes.KINDS if kind == "all" else (kind,)):
             state["rules"].pop(k, None)
-    state["changed"] = int(at)
+        target = "default"
+    state["changed"] = max(state["changed"], int(at))
     save_rules(state)
-    trace(f"routes.{op}", kind=kind, agent=agent or None, account=account or None, via=via.split(":")[0])
-    log_event("changed", action=op, kind=kind, agent=agent or None, account=account or None,
+    metadata = ({"chain": state.get("chain")} if kind == destinations.CHAIN
+                else {"agent": agent or None, "account": account or None})
+    trace(f"routes.{op}", kind=kind, via=via.split(":")[0], **metadata)
+    log_event("changed", action=op, kind=kind, **metadata,
               request=via.split(":")[1] if via.startswith("proposal:") else None, by_telegram=by.split(":")[1])
-    if op == "set":
-        return "\n".join(["🧭 Routing set", f"Work: {routes.LABELS[kind]}",
-                          f"Runs on: {routes.label(agent, account)}",
-                          "Strict: if it can't run there, it fails visibly; no other agent or account.",
-                          "Jobs already queued and open conversations keep theirs."])
-    what = "All work" if kind == "all" else routes.LABELS[kind]
-    return "\n".join(["🧭 Routing reset", f"Work: {what}", "Runs on: default (as before, with its fallback)"])
+    if kind == destinations.CHAIN:
+        return f"🧭 Routing {'set' if op == 'set' else 'reset'}\nGlobal chain: {target}"
+    what = routes.LABELS.get(kind, "All work")
+    title = "🧭 Routing set" if op == "set" else "🧭 Routing reset"
+    return f"{title}\nWork: {what}\nRuns on: {target}"
 
 
 # ---- proposals (an agent asks, the owner taps) -------------------------------------------------------------
@@ -308,15 +338,24 @@ def pending_requests():
 
 def render_preview(meta, h):
     """The Telegram message for a proposal: deterministic (--approval renders it again and compares)."""
-    new = (routes.label(meta["agent"], meta["account"]) + " · strict") if meta["op"] == "set" \
-        else "default (as before, with its fallback)"
+    if meta["kind"] == destinations.CHAIN:
+        previous = routes.chain_text(meta["before_chain"])
+        new = routes.chain_text(split_chain(meta["agent"]) if meta["op"] == "set" else None)
+    else:
+        previous = meta["was"]
+        new = routes.rule_text(new_rule(meta["agent"], meta["account"])) if meta["op"] == "set" else "default"
+    extra = []
+    if meta["v"] == 1:  # pending previews issued by the previous host bundle
+        new = (f"{meta['agent']} ({meta['account'] or routes.DEFAULT_ACCOUNT}) · strict" if meta["op"] == "set"
+               else "default (as before, with its fallback)")
+        if meta["op"] == "set":
+            extra.append("Strict: if it can't run there, it fails visibly; no other agent or account.")
     return "\n".join([
         f"🧭 Change job routing? (request {meta['id']})",
         f"Work: {routes.LABELS[meta['kind']]}",
-        f"Now: {meta['was']}",
+        f"Now: {previous}",
         f"New: {new}",
-        *(["Strict: if it can't run there, it fails visibly; no other agent or account."] if meta["op"] == "set"
-          else []),
+        *extra,
         "Asked by: the agent, in a chat turn",
         f"Expires: {moment(meta['expires'])}  ·  hash {h}",
         "Nothing changes until you tap Approve."])
@@ -329,7 +368,7 @@ def invoke_bot(payload):
 
 def propose(op, kind, agent, account, now):
     """Freeze a proposal and show it to the owner in Telegram. -> the request id."""
-    trace("routes.propose", kind=kind if kind in (*routes.KINDS, "all") else None, op=op)  # refusals get it too
+    trace("routes.propose", kind=kind if kind in (*routes.KINDS, "all", destinations.CHAIN) else None, op=op)  # refusals get it too
     proposal_refusal()
     check_change(op, kind, agent, account)
     if kind == "all":
@@ -341,9 +380,12 @@ def propose(op, kind, agent, account, now):
             raise Refused(f"{MAX_PENDING} routing proposals are already waiting for the owner")
         approval.take_slot(path("proposed.json"), STATE_DIR, now, MAX_PER_DAY, "routing proposals")
         rid = secrets.token_hex(6)
-        meta = {"v": 1, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
+        state = load_rules()
+        meta = {"v": 2, "id": rid, "created": int(now), "expires": int(now) + REQUEST_TTL, "op": op, "kind": kind,
                 "agent": agent if op == "set" else "", "account": account if op == "set" else "",
-                "was": rule_text(load_rules()["rules"].get(kind))}
+                "was": routes.rule_text(state["rules"].get(kind))}
+        if kind == destinations.CHAIN:
+            meta["before_chain"] = state.get("chain")
         if chat is not None:
             meta["chat"] = chat
         if origin_trace_id := valid_trace_id(os.environ.get("RA_TRACE_ID")):
@@ -352,11 +394,10 @@ def propose(op, kind, agent, account, now):
         preview = render_preview(meta, h)
         ensure_state(pending_dir())
         files.write_private(request_file(rid), json.dumps(meta, ensure_ascii=False))
-    trace("routes.propose", kind=kind, op=op, agent=meta["agent"] or None, account=meta["account"] or None,
-          request_id=rid)
+    change = change_metadata(meta)
+    trace("routes.propose", kind=kind, op=op, request_id=rid, **change)
     try:
-        outcome("proposed", request=rid, action=op, kind=kind, agent=meta["agent"] or None,
-                account=meta["account"] or None, expires=meta["expires"])
+        outcome("proposed", request=rid, action=op, kind=kind, expires=meta["expires"], **change)
         invoke_bot({"routes_proposal": approval.with_chat({"id": rid, "hash": h, "text": preview}, chat)})
     except (OSError, Failed, Refused) as e:
         with lock():
@@ -366,6 +407,12 @@ def propose(op, kind, agent, account, now):
         kind_ = Refused if isinstance(e, Refused) else Failed  # the bot refused it: exit 3
         raise kind_(f"couldn't show request {rid} to the owner ({e})") from None
     return rid, meta
+
+
+def change_metadata(meta):
+    if meta["kind"] == destinations.CHAIN:
+        return {"chain": split_chain(meta["agent"]) if meta["op"] == "set" else None}
+    return {"agent": meta["agent"] or None, "account": meta["account"] or None}
 
 
 def take_request(token, now):
@@ -401,8 +448,10 @@ def apply_tap(token, now):
             log_event("discarded", request=meta["id"], kind=meta["kind"], action=meta["op"], by_telegram=token["u"])
             return "\n".join(["🗑 Routing proposal discarded", f"Request: {meta['id']}",
                               f"Work: {routes.LABELS[meta['kind']]}", "Nothing changed."])
-        log_event("approved", request=meta["id"], kind=meta["kind"], action=meta["op"], agent=meta["agent"] or None,
-                  account=meta["account"] or None, by_telegram=token["u"])
+        if meta["kind"] == destinations.CHAIN and load_rules().get("chain") != meta["before_chain"]:
+            raise Refused("the chain changed after this proposal; ask for a new preview")
+        log_event("approved", request=meta["id"], kind=meta["kind"], action=meta["op"], by_telegram=token["u"],
+                  **change_metadata(meta))
         return apply_change(meta["op"], meta["kind"], meta["agent"], meta["account"], now,
                             f"telegram:{token['u']}", f"proposal:{meta['id']}")
 
@@ -415,12 +464,8 @@ def command_signing_input(t):
                       str(t["exp"]), t["u"]]).encode()
 
 
-def word(pattern):
-    return lambda v: v == "" or bool(pattern.fullmatch(v))
-
-
 COMMAND_SHAPE = {"v": lambda v: v == 1, "act": "routes".__eq__, "op": OPS.__contains__,
-                 "kind": (*routes.KINDS, "all").__contains__, "agent": word(routes.AGENT),
+                 "kind": (*routes.KINDS, "all", destinations.CHAIN).__contains__, "agent": lambda v: len(v) <= 800 and all(routes.AGENT.fullmatch(x) for x in v.split(",") if x),
                  "account": lambda v: v in ("", *routes.ACCOUNTS), "n": NONCE.fullmatch,
                  "iat": lambda v: type(v) is int, "exp": lambda v: type(v) is int, "u": approval.USER_ID,
                  "sig": approval.HEX64}
@@ -430,8 +475,8 @@ def apply_command(token, now):
     token = approval.check_signed_command(token, approval.load_approval_key(KEY_FILE, SECRETS_DIR), now,
                                           COMMAND_SHAPE, command_signing_input, "/routes", "/routes command")
     op, kind = token["op"], token["kind"]
-    agent, account = (token["agent"], token["account"] or routes.DEFAULT_ACCOUNT) if op == "set" else ("", "")
-    if op == "set" and (not agent or kind == "all"):
+    agent, account = (token["agent"], token["account"]) if op == "set" else ("", "")
+    if op == "set" and ((not agent and kind != destinations.CHAIN) or kind == "all"):
         raise Refused("/routes set needs one kind and an agent")
     with lock():
         used = read_json(path("nonces.json"), [])
@@ -486,15 +531,25 @@ def run(argv, stdin=None):
         trace("routes.list")
         print("\n".join(["🧭 Job routing", *status_lines(load_rules())]))
         return 0
-    if cmd == "propose" and len(args) in (2, 3):
+    if cmd == "propose" and len(args) >= 2:
         now = int(time.time())
-        if args[1:] == ["--reset"]:
-            rid, meta = propose("reset", args[0], "", "", now)
+        kind, words = args[0], args[1:]
+        if words == ["--reset"]:
+            rid, meta = propose("reset", kind, "", "", now)
+        elif kind == destinations.CHAIN:
+            try:
+                chain = destinations.chain_argument(words)
+            except ValueError as e:
+                raise Refused(str(e)) from None
+            rid, meta = propose("set", kind, chain, "", now)
+        elif len(words) <= 2:
+            agent, *binding = words
+            if agent == "deepseek" and binding and binding[0] in ("flash", "pro"):
+                agent, binding = f"deepseek-{binding[0]}", []
+            rid, meta = propose("set", kind, agent, binding[0] if binding else "", now)
         else:
-            rid, meta = propose("set", args[0], args[1], args[2] if len(args) == 3 else routes.DEFAULT_ACCOUNT, now)
-        new = routes.label(meta["agent"], meta["account"]) if meta["op"] == "set" else "default"
-        print(f"NOT changed yet: request {rid} ({routes.LABELS[meta['kind']]} -> {new}) waits for the owner's "
-              "Approve in Telegram.")
+            raise Refused(USAGE)
+        print(f"NOT changed yet: request {rid} ({routes.LABELS[meta['kind']]}) waits for Approve in Telegram.")
         return 0
     raise Refused(USAGE)
 

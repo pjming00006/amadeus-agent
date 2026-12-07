@@ -2,9 +2,8 @@ Part of the architecture reference. Index: [docs/ARCHITECTURE.md](../ARCHITECTUR
 
 ### Job routing (which provider and account runs background work)
 
-Persistent rules that send each kind of background work to one provider and account, e.g. fresh email turns to
-`deepseek`. Set by the owner in Telegram (`/routes`); an agent can only propose a change, which the owner approves
-with a tap. Setup and usage: [docs/setup/routing.md](../setup/routing.md).
+A global destination order and per-kind starting defaults for background work. The owner sets them in Telegram.
+Agents can propose changes for the owner to approve. Setup and usage: [docs/setup/routing.md](../setup/routing.md).
 
 ```mermaid
 flowchart LR
@@ -13,7 +12,7 @@ flowchart LR
   lam -->|"routes_approval (SQS)"| br["chat bridge<br/>email_relay"]
   br -->|"sudo -n ra-routes --approval"| root["ra-routes (root)<br/>checks, writes"]
   root --> file[("/srv/agent/routing/routes.json<br/>root 0644")]
-  file --> res["lib/job_routes.py resolve()"]
+  file --> res["lib/job_routes.py plan()"]
   res --> mail["fresh email turns"]
   res --> task["scheduled tasks, follow-ups"]
   res --> dev["agent-dev (new dev jobs)"]
@@ -39,57 +38,68 @@ atomic replace (`files.write_private`: temp file, fsync, rename). Readers (the b
 and its directory are root's and not writable by others. No file: no rules. A damaged or foreign file is never read
 as "no rules": every routable job fails visibly ("the routing rules can't be read") until it's fixed.
 
-```
+```json
 {"v": 1, "changed": 1765100000,
- "rules": {"email": {"agent": "deepseek", "account": "main", "changed": 1765100000,
+ "chain": ["claude-alt", "deepseek-flash", "deepseek-pro"],
+ "rules": {"email": {"ref": "deepseek-pro", "changed": 1765100000,
                      "by": "telegram:42", "via": "command"}}}
 ```
 
+The chain key is optional. An absent key preserves legacy routing. An empty list disables global fallback.
+Legacy `{"agent", "account"}` rules still load. Claude and Codex resolve to their built-in reference where the
+binding matches. Unqualified DeepSeek follows its host alias setting and resolves to the corresponding
+reference. Legacy DeepSeek `personal` maps to its single credential binding. New defaults can store exact IDs.
+
 #### Changing the rules
 
-- `/routes set KIND AGENT [ACCOUNT]`, `/routes reset KIND|all` (wake-bot `routes.py`): only the owner
-  (`email_approval.is_owner`). The Lambda signs the command with the approval key in its own domain
-  (`ra-routes-command/v1`) and queues `{"routes_approval": …}` for the host (waking it). The bridge hands it to
-  `sudo -n ra-routes --approval`: signature, expiry, nonce used once, newer than the last change (`iat`), and the
-  agent must support that kind of work. A typed command is its own confirmation, like `/homeline on`.
-- `sudo ra-routes propose KIND AGENT [ACCOUNT]` / `propose KIND --reset` (an agent, when the owner asks for it in
-  chat): root freezes the request and the Lambda shows a byte-exact preview with Approve / Discard (email_approval
-  KINDS `"routes"`, domain `ra-routes-proposal/v1`). Only the owner's Approve under that preview changes the rule.
-  At most 3 waiting, 10 a day, 1 hour to tap.
-- Turn provenance: root refuses a proposal from a turn it recorded as started by email (`mail`, `peer_mail`), a
-  scheduled task (`task`), a follow-up (`followup`) or a failed job's investigation (`jobfail`), and from a process
-  detached from its turn ([read-only turns](dev-jobs.md#read-only-turns); `mail` and `task` are recorded for this, and
-  restrict nothing else). Plain chat turns, decision turns and the owner's SSM shell may propose.
-- Support checks (`routes.support_problem`, from the provider's own provider.sh lines): it must implement
-  `provider_chat`, `work` needs `ACCOUNT_ENV`, `dev` is refused for `DEV_JOBS=no` (deepseek: no dev jobs, per its
-  docs). Checked when the rule is set and again when a job runs.
+The wake bot signs owner commands (`ra-routes-command/v1`) and queues them to `ra-routes --approval`. The
+host checks signature, expiry, nonce and order. An agent proposal uses the existing Approve and Discard
+flow (`ra-routes-proposal/v1`). For a chain proposal the exact old and new order is part of the signed preview.
+If the order has since changed, the tap is refused. Root continues to refuse proposals from email, scheduled,
+follow-up and failed-job turns, and from detached processes. The root tool and wake bot record changes via the
+existing activity log.
 
-#### Resolution (`lib/job_routes.py resolve()`)
+#### Resolution and dispatch
 
-Each field on its own:
+`ra_common.destinations.Ref` identifies a destination independently from its label or execution tuple.
+`destinations.resolve()` accepts a registry supplied by trusted code. Built-ins are the only entries registered
+in production today. Future named entries may share a provider, binding and alias. The ranking, matching and
+suffix use their IDs. Unknown IDs keep their persisted position and produce a visible skip.
 
-- agent: the job's explicit agent, else the rule's agent, else the default agent.
-- account: the job's explicit account, else the rule's account when the agent is the rule's, else the default
-  (personal for email; the task's inherited account; `RA_ACCOUNT` for agent-dev).
+`job_routes.plan()` turns one snapshot of the rules into candidates. A ranked default starts at its own
+position and can only advance down the chain. Off-list defaults get the whole chain after their first attempt.
+A nonempty chain supplies the start when there is no default. An empty chain supplies only the primary route
+with its saved account requirement. An unset chain preserves strict per-kind defaults and the existing same-account fallback for
+unrouted work.
 
-Explicit means: a task created with `--agent X` (not `auto`), a task whose `account_source` is `explicit`
-(`agent-tasks --account`), `agent-dev --agent` / `--account`. Tasks record `account_source` since this change
-(`explicit` or `inherited`; `/at` and `/every` are `inherited`). Older tasks have none: their stored account (absent =
-personal) is kept as if explicit, because nothing says where it came from. Their agent `auto` still follows a rule.
+A saved explicit agent or account constrains attempts. An inherited chat account can be replaced by the
+destination's own binding. A legacy task with a saved alt account retains that restriction. Gateway
+destinations declare a single credential binding in their provider capability, independent of their CLI config
+directory. The `personal` sentinel is used by existing adapter calls. It is omitted from display and route
+trace metadata for gateway destinations.
 
-A selection with any field from a rule is strict: before the run, `problem()` checks the provider is installed and
-chat-capable, supports the kind and account, and is logged in or ready (`provider_status`); any of those fails is a
-"❌ Not run" (tasks also get their failure email) with the rule named, or `agent-dev` refuses to queue. During
-the run a usage limit or an unavailable model is a "❌ Not run" too: no fallback to another provider or account.
-Without a rule, nothing changes: the default agent, the same account rules and the same-account fallback as before.
+Each selection includes frozen `AttemptSettings`. The current handoff resolves and validates the alias and
+passes it to `provider_chat` as `RA_MODEL` for that process. Future settings can extend that handoff with
+destination defaults, per-task overrides and capability and host-policy bounds. There is no profile store or
+task-settings UI. Ordered primary routes that use the host's DeepSeek default resolve it before dispatch.
+Parked conversations save the actual alias. Dev jobs sign the selected provider and account
+before queuing. Dev-job dispatch does not support DeepSeek.
 
-#### What's recorded
+The resolver checks availability, login, account constraints and workload support before dispatch. After
+dispatch, the ordered chat runners can retry an adapter's verified preflight failure or quota or capacity
+rejection before any tool or task output. The pinned Codex CLI's `turn.failed` event carries message text.
+Ordered retries require a recognized provider rejection in that terminal event. Generic events and stderr
+alone stop the route, as do timeouts, ambiguous errors, task failures and refusals.
+[Codex 0.173.0 error formats](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs)
 
-- Dev jobs: `job["agent"]`, `job["account"]` (as before) and `job["selection"]` (`{"agent": explicit|route|default,
-  "account": …}`), all signed by root with the job; queued jobs and Retries never re-read the rules.
-- Traces ([tracing](tracing.md)): `route.resolve` per routable job (kind, agent, account, sources, strict, outcome),
-  `route.fallback` when a strict run's fallback was skipped, `route.status` for `/routes`, root's `routes.*` for
-  every list, proposal, command, tap and change. The turn event itself has the provider and account that ran.
-- Activity log ([activity-log](activity-log.md)): source `routes`: the Lambda's set / reset (approved, refused,
-  failed), the proposal (`request` proposed), the tap (approve / discard) and root's change (`set` / `reset` done).
-- Replies: a turn on a non-default agent or account is labeled as always (`[deepseek] …`).
+Dev jobs only switch during preflight, before signing and queuing. For ordered local dev routes, `/routes`
+and the queue share a check that reads the gateway client configuration for the selected alias without waking
+the GPU. Dev jobs also use an explicit live quota refusal when the provider reports one. Cached snapshots and
+usage-request failures leave quota eligibility unknown. Normal chat switching, resumed mail and Retry taps
+use their existing recorded routes.
+
+`route.resolve` records candidate ID, provider, optional account, requested and effective alias, position,
+sources, reason and outcome. `route.exhausted` records exhausted plans. Prompts, replies and credentials stay
+out of routing traces. Telegram uses the same ID order for ranked choices and appends off-chain choices in
+their existing provider order. Usage snapshots are queried once per credential binding. DeepSeek traces with
+alias data are shown per alias and shared estimates or coverage caveats appear once.
