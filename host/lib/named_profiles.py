@@ -4,12 +4,13 @@ from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 
+import accounts
 import job_routes  # sets up the host's ra_common import path
 from ra_common import Failed, Refused, agent_profiles
 
 
 def load():
-    """Capture one catalog for routing and launch so an edit can't mix generations."""
+    """Read one generation of the root-approved catalog."""
     def validate(value):
         if find_spec("task_preferences") is None:
             raise Failed("The execution settings validator is missing.")
@@ -37,7 +38,7 @@ def route_status(profiles, state):
 def registry(profiles):
     from ra_common import destinations
 
-    return agent_profiles.registry(profiles, destinations)
+    return agent_profiles.registry(profiles, destinations, accounts.provider_text("local"))
 
 
 def report(destination, config):
@@ -64,9 +65,12 @@ def launch_args(profiles, destination):
 
 def available():
     """A main-only bundle can read the catalog but cannot launch profiles."""
-    return (find_spec("ra_common.destinations") is not None
-            and find_spec("chat.task_execution") is not None
-            and find_spec("model_capabilities") is not None)
+    if not (find_spec("ra_common.destinations") and find_spec("chat.task_execution")
+            and find_spec("model_capabilities")):
+        return False
+    from chat import unattended_turn
+
+    return callable(getattr(unattended_turn, "dispatch", None))
 
 
 def selected(id_):
@@ -96,12 +100,14 @@ def chat_options(chat, agents):
     except Failed:
         return ["⚠️ Saved profiles are unreadable."]
     lines = []
-    for profile in catalog.values():
-        if profile.retired or profile.agent not in agents:
-            continue
-        prefix = "▶ " if profile.id == current else ""
+    active = [dest for dest in registry(catalog).values() if dest.ref.id in catalog and dest.agent in agents]
+    chain = job_routes.ui_chain()
+    for dest, rank in job_routes.ordered(active, chain):
+        profile = catalog[dest.ref.id]
+        marker = "▶ " if profile.id == current else ""
+        prefix = job_routes.display_order(rank, chain)
         binding = f" ({profile.account})" if profile.account else ""
-        lines.append(f"{prefix}{profile.name} · {profile.agent}{binding} · /new {profile.id}")
+        lines.append(f"{marker}{prefix}{profile.name} · {profile.agent}{binding} · /new {profile.id}")
     if current:
         profile = catalog.get(current)
         if not profile or profile.retired or profile.agent not in agents:
@@ -133,6 +139,8 @@ def plan(kind, default_agent, agent=None, account=None, inherited=None, *, keep_
     if not available():
         if is_profile(agent):
             raise job_routes.RouteError("Saved profiles are unavailable.")
+        if planner := getattr(job_routes, "plan", None):
+            return planner(kind, default_agent, agent, account, inherited, keep_account=keep_account)
         return (job_routes.resolve(kind, default_agent, agent, account, inherited),)
     try:
         catalog = load()
@@ -156,9 +164,34 @@ def plan(kind, default_agent, agent=None, account=None, inherited=None, *, keep_
         raise job_routes.RouteError(str(e)) from None
 
 
+def chat_fallback(agent, account, model=None):
+    """Resolve a configured chat fallback on its own binding and exact alias."""
+    if not available():
+        return None
+    import host_config
+    import model_capabilities
+    from ra_common import destinations
+
+    if agent not in model_capabilities.PROVIDERS:
+        return None
+    report = model_capabilities.selected(agent, account, model, host_config.load())
+    alias = report.observed_model_alias
+    ref = destinations.Ref(report.destination.id) if report.destination.id else None
+    return registry({}).get(ref) or job_routes.destination(agent, report.destination.account, alias)
+
+
 def route_launch(selection):
-    """Adapt the selected destination for the shared attempt producer."""
+    """Adapt a fresh route, including its stable built-in ID, for the attempt producer."""
     dest = getattr(selection, "destination", None)
-    if dest is None or not is_profile(dest.ref.id):
+    if dest is None:
         return {}
-    return launch_options(dest.ref.id, dest.agent)
+    if not available():
+        if is_profile(dest.ref.id):
+            raise ValueError("Saved profiles are unavailable.")
+        return {}
+    if not is_profile(dest.ref.id):
+        return {"destination": dest}
+    try:
+        return launch_args(load(), dest)
+    except (Failed, Refused) as e:
+        raise ValueError(str(e)) from None

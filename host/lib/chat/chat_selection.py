@@ -54,12 +54,14 @@ def models_of(agent, root=None):
 
 
 def default_model(agent, root=None, cfg=None):
-    """The configured alias, even if invalid, or the first declared alias when unset."""
+    """Providers that expose their default setting can resolve it here."""
     models = models_of(agent, root)
     if not models:
         return None
     m = MODEL_SETTING_RE.search(accounts.provider_text(agent, root or accounts.RA_ROOT))
-    configured = host_config.settings(cfg).get(m.group(1)) if m else None
+    if m is None:
+        return None  # The provider resolves its default at launch.
+    configured = host_config.settings(cfg).get(m.group(1))
     return str(configured) if configured not in (None, "", False) else next(iter(models.values()))
 
 

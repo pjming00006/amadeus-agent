@@ -320,10 +320,12 @@ class Controls:
                 return "noop", "already_applied" if sent == new_at else "superseded"
             try:  # before anything is stopped or dropped: a refused /new changes nothing
                 profile = None
-                if profile_id:
-                    if str(body.get("user_id")) != str(self.owner):
+                current_profile = (self.state.get(key) or {}).get("profile_id")
+                retained_profile = current_profile if not (w_agent or w_account or w_model) else None
+                if profile_id or retained_profile:
+                    if profile_id and str(body.get("user_id")) != str(self.owner):
                         raise ValueError("Only the owner can select a saved profile.")
-                    profile, dest = named_profiles.selected(profile_id)
+                    profile, dest = named_profiles.selected(profile_id or retained_profile)
                     if dest.agent not in agents or not accounts.logged_in(
                         dest.agent, dest.binding, **({"model": dest.alias} if dest.alias else {})
                     ):
@@ -376,7 +378,8 @@ class Controls:
                 self.delete(h)
         if not rest:
             self.delete(receipt)
-        reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)), ("Model", model),
+        agent_label = want if profile and account is None else accounts.label(want, account)
+        reply = notice("🆕 New conversation", ("Agent", agent_label), ("Model", model),
                        ("Profile", profile.name if profile else None),
                        carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
