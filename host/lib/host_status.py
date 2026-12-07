@@ -137,14 +137,11 @@ def jobs_line():
         return f"Dev jobs: unavailable ({type(e).__name__})", False
     running = [j for j in jobs if j.get("status") == "running"]
     queued = [j for j in jobs if j.get("status") == "queued"]
-    parked = sum(bool(j.get("checkpoint")) for j in running)
-    text = f"Dev jobs: {len(running) - parked} running, {len(queued)} queued"
-    if parked:
-        text += f", {parked} paused"
+    text = f"Dev jobs: {len(running)} running, {len(queued)} queued"
     for j in running:
         paused = " (paused)" if j.get("waiting") else ""
         text += f"\n  {j['id']}{paused} {(j.get('title') or j.get('task') or '')[:50]}"
-    return text, active or len(running) > parked
+    return text, active or bool(running)
 
 
 def mcp_line():

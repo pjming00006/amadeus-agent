@@ -104,8 +104,7 @@ up a later one that can, and keeps its place in line.
 While a job runs, the runner checks the files the branch changed before every push and every sync. Files
 outside the scope that no other running job holds are added to its lease. Files another running job holds:
 the job pauses (**⏸️ Job ID paused**, the worktree stays) until that job ends, then syncs with the default branch
-and goes on. Every 10 min, two running jobs of the same repo are also checked with `git merge-tree`; a real
-conflict pauses the younger one. So a wrong scope costs waiting, never a conflict.
+and goes on if the files are free.
 
 `agent-dev list` and `/jobs` show each running job's lease (`Lease: host/lib/devjobs/**`), a paused job's
 reason (`Paused: waits for m1lke7: …`), and why a queued job waits (`Waits: lease overlap with m1lke7 in
@@ -114,8 +113,12 @@ remote-agent`, `Waits: memory (900 MB free, needs 1200 MB)`, `Waits: 2 jobs runn
 **Unresolved PRs.** A job that ends with findings, needs attention, or fails with a PR keeps its lease until
 the PR merges or closes. A job continuing that PR can use the held files. You can also tap **Release** on
 the result notice or under `/job ID` to let overlapping jobs start. If a running job reaches files
-held by another PR, it saves its work and pauses. The host can go idle, and the job resumes when the host
-is up and the files are free.
+held by another PR, it waits for any running holders, pushes its branch and ends. This also happens when a
+running holder ends unresolved. A continuation of a Sync job still reviews only the merge resolution.
+The worker queues a continuation that starts after the holder's PR merges. The notice names the PR and the
+continuation ID. Use `/stopjob ID` or `agent-dev cancel ID` to cancel the continuation. It shows `Blocked` if
+the holder's PR closes unmerged or you release its lease. You can waive the continuation's dependency with
+**Release** under `/job ID`.
 
 **Wait for another job.** Add `--after io3858` to `agent-dev start`. Repeat it for each prerequisite job.
 The new job waits until each PR merges, even if the review is already approved. `/jobs` and `agent-dev show ID`

@@ -174,19 +174,26 @@ def claim(job, locked=False):
     return True
 
 
-def queue_job(job, trace_id=None):
+def queue_job(job, trace_id=None, *, publish_continuation=None):
     """Have root sign the new job record, then save it. ValueError when root didn't sign it. trace_id: the queuing
-    trace (a tap's own id), else this turn's RA_TRACE_ID."""
+    trace (a tap's own id), else this turn's RA_TRACE_ID. A continuation is signed before publishing its branch
+    and enters the queue only after publication succeeds."""
     origin = tracing.valid_trace_id(trace_id) or tracing.current_trace_id()
     if origin:
         job["origin_trace_id"] = origin
     ensure_job_trace(job)
-    stamp, problem, refused = turn_record.sign("job", job, trace_id=origin or job["trace_id"])
+    tid = origin or job["trace_id"]
+    if publish_continuation is None:
+        stamp, problem, refused = turn_record.sign("job", job, trace_id=tid)
+    else:
+        stamp, problem, refused = turn_record.sign_continuation(job, trace_id=tid)
     if problem:
         if not refused:  # ra-turn records its own refusals, but sudo or the signing exchange can fail
             job_action(job, "queue", "error", "root_unavailable", origin_trace_id=origin)
         raise ValueError(f"the job wasn't queued: root didn't sign it ({problem})")
     job["signed"] = stamp
+    if publish_continuation is not None:
+        publish_continuation()
     try:
         with job_claim_lock() if job.get("after") else nullcontext():
             _dj().save_job(job)

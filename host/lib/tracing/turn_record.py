@@ -149,9 +149,14 @@ def check_job(job, run=None, trace_id=None):
     return (True, None, False) if problem is None else (None, problem, refused)
 
 
-def job_checkpoint(action, job_id, digest, trace_id=None):
-    """Authorize a parked checkpoint or consume that authorization before resuming."""
-    _, problem, _ = _root([action, "job"], {"id": job_id, "digest": digest}, trace_id=trace_id)
+def sign_continuation(job, trace_id=None):
+    """Only the worker can ask root to sign this continuation."""
+    return _json_answer(*_root(["continue", "job"], job, trace_id=trace_id))
+
+
+def migrate_job(checkpoint, trace_id=None):
+    """Verify an old checkpoint digest, or clear the digests after worker startup recovery."""
+    _, problem, _ = _root(["migrate", "job"], checkpoint, trace_id=trace_id)
     return problem
 
 

@@ -173,23 +173,66 @@ class RaTurnSignTest(unittest.TestCase):
         self.assertIn("already ran", err)
         self.assertEqual(os.stat(self.rt.CHECKED_FILE).st_mode & 0o777, 0o600)
 
-    def test_parked_job_checkpoint_is_worker_only_and_consumed_once(self):
-        job = dj.new_job("remote-agent", "Fix it", "", "claude", "main")
-        _, stamp, _ = self.ra_turn(["sign", "job"], job)
-        job["signed"] = json.loads(stamp)
-        checkpoint = {"id": job["id"], "digest": "a" * 64}
+    def test_worker_continuation_requires_checked_job_and_preserves_authorization(self):
+        parent = dj.new_job("remote-agent", "Fix it", "", "claude", "main", scope=["docs/**"])
+        _, stamp, _ = self.ra_turn(["sign", "job"], parent)
+        parent["signed"] = json.loads(stamp)
+        child = dj.new_job("remote-agent", parent["task"], "", "claude", "main", scope=parent["scope"],
+                           continues={"branch": signed.job_branch(parent)}, after=["hold01"],
+                           continuation_of=parent["id"])
         with mock.patch.object(turn, "unit_main_pid", return_value=4321), \
                 mock.patch.object(turn, "sudo_caller", return_value=999) as caller:
-            self.assertEqual(self.ra_turn(["park", "job"], checkpoint)[0], 3)
+            self.assertEqual(self.ra_turn(["continue", "job"], child)[0], 3)
             caller.return_value = 4321
-            self.assertEqual(self.ra_turn(["park", "job"], checkpoint)[0], 3)
-            self.assertEqual(self.ra_turn(["check", "job"], job, cgroup=self.rt.JOBS_CGROUP)[0], 0)
-            self.assertEqual(self.ra_turn(["park", "job"], checkpoint)[0], 0)
-            self.assertEqual(self.ra_turn(["resume", "job"], dict(checkpoint, digest="b" * 64))[0], 3)
-            self.assertEqual(self.ra_turn(["resume", "job"], checkpoint)[0], 0)
+            self.assertEqual(self.ra_turn(["continue", "job"], child)[0], 3)
+            self.assertEqual(self.ra_turn(["check", "job"], parent, cgroup=self.rt.JOBS_CGROUP)[0], 0)
+            for field, value in (("task", "Other"), ("repo", "other"), ("scope", ["**"]), ("agent", "codex"),
+                                 ("account", "alt"), ("continues", {"branch": "agent/other"}),
+                                 ("after", []), ("sync", True)):
+                with self.subTest(field=field):
+                    self.assertEqual(self.ra_turn(["continue", "job"], dict(child, **{field: value}))[0], 3)
+            code, stamp, _ = self.ra_turn(["continue", "job"], child)
+            self.assertEqual(code, 0)
+            child["signed"] = json.loads(stamp)
             event = last_event(ra_common.trace.TRACE_DIR)
-            self.assertEqual((event["action"], event["meta"]), ("turn.resume_job", {"job": job["id"]}))
-            self.assertEqual(self.ra_turn(["resume", "job"], checkpoint)[0], 3)
+            self.assertEqual((event["action"], event["meta"]), ("turn.continue_job", {"job": child["id"]}))
+            self.assertEqual(self.ra_turn(["check", "job"], child, cgroup=self.rt.JOBS_CGROUP)[0], 0)
+            self.assertEqual(self.ra_turn(["check", "job"], child, cgroup=self.rt.JOBS_CGROUP)[0], 3)
+
+    def test_sync_continuation_cannot_drop_sync_mode(self):
+        target = {"branch": "agent/branch", "pr": 49}
+        parent = dj.new_job("r", "Sync", "", "claude", "main", continues=target, sync=True)
+        _, stamp, _ = self.ra_turn(["sign", "job"], parent)
+        parent["signed"] = json.loads(stamp)
+        child = dj.new_job("r", "Sync", "", "claude", "main", continues=target, sync=True,
+                           after=["hold01"], continuation_of=parent["id"])
+        with mock.patch.object(turn, "unit_main_pid", return_value=4321), \
+                mock.patch.object(turn, "sudo_caller", return_value=4321):
+            self.assertEqual(self.ra_turn(["check", "job"], parent, cgroup=self.rt.JOBS_CGROUP)[0], 0)
+            self.assertEqual(self.ra_turn(["continue", "job"], {k: v for k, v in child.items() if k != "sync"})[0], 3)
+            review = {"head": "a" * 40, "merge": "b" * 40, "files": ["f.txt"], "check": "passed", "reply": "merged"}
+            self.assertEqual(self.ra_turn(["continue", "job"], dict(child, merge_review=review))[0], 0)
+            self.assertEqual(self.ra_turn(["continue", "job"], dict(child, merge_review=dict(review, head="bad")))[0], 3)
+
+    def test_legacy_migration_requires_worker_and_checked_digest_then_removes_digests(self):
+        job = dj.new_job("r", "Legacy", "", "claude", "main")
+        _, stamp, _ = self.ra_turn(["sign", "job"], job)
+        job["signed"] = json.loads(stamp)
+        req = {"id": job["id"], "digest": "a" * 64}
+        directory = os.path.join(self.tmp, "dev-jobs-parked")
+        with mock.patch.object(turn, "unit_main_pid", return_value=4321), \
+                mock.patch.object(turn, "sudo_caller", return_value=999) as caller:
+            self.assertEqual(self.ra_turn(["migrate", "job"], req)[0], 3)
+            caller.return_value = 4321
+            self.rt.files.ensure_dir(directory)
+            self.rt.files.write_private(os.path.join(directory, job["id"]), req["digest"])
+            self.assertEqual(self.ra_turn(["migrate", "job"], req)[0], 3)
+            self.assertEqual(self.ra_turn(["check", "job"], job, cgroup=self.rt.JOBS_CGROUP)[0], 0)
+            self.assertEqual(self.ra_turn(["migrate", "job"], dict(req, digest="b" * 64))[0], 3)
+            self.assertEqual(self.ra_turn(["migrate", "job"], req)[0], 0)
+            self.assertEqual(self.ra_turn(["migrate", "job"], {})[0], 0)
+            self.assertFalse(os.path.exists(directory))
+            self.assertEqual(self.ra_turn(["migrate", "job"], req)[0], 3)
 
     def verify(self, job, caller=4321, bridge=4321):
         with mock.patch.object(turn, "sudo_caller", lambda pid=None, proc=None: caller), \
