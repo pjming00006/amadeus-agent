@@ -94,6 +94,25 @@ data "aws_iam_policy_document" "bot" {
     resources = local.repo_proposals_arns
   }
 
+  # Task preferences use compare-and-swap in a separate prefix of the existing bucket.
+  statement {
+    sid       = "TaskSettings"
+    actions   = ["s3:GetObject", "s3:PutObject"]
+    resources = ["${aws_s3_bucket.activity.arn}/task-settings/*"]
+  }
+
+  statement {
+    sid       = "FindTaskSettings"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.activity.arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["task-settings/*"]
+    }
+  }
+
   # The activity log: add events (src/activity.py), nothing else (no reads, no deletes).
   statement {
     sid       = "RecordActivity"

@@ -35,3 +35,15 @@ models:
 
   - name: fct_trace_stages
     description: Observed turn, queue, runner, tool and model timing records keyed by trace ID. Stages can overlap.
+
+  - name: dim_execution_configs
+    description: Normalized effective launch settings by versioned execution configuration ID.
+    columns:
+      - name: execution_config_id
+        data_tests: [not_null, unique]
+
+  - name: fct_execution_attempts
+    description: Scheduled provider attempts with CLI metrics and attempt-correlated tool counts.
+    columns:
+      - name: attempt_id
+        data_tests: [not_null, unique]

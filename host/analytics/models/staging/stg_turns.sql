@@ -7,6 +7,7 @@
   'duration_ms': 'BIGINT', 'wall_ms': 'BIGINT', 'num_turns': 'INTEGER', 'total_cost_usd': 'DOUBLE',
   'usage': 'STRUCT(input_tokens BIGINT, output_tokens BIGINT, cache_read_input_tokens BIGINT, cache_creation_input_tokens BIGINT)',
   'outcome': 'VARCHAR', 'reason': 'VARCHAR', 'fallback': 'BOOLEAN', 'message_chars': 'BIGINT', 'attachments': 'INTEGER',
+  'attempt_id': 'VARCHAR', 'execution_config_id': 'VARCHAR', 'destination_id': 'VARCHAR', 'execution': 'JSON',
   'queue_ms': 'BIGINT', 'slot_wait_ms': 'BIGINT', 'concurrency': 'INTEGER'
 }) %}
 
@@ -23,6 +24,10 @@ select
   role,
   round,
   task_id,
+  attempt_id,
+  execution_config_id,
+  destination_id,
+  execution,
   job_id,
   provider,
   account,

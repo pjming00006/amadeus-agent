@@ -13,8 +13,9 @@ data "archive_file" "bot" {
       { for name in fileset("${path.module}/src", "**") : name => "${path.module}/src/${name}"
       if !startswith(name, "__pycache__/") },
       {
-        "peer_keyboard.py" = "${path.module}/../../../host/lib/peer_keyboard.py"
-        "destinations.py"  = "${path.module}/../../../host/rootlib/ra_common/destinations.py"
+        "peer_keyboard.py"    = "${path.module}/../../../host/lib/peer_keyboard.py"
+        "task_preferences.py" = "${path.module}/../../../host/lib/task_preferences.py"
+        "destinations.py"     = "${path.module}/../../../host/rootlib/ra_common/destinations.py"
       },
     )
     content {

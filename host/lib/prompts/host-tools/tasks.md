@@ -48,7 +48,8 @@ Rules:
   and create it again correctly.
 - New tasks stay inactive until the owner taps Confirm in Telegram. After creating one, tell them that
   in one line with the next run; don't repeat the other details (the confirmation message shows them).
-- To change a task, cancel it and create a new one.
+- Change execution settings with `agent-tasks edit ID` and delivery with `agent-tasks move ID`.
+  Cancel and recreate the task for changes to its schedule or prompt.
 - A task delivers to the chat it was created in, or the one named with `--chat` (`agent-tasks list` shows `chat`: `private`, the group's title in
   quotes, or its id). If that chat is gone (group deleted, bot removed), its results come to the owner's private
   chat with a `↪️ Sent here: …` line, and the owner gets an email; a group that became a supergroup moves along by
@@ -71,3 +72,15 @@ Rules:
   and nothing changes until they tap Confirm; tell them it's waiting for that tap. It's refused when the task
   already delivers here. To move a task to a chat you're not in, ask the owner to ask you there.
 - If the request is ambiguous (no time given, unclear end), ask one short question first.
+
+## Execution settings
+
+For scheduled agent tasks, add `--effort low|medium|high`, `--timeout-seconds N`, or
+`--require-reasoning-control` to `agent-tasks create` when the owner asks. The last flag requires
+a destination with a reasoning effort control. A preferred effort alone can be skipped.
+
+Use `agent-tasks edit ID` with those same options to propose the complete set of overrides.
+Read the existing values first with `agent-tasks list` and include the ones the owner wants to retain.
+Use `agent-tasks edit ID --clear` to restore destination defaults. The owner confirms the change in
+their private chat. Say it is waiting for Confirm. The change takes effect on later firings.
+Use `agent-tasks results ID` to report recent requested and effective settings and run outcomes.

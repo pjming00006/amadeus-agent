@@ -92,7 +92,7 @@ def write_marker_event(tool_use_id, marker, outcome, reason):
     return tracing.write_tool(marker.get("provider") or "claude", marker.get("tool_name"), marker.get("kind"), outcome,
                       session_id=marker.get("session_id"), tool_use_id=tool_use_id, reason=reason,
                       input_chars=marker.get("input_chars"), meta=marker.get("meta"),
-                      trace_id=marker.get("trace_id") or "")
+                      trace_id=marker.get("trace_id") or "", attempt_id=marker.get("attempt_id") or "")
 
 
 def flush_markers(select, verdict, base=None):
