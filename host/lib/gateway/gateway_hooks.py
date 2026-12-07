@@ -26,6 +26,7 @@ if str(_LIB) not in sys.path:
     sys.path.append(str(_LIB))  # appended: never shadows a package of LiteLLM's venv
 from tracing import tracing  # noqa: E402
 from gateway import gateway_budget  # noqa: E402
+from gateway.gateway_pricing import DISCOUNT_SCHEDULES  # noqa: E402
 
 KIND = "models"
 ALIASES_FILE = pathlib.Path(os.environ.get("RA_GATEWAY_ALIASES", "/etc/ra-gateway/aliases.json"))
@@ -155,15 +156,27 @@ def cache_hit_tokens(slo, tokens_in):
                   if isinstance(usage.get("input_tokens_details"), dict) else None):
         n = _int(value)
         if n is not None:
-            return n if n <= tokens_in else None
+            return min(n, tokens_in)
     return None
 
 
-def cost_usd(alias_info, tokens_in, tokens_out):
-    rates = (alias_info or {}).get("cost_per_mtok")
-    if not (isinstance(rates, list) and len(rates) == 2) or tokens_in is None or tokens_out is None:
+def cost_usd(alias_info, tokens_in, tokens_out, cache_hit=None, start=None):
+    """Price a call using its start time in epoch seconds. Missing timing uses peak rates."""
+    alias_info = alias_info or {}
+    rates = alias_info.get("cost_per_mtok")
+    if not (isinstance(rates, list) and len(rates) == 2) or _int(tokens_in) is None or _int(tokens_out) is None:
         return None
-    return round((tokens_in * rates[0] + tokens_out * rates[1]) / 1_000_000, 8)
+    miss_rate, output_rate = rates
+    hit_rate = alias_info.get("cost_per_mtok_cache_hit", miss_rate)
+    hits = min(_int(cache_hit) or 0, tokens_in) if "cost_per_mtok_cache_hit" in alias_info else 0
+    factor = 1.0
+    schedule = DISCOUNT_SCHEDULES.get(alias_info.get("discount_schedule"))
+    if schedule is not None and start is not None:
+        try:
+            factor = schedule(datetime.datetime.fromtimestamp(start, datetime.timezone.utc))
+        except (ValueError, OverflowError, OSError):
+            pass  # unusable timing also uses peak rates
+    return round(((tokens_in - hits) * miss_rate + hits * hit_rate + tokens_out * output_rate) * factor / 1_000_000, 8)
 
 
 def http_status(value):
@@ -185,7 +198,7 @@ def failure_status(error, status, reason):
     return response_status or status
 
 
-def metered_cost(slo, ok, info, tokens_in, tokens_out):
+def metered_cost(slo, ok, info, tokens_in, tokens_out, cache_hit, start):
     has_usage = tokens_in or tokens_out or _int(slo.get("total_tokens"))
     reported = slo.get("response_cost")
     # LiteLLM sometimes substitutes zero for unknown cost. It marks finalized costs separately.
@@ -194,7 +207,7 @@ def metered_cost(slo, ok, info, tokens_in, tokens_out):
     if reported == 0 and slo.get("cost_finalized") is not True:
         reported = None
     if ok and (tokens_in or tokens_out):
-        estimate = cost_usd(info, tokens_in, tokens_out)
+        estimate = cost_usd(info, tokens_in, tokens_out, cache_hit, start)
         if estimate is not None:
             return estimate
     if reported is not None:
@@ -211,6 +224,7 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None,
     alias = alias if isinstance(alias, str) else None
     info = aliases.get(alias) if alias else None
     tokens_in, tokens_out = _int(slo.get("prompt_tokens")), _int(slo.get("completion_tokens"))
+    cache_hit = cache_hit_tokens(slo, tokens_in)
     start, end, first = _secs(slo.get("startTime")), _secs(slo.get("endTime")), _secs(slo.get("completionStartTime"))
     err = slo.get("error_information") if isinstance(slo.get("error_information"), dict) else {}
     status = 200 if ok else http_status(err.get("error_code"))
@@ -228,11 +242,10 @@ def call_event(slo, ok, aliases, trace_id=None, admitted_alias=None, error=None,
         "call_type": slo.get("call_type") if isinstance(slo.get("call_type"), str) else None,
         "stream": bool(slo.get("stream")), "outcome": "ok" if ok else "error",
         "reason": reason, "status": status, "upstream_status": upstream_status,
-        "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out,
-                  "cache_hit_tokens": cache_hit_tokens(slo, tokens_in)},
+        "usage": {"input_tokens": tokens_in, "output_tokens": tokens_out, "cache_hit_tokens": cache_hit},
         "latency_ms": int((end - start) * 1000) if start and end and end >= start else None,
         "ttft_ms": int((first - start) * 1000) if slo.get("stream") and start and first and first >= start else None,
-        "cost_usd": metered_cost(slo, ok, info, tokens_in, tokens_out),
+        "cost_usd": metered_cost(slo, ok, info, tokens_in, tokens_out, cache_hit, start),
     }
 
 
