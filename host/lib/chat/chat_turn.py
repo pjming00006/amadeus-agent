@@ -135,19 +135,28 @@ def collect(p, text, turn=None, timeout=RUN_TIMEOUT, kill_wait=10):
             return "", "", timed_out
 
 
+def load_route_state(trace_id):
+    """Read one routing snapshot for reply selection and dispatch."""
+    try:
+        return job_routes.load()
+    except job_routes.RouteError:
+        job_routes.record(None, "error", "rules_unreadable", trace_id, kind="chat")
+        return None
+
+
 def plan_route(state, agent, account, model, profile_id, target):
     """Keep the selected destination first and snapshot the fallback order for this message."""
     mode = job_routes.chat_mode(state)
     alias = model or chat_selection.default_model(agent)
     if target is None:
-        identity = job_routes.destination(agent, account, model if agent == "local" else alias)
+        identity = job_routes.destination(agent, account, alias)
         target = next((dest for dest in named_profiles.registry({}).values()
                        if (dest.agent, dest.account, dest.alias) ==
                        (identity.agent, identity.account, identity.alias)), identity)
     ref = destinations.Ref(profile_id) if profile_id else target.ref
     ids, _ = job_routes.fallback_order(state["chain"], ref.id, mode)
     back = (f"/new {profile_id}" if profile_id else
-            chat_selection.new_text(agent, account, model if target.ref.id == "local" else alias))
+            chat_selection.new_text(target.agent, target.account, target.alias))
     selected = job_routes.make_selection("chat", target, "selected", "selected", ordered=True, ref=ref)
     return replace(selected, mode=mode), {"mode": mode, "remaining": ids, "back": back}
 
@@ -256,12 +265,14 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
             prev = stalled.get("agent") or old.get("agent") or tb.default_agent()
             # History goes only to the same kind of account it was written on (main vs alt).
             previous = None if route else named_profiles.chat_fallback(current, old_account, old_model)
-            previous_account = (job_routes.binding(current, old_account) if route else
+            previous_account = (job_routes.binding(current, old.get("account", old_account)) if route else
                                 previous.account if previous else old_account)
             same = account == previous_account
             history = list(old.get("history") or []) if same else []
             summary = old.get("previous_summary") if same else None
-            last = stalled.get("text")
+            # The assembled prompt and history brief can both include quotes from the old conversation.
+            last = stalled.get("message") if route and not same else stalled.get("text")
+            brief = last if route and not same else stalled.get("brief")
             # The limited conversation is parked (reachable by reply); the new one keeps its title.
             if route:
                 old.pop("stalled", None)  # each offer belongs to one unanswered message
@@ -301,8 +312,8 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
     record("ok")
     if route:
         reason = why or stalled["route"]["reason"]
-        tg.send(chat_id, f"{reason}. Continuing with {label}. {back_cmd} switches back."
-                + (f" {moved}" if moved else ""))
+        tg.send(chat_id, notice("🔀 Switched agent", ("Agent", label), ("Reason", reason), moved,
+                                f"{back_cmd} switches back."))
     elif why:
         tg.send(chat_id, " ".join(filter(None, (f"{why}, so {agent} answers this.", moved,
                                                 f"{back_cmd} switches back."))))
@@ -335,14 +346,14 @@ def switch_agent(tb, tg, state, key, msg, agents, turn=None, why=None, trace_id=
         nonlocal conv
         if limit is not None:
             if last:
-                chat["stalled"] = dict(stalled, agent=agent, resets=limit.get("resets"))
+                chat["stalled"] = dict(stalled, text=last, brief=brief, agent=agent, resets=limit.get("resets"))
                 if route is not None:
                     chat["stalled"]["route"] = route
         else:
             if trace.get("outcome") != "error":
                 chat.pop("previous_summary", None)
             if last:
-                remember(chat, "user", stalled.get("brief") or last)
+                remember(chat, "user", brief or last)
             remember(chat, "assistant", reply, agent)
         conv = conversations.record(chat, tb.default_agent(), last, chat_idle.context_of(turn.metrics)
                                     if limit is None else None)

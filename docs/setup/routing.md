@@ -35,8 +35,8 @@ you selected with `/new`. `/routes reset chat` restores `down`. With the chain u
 
 The bot offers Continue and Wait on a verified usage limit. It switches automatically after a verified
 preflight failure or capacity rejection. It stops if the provider may have produced output or run a tool.
-The new conversation receives earlier chat history and summaries only when its account matches. Each
-switch names the destination and gives the `/new` command to return to the original selection.
+The new conversation receives earlier history, summaries, reply quotes and reaction excerpts only when its
+account matches. Each switch names the destination and gives the `/new` command to return to the original selection.
 
 Only the owner can set or reset routing. An agent can use `sudo ra-routes propose KIND DESTINATION [down|top|none]`
 or `sudo ra-routes propose chat top`. Use `sudo ra-routes propose KIND --reset` to reset a rule.
@@ -55,7 +55,9 @@ Check `/routes`, `/agent`, and `/usage` before and after via commands and the gr
 task and fresh email that only reply with a word. Confirm the skipped candidate and exact alias in
 `route.resolve` traces. Repeat with a rank-two default and each mode, an explicit work task, and an empty
 chain. For chat, replay a quota rejection and tap Continue. Check the selected destination, history
-isolation across logins and return command. Replay a failure after a tool event and confirm that no second
+isolation across logins and return command. Reply to a parked work conversation with its login unavailable.
+Check that `none` stops there and `top` follows the chain without sharing the work reply quote. Replay a
+failure after a tool event and confirm that no second
 provider runs. Reset the chain and check the legacy chat handoff. Check that a new dev job skips DeepSeek
 before queuing and a Retry keeps the signed job's route. On production, read-only checks are `/routes`,
 `/agent` and `/usage`.
