@@ -71,9 +71,7 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             run.fallback_note = "Global chain exhausted."
             return run.not_run(tg, chat_id, label, run.fallback_note, *reasons, trace=trace)
         selected, (session, reply, limit), trace = result
-        agent, account, model = selected.agent, selected.account, selected.settings.effective_alias
-        if task_kind == "task":
-            account = selected.destination.account
+        agent, account, model = selected.agent, selected.destination.account, selected.settings.effective_alias
         if limit is not None:
             return run.not_run(tg, chat_id, label, tb.limit_note(selected.label(), limit),
                                *reasons, "The route stopped after dispatch.", trace=trace)
@@ -83,9 +81,12 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
             note = "\n".join(filter(None, (note, where, *reasons)))
     else:
         try:
-            launch = named_profiles.route_launch(route) if task_kind != "task" or (route and route.rule) else {}
+            launch = named_profiles.route_launch(route) if route and route.rule else {}
         except ValueError as e:
+            job_routes.record(route, "refused", "profile_unavailable", trace["trace_id"], task_id=trace.get("task_id"))
             return run.not_run(tg, chat_id, label, str(e), trace=trace)
+        if (destination := launch.get("destination")) and named_profiles.is_profile(destination.ref.id):
+            account = destination.account
         if model:
             launch["model"] = model
         session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
@@ -162,11 +163,15 @@ def dispatch(tb, agents, msg, run, prompt, trace, task_kind, candidates):
             job_routes.record(sel, "skipped", job_routes.skip_code(sel, agents), **meta)
             reasons.append(f"Skipped {sel.label()} · {why}")
             continue
+        try:
+            launch = named_profiles.route_launch(sel)
+        except ValueError as e:
+            job_routes.record(sel, "skipped", "profile_unavailable", **meta)
+            reasons.append(f"Skipped {sel.label()} · {e}")
+            continue
         job_routes.record(sel, "started", **meta)
-        scheduled = task_kind == "task"
-        account = sel.destination.account if scheduled else sel.account
+        account = sel.destination.account
         attempt = run.use_fallback(sel.agent, account, trace) if reasons else trace
-        launch = {"destination": sel.destination} if scheduled else {}
         result = tb.run_agent(sel.agent, None, prompt, msg["chat_id"], msg.get("user_id"), account=account,
                               trace=attempt, task_kind=task_kind, model=sel.settings.effective_alias, ordered=True,
                               **launch)
