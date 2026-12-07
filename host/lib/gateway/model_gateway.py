@@ -22,7 +22,6 @@ Stdlib only (runs with python3 -I as root). The LiteLLM side (auth + metadata-on
 gateway_hooks.py, loaded inside LiteLLM's own venv.
 """
 
-import errno
 import hashlib
 import ipaddress
 import json
@@ -31,7 +30,6 @@ import os
 import pathlib
 import re
 import secrets
-import stat
 import subprocess
 import sys
 import urllib.error
@@ -66,6 +64,7 @@ BASE_URL = f"http://127.0.0.1:{PORT}/v1"
 UNSET_BASE = "http://127.0.0.1:9/v1"  # an alias that isn't set up: never reached (gateway_hooks refuses first)
 TRANSFER = "transfer.json"
 INSTALL_PENDING = ".install-pending"
+UPDATE_LOCK = ".update.lock"
 SEAL_DOMAIN = b"ra-gateway-secret/v1"
 MASTER = "master_key"  # LiteLLM's admin key: generated, never leaves SECRETS (custom auth refuses it anyway)
 CLIENT = "client_key"  # the harnesses' key: generated, published in CLIENT_FILE
@@ -433,30 +432,6 @@ def ensure_users():
     subprocess.run(["usermod", "-a", "-G", USER, EGRESS_USER], check=True, capture_output=True)
 
 
-def repair_trace_files(traces):
-    """Grant the shared group append access to legacy daily files without following links."""
-    group = traces.stat().st_gid
-    for path in traces.iterdir():
-        if not tracing.DAY_FILE.fullmatch(path.name):
-            continue
-        try:
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o644:
-                continue
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except OSError as e:
-            if e.errno in (errno.ENOENT, errno.ELOOP):
-                continue  # pruned or replaced with a symlink before open
-            raise
-        try:
-            info = os.fstat(fd)
-            if (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o644
-                    and info.st_gid == group and info.st_nlink == 1):
-                os.fchmod(fd, 0o664)
-        finally:
-            os.close(fd)
-
-
 def ensure_build(root=RA_ROOT, home=HOME):
     """The pinned LiteLLM venv at HOME/<hash>/venv, built as the ra-mcp build user (pip --require-hashes,
     wheels only, never as root), then sealed root-owned. Returns (dir, built now)."""
@@ -523,32 +498,36 @@ def disable():
 
 def cmd_install(root=RA_ROOT):
     need_root("install")
+    try:
+        with update_lock():
+            return _install_locked(root)
+    except (GatewayError, OSError, KeyError, subprocess.CalledProcessError) as e:
+        log(f"error: model gateway install failed: {e}")
+        return 1
+
+
+def _install_locked(root):
     settings = host_config.settings()
     if not enabled(settings):
         disable()
         return 0
     pending = SECRETS / INSTALL_PENDING
-    try:
-        ensure_users()
-        ensure_dir(TRACE_DIR, 0o2775, "root", USER)
-        ensure_dir(SECRETS, 0o700)
-        interrupted = pending.exists()
-        # Record the attempt before any writes that can leave disk ahead of the running units.
-        write_file(pending, "pending\n", 0o600)
-        resolved, changed = write_runtime(settings, root)
-        build, built = ensure_build(root)
-        units_changed = write_file(SYSTEMD / UNIT, unit_text(UNIT, root), 0o644)
-        egress_changed = write_file(SYSTEMD / EGRESS_UNIT, unit_text(EGRESS_UNIT, root), 0o644)
-        units_changed |= write_dropin(build, resolved, root)
-        ensure_dir(SYSTEMD / f"{EGRESS_UNIT}.d", 0o755)
-        egress_changed |= write_file(SYSTEMD / f"{EGRESS_UNIT}.d" / "50-gateway.conf",
-                                     "# Written by host/lib/gateway/model_gateway.py install.\n[Service]\n"
-                                     f"Environment=RA_GATEWAY_CODE={code_hash(EGRESS_CODE, root)}\n", 0o644)
-        if systemctl("daemon-reload").returncode:
-            raise GatewayError("couldn't reload systemd")
-    except (GatewayError, OSError, KeyError, subprocess.CalledProcessError) as e:
-        log(f"error: model gateway install failed: {e}")
-        return 1
+    ensure_users()
+    ensure_dir(TRACE_DIR, 0o2775, "root", USER)
+    interrupted = pending.exists()
+    # Record the attempt before any writes that can leave disk ahead of the running units.
+    write_file(pending, "pending\n", 0o600)
+    resolved, changed = write_runtime(settings, root)
+    build, built = ensure_build(root)
+    units_changed = write_file(SYSTEMD / UNIT, unit_text(UNIT, root), 0o644)
+    egress_changed = write_file(SYSTEMD / EGRESS_UNIT, unit_text(EGRESS_UNIT, root), 0o644)
+    units_changed |= write_dropin(build, resolved, root)
+    ensure_dir(SYSTEMD / f"{EGRESS_UNIT}.d", 0o755)
+    egress_changed |= write_file(SYSTEMD / f"{EGRESS_UNIT}.d" / "50-gateway.conf",
+                                 "# Written by host/lib/gateway/model_gateway.py install.\n[Service]\n"
+                                 f"Environment=RA_GATEWAY_CODE={code_hash(EGRESS_CODE, root)}\n", 0o644)
+    if systemctl("daemon-reload").returncode:
+        raise GatewayError("couldn't reload systemd")
     failed = False
     for u, restart in ((EGRESS_UNIT, egress_changed or changed), (UNIT, built or units_changed or changed)):
         systemctl("enable", u)
@@ -564,7 +543,7 @@ def cmd_install(root=RA_ROOT):
             deploy_note("unchanged", u)
     # Once both units have picked up their new umask, no old writer can create another 0644 daily file.
     try:
-        repair_trace_files(TRACE_DIR)
+        tracing.repair_model_files(TRACE_DIR)
     except OSError as e:
         log(f"error: couldn't repair model trace permissions: {e}")
         failed = True
@@ -584,6 +563,14 @@ def rootlib():
     p = str(RA_ROOT / "rootlib")
     if p not in sys.path:
         sys.path.insert(0, p)
+
+
+def update_lock():
+    """Serialize deploy and key upload through activation and pending-marker cleanup."""
+    rootlib()
+    from ra_common.approval import Lock
+    ensure_dir(SECRETS, 0o700)
+    return Lock(SECRETS / UPDATE_LOCK)
 
 
 def transfer_private(base=None):
@@ -637,6 +624,21 @@ def refresh(settings, root=None, home=None):
     return resolved
 
 
+def _activate_uploaded_secret(settings):
+    pending = SECRETS / INSTALL_PENDING
+    interrupted = pending.exists()
+    write_file(pending, "pending\n", 0o600)
+    refresh(settings)
+    # The proxy reads the allowlist only at startup. Restart even if the file already matches,
+    # so retrying a key upload also retries activation of a previously written allowlist.
+    for unit in (EGRESS_UNIT, UNIT):
+        if systemctl("restart", unit).returncode:
+            raise GatewayError(f"couldn't restart {unit}")
+        print(f"restarted {unit}")
+    if not interrupted:
+        pending.unlink()
+
+
 def cmd_secret(name, peer, blob):
     need_root("secret")
     rootlib()
@@ -644,36 +646,31 @@ def cmd_secret(name, peer, blob):
     code, err = 0, None
     trace.trace("gateway.secret", name=name if SECRET_RE.fullmatch(name or "") else None)
     try:
-        store_secret(name, peer, blob)
-    except (GatewayError, Refused) as e:
-        code, err = 3, e
-        print(f"error: {e}", file=sys.stderr)
-        activity.record("gateway", "secret", "refused", actor="owner", subject="model gateway key not stored",
-                        details={"name": name if SECRET_RE.fullmatch(name or "") else None}, tool="agentctl")
-    else:
-        activity.record("gateway", "secret", "done", actor="owner", subject=f"model gateway key {name} set",
-                        details={"name": name}, tool="agentctl")
-        print(f"stored {name} (root-only, {SECRETS}/{name})")
-        settings = host_config.settings()
-        if enabled(settings):
+        with update_lock():
             try:
-                pending = SECRETS / INSTALL_PENDING
-                interrupted = pending.exists()
-                write_file(pending, "pending\n", 0o600)
-                refresh(settings)
-                # The proxy reads the allowlist only at startup. Restart even if the file already matches,
-                # so retrying a key upload also retries activation of a previously written allowlist.
-                for unit in (EGRESS_UNIT, UNIT):
-                    if systemctl("restart", unit).returncode:
-                        raise GatewayError(f"couldn't restart {unit}")
-                    print(f"restarted {unit}")
-                if not interrupted:
-                    pending.unlink()
-            except (GatewayError, OSError, KeyError) as e:
-                code, err = 1, e
-                print(f"agentctl gateway secret: key stored but activation failed ({e})", file=sys.stderr)
-        else:
-            print("the gateway is off (agent_settings.model_gateway); the key is used once it's on")
+                store_secret(name, peer, blob)
+            except (GatewayError, Refused) as e:
+                code, err = 3, e
+                print(f"error: {e}", file=sys.stderr)
+                activity.record("gateway", "secret", "refused", actor="owner",
+                                subject="model gateway key not stored",
+                                details={"name": name if SECRET_RE.fullmatch(name or "") else None}, tool="agentctl")
+            else:
+                activity.record("gateway", "secret", "done", actor="owner",
+                                subject=f"model gateway key {name} set", details={"name": name}, tool="agentctl")
+                print(f"stored {name} (root-only, {SECRETS}/{name})")
+                settings = host_config.settings()
+                if enabled(settings):
+                    try:
+                        _activate_uploaded_secret(settings)
+                    except (GatewayError, OSError, KeyError) as e:
+                        code, err = 1, e
+                        print(f"agentctl gateway secret: key stored but activation failed ({e})", file=sys.stderr)
+                else:
+                    print("the gateway is off (agent_settings.model_gateway); the key is used once it's on")
+    except OSError as e:
+        code, err = 1, e
+        print(f"agentctl gateway secret: {e}", file=sys.stderr)
     trace.trace_write("model-gateway", code, err)
     return code
 

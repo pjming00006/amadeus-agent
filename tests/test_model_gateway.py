@@ -11,6 +11,7 @@
 
 import asyncio
 import datetime
+import fcntl
 import io
 import json
 import os
@@ -18,7 +19,9 @@ import pathlib
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
@@ -26,6 +29,7 @@ import support  # noqa: F401  (host/lib on sys.path, RA_TRACES and the activity 
 from chat import gateway_budget_notice
 from gateway import egress, gateway_budget, gateway_hooks, model_gateway as mg
 from ra_common import Refused, activity, sealed
+from ra_common.approval import Lock
 from tracing import tracing
 
 ROOT = support.ROOT
@@ -323,6 +327,65 @@ class Files(unittest.TestCase):
             self.assertEqual(mg.cmd_install(), 0)
         self.assertEqual(loaded, [[], ["api.deepseek.com"], []])
 
+    def test_failed_upload_overlapping_deploy_leaves_activation_pending(self):
+        config = mg.CONF_DIR / "egress.json"
+        pending = mg.SECRETS / mg.INSTALL_PENDING
+        deploy_restarted_egress = threading.Event()
+        upload_waiting = threading.Event()
+        finish_deploy = threading.Event()
+        loaded = []
+        fail_upload_restart = True
+        enter_lock = Lock.__enter__
+
+        def observe_lock(lock):
+            if deploy_restarted_egress.is_set() and not finish_deploy.is_set():
+                with lock.p.open("r+") as probe:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                upload_waiting.set()
+            return enter_lock(lock)
+
+        def systemctl(*args):
+            if args == ("restart", mg.EGRESS_UNIT):
+                hosts = egress.load(config)[1]
+                if hosts and fail_upload_restart:
+                    return subprocess.CompletedProcess(args, 1)
+                loaded.append(hosts)
+            if args == ("restart", mg.UNIT) and not deploy_restarted_egress.is_set():
+                deploy_restarted_egress.set()
+                self.assertTrue(finish_deploy.wait(5))
+            return subprocess.CompletedProcess(args, 0)
+
+        def store_secret(name, *_):
+            self.assertFalse(pending.exists())  # deploy released the lock after marker cleanup
+            mg.write_secret(name, "d" * 40)
+
+        with mock.patch.object(mg, "need_root"), mock.patch.object(mg, "ensure_users"), \
+                mock.patch.object(mg, "ensure_build", return_value=(self.tmp / "build", False)), \
+                mock.patch.object(mg, "gc"), mock.patch.object(mg, "systemctl", side_effect=systemctl), \
+                mock.patch.object(mg.host_config, "settings", return_value=SETTINGS_ON), \
+                mock.patch.object(mg, "log"), mock.patch.object(mg, "deploy_note"), \
+                mock.patch.object(mg, "store_secret", side_effect=store_secret), \
+                mock.patch.object(Lock, "__enter__", observe_lock), mock.patch("builtins.print"), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            deploy = pool.submit(mg.cmd_install)
+            try:
+                self.assertTrue(deploy_restarted_egress.wait(5))
+                upload = pool.submit(mg.cmd_secret, "deepseek_api_key", "peer", "blob")
+                self.assertTrue(upload_waiting.wait(5))
+            finally:
+                finish_deploy.set()
+            self.assertEqual(deploy.result(timeout=5), 0)
+            self.assertEqual(upload.result(timeout=5), 1)
+            self.assertTrue(pending.is_file())
+            self.assertEqual(loaded, [[]])
+            self.assertEqual(egress.load(config)[1], ["api.deepseek.com"])
+
+            fail_upload_restart = False
+            self.assertEqual(mg.cmd_install(), 0)
+            self.assertFalse(pending.exists())
+            self.assertEqual(loaded, [[], ["api.deepseek.com"]])
+
     def test_repair_only_changes_regular_daily_trace_files(self):
         mg.ensure_dir(mg.TRACE_DIR, 0o2775)
         daily = mg.TRACE_DIR / "2026-12-06.jsonl"
@@ -333,7 +396,7 @@ class Files(unittest.TestCase):
         (mg.TRACE_DIR / "2026-12-05.jsonl").symlink_to(other)
         os.link(other, mg.TRACE_DIR / "2026-12-04.jsonl")
 
-        mg.repair_trace_files(mg.TRACE_DIR)
+        tracing.repair_model_files(mg.TRACE_DIR)
         self.assertEqual(mode(daily), 0o664)
         self.assertEqual(daily.read_text(), "{}\n")
         self.assertEqual(mode(other), 0o644)
