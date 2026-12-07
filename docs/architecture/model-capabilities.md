@@ -13,6 +13,17 @@ destination:
   The gateway supplies its single credential binding. The legacy stored `personal` value
   maps to that binding in the report.
 
+Local gateway aliases have fixed IDs. For example, `local-qwen` always describes that alias and
+`local-luna` always describes `luna`. Changing `local_model_alias` changes which destination the
+Telegram card shows. An unallowlisted alias has no resolved ID.
+
+Native Codex's account IDs have no fixed model alias. The report shows the observed
+`codex_model` override separately, with `alias_source: host_setting`. The report omits the raw
+value when it falls outside the allowlist. An unset override leaves model selection with the CLI.
+Known explicit aliases also have fixed, account-specific IDs, such as `codex-alt-gpt-6-2-sol`.
+The allowlist describes reportable names. The pinned CLI's login and model access can vary.
+[OpenAI model selection](https://developers.openai.com/api/docs/guides/model-selection).
+
 ## Field vocabulary
 
 `model_context_limit_tokens` is the backend's published or provisioned context limit.
@@ -41,10 +52,16 @@ destination:
   positive whole-minute host setting. The bridge cap and gateway timer start at different
   points, so the smaller value is an upper bound on agent runtime.
 
-Every setting has a `domain` with status, source and any known choices or bounds.
+Every setting has a provider `domain` with status, source and any known choices or bounds.
+When host policy adds a bound, `host_policy` gives its own source and limits. For example, the
+gateway accepts positive whole-minute timeouts in the shell's integer range. Telegram independently
+caps the turn at 1,800 seconds.
 `provider_default`, `runtime_override`, and `effective` each carry their own value, status and
 source. `unknown` means the report lacks evidence for a value. `unset` means the inspected layer
-supplies no value. `unsupported` means the adapter describes no equivalent knob. The installed
+supplies no value. `unsupported` means the adapter describes no equivalent knob.
+`unavailable` means a known gateway setup problem prevents launch, so the configured values have
+no effective counterpart. `gateway_setup` describes client metadata and alias setup, without a
+connectivity test or live model call. The installed
 CLI's flags, model selection, and config precedence are unverified, including Claude and Codex
 settings resolved internally by the CLI.
 
@@ -62,9 +79,15 @@ destination including its opaque ID, provider, optional account and exact alias.
 reader does not start the provider or replace the routing and authorization checks.
 
 PR #183 supplies the chat's DeepSeek alias selection. The current read-only ID projection can ship
-independently of ordered fallback job `5pa9p3`. Once both land, the routing registry can supply the
-resolved destination directly, replacing the compatibility projection. The existing Work-to-DeepSeek
-switch and fallback need the account-binding fix in that routing work. The report always represents
-DeepSeek as a gateway binding, even when reading a legacy chat record. Later profiles can preserve
-distinct IDs for identical tuples, resolve preferences separately, and record requested and effective
-settings for each authorized attempt. Merge both foundations before adding those runtime settings.
+independently of ordered fallback job `5pa9p3`. On main, a stored gateway Alt binding appears as
+unsupported, without a built-in ID. This preserves evidence of the mismatch until routing handles it.
+
+Merge both foundations before applying profile or task settings at runtime. The integration must pass
+the routing registry's resolved destination to the adapter, reconcile exact local alias IDs with the
+older `local` route, and keep the gateway sentinel at the launch boundary. Verify unqualified
+`/new deepseek pro` from Claude Work and fallback from Claude Work to the Pro default. Check the launch
+binding and alias, the Telegram label and the attempt trace. Cover legacy DeepSeek Personal and
+explicit saved task account constraints in the same integration.
+
+Later profiles can preserve distinct IDs for identical tuples, resolve preferences separately, and
+record requested and effective settings for each authorized attempt.

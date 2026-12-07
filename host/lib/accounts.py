@@ -33,6 +33,7 @@ import re
 import shlex
 import subprocess
 import sys
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import host_config  # noqa: E402  (same directory)
@@ -51,6 +52,17 @@ def provider_text(provider, root=RA_ROOT):
         return (root / "providers" / provider / "provider.sh").read_text()
     except OSError:
         return ""
+
+
+def load_provider_module(provider, name, root=RA_ROOT):
+    """Read a bundled Python adapter without writing bytecode next to deployed code."""
+    path = pathlib.Path(root) / "providers" / provider / f"{name}.py"
+    if not path.is_file():
+        return None
+    module = types.ModuleType(f"ra_{name}_{provider}")
+    module.__file__ = str(path)
+    exec(compile(path.read_text(), str(path), "exec"), module.__dict__)  # noqa: S102 (our own code)
+    return module
 
 
 def spec(provider, root=RA_ROOT):

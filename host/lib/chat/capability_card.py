@@ -6,6 +6,7 @@ TITLE = "🤖 Agent capabilities"
 
 TOOL_LABEL = {"shell": "shell", "read_files": "file reads", "image_input": "images",
               "document_input": "documents"}
+SETUP_LABEL = {"configured": "Configured", "setup_required": "Setup required", "unavailable": "Unavailable"}
 
 
 def value(reading, unit=""):
@@ -15,9 +16,26 @@ def value(reading, unit=""):
 
 
 def setting_value(setting, unit=""):
-    if setting.effective.status == "unknown" and setting.provider_default.status == "known":
-        return f"Unknown · default {value(setting.provider_default, unit)}"
-    return value(setting.effective, unit)
+    effective = value(setting.effective, unit)
+    if setting.effective.status in ("unknown", "unavailable"):
+        if setting.runtime_override.status == "known":
+            return f"{effective} · configured {value(setting.runtime_override, unit)}"
+        if setting.provider_default.status == "known":
+            return f"{effective} · default {value(setting.provider_default, unit)}"
+    return effective
+
+
+def model_value(report):
+    model = report.observed_model_alias or "Unknown"
+    if report.alias_source == "cli_managed":
+        return "CLI-managed"
+    if report.alias_source == "host_setting":
+        return f"{model} (host setting)"
+    return model
+
+
+def setup_value(report):
+    return SETUP_LABEL.get(report.gateway_setup.value, "Unknown") if report.gateway_setup else None
 
 
 def render(report):
@@ -34,10 +52,12 @@ def render(report):
         ) if setting.domain.status != "unsupported"
     ]
     tools = report.available_tools
+    binding = {"gateway": "Gateway binding", "unsupported": f"{d.account} (unsupported stored login)",
+               "unknown": "Unknown"}
     return notice(TITLE, ("Agent", d.provider), ("Destination", d.id),
-                  ("Account", d.account or ("Gateway binding" if report.selectable_logins == () and
-                                            d.provider != "unknown" else "Unknown")),
-                  ("Model", d.alias or ("CLI-managed" if report.alias_source == "cli_managed" else "Unknown")),
+                  ("Account", d.account if report.binding == "login" else binding[report.binding]),
+                  ("Model", model_value(report)),
+                  ("Gateway setup", setup_value(report)),
                   ("Reasoning effort", effort),
                   ("Model context limit", value(report.model_context_limit_tokens, " tokens")),
                   ("CLI context window", setting_value(s.context_window_tokens, " tokens")),
