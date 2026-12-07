@@ -138,6 +138,77 @@ Claude's hooks) and the gateway's `model_call` events carry the same id; the run
 `/srv/agent/traces/models/` for tokens and Luna's cost. The `ra-gpu start`/`stop` calls write ra-gpu's own action
 events. Stub calls aren't trace events (nothing happened); they and the replies stay in the run dir.
 
+#### Coding track
+
+Can a model run small dev jobs (e.g. `local:deepseek-pro` against `claude`)? The coding track replays small,
+already-merged dev-job PRs of this repo: the agent gets the repo as it was just before the PR plus the task, and
+the PR's own tests decide. The chat track above stays the default and unchanged.
+
+```
+python3 scripts/llm-eval/run.py verify --track coding     # each case fails before its PR and passes after
+python3 scripts/llm-eval/run.py check --track coding --agents local:deepseek-pro,claude
+python3 scripts/llm-eval/run.py run --track coding --agents local:deepseek-pro,claude
+python3 scripts/llm-eval/run.py run --track coding --agents claude --cases calendar-token-form
+```
+
+**Cases** (`scripts/llm-eval/coding_cases.json`, `"version": 1`): each has the PR number, `parent` (the merge
+commit's first parent: main just before the merge), `merge`, the task (a paraphrase of the PR's description that
+names the interface the tests use, never the solution), `hidden` (every `tests/` file the PR added or changed)
+and `regression` (existing test modules for the touched code). Five, picked from merged `agent/*` PRs with
+under ~70 changed code lines each:
+
+- `calendar-token-form` (#71, bug fix): ra-calendar labelled token requests as JSON;
+- `codex-usage-spend-limit` (#28, small feature): `/usage` shows an enterprise spend limit;
+- `stale-continue-button` (#7, docs + code): old "Continue with" buttons change nothing;
+- `job-list-times` (#105, docs + code): job cards show queued → started/ended times, with docs/STYLE.md;
+- `drive-upload-session-url` (#37, bug fix): ra-drive PUTs only the exact session URL Google returned.
+
+`verify` checks each one against this clone's history: hidden is exactly the PR's `tests/` changes, the hidden
+tests fail on the parent's tree with them put in and pass on the merge's tree, and the regression modules pass on
+both. #191 (rollback commit validation) was a candidate but isn't merged yet, so it isn't a case.
+
+**One turn** is a dev job's first turn: the real `lib/prompts/dev-job-rules.md` (branch `eval/coding`) plus
+`scripts/llm-eval/coding-rules.md` (no remote or network, run the Python tests instead of `make validate`, the
+working tree is scored), and the message `Task:\n<task>`, through the real `provider_chat` with `RA_WORKDIR` on
+the copy and the dev-job CLI guard (`RA_CLI_GUARD`). Turn limit 45 min (`--timeout-min`): the runner waits that
+long plus 2 min, and the local provider's own limit (`local_turn_timeout_minutes`, 15 in chat) is set to it.
+
+**Isolation**, on top of the chat track's (stubs, no sudo, no AWS credentials, no chat ids):
+
+- **The copy** is the parent's tree (`git archive`) in a brand-new repo: one commit on `eval/coding`, no remote,
+  no other refs, no alternates. Before each turn the runner checks that the merge commit, the PR head, the parent
+  and every hidden test blob are unreachable in it, and that no hidden file has its merged content; a case that
+  fails this is skipped. `.venv` links to the runner's venv.
+- **A bwrap jail** around `provider_chat` (`evalbox.jail`): the owner's home (clones, worktrees, logins, memory),
+  `/srv/agent` (mail, secrets, activity), other homes, `/tmp` and the runner's clone are empty there. Bound back:
+  the turn's sandbox, the trace dir, the venv (read-only), the real CLI binaries, the eval's Claude login (claude
+  only) and a provider runtime: just the `host/` files `provider_chat` needs (`coding.RUNTIME_FILES`). The
+  runner's `host/` isn't bound: its current code is the answer to most cases. A case whose PR changed one of
+  those files is refused.
+- **Network:** Codex's own sandbox runs the agent's commands with network off (a wrapper turns
+  `sandbox_workspace_write.network_access` off); Codex itself reaches the gateway on 127.0.0.1. Claude Code needs
+  `api.anthropic.com` from the same process tree, so its shell keeps the network; WebFetch, WebSearch and
+  `git push` are denied, and there's no remote or credential to push with.
+- **Scoring** runs on a copy of the agent's tree in a jail with no network at all; the diff is counted in Python,
+  so no git runs in the agent's repo outside a jail.
+
+**What's checked:** the hidden tests (`python -m unittest` of their `test_*.py` modules, from the repo root with
+`tests/` on `PYTHONPATH`, as `make test`) on the agent's tree with the merged hidden files put in; the regression
+modules; the turn ending without an error. A case passes when all three do. "Added or changed tests" is an extra
+that never fails a case.
+
+**Report** (`report.md`, one card per agent, no tables): cases passed, hidden tests passed, median, slowest and
+total time, median diff size in code lines, tokens, cost (the gateway's `model_call` events for gateway aliases,
+the CLI's API-equivalent figure for Claude), then each case with its time, diff size and failed checks.
+`results.jsonl` keeps the reply (the PR description), the test counts and the changed paths. `--judge ALIAS`
+adds the same optional 1-5 score, from the task, the reply and the changed paths.
+
+Not run against a real model yet: built and tested with fake providers and a synthetic repo. Checked on this host
+without a model: the jail hides the clone, secrets and other homes; Codex's own sandbox starts inside it, writes
+in the copy and has no network; the gateway answers from inside it. Unverified: a real DeepSeek or Claude
+coding turn end to end (Claude Code's file tools inside the jail, and whether Codex can `git commit` in its
+workspace-write sandbox; committing is optional, the working tree is scored).
+
 #### Not verified (no models here)
 
 Built and tested offline only (fake providers, fake gateway events): not yet run against the real gateway, vLLM,

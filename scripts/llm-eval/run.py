@@ -9,6 +9,14 @@ Runs on the agent host, as the agent user, from a remote-agent clone:
   python3 scripts/llm-eval/run.py login claude                                the eval's own Claude login (once)
   python3 scripts/llm-eval/run.py list                                        the cases
 
+Coding track (--track coding; the chat track above is the default): replays of small merged dev-job PRs of this
+repo (coding_cases.json, coding.py). Each turn gets the repo as it was before the PR, in a bwrap jail, and the
+PR's own tests score the result:
+
+  python3 scripts/llm-eval/run.py verify --track coding                      each case fails before, passes after
+  python3 scripts/llm-eval/run.py check  --track coding [--agents ...]       cases, jail, copies leak nothing
+  python3 scripts/llm-eval/run.py run    --track coding --agents local:deepseek-pro,claude [--cases id,id]
+
 Agents: local-qwen and luna are the `local` provider (Codex via the model gateway) with that alias; any other
 gateway alias works as local:<alias>; claude is the claude provider. Every turn runs in a fresh isolated sandbox
 (evalbox.py): stubs instead of every side-effecting tool, so nothing is sent, shared, scheduled or approved.
@@ -34,6 +42,7 @@ import zoneinfo
 HERE = pathlib.Path(__file__).resolve().parent
 sys.dont_write_bytecode = True  # no __pycache__ in host/ (it ships as the deploy bundle) or here
 sys.path.insert(0, str(HERE))
+import coding  # noqa: E402
 import evalbox  # noqa: E402  (puts host/lib on sys.path)
 import scoring  # noqa: E402
 from chat import gpu_wake  # noqa: E402
@@ -54,6 +63,11 @@ class Agent:
 
     def __init__(self, name, provider, settings=None, alias=None):
         self.name, self.provider, self.settings, self.alias = name, provider, dict(settings or {}), alias
+
+    @property
+    def dirname(self):
+        """The name as a directory: no ":" (local:<alias>), which would split PATH and PYTHONPATH in the sandbox."""
+        return self.name.replace(":", "-")
 
     def __repr__(self):
         return f"Agent({self.name})"
@@ -183,7 +197,7 @@ def tokens_and_cost(a, result, gw):
 
 def run_case(a, case, data, run_dir, timeout_s, run_turn=evalbox.run_turn):
     now = eval_now(data)
-    box = evalbox.Sandbox(run_dir / "sandbox" / a.name / case["id"], a, case, now, data["timezone"],
+    box = evalbox.Sandbox(run_dir / "sandbox" / a.dirname / case["id"], a, case, now, data["timezone"],
                           CLAUDE_DIR).build()
     trace_id = tracing.new_trace_id()
     result = run_turn(box, case["prompt"], trace_id, timeout_s)
@@ -217,13 +231,18 @@ JUDGE_PROMPT = ("You grade an assistant's reply to its owner. The owner asked:\n
                 "Answer with the number only.")
 
 
-def judge(alias, case, reply, opener=urllib.request.urlopen):
+CODING_JUDGE_PROMPT = ("You grade a developer's change for a task in their repo. The task:\n{prompt}\n\nTheir "
+                       "final report and the files they changed:\n{reply}\n\nScore 1-5 for how well the change "
+                       "does the task (5 = correct, complete, tidy). Answer with the number only.")
+
+
+def judge(alias, case, reply, opener=urllib.request.urlopen, template=JUDGE_PROMPT):
     """1-5 from a gateway alias, or None. Sends the case prompt and the reply to that alias's model."""
     client = gateway_client()
     if not client or not reply:
         return None
     body = json.dumps({"model": alias, "max_tokens": 5, "messages": [
-        {"role": "user", "content": JUDGE_PROMPT.format(prompt=case["prompt"], reply=reply[:6000])}]}).encode()
+        {"role": "user", "content": template.format(prompt=case["prompt"], reply=reply[:6000])}]}).encode()
     req = urllib.request.Request(client["base_url"].rstrip("/") + "/chat/completions", data=body, headers={
         "Authorization": f"Bearer {client['api_key']}", "Content-Type": "application/json",
         client.get("trace_header") or "x-ra-trace-id": tracing.new_trace_id()})
@@ -320,6 +339,73 @@ def report(meta, rows):
     return "\n".join(lines)
 
 
+def coding_report(meta, rows):
+    """report.md of a coding run: one card per agent, then one block per case (no tables: read on a phone)."""
+    lines = [f"# LLM evaluation, coding track {meta['run']}", "",
+             f"**Cases** → {len(meta['cases'])} replayed PRs (coding_cases.json v{meta['version']})",
+             f"**Agents** → {', '.join(meta['agents'])}",
+             f"**Turn limit** → {meta.get('timeout_min', coding.TURN_TIMEOUT_MIN)} min", "", "## Summary", ""]
+    for name in meta["agents"]:
+        mine = [r for r in rows if r["agent"] == name]
+        ran = [r for r in mine if r["outcome"] != "skipped"]
+        lines.append(f"### {name}")
+        if not ran:
+            lines += [f"- **Not run** → {mine[0].get('error') if mine else 'not run'}", ""]
+            continue
+        walls = [r["wall_ms"] for r in ran]
+        hidden = [(r.get("tests") or {}).get("hidden") or {} for r in ran]
+        sizes = [r["diff"]["code_lines"] for r in ran if r.get("diff")]
+        costs = [r["cost_usd"] for r in ran if r.get("cost_usd") is not None]
+        tin = [r["tokens"]["input"] for r in ran if r.get("tokens", {}).get("input") is not None]
+        tout = [r["tokens"]["output"] for r in ran if r.get("tokens", {}).get("output") is not None]
+        lines += [f"- **Cases passed** → {sum(r['outcome'] == 'pass' for r in ran)}/{len(ran)}",
+                  f"- **Hidden tests** → {sum(h.get('ran', 0) - h.get('failed', 0) for h in hidden)}/"
+                  f"{sum(h.get('ran', 0) for h in hidden)} passed",
+                  f"- **Time** → median {seconds(statistics.median(walls))}, slowest {seconds(max(walls))}, "
+                  f"all {seconds(sum(walls))}",
+                  f"- **Diff size** → median {statistics.median(sizes):.0f} code lines" if sizes else
+                  "- **Diff size** → ?",
+                  f"- **Tokens per case** → {kilo(statistics.mean(tin)) if tin else '?'} in, "
+                  f"{kilo(statistics.mean(tout)) if tout else '?'} out"]
+        if costs:
+            lines.append(f"- **Cost** → ${sum(costs):.3f} all cases, ${statistics.mean(costs):.4f} per case "
+                         f"({ran[0].get('cost_basis') or ''})")
+        gpu = (meta.get("gpu") or {}).get(name)
+        if gpu:
+            lines.append(f"- **GPU box** → {gpu['minutes']:.0f} min ≈ ${gpu['cost_usd']:.2f} at $0.805/h")
+        errors = [r for r in ran if r["outcome"] == "error"]
+        if errors:
+            lines.append(f"- **Errors** → {len(errors)}" + (
+                f" ({sum(bool(r.get('timed_out')) for r in errors)} over the time limit)"
+                if any(r.get("timed_out") for r in errors) else ""))
+        judged = [r["judge"] for r in ran if r.get("judge")]
+        if judged:
+            lines.append(f"- **LLM judge (extra, not part of pass/fail)** → {statistics.mean(judged):.1f}/5 "
+                         f"by {meta.get('judge')}")
+        lines.append("")
+    lines += ["## Per case", ""]
+    for cid in meta["cases"]:
+        lines.append(f"### {cid}")
+        for r in [r for r in rows if r["case"] == cid]:
+            mark = {"pass": "✅", "fail": "❌", "error": "⚠️", "skipped": "⏭"}[r["outcome"]]
+            if r["outcome"] == "skipped":
+                lines.append(f"- {mark} **{r['agent']}** · skipped: {str(r.get('error') or '')[:200]}")
+                continue
+            d = r.get("diff") or {}
+            lines.append(f"- {mark} **{r['agent']}** · {seconds(r['wall_ms'])} · {d.get('code_lines', '?')} code + "
+                         f"{d.get('test_lines', '?')} test lines in {d.get('files', '?')} files")
+            for c in r["checks"]:
+                if not c["ok"] and c["required"]:
+                    lines.append(f"  - ✗ {c['name']}" + (f" ({c['detail']})" if c["detail"] else ""))
+        lines.append("")
+    lines += ["## Notes", "",
+              "- A case passes when the PR's own tests (hidden from the agent) and the regression modules pass on "
+              "the agent's tree and the turn ended without an error.",
+              "- Diff size counts lines added + removed against the tree before the PR; tests are counted apart.",
+              "- Claude's cost is the CLI's API-equivalent figure; the subscription isn't billed per turn.", ""]
+    return "\n".join(lines)
+
+
 # ---- commands ------------------------------------------------------------------------------------
 
 def out_dir(arg):
@@ -329,7 +415,33 @@ def out_dir(arg):
     return d
 
 
+def cmd_check_coding(args):
+    data = coding.load_cases(args.coding_cases_file)
+    print(f"Cases: {len(data['cases'])} ok (coding_cases.json v{data['version']})")
+    problem = coding.selftest()
+    bad = problem is not None
+    print(f"Coding sandbox: {'ok' if problem is None else 'FAILED: ' + problem}")
+    if not bad:
+        work = out_dir(args.out)
+        runtime = coding.build_runtime(work / "runtime" / "host")
+        for case in data["cases"]:
+            found = coding.history(coding.REPO, case)
+            if not found:
+                coding.make_copy(coding.REPO, case, work / case["id"])
+                found = coding.leaks(coding.REPO, case, work / case["id"], runtime)
+            bad = bad or bool(found)
+            print(f"{case['id']}: {'copy leaks nothing' if not found else 'FAILED: ' + '; '.join(found)}")
+    for a in [agent(n) for n in args.agents.split(",")]:
+        why = readiness(a)
+        bad = bad or why is not None
+        print(f"{a.name}: {'ready' if why is None else 'not ready: ' + why}"
+              + (" (wakes the GPU box: about $0.81/h)" if why is None and self_hosted(a) else ""))
+    return 1 if bad else 0
+
+
 def cmd_check(args):
+    if args.track == "coding":
+        return cmd_check_coding(args)
     data = load_cases(args.cases_file)
     print(f"Cases: {len(data['cases'])} ok (cases.json v{data['version']})")
     agents = [agent(n) for n in args.agents.split(",")]
@@ -345,7 +457,45 @@ def cmd_check(args):
     return 1 if bad else 0
 
 
+def wake_gpu(a, why):
+    """Wake the GPU box for a self-hosted alias -> (why not ready or None, wake time or None)."""
+    if why is not None or not self_hosted(a):
+        return why, None
+    print(f"{a.name}: waking the GPU box (sudo ra-gpu start --wait)...", flush=True)
+    woke = datetime.datetime.now()
+    code, out = gpu_wake.ra_gpu(["start", "--wait", "--timeout", str(GPU_WAKE_MINUTES)], tracing.new_trace_id(),
+                                GPU_WAKE_MINUTES * 60 + 60)
+    if code != 0 or out.get("result") not in (None, "healthy"):
+        why = f"the GPU box didn't become healthy ({out.get('result') or f'exit {code}'})"
+    return why, woke
+
+
+def gpu_done(meta, a, woke, stop):
+    """After an agent's cases: stop the box if asked, note its minutes and cost in the run's metadata."""
+    if woke is None:
+        return
+    stopped = False
+    if stop:
+        code, _ = gpu_wake.ra_gpu(["stop"], tracing.new_trace_id(), 120)
+        stopped = code == 0
+    minutes = (datetime.datetime.now() - woke).total_seconds() / 60
+    meta["gpu"][a.name] = {"minutes": round(minutes, 1), "stopped": stopped,
+                           "cost_usd": round(minutes / 60 * GPU_PRICE_PER_HOUR, 3)}
+
+
+def write_run(run_dir, meta, rows):
+    with (run_dir / "results.jsonl").open("w") as f:
+        f.write(json.dumps({"meta": meta}) + "\n")
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    (run_dir / "report.md").write_text(coding_report(meta, rows) if meta.get("track") == "coding"
+                                       else report(meta, rows))
+    print(f"Report: {run_dir / 'report.md'}")
+
+
 def cmd_run(args):
+    if args.track == "coding":
+        return cmd_run_coding(args)
     data = load_cases(args.cases_file, [c for c in (args.cases or "").split(",") if c] or None)
     agents = [agent(n) for n in args.agents.split(",")]
     run_dir = out_dir(args.out)
@@ -357,50 +507,124 @@ def cmd_run(args):
             "agents": [a.name for a in agents], "cases": [c["id"] for c in data["cases"]], "gpu": {},
             "judge": args.judge}
     rows = []
-    results = run_dir / "results.jsonl"
     for a in agents:
-        why = readiness(a)
-        woke = None
-        if why is None and self_hosted(a):
-            print(f"{a.name}: waking the GPU box (sudo ra-gpu start --wait)...", flush=True)
-            woke = datetime.datetime.now()
-            code, out = gpu_wake.ra_gpu(["start", "--wait", "--timeout", str(GPU_WAKE_MINUTES)], tracing.new_trace_id(),
-                                        GPU_WAKE_MINUTES * 60 + 60)
-            if code != 0 or out.get("result") not in (None, "healthy"):
-                why = f"the GPU box didn't become healthy ({out.get('result') or f'exit {code}'})"
+        why, woke = wake_gpu(a, readiness(a))
         for case in data["cases"]:
             if why:
                 row = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"],
                        "outcome": "skipped", "checks": [], "wall_ms": 0, "error": why, "reply": "", "calls": []}
             else:
                 print(f"{a.name} · {case['id']}...", end=" ", flush=True)
-                row = run_case(a, case, data, run_dir, args.timeout_min * 60)
+                row = run_case(a, case, data, run_dir, (args.timeout_min or TURN_TIMEOUT_MIN) * 60)
                 if args.judge and row["reply"]:
                     row["judge"] = judge(args.judge, case, row["reply"])
                 print(row["outcome"], flush=True)
             rows.append(row)
-        if woke is not None:
-            stopped = False
-            if args.stop_gpu:
-                code, _ = gpu_wake.ra_gpu(["stop"], tracing.new_trace_id(), 120)
-                stopped = code == 0
-            minutes = (datetime.datetime.now() - woke).total_seconds() / 60
-            meta["gpu"][a.name] = {"minutes": round(minutes, 1), "stopped": stopped,
-                                   "cost_usd": round(minutes / 60 * GPU_PRICE_PER_HOUR, 3)}
+        gpu_done(meta, a, woke, args.stop_gpu)
     finish_costs(rows, agents, gateway_usage([r["trace_id"] for r in rows if r.get("trace_id")], args.gateway_traces))
-    with results.open("w") as f:
-        f.write(json.dumps({"meta": meta}) + "\n")
-        for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    (run_dir / "report.md").write_text(report(meta, rows))
-    print(f"Report: {run_dir / 'report.md'}")
+    write_run(run_dir, meta, rows)
     return 0
+
+
+# ---- coding track (coding.py) --------------------------------------------------------------------
+
+def run_coding_case(a, case, run_dir, runtime, minutes, run_turn=coding.run_turn, run_tests=subprocess.run):
+    """One coding turn: a fresh jailed sandbox with the repo before the PR, the dev turn, then the PR's tests."""
+    tz = zoneinfo.ZoneInfo(tracing.TZ)
+    root = run_dir / "sandbox" / a.dirname / case["id"]
+    base = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"], "calls": [], "reply": "",
+            "checks": [], "wall_ms": 0}
+    venv = coding.venv_dir()
+    box = coding.CodingSandbox(root, a, case, datetime.datetime.now(tz), tracing.TZ, runtime, CLAUDE_DIR,
+                               repo=coding.REPO, venv=venv, minutes=minutes).build()
+    problems = coding.leaks(coding.REPO, case, box.copy, runtime)
+    if problems:
+        return dict(base, outcome="skipped", error="isolation check failed: " + "; ".join(problems))
+    trace_id = tracing.new_trace_id()
+    result = run_turn(box, trace_id, minutes * 60 + 120)
+    base_tree = coding.export_tree(coding.REPO, case["parent"], root / "score" / "base")
+    checks, details = coding.score(coding.REPO, case, box.copy, base_tree, root / "score", result, venv, run_tests)
+    outcome = "error" if result.get("error") else "pass" if scoring.passed(checks) else "fail"
+    tracing.write_turn(trace_id, "eval", a.provider, "error" if result.get("error") else "ok", result.get("metrics"),
+                       wall_ms=result["wall_ms"], reason="unavailable" if result.get("unavailable") else
+                       ("eval_error" if result.get("error") else None), session_id=result.get("session_id"),
+                       resumed=False)
+    return dict(base, trace_id=trace_id, outcome=outcome, checks=checks, wall_ms=result["wall_ms"],
+                error=result.get("error"), unavailable=result.get("unavailable"), timed_out=result.get("timed_out"),
+                num_turns=(result.get("metrics") or {}).get("num_turns"), metrics=result.get("metrics") or {},
+                reply=result.get("reply") or "", calls=result["calls"], diff=details["diff"],
+                tests={k: v for k, v in details.items() if k != "diff"})
+
+
+def cmd_run_coding(args):
+    data = coding.load_cases(args.coding_cases_file, [c for c in (args.cases or "").split(",") if c] or None)
+    agents = [agent(n) for n in args.agents.split(",")]
+    run_dir = out_dir(args.out)
+    problem = coding.selftest()
+    if problem:
+        print(f"Not run: the coding sandbox doesn't work here: {problem}", file=sys.stderr)
+        return 1
+    bad = [p for c in data["cases"] for p in coding.history(coding.REPO, c)]
+    if bad:
+        print("Not run: the cases don't match this clone's history:\n" + "\n".join(bad), file=sys.stderr)
+        return 1
+    runtime = coding.build_runtime(run_dir / "runtime" / "host")
+    minutes = args.timeout_min or coding.TURN_TIMEOUT_MIN
+    meta = {"track": "coding", "run": run_dir.name, "version": data["version"], "agents": [a.name for a in agents],
+            "cases": [c["id"] for c in data["cases"]], "gpu": {}, "judge": args.judge, "timeout_min": minutes}
+    rows = []
+    for a in agents:
+        why, woke = wake_gpu(a, readiness(a))
+        for case in data["cases"]:
+            if why:
+                row = {"agent": a.name, "provider": a.provider, "alias": a.alias, "case": case["id"],
+                       "outcome": "skipped", "checks": [], "wall_ms": 0, "error": why, "reply": "", "calls": []}
+            else:
+                print(f"{a.name} · {case['id']}...", end=" ", flush=True)
+                row = run_coding_case(a, case, run_dir, runtime, minutes)
+                if args.judge and row["outcome"] != "skipped":
+                    changed = "\n".join(row["diff"]["paths"])
+                    row["judge"] = judge(args.judge, {"prompt": case["task"]}, f"{row['reply']}\n\n{changed}",
+                                         template=CODING_JUDGE_PROMPT)
+                print(row["outcome"], flush=True)
+            rows.append(row)
+        gpu_done(meta, a, woke, args.stop_gpu)
+    finish_costs(rows, agents, gateway_usage([r["trace_id"] for r in rows if r.get("trace_id")], args.gateway_traces))
+    write_run(run_dir, meta, rows)
+    return 0
+
+
+def cmd_verify(args):
+    """Each coding case's hidden tests fail on its parent and pass on its merge; its copy leaks nothing."""
+    if args.track != "coding":
+        print("verify is for the coding track: run.py verify --track coding", file=sys.stderr)
+        return 2
+    data = coding.load_cases(args.coding_cases_file, [c for c in (args.cases or "").split(",") if c] or None)
+    problem = coding.selftest()
+    if problem:
+        print(f"Not run: the coding sandbox doesn't work here: {problem}", file=sys.stderr)
+        return 1
+    work = out_dir(args.out)
+    bad = False
+    for case in data["cases"]:
+        out = coding.verify(coding.REPO, case, work / case["id"], coding.venv_dir())
+        if out["problems"]:
+            bad = True
+            print(f"✗ {case['id']} (PR #{case['pr']})")
+            for p in out["problems"]:
+                print(f"  {p}")
+            continue
+        b, a, d = out["before"]["hidden"], out["after"]["hidden"], out["diff"]
+        print(f"✓ {case['id']} (PR #{case['pr']}) · before {coding.test_detail(b)} · after {coding.test_detail(a)}"
+              f" · {d['code_lines']} code + {d['test_lines']} test lines")
+    return 1 if bad else 0
 
 
 def cmd_report(args):
     lines = pathlib.Path(args.run_dir, "results.jsonl").read_text().splitlines()
     meta, rows = json.loads(lines[0])["meta"], [json.loads(x) for x in lines[1:]]
-    (pathlib.Path(args.run_dir) / "report.md").write_text(report(meta, rows))
+    out = coding_report(meta, rows) if meta.get("track") == "coding" else report(meta, rows)
+    (pathlib.Path(args.run_dir) / "report.md").write_text(out)
     print(f"Report: {pathlib.Path(args.run_dir) / 'report.md'}")
     return 0
 
@@ -419,6 +643,10 @@ def cmd_login(args):
 
 
 def cmd_list(args):
+    if args.track == "coding":
+        for c in coding.load_cases(args.coding_cases_file)["cases"]:
+            print(f"{c['id']}: {c['title']} (PR #{c['pr']}, {c['kind']})")
+        return 0
     for c in load_cases(args.cases_file)["cases"]:
         print(f"{c['id']}: {c['title']}")
     return 0
@@ -427,14 +655,22 @@ def cmd_list(args):
 def main(argv=None):
     p = argparse.ArgumentParser(prog="run.py", description="Compare agents on the host's own workload.")
     p.add_argument("--cases-file", default=str(CASES), help=argparse.SUPPRESS)
+    p.add_argument("--coding-cases-file", default=str(coding.CASES), help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("check", "run"):
+    for name in ("check", "run", "verify", "list"):
         s = sub.add_parser(name)
-        s.add_argument("--agents", default="local-qwen,luna,claude")
+        s.add_argument("--track", choices=("chat", "coding"), default="chat",
+                       help="chat (cases.json, default) or coding (replayed PRs, coding_cases.json)")
+        if name == "list":
+            continue
         s.add_argument("--out", help="output dir (default: a new dir under ~/.local/state/remote-agent/llm-eval/runs)")
+        if name != "verify":
+            s.add_argument("--agents", default="local-qwen,luna,claude")
+    sub.choices["verify"].add_argument("--cases", help="comma-separated case ids (default: all)")
     r = sub.choices["run"]
     r.add_argument("--cases", help="comma-separated case ids (default: all)")
-    r.add_argument("--timeout-min", type=int, default=TURN_TIMEOUT_MIN, help="per turn (default 20)")
+    r.add_argument("--timeout-min", type=int, help=f"per turn (default {TURN_TIMEOUT_MIN}; coding "
+                                                   f"{coding.TURN_TIMEOUT_MIN})")
     r.add_argument("--stop-gpu", action="store_true", help="stop the GPU box after its cases (else it idles 10 min)")
     r.add_argument("--judge", metavar="ALIAS", help="extra 1-5 score from this gateway alias (sends replies to it)")
     r.add_argument("--gateway-traces", help=argparse.SUPPRESS)
@@ -442,9 +678,9 @@ def main(argv=None):
     rep.add_argument("run_dir")
     lg = sub.add_parser("login")
     lg.add_argument("agent")
-    sub.add_parser("list")
     args = p.parse_args(argv)
-    return {"check": cmd_check, "run": cmd_run, "report": cmd_report, "login": cmd_login, "list": cmd_list}[args.cmd](args)
+    return {"check": cmd_check, "run": cmd_run, "report": cmd_report, "login": cmd_login, "list": cmd_list,
+            "verify": cmd_verify}[args.cmd](args)
 
 
 if __name__ == "__main__":
