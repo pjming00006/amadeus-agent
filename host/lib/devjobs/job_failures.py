@@ -47,6 +47,7 @@ import time
 from datetime import datetime, timezone
 
 import accounts  # same directory
+import named_profiles
 from chat import chat_delivery
 from chat import conversations
 from chat import dev_chat
@@ -325,15 +326,21 @@ def resumable(state, lock, chat_id, job, agents):
     agent, account = conv.get("agent"), conv.get("account") or accounts.DEFAULT
     if agent not in agents or agent != o.get("agent") or account != (o.get("account") or accounts.DEFAULT):
         return None
-    return cid, agent, account, conv["session"], conv.get("model")
+    return cid, agent, account, conv["session"], conv.get("model"), conv.get("profile_id")
 
 
 def resume(tb, tg, msg, job, origin, label, trace, state, lock):
     """The turn in the origin conversation. -> False when it couldn't run there (go fresh instead)."""
-    cid, agent, account, session, model = origin
+    cid, agent, account, session, model, profile_id = origin
+    try:
+        options = named_profiles.launch_options(profile_id, agent)
+    except ValueError:
+        return False
+    if options:
+        account = options["destination"].account
     chat_id, text = msg["chat_id"], prompt(job, resumed=True)
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, msg.get("user_id"), account=account,
-                                             trace=trace, task_kind=KIND, conv_id=cid, model=model)
+                                             trace=trace, task_kind=KIND, conv_id=cid, model=model, **options)
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"job {job['id']}: couldn't resume conversation {cid} ({'usage limit' if limit else 'error'}); "
             "investigating in a fresh one")
@@ -344,7 +351,8 @@ def resume(tb, tg, msg, job, origin, label, trace, state, lock):
     sent = unattended_turn.send(tb, tg, chat_id, label, msg.get("chat_note"), agent, reply, account,
                                 retry_buttons(job["id"]),
                                 msg.get("user_id"), (KIND, job["id"]))
-    unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, task(job), agent, account, new_session, text,
+    unattended_turn.park_resumed(tb, state, lock, chat_id, cid, sent, dict(task(job), run_profile_id=profile_id),
+                                 agent, account, new_session, text,
                                  reply)
     return True
 

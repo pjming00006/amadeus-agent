@@ -42,6 +42,7 @@ import threading
 import time
 from pathlib import Path
 
+import named_profiles
 import accounts  # same directory
 from chat import chat_decisions
 from chat import chat_idle
@@ -297,7 +298,11 @@ class Controls:
         tb = self.tb
         chat_id = body["chat_id"]
         key, agents, dropped, stopped = str(chat_id), tb.chat_agents(), [], False
+        words = text.split(maxsplit=2)
+        profile_id = words[1].lower() if len(words) > 1 and named_profiles.is_profile(words[1].lower()) else None
         w_agent, w_account, w_model, rest = chat_selection.parse_selection(text, agents)
+        if profile_id:
+            rest = words[2] if len(words) == 3 else ""
         carry = body.get("reply_to") if not rest and isinstance(body.get("reply_to"), dict) else None
         with self.lock:
             new_at = (self.state.get(key) or {}).get("new_at") or 0
@@ -314,8 +319,19 @@ class Controls:
                 log(f"chat {key}: ignored a /new {'already applied' if sent == new_at else 'older than the latest'}")
                 return "noop", "already_applied" if sent == new_at else "superseded"
             try:  # before anything is stopped or dropped: a refused /new changes nothing
-                picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
-                model = chat_selection.choose_model(self.state.get(key), picked[0], w_agent, w_model)
+                profile = None
+                if profile_id:
+                    if str(body.get("user_id")) != str(self.owner):
+                        raise ValueError("Only the owner can select a saved profile.")
+                    profile, dest = named_profiles.selected(profile_id)
+                    if dest.agent not in agents or not accounts.logged_in(
+                        dest.agent, dest.binding, **({"model": dest.alias} if dest.alias else {})
+                    ):
+                        raise ValueError("This profile's provider or login is unavailable.")
+                    picked, model = (dest.agent, dest.account), dest.alias
+                else:
+                    picked = chat_selection.choose(self.state.get(key), agents, w_agent, w_account, tb.default_agent())
+                    model = chat_selection.choose_model(self.state.get(key), picked[0], w_agent, w_model)
             except ValueError as e:
                 self.delete(receipt)
                 self.tg.send(chat_id, notice("❌ Nothing changed", ("Reason", str(e)), chat_selection.NEW_USAGE))
@@ -338,7 +354,12 @@ class Controls:
                         self.done.append(other)
                         dropped.append(item)
             kept = conversations.nonempty(self.state.get(key))  # parked by new_conversation
-            want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked, model=model)
+            if profile:
+                want, account = picked
+                tb.new_conversation(self.state, key, "/new", agents, sent, picked, model=model,
+                                    profile_id=profile.id)
+            else:
+                want, account, rest = tb.new_conversation(self.state, key, text, agents, sent, picked, model=model)
             model = chat_selection.model_label(want, chat_selection.chat_model(self.state[key], want))
             if carry:  # a bare /new as a reply: the quote goes with the next message (start_new dropped any older)
                 conversations.carry(self.state[key], carry, sent)
@@ -356,6 +377,7 @@ class Controls:
         if not rest:
             self.delete(receipt)
         reply = notice("🆕 New conversation", ("Agent", accounts.label(want, account)), ("Model", model),
+                       ("Profile", profile.name if profile else None),
                        carry and "The quoted message goes along with your next message.",
                        kept and "Reply to an old message to go back to it.",
                        stopped and "Stopped the unfinished reply.",
@@ -498,6 +520,7 @@ class Controls:
             agents = tb.chat_agents()
             agent, session, account = chat.get("agent"), chat.get("session"), tb.chat_account(chat)
             model = chat_selection.chat_model(chat, agent)  # the new conversation keeps it
+            profile_id = chat.get("profile_id")
             current = (not turn.aborted and not tb.older_than_new(self.state, key, turn)
                        and chat_idle.tap_current(chat, body.get("token"), False) and session and agent in agents)
             turn.conv_id = chat.get("conv_id")
@@ -507,10 +530,16 @@ class Controls:
                 self.tg.send(chat_id, OUT_OF_DATE)
             return
 
+        try:
+            options = named_profiles.launch_options(profile_id, agent)
+        except ValueError as e:
+            record("refused", "profile_unavailable")
+            self.tg.send(chat_id, notice("❌ Profile unavailable", ("Profile", profile_id), ("Reason", str(e))))
+            return
         summary, reason = "", "provider_error"
         try:
             resumed, reply, limit = tb.run_with_typing(self.tg, agent, session, SUMMARY_PROMPT.read_text(), body,
-                                                        turn, account=account, trace=trace, model=model)
+                                                        turn, account=account, trace=trace, model=model, **options)
             if limit is not None:
                 reason = "limited"
             elif trace.get("outcome") == "ok":
@@ -529,8 +558,9 @@ class Controls:
             turn.committed = True
             if summary and resumed:
                 chat["session"] = resumed
-            tb.new_conversation(self.state, key, f"/new {agent} {account}", agents, turn.sent, (agent, account),
-                                previous_summary=summary, model=model)
+            tb.new_conversation(self.state, key, "/new", agents, turn.sent, (agent, account),
+                                previous_summary=summary, model=model,
+                                **({"profile_id": profile_id} if profile_id else {}))
         record("ok" if summary else "error", None if summary else reason)
         self.tg.send(chat_id, notice("🆕 New conversation", ("Agent", accounts.label(agent, account)),
                                     ("Model", chat_selection.model_label(agent, model)),

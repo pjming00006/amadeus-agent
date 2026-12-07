@@ -234,6 +234,66 @@ exit 3
         for value in ("deepseek-flash", "deepseek-pro", "model_context_window", "client-key-1"):
             self.assertNotIn(value, text)
 
+    def test_saved_profiles_launch_concurrently_through_deepseek_provider(self):
+        from test_profile_execution_contract import HAS_PREDECESSORS
+
+        if not HAS_PREDECESSORS:
+            self.skipTest("requires ordered routing, capabilities and execution settings")
+        import job_routes
+        import named_profiles
+        from ra_common import agent_profiles, destinations
+        from tracing import tracing
+
+        pro = destinations.BUILTINS[destinations.Ref("deepseek-pro")]
+        long = agent_profiles.new_profile("Long", pro, {"turn_timeout_seconds": 90}, {})
+        standard = agent_profiles.new_profile("Standard", pro, {"turn_timeout_seconds": 60}, {long.id: long})
+        catalog = {p.id: p for p in (long, standard)}
+        cfg = self.tmp / "config.json"
+        cfg.write_text(json.dumps({"settings": {"tool_trace": "off"}}))
+        self.fake("codex", r'''printf '%s\n' "$@" >"$HOME/args-$RA_ATTEMPT_ID"
+cat >/dev/null
+for i in {1..200}; do
+  args=("$HOME"/args-t_*)
+  if [ "${#args[@]}" -eq 2 ]; then cat "$HOME/events"; exit 0; fi
+  sleep .05
+done
+exit 3
+''')
+        env = {
+            "HOME": str(self.tmp), "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
+            "RA_CONFIG": str(cfg), "RA_WORKDIR": str(self.work), "RA_GATEWAY_CLIENT_FILE": str(self.tmp / "client.json"),
+            "RA_GPU_TOOL": str(self.gpu), "RA_TRACES": str(self.tmp / "traces"),
+        }
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(job_routes, "load", return_value={"rules": {}, "chain": [long.id, standard.id]}), \
+                mock.patch.object(named_profiles, "load", return_value=catalog), \
+                mock.patch.object(accounts, "logged_in", return_value=True), \
+                mock.patch.object(tb.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(tb, "with_now", side_effect=lambda text, _: text), \
+                mock.patch.object(tb, "instructions", return_value=""), \
+                mock.patch.object(tb.turn_record, "kill_strays"), ThreadPoolExecutor(max_workers=2) as pool:
+            def run(profile):
+                msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": tracing.new_trace_id()}
+                tb.run_task(support.FakeTelegram(), ["deepseek"], msg,
+                            {"id": "t1234", "agent": profile.id, "account_source": "inherited"})
+
+            list(pool.map(run, catalog.values()))
+
+        events = [json.loads(line) for file in (self.tmp / "traces/turns").glob("*.jsonl")
+                  for line in file.read_text().splitlines()]
+        turns = {e["destination_id"]: e for e in events if e.get("type") == "turn"}
+        for profile, timeout in ((long, 90), (standard, 60)):
+            turn = turns[profile.id]
+            self.assertEqual(turn["outcome"], "ok")
+            self.assertEqual(turn["execution"]["effective"]["bridge_timeout_seconds"], timeout)
+            args = (self.tmp / f"args-{turn['attempt_id']}").read_text().splitlines()
+            self.assertEqual(args[args.index("-m") + 1], "deepseek-pro")
+            self.assertIn(f"model_context_window={WINDOWS['deepseek-pro']}", args)
+        self.assertEqual(len(list(self.tmp.glob("args-t_*"))), 2)
+        config = (self.tmp / self.ACCOUNT_DIR / "config.toml").read_text()
+        for local_value in ("client-key-1", "deepseek-pro", "model_context_window", long.id, standard.id):
+            self.assertNotIn(local_value, config)
+
     def test_features_per_chat_model(self):
         def features(**env):
             p = self.run_fn("provider_features", **env)

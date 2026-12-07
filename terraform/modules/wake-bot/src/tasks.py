@@ -360,6 +360,8 @@ def create(chat_id, user_id, agent, prompt, summary, expression, until=None, ena
         raise ValueError(f"Prompt is too long (max {MAX_PROMPT} characters).")
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", agent or ""):
         raise ValueError(f"Bad agent name '{agent}'.")
+    if PROFILE_ID.fullmatch(agent) and (kind == TODO or account is not None and account not in ("main", "alt")):
+        raise ValueError("Choose a saved profile for an agent task.")
     if account is not None and not re.fullmatch(r"[a-z0-9_-]{1,32}", account):
         raise ValueError(f"Bad account name '{account}'.")
     validate_expression(expression)
@@ -835,7 +837,9 @@ def as_dict(s, t, now=None):
         "until": s["EndDate"].astimezone(tz()).strftime("%Y-%m-%d") if s.get("EndDate") else None,
         "summary": t.get("summary"), "agent": t.get("agent") or AUTO_AGENT,
         "prompt": prompt.removeprefix(FOLLOWUP_PREAMBLE) if followup else t.get("prompt"),
-        "account": t.get("account") or "main", "chat": chat_label(t),
+        "account": (None if PROFILE_ID.fullmatch(t.get("agent") or "") and t.get("account_source") != "explicit"
+                    else t.get("account") or "main"),
+        "chat": chat_label(t),
         "next_run": next_run_text(s["ScheduleExpression"], now, end=s.get("EndDate")),
         "active_since": active_since(s),
     }
@@ -937,6 +941,7 @@ def handle_request(req):
 
 TASK_ID = re.compile(r"[tf][0-9a-f]{4}")
 CONV_ID = re.compile(r"[0-9a-f]{8}")
+PROFILE_ID = re.compile(r"p-[0-9a-f]{24}")
 
 
 def request_origin(req):
@@ -1023,6 +1028,11 @@ def run_request(req):
         if action == "list":
             return {"ok": True, "timezone": TZ_NAME,
                     "tasks": [as_dict(s, t) for s, t in with_titles(live(prune(list_all())))]}
+        if action == "profile_references":
+            id_ = req.get("profile_id")
+            if not isinstance(id_, str) or not PROFILE_ID.fullmatch(id_):
+                raise ValueError("Invalid profile ID.")
+            return {"ok": True, "tasks": sorted(t["id"] for _, t in list_all() if t.get("agent") == id_)}
         if action == "chats":
             return chats_request(req)
         if action == "move":

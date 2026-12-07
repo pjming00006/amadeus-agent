@@ -159,3 +159,133 @@ class ProfileContractTest(unittest.TestCase):
             """).fetchone(), (3, 2, 1, .75, 36, 15, 9))
             self.assertEqual(db.execute("select count(*) from configs where destination_id = ?",
                                         (self.first.id,)).fetchone(), (2,))
+
+
+@unittest.skipUnless(HAS_PREDECESSORS, "requires ordered routing, capabilities and execution settings")
+class ProfileDispatchTest(unittest.TestCase):
+    def test_saved_profiles_dispatch_concurrently_with_one_alias(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from types import SimpleNamespace
+
+        support.stub_boto3()
+        from chat import telegram_bridge as bridge
+        from ra_common import destinations
+        from tracing import tracing
+
+        alias = "deepseek-pro"
+        target = destinations.BUILTINS[destinations.Ref(alias)]
+        maximum = agent_profiles.new_profile("Pro Max", target, {"turn_timeout_seconds": 90}, {})
+        ordinary = agent_profiles.new_profile("Pro", target, {"turn_timeout_seconds": 60}, {maximum.id: maximum})
+        catalog = {p.id: p for p in (maximum, ordinary)}
+        overlap = Barrier(2)
+
+        def start(agent, account, session, env, *args, **kwargs):
+            overlap.wait(5)
+            return SimpleNamespace(returncode=0, env=env, account=account)
+
+        actual = {}
+
+        def collect(proc, _text, _turn, timeout, _kill_wait):
+            actual[proc.env["RA_TRACE_ID"]] = (proc.account, proc.env["RA_MODEL"], timeout, proc.env["RA_ATTEMPT_ID"])
+            return '{"session_id":"s","text":"NO_UPDATE","error":null}', "", False
+
+        events = []
+        state = {"rules": {}, "chain": [maximum.id, ordinary.id]}
+        with mock.patch.object(job_routes, "load", return_value=state), \
+                mock.patch.object(named_profiles, "load", return_value=catalog), \
+                mock.patch.object(bridge.accounts, "logged_in", return_value=True), \
+                mock.patch.object(bridge.accounts, "start_chat", side_effect=start), \
+                mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(bridge, "collect", side_effect=collect), \
+                mock.patch.object(bridge, "instructions", return_value=""), \
+                mock.patch.object(bridge.turn_record, "kill_strays"), \
+                mock.patch.object(tracing, "append", side_effect=lambda _, event: events.append(event)), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            def run(p):
+                trace_id = tracing.new_trace_id()
+                task = {"id": "t1234", "agent": p.id, "account_source": "inherited"}
+                msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": trace_id}
+                bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, task)
+                return trace_id
+
+            first, second = pool.map(run, (maximum, ordinary))
+
+        self.assertEqual(actual[first][:3], ("main", alias, 90))
+        self.assertEqual(actual[second][:3], ("main", alias, 60))
+        attempts = {e["trace_id"]: e for e in events if e["type"] == "turn"}
+        self.assertEqual([attempts[t]["destination_id"] for t in (first, second)], [maximum.id, ordinary.id])
+        self.assertEqual([attempts[t]["attempt_id"] for t in (first, second)], [actual[t][3] for t in (first, second)])
+        self.assertTrue(all(e["account"] is None for e in attempts.values()))
+
+    def test_fallback_attempt_events_build_into_one_logical_result(self):
+        import os
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+
+        from test_trace_analytics import HAVE_DBT, query, run_cli
+
+        if not HAVE_DBT:
+            self.skipTest("requires the installed dbt analytics runtime")
+        support.stub_boto3()
+        from chat import telegram_bridge as bridge
+        from gateway import gateway_hooks
+        from ra_common import destinations
+        from tracing import tracing
+
+        alias = "deepseek-pro"
+        target = destinations.BUILTINS[destinations.Ref(alias)]
+        first = agent_profiles.new_profile("Pro Max", target, {"turn_timeout_seconds": 90}, {})
+        second = agent_profiles.new_profile("Pro", target, {"turn_timeout_seconds": 60}, {first.id: first})
+        catalog = {p.id: p for p in (first, second)}
+        state = {"rules": {"task": {"ref": first.id}}, "chain": ["claude-alt", first.id, second.id]}
+        launches = []
+
+        def start(agent, account, session, env, *args, **kwargs):
+            self.assertEqual((agent, account, env["RA_MODEL"]), ("deepseek", "main", alias))
+            launches.append(env)
+            return SimpleNamespace(returncode=0, env=env)
+
+        def collect(proc, _text, _turn, timeout, _kill_wait):
+            self.assertIn(timeout, (45, 80))
+            trace_id, attempt_id = (proc.env[k] for k in ("RA_TRACE_ID", "RA_ATTEMPT_ID"))
+            for _ in range(2):
+                tracing.write_tool("deepseek", "Bash", "shell", "ok", trace_id=trace_id, attempt_id=attempt_id)
+            model = gateway_hooks.call_event({"prompt_tokens": 5, "completion_tokens": 2, "response_cost": .125},
+                                             True, {alias: {}}, trace_id, alias, attempt_id=attempt_id)
+            tracing.append("models", model)
+            if len(launches) == 1:
+                return '{"limited":true,"error":"quota","safe_retry":"quota"}', "", False
+            return '{"session_id":"s","text":"NO_UPDATE","error":null}', "", False
+
+        with TemporaryDirectory() as raw, mock.patch.dict(os.environ, {"RA_TRACES": raw}), \
+                mock.patch.object(job_routes, "load", return_value=state), \
+                mock.patch.object(named_profiles, "load", return_value=catalog), \
+                mock.patch.object(bridge.accounts, "logged_in", return_value=True), \
+                mock.patch.object(bridge.accounts, "start_chat", side_effect=start), \
+                mock.patch.object(bridge.gpu_wake, "before_turn", return_value=None), \
+                mock.patch.object(bridge, "collect", side_effect=collect), \
+                mock.patch.object(bridge, "instructions", return_value=""), \
+                mock.patch.object(bridge.turn_record, "kill_strays"):
+            task = {"id": "t1234", "agent": "auto", "account_source": "inherited",
+                    "account": "alt", "preferences": {"turn_timeout_seconds": 45}}
+            for preferences in (task["preferences"], {}):
+                msg = {"chat_id": 42, "user_id": "42", "text": "test", "trace_id": tracing.new_trace_id()}
+                bridge.run_task(support.FakeTelegram(), ["deepseek"], msg, dict(task, preferences=preferences))
+                catalog[first.id] = replace(first, defaults={"turn_timeout_seconds": 80})
+            self.assertEqual(len(launches), 3)
+            built = run_cli(raw, "build")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(query(raw, """
+                select count(*) as attempts, count(distinct trace_id) as runs, count_if(is_fallback) as fallbacks,
+                       sum(cost_usd) as cost, sum(reported_input_tokens) as input_tokens, sum(output_tokens) as output_tokens,
+                       sum(tool_calls) as tools
+                from marts.fct_execution_attempts join marts.dim_execution_configs using (execution_config_id)
+            """), [dict(attempts=3, runs=2, fallbacks=1, cost=.375, input_tokens=15, output_tokens=6, tools=6)])
+            self.assertEqual(query(raw, f"""
+                select count(*) as configs from marts.dim_execution_configs where destination_id = '{first.id}'
+            """), [{"configs": 2}])
+            self.assertEqual(query(raw, """
+                select count(*) as runs, count_if(outcome = 'ok') as successful, sum(gateway_cost_usd) as cost
+                from marts.fct_traces where workload = 'scheduled'
+            """), [dict(runs=2, successful=2, cost=.375)])

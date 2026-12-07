@@ -16,6 +16,7 @@ The bridge's functions are reached through `tb` (the bridge module), so tests th
 
 import accounts
 import job_routes
+import named_profiles
 import task_alerts
 from chat import chat_delivery
 from chat.telegram_format import md_escape
@@ -53,8 +54,12 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     route: lib/job_routes.py's Selection; a strict one (a routing rule chose the agent or account) gets no
     fallback: a usage limit or an unavailable model is a visible "Not run"."""
     chat_id = msg["chat_id"]
+    try:
+        options = named_profiles.route_launch(route)
+    except ValueError as e:
+        return run.not_run(tg, chat_id, label, str(e), trace=trace)
     session, reply, limit = tb.run_agent(agent, None, prompt, chat_id, msg.get("user_id"), account=account,
-                                         trace=trace, task_kind=task_kind)
+                                         trace=trace, task_kind=task_kind, **options)
     note = chat_note or ""
     if limit is not None and route is not None and route.strict:
         run.fallback_note = why = "No fallback: a routing rule picked this agent and account."
@@ -87,6 +92,9 @@ def run(tb, tg, agents, msg, run, label, prompt, agent, account, trace, task, ta
     run.finished(trace)  # a failed turn (start_failed, timeout, provider error): the caller's alert
     if session and sent.ids and state is not None:
         with lock:
+            id_ = (trace.get("execution") or {}).get("destination_id")
+            if named_profiles.is_profile(id_):
+                task = dict(task, run_profile_id=id_)
             tb.conversations.add_task(state.setdefault(sent.chat_id, {}), task, agent, account, session, prompt,
                                       reply, sent.ids, tb.TIMEZONE)
             tb.save_state(state)
@@ -99,6 +107,8 @@ def task_choices(task):
     personal) is kept as it is, as if explicit, since nothing says where it came from."""
     agent = None if task.get("agent") in (None, "", "auto") else task["agent"]
     stored = task.get("account") or accounts.DEFAULT
+    if named_profiles.is_profile(agent) and task.get("account_source") != "explicit":
+        return agent, None, None
     if task.get("account_source") == "inherited":
         return agent, None, stored
     return agent, stored, None
@@ -120,7 +130,9 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
              "origin_trace_id": tracing.valid_trace_id(task.get("origin_trace_id"))}
     explicit_agent, explicit_account, inherited = task_choices(task)
     try:
-        sel = job_routes.resolve(kind, tb.default_agent(), explicit_agent, explicit_account, inherited)
+        candidates = named_profiles.plan(kind, tb.default_agent(), explicit_agent, explicit_account, inherited,
+                                         keep_account=kind == "task", account_source=task.get("account_source"))
+        sel = candidates[0]
     except job_routes.RouteError as e:
         agent = explicit_agent or tb.default_agent()
         alerts = task_alerts.Run(task, kind, agent, task.get("account") or accounts.DEFAULT, tb.TIMEZONE, queued,
@@ -129,6 +141,9 @@ def run_task(tb, tg, agents, msg, task, state=None, lock=None, queued=None):
         return alerts.not_run(tg, chat_id, label, f"the routing rules can't be read ({e})", trace=trace)
     agent = sel.agent
     alerts = task_alerts.Run(task, kind, agent, sel.account, tb.TIMEZONE, queued, owner=msg.get("user_id"))
+    if getattr(sel, "ordered", False):
+        return run(tb, tg, agents, msg, alerts, label, prompt, agent, sel.account, trace, task, kind, state, lock,
+                   candidates=candidates)
     why = job_routes.problem(sel, agents)
     if why:
         job_routes.record(sel, "refused", "route_unavailable", trace["trace_id"], task_id=trace["task_id"])
