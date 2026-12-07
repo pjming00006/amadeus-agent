@@ -452,7 +452,7 @@ def chat_turn(tg, state, key, msg, turn, sel, text, brief, images, need, sw=None
     conversations.save_reply(state, key, turn.lock, save_state, conv, [msg.get("message_id")])
     conversations.save_reply(state, key, turn.lock, save_state, conv, ids or [], reply, parts)
     if limit is None and trace.get("outcome") != "error":
-        chat_idle.nudge(tg, state, key, turn.lock, save_state, msg["chat_id"], conv, trace["trace_id"])
+        chat_idle.nudge(tg, state, key, turn, save_state, msg["chat_id"], conv, trace["trace_id"])
     if auto:
         switch_agent(tg, state, key, dict(msg, command="fallback", agent=fb[0]), chat_agents(), turn,
                      why=limit_note(agent, limit), trace_id=trace["trace_id"])
@@ -601,7 +601,7 @@ def switch_agent(tg, state, key, msg, agents, turn=None, why=None, trace_id=None
     ids = tg.send(chat_id, labeled(agent, reply, account), markdown=True, sent=parts)
     conversations.save_reply(state, key, turn.lock, save_state, conv, ids or [], reply, parts if limit is None else None)
     if limit is None and trace.get("outcome") != "error":
-        chat_idle.nudge(tg, state, key, turn.lock, save_state, chat_id, conv, trace["trace_id"])
+        chat_idle.nudge(tg, state, key, turn, save_state, chat_id, conv, trace["trace_id"])
 
 
 def older_than_new(state, key, turn):

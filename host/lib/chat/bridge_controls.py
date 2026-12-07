@@ -376,10 +376,12 @@ class Controls:
 
     # Buttons (from the Lambda: {"command": one of BUTTONS, "token"}) ----
 
-    def waiting(self, key, after=None):
-        """A chat turn of that chat is running or waiting (sent after `after`, when given). With cond held."""
+    def waiting(self, key, after=None, *, notice_token=None):
+        """A chat turn is running or waiting, optionally after a timestamp. With cond held."""
         cur = self.running.get(key)
-        if cur and cur.kind == "chat" and (after is None or (cur.sent or 0) > after):
+        if cur and cur.kind == "chat" and (after is None or (cur.sent or 0) > after) and not (
+            notice_token and cur.committed and cur.nudge_token == notice_token
+        ):
             return True
         return any(str(i["body"].get("chat_id")) == key and self.tb.turn_kind(i["body"]) == "chat"
                    and (after is None or (i["sent"] or 0) > after) for i in self.pending.values())
@@ -460,10 +462,13 @@ class Controls:
         """Start fresh or queue a summary turn, if the conversation notice is still current."""
         key = str(body["chat_id"])
         with_summary = body["command"] == "idle_summary"
+        token = body.get("token")
         with self.lock:
             chat = self.state.get(key) or {}
             with self.cond:
-                ok = chat_idle.tap_current(chat, body.get("token"), self.waiting(key))
+                # Telegram can display the buttons before the publishing worker frees its lane.
+                busy = self.waiting(key, notice_token=token)
+                ok = chat_idle.tap_current(chat, token, busy)
             agent, account = chat.get("agent"), chat_selection.chat_account(chat, self.tb.default_agent())
             ok = ok and agent in self.tb.chat_agents()
             if ok and with_summary:

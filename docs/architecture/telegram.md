@@ -427,7 +427,9 @@ was at least 80,000. The bridge omits this header from fallback history and stri
 same agent and account. The bridge stores the summary with the new conversation and quotes it as background
 on the first owner turn there. A summary error starts a plain conversation. `bridge.idle_summary` records the
 tap and `chat.handoff_summary` records the result with metadata only. Both buttons require the same notice,
-conversation and reply, with no newer owner message and no chat turn running or waiting at the tap.
+conversation and reply, with no newer owner message or other chat turn running or waiting. A tap can arrive
+while the worker that sent the reply is still publishing its size notice. A summary waits for that worker
+to finish.
 The Lambda checks the label and the notice line or card title. It removes the buttons from an edited reply
 without rewriting its text. The bridge also clears stale buttons from edited replies on the next tick.
 

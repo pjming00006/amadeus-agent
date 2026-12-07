@@ -224,10 +224,10 @@ def show(tg, state, key, lock, save, chat_id, info, target, token, trace_id, thr
     return ok
 
 
-def nudge(tg, state, key, lock, save, chat_id, conv, trace_id):
+def nudge(tg, state, key, turn, save, chat_id, conv, trace_id):
     """Check the just-sent reply and share the idle notice's delivery path."""
     limit = nudge_tokens()
-    with lock:
+    with turn.lock:
         chat = state.get(key) or {}
         if chat.get("conv_id") != conv or not chat.get("session") or owner_wrote_since(chat, chat.get("last_reply")):
             return
@@ -239,12 +239,13 @@ def nudge(tg, state, key, lock, save, chat_id, conv, trace_id):
         stale = stale_edit(chat)
         previous = chat.get("context_nudge")
         token = mark(chat, t, target[0], secrets.token_hex(8))
+        turn.nudge_token = token
         chat["context_nudge"] = threshold
         save(state)
     if stale:
         tg.edit_buttons(chat_id, stale)
-    if not show(tg, state, key, lock, save, chat_id, info, target, token, trace_id, threshold):
-        with lock:
+    if not show(tg, state, key, turn.lock, save, chat_id, info, target, token, trace_id, threshold):
+        with turn.lock:
             conv_state = chat if chat.get("conv_id") == conv else (chat.get("convs") or {}).get(conv)
             if conv_state is not None and conv_state.get("context_nudge") == threshold:
                 if previous is None:
