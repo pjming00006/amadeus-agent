@@ -114,17 +114,33 @@ class CodexParserTest(unittest.TestCase):
                              {"type": "turn.completed", "usage": {"input_tokens": 1}}))
         self.assertEqual(without_metrics(r), {"session_id": "t-1", "text": "ok!", "error": None})
 
-    def test_ordered_capacity_requires_a_complete_pre_tool_stream(self):
+    def test_ordered_retry_requires_a_terminal_provider_rejection(self):
+        def failure(message):
+            return {"type": "turn.failed", "error": {"message": message}}
+
         init = {"type": "thread.started", "thread_id": "t-1"}
-        unavailable = {"type": "turn.failed", "error": {"message": "HTTP 503 Service Unavailable"}}
+        unavailable = failure("unexpected status 503 Service Unavailable: model gateway unavailable")
         tool = {"type": "item.started", "item": {"type": "command_execution"}}
-        for events, rc, expected in ((jsonl(init, unavailable), 1, "capacity"),
-                                      (jsonl(init, tool, unavailable), 1, None),
-                                      (jsonl(init, unavailable), 124, None),
-                                      ("invalid stream\n" + jsonl(init, unavailable), 1, None)):
-            parsed = provider_call("codex", f"codex_parse '' {rc} ''", events, {"RA_ORDERED_ROUTE": "1"})
-            self.assertEqual(parsed.get("safe_retry"), expected)
-            self.assertEqual((tb.parse_reply("codex", rc, json.dumps(parsed), "")[2] or {}).get("safe_retry"), expected)
+        generic = {"type": "error", "message": unavailable["error"]["message"]}
+        for events, rc, stderr, expected in (
+            (jsonl(init, generic, unavailable), 1, "", "capacity"),
+            (jsonl(init, failure("exceeded retry limit, last status: 429 Too Many Requests")), 1, "", "quota"),
+            (jsonl(init, failure("You’ve hit your usage limit. Try again at 9:05 PM.")), 1, "", "quota"),
+            (jsonl(init, tool, unavailable), 1, "", None),
+            (jsonl(init, unavailable), 124, "", None),
+            ("invalid stream\n" + jsonl(init, unavailable), 1, "", None),
+            (jsonl(init, failure("worker 429 could not open record 503")), 1, "", None),
+            (jsonl(init, failure("unexpected status 400 Bad Request: upstream diagnostic 503")), 1, "", None),
+            (jsonl(init, generic), 1, "", None),
+            (jsonl(init, generic, failure("turn failed")), 1, "", None),
+            (jsonl(init, {"type": "turn.failed", "error": {}}), 1, generic["message"], None),
+            ("", 1, generic["message"], None),
+        ):
+            with self.subTest(events=events, rc=rc, stderr=stderr):
+                parsed = provider_call("codex", f"codex_parse '' {rc} '{stderr}'", events, {"RA_ORDERED_ROUTE": "1"})
+                self.assertEqual(parsed.get("safe_retry"), expected)
+                limit = tb.parse_reply("codex", rc, json.dumps(parsed), "")[2]
+                self.assertEqual((limit or {}).get("safe_retry"), expected)
 
     def test_turn_failed_usage_limit(self):
         msg = "You've hit your usage limit. Upgrade to Plus to continue, or try again at 9:05 PM."

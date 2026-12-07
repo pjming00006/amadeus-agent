@@ -86,13 +86,17 @@ Parked conversations save the actual alias. Dev jobs sign the selected provider 
 before queuing. Dev-job dispatch does not support DeepSeek.
 
 The resolver checks availability, login, account constraints and workload support before dispatch. After
-dispatch, the ordered chat runners can retry an adapter's verified preflight failure or a recognizable quota or
-capacity error with a stream that contains no tool or task output. Timeouts, ambiguous errors, task failures and
-refusals stop the route. Dev jobs only switch during preflight, before signing and queuing. For local routes
-that check reads the gateway client configuration for the selected alias without waking the GPU. Dev jobs also
-use an explicit live quota refusal when the provider reports one. Cached snapshots and usage-request failures
-leave quota eligibility unknown. Normal chat
-switching, resumed mail and Retry taps use their existing recorded routes.
+dispatch, the ordered chat runners can retry an adapter's verified preflight failure or quota or capacity
+rejection before any tool or task output. The pinned Codex CLI's `turn.failed` event carries message text.
+Ordered retries require a recognized provider rejection in that terminal event. Generic events and stderr
+alone stop the route, as do timeouts, ambiguous errors, task failures and refusals.
+[Codex 0.173.0 error formats](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/protocol/src/error.rs)
+
+Dev jobs only switch during preflight, before signing and queuing. For ordered local dev routes, `/routes`
+and the queue share a check that reads the gateway client configuration for the selected alias without waking
+the GPU. Dev jobs also use an explicit live quota refusal when the provider reports one. Cached snapshots and
+usage-request failures leave quota eligibility unknown. Normal chat switching, resumed mail and Retry taps
+use their existing recorded routes.
 
 `route.resolve` records candidate ID, provider, optional account, requested and effective alias, position,
 sources, reason and outcome. `route.exhausted` records exhausted plans. Prompts, replies and credentials stay
