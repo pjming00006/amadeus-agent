@@ -13,16 +13,10 @@ destination:
   The gateway supplies its single credential binding. The legacy stored `personal` value
   maps to that binding in the report.
 
-Local gateway aliases have fixed IDs. For example, `local-qwen` always describes that alias and
-`local-luna` always describes `luna`. Changing `local_model_alias` changes which destination the
-Telegram card shows. An unallowlisted alias has no resolved ID.
-
-Native Codex's account IDs have no fixed model alias. The report shows the observed
-`codex_model` override separately, with `alias_source: host_setting`. The report omits the raw
-value when it falls outside the allowlist. An unset override leaves model selection with the CLI.
-Known explicit aliases also have fixed, account-specific IDs, such as `codex-alt-gpt-6-2-sol`.
-The allowlist describes reportable names. The pinned CLI's login and model access can vary.
-[OpenAI model selection](https://developers.openai.com/api/docs/guides/model-selection).
+The CLI, Telegram and routing use the same built-in IDs. The `local` report shows the
+configured gateway alias in `observed_model_alias`. Native Codex reports its allowlisted
+`codex_model` override in the same field and keeps the account's destination ID.
+An unset override leaves model selection with the CLI.
 
 ## Field vocabulary
 
@@ -78,16 +72,14 @@ Both entry points call the same adapters. `describe(destination, cfg)` accepts a
 destination including its opaque ID, provider, optional account and exact alias. The capability
 reader does not start the provider or replace the routing and authorization checks.
 
-PR #183 supplies the chat's DeepSeek alias selection. The current read-only ID projection can ship
-independently of ordered fallback job `5pa9p3`. On main, a stored gateway Alt binding appears as
-unsupported, without a built-in ID. This preserves evidence of the mismatch until routing handles it.
+With the ordered chain from PR #185, `/agent` shows destination ranks and readiness.
+Without a chain, it shows gateway setup and a readiness row for each DeepSeek alias.
+The status check reads the installed CLI and gateway setup without a model call.
 
-Merge both foundations before applying profile or task settings at runtime. The integration must pass
-the routing registry's resolved destination to the adapter, reconcile exact local alias IDs with the
-older `local` route, and keep the gateway sentinel at the launch boundary. Verify unqualified
-`/new deepseek pro` from Claude Work and fallback from Claude Work to the Pro default. Check the launch
-binding and alias, the Telegram label and the attempt trace. Cover legacy DeepSeek Personal and
-explicit saved task account constraints in the same integration.
+New DeepSeek chats use the shared gateway binding. The legacy `personal` spelling selects
+the same binding. A saved gateway Work session resumes from its existing provider Work
+directory, including when selected with `/chats` or by reply. Its capability card shows the
+saved directory binding without a selectable destination ID. An explicit Work request for
+a new gateway chat returns a copyable command for the requested alias.
 
-Later profiles can preserve distinct IDs for identical tuples, resolve preferences separately, and
-record requested and effective settings for each authorized attempt.
+Task settings and unattended dispatch are covered by PR #187.

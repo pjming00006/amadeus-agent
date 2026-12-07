@@ -18,14 +18,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", nargs="?", help="Built-in destination ID. Omit to list all.")
     args = parser.parse_args()
-    cfg = host_config.load()
     destinations = caps.all_destinations()
     if args.destination:
         destinations = [d for d in destinations if d.id == args.destination]
         if not destinations:
             tracing.write_action("agent-capabilities", "capabilities.read", "refused", "unknown_destination")
-            print("agent-capabilities: unknown destination", file=sys.stderr)
-            return 2
+            parser.error("unknown destination")
+    cfg = host_config.load()
     reports = [asdict(caps.describe(d, cfg)) for d in destinations]
     tracing.write_action("agent-capabilities", "capabilities.read", "ok",
                          destinations=[d.id for d in destinations])

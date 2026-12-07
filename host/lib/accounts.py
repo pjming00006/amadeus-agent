@@ -98,6 +98,11 @@ def single_binding(provider, root=RA_ROOT):
     return binding_kind(provider, root) == "single"
 
 
+def saved_gateway_work(provider, account, session, root=RA_ROOT):
+    """Before single bindings, gateway Work sessions lived in the provider's Work directory."""
+    return bool(session) and account == "alt" and single_binding(provider, root)
+
+
 def accounts_of(provider, root=RA_ROOT):
     """Adapter bindings supported by this provider."""
     return ACCOUNTS if binding_kind(provider, root) == "multi" and spec(provider, root) else (DEFAULT,)
@@ -119,6 +124,10 @@ def env(provider, account, base=None, home=None, root=RA_ROOT):
         if single_binding(provider, root):
             raise ValueError(f"{provider} has no selectable account")
         raise ValueError(f"{provider} has only the main account")
+    return _binding_env(provider, account, base, home, root)
+
+
+def _binding_env(provider, account, base, home, root):
     out = dict(os.environ if base is None else base)
     out["RA_ACCOUNT"] = account
     s = spec(provider, root)
@@ -206,13 +215,20 @@ def provider_script(provider, call, root=RA_ROOT, strict=False, cd_home=True, op
             + ("cd ~; " if cd_home else "") + call)
 
 
-def start_chat(provider, account, session, extra_env, root=RA_ROOT, **popen_kw):
+def start_chat(provider, account, session, extra_env, root=RA_ROOT, *, legacy_gateway_resume=False, **popen_kw):
     """provider_chat [session] for (provider, account) in its own process group (so the caller can
     kill all of it), stdin/stdout/stderr piped as text -> the Popen. extra_env goes on top of
     env() (a None value unsets that variable). Raises ValueError (the provider lacks the account) or OSError (couldn't start).
     Shared by the chat bridge's turns and dev jobs. A jobfail or followup turn (RA_TASK_KIND) is recorded by root
-    before the caller writes the prompt (lib/tracing/turn_record.py); OSError when a read-only one couldn't be."""
-    e = env(provider, account, root=root)
+    before the caller writes the prompt (lib/tracing/turn_record.py); OSError when a read-only one couldn't be.
+    The bridge may opt in to the saved gateway Work directory when it has a session ID to resume."""
+    if legacy_gateway_resume and saved_gateway_work(provider, account, session, root):
+        d = config_dir(provider, account, root=root)
+        if d is None or not d.is_dir():
+            raise ValueError("the saved gateway Work directory is missing")
+        e = _binding_env(provider, account, None, None, root)
+    else:
+        e = env(provider, account, root=root)
     for k, v in extra_env.items():
         if v is None:
             e.pop(k, None)

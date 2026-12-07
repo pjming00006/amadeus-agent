@@ -38,6 +38,11 @@ def setup_value(report):
     return SETUP_LABEL.get(report.gateway_setup.value, "Unknown") if report.gateway_setup else None
 
 
+def gateway_binding(report):
+    return {"gateway": "Gateway binding", "saved_gateway": "Saved gateway Alt directory",
+            "unsupported": "Unsupported stored login", "unknown": "Unknown"}[report.binding]
+
+
 def render(report):
     d, s = report.destination, report.settings
     effort = setting_value(s.reasoning_effort)
@@ -52,10 +57,8 @@ def render(report):
         ) if setting.domain.status != "unsupported"
     ]
     tools = report.available_tools
-    binding = {"gateway": "Gateway binding", "unsupported": f"{d.account} (unsupported stored login)",
-               "unknown": "Unknown"}
     return notice(TITLE, ("Agent", d.provider), ("Destination", d.id),
-                  ("Account", d.account if report.binding == "login" else binding[report.binding]),
+                  ("Account", d.account if report.binding == "login" else gateway_binding(report)),
                   ("Model", model_value(report)),
                   ("Gateway setup", setup_value(report)),
                   ("Reasoning effort", effort),

@@ -7,9 +7,8 @@ REPORTABLE_ALIASES = ("gpt-5.5", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-astra",
 
 
 class Codex:
-    login_ids = {"main": "codex-main", "alt": "codex-alt"}
     # Reportable native overrides, from the Codex model guide and this bundle's trace fixtures.
-    alias_ids = {alias: alias.replace(".", "-") for alias in REPORTABLE_ALIASES}
+    reportable_aliases = REPORTABLE_ALIASES
 
     def describe(self, destination, cfg):
         return (

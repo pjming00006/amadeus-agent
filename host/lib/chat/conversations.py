@@ -232,7 +232,7 @@ def route(chat, reply, here, agents, check=None):
                                 message is in the current conversation or not indexed)
     ("switch", conv_id, None)   continue the replied-to message's conversation
     ("fallback", conv_id, why)  it's another conversation, but it can't be continued here
-    check(agent, account) raises ValueError when that account can't be used (chat_selection.choose)."""
+    check(target) raises ValueError when the saved launch binding can't be used."""
     mid = reply.get("message_id") if isinstance(reply, dict) else None
     cid = conv_of(chat, mid)
     if here or not cid or cid == chat.get("conv_id") or cid not in (chat.get("convs") or {}):
@@ -245,7 +245,7 @@ def route(chat, reply, here, agents, check=None):
         return "fallback", cid, "it has no session to resume"
     if check:
         try:
-            check(agent, target.get("account"))
+            check(target)
         except ValueError as e:
             return "fallback", cid, f"{label(target)} can't be used now ({e})"
     return "switch", cid, None
@@ -533,7 +533,7 @@ def pick_recent(chat, number):
 
 def go_to(chat, conv_id, agents, check=None):
     """Make conversation conv_id current (/chats). The current one is parked (dropped if empty).
-    check(agent, account) raises ValueError when that account can't be used.
+    check(target) raises ValueError when the saved launch binding can't be used.
     -> (target conv, None) when switched or already current, else (target or None, why not)."""
     if conv_id and conv_id == chat.get("conv_id"):
         return current(chat), None
@@ -547,7 +547,7 @@ def go_to(chat, conv_id, agents, check=None):
         return target, "it has no session to resume"
     if check:
         try:
-            check(agent, target.get("account"))
+            check(target)
         except ValueError as e:
             return target, f"{label(target)} can't be used now ({e})"
     chat["convs"].pop(conv_id)
