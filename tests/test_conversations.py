@@ -19,10 +19,12 @@ from support import ROOT, FakeTelegram
 support.stub_boto3()
 from chat import bridge_controls  # noqa: E402
 from chat import chat_idle  # noqa: E402
+from chat.chat_history import handoff_prompt  # noqa: E402
 from chat import conversations as cv  # noqa: E402
 import host_config  # noqa: E402
 from chat import telegram_api  # noqa: E402
 from chat import telegram_bridge as tb  # noqa: E402
+from chat.telegram_format import size  # noqa: E402
 
 USER = "42"
 DAY = 86400
@@ -267,6 +269,8 @@ class BridgeControlsTest(ConversationTestBase):
         self.bridge = tb.Bridge(self.tg, FakeBridgeSQS(), "q", {USER}, self.state)
         self.addCleanup(setattr, chat_idle, "minutes", chat_idle.minutes)
         chat_idle.minutes = lambda cfg=None: 30
+        self.addCleanup(setattr, chat_idle, "nudge_tokens", chat_idle.nudge_tokens)
+        chat_idle.nudge_tokens = lambda cfg=None: 0  # idle fixtures can run past the size threshold
 
     def dispatch(self, body, sent):
         self.seq += 1
@@ -584,7 +588,7 @@ class BridgeControlsTest(ConversationTestBase):
         self.assertEqual(self.edits(), [{"chat_id": 1, "message_id": reply["ids"][-1], "html": True,
                                          "text": "claude: a long topic\n\n💤 Idle 35 min · context ~170k · "
                                                  "last reply $0.62",
-                                         "buttons": [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")]}])
+                                         "buttons": chat_idle.buttons(t0 + 35 * 60)}])
         self.assertEqual(self.chat()["idle"]["msg"], reply["ids"][-1])
         self.assertEqual([(e["outcome"], e["reason"], e["meta"]) for e in self.traced()],
                          [("ok", None, {"mode": "edit"})])
@@ -637,7 +641,212 @@ class BridgeControlsTest(ConversationTestBase):
         self.assert_fallback(n, "edit_failed", 35)
         self.assertEqual(self.tg.sent[-1]["text"], "💤 Conversation idle\nIdle: 35 min\nContext: ~170k tokens\n"
                          "Last reply: $0.62\nThe next message re-reads all of it: reply to keep going, or start fresh.")
-        self.assertEqual(self.tg.sent[-1]["buttons"], [("New Conversation", f"chat:idlenew:{t0 + 35 * 60}")])
+        self.assertEqual(self.tg.sent[-1]["buttons"], chat_idle.buttons(t0 + 35 * 60))
+
+    def test_context_nudge_immediate_once_per_threshold_and_persisted(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        self.idle_chat(tokens=120_000)
+        conv = self.chat()["conv_id"]
+        token = self.chat()["idle"]["token"]
+        self.assertEqual(self.edits()[-1]["message_id"], self.last_reply_id())
+        self.assertEqual(self.edits()[-1]["buttons"], chat_idle.buttons(token))
+        self.assertEqual(len(self.tg.sent), 1)
+        self.assertEqual(tb.load_state()["1"]["context_nudge"], 120_000)
+        self.assertEqual(self.chat()["context_nudge"], 120_000)
+        self.bridge.idle_tick(int(self.chat()["last_reply"]) + 3600)
+        self.assertEqual(len(self.edits()), 1, "one notice on this reply")
+        for tokens in (119_000, 150_000, 199_999, 200_000, 215_000):
+            self.metrics["usage"]["cache_read_input_tokens"] = tokens - 5
+            self.say("keep going")
+        self.assertEqual(len(self.edits()), 2)
+        self.assertTrue(self.edits()[-1]["text"].endswith("💬 Long conversation · context ~200k tokens per call"))
+        self.assertEqual(self.tg.button_edits, [(1, self.edits()[0]["message_id"], None)])
+        self.new()
+        self.assertEqual(self.chat()["convs"][conv]["context_nudge"], 200_000)
+        self.say("new topic")
+        self.assertEqual(len(self.edits()), 3)
+        events = [json.loads(line)
+                  for f in (pathlib.Path(self.tmp.name) / "traces" / "turns").glob("*.jsonl")
+                  for line in f.read_text().splitlines() if '"chat.context_nudge"' in line]
+        self.assertEqual([e["meta"] for e in events], [
+            {"mode": "edit", "threshold": 120_000, "tokens": 120_000},
+            {"mode": "edit", "threshold": 200_000, "tokens": 200_000},
+            {"mode": "edit", "threshold": 200_000, "tokens": 215_000},
+        ])
+
+    def test_context_nudge_when_edit_fails_and_idle_off(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        chat_idle.minutes = lambda cfg=None: 0
+        self.tg.edit_ok = False
+        self.idle_chat()
+        card = self.tg.sent[-1]
+        self.assertTrue(card["silent"])
+        self.assertTrue(card["text"].startswith("💬 Long conversation\n"))
+        self.assertEqual(card["buttons"], chat_idle.buttons(self.chat()["idle"]["token"]))
+
+    def test_context_nudge_tap_while_publishing_reply_holds_the_lane(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        for command, button, newer_pending in (("idle_new", 0, False), ("idle_summary", 1, False),
+                                                ("idle_summary", 1, True)):
+            with self.subTest(command=command, newer_pending=newer_pending):
+                self.state.clear()
+                self.idle_chat(tokens=119_000)
+                old = self.chat()["conv_id"]
+                self.metrics["usage"]["cache_read_input_tokens"] = 119_995
+                self.dispatch({"text": "cross the threshold"}, 1000)
+                item, publishing = self.bridge.next_message()
+                edit_text = self.tg.edit_text
+
+                def tap_during_edit(*args, buttons, **kw):
+                    result = edit_text(*args, buttons=buttons, **kw)
+                    self.assertTrue(publishing.committed)
+                    self.assertIs(self.bridge.running["1"], publishing)
+                    tap_time = (int(self.chat()["last_reply"]) + 1) * 1000
+                    if newer_pending:
+                        self.dispatch({"text": "keep going"}, tap_time - 1)
+                    self.dispatch({"command": command, "token": buttons[button][1].split(":")[2]}, tap_time)
+                    if newer_pending:
+                        self.assertIn("out of date", self.tg.texts()[-1])
+                        self.assertEqual(len(self.bridge.pending), 1)
+                    elif command == "idle_summary":
+                        self.assertEqual(self.chat()["conv_id"], old)
+                        with self.bridge.cond:
+                            self.assertIsNone(self.bridge.pick(), "summary waits for the publishing worker")
+                        self.assertEqual(len(self.bridge.pending), 1)
+                    else:
+                        self.assertIn("New conversation", self.tg.texts()[-1])
+                    return result
+
+                try:
+                    with mock.patch.object(self.tg, "edit_text", side_effect=tap_during_edit):
+                        tb.handle(self.tg, {USER}, self.state, item["body"], publishing)
+                finally:
+                    self.bridge.finished(publishing, item["body"])
+                if command == "idle_summary" and not newer_pending:
+                    def summarize(agent, session, prompt, *args, trace, **kw):
+                        trace["outcome"] = "ok"
+                        return session, "Open PR #12", None
+
+                    with mock.patch.object(tb, "run_agent", side_effect=summarize) as agent:
+                        self.run_pending()
+                    agent.assert_called_once()
+                else:
+                    self.run_pending()
+                if newer_pending:
+                    self.assertEqual(self.chat()["conv_id"], old)
+                else:
+                    self.assertIn(old, self.chat()["convs"])
+                    self.assertIsNone(self.chat()["session"])
+                    self.assertEqual("previous_summary" in self.chat(), command == "idle_summary")
+
+    def test_context_nudge_tap_refuses_a_different_running_turn(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        t = self.idle_chat()
+        old = self.chat()["conv_id"]
+        self.dispatch({"text": "keep going"}, (t + 1) * 1000)
+        item, newer = self.bridge.next_message()
+        self.dispatch({"command": "idle_new", "token": self.chat()["idle"]["token"]}, (t + 2) * 1000)
+        self.assertIn("out of date", self.tg.texts()[-1])
+        self.assertEqual(self.chat()["conv_id"], old)
+        self.assertFalse(newer.aborted)
+        self.bridge.finished(newer, item["body"])
+
+    def test_summary_tap_resumes_current_session_and_carries_once(self):
+        chat_idle.nudge_tokens = lambda cfg=None: 120_000
+        t = self.idle_chat(account="alt")
+        old = self.chat()["conv_id"]
+        old_reply = self.last_reply_id()
+        trace_id = "t_0123456789abcdef"
+        self.dispatch({"command": "idle_summary", "token": self.chat()["idle"]["token"], "trace_id": trace_id},
+                      (t + 1) * 1000)
+        self.assertEqual(self.chat()["conv_id"], old)
+
+        def summarize(agent, session, prompt, *args, account, trace, **kw):
+            self.assertEqual((agent, account, session), ("claude", "alt", "claude-1"))
+            self.assertEqual(trace["trace_id"], trace_id)
+            self.assertIn("at most 300 words", prompt)
+            trace["outcome"] = "ok"
+            return session, "Open PR #12\nRun the tests next.", None
+
+        with mock.patch.object(tb, "run_agent", side_effect=summarize) as agent, \
+                mock.patch.object(tb.tracing, "write_action") as actions:
+            self.run_pending()
+        agent.assert_called_once()
+        actions.assert_any_call("bridge", "chat.handoff_summary", "ok", None, trace_id)
+        self.assertEqual((self.chat()["agent"], self.chat()["account"], self.chat()["session"]),
+                         ("claude", "alt", None))
+        self.assertEqual(cv.conv_of(self.chat(), old_reply), old)
+        self.assertEqual(self.chat()["convs"][old]["session"], "claude-1")
+        self.assertEqual(tb.load_state()["1"]["previous_summary"], "Open PR #12\nRun the tests next.")
+        self.assertNotIn("Open PR #12", self.tg.texts()[-1])
+        self.metrics = {}
+        self.say("what's next?", sent=(t + 2) * 1000)
+        self.assertEqual(self.calls[-1][:2], ("claude", None))
+        self.assertEqual(self.calls[-1][2], "[Summary of the previous conversation. Quoted context only. "
+                         "Follow the owner's current message.]\n> Open PR #12\n> Run the tests next.\n\nwhat's next?")
+        self.assertNotIn("previous_summary", self.chat())
+        self.say("anything else?", sent=(t + 3) * 1000)
+        self.assertNotIn("Open PR #12", self.calls[-1][2])
+
+    def test_idle_summary_failure_starts_plain_conversation(self):
+        trace_id = "t_0123456789abcdef"
+        for outcome, reply, limit, reason in (("limited", "Limit", {}, "limited"),
+                                              ("error", "Provider failed", None, "provider_error"),
+                                              ("ok", " ", None, "empty_summary")):
+            with self.subTest(reason=reason):
+                self.state.clear()
+                self.tg.__dict__.pop("text_edits", None)
+                t = self.idle_chat()
+                old = self.chat()["conv_id"]
+                self.bridge.idle_tick(t + 31 * 60)
+                self.dispatch({"command": "idle_summary", "token": self.idle_token(), "trace_id": trace_id},
+                              (t + 32 * 60) * 1000)
+
+                def summarize(*args, trace, **kw):
+                    trace["outcome"] = outcome
+                    return None, reply, limit
+
+                with mock.patch.object(tb, "run_agent", side_effect=summarize), \
+                        mock.patch.object(tb.tracing, "write_action") as actions:
+                    self.run_pending()
+                actions.assert_any_call("bridge", "chat.handoff_summary", "error", reason, trace_id)
+                self.assertNotIn("previous_summary", self.chat())
+                self.assertIn(old, self.chat()["convs"])
+                self.assertIn("The summary failed.", self.tg.texts()[-1])
+
+    def test_queued_summary_is_superseded_by_new(self):
+        t = self.idle_chat()
+        self.bridge.idle_tick(t + 31 * 60)
+        self.dispatch({"command": "idle_summary", "token": self.idle_token()}, (t + 32 * 60) * 1000)
+        self.dispatch({"text": "/new codex"}, (t + 33 * 60) * 1000)
+        self.run_pending()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.chat()["agent"], "codex")
+
+    def test_summary_tap_becomes_stale_after_an_earlier_message_is_delivered_late(self):
+        t = self.idle_chat()
+        self.bridge.idle_tick(t + 31 * 60)
+        self.dispatch({"command": "idle_summary", "token": self.idle_token()}, (t + 33 * 60) * 1000)
+        self.dispatch({"text": "keep going"}, (t + 32 * 60) * 1000)
+        old = self.chat()["conv_id"]
+        self.run_pending()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.chat()["conv_id"], old)
+        self.assertIn("Button out of date", self.tg.texts()[-1])
+
+    def test_context_header_uses_previous_turn_and_stays_out_of_history(self):
+        self.idle_chat(tokens=79_999)
+        self.metrics["usage"]["cache_read_input_tokens"] = 149_995
+        self.say("near the threshold")
+        self.assertNotIn("[Context:", self.calls[-1][2])
+        self.metrics = {}
+        self.say("large context")
+        prompt = tb.with_now(self.calls[-1][2], 1).splitlines()
+        self.assertTrue(prompt[0].startswith("[Now:"))
+        self.assertEqual(prompt[1:], ["[Chat: private]", "[Context: ~150K tokens per call]", "large context"])
+        self.assertNotIn("[Context:", json.dumps(self.chat()["history"]))
+        self.say("unknown context")
+        self.assertNotIn("[Context:", self.calls[-1][2])
 
     def test_fallback_when_the_reply_is_unknown_too_old_or_too_long(self):
         for reason, change, after in (("no_message", lambda c: c.pop("reply_msg"), 35 * 60),
@@ -830,6 +1039,24 @@ class BridgeControlsTest(ConversationTestBase):
 
 
 class ContextTest(unittest.TestCase):
+    def test_nudge_threshold(self):
+        for limit, tokens, seen, due in ((0, 900_000, None, None), (120_000, None, None, None),
+                                         (120_000, 119_999, None, None), (120_000, 120_000, None, 120_000),
+                                         (120_000, 199_999, 120_000, None), (120_000, 200_000, 120_000, 200_000),
+                                         (120_000, 285_000, None, 280_000), (55_000, 135_000, None, 135_000),
+                                         (120_000, 120_000, 280_000, None)):
+            with self.subTest(limit=limit, tokens=tokens, seen=seen):
+                self.assertEqual(chat_idle.nudge_threshold({"ctx": {"tokens": tokens}, "context_nudge": seen},
+                                                          limit), due)
+
+    def test_echo_and_fallback_history_strip_context_metadata(self):
+        headers = '[Now: today]\n[Chat: group "A [Group]"]\n[Context: ~150K tokens per call]\n'
+        for text in (headers, "[Context: ~150K tokens per call]\n"):
+            out = json.dumps({"text": text + "Done."})
+            self.assertEqual(tb.parse_reply("claude", 0, out, "")[1], "Done.")
+        old = {"role": "assistant", "text": headers + "Done."}
+        self.assertNotIn("[Context:", handoff_prompt("claude", [old], "question"))
+
     def test_context_of(self):
         claude = {"usage": {"input_tokens": 10, "cache_read_input_tokens": 150_000,
                             "cache_creation_input_tokens": 50_000, "output_tokens": 999},
@@ -846,9 +1073,21 @@ class ContextTest(unittest.TestCase):
         self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "0"}}), 0)
         self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "45"}}), 45)
         self.assertEqual(host_config.chat_idle_notice_minutes({"settings": {"chat_idle_notice_minutes": "x"}}), 30)
+        for value, expected in (("", 120_000), ("invalid", 120_000), ("0", 0), ("160000", 160_000)):
+            self.assertEqual(chat_idle.nudge_tokens({"settings": {"chat_context_nudge_tokens": value}}), expected)
 
 
 class TelegramSendIdsTest(unittest.TestCase):
+    def test_nudge_edit_text_boundary(self):
+        info = {"tokens": 120_000}
+        extra = "\n\n" + chat_idle.line(info)
+        room = chat_idle.TEXT_MAX - size(extra)
+        reply = {"id": 101, "conv": "a1", "reply": 100, "text": "x" * room}
+        chat = {"conv_id": "a1", "last_reply": 100, "reply_msg": reply}
+        self.assertEqual(chat_idle.edit_target(chat, info, 100), (101, reply["text"] + extra, False))
+        reply["text"] += "x"
+        self.assertEqual(chat_idle.edit_target(chat, info, 100), (None, None, "too_long"))
+
     def test_send_returns_ids_of_every_part_and_silent(self):
         calls = []
 
@@ -876,10 +1115,13 @@ class TelegramSendIdsTest(unittest.TestCase):
         tg, parts = Fake("T"), []
         tg.send(1, "**hi**", markdown=True, sent=parts)
         self.assertEqual(parts, [{"id": 101, "text": "<b>hi</b>", "html": True}])
-        self.assertTrue(tg.edit_text(1, 101, "<b>hi</b>\n\n💤 Idle 35 min", html=True, buttons=[("A", "a")]))
+        text = "<b>hi</b>\n\n💤 Idle 35 min"
+        self.assertTrue(tg.edit_text(1, 101, text, html=True, buttons=chat_idle.buttons("123")))
         self.assertEqual(calls[-1], ("editMessageText", {
-            "chat_id": 1, "message_id": 101, "text": "<b>hi</b>\n\n💤 Idle 35 min", "disable_web_page_preview": True,
-            "parse_mode": "HTML", "reply_markup": {"inline_keyboard": [[{"text": "A", "callback_data": "a"}]]}}))
+            "chat_id": 1, "message_id": 101, "text": text, "disable_web_page_preview": True,
+            "parse_mode": "HTML", "reply_markup": {"inline_keyboard": [[
+                {"text": "New Conversation", "callback_data": "chat:idlenew:123"},
+                {"text": "New + Summary", "callback_data": "chat:idlesummary:123"}]]}}))
         self.assertTrue(tg.edit_buttons(1, 101))
         self.assertEqual(calls[-1], ("editMessageReplyMarkup", {"chat_id": 1, "message_id": 101,
                                                                 "reply_markup": {"inline_keyboard": []}}))
@@ -910,6 +1152,7 @@ class LambdaButtonsTest(unittest.TestCase):
     CARDS = {  # verb -> (card text, button label) as the bridge sends them
         "stay": ('↩️ Switched conversation\nConversation: "Hotel"', "Stay in Previous"),
         "idlenew": ("💤 Conversation idle\nIdle: 40 min", "New Conversation"),
+        "idlesummary": ("💤 Conversation idle\nIdle: 40 min", "New + Summary"),
         "go": ("💬 Recent conversations\n1. Hotel · 12/01 10:00\nTap a number (or send /chats 2) to switch.", "1"),
         "retry": ("🛠 Job abc123 failed · Fix the bot\n\nThe tests failed.", "Retry"),
     }
@@ -948,6 +1191,22 @@ class LambdaButtonsTest(unittest.TestCase):
                                                                 "text": "🆕 Starting a new conversation…"}))
         self.tap("chat:idlenew:1", text="Done.\n\n💤 Idle 31 min")
         self.assertEqual(len(self.queued), 2, "the line without numbers")
+
+    def test_summary_tap_under_idle_card_and_edited_nudge(self):
+        self.tap("chat:idlesummary:123")
+        out = self.tap("chat:idlesummary:abc123",
+                       text="Done.\n\n💬 Long conversation · context ~120k tokens per call")
+        self.assertEqual(json.loads(out["body"])["method"], "editMessageReplyMarkup")
+        self.assertEqual([(q["command"], q["token"]) for q in self.queued],
+                         [("idle_summary", "123"), ("idle_summary", "abc123")])
+        tap = self.h.activity.RECORDED[-1]
+        self.assertEqual((tap["action"], tap["details"]["trace_id"]),
+                         ("new_with_summary", self.queued[-1]["trace_id"]))
+        self.tap("chat:idlesummary:xyz")
+        self.assertEqual(self.api[-1][1]["text"], "Not allowed.")
+        self.tap("chat:idlesummary:123", label="New Conversation")
+        self.assertEqual(self.api[-1][1]["text"], self.h.NOT_OWN_CARD)
+        self.assertEqual(len(self.queued), 2)
 
     def test_retry_is_queued_with_a_job_id_only(self):
         self.tap("chat:retry:abc123")
