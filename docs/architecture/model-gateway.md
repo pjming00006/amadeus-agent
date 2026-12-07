@@ -147,8 +147,14 @@ Metadata only, into the host's tracing ([tracing.md](tracing.md)): `/srv/agent/t
 {"v": 1, "ts": "...", "trace_id": "t_..." | null, "type": "model_call", "writer": "gateway",
  "alias": "luna", "backend": "openai", "call_type": "acompletion" | "aresponses" | null, "stream": false,
  "outcome": "ok" | "error" | "refused", "reason": null | "<code>", "status": 200,
- "usage": {"input_tokens": 812, "output_tokens": 95}, "latency_ms": 1420, "ttft_ms": null, "cost_usd": 0.000129}
+ "usage": {"input_tokens": 812, "output_tokens": 95, "cache_hit_tokens": 640}, "latency_ms": 1420, "ttft_ms": null,
+ "cost_usd": 0.000129}
 ```
+
+- `usage.cache_hit_tokens`: input tokens the backend served from its cache, from LiteLLM's usage dict
+  (`metadata.usage_object`, `prompt_tokens_details.cached_tokens`; for DeepSeek its `prompt_cache_hit_tokens`).
+  `null` when the backend didn't say. Events written before this field have no key. `cost_usd` and the daily
+  budget don't use it (they stay at the alias's flat rates); DeepSeek's `/usage` spend does.
 
 - `reason` is a fixed code. Refusals include `bad_key`, `route`, `unknown_alias`, `not_set_up`,
   `daily_budget`, `budget_busy`, `budget_unavailable`, `routing_override` and `background`. Failures include `backend_auth`,
