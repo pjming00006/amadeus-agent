@@ -374,11 +374,20 @@ class LeaseSteps:
                 self.resync()
 
     def _held_pr(self, jobs, changed):
+        return next((other for other in self._held_prs(jobs)
+                     if any(covers(lease_of(other), path) for path in changed)), None)
+
+    def _held_prs(self, jobs):
         from devjobs import dev_job_gates as gates
 
-        return next((other for other in gates.held_leases(jobs, gates.load())
-                     if other["repo"] == self.job["repo"] and not same_pr(self.job, other)
-                     and any(covers(lease_of(other), path) for path in changed)), None)
+        return [other for other in gates.held_leases(jobs, gates.load())
+                if other["repo"] == self.job["repo"] and not same_pr(self.job, other)]
+
+    def deferred_lease(self, original, holder):
+        """Retain owned paths, leaving files borrowed for the saving push with their PR holders."""
+        borrowed = [glob for other in [holder, *self._held_prs(self._list_jobs())] for glob in lease_of(other)]
+        return original + [literal(path) for path in self.changed_files()
+                           if not covers(original, path) and not covers(borrowed, path)]
 
     def _decide(self, stage, *, record_wait=True, ignore_pr_holds=False):
         """Under LOCK, widen to unheld files or return the holder's ID and the reason for waiting."""

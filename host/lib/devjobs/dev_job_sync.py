@@ -201,11 +201,11 @@ class SyncSteps:
             return []
         return files
 
-    def merge_check(self):
-        """One line for a review prompt: does the branch merge cleanly into the fresh base right now."""
-        files = merge_conflicts(self.dev_dir, self.base_ref)
+    def merge_check(self, base_ref=None):
+        """One line for a review prompt: does the branch merge cleanly into the review base."""
+        files = merge_conflicts(self.dev_dir, base_ref or self.base_ref)
         sha = (self.job.get("base_sha") or "")[:7]
-        where = f"{self.base_ref}" + (f" ({sha})" if sha else "")
+        where = base_ref or (f"{self.base_ref} ({sha})" if sha else self.base_ref)
         if files is None:
             return f"unknown (this git can't check against {where})."
         if files:
@@ -382,14 +382,17 @@ class SyncSteps:
         head = self._git(self.review_dir, "rev-parse", "HEAD")
         if sync.get("head") and head != sync["head"]:
             self.fail("The saved merge head changed. Review the PR's latest commit.", reason="pr_head_changed")
+        # A deferred resolution is reviewed against the commit it merged. final_check handles the current base.
+        saved_base = self._git(self.review_dir, "rev-parse", f"{sync['merge']}^2") if sync.get("head") else None
         later = "" if head == sync["merge"] else f", followed by commits up to `{head[:7]}` (validate fixes)"
         reply = sync["reply"].strip()
         if len(reply) > REPLY_CHARS:
             reply = reply[:REPLY_CHARS].rstrip() + "\n… (cut)"
-        ask = self.load("review_merge", base_ref=self.base_ref, base=self.base, branch=self.branch,
-                        files=bullets(sync["files"]), merge=sync["merge"], later=later, check=self.merge_check(),
+        ask = self.load("review_merge", base_ref=saved_base or self.base_ref, base=self.base, branch=self.branch,
+                        files=bullets(sync["files"]), merge=sync["merge"], later=later,
+                        check=self.merge_check(saved_base),
                         validate=sync.get("check") or "not run", reply=reply or "(nothing)")
-        return self.review_turn("merge", ask)  # JobError when there's no verdict, even after the re-ask
+        return self.review_turn("merge", ask, base_ref=saved_base)
 
     def final_check(self):
         """Before reporting done: the branch must still merge cleanly into the fresh base (module

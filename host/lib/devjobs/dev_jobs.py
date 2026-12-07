@@ -351,7 +351,7 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         # the PR client, the last PR description and review result.
         self.phase, self.dev_dir, self.base_ref, self.gh, self.summary, self.result = None, None, None, None, "", None
         self.repo_dir = self.review_dir = self.base = self.branch = self.pr_number = None
-        self.dev_rules = self.review_rules = self.review_session = None
+        self.dev_rules = self.review_session = None
         self.pending_merge_review = None
         self.last_texts = []  # every assistant message of the last agent turn (provider_chat "texts"), if given
 
@@ -521,7 +521,6 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         except Exception as e:  # noqa: BLE001
             self.note(f"shared memory section skipped: {e}")
         self.dev_rules = dev_rules
-        self.review_rules = load_rules(REVIEW_RULES_FILE, branch=branch, repo=gh_repo, base_ref=base_ref)
         if cont:
             return self.begin_continuation(pr)
         self.phase = ("dev", 0)
@@ -617,18 +616,22 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
     def gh_repo(self):
         return self.gh.repo if self.gh else github_repo(WORKSPACE / self.job["repo"])
 
+    def review_rules(self, base_ref):
+        return load_rules(REVIEW_RULES_FILE, branch=self.branch, repo=self.gh_repo(), base_ref=base_ref)
+
     def defer_for_pr(self, holder, *, saved_head=None):
-        """Publish the branch as it stands and queue one fresh continuation."""
+        """Publish the branch, returning the continuation ID and the lease the PR keeps."""
         from devjobs import pr_sync
 
         job, jid = self.job, self.job["id"]
         self.check_cancel()
+        original_lease = leases.lease_of(job)
         if saved_head:
             # If the worker stopped during migration, the queued child already has the branch.
             for child in self._list_jobs():
                 if child.get("continuation_of") == jid:
                     pr_sync.refresh_dependencies(child["after"], child["trace_id"])
-                    return child["id"]
+                    return child["id"], self.deferred_lease(original_lease, holder)
         branch, repo = job["branch"], job["repo"]
         repo_dir = WORKSPACE / repo
         check_job_branch(branch, default_branch(repo_dir))
@@ -650,10 +653,11 @@ class Runner(JobSteps, ContinueSteps, SalvageSteps, SyncSteps, ReviewSteps, Leas
         def publish():
             self.push_branch(self.dev_dir, branch, "defer", upstream=not head, head=head)
 
+        retained_lease = self.deferred_lease(original_lease, holder)
         queue_job(child, trace_id=job["trace_id"], publish_continuation=publish)
         job_action(child, "queue", "ok", "pr_wait", origin_trace_id=job["trace_id"])
         pr_sync.refresh_dependencies(child["after"], child["trace_id"])
-        return child["id"]
+        return child["id"], retained_lease
 
     def cleanup(self):
         remove_checkouts(self.job, self.note)
@@ -681,7 +685,8 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
         except leases.PRHeld as e:
             holder = e.holder
             runner.note(str(e))
-            continuation_id = runner.defer_for_pr(holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
+            continuation_id, retained_lease = runner.defer_for_pr(
+                holder, saved_head=job["checkpoint"]["head"] if legacy_holder else None)
         if not continuation_id:
             target = job.get("pr_url") or job.get("compare_url")
             published_approval = (verdict == "approve" and job.get("pr_number") and job.get("pr_url")
@@ -732,9 +737,10 @@ def run_job(job, tg, default_chat, *, legacy_holder=None):
                 remove_checkouts(job, runner.note)
             pr_number = holder["pr_number"]
             finish_job(job, "done", "ok", "pr_wait", verdict=f"waiting for #{pr_number}",
-                       continuation_id=continuation_id)
+                       continuation_id=continuation_id, lease=retained_lease)
             runner.tell(f"waiting for #{pr_number}", ("Continuation", continuation_id),
-                        ("Link", holder.get("pr_url")), f"Cancel with /stopjob {continuation_id}.", emoji="⏳")
+                        ("Link", holder.get("pr_url")), f"Cancel with /stopjob {continuation_id}.",
+                        emoji="⏳", terminal=True)
             return
         finish_job(job, "done", "ok", verdict=verdict)
         review_note = ("GitHub PR credentials were unavailable. The review was not published."

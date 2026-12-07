@@ -24,15 +24,16 @@ class ReviewSteps:
     """Needs from the Runner: job, gh, pr_number, review_dir, review_rules, review_session, phase, result,
     last_texts, agent_turn(), note(), update(), load(), _git(), fail() (raises the Runner's JobError)."""
 
-    def review_turn(self, rnd, ask):
+    def review_turn(self, rnd, ask, *, base_ref=None):
         """One reviewer turn (resuming its session) and its verdict, posted on the PR. rnd: the review round, or
         "merge" (lib/devjobs/dev_job_sync.py). The verdict comes from the final message, else an earlier message of the
         same turn, else one re-ask in the same session (module docstring); the job log and the
         dev_job.verdict trace event say which. fail() (JobError) when even the re-ask has none."""
         where = "the merge review" if rnd == "merge" else f"round {rnd}"
+        rules = self.review_rules(base_ref or self.base_ref)
         commit = self._git(self.review_dir, "rev-parse", "HEAD")
         self.phase = ("review", (self.job.get("round") or 0) if rnd == "merge" else rnd)
-        self.review_session, review = self.agent_turn(self.review_session, ask, self.review_dir, self.review_rules,
+        self.review_session, review = self.agent_turn(self.review_session, ask, self.review_dir, rules,
                                                       readonly=True)
         self.update(review_session=self.review_session)
         self.note(f"{'merge review' if rnd == 'merge' else f'review {rnd}'}:\n{review}")
@@ -40,7 +41,7 @@ class ReviewSteps:
         if not found:
             self.note(f"no verdict block in {where}; asking the reviewer for it once")
             self.review_session, again = self.agent_turn(self.review_session, self.load("verdict"), self.review_dir,
-                                                         self.review_rules, readonly=True)
+                                                         rules, readonly=True)
             self.update(review_session=self.review_session)
             self.note(f"verdict re-ask:\n{again}")
             result, found = find_review(again, self.last_texts)

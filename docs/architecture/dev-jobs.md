@@ -118,14 +118,15 @@ two jobs plus two chat turns, hence the memory gate below.
   A failed lookup leaves the gate in place.
 - **Enforce** (`LeaseSteps.lease_check`, in the Runner): before pushes and at every sync
   (`ensure_synced`, `final_check`, `run_sync_job`), use `git diff --name-only <base>...HEAD`. When a running
-  job reaches files held by an unresolved PR, it waits for any running holders, pushes its branch and ends
-  without opening a PR.
+  job reaches files held by an unresolved PR, it waits for any running holders, pushes its branch and ends.
+  An existing PR keeps its own lease and Release action. Files borrowed for that push stay with their holders.
+  The worker saves a branch with no PR as-is.
   The worker queues a fresh signed continuation with the same task, account, agent and scope and an
   `--after` dependency on the holder. The notice names the PR and the new job ID. The continuation can start
   after the holder's PR merges, or shows `Blocked` if the PR closes unmerged or the owner releases its lease.
   This also applies if the holder finishes unresolved during an in-memory wait. A normal continuation reviews
-  the saved branch from round one. A Sync continuation keeps its merge-only scope and reviews any prepared
-  merge at the saved head. `/stopjob ID` cancels it.
+  the saved branch from round one. A Sync continuation reviews a prepared merge against the base it merged.
+  The final check syncs and reviews again if the current default branch conflicts. `/stopjob ID` cancels it.
   A blocked salvage push leaves the commits on the local branch. Files inside the
   lease: fine. Outside and no other running same-repo job's lease covers them: the lease widens to those files
   (job log + event). Outside and held by another running job: the job pauses after the current step
