@@ -29,6 +29,7 @@ queue, the host wakes, and the answer arrives a minute or two later.
 | `/new` | starts a fresh conversation (same agent) right away: an unfinished reply is stopped and messages still waiting for it are dropped; the old conversation stays reachable by replying to its messages |
 | `/new <message>` | starts a fresh conversation and sends the message in one go |
 | `/new <agent> [message]` | same, with another agent, e.g. `/new codex fix the tests` |
+| `/new deepseek flash\|pro [message]` | a DeepSeek conversation on that model, for this conversation only (other chats and `agent_settings` don't change; it comes back when you return to the conversation). `/new deepseek` uses the default (`deepseek_model_alias`). Flash reads photos, Pro doesn't |
 | a reply to a message (or a selected quote) | your text, with the quoted message in front of it (`[Replying to the bot's message:]` + `> ` lines, up to 2000 characters); commands are read only from your own text |
 | `/here <text>` (as a reply) | answers in the current conversation with the quote as context, never switches |
 | `/here` (as a reply, no text) | keeps the quote and puts it in front of your next message in the current conversation |

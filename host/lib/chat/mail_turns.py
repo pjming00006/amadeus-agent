@@ -525,7 +525,7 @@ def resume(tb, tg, agents, msg, state, lock):
     agent, account, session, chat_id = conv["agent"], conv.get("account") or accounts.DEFAULT, conv["session"], r["chat"]
     text = prompt(msg["mail"])
     new_session, reply, limit = tb.run_agent(agent, session, text, chat_id, owner, account=account, trace=trace,
-                                             task_kind="peer_mail", conv_id=r["conv"])
+                                             task_kind="peer_mail", conv_id=r["conv"], model=conv.get("model"))
     if limit is not None or trace.get("outcome") == "error" or not new_session:
         log(f"correspondent reply {rid}: conversation {r['conv']} didn't run ({'usage limit' if limit else 'error'})")
         return send_fallback(tg, owner, peer["fallback"], "not_run", what, trace["trace_id"])

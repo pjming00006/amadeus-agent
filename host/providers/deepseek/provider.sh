@@ -8,7 +8,9 @@
 # never the "local-model" feature.
 #
 # Settings (agent_settings in Terraform):
-#   deepseek_model_alias           deepseek-flash (default) or deepseek-pro; anything else -> fallback
+#   deepseek_model_alias           deepseek-flash (default) or deepseek-pro; anything else -> fallback. The
+#                                  default for /new deepseek and scheduled tasks; /new deepseek flash|pro picks
+#                                  one for that conversation only (CHAT_MODELS below, RA_MODEL)
 #   deepseek_chat_sandbox          like codex_chat_sandbox (default workspace-write)
 #   deepseek_turn_timeout_minutes  a longer turn is stopped and falls back (default 15)
 #   deepseek_mcp_servers           which MCP servers to register (providers/deepseek/mcp.py; default all)
@@ -16,7 +18,7 @@
 #   model_gateway_daily_usd_<alias>  the gateway's daily budget per alias (default 2)
 #
 # Images: deepseek-flash reads them, deepseek-pro doesn't ("vision": false in host/gateway/models.json), so
-# provider_features drops "images" while the alias is deepseek-pro.
+# provider_features drops "images" while the alias (the chat's or the setting's) is deepseek-pro.
 
 # shellcheck source=SCRIPTDIR/../local/provider.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../local/provider.sh"
@@ -49,6 +51,14 @@ LOCAL_AGENT=deepseek
 LOCAL_ALIAS_DEFAULT=deepseek-flash
 # shellcheck disable=SC2034 # read by providers/local/provider.sh
 LOCAL_ALIASES="deepseek-flash deepseek-pro"
+# Per-conversation models for Telegram (lib/chat/chat_selection.py reads this line): /new deepseek flash|pro
+# [message]. word=alias pairs, each alias one of LOCAL_ALIASES; the first is LOCAL_ALIAS_DEFAULT (a test
+# checks both). The bridge hands the pick to provider_chat and provider_features as RA_MODEL; the setting
+# named by CHAT_MODEL_SETTING stays the default (bare /new deepseek, scheduled tasks).
+# shellcheck disable=SC2034 # read by lib/chat/chat_selection.py
+CHAT_MODELS="flash=deepseek-flash pro=deepseek-pro"
+# shellcheck disable=SC2034 # read by lib/chat/chat_selection.py
+CHAT_MODEL_SETTING=deepseek_model_alias
 
 provider_chat() {
   local_provider_chat "$@"

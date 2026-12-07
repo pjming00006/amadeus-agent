@@ -635,7 +635,7 @@ class BridgeGpuFallbackTest(BridgeUnavailableTest):
         super().setUp()
         tb.run_agent = self.run_agent
         self.gpu_calls = []
-        for name, fn in (("needs_gpu", lambda root, agent: agent == "local"), ("ra_gpu", self.fake_ra_gpu)):
+        for name, fn in (("needs_gpu", lambda root, agent, model=None: agent == "local"), ("ra_gpu", self.fake_ra_gpu)):
             self.addCleanup(setattr, tb.gpu_wake, name, getattr(tb.gpu_wake, name))
             setattr(tb.gpu_wake, name, fn)
         self.addCleanup(setattr, tb, "TG", tb.TG)
